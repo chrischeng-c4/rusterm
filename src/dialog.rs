@@ -216,7 +216,7 @@ pub(crate) fn workspace_dialog(
         action(move || {
             state.1.update(|h| {
                 if let Some(form) = &mut h.form {
-                    form.layout = value
+                    form.layout = Some(value)
                 }
             })
         })
@@ -230,7 +230,7 @@ pub(crate) fn workspace_dialog(
         ])
         .single(
             theme,
-            if form.layout == Alongside {
+            if form.layout_shown(home) == Alongside {
                 "ws-alongside"
             } else {
                 "ws-grouped"
@@ -247,7 +247,7 @@ pub(crate) fn workspace_dialog(
     if let Some(ws_idx) = form.editing {
         let preview = state.0.with(|rusterm| {
             let folder = rusterm.workspaces.get(ws_idx)?.folder.as_deref()?;
-            worktree_preview(folder, form.layout)
+            worktree_preview(folder, form.layout_for(folder))
         });
         if let Some(preview) = preview {
             extra.push(mono(

@@ -110,7 +110,8 @@ pub(crate) const FOLDER_FIELD: &str = "workspace-folder";
 /// The open "New workspace" or "Workspace settings" dialog.
 #[derive(Default)]
 pub(crate) struct Form {
-    pub layout: crate::discover::WorktreeLayout,
+    /// The layout the user chose; `None` until then, and the rule gives it.
+    pub layout: Option<crate::discover::WorktreeLayout>,
     /// `None` when creating a new workspace, `Some(index)` when editing an
     /// existing workspace's settings.
     pub editing: Option<usize>,
@@ -217,6 +218,19 @@ impl Form {
             Some(name) => name.clone(),
             None => expanded(&self.folder, home)
                 .map_or_else(String::new, |path| last_part(&without_dots(&path))),
+        }
+    }
+
+    /// The layout of the workspace for `folder`.
+    pub fn layout_for(&self, _folder: &Path) -> crate::discover::WorktreeLayout {
+        self.layout.unwrap_or_default()
+    }
+
+    /// The layout that the dialog shows for the folder in the field.
+    pub fn layout_shown(&self, home: Option<&Path>) -> crate::discover::WorktreeLayout {
+        match expanded(&self.folder, home) {
+            Some(path) => self.layout_for(&without_dots(&path)),
+            None => self.layout.unwrap_or_default(),
         }
     }
 
@@ -414,6 +428,38 @@ mod tests {
     fn a_name_is_the_last_part_of_a_folder() {
         assert_eq!(last_part(Path::new("/a/b/")), "b");
         assert_eq!(last_part(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn the_form_names_and_lays_out_a_main_folder_by_the_rule() {
+        use crate::discover::WorktreeLayout::{Alongside, Grouped};
+        let home = Some(Path::new("/Users/a"));
+        let mut form = Form::default();
+        form.type_folder("/r/rusterm/main".into());
+        assert_eq!(form.name_shown(home), "rusterm");
+        assert_eq!(form.name_for(Path::new("/r/rusterm/main")), "rusterm");
+        assert_eq!(form.layout_for(Path::new("/r/rusterm/main")), Alongside);
+        assert_eq!(form.layout_shown(home), Alongside);
+
+        form.type_folder("/r/rusterm/other".into());
+        assert_eq!(form.name_shown(home), "other");
+        assert_eq!(form.layout_for(Path::new("/r/rusterm/other")), Grouped);
+
+        // A name that the user gave stays.
+        form.type_folder("/r/rusterm/main".into());
+        form.name = Some("mine".into());
+        assert_eq!(form.name_shown(home), "mine");
+        assert_eq!(form.name_for(Path::new("/r/rusterm/main")), "mine");
+        // An empty name takes the rule again.
+        form.name = Some("  ".into());
+        assert_eq!(form.name_for(Path::new("/r/rusterm/main")), "rusterm");
+
+        // A layout that the user chose wins, in both directions.
+        form.layout = Some(Grouped);
+        assert_eq!(form.layout_for(Path::new("/r/rusterm/main")), Grouped);
+        form.type_folder("/r/rusterm/other".into());
+        form.layout = Some(Alongside);
+        assert_eq!(form.layout_for(Path::new("/r/rusterm/other")), Alongside);
     }
 
     #[test]

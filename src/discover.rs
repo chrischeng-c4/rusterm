@@ -165,6 +165,18 @@ impl WorktreeLayout {
     }
 }
 
+/// The name and the layout that a workspace on `folder` starts with
+/// (`docs/worktree-layout.md`). It reads only the path.
+pub fn workspace_defaults(folder: &Path) -> (String, WorktreeLayout) {
+    let base = folder
+        .file_name()
+        .unwrap_or(folder.as_os_str())
+        .to_string_lossy()
+        .replace(char::is_control, "?");
+    let name = if base.is_empty() { "~".to_owned() } else { base };
+    (name, WorktreeLayout::Grouped)
+}
+
 /// The preview and creation paths must agree even from a linked checkout.
 pub fn worktree_target(
     repo_root: &Path,
@@ -826,5 +838,26 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_folder_named_main_takes_the_name_of_its_parent_and_alongside() {
+        use WorktreeLayout::{Alongside, Grouped};
+        let d = |p: &str| workspace_defaults(Path::new(p));
+        assert_eq!(d("/r/rusterm/main"), ("rusterm".to_owned(), Alongside));
+        assert_eq!(d("/r/rusterm/main/"), ("rusterm".to_owned(), Alongside));
+        // Any other folder keeps its name and `grouped`.
+        assert_eq!(d("/r/rusterm/other"), ("other".to_owned(), Grouped));
+        assert_eq!(d("/r/rusterm/Main"), ("Main".to_owned(), Grouped));
+        assert_eq!(d("/r/rusterm/main2"), ("main2".to_owned(), Grouped));
+        assert_eq!(d("/r/main/sub"), ("sub".to_owned(), Grouped));
+        // `main` with no named parent has nothing to take.
+        assert_eq!(d("/main"), ("main".to_owned(), Grouped));
+        assert_eq!(d("main"), ("main".to_owned(), Grouped));
+        // The root and an empty path give `~` or the root as today.
+        assert_eq!(d("/"), ("/".to_owned(), Grouped));
+        assert_eq!(d("").0, "~");
+        // Control characters are replaced.
+        assert_eq!(d("/r/a\nb/main").0, "a?b");
     }
 }

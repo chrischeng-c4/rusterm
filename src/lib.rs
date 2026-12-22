@@ -4086,7 +4086,7 @@ pub(crate) fn open_workspace_settings_for(
             rusterm.workspace_menu = None;
             rusterm.workspace_sort_menu = false;
             let mut form = Form::for_edit(index, folder, name, return_focus_to);
-            form.layout = layout;
+            form.layout = Some(layout);
             rusterm.form = Some(form);
         });
         if let (Some(sessions), Some(text)) = (&ui, initial) {
@@ -4311,7 +4311,7 @@ fn create_workspace((state, set_state): Shared, sessions: &Rc<Sessions>, folder:
         };
         let mut workspace = Workspace::new(&form.name_for(folder), vec![session]);
         workspace.folder = Some(folder.to_path_buf());
-        workspace.worktree_layout = form.layout;
+        workspace.worktree_layout = form.layout_for(folder);
         rusterm.add_workspace(workspace);
         // So that the side bar shows it.
         rusterm.filter.clear();
@@ -4333,7 +4333,7 @@ fn save_workspace_settings(
         };
         let final_name = form.name_for(folder);
         if let Some(ws) = rusterm.workspaces.get_mut(index) {
-            ws.worktree_layout = form.layout;
+            ws.worktree_layout = form.layout_for(folder);
         }
         rusterm.update_workspace(index, Some(folder.to_path_buf()), Some(&final_name));
         shown = rusterm.shown_live();
@@ -8394,6 +8394,29 @@ mod tests {
         // Out-of-range index is a no-op.
         app.rename_workspace(99, "nope");
         assert_eq!(app.workspaces.len(), 3);
+    }
+
+    #[test]
+    fn a_cleared_name_of_a_main_folder_is_the_repo_name() {
+        let mut app = rusterm();
+        app.workspaces[0].folder = Some(PathBuf::from("/Users/dev/repos/api/main"));
+        app.rename_workspace(0, "  ");
+        assert_eq!(app.workspaces[0].name, "api");
+        // A name that the user gave stays.
+        app.rename_workspace(0, "main");
+        assert_eq!(app.workspaces[0].name, "main");
+        // update_workspace follows the same rule, also for a new folder.
+        assert!(app.update_workspace(
+            0,
+            Some(PathBuf::from("/Users/dev/repos/web/main")),
+            Some("")
+        ));
+        assert_eq!(app.workspaces[0].name, "web");
+        // Another folder keeps today's rule.
+        assert!(app.update_workspace(0, Some(PathBuf::from("/Users/dev/other")), Some("")));
+        assert_eq!(app.workspaces[0].name, "other");
+        // The layout of an existing workspace is not touched.
+        assert_eq!(app.workspaces[0].worktree_layout, Default::default());
     }
 
     #[test]
