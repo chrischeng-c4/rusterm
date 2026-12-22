@@ -14,6 +14,7 @@ use surface_material::MaterialSymbol;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::context_usage::Shown;
 use crate::look::{
     DIALOG, DONE, ERROR, ERROR_CONTAINER, ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT,
     PRIMARY, RUNNING, SECONDARY_CONTAINER, SURFACE, SURFACE_HIGH, WAITING, WARNING_CONTAINER,
@@ -495,6 +496,11 @@ fn status_line(app: &Rusterm, session: &Session) -> Option<V> {
 pub(crate) const WHOLE: usize = 500;
 
 fn progress_bar(percent: u8) -> V {
+    meter("osc7501-progress", percent, RUNNING)
+}
+
+/// A bar with its percentage, in `color`.
+fn meter(id: &str, percent: u8, color: Color) -> V {
     let percent = percent.min(100);
     let fill = group(
         "",
@@ -502,7 +508,7 @@ fn progress_bar(percent: u8) -> V {
             .width(Length::Percent(f32::from(percent) / 100.))
             .height(Length::Px(6.))
             .radius(3.)
-            .background(RUNNING),
+            .background(color),
         [],
     );
     let track = group(
@@ -516,11 +522,67 @@ fn progress_bar(percent: u8) -> V {
     );
     let words = format!("{percent}%");
     part(
-        "osc7501-progress",
+        id,
         &words,
         Style::row().gap(10.).align(Align::Center),
         [track, text(&words, 11., ON_SURFACE_VARIANT)],
     )
+}
+
+/// How full the context of a Claude Code tab is (#209, docs/context-usage.md,
+/// section 5). Without data there is no row, and no guess.
+fn context(app: &Rusterm, session: &Session) -> Option<V> {
+    if session.program != Program::Claude {
+        return None;
+    }
+    let shown = session.context(app)?;
+    let model = |model: &Option<String>| {
+        model
+            .as_deref()
+            .map(|name| text(&one_line(name, 40), 12., ON_SURFACE_VARIANT))
+    };
+    let (name, lines) = match shown {
+        Shown::Percent { percent, model: m } => {
+            let full = shown.nearly_full();
+            let mut name = format!("Context {percent}%");
+            if full {
+                name.push_str(", nearly full");
+            }
+            let mut lines = Vec::new();
+            if full {
+                lines.push(group(
+                    "",
+                    Style::row().gap(6.).align(Align::Center),
+                    [
+                        symbol("inspector-context-icon", MaterialSymbol::Warning, WAITING),
+                        medium("Nearly full", 13., WAITING),
+                    ],
+                ));
+            }
+            lines.push(meter("inspector-context-bar", *percent, if full { WAITING } else { RUNNING }));
+            lines.extend(model(m));
+            (name, lines)
+        }
+        Shown::Tokens { tokens, model: m } => {
+            let words = crate::context_usage::tokens_words(*tokens);
+            let mut lines = vec![text(&words, 13., ON_SURFACE)];
+            lines.extend(model(m));
+            (format!("Context {words}"), lines)
+        }
+        Shown::None => return None,
+    };
+    let name = match shown {
+        Shown::Percent { model: Some(m), .. } | Shown::Tokens { model: Some(m), .. } => {
+            format!("{name}, {m}")
+        }
+        _ => name,
+    };
+    Some(part(
+        "inspector-context",
+        &name,
+        Style::column().gap(6.),
+        [heading("CONTEXT")].into_iter().chain(lines),
+    ))
 }
 
 fn task(session: &Session) -> Option<V> {
@@ -702,6 +764,7 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
     let below_status = parts.len();
     parts.extend(task(session));
     parts.extend(subtasks(session));
+    parts.extend(context(app, session));
     parts.extend(crate::start_claude_view::parts(app, session, state, ui));
     parts.extend(changes(app, session));
     parts.extend(resources(app, session));

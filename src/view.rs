@@ -1781,6 +1781,36 @@ fn tab(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) 
             medium(&title(display), 12.5, ON_SURFACE),
         ]
     };
+    if let Some(percent) = state.0.with(|app| match session.context(app) {
+        Some(shown @ crate::context_usage::Shown::Percent { percent, .. }) if shown.nearly_full() => {
+            Some(*percent)
+        }
+        _ => None,
+    }) {
+        // The chip never shrinks: the name is cut first (#209).
+        let words = format!("{percent}%");
+        parts.push(
+            View::new(
+                Node::new(Role::Group, format!("Context {percent}% full"))
+                    .id(format!("session-{index}-context"))
+                    .styled(
+                        Style::row()
+                            .height(Length::Px(18.))
+                            .radius(999.)
+                            .gap(3.)
+                            .align(Align::Center)
+                            .shrink(0.)
+                            .background(WARNING_CONTAINER),
+                    ),
+            )
+            .children([
+                pad(6.),
+                symbol(&format!("session-{index}-context-icon"), MaterialSymbol::Warning, WAITING),
+                medium(&words, 11., WAITING),
+                pad(6.),
+            ]),
+        );
+    }
     if session.status == Status::Failed {
         let badge = View::new(
             Node::new(Role::Group, "Failed")

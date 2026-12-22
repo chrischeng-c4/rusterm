@@ -9,6 +9,11 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use std::collections::HashMap;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
+
 use serde_json::{json, Value};
 
 /// From this percentage a tab counts as nearly full (docs/context-usage.md, 6).
@@ -355,4 +360,103 @@ pub(crate) fn tokens_words(tokens: u64) -> String {
         1000..=999_499 => format!("{}k tokens", (tokens + 500) / 1000),
         _ => format!("{:.1}M tokens", tokens as f64 / 1_000_000.),
     }
+}
+
+/// What the worker reads for one tab.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Target {
+    pub tab_id: String,
+    /// The conversation that Rusterm found for the tab.
+    pub session_id: Option<String>,
+    /// The conversation file, only for the tab that the Inspector shows: the
+    /// tokens are a fallback, and a tab list mark needs a percentage.
+    pub transcript: Option<PathBuf>,
+}
+
+/// What is shown for each target. A target with nothing to show is not in it.
+pub(crate) fn collect(data_dir: Option<&Path>, targets: &[Target]) -> HashMap<String, Shown> {
+    eprintln!("DBG collect {data_dir:?} {targets:?}");
+    targets
+        .iter()
+        .filter_map(|target| {
+            let record = data_dir.and_then(|dir| read_record(dir, &target.tab_id));
+            let fallback = target
+                .transcript
+                .as_deref()
+                .filter(|_| record.as_ref().is_none_or(|r| r.used_percentage.is_none()))
+                .and_then(transcript_tokens);
+            // The switch of #203 is not part of this change yet: a tab is
+            // connected whenever a record of its conversation is there.
+            let shown = shown(record.as_ref(), target.session_id.as_deref(), true, true, fallback);
+            eprintln!("DBG rec {record:?} -> {shown:?}");
+            (shown != Shown::None).then(|| (target.tab_id.clone(), shown))
+        })
+        .collect()
+}
+
+/// How often the files are read again while nothing is asked.
+const EVERY: Duration = Duration::from_secs(2);
+
+/// Reads the records and the conversation file on its own thread, so that
+/// reading never blocks the window.
+pub(crate) struct ContextWorker {
+    ask: mpsc::Sender<Vec<Target>>,
+}
+
+impl ContextWorker {
+    /// `found` is called when what is shown is another than before.
+    pub(crate) fn start(
+        data_dir: Option<PathBuf>,
+        found: impl Fn(HashMap<String, Shown>) + Send + 'static,
+    ) -> Self {
+        let (ask, asked) = mpsc::channel::<Vec<Target>>();
+        let _ = thread::Builder::new()
+            .name("context usage".to_owned())
+            .spawn(move || {
+                let mut wanted: Vec<Target> = Vec::new();
+                let mut last: HashMap<String, Shown> = HashMap::new();
+                loop {
+                    match asked.recv_timeout(EVERY) {
+                        Ok(next) => wanted = next,
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                    let now = collect(data_dir.as_deref(), &wanted);
+                    if now != last {
+                        last = now.clone();
+                        found(now);
+                    }
+                }
+            });
+        Self { ask }
+    }
+
+    pub(crate) fn want(&self, targets: Vec<Target>) {
+        let _ = self.ask.send(targets);
+    }
+}
+
+/// The folder of the records of this channel, below the home folder.
+pub(crate) fn data_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join("Library/Application Support")
+            .join(crate::instance_name()),
+    )
+}
+
+/// The conversation file of `session_id` in the folder `cwd`, below the
+/// Claude folder of the user.
+pub(crate) fn transcript_path(session_id: &str, cwd: &Path) -> Option<PathBuf> {
+    if !crate::claude_session::is_valid_session_id(session_id) {
+        return None;
+    }
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join(".claude/projects")
+            .join(crate::claude_session::encode_project_dir(cwd))
+            .join(format!("{session_id}.jsonl")),
+    )
 }

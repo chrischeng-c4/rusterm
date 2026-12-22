@@ -748,6 +748,11 @@ impl Session {
         &self.tab_id
     }
 
+    /// What the context row shows for this tab (#209).
+    pub(crate) fn context<'a>(&self, app: &'a Rusterm) -> Option<&'a context_usage::Shown> {
+        app.context.get(&self.tab_id)
+    }
+
     /// The tab title: the last part of the folder path.
     pub fn name(&self) -> &str {
         let trimmed = self.folder.trim_end_matches('/');
@@ -1179,6 +1184,8 @@ pub struct Rusterm {
     inspector_page: process_page::InspectorPage,
     /// The changed files of the folders that the Inspector showed.
     changes: std::collections::HashMap<PathBuf, inspector::Changes>,
+    /// What the context row and the tab chips show, by tab id (#209).
+    pub(crate) context: std::collections::HashMap<String, context_usage::Shown>,
     shell_panel: start_claude::ShellPanel,
     /// The pull request answer of the tab that the Inspector shows.
     pull_line: Option<pull_line::Line>,
@@ -1270,6 +1277,7 @@ impl Rusterm {
             inspector_open: false,
             inspector_page: Default::default(),
             changes: Default::default(),
+            context: Default::default(),
             shell_panel: Default::default(),
             pull_line: None,
             clock: Rc::new(Instant::now),
@@ -1290,6 +1298,27 @@ impl Rusterm {
 
     fn inspector_shown(&self) -> bool {
         self.inspector_open && self.inspector_fits()
+    }
+
+    /// The tabs whose context usage is read, and for the shown tab also the
+    /// conversation file (#209).
+    pub(crate) fn context_targets(&self) -> Vec<context_usage::Target> {
+        let shown = self.inspected().map(|s| s.tab_id.clone());
+        self.workspaces
+            .iter()
+            .flat_map(|workspace| &workspace.sessions)
+            .filter(|session| session.program == Program::Claude)
+            .map(|session| context_usage::Target {
+                tab_id: session.tab_id.clone(),
+                session_id: session.claude_session_id.clone(),
+                transcript: (shown.as_deref() == Some(session.tab_id.as_str()))
+                    .then(|| {
+                        let id = session.claude_session_id.as_deref()?;
+                        context_usage::transcript_path(id, session.path.as_deref()?)
+                    })
+                    .flatten(),
+            })
+            .collect()
     }
 
     fn inspected(&self) -> Option<&Session> {
@@ -3459,6 +3488,19 @@ fn window(
         let counter = inspector::ChangesWorker::start(move |folder, changes| {
             counted.send((folder, changes));
         });
+        let (read, reads) = cx.channel::<std::collections::HashMap<String, context_usage::Shown>>();
+        let context = context_usage::ContextWorker::start(context_usage::data_dir(), move |shown| {
+            read.send(shown);
+        });
+        let asked_context = RefCell::new(Vec::new());
+        effect(move || {
+            let targets = state.with(Rusterm::context_targets);
+            if *asked_context.borrow() != targets {
+                asked_context.replace(targets.clone());
+                context.want(targets);
+            }
+        });
+        cx.receive(reads, move |shown| set_state.update(move |h| h.context = shown));
         // The lookup wakes the window when an answer is in or has expired.
         let (woke, wakes) = cx.channel::<()>();
         let pulls = Rc::new(RefCell::new(pull_line::PullLines::start(
