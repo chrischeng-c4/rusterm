@@ -14,7 +14,8 @@
 //! A pass only changes a tab's value when the walk says something new. A value
 //! that cannot be read is kept, and so is every value while the daemon cannot
 //! be asked: a stopped or lost daemon ends the shells, and that is not Claude
-//! ending.
+//! ending. A tab whose shell has ended gets no conversation: its pid can belong
+//! to another process.
 
 use crate::names::DAEMON;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -41,16 +42,25 @@ pub(crate) const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 /// The time between the passes that no wake asks for.
 const PERIOD: Duration = Duration::from_secs(5);
 
-/// The shell pid of each daemon session, or `None` when the daemon cannot be
+/// The shell of a daemon session.
+#[derive(Clone, Copy)]
+pub(crate) struct Shell {
+    pid: u32,
+    /// The daemon still lists it, and another process can have its pid now.
+    ended: bool,
+}
+
+/// The shell of each daemon session, or `None` when the daemon cannot be
 /// asked. One call serves a whole pass.
-pub(crate) type Shells = Arc<dyn Fn() -> Option<HashMap<SessionId, u32>> + Send + Sync>;
+pub(crate) type Shells = Arc<dyn Fn() -> Option<HashMap<SessionId, Shell>> + Send + Sync>;
+
 /// The shells that `status` lists.
-pub(crate) fn shells_of(status: &DaemonStatus) -> HashMap<SessionId, u32> {
-    status
-        .sessions
-        .iter()
-        .filter_map(|info| info.pid.map(|pid| (info.id, pid)))
-        .collect()
+pub(crate) fn shells_of(status: &DaemonStatus) -> HashMap<SessionId, Shell> {
+    let shell = |info: &SessionInfo| {
+        let ended = info.exit.is_some();
+        info.pid.map(|pid| (info.id, Shell { pid, ended }))
+    };
+    status.sessions.iter().filter_map(shell).collect()
 }
 
 /// The process table: `(pid, ppid)` pairs.
@@ -69,6 +79,42 @@ struct Target {
 
 /// A tab of one pass: its session, value, folder of session files, and mark.
 type Looked = (SessionId, Slot, Option<PathBuf>, Arc<AtomicBool>);
+
+/// What a pass says of one tab.
+enum Says {
+    /// The tab has this conversation, or none.
+    Has(Option<ClaudeSessionInfo>),
+    /// It cannot be told now, and may be in the next pass.
+    NotNow,
+    /// It cannot be told until a session file changes.
+    Nothing,
+}
+
+impl From<Detection> for Says {
+    fn from(detection: Detection) -> Self {
+        match detection {
+            Detection::Found(info) => Self::Has(Some(info)),
+            Detection::Gone => Self::Has(None),
+            Detection::Unknown | Detection::Unsure(_) => Self::NotNow,
+            Detection::Helpers(_) => Self::Nothing,
+        }
+    }
+}
+
+impl Says {
+    /// Of a tab whose shell had `pid` and has ended. No process is asked: the
+    /// one that has the pid now is not of this tab. A Claude that ran in place
+    /// of the shell and was killed leaves its file, and the tab what it has.
+    fn of_ended(pid: u32, folder: &Folder) -> Self {
+        if folder.is_unreadable() {
+            Self::NotNow
+        } else if folder.has_terminal(pid) {
+            Self::Nothing
+        } else {
+            Self::Has(None)
+        }
+    }
+}
 
 /// What a pass depends on: the tabs, and the session files of their folders.
 #[derive(PartialEq)]
@@ -309,11 +355,23 @@ impl Scanner {
         let mut all = true;
         let mut asked = true;
         for (dir, tabs) in folders {
-            let pids: Vec<u32> = tabs
-                .iter()
-                .map(|(session, ..)| shells.get(session).copied().unwrap_or(0))
-                .collect();
             let folder = Folder::load_with(&dir, &mut state.files);
+            let mut running = Vec::new();
+            let mut pids = Vec::new();
+            for tab in tabs {
+                match shells.get(&tab.0) {
+                    Some(shell) if shell.ended => {
+                        found_all.push((tab, Says::of_ended(shell.pid, &folder)));
+                    }
+                    shell => {
+                        pids.push(shell.map_or(0, |shell| shell.pid));
+                        running.push(tab);
+                    }
+                }
+            }
+            if running.is_empty() {
+                continue;
+            }
             let children = if folder.is_empty() {
                 &without
             } else {
@@ -330,7 +388,9 @@ impl Scanner {
                 &mut state.transcripts,
             );
             match found {
-                Some(found) => found_all.extend(tabs.into_iter().zip(found)),
+                Some(found) => {
+                    found_all.extend(running.into_iter().zip(found.into_iter().map(Says::from)));
+                }
                 None => (all, asked) = (false, false),
             }
         }
@@ -338,18 +398,15 @@ impl Scanner {
             return None;
         }
         let mut pass = Pass::default();
-        for ((session, slot, known), detection) in found_all {
-            let next = match detection {
-                Detection::Found(info) => Some(info),
-                Detection::Gone => None,
-                // What cannot be told now may be told in the next pass.
-                Detection::Unknown | Detection::Unsure(_) => {
+        for ((session, slot, known), says) in found_all {
+            let next = match says {
+                Says::Has(next) => next,
+                Says::NotNow => {
                     all = false;
                     pass.unsure.push(session);
                     continue;
                 }
-                // Its files say all there is until one of them changes.
-                Detection::Helpers(_) => {
+                Says::Nothing => {
                     pass.unsure.push(session);
                     continue;
                 }

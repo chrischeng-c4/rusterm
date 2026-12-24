@@ -374,9 +374,10 @@ pub(crate) fn starts() -> Starts {
     starts_of(process_start)
 }
 
-/// Asks `ask` for the start of a process.
+/// Asks `ask` for the start of a process. The system says 0 when it does not
+/// tell it.
 fn starts_of(ask: fn(u32) -> Option<i64>) -> Starts {
-    Arc::new(ask)
+    Arc::new(move |pid| ask(pid).filter(|&start| start > 0))
 }
 
 /// The tables of tests name processes that this Mac does not have: nothing is
@@ -431,6 +432,18 @@ impl Folder {
     /// Whether there is no session file.
     pub(crate) fn is_empty(&self) -> bool {
         self.files.is_empty()
+    }
+
+    /// Whether the folder is there and cannot be listed.
+    pub(crate) fn is_unreadable(&self) -> bool {
+        self.unreadable
+    }
+
+    /// Whether there is a session file with this pid that is not of a job of the
+    /// background service. It can be one that cannot be read, or an old one.
+    pub(crate) fn has_terminal(&self, pid: u32) -> bool {
+        let file = self.files.get(&pid);
+        file.is_some_and(|file| !matches!(file, Ok(Some(file)) if file.background))
     }
 
     /// Whether the job `job` was started with `--resume` of the session `id`.
