@@ -883,3 +883,6 @@ fn measure_the_answer_with_a_screen() {
 
 #[path = "daemon_socket_tests.rs"]
 mod socket;
+
+#[path = "daemon_runs_tests.rs"]
+mod runs;
