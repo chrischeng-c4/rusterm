@@ -301,7 +301,9 @@ impl Handover {
                         return Some(if fits { End::Synced } else { End::NotNow });
                     }
                     if fits {
-                        // From here on it can have work, unless it says no.
+                        // From here on it can have work, unless it says no. Without
+                        // an answer it is asked again only after a status that
+                        // still calls it a candidate, never blindly.
                         let idle = std::mem::replace(&mut daemon.idle, false);
                         match ask(dir, "activate", s.daemon_pid) {
                             Some(true) => return Some(End::Synced),

@@ -26,6 +26,8 @@ use crate::terminal::SpawnOptions;
 mod supervisor;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const RPC_TIMEOUT: Duration = Duration::from_millis(500);
+/// The longest wait for one status answer. In the app [`RPC_TIMEOUT`] is shorter.
+const STATUS_LIMIT: Duration = Duration::from_secs(5);
 /// The longest socket path macOS takes: `sun_path` holds 104 bytes with the
 /// NUL at the end.
 const SOCKET_PATH_MAX: usize = 103;
@@ -567,7 +569,18 @@ fn open_fifo_rdwr(path: &Path) -> io::Result<File> {
 fn rpc_roundtrip(runtime_dir: &Path, request: &serde_json::Value) -> io::Result<String> {
     let sock = runtime_dir.join("rpc.sock");
     let line = request.to_string();
-    match rpc_roundtrip_uds(&sock, &line) {
+    // macOS does not always tell a client that the other end is gone, and the
+    // client then waits for all of its limit (#280). A status question changes
+    // nothing and can be asked again, so it never waits long, also in a test
+    // that gives every other answer a long time. A request that changes
+    // something keeps the whole limit and is not sent again for want of an
+    // answer: it can have been done, and a second one can meet a daemon in
+    // another state.
+    let mut wait = limit(RPC_TIMEOUT);
+    if request["op"] == "status" {
+        wait = wait.min(STATUS_LIMIT);
+    }
+    match rpc_roundtrip_uds(&sock, &line, wait) {
         Ok(resp) => Ok(resp),
         Err(err)
             if matches!(
@@ -577,20 +590,24 @@ fn rpc_roundtrip(runtime_dir: &Path, request: &serde_json::Value) -> io::Result<
                     | io::ErrorKind::ConnectionRefused
             ) && runtime_dir.join("rpc.fifo").exists() =>
         {
-            rpc_roundtrip_fifo(runtime_dir, request)
+            rpc_roundtrip_fifo(runtime_dir, request, wait)
         }
         Err(err) => Err(err),
     }
 }
 
-fn rpc_roundtrip_uds(sock: &Path, request_line: &str) -> io::Result<String> {
+fn rpc_roundtrip_uds(sock: &Path, request_line: &str, wait: Duration) -> io::Result<String> {
     let stream = UnixStream::connect(sock)?;
-    let _ = stream.set_read_timeout(Some(limit(RPC_TIMEOUT)));
-    let _ = stream.set_write_timeout(Some(limit(RPC_TIMEOUT)));
+    let _ = stream.set_read_timeout(Some(wait));
+    let _ = stream.set_write_timeout(Some(wait));
     rpc_on_stream(stream, request_line)
 }
 
-fn rpc_roundtrip_fifo(runtime_dir: &Path, request: &serde_json::Value) -> io::Result<String> {
+fn rpc_roundtrip_fifo(
+    runtime_dir: &Path,
+    request: &serde_json::Value,
+    wait: Duration,
+) -> io::Result<String> {
     static FIFO_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = FIFO_SEQ.fetch_add(1, Ordering::Relaxed);
     let reply_name = format!("reply-{}-{seq}.fifo", std::process::id());
@@ -618,7 +635,7 @@ fn rpc_roundtrip_fifo(runtime_dir: &Path, request: &serde_json::Value) -> io::Re
         req_file.write_all(line.as_bytes())?;
     }
 
-    let deadline = Instant::now() + limit(RPC_TIMEOUT);
+    let deadline = Instant::now() + wait;
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 4096];
     let fd = reply_file.as_raw_fd();

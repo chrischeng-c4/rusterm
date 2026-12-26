@@ -19,6 +19,7 @@ file `held-<what>-<x>`, so a test need not guess how fast the stand-in is:
     bad-state       its state is not in order
     mute-<op>       it does what `<op>` asks and never answers
     drop-<op>       it neither does it nor answers
+    lose-<op>       as drop-<op>, for the first such question only
     half-active     its answer to `activate` breaks off, and mute-active follows
     refuse-active   it says no to `activate` and stays a candidate
     other-pid       it gives the number in this file as its own
@@ -114,6 +115,11 @@ with socket.socket(socket.AF_UNIX) as server:
             continue
         request = json.loads(line)
         op = request["op"]
+        if told(f"lose-{op}"):
+            held(f"lose-{op}")
+            (root / f"lose-{op}-{build_id[0]}").unlink()
+            silent.append(client)
+            continue
         if told(f"drop-{op}"):
             held(f"drop-{op}")
             silent.append(client)

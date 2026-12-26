@@ -83,6 +83,8 @@ RushBridge 每 30 秒比對已安裝版本、發行清單與 daemon。Rush 沒�
 
 交接期間沒有人等待它。`rustermd` 只記下「正在交接」，例行檢查看到這個標記就只修 shim，不啟動 daemon。開新分頁、狀態查詢都不受影響。停止 `rustermd` 時最多等目前這一次輪詢，並停止還不可能啟用的新 daemon。這時開的分頁與 daemon 不在時相同：重型指令最多等 6 秒，之後不佔名額直接執行。舊 daemon 若卡在步驟 3 而 socket 還在，重型指令會一直等它；這是 Rush 原有的行為，與以前相同。
 
+交接與遙測對 Rush daemon 的請求，每次讀寫最多等 0.5 秒。這個上限不能拿掉：macOS 不一定會告訴 client 對端已經關閉，daemon 在問題送出的當下結束時，client 可能一直等到逾時（#280）。狀態詢問不改變任何東西，沒有回答就再問一次；測試把其他請求的上限放寬時，狀態詢問最多仍只等 5 秒。`prepare_upgrade`、`shutdown_for_upgrade`、`activate` 不會只因為沒有回答就盲目重送：它可能已經做了，第二次會遇到另一種狀態的 daemon。`activate` 只在之後的狀態仍顯示 candidate 時才再送。
+
 已知限制：
 
 - **更新 App 後，仍在執行的舊 `rustermd` 用舊的規則交接**（各步驟 5 秒，太晚就寫成失敗）。新規則從新版 `rustermd` 第一次啟動起生效，那時沒有 `reason` 的記錄會再試一次。
