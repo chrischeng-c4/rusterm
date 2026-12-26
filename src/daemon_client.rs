@@ -14,7 +14,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -327,8 +327,14 @@ impl RpcConn {
                 concat!(crate::names::daemon!(), " closed RPC connection"),
             ));
         }
-        req.read_answer(line.trim())
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+        let answer = req
+            .read_answer(line.trim())
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        // A greeting, whoever sends it, says who the connection is with.
+        if let DaemonResponse::Hello(info) = &answer {
+            self.pid = Some(info.daemon_pid);
+        }
+        Ok(answer)
     }
 }
 
@@ -343,6 +349,25 @@ impl Drop for Turn<'_> {
 }
 
 impl RpcConn {
+    /// Learns which process is at the other end, if it is not known yet.
+    fn greet(
+        &mut self,
+        ask: impl FnOnce(&mut Self, &DaemonRequest) -> io::Result<DaemonResponse>,
+    ) -> io::Result<()> {
+        if self.pid.is_none() {
+            let hello = DaemonRequest::Hello {
+                client_protocol: DAEMON_PROTOCOL_VERSION,
+            };
+            note_request(&hello);
+            // One that refuses the greeting is not the one that took it when
+            // the window began.
+            if let DaemonResponse::Hello(info) = ask(self, &hello)? {
+                self.pid = Some(info.daemon_pid);
+            }
+        }
+        Ok(())
+    }
+
     /// How long each read and each write may take. Both halves are one socket,
     /// so this is for both. macOS refuses it with "Invalid argument" when the
     /// other end is gone.
@@ -436,9 +461,23 @@ fn note_request(request: &DaemonRequest) {
     }
 }
 
+/// What a request wants of an idle connection of [`DaemonClient::take_idle`].
+#[derive(Clone, Copy)]
+enum Want {
+    /// It is of a tab: who answers must be known.
+    Tab,
+    Greeting,
+    /// It greets by itself, and leaves a greeted connection for the tabs.
+    Told,
+    Other,
+}
+
 /// Thread-safe client connected to a `rustermd` PTY daemon over UDS.
 pub struct DaemonClient {
     socket_path: PathBuf,
+    /// The process id of the `rustermd` that alone gets the requests of a tab,
+    /// or 0 for any. See [`Self::only`].
+    only: AtomicU32,
     /// Connections that no request uses now. Each request has one for itself,
     /// so no thread waits for the answer to another.
     idle: Mutex<Vec<RpcConn>>,
@@ -456,6 +495,7 @@ impl DaemonClient {
         let conn = RpcConn::connect(&socket_path)?;
         let client = Self {
             socket_path,
+            only: AtomicU32::new(0),
             patient: Default::default(),
             idle: Mutex::new(vec![conn]),
             unsupported_noted: AtomicBool::new(false),
@@ -479,6 +519,7 @@ impl DaemonClient {
         let conn = RpcConn::connect(&socket_path)?;
         Ok(Self {
             socket_path,
+            only: AtomicU32::new(0),
             patient: Default::default(),
             idle: Mutex::new(vec![conn]),
             unsupported_noted: AtomicBool::new(false),
@@ -547,9 +588,43 @@ impl DaemonClient {
         &self.socket_path
     }
 
+    /// From now on a request of a tab ([`DaemonRequest::of_a_tab`]) goes only
+    /// to the `rustermd` that is the process `pid`. A window says this of the
+    /// one whose tabs it has (#378).
+    pub(crate) fn only(&self, pid: u32) {
+        self.only.store(pid, Ordering::Release);
+    }
+
+    /// Whether `pid` may have the tabs that the requests of this client name.
+    fn has_the_tabs(&self, pid: u32) -> bool {
+        let only = self.only.load(Ordering::Acquire);
+        only == 0 || only == pid
+    }
+
+    /// Fails when `req` is of a tab and `conn` goes to another `rustermd` than
+    /// [`Self::only`] says. Nothing of `req` is sent then. A connection stays
+    /// with its process, so `ask` greets only on one that was not asked yet.
+    fn check(
+        &self,
+        conn: &mut RpcConn,
+        req: &DaemonRequest,
+        ask: impl FnOnce(&mut RpcConn, &DaemonRequest) -> io::Result<DaemonResponse>,
+    ) -> io::Result<()> {
+        if self.only.load(Ordering::Acquire) == 0 || !req.of_a_tab() {
+            return Ok(());
+        }
+        conn.greet(ask)?;
+        if conn.pid.is_some_and(|pid| self.has_the_tabs(pid)) {
+            Ok(())
+        } else {
+            // As when the one with the tabs is gone, which it is.
+            Err(io::ErrorKind::NotConnected.into())
+        }
+    }
+
     fn request(&self, req: DaemonRequest) -> io::Result<DaemonResponse> {
         note_request(&req);
-        let idle = self.idle().pop();
+        let idle = self.take_idle(Self::want(&req));
         let first = match idle {
             Some(conn) => self.call_on(conn, &req),
             None => RpcConn::connect(&self.socket_path).and_then(|conn| self.call_on(conn, &req)),
@@ -558,8 +633,12 @@ impl DaemonClient {
             Ok(resp) => return Ok(resp),
             Err(err) => err,
         };
-        // The others are as old as the one that failed.
-        self.idle().clear();
+        // The others are as old as the one that failed. A greeting that only
+        // took too long says nothing of them; one that found the other end
+        // gone does.
+        if !matches!(req, DaemonRequest::Hello { .. }) || closed(&first_err) {
+            self.idle().clear();
+        }
         // Retry once on transient broken-pipe / reconnect, except for what
         // may have arrived the first time: Shutdown, a line for the shell
         // and a pipeline action. A greeting is not repeated either:
@@ -579,6 +658,36 @@ impl DaemonClient {
         }
     }
 
+    /// An idle connection. One that was greeted is for a request that needs
+    /// to know who answers, so that it waits for no greeting. The others take
+    /// one that was not, or a greeted one while another of these stays. A
+    /// greeting takes none that was greeted: those stay for the tabs. The one
+    /// it takes may be as old as they are; when `rustermd` is gone it finds
+    /// the end, and [`Self::request`] drops them all.
+    fn take_idle(&self, want: Want) -> Option<RpcConn> {
+        let mut idle = self.idle();
+        if self.only.load(Ordering::Acquire) == 0 {
+            return idle.pop();
+        }
+        let spare = idle.iter().filter(|conn| conn.pid.is_some()).count() > 1;
+        let of = |greeted| idle.iter().rposition(|conn| conn.pid.is_some() == greeted);
+        let at = match want {
+            Want::Tab => of(true).or_else(|| of(false)),
+            Want::Greeting => of(false),
+            Want::Told => of(spare),
+            Want::Other => of(false).or_else(|| of(true).filter(|_| spare)),
+        };
+        at.map(|at| idle.remove(at))
+    }
+
+    fn want(req: &DaemonRequest) -> Want {
+        match req {
+            DaemonRequest::Hello { .. } => Want::Greeting,
+            req if req.of_a_tab() => Want::Tab,
+            _ => Want::Other,
+        }
+    }
+
     fn idle(&self) -> std::sync::MutexGuard<'_, Vec<RpcConn>> {
         self.idle.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -586,6 +695,7 @@ impl DaemonClient {
     /// Asks on `conn` and keeps it for the next request. One that failed is
     /// closed: a late answer on it could be taken for the next one.
     fn call_on(&self, mut conn: RpcConn, req: &DaemonRequest) -> io::Result<DaemonResponse> {
+        self.check(&mut conn, req, RpcConn::call)?;
         let resp = conn.call(req)?;
         self.keep(conn);
         Ok(resp)
@@ -593,6 +703,12 @@ impl DaemonClient {
 
     fn keep(&self, conn: RpcConn) {
         let mut idle = self.idle();
+        // Room for one that was greeted: the others cost no greeting to make.
+        if idle.len() >= IDLE_CONNECTIONS && conn.pid.is_some() {
+            if let Some(at) = idle.iter().position(|idle| idle.pid.is_none()) {
+                idle.remove(at);
+            }
+        }
         if idle.len() < IDLE_CONNECTIONS {
             idle.push(conn);
         }
@@ -684,18 +800,8 @@ impl DaemonClient {
     pub(crate) fn tell_only(&self, pid: u32, value: &DaemonRequest) -> io::Result<()> {
         let ask = || {
             let _turn = self.turn(&mut |_| false)?;
-            let mut conn = self.patient_conn()?;
-            if conn.pid.is_none() {
-                let hello = DaemonRequest::Hello {
-                    client_protocol: DAEMON_PROTOCOL_VERSION,
-                };
-                note_request(&hello);
-                // One that refuses the greeting is not the one that took it
-                // when the window began.
-                if let DaemonResponse::Hello(info) = conn.call_patiently(&hello, &mut |_| false)? {
-                    conn.pid = Some(info.daemon_pid);
-                }
-            }
+            let mut conn = self.patient_conn(Want::Told)?;
+            conn.greet(|conn, hello| conn.call_patiently(hello, &mut |_| false))?;
             if conn.pid != Some(pid) {
                 return Ok(());
             }
@@ -761,7 +867,8 @@ impl DaemonClient {
             self.idle().clear();
             // A connection that ended has ended at the other side too, so a
             // shell that rustermd was asked for is in the list by now.
-            let Ok(status) = self.status_within(LIST) else {
+            let status = self.status_within(LIST).ok();
+            let Some(status) = status.filter(|status| self.has_the_tabs(status.daemon_pid)) else {
                 return Err(error);
             };
             let of_tab = |s: &SessionInfo| s.tab_id.as_deref() == Some(&*tab) && s.exit.is_none();
@@ -797,7 +904,10 @@ impl DaemonClient {
     ) -> io::Result<DaemonResponse> {
         note_request(req);
         let _turn = self.turn(stop)?;
-        let mut conn = self.patient_conn()?;
+        let mut conn = self.patient_conn(Self::want(req))?;
+        self.check(&mut conn, req, |conn, hello| {
+            conn.call_patiently(hello, &mut |_| stop(false))
+        })?;
         let resp = conn.call_patiently(req, stop)?;
         self.keep_patient(conn);
         match resp {
@@ -815,9 +925,9 @@ impl DaemonClient {
 
     /// A connection for [`RpcConn::call_patiently`]. An idle one whose other
     /// end is gone is dropped: nothing was sent on it.
-    fn patient_conn(&self) -> io::Result<RpcConn> {
+    fn patient_conn(&self, want: Want) -> io::Result<RpcConn> {
         loop {
-            let idle = self.idle().pop();
+            let idle = self.take_idle(want);
             let Some(conn) = idle else {
                 break;
             };
@@ -838,7 +948,13 @@ impl DaemonClient {
         let mut conn = RpcConn::connect(&self.socket_path)?;
         conn.set_limit(limit)?;
         match conn.call(&DaemonRequest::Status)? {
-            DaemonResponse::Status(status) => Ok(status),
+            DaemonResponse::Status(status) => {
+                // It says who answered it, so the connection is as good as one
+                // that was greeted, and a start has two of them.
+                conn.pid = Some(status.daemon_pid);
+                self.keep_patient(conn);
+                Ok(status)
+            }
             _ => Err(io::ErrorKind::InvalidData.into()),
         }
     }
@@ -976,7 +1092,9 @@ impl DaemonClient {
             id,
             query: query.to_owned(),
         };
-        match RpcConn::connect(&self.socket_path)?.call(&request)? {
+        let mut conn = RpcConn::connect(&self.socket_path)?;
+        self.check(&mut conn, &request, RpcConn::call)?;
+        match conn.call(&request)? {
             DaemonResponse::Matches { matches } => Ok(matches),
             DaemonResponse::Error { message } if message.starts_with("invalid request") => {
                 self.note_unsupported();
@@ -1035,9 +1153,7 @@ impl DaemonClient {
 
     /// Writes to the log once for each connection. True when it wrote.
     fn note_search_failure(&self, error: &io::Error) -> bool {
-        let first = !self
-            .search_failure_noted
-            .swap(true, std::sync::atomic::Ordering::Relaxed);
+        let first = !self.search_failure_noted.swap(true, Ordering::Relaxed);
         if first {
             eprintln!("{CLI}: a search in {DAEMON} failed: {error}");
         }
@@ -1046,9 +1162,7 @@ impl DaemonClient {
 
     /// Writes to the log once for each connection. True when it wrote.
     fn note_unsupported(&self) -> bool {
-        let first = !self
-            .unsupported_noted
-            .swap(true, std::sync::atomic::Ordering::Relaxed);
+        let first = !self.unsupported_noted.swap(true, Ordering::Relaxed);
         if first {
             eprintln!("{CLI}: this {DAEMON} cannot search or clear the scrollback");
         }
@@ -1769,6 +1883,80 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// The connections that are idle when a `rustermd` goes are as gone as the
+    /// one that a greeting finds so. One greeting notices it, not one for each.
+    #[test]
+    fn a_greeting_that_finds_the_end_drops_all_idle_connections() {
+        use std::io::{BufRead, Write};
+
+        let path = PathBuf::from(format!("/tmp/rt-gone-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+        let accepted = Arc::new(Mutex::new(Vec::<UnixStream>::new()));
+        let all = Arc::clone(&accepted);
+        // Answers each greeting.
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                all.lock().unwrap().push(stream.try_clone().expect("clone"));
+                std::thread::spawn(move || {
+                    let mut writer = stream.try_clone().expect("clone");
+                    let mut line = String::new();
+                    let mut requests = BufReader::new(stream);
+                    while requests.read_line(&mut line).is_ok_and(|count| count > 0) {
+                        let hello = DaemonResponse::Hello(HelloInfo {
+                            protocol_version: DAEMON_PROTOCOL_VERSION,
+                            daemon_pid: 7,
+                            session_count: 0,
+                            uptime_secs: 0,
+                        });
+                        let mut answer = serde_json::to_vec(&hello).expect("json");
+                        answer.push(b'\n');
+                        if writer.write_all(&answer).is_err() {
+                            break;
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+        let client = DaemonClient::connect(&path).expect("connect");
+        client.only(7);
+        for _ in 0..3 {
+            let conn = RpcConn::connect(&path).expect("another");
+            client.idle().push(conn);
+        }
+        // All of them end, as with a `rustermd` that is gone.
+        while accepted.lock().unwrap().len() < 4 {
+            std::thread::yield_now();
+        }
+        for stream in accepted.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+
+        let greetings = (1..=5)
+            .find(|_| client.hello(DAEMON_PROTOCOL_VERSION).is_ok())
+            .expect("an answer");
+        assert_eq!(greetings, 2);
+        let _ = fs::remove_file(path);
+    }
+
+    /// A bound window keeps greeted connections for the requests of its tabs,
+    /// and its other requests use them too instead of a new one each (#378).
+    #[test]
+    fn a_read_reuses_a_greeted_connection() {
+        let path = PathBuf::from(format!("/tmp/rt-pool-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let server = crate::daemon::DaemonServer::start(&path).expect("daemon");
+        let client = DaemonClient::connect(&path).expect("connect");
+        client.only(std::process::id());
+        client.hello(DAEMON_PROTOCOL_VERSION).expect("a second one");
+        assert_eq!(client.idle().len(), 2);
+        client.status().expect("status");
+        assert_eq!(client.idle().len(), 2);
+        server.shutdown();
+        let _ = fs::remove_file(path);
+    }
 
     #[test]
     fn client_handles_unexpected_responses_reconnect_and_transport_fallbacks() {

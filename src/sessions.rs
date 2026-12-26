@@ -284,6 +284,9 @@ pub(crate) struct Sessions {
     control_server: Option<ControlServer>,
     /// Optional connection to a `rustermd` background PTY daemon.
     daemon: Option<DaemonRuntime>,
+    /// Why there is none although a `rustermd` was given: a thread for its
+    /// tabs could not be started.
+    no_threads: Option<std::io::Error>,
     /// Pending inline Auto-Ask notices pushed by `rustermd` awaiting GUI pickup.
     auto_nudge_notices: Arc<Mutex<BTreeMap<SessionId, AutoNudgeNotice>>>,
     /// Finds the Claude session of the daemon-backed tabs.
@@ -529,7 +532,10 @@ impl Sessions {
         // when the window is not woken for them.
         let looking = Arc::<OnceLock<Weak<ScanLoop>>>::default();
         let looked = Arc::clone(&looking);
+        let mut no_threads = None;
         let daemon = daemon_client.and_then(|(client, daemon_pid)| {
+            // Another one at the same socket has other tabs with these numbers.
+            client.only(daemon_pid);
             let read_woken = woken.clone();
             let look = move || {
                 if let Some(scan) = looked.get().and_then(Weak::upgrade) {
@@ -539,6 +545,7 @@ impl Sessions {
             let readers = Readers::start(&client, look, move |id| {
                 let _ = read_woken.send(id);
             })
+            .map_err(|error| no_threads = Some(error))
             .ok()?;
             let sub_readers = Arc::clone(&readers);
             let sub_woken = woken.clone();
@@ -572,6 +579,7 @@ impl Sessions {
                 }
                 DaemonPush::Shutdown => {}
             })
+            .map_err(|error| no_threads = Some(error))
             .ok()?;
             let (layout_client, nudge_client) = (Arc::clone(&client), Arc::clone(&client));
             Some(DaemonRuntime {
@@ -594,8 +602,11 @@ impl Sessions {
         });
         let claude_scan = daemon.as_ref().and_then(|runtime| {
             let client = Arc::clone(&runtime.client);
-            let shells: Shells =
-                Arc::new(move || client.status().ok().map(|status| shells_of(&status)));
+            let pid = runtime.daemon_pid;
+            let shells: Shells = Arc::new(move || {
+                let status = client.status().ok().filter(|s| s.daemon_pid == pid);
+                status.map(|status| shells_of(&status))
+            });
             let woken = woken.clone();
             ScanLoop::start(shells, move |id| {
                 let _ = woken.send(id);
@@ -642,6 +653,7 @@ impl Sessions {
             font_size: Cell::new(look::FONT_SIZE),
             control_server: None,
             daemon,
+            no_threads,
             auto_nudge_notices,
             claude_scan,
             claude_unread: RefCell::default(),
@@ -672,6 +684,12 @@ impl Sessions {
         self.rush_dirs
             .as_ref()
             .map_or_else(|| PathBuf::from("/dev/null"), |dirs| dirs.daemon.clone())
+    }
+
+    /// Set when the `rustermd` that was given is not connected. A window with
+    /// these tabs must not start shells of its own then (#355).
+    pub(crate) fn no_threads(&self) -> Option<&std::io::Error> {
+        self.no_threads.as_ref()
     }
 
     pub fn is_daemon_connected(&self) -> bool {
@@ -1212,22 +1230,19 @@ impl Sessions {
 
     /// Closes a shell that arrived for no tab, unless somebody typed into it.
     /// After a lost answer, two starts of one tab can find the same shell.
-    pub(crate) fn close_unused(&self, id: SessionId) {
+    pub(crate) fn close_unused(&self, id: SessionId) -> Option<std::thread::JoinHandle<()>> {
         if self.tabs.borrow().contains_key(&id) || self.parked.borrow().contains_key(&id) {
-            return;
+            return None;
         }
-        let Some(daemon) = &self.daemon else {
-            return;
-        };
-        let client = Arc::clone(&daemon.client);
-        std::thread::spawn(move || {
+        let client = Arc::clone(&self.daemon.as_ref()?.client);
+        Some(std::thread::spawn(move || {
             if client
                 .program_status(id)
                 .is_ok_and(|now| now.user_input_seq == 0)
             {
                 let _ = client.close_session(id);
             }
-        });
+        }))
     }
 
     /// The tab for the answer to an [`Asker`]. An error is shown in the tab.
@@ -1903,6 +1918,10 @@ impl Sessions {
             })
     }
 }
+
+#[cfg(test)]
+#[path = "other_rustermd_tests.rs"]
+mod other_rustermd;
 
 #[cfg(test)]
 mod tests {

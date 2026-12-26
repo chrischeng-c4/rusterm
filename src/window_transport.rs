@@ -440,22 +440,18 @@ impl Listener {
         let shared = Arc::<Listening>::default();
         let (listening, client) = (Arc::clone(&shared), Arc::clone(client));
         let readers = Arc::clone(&readers.shared);
-        thread::Builder::new()
-            .name("rustermd-sub".into())
-            .spawn(move || {
-                while let Some(mut subscription) =
-                    listening.subscribe(&client, &readers, pid, limit)
-                {
-                    let since = Instant::now();
-                    if subscription.hear(&on_push) {
-                        readers.ended.store(true, Ordering::Release);
-                        return;
-                    }
-                    // One that ends at once each time must not keep this
-                    // thread busy.
-                    listening.pause(LATER.saturating_sub(since.elapsed()));
+        crate::threads::start(concat!(crate::names::daemon!(), "-sub"), move || {
+            while let Some(mut subscription) = listening.subscribe(&client, &readers, pid, limit) {
+                let since = Instant::now();
+                if subscription.hear(&on_push) {
+                    readers.ended.store(true, Ordering::Release);
+                    return;
                 }
-            })?;
+                // One that ends at once each time must not keep this
+                // thread busy.
+                listening.pause(LATER.saturating_sub(since.elapsed()));
+            }
+        })?;
         Ok(Self(shared))
     }
 }
@@ -582,9 +578,8 @@ impl Readers {
             let screens = number > 0;
             let (shared, client) = (Arc::clone(&readers.shared), Arc::clone(client));
             let tell = Arc::clone(&tell);
-            thread::Builder::new()
-                .name(if screens { "tab-screens" } else { "tab-states" }.into())
-                .spawn(move || read(&shared, &client, screens, &tell))?;
+            let name = if screens { "tab-screens" } else { "tab-states" };
+            crate::threads::start(name, move || read(&shared, &client, screens, &tell))?;
         }
         Ok(readers)
     }

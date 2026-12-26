@@ -133,6 +133,8 @@ The window asks for the status before it has tabs, with the list of the running 
 
 The process id of the subscription comes from this answer too, so the window never takes the news of another `rustermd` for those of its own tabs.
 
+**`rustermd` registers the subscriber, then says "ok"** (#348). A change that comes while the "ok" is on its way is kept and pushed right after it. The other order told it to nobody. A subscriber whose "ok" cannot be written is taken out again. So is one whose window has gone: a thread reads the connection, on which a window sends nothing more, and ends with it, so nothing is polled and a window that sleeps with the Mac stays. The lines on the wire are the same, so a window and a `rustermd` of different versions work together.
+
 **Limit:** a stop that begins after the status, while the window is being set up, is seen too late. Its tabs then say "Try again", and that works only after Rusterm was opened again.
 
 **How long the tabs can take.** Normally these questions take a few milliseconds. In the worst case, when each answer comes just within its limit:
@@ -180,6 +182,8 @@ The questions of the start (is a stop under way, the greeting, the status, the e
 - Tab and Enter work on the button of the page. Every other key, and typed text, is dropped. Nobody can see yet which tab would get it, so none of it is kept for a tab. What is pressed once the answers are there, while the tabs are being made, goes to the window with the tabs, as at each start.
 
 **A question that ends with a panic** counts as a `rustermd` that does not answer: nothing is started, and the page offers "Try again". When no thread can be started, the window asks by itself, as it did before.
+
+**A window that cannot start a thread for its tabs** (the readers or the subscription, #355) shows the same page as for a `rustermd` that does not answer, with the error of the system below: it starts no shell beside the ones that run, stores no layout and leaves the file of saved tabs. The log has the cause. The text of the page says "does not answer", which is not exactly it; a text of its own would need a design.
 
 **No late moment.** The wait gives no line in [the record of slow moments](slow-record.md). The thread of the window is free, the window says itself what it waits for, and the reason for a page that follows goes to stderr. The record begins with the window that has the tabs, so the turn in which the page gives way to it is not measured, as the start was not before.
 
@@ -486,6 +490,14 @@ The switches also name the tabs that were closed with ⌘W and whose shell still
 
 `rustermd` has the layout only in memory. A stop of `rustermd` therefore waits for no layout: the tabs come back from `workspaces.json`, which has a writer of its own.
 
+### Only the `rustermd` with the tabs gets a request of a tab (#378)
+
+The same holds for every request that changes a tab which it names by its number, and for the start of a shell, which gets a number: keys, pastes and messages, sizes and scrolling, the end of a tab. It holds for the text that a user or an agent takes too: copy, `tab read` and a search. The connection that the window has for its tabs sends such a request only on a connection whose greeting names the process of the window, so nothing can reach the other one, also before the window has noticed that it is another one. To the window it is as with a `rustermd` that is gone: what waits to be typed is dropped, a read of text finds nothing, a new tab says that its shell did not start, and the log has a line. A tab that is closed leaves the window; its program ended with the `rustermd` that ran it.
+
+The reads of screen and state that keep the window current are not checked: before the window has noticed the change, it can show the screen of the tab of the other one. The status that names the shells for the Claude conversations is used only when it comes from that process. A window at its start ends the [closed tabs](restart-window.md#closed-tabs-stay-closed-291) only of the process that named them. The protocol is the same, so this works with a `rustermd` of an earlier version.
+
+A request that names no tab is not checked: `shutdown` ("Stop all") goes to whichever `rustermd` listens. The `rusterm` command and the MCP tools ask the window for a tab, not `rustermd`.
+
 ## Frames without a visible change (#234)
 
 A value that reaches the window costs a rebuild of the view and a frame, also when it changes nothing: Surface asks for the frame when the wake arrives, before a receiver has run. A frame can make the window's thread wait for the display, up to 33 ms at 30 Hz. So what changes nothing must not be sent to the window, and this is decided on the thread that has the answer, not on the window's thread.
@@ -571,7 +583,7 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - The connection ends before, during and after a write: each byte arrives once.
 - A tab is closed while a write waits: the rest is not written, and nothing hangs. The same for a tab that is closed with ⌘W and opened again.
 - A write of which nobody knows whether it arrived: what waits behind it is not typed.
-- The layout is held: a change of tab does not wait, and the last layout arrives, also at a quit, and also when it changes after the quit has waited. Both waits together take one second. A layout that did not arrive is sent again. Another `rustermd` at the same socket keeps its own layout and Auto-Ask switches, also when the window has not noticed it yet (`tests/window_waits.rs`), and the switches of the telemetry panel (`tests/small_waits.rs`). The end of the waits is checked with a clock of the test (`src/layouts.rs`).
+- The layout is held: a change of tab does not wait, and the last layout arrives, also at a quit, and also when it changes after the quit has waited. Both waits together take one second. A layout that did not arrive is sent again. Another `rustermd` at the same socket keeps its own layout and Auto-Ask switches, also when the window has not noticed it yet (`tests/window_waits.rs`), and the switches of the telemetry panel (`tests/small_waits.rs`). It gets no request of a tab either (`src/other_rustermd_tests.rs`, `tests/window_waits.rs`). The end of the waits is checked with a clock of the test (`src/layouts.rs`).
 - The wheel and the pointer on the old screen of a program that ended type nothing.
 - Output and a new size together: the last screen has the new size and the last output.
 - The resume guard does not type when a key came first, from this window or from another client.
@@ -586,6 +598,7 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - Nobody sees the window: a tab that prints all the time gets about one screen in a second, its state arrives at once, and the newest screen is there right after the window is seen again (`src/window_transport.rs`, `tests/seen.rs`).
 - A stand-in that takes a subscription and never answers, that answers in pieces, late, or together with the first news, and that ends each subscription (`src/subscription_tests.rs`). A window whose subscription is not answered shows its tabs, and later what they printed meanwhile (`tests/subscription_late.rs`).
 - A `rustermd` that greets the window and then does not answer, or is stopped: nothing is started, no layout is stored, and the next start has the tabs (`tests/start_silent.rs`).
+- A window whose thread for the readers or the subscription cannot be started: the same, and the threads that did start end (`src/start_threads_tests.rs`).
 - `rustermd` does not look for connections while nobody connects, never looks in vain, waits after an error that stays, and a stop ends the loop without the socket file and leaves another `rustermd` at that path alone (`src/daemon_accept_tests.rs`, `tests/daemon_stop.rs`).
 - The first layout is held: the first picture and the text of the shown tab come at once, a new tab starts, and the layout arrives later, also after a connection that ended and at a quit right after the first picture. The window thread asks nothing after the status (`tests/start_held_layout.rs`).
 - The greeting and the status are held, one after the other: the first picture is there within 1 s, it has no text at first and then the page of the wait, and a late answer brings the tabs without a click. No key of the wait reaches a tab, ⌘, opens the settings once, closing works at once, and the thread of the window asks nothing at all. Closed tabs that end late show the page too, and hold nothing (`tests/start_picture.rs`). A restart whose window is closed before it had its tabs has failed (`tests/start_restart.rs`).

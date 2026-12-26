@@ -507,6 +507,28 @@ fn another_rustermd_gets_no_auto_ask_switch_before_the_window_has_noticed_it() {
     assert_eq!(turn_auto_ask_on(app), 0);
 }
 
+/// The time before the window hears of it, for the end of a tab: by
+/// `tab close --force`, and by the quit after `tab close` (#378).
+#[test]
+fn another_rustermd_gets_no_close_before_the_window_has_noticed_it() {
+    for force in [true, false] {
+        let mut app = App::open(if force { "close-force" } else { "close-quit" });
+        app.second_tab();
+        wait_for_the_subscription(&mut app);
+        app.daemon.replace();
+        app.call(
+            "tab.close",
+            serde_json::json!({"session_id": 1, "force": force}),
+        );
+        quit(&mut app);
+        drop(app.harness);
+        assert_eq!(app.daemon.asked("close_session", None), 0, "force: {force}");
+        let status = app.direct.status().expect("status");
+        let ids: Vec<u64> = status.sessions.iter().map(|tab| tab.id).collect();
+        assert_eq!(ids, [0, 1], "force: {force}");
+    }
+}
+
 #[test]
 fn a_quit_sends_the_end_of_a_closed_tab() {
     let mut app = App::open("quit-closed");

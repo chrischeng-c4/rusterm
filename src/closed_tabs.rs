@@ -98,6 +98,9 @@ pub(crate) fn end(client: &Arc<DaemonClient>, status: &mut DaemonStatus, file: O
     if ids.is_empty() {
         return;
     }
+    // The one that named them. Another one that answers by now has other tabs
+    // with these numbers.
+    client.only(status.daemon_pid);
     let ended = end_in_time(client, ids);
     status.sessions.retain(|s| !ended.contains(&s.id));
 }

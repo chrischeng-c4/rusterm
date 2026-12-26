@@ -371,7 +371,13 @@ impl Shared {
                     if waiting.closed {
                         drop(waiting);
                         if self.stop.load(Ordering::Acquire) {
-                            let _ = self.client.close_session(self.id);
+                            if let Err(error) = self.client.close_session(self.id) {
+                                eprintln!(
+                                    "{CLI}: the tab {} was not closed in {}: {error}",
+                                    self.id,
+                                    crate::names::daemon!()
+                                );
+                            }
                             lock(&self.waiting).running = false;
                             self.changed.notify_all();
                         }

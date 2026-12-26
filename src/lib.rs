@@ -140,6 +140,7 @@ mod tab_id;
 mod tab_input;
 mod telemetry_view;
 pub mod terminal;
+mod threads;
 pub mod transport;
 mod tty;
 mod typed_ahead;
@@ -3382,6 +3383,32 @@ fn window(
         let (answered, answers) = cx.channel::<Answer>();
         let (telemetry_tx, telemetry_rx) = cx.channel::<TelemetrySnapshot>();
         let (sys_tx, sys_rx) = cx.channel::<SystemMetrics>();
+        // Before all else: without its threads this window shows no tabs.
+        let sessions = Sessions::new_with_daemon(
+            launch,
+            clipboard.clone(),
+            woken,
+            answered,
+            telemetry_tx,
+            sys_tx,
+            Arc::new(before_read),
+            found
+                .as_ref()
+                .map(|(client, status)| (Arc::clone(client), status.daemon_pid)),
+        );
+        if let Some(error) = sessions.no_threads() {
+            eprintln!("{CLI}: cannot start a thread for the tabs of {DAEMON}: {error}");
+            // Not `silence`, which reads this kind of error as a time limit.
+            let page = daemon_upgrade::unreachable_page(
+                cx,
+                daemon_upgrade::Unreachable::Silent,
+                error.to_string(),
+                || {
+                    daemon_upgrade::relaunch();
+                },
+            );
+            return Box::new(page) as Box<dyn Fn() -> view::V>;
+        }
         let (restart_tx, restart_rx) = cx.channel::<restart_window::Done>();
         let (update_tx, update_rx) = cx.channel::<Option<(String, bool)>>();
         let (checked_tx, checked_rx) = cx.channel::<(u64, claude_scan::ScanOutcome)>();
@@ -3417,22 +3444,11 @@ fn window(
             slow_record::watch(record);
         }
         let sessions = Rc::new(
-            Sessions::new_with_daemon(
-                launch,
-                clipboard,
-                woken,
-                answered,
-                telemetry_tx,
-                sys_tx,
-                Arc::new(before_read),
-                found
-                    .as_ref()
-                    .map(|(client, status)| (Arc::clone(client), status.daemon_pid)),
-            )
-            .with_folder_picker(pick_folder)
-            .with_control_server(control_server)
-            .with_record(record.as_ref())
-            .with_undo_grace(undo_grace),
+            sessions
+                .with_folder_picker(pick_folder)
+                .with_control_server(control_server)
+                .with_record(record.as_ref())
+                .with_undo_grace(undo_grace),
         );
         // Read once, before the tabs are there. It is a small file.
         let has_file = file.is_some();
@@ -3885,7 +3901,7 @@ fn window(
         });
         let fitted = Rc::clone(&sessions);
         cx.cell_grid_fit_changed(move |node, fit| fitted.fit(node, fit));
-        view_of(cx, (state, set_state), Some(sessions), first)
+        Box::new(view_of(cx, (state, set_state), Some(sessions), first))
     })
 }
 
@@ -8277,6 +8293,10 @@ fn rpc_tab_send(
         Ok(sent)
     })))
 }
+
+#[cfg(test)]
+#[path = "start_threads_tests.rs"]
+mod start_threads_tests;
 
 #[cfg(test)]
 mod tests {

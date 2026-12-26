@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use surface::{Align, Color, Insets, Length, Node, Role, Style};
 use surface_app::{CursorStyle, ModalDismissal, Queue, Shortcut, View};
 use surface_material::MaterialSymbol;
-use weave_desktop::{action, Action, WeaveApp};
+use weave_desktop::{action, Action, Setup, WeaveApp};
 use weave_reactive::{signal, ReadSignal, WriteSignal};
 
 use crate::daemon_client::{
@@ -1006,71 +1006,79 @@ pub(crate) fn unreachable(
     error: String,
     relaunch: impl Fn() + 'static,
 ) -> WeaveApp {
-    WeaveApp::new(wake, move |cx| {
-        cx.title(why.title());
-        let close: Close = Rc::default();
-        let attached = Rc::clone(&close);
-        cx.attach_queue(move |queue: Queue<Action>| {
-            *attached.borrow_mut() = Some(Box::new(move || queue.close()));
-        });
-        let close_window = {
-            let close = Rc::clone(&close);
-            action(move || {
-                if let Some(close) = &*close.borrow() {
-                    close();
-                }
-            })
-        };
-        let again = action(move || {
-            relaunch();
+    WeaveApp::new(wake, move |cx| unreachable_page(cx, why, error, relaunch))
+}
+
+/// [`unreachable`], in a window that is already being set up.
+pub(crate) fn unreachable_page(
+    cx: &mut Setup,
+    why: Unreachable,
+    error: String,
+    relaunch: impl Fn() + 'static,
+) -> impl Fn() -> View<Action> {
+    cx.title(why.title());
+    let close: Close = Rc::default();
+    let attached = Rc::clone(&close);
+    cx.attach_queue(move |queue: Queue<Action>| {
+        *attached.borrow_mut() = Some(Box::new(move || queue.close()));
+    });
+    let close_window = {
+        let close = Rc::clone(&close);
+        action(move || {
             if let Some(close) = &*close.borrow() {
                 close();
             }
-        });
-        move || {
-            let body = [
-                medium(why.heading(), 22., ON_SURFACE),
-                text(why.explanation()[0], 14., ON_SURFACE_VARIANT),
-                text(why.explanation()[1], 14., ON_SURFACE_VARIANT),
-                text(&error, 13., ERROR),
-                inline(
-                    10.,
-                    std::iter::once(pill(
-                        "unreachable-close",
-                        "Close window",
-                        SECONDARY_CONTAINER,
-                        ON_SECONDARY_CONTAINER,
-                        close_window.clone(),
-                    ))
-                    // Opening again would skip the wait for the old window.
-                    .chain((!matches!(why, Unreachable::RestartFailed)).then(|| {
-                        pill(
-                            "unreachable-again",
-                            "Try again",
-                            PRIMARY,
-                            SURFACE_LOWEST,
-                            again.clone(),
-                        )
-                    })),
-                ),
-            ];
-            View::new(
-                Node::new(Role::Window, crate::names::APP)
-                    .id("window")
-                    .styled(
-                        Style::column()
-                            .background(SURFACE)
-                            .align(Align::Center)
-                            .justify(Align::Center),
-                    ),
-            )
-            .children([group(
-                "",
-                Style::column().width(Length::Px(WIDTH)).gap(14.),
-                body,
-            )])
+        })
+    };
+    let again = action(move || {
+        relaunch();
+        if let Some(close) = &*close.borrow() {
+            close();
         }
-    })
+    });
+    move || {
+        let body = [
+            medium(why.heading(), 22., ON_SURFACE),
+            text(why.explanation()[0], 14., ON_SURFACE_VARIANT),
+            text(why.explanation()[1], 14., ON_SURFACE_VARIANT),
+            text(&error, 13., ERROR),
+            inline(
+                10.,
+                std::iter::once(pill(
+                    "unreachable-close",
+                    "Close window",
+                    SECONDARY_CONTAINER,
+                    ON_SECONDARY_CONTAINER,
+                    close_window.clone(),
+                ))
+                // Opening again would skip the wait for the old window.
+                .chain((!matches!(why, Unreachable::RestartFailed)).then(|| {
+                    pill(
+                        "unreachable-again",
+                        "Try again",
+                        PRIMARY,
+                        SURFACE_LOWEST,
+                        again.clone(),
+                    )
+                })),
+            ),
+        ];
+        View::new(
+            Node::new(Role::Window, crate::names::APP)
+                .id("window")
+                .styled(
+                    Style::column()
+                        .background(SURFACE)
+                        .align(Align::Center)
+                        .justify(Align::Center),
+                ),
+        )
+        .children([group(
+            "",
+            Style::column().width(Length::Px(WIDTH)).gap(14.),
+            body,
+        )])
+    }
 }
 
 #[cfg(test)]

@@ -15,7 +15,8 @@ use crate::names::{CLI, DAEMON};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -393,6 +394,32 @@ struct ScreenAnswer<'a> {
 }
 
 impl DaemonRequest {
+    /// Whether it must not reach another `rustermd`, which uses the same numbers
+    /// for other tabs: it changes a tab that it names by its number, starts one
+    /// that gets a number, or takes text of one for a user or an agent. The
+    /// reads of screen and state that keep a window current are not among
+    /// these: they would ask who answers on each new connection.
+    pub(crate) fn of_a_tab(&self) -> bool {
+        matches!(
+            self,
+            Self::SpawnSession { .. }
+                | Self::WriteUser { .. }
+                | Self::SendControlInput { .. }
+                | Self::Resize { .. }
+                | Self::Scroll { .. }
+                | Self::ScrollToBottom { .. }
+                | Self::TailLines { .. }
+                | Self::TextBetween { .. }
+                | Self::Search { .. }
+                | Self::ScrollToMatch { .. }
+                | Self::ClearScrollback { .. }
+                | Self::PromptState { .. }
+                | Self::TypeAtPrompt { .. }
+                | Self::AcknowledgeStatus { .. }
+                | Self::CloseSession { .. }
+        )
+    }
+
     /// Reads the line that answers this request.
     ///
     /// Serde reads an enum with a tag into a buffer first, which is an
@@ -1251,6 +1278,13 @@ impl DaemonState {
             .is_empty()
     }
 
+    fn remove_subscriber(&self, gone: &Arc<Subscriber>) {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|sub| !Arc::ptr_eq(sub, gone));
+    }
+
     fn register_subscriber(&self) -> Arc<Subscriber> {
         let sub = Subscriber::new();
         self.subscribers
@@ -1517,10 +1551,23 @@ fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
         };
 
         if matches!(req, DaemonRequest::Subscribe) {
+            // Registered first, so that no change after the "ok" goes untold.
+            // Only this thread writes, so no push can come before the "ok".
+            let subscriber = state.register_subscriber();
             if write_json_line(&mut writer, &DaemonResponse::Ok).is_ok() {
-                drop(reader);
-                run_subscriber_loop(writer, state);
+                let stream = reader.into_inner();
+                // Without a second handle nothing could end the read of the
+                // thread that watches, and the connection would stay open.
+                let other = stream.try_clone().ok();
+                if other.is_some() {
+                    watch_for_end(stream, Arc::clone(&subscriber));
+                }
+                run_subscriber_loop(writer, &state, &subscriber);
+                if let Some(other) = other {
+                    let _ = other.shutdown(Shutdown::Both);
+                }
             }
+            state.remove_subscriber(&subscriber);
             return;
         }
 
@@ -1811,9 +1858,36 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
     }
 }
 
-fn run_subscriber_loop(mut writer: UnixStream, state: Arc<DaemonState>) {
+/// Closes `subscriber` when its window has gone, also when there is nothing to
+/// push. A window sends nothing after its request, so the read returns only at
+/// the end of the connection. A window that sleeps with the Mac keeps its end.
+/// Without a thread it is noticed at the next push.
+fn watch_for_end(mut stream: UnixStream, subscriber: Arc<Subscriber>) {
+    let _ = stream.set_read_timeout(None);
+    let _ = thread::Builder::new()
+        .name("rustermd-sub-end".into())
+        .spawn(move || {
+            let mut unread = [0; 64];
+            loop {
+                match stream.read(&mut unread) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::Interrupted
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
+            subscriber.close();
+        });
+}
+
+fn run_subscriber_loop(mut writer: UnixStream, state: &DaemonState, sub: &Subscriber) {
     let _ = writer.set_write_timeout(Some(SUBSCRIBER_WRITE_TIMEOUT));
-    let sub = state.register_subscriber();
 
     // Send latest telemetry immediately if already available.
     if let Some(snap) = state.telemetry_snapshot() {
@@ -1919,6 +1993,10 @@ fn write_json_line<T: Serialize>(writer: &mut UnixStream, value: &T) -> io::Resu
 }
 
 #[cfg(test)]
+#[path = "daemon_subscribe_tests.rs"]
+mod subscribe_tests;
+
+#[cfg(test)]
 #[path = "daemon_accept_tests.rs"]
 mod accept_tests;
 
@@ -1963,7 +2041,8 @@ mod tests {
         let srv_handle = srv_stream.try_clone().unwrap();
         let state_bg = Arc::clone(&state);
         let sub_thread = thread::spawn(move || {
-            run_subscriber_loop(srv_stream, state_bg);
+            let sub = state_bg.register_subscriber();
+            run_subscriber_loop(srv_stream, &state_bg, &sub);
         });
 
         let mut reader = BufReader::new(cli_stream);
@@ -2006,7 +2085,8 @@ mod tests {
         let _ = broken_srv.shutdown(std::net::Shutdown::Write);
         let _ = broken_cli.shutdown(std::net::Shutdown::Both);
         drop(broken_cli);
-        run_subscriber_loop(broken_srv, Arc::clone(&state));
+        let sub = state.register_subscriber();
+        run_subscriber_loop(broken_srv, &state, &sub);
     }
 
     #[test]
@@ -2124,7 +2204,8 @@ mod tests {
         let srv_handle = srv_stream.try_clone().unwrap();
         let state_bg = Arc::clone(&state);
         let sub_thread = thread::spawn(move || {
-            run_subscriber_loop(srv_stream, state_bg);
+            let sub = state_bg.register_subscriber();
+            run_subscriber_loop(srv_stream, &state_bg, &sub);
         });
         // Wait until subscriber is registered.
         for _ in 0..100 {
