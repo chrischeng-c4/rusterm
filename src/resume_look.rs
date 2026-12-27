@@ -538,10 +538,11 @@ fn decide(
         if tab.conversations().all(|id| *id != own) {
             tab.also_waits_for(own);
             tab.own_waits = false;
-        } else if tab.claude_session_id.as_ref() == Some(&own) {
+        } else {
             // A report can end the pending resume before the process is
-            // seen; the next one seen must still find that it waits.
-            tab.own_waits = true;
+            // seen; the next one seen must still find that it waits. Another
+            // conversation in its place is one that the tab has seen.
+            tab.own_waits = tab.claude_session_id.as_ref() == Some(&own);
         }
     }
     tab.tidy_waiting();

@@ -382,3 +382,18 @@ fn what_ran_after_the_own_one_that_waits_is_forgotten_when_it_ends() {
         );
     }
 }
+
+/// The same when the own one that waits went on in what runs.
+#[test]
+fn what_an_own_one_went_on_in_is_forgotten_when_it_ends() {
+    let home = Home::new();
+    home.moved("a", "b");
+    home.said("b");
+    home.unknown("x");
+    let mut saved = tab(Some("a"), Some("x"));
+    saved.resume_pending = true;
+    saved.own_waits = true;
+    let shown = after(rusterm(vec![saved]), false, info("b", None));
+    let shown = after(shown, false, None);
+    assert_eq!(held(&shown), (Value::Null, json!("x"), Value::Null));
+}
