@@ -64,18 +64,46 @@ fn only_what_the_user_or_claude_said_counts() {
         entry("attachment", 30, json!({})),
         entry("summary", 30, json!({"summary": "x"})),
         entry("progress", 30, json!({})),
-        entry("user", 30, json!({"isMeta": true, "message": {"content": "x"}})),
-        entry("user", 30, json!({"isSidechain": true, "message": {"content": "x"}})),
-        entry("assistant", 30, json!({"isSidechain": true, "message": {"content": "x"}})),
-        entry("user", 30, json!({"isCompactSummary": true, "message": {"content": "x"}})),
+        entry(
+            "user",
+            30,
+            json!({"isMeta": true, "message": {"content": "x"}}),
+        ),
+        entry(
+            "user",
+            30,
+            json!({"isSidechain": true, "message": {"content": "x"}}),
+        ),
+        entry(
+            "assistant",
+            30,
+            json!({"isSidechain": true, "message": {"content": "x"}}),
+        ),
+        entry(
+            "user",
+            30,
+            json!({"isCompactSummary": true, "message": {"content": "x"}}),
+        ),
         entry("user", 30, text("<command-name>/exit</command-name>")),
         entry("user", 30, text("<command-message>exit</command-message>")),
-        entry("user", 30, text("<local-command-stdout>Bye!</local-command-stdout>")),
-        entry("user", 30, text("<local-command-caveat>x</local-command-caveat>")),
+        entry(
+            "user",
+            30,
+            text("<local-command-stdout>Bye!</local-command-stdout>"),
+        ),
+        entry(
+            "user",
+            30,
+            text("<local-command-caveat>x</local-command-caveat>"),
+        ),
         entry("user", 30, text("[Request interrupted by user]")),
         entry("user", 30, json!({"message": {"content": result}})),
         entry("assistant", 30, json!({ "message": synthetic })),
-        entry("assistant", 30, json!({"isApiErrorMessage": true, "message": {"content": "x"}})),
+        entry(
+            "assistant",
+            30,
+            json!({"isApiErrorMessage": true, "message": {"content": "x"}}),
+        ),
     ];
     for one in noise {
         let home = Home::new();
@@ -145,10 +173,13 @@ fn the_time_of_an_earlier_part_counts_when_the_end_has_none() {
 fn a_very_large_transcript_is_read_only_at_its_end() {
     let home = Home::new();
     let filler = entry("progress", 30, json!({"data": "x".repeat(1024)}));
-    let mut lines = vec![prompt(59)];
+    // Times after any last write here, so that the own one would win if its
+    // prompt were read, and loses with its last write.
+    let late = |minute| prompt(minute).replace("2026-", "2099-");
+    let mut lines = vec![late(59)];
     lines.extend(std::iter::repeat_n(filler, 8 * 1024));
     write(&home, "own", &lines, 600);
-    write(&home, "other", &[prompt(10)], 120);
+    write(&home, "other", &[late(10)], 120);
     super::test::READ.with(|read| read.set(0));
     // Its prompt is too far from the end: the last write counts.
     assert_eq!(resumed(), "other");

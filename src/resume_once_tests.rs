@@ -261,11 +261,12 @@ fn a_tab_with_two_keeps_both_beside_a_shell_without_claude() {
 /// The tab that the holder kept it from gets it, once the holder has let go.
 #[test]
 fn it_is_resumed_after_the_holder_has_let_go() {
-    let mut shown = launched(vec![shell_with("a", "x"), tab("b", "x")]);
+    let (_harness, _, sessions) = open(rusterm(Vec::new()));
+    let mut shown = rusterm(vec![shell_with("a", "x"), tab("b", "x")]);
+    shown.sort_out_saved_tabs(&sessions);
     let holder = &mut shown.workspaces[0].sessions[0];
     // As after its look: the shell is plain, and keeps nothing.
     (holder.claude_session_id, holder.resume_pending) = (None, false);
-    let (_harness, _, sessions) = open(rusterm(Vec::new()));
     shown.resume_every_tab(&sessions);
     assert_eq!(ids_of(&shown), [(None, None), (Some("x"), Some("x"))]);
 }
@@ -274,7 +275,7 @@ fn it_is_resumed_after_the_holder_has_let_go() {
 fn a_holder_whose_shell_has_ended_does_not_take_it_either() {
     let mut holder = shell_with("a", "x");
     holder.program = Program::Claude;
-    holder.exit = Some(crate::terminal::ExitStatus::default());
+    holder.exit = Some(crate::terminal::ExitStatus::Signal(1));
     let mut shown = rusterm(vec![holder, tab("b", "x")]);
     let (_harness, _, sessions) = open(rusterm(Vec::new()));
     shown.sort_out_saved_tabs(&sessions);
