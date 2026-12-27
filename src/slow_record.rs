@@ -23,6 +23,8 @@ use crate::turn_count::Count;
 pub(crate) const LIMIT: Duration = Duration::from_millis(100);
 /// The largest size of the file. There is one older file beside it.
 pub(crate) const MOST_BYTES: u64 = 256 * 1024;
+/// The largest size of the count of the turns.
+pub(crate) const COUNT_MOST_BYTES: u64 = MOST_BYTES;
 /// Lines that wait for the disk.
 const MOST_WAITING: usize = 64;
 /// Parts of a turn that a line names.

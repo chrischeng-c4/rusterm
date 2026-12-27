@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::slow_record::{
-    control_part, count_ends, count_every, opening, part, pressed, turn, turn_ends, watch, Record,
-    Times, LIMIT, MOST_BYTES,
+    came, control_part, count_ends, count_every, opening, part, pressed, turn, turn_ends, watch,
+    Record, Times, COUNT_MOST_BYTES, LIMIT, MOST_BYTES,
 };
+use crate::turn_count::{of_event, Count};
 
 const LATE: Duration = Duration::from_millis(150);
 
@@ -610,14 +611,14 @@ fn a_count_says_what_made_the_thread_work() {
     count_ends();
     let line = first(&counts(&folder));
     let turns = &line["turns"];
-    assert_eq!(turns["shown tab"]["n"], 3, "{line}");
-    assert_eq!(turns["shown tab"]["view"], 3, "{line}");
-    assert!(turns["shown tab"]["ms"].as_f64().unwrap() >= 6., "{line}");
-    assert_eq!(turns["hidden tab"]["n"], 1, "{line}");
-    assert_eq!(turns["hidden tab"]["view"], 0, "{line}");
-    assert_eq!(turns["hidden tab + system metrics"]["n"], 1, "{line}");
-    assert_eq!(turns["key"]["n"], 1, "{line}");
-    assert_eq!(turns["none"]["n"], 1, "{line}");
+    assert_eq!(turns["shown tab"][0], 3, "{line}");
+    assert_eq!(turns["shown tab"][1], 3, "{line}");
+    assert!(turns["shown tab"][2].as_f64().unwrap() >= 6., "{line}");
+    assert_eq!(turns["hidden tab"][0], 1, "{line}");
+    assert_eq!(turns["hidden tab"][1], 0, "{line}");
+    assert_eq!(turns["hidden tab + system metrics"][0], 1, "{line}");
+    assert_eq!(turns["key"][0], 1, "{line}");
+    assert_eq!(turns["none"][0], 1, "{line}");
     assert_eq!(line["values"]["hidden tab"], 3, "{line}");
     assert_eq!(line["values"]["shown tab"], 3, "{line}");
     assert!(line["thread"].as_f64().unwrap() >= 6., "{line}");
@@ -640,7 +641,7 @@ fn a_count_is_written_when_its_time_is_over_and_starts_anew() {
     assert_eq!(lines[0]["values"]["answer"], 1, "{}", lines[0]);
     assert_eq!(lines[0]["values"]["hive"], 1, "{}", lines[0]);
     assert!(lines[1]["values"].get("answer").is_none(), "{}", lines[1]);
-    assert_eq!(lines[1]["turns"]["telemetry"]["n"], 1, "{}", lines[1]);
+    assert_eq!(lines[1]["turns"]["telemetry"][0], 1, "{}", lines[1]);
 }
 
 static UNSEEN: AtomicBool = AtomicBool::new(false);
@@ -670,4 +671,173 @@ fn a_count_has_only_names_from_its_list() {
     let line = first(&counts(&folder));
     assert_eq!(line["values"]["other"], 1, "{line}");
     assert!(!line.to_string().contains("made up"), "{line}");
+}
+
+/// A part names its cause also when the turn has another one, and each is
+/// counted in `values` once.
+#[test]
+fn a_count_has_the_causes_that_only_a_part_names() {
+    let folder = Folder::new("parts");
+    watch(&record(&folder));
+    turn(|| drop(part("start of a tab")));
+    turn(|| {
+        crate::redraws::arrived("answer");
+        drop(part("start of a tab"));
+        drop(part("open window"));
+    });
+    turn(|| {
+        came("key");
+        drop(part("key"));
+    });
+    count_ends();
+    let line = first(&counts(&folder));
+    assert_eq!(line["turns"]["start of a tab"][0], 1, "{line}");
+    let all = "answer + start of a tab + open window";
+    assert_eq!(line["turns"][all][0], 1, "{line}");
+    assert_eq!(line["values"]["start of a tab"], 2, "{line}");
+    assert_eq!(line["values"]["open window"], 1, "{line}");
+    assert_eq!(line["values"]["key"], 1, "{line}");
+}
+
+/// What came between two turns is not a cause of the second one.
+#[test]
+fn a_turn_begins_without_causes() {
+    let folder = Folder::new("reset");
+    watch(&record(&folder));
+    came("hive");
+    turn(|| {});
+    count_ends();
+    let line = first(&counts(&folder));
+    assert_eq!(line["turns"]["none"][0], 1, "{line}");
+    assert_eq!(line["values"]["hive"], 1, "{line}");
+}
+
+#[test]
+fn a_line_of_the_count_covers_five_minutes() {
+    let count = Count::new(Duration::ZERO);
+    let now = Instant::now();
+    assert!(!count.is_due(now + Duration::from_secs(299)));
+    assert!(count.is_due(now + Duration::from_secs(300)));
+}
+
+#[test]
+fn the_count_has_a_largest_size_of_its_own_and_one_older_file() {
+    let folder = Folder::new("count-size");
+    let file = counts(&folder);
+    let old = folder.0.join("turns.1.jsonl");
+    // Larger than the record of slow moments may be, and kept.
+    std::fs::write(&file, "x".repeat(2 * MOST_BYTES as usize) + "\n").unwrap();
+    watch(&record(&folder));
+    turn(|| {});
+    count_ends();
+    until("the line", || {
+        (std::fs::read_to_string(&file).ok()?.lines().count() == 2).then_some(())
+    });
+    assert!(!old.exists());
+    std::fs::write(&file, "x".repeat(COUNT_MOST_BYTES as usize - 10) + "\n").unwrap();
+    turn(|| {});
+    count_ends();
+    until("a new file", || {
+        (old.exists() && !read(&file).is_empty()).then_some(())
+    });
+}
+
+/// Three days of use must fit.
+#[test]
+fn the_two_files_of_the_count_hold_days() {
+    assert_eq!(COUNT_MOST_BYTES, 1024 * 1024);
+}
+
+#[test]
+fn an_event_of_the_window_has_its_cause() {
+    use objc2_app_kit::NSEventType as Type;
+    // The key code of V.
+    const V: u16 = 9;
+    let of = |kind, command, code| of_event(kind, command, code);
+    for kind in [
+        Type::MouseMoved,
+        Type::LeftMouseDragged,
+        Type::MouseEntered,
+        Type::MouseExited,
+    ] {
+        assert_eq!(of(kind, false, 0), "pointer move");
+    }
+    for kind in [Type::LeftMouseDown, Type::LeftMouseUp, Type::RightMouseDown] {
+        assert_eq!(of(kind, false, 0), "click");
+    }
+    for kind in [Type::ScrollWheel, Type::Magnify] {
+        assert_eq!(of(kind, false, 0), "wheel");
+    }
+    assert_eq!(of(Type::KeyDown, false, V), "key");
+    assert_eq!(of(Type::KeyDown, true, 0), "shortcut");
+    assert_eq!(of(Type::KeyDown, true, V), "paste");
+    assert_eq!(of(Type::KeyUp, false, 0), "key up");
+    assert_eq!(of(Type::FlagsChanged, false, 0), "modifier key");
+    assert_eq!(of(Type::AppKitDefined, false, 0), "system event");
+}
+
+fn source(file: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file);
+    std::fs::read_to_string(path).unwrap()
+}
+
+/// A release build keeps no counts of `redraws`, and must count all the same.
+#[test]
+fn a_release_build_hears_what_arrived() {
+    let text = source("redraws.rs");
+    let from = text.find("fn arrived(").unwrap();
+    let body = &text[from..];
+    let heard = body
+        .find("crate::slow_record::came(source);")
+        .expect("came");
+    assert!(heard < body.find("if cfg!(debug_assertions)").unwrap());
+}
+
+/// Each thing that reaches the window has a cause.
+#[test]
+fn each_receiver_of_the_window_names_its_cause() {
+    for file in ["lib.rs", "context_view.rs", "start_claude_view.rs"] {
+        let text = source(file);
+        let lines: Vec<&str> = text.lines().collect();
+        for (at, line) in lines.iter().enumerate() {
+            // The inbox hears its tabs, and each names itself. The page of a
+            // `rustermd` that is silent is no window with tabs.
+            let apart = ["cx.receive(inbox", "// no cause:"];
+            let before = lines[at.saturating_sub(1)];
+            if !line.contains("cx.receive(")
+                || apart.iter().any(|a| line.contains(a) || before.contains(a))
+            {
+                continue;
+            }
+            let next = lines[at..lines.len().min(at + 5)].join("\n");
+            let named = ["came(", "arrived(", "part("];
+            assert!(
+                named.iter().any(|name| next.contains(name)),
+                "{file}:{}: {line}",
+                at + 1
+            );
+        }
+    }
+}
+
+/// The monitor of the events is put up with the observers of the turns.
+#[test]
+fn the_window_hears_its_events() {
+    let text = source("slow_record.rs");
+    let from = text.find("fn observe_this_thread()").unwrap();
+    assert!(text[from..].contains("watch_events();"));
+}
+
+/// The first line covers the opening of the window also in `thread`.
+#[test]
+fn the_first_count_begins_with_the_opening() {
+    let folder = Folder::new("first");
+    let open = opening();
+    busy(LATE);
+    watch(&record(&folder));
+    drop(open);
+    turn_ends();
+    count_ends();
+    let line = first(&counts(&folder));
+    assert!(line["thread"].as_f64().unwrap() >= 150., "{line}");
 }

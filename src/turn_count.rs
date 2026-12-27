@@ -140,6 +140,12 @@ impl Count {
     }
 }
 
+/// The cause that an event of AppKit is.
+#[cfg(test)]
+pub(crate) fn of_event(_: objc2_app_kit::NSEventType, _command: bool, _code: u16) -> &'static str {
+    ""
+}
+
 fn place(cause: &str) -> usize {
     let other = CAUSES.len() - 1;
     CAUSES
