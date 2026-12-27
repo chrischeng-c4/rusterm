@@ -547,3 +547,26 @@ fn a_result_of_an_ended_program_goes_away_when_it_was_seen() {
     shell.in_front();
     shell.reports(None);
 }
+
+/// A program that runs `ps` or `top` for a moment, which are setuid root, is
+/// still a program that can be read.
+#[test]
+fn a_process_of_root_beside_the_program_does_not_lose_the_report() {
+    let shell = Shell::new(false);
+    let path = script(
+        &shell,
+        "beside",
+        "/usr/bin/top -l 0 -s 1 -n 0 </dev/null >/dev/null 2>&1 &
+         sleep 1; printf '\\033]7501;state=working:app=lead\\007'; read x
+         kill $!; wait $!; echo GONE-$((1+1)); read y",
+    );
+    shell.line("/bin/sh $SCRIPT");
+    shell.reports(working("lead"));
+    shell.line("");
+    shell.see("GONE-2");
+    shell.stop();
+    shell.line("fg");
+    shell.reports(working("lead"));
+    shell.line("");
+    std::fs::remove_file(path).expect("remove");
+}
