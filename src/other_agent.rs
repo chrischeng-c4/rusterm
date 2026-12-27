@@ -53,3 +53,7 @@ pub(crate) fn is_agy_id(id: &str) -> bool {
             }
         })
 }
+
+#[cfg(test)]
+#[path = "agy_resume_tests.rs"]
+mod resume_tests;
