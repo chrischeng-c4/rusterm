@@ -236,7 +236,7 @@ An answer of `rustermd` is one line of JSON, an object whose `kind` says what it
 
 So the answer to the question for a screen, and only that one, is read straight into its type first. If that does not succeed for whatever reason (an error answer, another kind, a line that is broken or cut), the same line is read as every other answer is, and that result counts. An answer that is not a screen therefore means what it always meant, with the same error text.
 
-- What is sent does not change. A `rustermd` that already runs, such as one of 0.8.1, needs nothing new.
+- What is sent does not change with this. A `rustermd` that already runs, such as one of 0.8.1, needs nothing new ([the shorter form](#the-shorter-form-of-a-screen-335) came later).
 - Both ways to ask do this: the readers of the window, and the queue of a tab that looks before it types.
 - Fields that this version does not know are skipped, as before. One difference: what is inside such a field is not looked at any more. Before, a number like `1e999`, half of a surrogate pair or a very deep nesting (128 levels, counted from the start of the line) in there made the whole answer an error. `rustermd` never writes these.
 
@@ -250,7 +250,7 @@ So the answer to the question for a screen, and only that one, is read straight 
 
 ### How the answer with a screen gets through the socket (#353)
 
-A screen of 200x60 is an answer of about 900 KB. macOS gives a Unix socket a send buffer of 8 KB. So `rustermd` wrote 8 KB and slept, the reader woke, took 8 KB and slept, 109 times for one screen, and on a busy Mac each change of thread waits for the processor. The answer was always made completely and written with one call, and no lock of a tab is held while it is written: the rounds came from the buffer alone.
+A screen of 200x60 is an answer of about 900 KB in the form of then, which a window from before [#335](#the-shorter-form-of-a-screen-335) still gets; as runs it is mostly far smaller. macOS gives a Unix socket a send buffer of 8 KB. So `rustermd` wrote 8 KB and slept, the reader woke, took 8 KB and slept, 109 times for one screen, and on a busy Mac each change of thread waits for the processor. The answer was always made completely and written with one call, and no lock of a tab is held while it is written: the rounds came from the buffer alone.
 
 - **`rustermd` asks for a send buffer of 2 MB (`ANSWER_ROOM`) before the first answer of a connection.** Then macOS takes a whole answer at once, up to a screen of about 28,000 cells of plain text or 22,000 full of colours (200x60 has 12,000), and `rustermd` is done with it before the reader begins. A larger answer still goes in a few pieces. Only the buffer of the sender counts: a larger receive buffer in the window changed nothing, so the window cannot correct this for an older `rustermd`.
 - **The window reads up to 256 KB at a time (`READ_SIZE`)**, so it takes such an answer with 4 or 5 calls and not with 109. Each connection keeps this memory, and at most four idle ones are kept.
@@ -273,6 +273,46 @@ What is sent does not change, and the protocol version stays 2. An older window 
 **A reader that stops in the middle of an answer.** Before, the thread of its connection slept in the write for up to 15 s and then closed the connection. Now the write of an answer up to 2 MB is done, the thread waits for the next question as on every idle connection, and it ends when the reader closes its end. A larger answer waits as before. Other connections and tabs never waited for it, before or after.
 
 **Memory.** The size is a limit and not an allocation: a connection with nothing on its way costs nothing more. What waits in the kernel is what a reader has not taken yet, and `rustermd` had that in its own memory before. A window has at most 26 questions for a screen on their way (2 readers, 24 queues). If all of them stopped at once, 23 MB would wait for screens of 200x60, and 52 MB is the most. The Mac of the measurement allows 512 MB for all sockets together (`kern.ipc.nmbclusters`).
+
+### The shorter form of a screen (#335)
+
+Today's form repeats the names of the fields in every cell: 888 KB for a plain screen of 200x60, and most of the time of writing and reading it. A screen is asked for after each key and each output, so this is part of the way from a key to its picture. In the second form the cells are **runs**: cells beside each other with the same colours and style are told once, with the characters in one text. Measured with both forms taking turns (200x60, optimized build, median of 1,000): writing and reading plain text took 2.25 ms and takes 0.081 ms, the answer 12 KB; the worst case, another colour in each cell, took 3.33 ms and takes 0.98 ms (numbers in #335).
+
+**Who sends which form.** The window names the forms that it understands in its question: `{"op":"snapshot","id":7,"forms":["runs"]}`.
+
+| | `rustermd` before #335 | `rustermd` with #335 |
+|---|---|---|
+| Window before #335 | today's form | no name in the question: today's form |
+| Window with #335 | ignores the field: today's form | runs |
+
+The protocol version stays 2. A name that `rustermd` does not know means nothing to it, and without a name that it knows it sends today's form, so a later form can be named beside `runs`. The window reads whichever form comes. Since only a new `rustermd` sends runs, a user has them after `rustermd` has started again.
+
+**The form.** A screen of 6x1 with `ab` in red, a wide character, and two blanks:
+
+```json
+{"kind":"runs",
+ "snapshot":{"size":{"columns":6,"rows":1},"cells":[],"cursor":null,…},
+ "cells":{"text":"ab終  ","runs":[[2,2,0,0],[1,0,0,8],[2,0,0,0]]}}
+```
+
+- `snapshot` is the screen as in today's form, with `cells` empty and without `above` and `below`. A field that the screen gets later comes along by itself.
+- `cells`, and `above` and `below` when there are rows outside the view, each are `{"text":…,"runs":[…],"marks":[…]}`.
+- A run is `[count, foreground, background, style]`.
+  - A colour is `0` for the default, `1 + n` for entry `n` of the palette, and `16777216 + 0xRRGGBB` for a colour given in full.
+  - The style is the bits of the flags of a cell (0 to 255), plus `256` for a run of blanks, which are not in `text`, or `512` for wide characters that stand alone.
+  - A run whose style has `WIDE` (8) and neither of the two counts **characters**, and each stands for two cells: the character, and a second cell `'\0'` with the same colours and the flags without `WIDE`. That is what the terminal makes, so Chinese text is one run.
+- `marks` is `[[place, text]]` for the cells that have combining marks or variation selectors; the place is the number of the cell from 0. It is left out when there are none.
+- Blanks at the end of a row are not special. `rustermd` writes 16 blanks or more of one style as a run of their own (style `256`, nothing in the text), and fewer in the text, as the two in the example. The window reads a run of blanks of any length from 1.
+
+**Reading it.** An answer whose line begins `{"kind":"runs"` is read straight into its type, any other as before, so an old `rustermd` costs no second reading. The cells are made again and the screen goes through the same check as today (`Snapshot::checked`). With runs a very short line can name a very large screen, so the sizes are checked **before a cell is made**:
+
+- `columns` and `rows` are 1 to 1000, the most that the terminal makes;
+- the runs of the screen give exactly `columns * rows` cells. They are added up with checked arithmetic and the adding stops at the first run that goes over, so no count can overflow the sum;
+- `above` and `below` are whole rows, at most 128 each (the terminal sends at most 65).
+
+A line that breaks one of these, has too few or too many characters for its runs, a colour or a style that does not exist, a run of no cells, or a mark outside its cells is an error of that question, never another screen: the tab keeps its last one.
+
+The form is in `src/daemon_runs.rs`. `src/daemon_runs_tests.rs` has the fixed lines, the four combinations, a screen with something in every field, random screens that go there and back, broken and damaged answers, and the measurement (`measure_the_runs_of_a_screen`). `measure_the_way_of_a_screen` in `src/daemon_socket_tests.rs` times a real question in both forms. A change of what the form means needs a new name in the question.
 
 ## Keys (part 2, first pull request)
 
