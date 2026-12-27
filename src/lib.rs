@@ -64,6 +64,8 @@ pub mod input_sign;
 mod last_keys;
 mod later;
 mod layouts;
+#[cfg(test)]
+mod thread_cost;
 use later::Reply;
 use quick_tabs::{
     close_quick_tab_picker, create_quick_tab_worktree, open_quick_tab_picker,
@@ -106,6 +108,7 @@ pub mod resume_guard;
 mod resume_look;
 pub(crate) mod resume_notice;
 mod resume_once;
+pub(crate) mod two_tabs;
 use profiles::{AuthSource, Binding, ProfileState};
 #[cfg(test)]
 mod claude_tab_ui_tests;
@@ -583,6 +586,18 @@ impl Session {
         match look {
             agy_scan::Look::Conversation(id) if Program::from_app(app) == Program::Agy => {
                 self.other_agent = Some(other_agent::AgentSession::agy(id));
+            }
+            agy_scan::Look::Stopped(id) if ours => {
+                self.other_agent = Some(other_agent::AgentSession::agy(id));
+            }
+            // Used by the person in the new shell, and not on the one that the
+            // tab came back with.
+            agy_scan::Look::Running
+                if ours
+                    && Program::from_app(app) == Program::Agy
+                    && held.is_some_and(|held| held.waits) =>
+            {
+                self.other_agent = None;
             }
             agy_scan::Look::Fresh if ours => self.other_agent = None,
             agy_scan::Look::Gone if ours && !held.is_some_and(|held| held.waits) => {
@@ -1317,6 +1332,10 @@ pub struct Rusterm {
     pub(crate) refusals: held_text::Refusals,
     /// Why a tab did not resume its conversation, by tab id. For this run.
     pub(crate) notices: std::collections::HashMap<String, resume_notice::Notice>,
+    /// The notices of a conversation in two tabs that the X has closed, by the
+    /// id of the tab. Reading the view drops those that have changed.
+    pub(crate) two_tabs_hidden:
+        std::cell::RefCell<std::collections::HashMap<String, two_tabs::Hidden>>,
     /// The conversations that a tab resumes just now.
     pub(crate) typed: resume_notice::Typed,
     pub(crate) notice_tx: Option<resume_notice::Answers>,
@@ -1453,6 +1472,7 @@ impl Rusterm {
             awaited: Default::default(),
             refusals: Default::default(),
             notices: Default::default(),
+            two_tabs_hidden: Default::default(),
             typed: Default::default(),
             notice_tx: None,
             looks: Default::default(),
@@ -5755,9 +5775,14 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
             if let Some(session) = rusterm.live_session(id) {
                 let pinned = session.pinned;
                 let features = session.features;
+                let agent = session.other_agent.take();
                 *session = next;
                 session.pinned = pinned;
                 session.features = features;
+                session.other_agent = agent.map(|agent| other_agent::AgentSession {
+                    waits: true,
+                    ..agent
+                });
             }
         });
     })
@@ -9754,6 +9779,10 @@ mod tests {
                             "session_name": "Build room",
                             "last_status": "waiting",
                             "task_summary": "Checking the build",
+                            "other_agent": {
+                                "kind": "agy",
+                                "session_id": "11111111-2222-3333-4444-555555555555"
+                            },
                             "features": { "auto_nudge": "off" }
                         },
                         {

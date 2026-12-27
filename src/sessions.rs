@@ -544,6 +544,9 @@ impl Sessions {
             sys_metrics_tx.send(snap);
         })
         .ok();
+        if let Some(sampler) = &sys_metrics {
+            sampler.watch(&crate::seen::of_the_next_window());
+        }
         let auto_nudge_notices: Arc<Mutex<BTreeMap<SessionId, AutoNudgeNotice>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
         // Output and reports of a tab are when its Claude session changes, also
@@ -1414,6 +1417,13 @@ impl Sessions {
 
     /// Test seam: reads the Claude session files of this folder.
     #[cfg(test)]
+    pub(crate) fn set_agy_dir(&self, dir: PathBuf) {
+        if let Some(scan) = &self.claude_scan {
+            scan.scanner().set_agy_dir(dir);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_claude_sessions_dir(&self, dir: PathBuf) {
         if let Some(scan) = &self.claude_scan {
             scan.scanner().set_dir(dir);
@@ -2077,6 +2087,46 @@ mod tests {
         assert!(ran.load(Ordering::SeqCst), "the window closure did not run");
     }
 
+    /// The sampler of a window goes by what macOS says of that window (#453).
+    #[test]
+    fn the_sampler_hears_whether_the_window_is_seen() {
+        let seen = crate::seen::Seen::default();
+        crate::seen::tell_next_window(&seen);
+        let heard = Arc::new(AtomicBool::new(false));
+        let ran_in = Arc::clone(&heard);
+        let told = seen.clone();
+        let _app = weave_desktop::WeaveApp::new(
+            || {},
+            move |cx| {
+                let (woken_tx, _woken_rx) = cx.channel::<SessionId>();
+                let (answered_tx, _answered_rx) = cx.channel::<Answer>();
+                let (telem_tx, _telem_rx) = cx.channel::<TelemetrySnapshot>();
+                let (sys_tx, _sys_rx) = cx.channel::<SystemMetrics>();
+                let sessions = Sessions::new(
+                    || Err("no tab is started".into()),
+                    Clipboard::memory(),
+                    woken_tx,
+                    answered_tx,
+                    telem_tx,
+                    sys_tx,
+                    Arc::new(|_, _| {}),
+                );
+                let sampler = sessions.sys_metrics.as_ref().expect("a sampler");
+                assert!(sampler.is_seen());
+                told.set(false);
+                assert!(!sampler.is_seen());
+                ran_in.store(true, Ordering::SeqCst);
+                move || surface_app::View::new(surface::Node::new(surface::Role::Group, "test"))
+            },
+        );
+        assert!(
+            heard.load(Ordering::SeqCst),
+            "the window closure did not run"
+        );
+        // The window takes it, as `of_this_window` does.
+        crate::seen::of_this_window();
+    }
+
     /// #298: a tab is closed and opened again while its first start still
     /// waits for the disk. The record that the second shell has written by the
     /// time the first start reads the disk stays.
@@ -2552,3 +2602,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+#[cfg(test)]
+#[path = "agy_wiring_tests.rs"]
+mod agy_wiring_tests;

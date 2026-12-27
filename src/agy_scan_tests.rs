@@ -112,7 +112,7 @@ fn only_a_lock_with_a_well_formed_id_below_the_data_folder_counts() {
         PathBuf::from(DATA).join(format!("conversations/{A}.lock")),
     ];
     let mut seen = Seen::default();
-    assert_eq!(see(&mut seen, &Fake::agy(&files)), Look::Unknown);
+    assert_eq!(see(&mut seen, &Fake::agy(&files)), Look::Running);
 }
 
 #[test]
@@ -198,9 +198,11 @@ fn an_agy_below_the_agy_does_not_count() {
         process(210, 200, 200, "sh"),
         process(220, 210, 200, "agy"),
     ];
-    let system = Fake::with(200, below).holding(220, &[lock(B)]);
+    let system = Fake::with(200, below)
+        .holding(200, &[lock(A)])
+        .holding(220, &[lock(B)]);
     let mut seen = Seen::default();
-    assert_eq!(see(&mut seen, &system), Look::Unknown);
+    assert_eq!(see(&mut seen, &system), is(A));
 }
 
 #[test]
@@ -312,6 +314,10 @@ impl Drop for Tab {
 fn stand_in() {
     let path = std::env::var_os("STAND_IN_LOCK").expect("a lock to hold");
     let _lock = std::fs::File::create(path).unwrap();
+    // As `agy` reports itself. Written past the capture of the test harness.
+    let report = b"\x1b]7501;app=antigravity:state=idle\x07";
+    std::io::Write::write_all(&mut std::io::stdout(), report).unwrap();
+    std::io::Write::flush(&mut std::io::stdout()).unwrap();
     std::thread::sleep(Duration::from_secs(30));
 }
 
@@ -348,4 +354,24 @@ fn the_thread_of_the_scan_tells_the_window_of_a_new_conversation() {
         let _ = told.recv_timeout(Duration::from_millis(200));
     }
     assert_eq!(slot.lock().unwrap().look, is(A));
+}
+
+#[test]
+fn an_agy_without_a_conversation_is_told_when_none_was_known_before() {
+    let mut seen = Seen::default();
+    assert_eq!(see(&mut seen, &Fake::agy(&[])), Look::Running);
+}
+
+#[test]
+fn the_stopped_one_has_its_conversation_again_when_the_second_has_ended() {
+    let mut seen = Seen::default();
+    see(&mut seen, &Fake::agy(&[lock(A)]));
+    let two = vec![
+        process(200, SHELL, 200, "agy"),
+        process(300, SHELL, 300, "agy"),
+    ];
+    see(&mut seen, &Fake::with(300, two).holding(200, &[lock(A)]));
+    assert_eq!(seen.look, Look::Fresh);
+    let stopped = Fake::with(SHELL, vec![process(200, SHELL, 200, "agy")]);
+    assert_eq!(see(&mut seen, &stopped), Look::Stopped(A.to_owned()));
 }

@@ -6,10 +6,14 @@
 //! A wake of a tab asks for a pass. That is not enough: a tab that is not shown
 //! wakes the window once and then no more, so a Claude that starts, or gets
 //! another session, after that would never be seen. So a pass is also made
-//! every [`PERIOD`], which walks only when a session file, a transcript that
-//! was read or the list of tabs changed. A wake walks too when none did and the
-//! last walk is [`PERIOD`] old: `claude attach` writes no file. A wake that is
-//! skipped for that is tried once more when the walk is that old.
+//! every [`PERIOD`], which walks only when something changed: a session file,
+//! the list of tabs, what the end of a transcript says, or a process that had
+//! a session file at the last walk and has ended or gave its id to another. A
+//! transcript that only grew is no change: an agent at work would make every
+//! wake walk. `claude attach` writes no file, neither when it starts nor when
+//! it ends. So a wake walks too when nothing changed and the last walk is
+//! [`PERIOD`] old, and so does the timer while a transcript grows. A wake that
+//! is skipped for that is tried once more when the walk is that old.
 //!
 //! A pass only changes a tab's value when the walk says something new. A value
 //! that cannot be read is kept, and so is every value while the daemon cannot
@@ -128,7 +132,8 @@ struct Stamp {
 struct AgyTabs {
     data: Option<PathBuf>,
     tabs: Vec<(SessionId, agy_scan::Slot)>,
-    /// The shell of each, as the daemon told it once: it does not change.
+    /// The shell of each, as the daemon told it once: it does not change. It
+    /// goes with its tab, and all of them with a daemon that cannot be asked.
     /// `None` for one that had ended. A pid whose shell has ended since answers
     /// nothing.
     shells: HashMap<SessionId, Option<u32>>,
@@ -142,6 +147,9 @@ struct State {
     walked: Option<Instant>,
     files: Files,
     transcripts: Transcripts,
+    /// Each process that had a session file at the last pass, with its start,
+    /// or `None` when it did not run.
+    claudes: Vec<(u32, Option<i64>)>,
 }
 
 /// What one pass said.
@@ -170,6 +178,8 @@ pub(crate) struct Scanner {
     agy: Mutex<AgyTabs>,
     shells: Shells,
     table: Table,
+    /// When the process with an id started.
+    starts: Starts,
     walks: AtomicUsize,
     #[cfg(test)]
     pass_threads: Mutex<Vec<std::thread::ThreadId>>,
@@ -192,6 +202,7 @@ impl Scanner {
             }),
             shells,
             table,
+            starts: claude_session::starts(),
             walks: AtomicUsize::new(0),
             #[cfg(test)]
             pass_threads: Mutex::default(),
@@ -250,14 +261,25 @@ impl Scanner {
             let mut agy = self.agy();
             // Only the scanner holds the slot of a tab whose window view is gone.
             agy.tabs.retain(|(_, slot)| Arc::strong_count(slot) > 1);
+            let AgyTabs { tabs, shells, .. } = &mut *agy;
+            shells.retain(|id, _| tabs.iter().any(|(tab, _)| tab == id));
+            // A new daemon gives the ids again.
+            if self.unreachable() {
+                shells.clear();
+            }
             agy.tabs.iter().any(|(id, _)| !agy.shells.contains_key(id))
         };
         // Asked with nothing held: the window registers a tab meanwhile.
-        let told = new.then(|| (self.shells)()).flatten();
+        let told = (new && !self.unreachable())
+            .then(|| (self.shells)())
+            .flatten();
         let (data, tabs) = {
             let mut agy = self.agy();
+            let AgyTabs { tabs, shells, .. } = &mut *agy;
             for (id, shell) in told.into_iter().flatten() {
-                agy.shells.insert(id, (!shell.ended).then_some(shell.pid));
+                if tabs.iter().any(|(tab, _)| *tab == id) {
+                    shells.insert(id, (!shell.ended).then_some(shell.pid));
+                }
             }
             let shell = |(id, slot): &(SessionId, agy_scan::Slot)| {
                 Some((*id, (*agy.shells.get(id)?)?, Arc::clone(slot)))
@@ -330,17 +352,26 @@ impl Scanner {
     }
 
     /// Whether everything a pass reads is as at the last complete one.
-    fn unchanged(&self, state: &State) -> bool {
+    fn unchanged(&self, state: &mut State) -> bool {
         !self.unreachable()
             && state.complete.as_ref() == Some(&Self::stamp(&self.tabs()))
+            && state
+                .claudes
+                .iter()
+                .all(|&(pid, start)| (self.starts)(pid) == start)
             && state.transcripts.unchanged()
     }
 
     /// A pass that the timer asks for, with no event behind it. It does nothing
-    /// while the tabs and the files are as at the last complete pass.
+    /// while the tabs and the files are as at the last complete pass, unless an
+    /// agent is at work and the last walk is [`PERIOD`] old: what writes no
+    /// file, as the start or the end of a `claude attach`, is found by a walk
+    /// only, and no wake may follow it.
     pub(crate) fn periodic(&self) -> Vec<SessionId> {
-        let state = self.state();
-        if self.unchanged(&state) {
+        let mut state = self.state();
+        let old = state.walked.is_none_or(|at| at.elapsed() >= self.rewalk);
+        // Asked first: it finds out whether a transcript grew.
+        if self.unchanged(&mut state) && !(old && state.transcripts.grew()) {
             return Vec::new();
         }
         self.pass(state, None)
@@ -357,9 +388,9 @@ impl Scanner {
     /// As [`Self::scan`]. A pass that is not made because the last walk is too
     /// new also gives the time to try again.
     fn wake_scan(&self) -> (Vec<SessionId>, Option<Instant>) {
-        let state = self.state();
+        let mut state = self.state();
         let due = state.walked.map(|at| at + self.rewalk);
-        if due.is_some_and(|due| Instant::now() < due) && self.unchanged(&state) {
+        if due.is_some_and(|due| Instant::now() < due) && self.unchanged(&mut state) {
             return (Vec::new(), due);
         }
         let pass = self.pass(state, None);
@@ -402,6 +433,7 @@ impl Scanner {
         state.complete = None;
         state.walked = Some(Instant::now());
         state.transcripts.start_pass();
+        state.claudes.clear();
         let tabs = self.tabs();
         if tabs.is_empty() {
             return Some(Pass::default());
@@ -429,6 +461,9 @@ impl Scanner {
         let mut all = true;
         for (dir, tabs) in folders {
             let folder = Folder::load_with(&dir, &mut state.files);
+            // Before the table is read: one that ends after it must differ.
+            let claudes = folder.pids().map(|pid| (pid, (self.starts)(pid)));
+            state.claudes.extend(claudes);
             let mut running = Vec::new();
             let mut pids = Vec::new();
             for tab in tabs {
@@ -445,6 +480,8 @@ impl Scanner {
             if running.is_empty() {
                 continue;
             }
+            // The table is read after the session files: the process of every
+            // file that was read is in it, unless it has ended.
             let children = if folder.is_empty() {
                 &without
             } else {
@@ -1004,6 +1041,14 @@ impl ScanLoop {
 }
 
 #[cfg(test)]
+#[path = "claude_scan_walks_tests.rs"]
+mod walks_tests;
+
+#[cfg(test)]
+#[path = "claude_scan_cost_tests.rs"]
+mod cost_tests;
+
+#[cfg(test)]
 #[path = "claude_scan_ended_tests.rs"]
 mod ended_tests;
 
@@ -1012,6 +1057,36 @@ mod tests {
     use super::*;
     use crate::terminal::ExitStatus;
     use std::fs;
+
+    #[test]
+    fn the_shells_of_the_agy_pass_go_with_their_tabs_and_their_daemon() {
+        let shells: Shells = Arc::new(|| {
+            let shell = Shell {
+                pid: 1,
+                ended: false,
+            };
+            Some(HashMap::from([(7, shell), (8, shell), (9, shell)]))
+        });
+        let scanner = Scanner::new(shells, Arc::new(Vec::new));
+        let slot = agy_scan::Slot::default();
+        let other = agy_scan::Slot::default();
+        scanner.watch_agy(7, Arc::clone(&slot));
+        scanner.watch_agy(8, Arc::clone(&other));
+        scanner.agy_pass();
+        let known = |scanner: &Scanner| {
+            let mut ids: Vec<_> = scanner.agy().shells.keys().copied().collect();
+            ids.sort_unstable();
+            ids
+        };
+        // Also none of a session that no tab has.
+        assert_eq!(known(&scanner), [7, 8]);
+        drop(other);
+        scanner.agy_pass();
+        assert_eq!(known(&scanner), [7]);
+        scanner.unreachable.store(true, Ordering::SeqCst);
+        scanner.agy_pass();
+        assert!(known(&scanner).is_empty());
+    }
 
     #[test]
     fn doubles_across_both_fields() {

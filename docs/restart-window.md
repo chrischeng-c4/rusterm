@@ -277,6 +277,29 @@ A saved state can hold one Claude session id in two tabs (an older Hangar could 
 
 A resuming tab does not stop being one because the user works in its shell: see #125.
 
+## A conversation in two tabs (#291)
+
+Design approved by the owner on 2026-12-27: [the tab](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-two-tabs), [the other states](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-two-tabs-states), [a narrow window](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-two-tabs-narrow). Rusterm says it and offers to go there. It closes and stops nothing, and no tab loses a conversation through it. The notice is the bar of [rename.md 5.1](rename.md#51-the-notice-in-a-tab-whose-conversation-was-not-resumed), in the same place; it takes no key and does not move the keyboard.
+
+**In each tab that has it.** A tab *has* a conversation here when its shell runs, the program in it is Claude and the tab holds the id of the conversation. A tab that is not started, whose shell ended or that only waits for the conversation does not count. A tab of another workspace or profile counts. It is a comparison of what the window holds already: no process and no file is looked at for it (`src/two_tabs.rs`). Agents are told apart, so that the same id of another kind of agent is another conversation ([#412](https://github.com/chrischeng-c4/rusterm/issues/412)).
+
+| | Text |
+|---|---|
+| Title | "This tab’s Claude conversation is also open in another tab" |
+| Text | "Tab “X” has it too. What you write in one does not appear in the other." |
+| The other tab is in another workspace | "Tab “X” in workspace “W” has it too. …" |
+| … in another profile | "Tab “X” in workspace “W” of profile “P” has it too. …" |
+| More than one other tab | "Tab “X” and 2 more tabs have it too. …" |
+| Buttons | "Go to that tab", and the X |
+
+- **A name is cut at its end** when it is longer than 23 characters, so that the text has one line at the usual width.
+- **More than one other tab:** the tabs are taken in the order of their tab ids, and each names the next one, the last the first. So "Go to that tab" leads through all of them, whatever the sidebar is sorted by.
+- **It goes by itself** when only one tab still has the conversation.
+- **The X** hides it in this tab until the conversation, or the set of tabs that have it, changes. This is kept for the run of the window only.
+- The names are shown in the window only. No log has them.
+
+**In a shell that was left behind.** A tab that waits for a conversation, or gave it up at the start because another tab got it, says so with the name of that tab: "This tab’s Claude conversation is open in another tab", "It was not opened a second time. Tab “X” has it.", with "Go to that tab", "Check again" and the X. "Has it" means here that the tab holds the id, also one that is not started yet, and also under the id that the conversation went on with. When no tab of Rusterm holds it, the notice says as before that it is open somewhere else. The tab that gave the id up gets the notice as one that "Resume" of the Inspector asked for: it is not saved, it goes when the tab has a conversation of its own and does not come back after that, and it does not change what a message to the tab is told. A closed tab that is reopened and gives its conversation up gets none.
+
 ## The effort of a resumed conversation (#384)
 
 Claude Code keeps the model of a conversation over `--resume`, but not the effort: it takes the level that its settings hold for the model. So Rusterm says it: the line that it types is `claude --resume <id> --effort <level>`, for every way to resume (the start of the window, the first look at a tab, a message to a tab that is not started, a reopened tab, and the button in the notice or the Inspector).

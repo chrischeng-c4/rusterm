@@ -317,6 +317,8 @@ struct Shared {
     asked: AtomicU64,
     /// The same as in `Work`, for a look without its lock.
     unseen: AtomicBool,
+    /// What tells these readers, and others, whether the window is seen.
+    seen: seen::Seen,
     /// The last question failed because `rustermd` is gone.
     lost: AtomicBool,
     /// It said that it ends, or its messages ended. It does not come back.
@@ -356,7 +358,8 @@ impl Shared {
     /// says. A key takes no lock of the readers for that.
     fn is_used(&self) {
         if self.unseen.load(Ordering::Acquire) {
-            self.is_seen(true);
+            // To everybody who goes by it, and so to these readers too.
+            self.seen.set(true);
         }
     }
 
@@ -559,13 +562,14 @@ impl Readers {
                 changed: Condvar::new(),
                 asked: AtomicU64::new(0),
                 unseen: AtomicBool::new(false),
+                seen: seen::of_this_window(),
                 lost: AtomicBool::new(false),
                 ended: AtomicBool::new(false),
             }),
             record: OnceLock::new(),
         });
         let heard = Arc::downgrade(&readers.shared);
-        seen::of_this_window().tell(move |seen| {
+        readers.shared.seen.tell(move |seen| {
             if let Some(shared) = heard.upgrade() {
                 shared.is_seen(seen);
             }
@@ -1392,6 +1396,19 @@ mod tests {
         // A command types too, and nobody looks.
         tab.send_control_input("b", false).unwrap();
         assert!(unseen(), "a command");
+        server.shutdown();
+    }
+
+    /// Such as the sampler, which would else go on as if nobody looks (#453).
+    #[test]
+    fn a_key_tells_everybody_that_the_window_is_in_use() {
+        let (server, _client, tab, seen) = covered("in-use-told");
+        let last = Arc::new(AtomicBool::new(true));
+        let heard = Arc::clone(&last);
+        seen.tell(move |seen| heard.store(seen, Ordering::SeqCst));
+        assert!(!last.load(Ordering::SeqCst));
+        tab.write_user(b"a").unwrap();
+        assert!(last.load(Ordering::SeqCst), "only the readers heard it");
         server.shutdown();
     }
 

@@ -2934,6 +2934,7 @@ fn displaced_tab(proto: &SavedTab, id: &str) -> SavedTab {
     tab.claude_session_id = None;
     tab.waiting_claude_session_id = Some(id.to_owned());
     tab.further_waiting_session_ids = Vec::new();
+    tab.other_agent = None;
     tab
 }
 
@@ -3019,6 +3020,7 @@ fn blank_like(proto: &SavedTab) -> SavedTab {
     tab.claude_session_id = None;
     tab.waiting_claude_session_id = None;
     tab.further_waiting_session_ids = Vec::new();
+    tab.other_agent = None;
     tab.session_name = None;
     tab.former_name = None;
     tab.last_status = None;
@@ -3711,6 +3713,16 @@ mod tests {
         // Above every process id of macOS.
         assert_eq!(Mac.start(200_001), None);
         assert_eq!(TABLES.with(std::cell::Cell::get), before);
+    }
+
+    #[test]
+    fn a_tab_made_from_another_has_not_its_agent() {
+        let proto: SavedTab = serde_json::from_str(
+            r#"{"folder":null,"other_agent":{"kind":"agy","session_id":"a"}}"#,
+        )
+        .unwrap();
+        assert_eq!(displaced_tab(&proto, "x").other_agent, None);
+        assert_eq!(blank_like(&proto).other_agent, None);
     }
 
     #[test]

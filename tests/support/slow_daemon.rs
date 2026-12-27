@@ -29,6 +29,8 @@ struct Held {
     said_end: bool,
     /// Connections from now on belong to another process.
     replaced: bool,
+    /// Fields that this `rustermd` is too old to know, in both directions.
+    unknown: &'static [&'static str],
     /// The next request of this kind loses its connection.
     cut: Vec<(String, Cut)>,
     subscribers: Vec<UnixStream>,
@@ -130,6 +132,11 @@ impl SlowDaemon {
         for stream in &mut self.held.0.lock().unwrap().subscribers {
             let _ = stream.write_all(line.as_bytes());
         }
+    }
+
+    /// From now on as a `rustermd` that does not know these fields.
+    pub fn without(&self, fields: &'static [&'static str]) {
+        self.held.0.lock().unwrap().unknown = fields;
     }
 
     /// Ends the connection of the next request of this kind.
@@ -257,13 +264,20 @@ fn relay(client: UnixStream, number: u64, upstream: &Path, held: &Shared) {
         if cut == Some(Cut::Before) {
             break;
         }
-        if to_server.write_all(line.as_bytes()).is_err() {
+        let unknown = held.0.lock().unwrap().unknown;
+        if to_server
+            .write_all(dropped(&line, unknown).as_bytes())
+            .is_err()
+        {
             break;
         }
         held.0.lock().unwrap().passed.insert(op.clone(), request);
         loop {
             line.clear();
             let heard = answers.read_line(&mut line).is_ok_and(|count| count > 0);
+            if heard {
+                line = dropped(&line, unknown);
+            }
             if heard && replaced && op == "hello" {
                 let mut hello: serde_json::Value = serde_json::from_str(&line).expect("json");
                 hello["daemon_pid"] = (std::process::id() + 1).into();
@@ -289,6 +303,27 @@ fn relay(client: UnixStream, number: u64, upstream: &Path, held: &Shared) {
     }
     let _ = to_server.shutdown(std::net::Shutdown::Both);
     let _ = to_client.shutdown(std::net::Shutdown::Both);
+}
+
+/// `line` without the fields that are named.
+fn dropped(line: &str, fields: &[&str]) -> String {
+    if fields.is_empty() {
+        return line.to_owned();
+    }
+    let mut value: serde_json::Value = serde_json::from_str(line).expect("json");
+    drop_from(&mut value, fields);
+    format!("{value}\n")
+}
+
+fn drop_from(value: &mut serde_json::Value, fields: &[&str]) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.retain(|key, _| !fields.contains(&key.as_str()));
+            map.values_mut().for_each(|value| drop_from(value, fields));
+        }
+        serde_json::Value::Array(all) => all.iter_mut().for_each(|value| drop_from(value, fields)),
+        _ => {}
+    }
 }
 
 fn wait(held: &Shared, op: &str, id: Option<u64>) {
