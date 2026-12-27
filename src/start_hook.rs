@@ -455,6 +455,21 @@ mod tests {
             assert!(!fs::symlink_metadata(&file).unwrap().is_symlink());
             assert_eq!(fs::read_to_string(&outside).unwrap(), text);
         }
+        // An agent can also add files there. The hook is restored all the same, the
+        // folder of `agy` holds nothing else again, and nothing is deleted.
+        fs::write(&file, "changed").unwrap();
+        fs::write(data.join("agent-start/agy/GEMINI.md"), "added").unwrap();
+        agent_args(&data).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), good);
+        assert_eq!(
+            fs::read_dir(data.join("agent-start/agy")).unwrap().count(),
+            1
+        );
+        let kept = fs::read_dir(&data)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.join("agy/GEMINI.md").is_file());
+        assert!(kept.is_some(), "what was added is kept aside");
         // A linked folder is left alone, and nothing is offered.
         let elsewhere = data.join("elsewhere");
         fs::create_dir(&elsewhere).unwrap();
