@@ -159,7 +159,7 @@ fn save(
     let wrapped = list
         .ops()
         .iter()
-        .filter(|op| matches!(op, ExtendedPaintOp::WrappedText(_)))
+        .filter(|op| format!("{op:?}").starts_with("WrappedText"))
         .count();
     println!("{name}: {wrapped} WrappedText operations");
     let shot = renderer
