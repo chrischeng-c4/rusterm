@@ -73,7 +73,7 @@ Limits, checked before anything is made:
 `claude` (the default) or `agy`, the [Antigravity CLI](#agy). The arguments of `claude` are `--name=<session name>`, `--model=<model>` and `--effort=<level>` when given, `--append-system-prompt <brief>`, then `--` and the task.
 
 - **Effort** ([#383](https://github.com/chrischeng-c4/rusterm/issues/383)). `--effort <level>` says how much the new session thinks. The levels are those of Claude Code: `low`, `medium`, `high`, `xhigh`, `max` (one list, `src/effort.rs`). Another word is refused before anything is made. Without the option the line is as before, and Claude Code takes its own setting. A choice that works: Haiku 5.5 `medium` for most work, Sonnet 5.6 `medium` for work that needs judgment, Opus 5.6 `low` for the few hard tasks. The effort of a tab is [kept over a resume](restart-window.md#the-effort-of-a-resumed-conversation-384).
-- **Brief.** Rush adds the [start text](agent-context.md) to a `claude` that it starts, but not when the line has a task, and this `claude` is not started by Rush. So `wt exec` adds it, once. `RUSTERM_AGENT_CONTEXT=0` turns it off.
+- **Brief.** `wt exec` adds the [start text](agent-context.md) to the system prompt of this `claude`, once, and takes `RUSTERM_START_HOOK` away from it, so that the [start hook](start-hook.md) does not give it a second time. `RUSTERM_AGENT_CONTEXT=0` turns both off.
 - **Profiles.** A tab with an own sign-in source starts `$RUSTERM_CLAUDE`, as the app does for its other lines.
 - **Program.** `claude` is looked up in the `PATH` of the tab. A shell alias or function called `claude` is not used.
 - **Session name.** `<workspace>:<name>` (#75), or `--session-name`. When an open tab has the name, a number is added.
@@ -85,7 +85,7 @@ Its arguments are `--no-server`, `--model=<model>` and `--effort=<level>` when g
 - `--no-server` keeps the session in the tab: without it a user setting can attach `agy` to a shared server, and then the agent's commands would not have the environment of this tab. Only this mode was measured.
 - The levels of `--effort` are those of Claude Code. `agy` also knows `none`, which is not taken.
 - `--session-name` is refused: `agy` has no name for a session.
-- It gets no start text of Rusterm and no skill.
+- The [start text](start-hook.md) comes by the hook: `wt exec` adds the `agy` arguments of `RUSTERM_AGENT_ARGS` in front. It gets no skill.
 - Not measured: whether a task whose first line starts with `/` or `!` is read by `agy` as one of its commands.
 - A folder that `agy` does not know yet makes it ask whether to trust it. Rusterm does not answer and does not write that setting.
 
@@ -110,13 +110,13 @@ Decided by the owner on 2026-12-22: **one switch** controls both the Rusterm ski
 | | On | Off |
 |---|---|---|
 | `CLAUDE_CODE_PLUGIN_DIRS` | the user's folders, then Rusterm's | the user's folders only |
-| Startup text (`RUSTERM_AGENT_BRIEF`) | as before | not set; `RUSTERM_AGENT_CONTEXT=0`, so neither rush nor `wt new` adds it |
+| Startup text | by the [start hook](start-hook.md) | not given; `RUSTERM_AGENT_CONTEXT=0`, so neither a hook, rush nor `wt new` adds it |
 | Status line of Claude (`RUSTERM_CLAUDE_SETTINGS`, [context-usage.md](context-usage.md)) | `--settings` for Claude, with the wrapper of Rusterm | not set |
 
 - **An older `rustermd` (0.7.1 from before this change) does not know the new `env_remove` field** and adds the startup text itself. Off is still plain there: the window also sends `RUSTERM_AGENT_CONTEXT=0`, which Rush honours, and an empty `CLAUDE_CODE_PLUGIN_DIRS` where it has no folder of the user's to keep. The variable `RUSTERM_AGENT_BRIEF` may then be in the tab, but nothing reads it. A restart of `rustermd` is not needed.
 - Off also wins when the environment of Rusterm itself has these variables, for example when it was started from a Rusterm tab. A `RUSTERM_AGENT_CONTEXT=0` that the user set stays when the switch is on.
 - The variable is in the [official list of environment variables](https://code.claude.com/docs/en/env-vars): `:` between paths, absolute or `~` paths, Claude Code 2.1.280 or later. An older version ignores it and starts as before.
-- No argument is added to `claude`, rush needs no change, and it works in every shell. `--plugin-dir` of the user still works.
+- No argument is added to `claude`, and it works in every shell. `--plugin-dir` of the user still works.
 - The plugin is in `claude-plugin/` in the data folder of the installation (the Preview app has its own). The app writes it at each start when the switch is on, so an update or a move needs nothing. The new folder is complete before it takes the place of the old one in one step (`renamex_np`), and it is never emptied, so a running session does not lose the skill. Only files that Rusterm writes are removed. A symlink in that place is refused, and so is a folder that holds a file that Rusterm did not write: it is left as it is, an error is printed, and the plugin is not updated.
 - An `env` block in the user's `settings.json` that sets the same variable wins over the tab's value.
 - Nothing is written to `~/.claude`, and a session outside Rusterm does not get the skill.

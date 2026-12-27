@@ -6,6 +6,96 @@ Issue [#422](https://github.com/chrischeng-c4/rusterm/issues/422), epic
 Code, `agy` and Codex get it through a hook that is brought in when the agent
 starts. Rusterm writes to no settings of an agent.
 
+## How the hook comes in
+
+| Agent | What brings it in | Who adds it |
+|---|---|---|
+| Claude Code | `hooks/hooks.json` in the plugin that Rusterm already loads with `CLAUDE_CODE_PLUGIN_DIRS` ([new-work.md](new-work.md)) | nobody: every shell |
+| `agy` | `--add-dir <data folder>/agent-start/agy`, which holds `.agents/hooks.json` | Rush, and `wt exec` for its own `agy` |
+| Codex | `--no-daemon -c 'hooks.SessionStart=[…]'` | [#444](https://github.com/chrischeng-c4/rusterm/issues/444) |
+
+**One script** (`plugin/hooks/start`) is in the plugin and in
+`<data folder>/agent-start/`. Its argument is the name of the agent, and it
+prints the file `<agent>.json` beside it, which Rusterm writes with the text of
+this build in the shape that the agent reads. It prints `{}` outside of a
+Rusterm tab, with `RUSTERM_AGENT_CONTEXT=0`, and when the file is missing. It
+asks the app nothing, needs no `rusterm` on the `PATH`, and ends with 0.
+
+**The command of the hook does not change after a release**, because Codex asks
+the user again for a changed command. What changes goes into the script and the
+files beside it.
+
+### Once, never twice
+
+Rush v0.9.1 and v0.9.2 add the text to a `claude` themselves. So each tab is told
+which way it has:
+
+- When `rustermd` (or the window, for a tab of its own) starts a shell whose
+  plugin folder of Rusterm holds the hook, it sets `RUSTERM_START_HOOK` to the id
+  of the tab and `RUSTERM_AGENT_BRIEF` to an **empty string**. Rush then adds no
+  text and still passes `RUSTERM_CLAUDE_SETTINGS`, so the status line works.
+- The script gives Claude Code the text only when `RUSTERM_START_HOOK` is equal to
+  `RUSTERM_SESSION_ID`.
+- A tab that was started before the update has no `RUSTERM_START_HOOK`: the hook
+  in the rewritten plugin folder says nothing, and Rush adds the text as before.
+  The same with a `rustermd` from before this change.
+- `wt exec` adds the text to the system prompt of its `claude` as before, and takes
+  `RUSTERM_START_HOOK` away from it.
+- The `settings.json` of Claude Code that the tab uses can turn hooks off
+  (`disableAllHooks`, `allowManagedHooksOnly`) or set `CLAUDE_CODE_PLUGIN_DIRS`
+  itself. Then the tab keeps the old way.
+
+### Claude Code: what the hook does
+
+Measured with 2.1.358, `-p`, a plugin from `CLAUDE_CODE_PLUGIN_DIRS`, a temporary
+`HOME` and `CLAUDE_CONFIG_DIR` and a stand-in model on the same Mac: at a start,
+after a resume and after `/compact` the request holds the text **once**. The hook
+runs again at each of them; a resume does not add the same text a second time, and
+a compaction drops the old copy and gets a new one. A fork is from
+the [documentation](https://code.claude.com/docs/en/hooks#sessionstart) only.
+
+`/clear` was tried in an interactive session with the same stand-in: the request
+after it holds the text once. In a folder that is not trusted yet, the hook runs
+after the user answers the trust dialog, and the text is in the first request.
+
+**The text weighs less by its place.** Before, it was in the system prompt; now it
+is a message of the conversation (role `system`). The documentation does not say
+how much that matters for a hook.
+
+### Who gets the text now and did not before
+
+A `claude` in a tab with a shell that is not Rush, with a task on its line, with
+`-p`, with a system prompt of the user, or with an option that Rush does not know.
+
+### The folder that `agy` gets
+
+`--add-dir` makes the folder part of the workspace of the agent, so the agent may
+be able to write there, and a changed hook would run at the next start. So the
+folder `agent-start/` holds only the hook, its script and the texts: no socket, no
+program, no state. It is compared and written again **at each tab that opens**, and
+a symlink in it is never written through. The plugin folder of Claude Code is
+written the same way. A tab gets `RUSTERM_START_HOOK` only when the hook in the
+plugin folder is what this build writes.
+
+### The switch in Settings
+
+Off: no plugin folder, no `RUSTERM_START_HOOK`, no `RUSTERM_AGENT_ARGS` in tabs
+that are opened from then on. The files in the data folder of Rusterm stay, because
+a tab that is open keeps what it has and an `agy` started there with a missing
+folder could fail. Nothing was written to the settings of an agent.
+
+### Known limits
+
+- The text is a message of the conversation, not part of the system prompt, so it
+  may weigh less than before.
+- A Claude Code older than 2.1.280 does not load the plugin folder. It got the text
+  from Rush before and gets none now.
+- Hooks turned off by the settings of a project or of an organisation, or
+  `--bare`: no text.
+- `agy` started by its full path or from another shell: no text.
+- `agy`: whether it asks to trust the added folder is not measured, and not whether
+  the text comes again after a resume or `/clear`.
+
 ## What Rusterm tells Rush
 
 A specification for Rush. Nothing of it needs a change in a released Rusterm:
@@ -29,7 +119,8 @@ A JSON object. Each key is the name of a program.
     "task": false
   },
   "codex": {
-    "args": ["--no-daemon", "-c", "hooks.SessionStart=[…]"],
+    "args": ["--no-daemon"],
+    "more": { "args": ["-c", "hooks.SessionStart=[…]"], "unless": ["hooks.SessionStart", "hooks="] },
     "flags": ["--search"],
     "values": ["-m", "--model"],
     "task": true,
@@ -46,6 +137,7 @@ A JSON object. Each key is the name of a program.
 | `flags` | strings | Known options without a value |
 | `values` | strings | Known options with one value: the next argument, or `--name=value` for a long option |
 | `task` | boolean, default `false` | One argument that is a task is allowed. A task is what Rush already takes for a task of `claude`: it does not start with `-` and has a character other than ASCII letters, digits, `-` and `_` |
+| `more` | object | A second group of arguments: `args` (strings) are added after `args`, **unless** a value of an option on the line starts with one of the strings of `unless`. Then only `args` of the program are added |
 | `commands` | object | Subcommands that start a session. The key is the word |
 | `commands.<word>.flags`, `.values` | strings | Known options of this command, **besides** those of the program |
 | `commands.<word>.words` | number, default `0` | How many arguments that are not options may follow the word. Any text, also a plain word such as a session id |
@@ -54,9 +146,9 @@ A JSON object. Each key is the name of a program.
 
 All of this:
 
-1. The command is the plain name of a key: no `/`, no alias, no function, no
-   builtin and no guarded program of Rush. Aliases and functions of the user come
-   first.
+1. The command **after aliases are expanded** is the plain name of a key, without
+   a `/`. A function of that name comes first and gets nothing; a `codex` that a
+   function runs gets the arguments.
 2. Standard input and output are terminals, after redirections and pipes.
 3. `RUSTERM_SESSION_ID` is a whole number, `RUSTERM_SOCKET` is set and
    `RUSTERM_AGENT_CONTEXT` is not `0` (with the assignments of this command).
@@ -86,19 +178,23 @@ The arguments go to the program as they are: no expansion, no split, no shell.
 
 ### Reading and limits
 
-- Read once, when an interactive Rush starts, before the profile files. A later
-  change in the shell has no effect. Not for `rush -c`, scripts and shims.
+- `RUSTERM_AGENT_ARGS` and `RUSTERM_START_HOOK` are read once, when an interactive
+  Rush starts, before the profile files. A later change in the shell has no
+  effect. Not for `rush -c`, scripts and shims.
 - Taken only when `RUSTERM_SESSION_ID` is a whole number.
 - It stays in the environment of child programs, like `RUSTERM_CLAUDE_SETTINGS`.
   It holds no secret.
-- Limits: 16 KiB in all; 8 programs; `args` 16 entries of at most 4 KiB each, no
-  NUL byte; `flags` and `values` 64 entries each; 8 commands; `words` at most 8.
-  A name of a program or a command is `[a-z][a-z0-9_-]{0,31}`.
-- A value that is not valid JSON, or is over a limit, or has a wrong type: all of
-  it is ignored and the shell starts as usual, without a message on each prompt.
-- A key that Rush does not know, in the entry of a program or a command: that
-  program is ignored. A later Rusterm can then add a condition without an older
-  Rush adding arguments where it must not.
+- Limits: 16 KiB in all, which holds whatever the other limits allow; 8 programs;
+  `args` 16 entries of at most 4 KiB each, no NUL byte; `flags` and `values` 64
+  entries each; 8 commands; `words` at most 8. A name of a program or a command is
+  `[a-z][a-z0-9_-]{0,31}`.
+- **All of it is ignored** when it is not valid JSON, has a key twice, has a name of
+  a program or command that is not as above, is over a limit or has a wrong type.
+  The shell starts as usual, without a message on each prompt.
+- **Only that program is ignored** when Rush implements the name itself or guards it
+  (for example `git`, `gh`, `rm`, `sudo`), and when its entry or one of its
+  commands has a key that Rush does not know. A later Rusterm can then add a
+  condition without an older Rush adding arguments where it must not.
 - **Rusterm answers for the content.** Nothing from a repository, the name of a
   workspace or tab, or output of a terminal goes into it.
 - `claude` is not in it. It stays with `RUSTERM_CLAUDE_SETTINGS`.
@@ -110,13 +206,35 @@ then also sets `RUSTERM_AGENT_BRIEF` to an empty string, which Rush v0.9.1 takes
 as "no text". One case is left: a second interactive Rush that is started inside
 the tab finds no `RUSTERM_AGENT_BRIEF` (the first one removed it) and adds the
 text that Rush has built in. So: **when `RUSTERM_START_HOOK` is equal to
-`RUSTERM_SESSION_ID`, Rush adds no `--append-system-prompt`.**
+`RUSTERM_SESSION_ID`, Rush takes the start text as an empty string. The
+`--settings` of the status line are not affected.**
 
 ### An older Rush
 
 It does not know `RUSTERM_AGENT_ARGS`: `agy` and `codex` start as they were typed,
 without the start text, and `codex` without `--no-daemon`
 ([codex.md](codex.md#the-shared-server)).
+
+### Measured with `codex` 0.180.0, 2026-12-27
+
+In a terminal without a window, with a temporary `HOME` and `CODEX_HOME` and a
+stand-in model on the same Mac. The hooks of this test ran without the approval
+question (`--dangerously-bypass-hook-trust`, which Rusterm never passes).
+
+| Line | Start hooks that ran |
+|---|---|
+| a `SessionStart` hook in the user's `config.toml`, none on the line | the user's |
+| the same, and `-c 'hooks.SessionStart=[ours]'` | both: ours does **not** replace the hooks of `config.toml` |
+| `codex resume --no-daemon -c ours <id>`, and the same with `fork` | ours and the user's: the arguments work directly after the word |
+| `-c ours -c theirs` | theirs: the later one replaces the earlier |
+| `-c theirs resume -c ours <id>` | **ours**: a `-c` after the word wins over one before it |
+
+The last row is why `more` has `unless`: a user who gives hooks on the line keeps
+them, and gets no start text of Rusterm.
+
+For `agy`: that options work in front of the others is read in its help only, and
+that two `--add-dir` both load their hooks is **not measured** (a run needs a
+signed-in `agy`).
 
 ### What Rusterm puts in it
 
