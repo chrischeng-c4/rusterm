@@ -29,7 +29,10 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn socket_path(label: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = PathBuf::from(format!("/tmp/rt-ask-{label}-{}-{n}.sock", std::process::id()));
+    let path = PathBuf::from(format!(
+        "/tmp/rt-ask-{label}-{}-{n}.sock",
+        std::process::id()
+    ));
     let _ = std::fs::remove_file(&path);
     path
 }
@@ -110,7 +113,10 @@ impl Window {
     }
 
     fn screen(&mut self, caller: &Caller) -> String {
-        let read = self.rpc("tab.read", json!({"session_id": caller.session, "lines": 200}));
+        let read = self.rpc(
+            "tab.read",
+            json!({"session_id": caller.session, "lines": 200}),
+        );
         read["text"].as_str().unwrap_or_default().to_owned()
     }
 
@@ -160,10 +166,16 @@ impl Window {
     }
 
     fn key(&mut self, key: Key, modifiers: Modifiers) {
-        self.harness
-            .runtime_mut()
-            .key(&KeyPress::new(key, modifiers))
-            .expect("the key is taken");
+        let press = KeyPress::new(key, modifiers);
+        // As the app: a chord with Command is a shortcut of the window.
+        let runtime = self.harness.runtime_mut();
+        if modifiers.meta {
+            assert!(runtime.shortcut(&press).expect("the shortcut is taken"));
+        } else {
+            runtime.key(&press).expect("the key is taken");
+        }
+        // The window gives the keyboard with its next wake.
+        self.harness.settle(Duration::from_millis(50), LIMIT);
         self.harness.draw();
     }
 
@@ -184,8 +196,18 @@ impl Window {
         };
         let mut out = String::new();
         let mut err = String::new();
-        asked.stdout.take().unwrap().read_to_string(&mut out).unwrap();
-        asked.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+        asked
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        asked
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
         (status.code().unwrap_or(-1), out, err)
     }
 
@@ -523,10 +545,15 @@ fn the_panel_changes_the_size_of_the_terminal_once() {
         "tab.send",
         json!({
             "session_id": caller.session,
-            "text": "trap 'echo SIZE-CHANGED' WINCH; echo ready; while :; do sleep 1; done",
+            "text": "sh -c 'trap \"echo SIZE-CHANGED\" WINCH; echo ready; while :; do sleep 1; done'",
         }),
     );
-    let changes = |screen: &str| screen.lines().filter(|l| l.trim() == "SIZE-CHANGED").count();
+    let changes = |screen: &str| {
+        screen
+            .lines()
+            .filter(|l| l.trim() == "SIZE-CHANGED")
+            .count()
+    };
     let wait = |window: &mut Window, caller: &Caller, want: usize| {
         let deadline = Instant::now() + LIMIT;
         while changes(&window.screen(caller)) < want {
@@ -563,9 +590,7 @@ fn a_question_that_waits_costs_the_window_nothing() {
     let caller = window.caller();
     let mut asked = caller.ask(&[], &login());
     window.shows("ask-panel");
-    window
-        .harness
-        .settle(Duration::from_millis(500), LIMIT);
+    window.harness.settle(Duration::from_millis(500), LIMIT);
     let before = window.harness.frame().clone();
     window.harness.draw();
     assert_eq!(&before, window.harness.frame());
@@ -622,11 +647,20 @@ fn a_question_that_breaks_a_rule_is_refused_as_a_whole() {
         (
             with(
                 "options",
-                json!([option("1"), option("2"), option("3"), option("4"), option("5")]),
+                json!([
+                    option("1"),
+                    option("2"),
+                    option("3"),
+                    option("4"),
+                    option("5")
+                ]),
             ),
             "options",
         ),
-        (with("options", json!([option("x"), option(" x ")])), "label"),
+        (
+            with("options", json!([option("x"), option(" x ")])),
+            "label",
+        ),
         (
             with(
                 "options",
@@ -642,9 +676,18 @@ fn a_question_that_breaks_a_rule_is_refused_as_a_whole() {
         (with("question", json!("\u{202e}turned")), "question"),
         (with("question", json!("   ")), "question"),
         (with("question", json!(long)), "question"),
-        (with("question", json!("a\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}")), "question"),
+        (
+            with(
+                "question",
+                json!("a\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}"),
+            ),
+            "question",
+        ),
         (with("name", json!("a name that is far too long")), "name"),
-        (with("options", json!([option("x\ty"), option("y")])), "label"),
+        (
+            with("options", json!([option("x\ty"), option("y")])),
+            "label",
+        ),
         (with("name", json!("two\nlines")), "name"),
         (with("multiSelect", json!(true)), "multiSelect"),
     ];
@@ -810,7 +853,10 @@ fn the_tool_says_what_it_is_not_for_and_goes_with_the_integration() {
     let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
     let tool = |answer: &Value| {
         let tools = answer["result"]["tools"].as_array().expect("tools");
-        tools.iter().find(|t| t["name"] == "rusterm_ask_user").cloned()
+        tools
+            .iter()
+            .find(|t| t["name"] == "rusterm_ask_user")
+            .cloned()
     };
     let mut on = Mcp::start(&caller, &[]);
     on.send(list.clone());
@@ -850,8 +896,10 @@ fn a_cancelled_call_and_a_closed_input_take_the_question_away() {
     let mut mcp = Mcp::start(&caller, &[]);
     mcp.send(tool_call(7, login()));
     window.shows("ask-panel");
-    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
-        "params": {"requestId": 7}}));
+    mcp.send(
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": 7}}),
+    );
     window.gone("ask-panel");
     window.shows("ask-notice");
     // A cancelled call gets no answer.
