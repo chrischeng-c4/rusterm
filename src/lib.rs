@@ -147,6 +147,7 @@ pub mod terminal;
 mod threads;
 pub mod transport;
 mod tty;
+mod turn_count;
 mod typed_ahead;
 mod view;
 mod waiting_ids;

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 
 use crate::names::CLI;
+use crate::turn_count::Count;
 
 /// What takes longer than this is late.
 pub(crate) const LIMIT: Duration = Duration::from_millis(100);
@@ -55,6 +56,8 @@ struct Line {
 /// What the writer hears.
 enum News {
     Line(Box<Line>),
+    /// A line of the count of the turns.
+    Count(String),
     /// The window has turns again.
     Turns,
 }
@@ -173,6 +176,16 @@ impl Record {
         turns.began.store(true, Ordering::SeqCst);
         if turns.asleep.swap(false, Ordering::SeqCst) {
             let _ = self.0.news.try_send(News::Turns);
+        }
+    }
+
+    /// Never waits. A line of the count that finds no place is lost.
+    fn send_count(&self, line: String) {
+        #[cfg(test)]
+        self.0.open.fetch_add(1, Ordering::AcqRel);
+        if self.0.news.try_send(News::Count(line)).is_err() {
+            #[cfg(test)]
+            self.0.open.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -305,6 +318,13 @@ impl Writer {
                     #[cfg(test)]
                     self.open.fetch_sub(1, Ordering::AcqRel);
                 }
+                Ok(News::Count(line)) => {
+                    self.look();
+                    // Not worth a word: the next one comes in a minute.
+                    let _ = append(&self.file.with_file_name("turns.jsonl"), &(line + "\n"));
+                    #[cfg(test)]
+                    self.open.fetch_sub(1, Ordering::AcqRel);
+                }
                 Ok(News::Turns) => self.look(),
                 Err(RecvTimeoutError::Timeout) => {
                     self.look();
@@ -397,6 +417,17 @@ struct Turn {
     /// The open parts: when each began, and the time of the parts inside it.
     open: Vec<(Instant, Duration)>,
     done: Vec<(&'static str, Duration)>,
+    count: Count,
+}
+
+impl Turn {
+    /// Has the count so far written.
+    fn write_count(&mut self, now: Instant, has_run: Duration) {
+        let mut line = self.count.take(now, has_run);
+        line.insert("at".to_owned(), time_text(SystemTime::now()).into());
+        line.insert("load".to_owned(), load().into());
+        self.record.send_count(Value::Object(line).to_string());
+    }
 }
 
 thread_local! {
@@ -415,6 +446,7 @@ fn turn_begins() {
         turn.number += 1;
         turn.open.clear();
         turn.done.clear();
+        turn.count.turn_begins();
         turn.record.turn_begins();
     });
 }
@@ -431,13 +463,19 @@ pub(crate) fn turn_ends() {
             return;
         };
         let now = Instant::now();
+        let has_run = thread_ran();
+        let ran = has_run.saturating_sub(had_run);
+        turn.count.turn_ends(&turn.done, ran, hidden);
+        if turn.count.is_due(now) {
+            turn.write_count(now, has_run);
+        }
         // The turn in which the window comes back began while it was hidden.
         let was_hidden = std::mem::replace(&mut turn.was_hidden, hidden);
         if now - began < LIMIT || hidden || was_hidden {
             return;
         }
         let mut line = Line::new("turn", began, now);
-        line.cpu = Some(thread_ran().saturating_sub(had_run));
+        line.cpu = Some(ran);
         let named: Duration = turn.done.iter().map(|(_, time)| *time).sum();
         turn.done.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
         let parts = turn.done.iter().take(MOST_PARTS);
@@ -459,6 +497,7 @@ pub(crate) fn watch(record: &Record) {
         number: 0,
         open: Vec::new(),
         done: Vec::new(),
+        count: Count::new(thread_ran()),
     };
     let first = TURN.with_borrow_mut(|now| now.replace(turn).is_none());
     if let Some(began) = OPENING.get() {
@@ -504,13 +543,23 @@ impl Drop for Opening {
     }
 }
 
+/// Something of `cause` reached the thread of the window. On a thread without
+/// turns it is nothing.
+pub(crate) fn came(cause: &str) {
+    in_turn(|turn| turn.count.came(cause));
+}
+
 /// Writes the count of the turns now.
 #[cfg(test)]
-pub(crate) fn count_ends() {}
+pub(crate) fn count_ends() {
+    in_turn(|turn| turn.write_count(Instant::now(), thread_ran()));
+}
 
 /// How long one line of the count covers.
 #[cfg(test)]
-pub(crate) fn count_every(_every: Duration) {}
+pub(crate) fn count_every(every: Duration) {
+    in_turn(|turn| turn.count.every(every));
+}
 
 /// One turn of this thread, for a test without a run loop.
 #[doc(hidden)]

@@ -4,7 +4,7 @@ Rusterm writes one line when the window, a key or a picture was late (#296). It 
 
 ## Where it is and how to read it
 
-`slow.jsonl` in the data folder of the channel, next to `workspaces.json` (`~/Library/Application Support/rusterm/` or `rusterm-preview/`). One JSON object in each line, the newest last. At 256 KB the file becomes `slow.1.jsonl`, which replaces the one before it, so the two never take more than 512 KB. Only the user can read them. Both can be deleted at any time.
+`slow.jsonl` in the data folder of the channel, next to `workspaces.json` (`~/Library/Application Support/rusterm/` or `rusterm-preview/`). One JSON object in each line, the newest last. At 256 KB the file becomes `slow.1.jsonl`, which replaces the one before it, so the two never take more than 512 KB. Only the user can read them. Both can be deleted at any time. Beside them `turns.jsonl` [counts the turns](#what-made-the-thread-work-turnsjsonl).
 
 ```sh
 tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
@@ -42,6 +42,24 @@ tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
 
 A stage for the frame itself, with `gpu` and `drawable`, follows with the hook of chrischeng-c4/surface#614.
 
+## What made the thread work: `turns.jsonl`
+
+Turns that were in time are not lines of the record, but many of them are what the window's thread costs (#467). Each turn is added up, and after about a minute one line goes to `turns.jsonl`, beside `slow.jsonl`, with the same largest size and one older file (`turns.1.jsonl`). Unlike the record it goes on while nobody sees the window.
+
+```json
+{"at":"…","s":60,"thread":312.4,"load":6.1,"unseen":0,"values":{"hidden tab":40,"shown tab":120,"system metrics":30},"turns":{"shown tab":{"n":118,"view":118,"ms":201.3},"system metrics":{"n":30,"view":30,"ms":48.0},"none":{"n":52,"view":9,"ms":20.1}}}
+```
+
+| Name | What it is |
+| --- | --- |
+| `s` | The seconds that the line covers. A time while the Mac slept does not count. |
+| `thread` | The processor time of the window's thread in them, in ms. What it has over the sum of the turns ran between turns. |
+| `values` | How often something of each cause came. Several can share a turn. |
+| `turns` | The turns by all the causes that they had, as `hidden tab + system metrics`: `n` how many, `view` how many of them built the view, `ms` the processor time of the thread in them, the drawing included. |
+| `unseen` | The turns at whose end nobody could see the window. |
+
+The causes are the sources of `redraws` (`shown tab`, `hidden tab`, `closed tab`, `system metrics`, `elapsed time`, `changed files`, `transcripts`, `pull request`, `control command`, `answer`, `telemetry`, `hive`), `key`, `start of a tab`, `open window` and `other`. `control command` has also the work that comes back from another thread. A turn in `none` had none of them: the pointer, the wheel, a shortcut, what Surface, Weave or macOS do by themselves, and results that have no name yet. A line is written at the end of a turn, so a window with no turns writes none, and what was not written when the window ends is not kept.
+
 ## What it cannot say
 
 - Whether the picture reached the screen. Both `picture` stages end when the view is built. What Surface does after that, and a GPU or a display that is late, needs a hook there (chrischeng-c4/surface#614). A window that stands still without any line here points to that.
@@ -58,7 +76,7 @@ Only numbers and names from a fixed list in the code. No text or title of a tab,
 
 ## How it works
 
-`src/slow_record.rs` has all of it. The limit is 100 ms for each stage.
+`src/slow_record.rs` has all of it, apart from the sums of the count in `src/turn_count.rs`. The limit is 100 ms for each stage.
 
 - **A turn** is measured by an observer of the run loop (`CFRunLoopObserver`), so it also covers what Surface and macOS do, without a hook in them. It starts after the wait and ends before the next one, behind the observer of winit, which draws there. winit registers its own observer when the event loop is made, before the window, and equal ones run in the order in which they were registered. The end of one run of the loop is not the end of a turn: AppKit handles an event after it. A dialog of macOS runs a loop inside the turn. Each of its turns counts for itself, and what began before it counts only from there.
 - **Parts** are guards on the stack (`part("view")`). On a thread without a turn they do nothing. The lock of the readers is tried first, so a free one costs nothing more.
