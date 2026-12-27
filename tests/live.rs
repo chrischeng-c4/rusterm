@@ -2,6 +2,7 @@
 
 mod support;
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -1838,6 +1839,87 @@ fn background_notification(other_profile: bool) {
         "{:?}",
         notes[0]
     );
+}
+
+/// Nothing changes in the tab, so the window has to look again by itself (#414).
+#[test]
+fn a_sign_in_report_of_agy_notifies_when_it_stays_for_5_seconds() {
+    let (mut harness, notes, gate, _scratch) = hidden_tab_of_agy("auth-stays", "read x");
+    std::fs::write(&gate, "").unwrap();
+    let start = Instant::now();
+    while notes.lock().unwrap().is_empty() {
+        let left = PATIENCE.saturating_sub(start.elapsed());
+        assert!(harness.take_wake(left), "notification never delivered");
+    }
+    assert!(start.elapsed() >= Duration::from_secs(5), "{:?}", start.elapsed());
+    let notes = notes.lock().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].title.contains("(agy) · Auth"), "{:?}", notes[0]);
+}
+
+#[test]
+fn a_sign_in_report_of_agy_that_is_replaced_notifies_nobody() {
+    let idle = report("state=idle:app=antigravity");
+    let then = format!("sleep 1; {idle}; read x");
+    let (mut harness, notes, gate, _scratch) = hidden_tab_of_agy("auth-goes", &then);
+    std::fs::write(&gate, "").unwrap();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(7) {
+        harness.take_wake(Duration::from_millis(100));
+    }
+    assert!(notes.lock().unwrap().is_empty(), "{:?}", notes.lock().unwrap());
+}
+
+type Notes = std::sync::Arc<std::sync::Mutex<Vec<rusterm::notify::Notification>>>;
+
+/// A window with a tab out of view that says it waits to sign in once the file
+/// `gate` is there, and then runs `then`.
+fn hidden_tab_of_agy(
+    name: &str,
+    then: &str,
+) -> (weave_desktop::testing::Harness, Notes, PathBuf, Scratch) {
+    use rusterm::notify::{Notification, Notifier};
+    use std::sync::Arc;
+
+    struct Spy(Notes);
+    impl Notifier for Spy {
+        fn send(&self, notification: &Notification) {
+            self.0.lock().unwrap().push(notification.clone());
+        }
+    }
+
+    let notes = Notes::default();
+    let sink: Arc<dyn Notifier> = Arc::new(Spy(Arc::clone(&notes)));
+    let scratch = Scratch::new(name);
+    let gate = scratch.0.join("go");
+    let auth = report("state=blocked:app=antigravity:kind=auth");
+    let mut first = sh(&format!(
+        "while [ ! -e \"$GATE\" ]; do sleep 0.02; done; {auth}; {then}"
+    ));
+    first.env.push(("GATE".into(), gate.clone().into()));
+    let second = sh("read line");
+    let next = AtomicUsize::new(0);
+    let clipboard = surface_platform::Clipboard::memory();
+    let mut harness = weave_desktop::testing::Harness::open(1000., 600., move |wake| {
+        let sink = Arc::clone(&sink);
+        rusterm::live_app_with_notifier(
+            move || wake.wake(),
+            move || {
+                let nth = next.fetch_add(1, Ordering::Relaxed) + 1;
+                Ok(Launch {
+                    options: if nth == 1 { &first } else { &second }.clone(),
+                    fallback: false,
+                })
+            },
+            clipboard,
+            None,
+            sink,
+        )
+    });
+    harness.runtime_mut().activate("new-session").unwrap();
+    harness.draw();
+    harness.draw();
+    (harness, notes, gate, scratch)
 }
 
 #[test]
