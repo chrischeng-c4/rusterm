@@ -1,7 +1,7 @@
 //! The macOS side: open a PTY, start the program in it, and wait for events
 //! with kqueue.
 
-use super::status::Member;
+use super::status::{Look, Member};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
@@ -300,28 +300,74 @@ fn group_of(session: libc::pid_t, group: libc::pid_t) -> Vec<libc::pid_t> {
         .collect()
 }
 
-/// The same with the start and the state of each. A process that has ended and
-/// waits to be reaped is not among them.
-pub(super) fn members(session: libc::pid_t, group: libc::pid_t) -> Vec<Member> {
-    let member = |pid: libc::pid_t| {
-        // SAFETY: a plain struct that the call fills, with its size.
-        let (info, read, size) = unsafe {
-            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
-            let size = std::mem::size_of_val(&info) as libc::c_int;
-            let read =
-                libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size);
-            (info, read, size)
+/// The jobs of one terminal, asked of the system.
+pub(super) struct Jobs<'a> {
+    pub master: &'a File,
+    pub session: libc::pid_t,
+}
+
+impl Look for Jobs<'_> {
+    fn group(&self) -> libc::pid_t {
+        // SAFETY: a plain call on an open fd.
+        unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) }
+    }
+
+    fn members(&self, job: libc::pid_t) -> Vec<Member> {
+        let member = |pid| {
+            let info = bsd_info(pid)?;
+            Some(Member {
+                pid,
+                born: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+                stopped: info.pbi_status == libc::SSTOP,
+            })
         };
-        (read == size && info.pbi_status != libc::SZOMB).then(|| Member {
-            pid,
-            born: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
-            stopped: info.pbi_status == libc::SSTOP,
+        group_of(self.session, job)
+            .into_iter()
+            .filter_map(member)
+            .collect()
+    }
+
+    /// Whether one of its standard streams is its controlling terminal.
+    fn holds_terminal(&self, pid: libc::pid_t) -> bool {
+        /// `struct vnode_fdinfo` of `<sys/proc_info.h>`, which `libc` has
+        /// without its first part.
+        #[repr(C)]
+        struct VnodeFd {
+            file: [u64; 3],
+            vnode: libc::vnode_info,
+        }
+        /// The same header; `libc` does not have it.
+        const PROC_PIDFDVNODEINFO: libc::c_int = 1;
+        let Some(terminal) = bsd_info(pid).map(|info| info.e_tdev) else {
+            return false;
+        };
+        (0..3).any(|fd| {
+            // SAFETY: a plain struct that the call fills, with its size.
+            unsafe {
+                let mut info: VnodeFd = std::mem::zeroed();
+                let size = std::mem::size_of_val(&info) as libc::c_int;
+                let read = libc::proc_pidfdinfo(
+                    pid,
+                    fd,
+                    PROC_PIDFDVNODEINFO,
+                    (&raw mut info).cast(),
+                    size,
+                );
+                read == size && info.vnode.vi_stat.vst_rdev == terminal
+            }
         })
-    };
-    group_of(session, group)
-        .into_iter()
-        .filter_map(member)
-        .collect()
+    }
+}
+
+/// `None` for a process that has ended.
+fn bsd_info(pid: libc::pid_t) -> Option<libc::proc_bsdinfo> {
+    // SAFETY: a plain struct that the call fills, with its size.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of_val(&info) as libc::c_int;
+        let read = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size);
+        (read == size).then_some(info)
+    }
 }
 
 pub(super) fn signal_group(group: libc::pid_t, signal: libc::c_int) {

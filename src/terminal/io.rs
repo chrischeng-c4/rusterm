@@ -118,13 +118,12 @@ impl Io {
         if !screen.records.follows_jobs() && !screen.keyboard.has_main_owner() {
             return;
         }
-        let front = self.process.foreground_job(&self.shared.master);
-        let session = self.process.id();
-        let there = |job| self.process.has_group(job);
-        screen
-            .records
-            .jobs(front, there, |job| pty::members(session, job));
-        let gone = |job| front.is_none() || !there(job);
+        let jobs = pty::Jobs {
+            master: &self.shared.master,
+            session: self.process.id(),
+        };
+        let front = screen.records.jobs(jobs.session, &jobs);
+        let gone = |job| front != Some(job) && (front.is_none() || !self.process.has_group(job));
         if screen.keyboard.drop_gone_job(gone) {
             screen.invalidate();
         }

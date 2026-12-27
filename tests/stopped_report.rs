@@ -438,10 +438,10 @@ fn a_program_that_has_ended_before_the_stop_does_not_report_again() {
         "ended",
         &format!("say working; echo UP\n{}", gate.wait()),
     );
-    shell.line("/bin/sh -c '/bin/sh $1; echo AFTER; read y; echo BACK-$y; read y' wrapper $SCRIPT");
+    shell.line("/bin/sh -c '/bin/sh $1; echo AFTER-$((1+1)); read y; echo BACK-$y; read y' wrapper $SCRIPT");
     shell.reports(working("one"));
     gate.open();
-    shell.see("AFTER");
+    shell.see("AFTER-2");
     shell.stop();
     shell.line("fg");
     shell.line("now");
@@ -458,7 +458,8 @@ fn a_helper_without_the_terminal_may_end_before_the_stop() {
     let path = script(
         &shell,
         "helper",
-        "sleep 60 </dev/null >/dev/null 2>&1 &\nsay working; echo UP\n\
+        "sleep 60 </dev/null >/dev/null 2>&1 &\n\
+         sleep 0.2 </dev/null >/dev/null 2>&1\nsay working; echo UP\n\
          read x; kill $!; wait; echo GONE; read x",
     );
     shell.line("/bin/sh $SCRIPT");

@@ -11,6 +11,7 @@ use base64::alphabet::STANDARD;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 
 /// The answer to the feature detection query. It names no states and no
 /// kinds, which means those of revision 0.4.
@@ -505,6 +506,18 @@ pub(super) struct Member {
     pub stopped: bool,
 }
 
+/// What the records ask about the jobs of the terminal. Each call costs system
+/// calls.
+pub(super) trait Look {
+    /// The process group that has the terminal now.
+    fn group(&self) -> i32;
+    /// The processes of the job `job`.
+    fn members(&self, job: i32) -> Vec<Member>;
+    /// Whether the process reads or writes the terminal itself. A helper of a
+    /// program often does not, and comes and goes.
+    fn holds_terminal(&self, pid: i32) -> bool;
+}
+
 #[derive(Clone)]
 struct Record {
     id: String,
@@ -517,11 +530,14 @@ struct Record {
     /// The job that sent the report. `None` for the shell itself.
     sender: Option<i32>,
     updated: u64,
-    /// The processes of the job, by id and start, at the first look after the
-    /// report. In [`Records::kept`] those that were there at the stop too.
+    /// The processes of the job that hold the terminal, by id and start, at
+    /// the first look after the report. All of the job when none holds it.
     processes: Option<Vec<(i32, u64)>>,
     /// It is in [`Records::kept`], and its job was seen stopped.
     stopped: bool,
+    /// It is a result whose job has lost the terminal: nothing more to look
+    /// at.
+    left: bool,
 }
 
 /// The records of one terminal.
@@ -556,7 +572,9 @@ impl Records {
                 Some(_) => record.id == id,
                 None => id.is_empty() || beneath,
             };
-            !(replaced && record.sender == sender)
+            // A report of no job in front can be one of a job in the
+            // background.
+            !(replaced && (sender.is_none() || record.sender == sender))
         });
         let Some(state) = state else {
             self.list.retain(|record| {
@@ -581,6 +599,7 @@ impl Records {
             updated: self.reports,
             processes: None,
             stopped: false,
+            left: false,
         };
         if let Some(old) = self.list.iter_mut().find(|old| old.id == record.id) {
             *old = record;
@@ -597,7 +616,7 @@ impl Records {
 
     /// A shell prompt began, or the program of the terminal ended.
     pub fn end_of_work(&mut self) {
-        self.keep(|_| true);
+        self.keep(|record| !record.left);
         self.list.retain(|record| record.state.is_a_result());
     }
 
@@ -606,10 +625,11 @@ impl Records {
         self.kept.clear();
     }
 
-    /// Copies the records of the jobs that `of` names to [`Records::kept`].
-    fn keep(&mut self, of: impl Fn(i32) -> bool) {
+    /// Copies the records that `of` names to [`Records::kept`], where the
+    /// next look decides about them.
+    fn keep(&mut self, of: impl Fn(&Record) -> bool) {
         for record in &self.list {
-            if !record.sender.is_some_and(&of) {
+            if record.sender.is_none() || !of(record) {
                 continue;
             }
             let same = |kept: &&mut Record| kept.sender == record.sender && kept.id == record.id;
@@ -648,87 +668,120 @@ impl Records {
     }
 
     /// Whether a record would go away with its job.
+    #[cfg(test)]
     pub fn has_jobs(&self) -> bool {
         self.list
             .iter()
             .any(|record| record.sender.is_some() && !record.state.is_a_result())
     }
 
-    /// Whether [`Records::jobs`] has something to do. A result stays without
-    /// its job, but a stopped job gets it back after another one.
+    /// Whether [`Records::jobs`] has something to do.
     pub fn follows_jobs(&self) -> bool {
-        let result = |record: &Record| record.sender.is_some() && record.state.is_a_result();
-        !self.kept.is_empty() || self.has_jobs() || self.list.iter().any(result)
+        let looked_at = |record: &Record| record.sender.is_some() && !record.left;
+        !self.kept.is_empty() || self.list.iter().any(looked_at)
     }
 
-    /// Whether something of the stopped job `job` is kept.
+    /// Whether something of the job `job` is kept.
     pub fn keeps(&self, job: i32) -> bool {
-        self.kept
-            .iter()
-            .any(|record| record.stopped && record.sender == Some(job))
+        self.kept.iter().any(|record| record.sender == Some(job))
     }
 
-    /// Drops the unfinished records of the jobs that are `gone`.
+    /// Takes the unfinished records of the jobs that `gone` names out of the
+    /// list. A result stays there, and both are kept for the look.
     fn drop_jobs(&mut self, gone: impl Fn(i32) -> bool) {
-        self.keep(&gone);
+        let goes = |record: &Record| !record.left && record.sender.is_some_and(&gone);
+        self.keep(goes);
         self.list
-            .retain(|record| record.state.is_a_result() || !record.sender.is_some_and(&gone));
+            .retain(|record| record.state.is_a_result() || !goes(record));
+        for record in &mut self.list {
+            record.left |= goes(record);
+        }
     }
 
-    /// Follows the jobs of the terminal. `front` is the one that has it,
-    /// `None` for the shell, `there` whether a job still has a process.
+    /// Follows the jobs of the terminal, whose first program is `shell`.
+    /// Returns the job that has the terminal, `None` for the shell.
     ///
     /// The records of a job that loses the terminal are dropped. Those of a
     /// job that is stopped then are kept, and are back when it has the
-    /// terminal again and its processes are still the same.
-    pub fn jobs(
-        &mut self,
-        front: Option<i32>,
-        there: impl Fn(i32) -> bool,
-        members: impl Fn(i32) -> Vec<Member>,
-    ) {
-        let processes =
-            |job| -> Vec<(i32, u64)> { members(job).iter().map(|m| (m.pid, m.born)).collect() };
+    /// terminal again, its processes are still the same, and it did not go on
+    /// in the background meanwhile.
+    ///
+    /// No job is asked about twice, and none at all while the job in front is
+    /// the one that sent every report.
+    pub fn jobs(&mut self, shell: i32, look: &impl Look) -> Option<i32> {
+        let group = look.group();
+        let settled = |record: &Record| {
+            record.sender.is_none()
+                || (record.sender == Some(group) && record.processes.is_some() && !record.left)
+        };
+        if group != shell && self.kept.is_empty() && self.list.iter().all(settled) {
+            return Some(group);
+        }
+        let seen = RefCell::new(Vec::<(i32, Vec<Member>)>::new());
+        let members = |job: i32| -> Vec<Member> {
+            let mut seen = seen.borrow_mut();
+            if let Some((_, members)) = seen.iter().find(|(of, _)| *of == job) {
+                return members.clone();
+            }
+            let members = look.members(job);
+            seen.push((job, members.clone()));
+            members
+        };
+        let front = (group != shell && !members(group).is_empty()).then_some(group);
         for record in self.list.iter_mut().chain(&mut self.kept) {
-            if let (Some(job), None) = (record.sender, &record.processes) {
-                record.processes = Some(processes(job));
+            if record.sender == front {
+                record.left = false;
+            }
+            let Some(job) = record.sender else {
+                continue;
+            };
+            if record.processes.is_none() {
+                let all = members(job);
+                let mut known: Vec<&Member> =
+                    all.iter().filter(|m| look.holds_terminal(m.pid)).collect();
+                if known.is_empty() {
+                    known = all.iter().collect();
+                }
+                record.processes = Some(known.iter().map(|m| (m.pid, m.born)).collect());
             }
         }
-        self.drop_jobs(|job| front.is_none() || !there(job));
+        // Another job in front does not take the records of one that is there.
+        self.drop_jobs(|job| front.is_none() || (front != Some(job) && members(job).is_empty()));
         self.kept.retain_mut(|record| {
-            let (Some(job), Some(known)) = (record.sender, record.processes.as_mut()) else {
+            let (Some(job), Some(known)) = (record.sender, record.processes.as_ref()) else {
                 return false;
             };
             let now = members(job);
             let there =
                 |&(pid, born): &(i32, u64)| now.iter().any(|m| (m.pid, m.born) == (pid, born));
-            if record.stopped {
-                return known.iter().all(there);
+            if known.is_empty() || !known.iter().all(there) {
+                return false;
             }
-            // A helper can come and go. What was there for the report and is
-            // there at the stop is the program.
-            known.retain(there);
-            record.stopped = now.iter().any(|member| member.stopped);
-            record.stopped && !known.is_empty()
+            if front == Some(job) {
+                return record.stopped;
+            }
+            // Stopped, or `fg` has given it the terminal since `group` was
+            // asked. Otherwise it went on in the background.
+            let stopped = now.iter().any(|member| member.stopped);
+            let stays = stopped || (record.stopped && look.group() == job);
+            record.stopped |= stopped;
+            stays
         });
-        let Some(front) = front else {
-            return;
-        };
         let (back, kept) = std::mem::take(&mut self.kept)
             .into_iter()
-            .partition::<Vec<_>, _>(|record| record.sender == Some(front));
+            .partition::<Vec<_>, _>(|record| front.is_some() && record.sender == front);
         self.kept = kept;
         for mut record in back {
             // The next stop is looked at as the first one.
             record.stopped = false;
+            record.left = false;
             match self.list.iter().position(|old| old.id == record.id) {
-                // A result that stayed in the list is the newer one.
-                Some(at) if self.list[at].sender == record.sender => {}
                 Some(at) => self.list[at] = record,
                 None if self.list.len() < RECORD_LIMIT => self.list.push(record),
                 None => {}
             }
         }
+        front
     }
 
     pub fn shown(&self) -> Option<ProgramStatus> {
@@ -825,22 +878,50 @@ mod tests {
         }
     }
 
+    const SHELL: i32 = 1;
+
+    /// A terminal where only job 7 has processes. A process below 50 holds
+    /// the terminal.
+    struct Seen {
+        group: i32,
+        processes: Vec<Member>,
+    }
+
+    impl Look for Seen {
+        fn group(&self) -> i32 {
+            self.group
+        }
+
+        fn members(&self, job: i32) -> Vec<Member> {
+            let there = job == 7 || job == self.group;
+            there.then(|| self.processes.clone()).unwrap_or_default()
+        }
+
+        fn holds_terminal(&self, pid: i32) -> bool {
+            pid < 50
+        }
+    }
+
+    fn looked(all: &mut Records, group: i32, processes: &[Member]) {
+        let processes = processes.to_vec();
+        all.jobs(SHELL, &Seen { group, processes });
+    }
+
     /// The records after job 7 has reported, with `processes` then.
     fn job_reports(body: &str, processes: &[Member]) -> Records {
         let mut all = Records::default();
         all.apply(parsed(body).expect(body), Some(7));
-        all.jobs(Some(7), |_| true, |_| processes.to_vec());
+        looked(&mut all, 7, processes);
         all
     }
 
     /// The shell has the terminal, and job 7 has these processes.
     fn shell_in_front(all: &mut Records, processes: &[Member]) {
-        let processes = processes.to_vec();
-        all.jobs(None, |_| !processes.is_empty(), |_| processes.clone());
+        looked(all, SHELL, processes);
     }
 
     fn job_in_front(all: &mut Records, job: i32, processes: &[Member]) {
-        all.jobs(Some(job), |_| true, |_| processes.to_vec());
+        looked(all, job, processes);
     }
 
     #[test]
@@ -896,21 +977,98 @@ mod tests {
         assert_eq!(shown(&all), None);
     }
 
-    /// A wrapper and its program: both were there for the report and for the
-    /// stop. A helper that was there for only one of them does not count.
+    /// A wrapper and its program hold the terminal; each of them has to be
+    /// there again. Process 90 is a helper without the terminal.
     #[test]
-    fn each_process_that_was_there_both_times_has_to_be_there_again() {
-        let reported = [runs(7, 100), runs(8, 100), runs(9, 100)];
-        let at_stop = [stopped(7, 100), stopped(8, 100), stopped(10, 100)];
+    fn each_process_that_held_the_terminal_has_to_be_there_again() {
+        let working = Some((State::Working, Some("a".into())));
+        let reported = [runs(7, 100), runs(8, 100), runs(90, 100)];
         let mut all = job_reports("state=working:app=a", &reported);
-        shell_in_front(&mut all, &at_stop);
-        job_in_front(&mut all, 7, &[runs(7, 100), runs(8, 100)]);
-        assert_eq!(shown(&all), Some((State::Working, Some("a".into()))));
+        shell_in_front(&mut all, &[stopped(7, 100), stopped(8, 100)]);
+        job_in_front(&mut all, 7, &[runs(7, 100), runs(8, 100), runs(91, 100)]);
+        assert_eq!(shown(&all), working);
 
+        // Gone at the stop: whatever it reported is not shown again.
         let mut all = job_reports("state=working:app=a", &reported);
-        shell_in_front(&mut all, &at_stop);
-        job_in_front(&mut all, 7, &[runs(7, 100), runs(10, 100)]);
-        assert_eq!(shown(&all), None, "the program has ended");
+        shell_in_front(&mut all, &[stopped(7, 100), stopped(90, 100)]);
+        job_in_front(&mut all, 7, &[runs(7, 100), runs(90, 100)]);
+        assert_eq!(shown(&all), None, "one of them has ended");
+
+        // Where none holds it, all of them count.
+        let mut all = job_reports("state=working:app=a", &[runs(90, 100), runs(91, 100)]);
+        shell_in_front(&mut all, &[stopped(90, 100)]);
+        job_in_front(&mut all, 90, &[runs(90, 100)]);
+        assert_eq!(shown(&all), None);
+    }
+
+    /// A job that had no process left at the first look gets nothing later,
+    /// whoever has its number then.
+    #[test]
+    fn a_job_that_was_gone_at_once_keeps_nothing() {
+        let mut all = job_reports("state=working:app=a", &[]);
+        shell_in_front(&mut all, &[stopped(7, 100)]);
+        job_in_front(&mut all, 7, &[runs(7, 100)]);
+        assert_eq!(shown(&all), None);
+    }
+
+    /// Whoever sent it: a report of no job in front is newer than what is
+    /// kept, and a job that was seen to go on in the background has said what
+    /// it had to say since.
+    #[test]
+    fn nothing_old_comes_back_after_the_job_ran_in_the_background() {
+        for body in ["state=clear", "state=idle:app=b"] {
+            let mut all = job_reports("state=working:app=a", &[runs(7, 100)]);
+            shell_in_front(&mut all, &[stopped(7, 100)]);
+            all.apply(parsed(body).expect(body), None);
+            job_in_front(&mut all, 7, &[runs(7, 100)]);
+            assert_ne!(shown(&all).map(|(state, _)| state), Some(State::Working));
+        }
+        let mut all = job_reports("state=working:app=a", &[runs(7, 100)]);
+        shell_in_front(&mut all, &[stopped(7, 100)]);
+        shell_in_front(&mut all, &[runs(7, 100)]);
+        shell_in_front(&mut all, &[stopped(7, 100)]);
+        job_in_front(&mut all, 7, &[runs(7, 100)]);
+        assert_eq!(shown(&all), None, "it was seen running");
+    }
+
+    /// The calls of one look: each job is asked once, and none while the job
+    /// in front sent everything.
+    #[test]
+    fn a_look_asks_about_no_job_twice_and_not_at_all_when_nothing_changed() {
+        struct Counted(Seen, std::cell::RefCell<Vec<i32>>);
+        impl Look for Counted {
+            fn group(&self) -> i32 {
+                self.0.group
+            }
+            fn members(&self, job: i32) -> Vec<Member> {
+                self.1.borrow_mut().push(job);
+                self.0.members(job)
+            }
+            fn holds_terminal(&self, pid: i32) -> bool {
+                self.0.holds_terminal(pid)
+            }
+        }
+        let look = |all: &mut Records, group: i32, processes: &[Member]| {
+            let processes = processes.to_vec();
+            let counted = Counted(Seen { group, processes }, Default::default());
+            all.jobs(SHELL, &counted);
+            counted.1.into_inner()
+        };
+        let mut all = Records::default();
+        for id in 0..10 {
+            all.apply(parsed(&format!("state=working:id={id}")).unwrap(), Some(7));
+        }
+        assert_eq!(look(&mut all, 7, &[runs(7, 100)]), [7]);
+        assert_eq!(look(&mut all, 7, &[runs(7, 100)]), [0; 0]);
+        assert_eq!(look(&mut all, SHELL, &[stopped(7, 100)]), [7]);
+        assert_eq!(look(&mut all, SHELL, &[stopped(7, 100)]), [7]);
+        // A result of a job that has ended is not looked at again.
+        let mut all = job_reports("state=done:app=a", &[runs(7, 100)]);
+        shell_in_front(&mut all, &[]);
+        assert!(!all.follows_jobs());
+        all.end_of_work();
+        assert!(!all.follows_jobs());
+        assert_eq!(look(&mut all, SHELL, &[]), [0; 0]);
     }
 
     #[test]
