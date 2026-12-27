@@ -526,7 +526,7 @@ pub(crate) fn open(
 }
 
 /// What the tabs hold after the resume of a launch.
-fn launched(tabs: Vec<Session>) -> Rusterm {
+pub(crate) fn launched(tabs: Vec<Session>) -> Rusterm {
     // A shell that knows no `claude`.
     let (_harness, _, sessions) = open(rusterm(Vec::new()), Some("/var/empty".into()));
     let mut shown = rusterm(tabs);

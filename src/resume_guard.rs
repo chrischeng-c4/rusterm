@@ -670,5 +670,9 @@ impl Guard {
 mod reuse_tests;
 
 #[cfg(test)]
+#[path = "resume_used_tests.rs"]
+mod used_tests;
+
+#[cfg(test)]
 #[path = "resume_guard_tests.rs"]
 pub(crate) mod tests;
