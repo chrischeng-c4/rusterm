@@ -814,7 +814,9 @@ fn an_agy_that_has_not_reported_gets_nothing() {
             client.spawn_session(tab).expect("spawn");
         }
     });
-    until(&app, 1, "agy", |text| text.contains("Antigravity CLI starts"));
+    until(&app, 1, "agy", |text| {
+        text.contains("Antigravity CLI starts")
+    });
     let error = send(&mut app, 1, "the message").expect_err("no report yet");
     assert!(error.contains("has not reported"), "{error}");
     assert!(!screen(&app, 1).contains("GOT<"), "{}", screen(&app, 1));

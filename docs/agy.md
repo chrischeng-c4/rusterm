@@ -87,7 +87,9 @@ asks for a permission: to answer a message, the user has to allow it once or set
 that in `agy`.
 
 Not measured: a window narrower than 40 columns, the box with more rows than it shows, a `\r` in a
-typed text, Enter on a text that starts with `/`, `!` or `@`.
+typed text, Enter on a text that starts with `/`, `!` or `@`, or ends with a
+backslash, a paste onto a question, a question that comes up while a message is
+queued, the text below the box with a status line of the user or in other modes.
 
 Not measured: ⌘V of a picture (#301) and of files (#305), skills in an `--add-dir`
 folder, whether `--conversation` keeps the model, what files a session with

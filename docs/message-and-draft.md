@@ -149,6 +149,7 @@ message waits or is refused.
 | Empty box: `>`, the cursor in the third column, and `? for shortcuts` below (`esc to cancel` or `Press up to edit queued messages` while it works) | Pastes the message, sees that the box holds exactly it, and presses Enter |
 | A text in the box | Does not type |
 | Shell mode | Does not type |
+| `agy` runs in front and has not reported yet (it can ask to trust the folder) | Does not type a text with Enter. The name of the program in front tells: `agy`, or `antigravity`, which the Homebrew command starts |
 | A question (`blocked`) | Does not type |
 | A line that may be half written in this window | Does not type |
 | `agy` works | The same as above: `agy` queues the message and handles it once after the turn |
@@ -165,12 +166,23 @@ when N is its number of lines, and `[Pasted text #1 N chars]` when N is its
 number of letters.
 
 Ctrl+C does not empty the box of `agy`, so a text that is left there after it
-stops a message, because the box is read. A report of `agy` that stays after it
+stops a message, because the box is read. When a question comes up after the
+paste, the sender hears that the message can still be in the input box. A text
+that ends with `\` gets a blank behind it, as for Claude Code; what `agy` does
+with an Enter behind a backslash was not measured. A report of `agy` that stays after it
 has ended is told from a running one by the empty prompt of the shell, as for
 Codex. `tab send --no-enter` types exactly what it is told, as before.
 
 ## Limits
 
+- A busy `agy` can have opened a question that it has not drawn or reported
+  yet. An Enter in that moment allows it.
+- Before its first report an `agy` is known by the name of the program in front
+  only. Under another name (a wrapper that stays in front, a link with a name of
+  its own) the message is typed as into a shell.
+- Not measured with `agy`: a paste onto a question, a question that comes up
+  while a message is queued, and the text below the box with a status line of the
+  user or in other modes. A text there that Rusterm does not know is refused.
 - `[Pasted text #1 N chars]` of `agy` was measured with ASCII only. Should `agy`
   count bytes there, a long line of Chinese is not recognised: Enter is not
   pressed, the text stays in the box, and the sender is told.
