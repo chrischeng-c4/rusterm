@@ -6,10 +6,14 @@
 //! A wake of a tab asks for a pass. That is not enough: a tab that is not shown
 //! wakes the window once and then no more, so a Claude that starts, or gets
 //! another session, after that would never be seen. So a pass is also made
-//! every [`PERIOD`], which walks only when a session file, a transcript that
-//! was read or the list of tabs changed. A wake walks too when none did and the
-//! last walk is [`PERIOD`] old: `claude attach` writes no file. A wake that is
-//! skipped for that is tried once more when the walk is that old.
+//! every [`PERIOD`], which walks only when something changed: a session file,
+//! the list of tabs, what the end of a transcript says, or a process that had
+//! a session file at the last walk and has ended or gave its id to another. A
+//! transcript that only grew is no change: an agent at work would make every
+//! wake walk. `claude attach` writes no file, neither when it starts nor when
+//! it ends. So a wake walks too when nothing changed and the last walk is
+//! [`PERIOD`] old, and so does the timer while a transcript grows. A wake that
+//! is skipped for that is tried once more when the walk is that old.
 //!
 //! A pass only changes a tab's value when the walk says something new. A value
 //! that cannot be read is kept, and so is every value while the daemon cannot
@@ -143,6 +147,9 @@ struct State {
     walked: Option<Instant>,
     files: Files,
     transcripts: Transcripts,
+    /// Each process that had a session file at the last pass, with its start,
+    /// or `None` when it did not run.
+    claudes: Vec<(u32, Option<i64>)>,
 }
 
 /// What one pass said.
@@ -171,6 +178,8 @@ pub(crate) struct Scanner {
     agy: Mutex<AgyTabs>,
     shells: Shells,
     table: Table,
+    /// When the process with an id started.
+    starts: Starts,
     walks: AtomicUsize,
     #[cfg(test)]
     pass_threads: Mutex<Vec<std::thread::ThreadId>>,
@@ -193,6 +202,7 @@ impl Scanner {
             }),
             shells,
             table,
+            starts: claude_session::starts(),
             walks: AtomicUsize::new(0),
             #[cfg(test)]
             pass_threads: Mutex::default(),
@@ -342,17 +352,26 @@ impl Scanner {
     }
 
     /// Whether everything a pass reads is as at the last complete one.
-    fn unchanged(&self, state: &State) -> bool {
+    fn unchanged(&self, state: &mut State) -> bool {
         !self.unreachable()
             && state.complete.as_ref() == Some(&Self::stamp(&self.tabs()))
+            && state
+                .claudes
+                .iter()
+                .all(|&(pid, start)| (self.starts)(pid) == start)
             && state.transcripts.unchanged()
     }
 
     /// A pass that the timer asks for, with no event behind it. It does nothing
-    /// while the tabs and the files are as at the last complete pass.
+    /// while the tabs and the files are as at the last complete pass, unless an
+    /// agent is at work and the last walk is [`PERIOD`] old: what writes no
+    /// file, as the start or the end of a `claude attach`, is found by a walk
+    /// only, and no wake may follow it.
     pub(crate) fn periodic(&self) -> Vec<SessionId> {
-        let state = self.state();
-        if self.unchanged(&state) {
+        let mut state = self.state();
+        let old = state.walked.is_none_or(|at| at.elapsed() >= self.rewalk);
+        // Asked first: it finds out whether a transcript grew.
+        if self.unchanged(&mut state) && !(old && state.transcripts.grew()) {
             return Vec::new();
         }
         self.pass(state, None)
@@ -369,9 +388,9 @@ impl Scanner {
     /// As [`Self::scan`]. A pass that is not made because the last walk is too
     /// new also gives the time to try again.
     fn wake_scan(&self) -> (Vec<SessionId>, Option<Instant>) {
-        let state = self.state();
+        let mut state = self.state();
         let due = state.walked.map(|at| at + self.rewalk);
-        if due.is_some_and(|due| Instant::now() < due) && self.unchanged(&state) {
+        if due.is_some_and(|due| Instant::now() < due) && self.unchanged(&mut state) {
             return (Vec::new(), due);
         }
         let pass = self.pass(state, None);
@@ -414,6 +433,7 @@ impl Scanner {
         state.complete = None;
         state.walked = Some(Instant::now());
         state.transcripts.start_pass();
+        state.claudes.clear();
         let tabs = self.tabs();
         if tabs.is_empty() {
             return Some(Pass::default());
@@ -441,6 +461,9 @@ impl Scanner {
         let mut all = true;
         for (dir, tabs) in folders {
             let folder = Folder::load_with(&dir, &mut state.files);
+            // Before the table is read: one that ends after it must differ.
+            let claudes = folder.pids().map(|pid| (pid, (self.starts)(pid)));
+            state.claudes.extend(claudes);
             let mut running = Vec::new();
             let mut pids = Vec::new();
             for tab in tabs {
@@ -457,6 +480,8 @@ impl Scanner {
             if running.is_empty() {
                 continue;
             }
+            // The table is read after the session files: the process of every
+            // file that was read is in it, unless it has ended.
             let children = if folder.is_empty() {
                 &without
             } else {
@@ -1014,6 +1039,14 @@ impl ScanLoop {
         self.limiter.request();
     }
 }
+
+#[cfg(test)]
+#[path = "claude_scan_walks_tests.rs"]
+mod walks_tests;
+
+#[cfg(test)]
+#[path = "claude_scan_cost_tests.rs"]
+mod cost_tests;
 
 #[cfg(test)]
 #[path = "claude_scan_ended_tests.rs"]

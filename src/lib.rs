@@ -64,6 +64,8 @@ pub mod input_sign;
 mod last_keys;
 mod later;
 mod layouts;
+#[cfg(test)]
+mod thread_cost;
 use later::Reply;
 use quick_tabs::{
     close_quick_tab_picker, create_quick_tab_worktree, open_quick_tab_picker,
@@ -106,6 +108,7 @@ pub mod resume_guard;
 mod resume_look;
 pub(crate) mod resume_notice;
 mod resume_once;
+pub(crate) mod two_tabs;
 use profiles::{AuthSource, Binding, ProfileState};
 #[cfg(test)]
 mod claude_tab_ui_tests;
@@ -1329,6 +1332,10 @@ pub struct Rusterm {
     pub(crate) refusals: held_text::Refusals,
     /// Why a tab did not resume its conversation, by tab id. For this run.
     pub(crate) notices: std::collections::HashMap<String, resume_notice::Notice>,
+    /// The notices of a conversation in two tabs that the X has closed, by the
+    /// id of the tab. Reading the view drops those that have changed.
+    pub(crate) two_tabs_hidden:
+        std::cell::RefCell<std::collections::HashMap<String, two_tabs::Hidden>>,
     /// The conversations that a tab resumes just now.
     pub(crate) typed: resume_notice::Typed,
     pub(crate) notice_tx: Option<resume_notice::Answers>,
@@ -1465,6 +1472,7 @@ impl Rusterm {
             awaited: Default::default(),
             refusals: Default::default(),
             notices: Default::default(),
+            two_tabs_hidden: Default::default(),
             typed: Default::default(),
             notice_tx: None,
             looks: Default::default(),
