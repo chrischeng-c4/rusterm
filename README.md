@@ -228,7 +228,7 @@ Rusterm 在建立 Rush 分頁時提供[啟動提示](docs/agent-context.md)，�
 
 ## 一個指令開始新工作
 
-`rusterm wt new <name> --prompt "…"` 會從最新的 `origin/main` 開新的 worktree 和分支、在裡面開一個分頁，並啟動帶著第一個任務的 Claude Code。資料夾或分支已經存在時會停下，不沿用舊的。`--model` 和 `--effort`（`low`、`medium`、`high`、`xhigh`、`max`）交給 Claude Code。MCP 工具 `rusterm_new_worktree` 做同一件事。詳見[新工作](docs/new-work.md)。
+`rusterm wt new <name> --prompt "…"` 會從最新的 `origin/main` 開新的 worktree 和分支、在裡面開一個分頁，並啟動帶著第一個任務的 Claude Code。資料夾或分支已經存在時會停下，不沿用舊的。`--model` 和 `--effort`（`low`、`medium`、`high`、`xhigh`、`max`）交給 Claude Code。`--agent agy` 改為啟動 Antigravity CLI（不收 `--session-name`）。MCP 工具 `rusterm_new_worktree` 做同一件事。詳見[新工作](docs/new-work.md)。
 
 App 設定的 **Rusterm Skills and Startup Text**（預設 On）讓 Rusterm 分頁裡的 Claude Code 有 `/rusterm:new-wt` skill（需 Claude Code 2.1.280 以上）和關於 Rusterm 分頁的啟動文字，不用手動安裝。Off 就是一般終端機。變更只影響之後開的分頁。
 
