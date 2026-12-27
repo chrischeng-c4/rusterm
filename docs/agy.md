@@ -1,7 +1,8 @@
 # Antigravity CLI (`agy`) tabs
 
 Goal: a tab that runs `agy` is as useful as a tab that runs Claude Code. The owner
-agreed to the order of work below on 2026-12-27 (epic #411; the parts are #412 to #416, in the order of the table).
+agreed to the order of work below on 2026-12-27 (epic
+[#411](https://github.com/chrischeng-c4/rusterm/issues/411); the parts are #412 to #416, in the order of the table).
 
 Rusterm stays agnostic about agents. There is no large refactor first: each part
 takes the one thing it needs out of the Claude-only code into a form that another
@@ -19,7 +20,7 @@ plain terminal there.
 | 5. Skills | The skills of Rusterm are there in an `agy` tab | no |
 
 Messages of the Ember bridge to `agy` stay in [ember-bridge.md](ember-bridge.md)
-(#106).
+([#106](https://github.com/chrischeng-c4/rusterm/issues/106)).
 
 ## Measured with `agy` 1.6.4 on macOS, 2026-12-27
 
@@ -42,26 +43,43 @@ folder, with `--no-server`.
 | `--add-dir <folder>` with `.agents/hooks.json` | the hooks load and run for that session only |
 | Hook environment | the environment of the tab, and `ANTIGRAVITY_CONVERSATION_ID` |
 | `--settings` with `statusLine` and `title` | both commands run. Their input has the model, the context use in percent and the state; no cost field |
+| A turn with one subagent | the process held one presence lock all along (one run, sampled every second) |
 | Shell command of the agent | not seen among the descendants of the `agy` process. To be checked again before #106 relies on it |
 
 Not measured: ⌘V of a picture (#301) and of files (#305), skills in an `--add-dir`
 folder, whether `--conversation` keeps the model, what files a session with
-subagents holds open.
+the agent view holds open.
+
+**Not measured: the shared server** (`agy` 1.6.0 and later). Every run above had
+`--no-server`. A shared server is off unless the user turns it on (`Shared Server`
+in `/config`, `--server`, `agy agentview`; read in the documentation). With it,
+which process holds the conversation files, which environment the agent's commands
+get, and whether work goes on after the tab is closed are all unknown.
 
 ## Decisions
 
+**Rusterm starts `agy` with `--no-server`**, for new work and for a resume. Then
+the session is the process of the tab, which is the case that was measured.
+
 **The conversation id is read from the open files of the `agy` process.** Rusterm
-writes nothing to the settings of `agy`, and it works also for an `agy` that the
-user typed into a shell tab. Two other ways were not chosen: hooks in the global
-`hooks.json` change the user's setup and miss `/clear`; a status line command
-given with `--settings` exists only when Rusterm starts `agy`, and it takes the
-place of the user's own status line.
+writes nothing to the settings of `agy`. For an `agy` that runs without a shared
+server this also works when the user typed it into a shell tab. With a shared
+server it is not promised: when no id can be read, the tab is not resumed.
 
-This rests on an internal layout of `agy`, which a later version can change. When
-no id can be read, the tab keeps the id it had, and a tab without one starts as a
-shell, as today.
+Two other ways were not chosen for the id: hooks in the global `hooks.json` change
+the user's setup and miss `/clear`; a status line command given with `--settings`
+exists only when Rusterm starts `agy`.
 
-**Rusterm itself refuses to open one conversation twice**, because `agy` does not.
+The Inspector (#415) does need such a status line command, because the model and
+the context use are nowhere else. It is given only to an `agy` that Rusterm
+starts, and it must still show the line that the user has set up.
+
+This rests on an internal layout of `agy`, which a later version can change. The
+id is kept while `agy` runs and cannot be read; it is forgotten when `agy` ends, as
+for Claude Code. A closed tab keeps it, to be reopened.
+
+**Rusterm itself will refuse to open one conversation twice**, because `agy` does
+not.
 
 **Rusterm does not mark a folder as trusted.** A new worktree shows the trust
 dialog of `agy`, the tab is shown as waiting, and the user answers it.

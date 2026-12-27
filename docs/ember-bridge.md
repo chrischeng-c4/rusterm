@@ -498,6 +498,8 @@ The gate also serves [#34](https://github.com/chrischeng-c4/rusterm/issues/34) (
 
 ### 9.3 Measured results
 
+What `agy` 1.6.4 does in an interactive tab was measured on 2026-12-27: [agy.md](agy.md).
+
 Measured on 2026-12-19 with Claude Code 2.1.353, Codex 0.179.0 and agy 1.6.0.
 
 | Question | Claude Code | Codex | agy |
