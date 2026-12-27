@@ -185,7 +185,7 @@ The questions of the start (is a stop under way, the greeting, the status, the e
 
 **A window that cannot start a thread for its tabs** (the readers or the subscription, #355) shows the same page as for a `rustermd` that does not answer, with the error of the system below: it starts no shell beside the ones that run, stores no layout and leaves the file of saved tabs. The log has the cause. The text of the page says "does not answer", which is not exactly it; a text of its own would need a design.
 
-**No late moment.** The wait gives no line in [the record of slow moments](slow-record.md). The thread of the window is free, the window says itself what it waits for, and the reason for a page that follows goes to stderr. The record begins with the window that has the tabs, so the turn in which the page gives way to it is not measured, as the start was not before.
+**No late moment.** The wait gives no line in [the record of slow moments](slow-record.md). The thread of the window is free, the window says itself what it waits for, and the reason for a page that follows goes to stderr. The record begins with the window that has the tabs. The turn in which the page gives way to it is in the record all the same, from the moment when the window begins to be made, with the part `open window` (#435).
 
 **A window that nobody sees** (#329) is told so from the start: what macOS says during the wait counts for the window with the tabs.
 
