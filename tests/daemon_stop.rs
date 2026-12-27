@@ -51,6 +51,17 @@ struct Daemon {
 
 impl Daemon {
     fn start() -> Self {
+        let daemon = Self::spawn();
+        let deadline = Instant::now() + PATIENCE;
+        while DaemonClient::connect(&daemon.socket).is_err() {
+            assert!(Instant::now() < deadline, "rustermd did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        daemon
+    }
+
+    /// Starts it and does not wait.
+    fn spawn() -> Self {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         // Short, because the path of a socket has a small limit.
         let dir = PathBuf::from(format!("/tmp/hg-stop-{}-{n}", std::process::id()));
@@ -69,18 +80,12 @@ impl Daemon {
             .stderr(fs::File::create(dir.join("rustermd.err")).unwrap())
             .spawn()
             .unwrap();
-        let daemon = Self {
+        Self {
             dir,
             socket,
             child,
             pid_files: Vec::new(),
-        };
-        let deadline = Instant::now() + PATIENCE;
-        while DaemonClient::connect(&daemon.socket).is_err() {
-            assert!(Instant::now() < deadline, "rustermd did not start");
-            std::thread::sleep(Duration::from_millis(10));
         }
-        daemon
     }
 
     /// The file that the program of tab `n` saves.
@@ -471,6 +476,147 @@ fn measure_the_wakes_of_an_idle_rustermd() {
             println!("  {name:?}: {:.3} ms", (time - was).as_secs_f64() * 1e3);
         }
     }
+}
+
+/// Both threads that wait for a stop sleep until there is something to do
+/// (#372). Before, each looked every 50 ms.
+#[test]
+fn an_idle_rustermd_does_not_wake() {
+    let daemon = Daemon::start();
+    let pid = daemon.child.id() as libc::pid_t;
+    // The connection of the start is over.
+    std::thread::sleep(Duration::from_secs(1));
+    let before = used(pid).1;
+    std::thread::sleep(Duration::from_secs(3));
+    let wakes = used(pid).1 - before;
+    assert!(wakes < 15, "it woke {wakes} times in 3 s");
+}
+
+fn send(daemon: &Daemon, signal: libc::c_int) {
+    // SAFETY: the child of this test, which is not reaped yet, so the id is
+    // still its own.
+    unsafe { libc::kill(daemon.child.id() as libc::pid_t, signal) };
+}
+
+#[test]
+fn sigint_waits_for_the_programs() {
+    let mut daemon = Daemon::start();
+    let (_, pid) = daemon.open(&as_job(SAVES));
+    send(&daemon, libc::SIGINT);
+    daemon.wait_for_end();
+    assert_eq!(daemon.saved(0), "complete\n");
+    assert_gone(&[pid]);
+}
+
+#[test]
+fn sigterm_and_sigint_at_once_end_rustermd_once() {
+    let mut daemon = Daemon::start();
+    let (_, pid) = daemon.open(&as_job(SAVES));
+    send(&daemon, libc::SIGTERM);
+    send(&daemon, libc::SIGINT);
+    daemon.wait_for_end();
+    assert_eq!(daemon.saved(0), "complete\n");
+    assert_gone(&[pid]);
+}
+
+#[test]
+fn a_signal_does_not_cut_a_requested_stop_short() {
+    let mut daemon = Daemon::start();
+    let (_, pid) = daemon.open(&as_job(SAVES));
+    daemon.client().shutdown().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    send(&daemon, libc::SIGTERM);
+    daemon.wait_for_end();
+    assert_eq!(daemon.saved(0), "complete\n");
+    assert_gone(&[pid]);
+}
+
+/// Far more signals than the handler has room to pass on. None of them may
+/// hold up the thread that it interrupts.
+#[test]
+fn a_storm_of_signals_does_not_hang_the_stop() {
+    let mut daemon = Daemon::start();
+    let (_, pid) = daemon.open(&as_job(SAVES));
+    let since = Instant::now();
+    for n in 0..20_000 {
+        if since.elapsed() > Duration::from_secs(1) {
+            break;
+        }
+        send(&daemon, [libc::SIGTERM, libc::SIGINT][n % 2]);
+        std::thread::sleep(Duration::from_micros(20));
+    }
+    daemon.wait_for_end();
+    assert_eq!(daemon.saved(0), "complete\n");
+    assert_gone(&[pid]);
+}
+
+/// The socket is there before `rustermd` has all of its threads.
+#[test]
+fn sigterm_during_the_start_ends_rustermd() {
+    for _ in 0..10 {
+        let mut daemon = Daemon::spawn();
+        let deadline = Instant::now() + PATIENCE;
+        while !daemon.socket.exists() {
+            assert!(Instant::now() < deadline, "rustermd did not start");
+            std::thread::yield_now();
+        }
+        send(&daemon, libc::SIGTERM);
+        daemon.wait_for_end();
+    }
+}
+
+/// What the signal handler writes to stays in `rustermd`, and the program of a
+/// tab gets the signals as before.
+#[test]
+fn a_program_in_a_tab_gets_no_descriptor_and_no_blocked_signal() {
+    let mut daemon = Daemon::start();
+    let program = "echo $$ > \"$1.new\"; mv \"$1.new\" \"$1\"; exec /bin/sleep 60";
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let (_, pid) = daemon.open(program);
+        // Until the shell has become `sleep`, it may hold descriptors of its
+        // own.
+        let deadline = Instant::now() + PATIENCE;
+        while name_of(pid) != "sleep" {
+            assert!(Instant::now() < deadline, "the program did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let others: Vec<_> = descriptors(pid)
+            .into_iter()
+            .filter(|&(_, kind)| kind != libc::PROX_FDTYPE_VNODE as u32)
+            .collect();
+        assert!(others.is_empty(), "descriptors and kinds: {others:?}");
+        // SAFETY: a program of a tab of this test.
+        unsafe { libc::kill(pid, signal) };
+        assert_gone(&[pid]);
+    }
+}
+
+fn name_of(pid: libc::pid_t) -> String {
+    let mut name = [0u8; 64];
+    // SAFETY: `name` has room for the number of bytes that is named.
+    let length = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
+    String::from_utf8_lossy(&name[..length.max(0) as usize]).into_owned()
+}
+
+/// The open descriptors of a process: the number and the kind of each.
+fn descriptors(pid: libc::pid_t) -> Vec<(i32, u32)> {
+    // SAFETY: a structure of numbers, for which zeros are valid.
+    let mut found: [libc::proc_fdinfo; 64] = unsafe { std::mem::zeroed() };
+    let room = std::mem::size_of_val(&found) as libc::c_int;
+    // SAFETY: `found` has room for the number of bytes that is named.
+    let filled = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDLISTFDS,
+            0,
+            found.as_mut_ptr().cast(),
+            room,
+        )
+    };
+    assert!(filled > 0, "{}", std::io::Error::last_os_error());
+    let count = filled as usize / std::mem::size_of::<libc::proc_fdinfo>();
+    let found = found[..count].iter();
+    found.map(|fd| (fd.proc_fd, fd.proc_fdtype)).collect()
 }
 
 /// What an idle `rustermd` costs in a minute, and how long a new connection
