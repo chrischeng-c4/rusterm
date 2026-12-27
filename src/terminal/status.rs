@@ -82,6 +82,10 @@ pub struct ProgramStatus {
     pub progress: Option<u8>,
     /// Number of active sub-task (non-root) records tracked for this terminal.
     pub subtasks: usize,
+    /// The job that sent the report, by its process group: 0 for the first
+    /// program of the terminal. `None` from a `rustermd` of an earlier version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<u32>,
 }
 
 /// A sequence that matters to the records or keyboard protocol.
@@ -818,6 +822,7 @@ impl Records {
             message: record.message.clone(),
             progress: record.progress,
             subtasks,
+            job: Some(record.sender.map_or(0, |job| job.unsigned_abs())),
         })
     }
 

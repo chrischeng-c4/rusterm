@@ -154,11 +154,13 @@ impl FakeCodex {
 
     /// What it draws before its first report.
     pub fn screen_without_report(&self) -> String {
-        let mut lines = vec![">_ OpenAI Codex (v0.180.0)".to_owned()];
+        // The rows that are no part of the box never wrap.
+        let cut = |row: &str| row.chars().take(self.columns - 1).collect::<String>();
+        let mut lines = vec![cut(">_ OpenAI Codex (v0.180.0)")];
         for sent in &self.sent {
             // One row each, as the history of the conversation.
             let sent = format!("SENT<{}>", sent.replace('\n', "|"));
-            let sent: String = sent.chars().take(self.columns - 4).collect();
+            let sent = wrap(&sent, self.columns - 4).swap_remove(0);
             lines.push(format!("\x1b[1;2m› \x1b[m{sent}"));
         }
         lines.push(String::new());
@@ -206,10 +208,10 @@ impl FakeCodex {
                 false => (row, 3 + rows.last().map_or(0, |row| width(row))),
             });
             lines.push(edge);
-            lines.push("  stand-in default · /work".into());
+            lines.push(cut("  stand-in default · /work"));
             lines.push(match self.shell {
-                true => "                                        Shell mode".into(),
-                false => "  ← for agents · ? for shortcuts".into(),
+                true => cut("          Shell mode"),
+                false => cut("  ← for agents · ? for shortcuts"),
             });
         }
         let mut out = format!("\x1b[?1049h\x1b[?2004h\x1b[H\x1b[J{}", lines.join("\r\n"));

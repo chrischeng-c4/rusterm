@@ -94,6 +94,10 @@ pub(crate) trait Tab {
     fn in_front(&mut self) -> Option<&'static Agent> {
         None
     }
+    /// The job in front, as a report names its sender.
+    fn front_job(&mut self) -> Option<u32> {
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -199,6 +203,10 @@ pub enum Why {
     QuestionCame,
     /// The same in `agy`, whose box keeps the text behind the question.
     QuestionBehind,
+    /// The box is in shell mode behind the paste.
+    ShellBehind,
+    /// A menu is open behind the paste.
+    MenuBehind,
     /// The agent runs, and nothing tells yet what it shows.
     NotReported(Program),
     OtherInput,
@@ -263,6 +271,14 @@ impl Why {
             }
             Self::QuestionBehind => {
                 "a question came up while the message was typed, so Enter was not pressed; \
+                 the message can still be in the input box"
+            }
+            Self::ShellBehind => {
+                "the input box is in shell mode, so Enter was not pressed; \
+                 the message can still be in the input box"
+            }
+            Self::MenuBehind => {
+                "a menu is open at the input box, so Enter was not pressed; \
                  the message can still be in the input box"
             }
             Self::NotReported(Program::Codex) => {
@@ -599,8 +615,14 @@ fn attempt(
     // allows. A report of another one can still be there. Keys alone go in as
     // told.
     let front = (!text.trim().is_empty()).then(|| tab.in_front()).flatten();
-    if let Some(front) = front.filter(|front| !front.reports(&now)) {
-        return Ok(Err(Why::NotReported(front.program)));
+    if let Some(front) = front {
+        // An earlier run can have left its report. An older `rustermd` does not
+        // say which job sent it.
+        let job = now.status.as_ref().and_then(|status| status.job);
+        let other = front.reports_by_job && job.zip(tab.front_job()).is_some_and(|(a, b)| a != b);
+        if !front.reports(&now) || other {
+            return Ok(Err(Why::NotReported(front.program)));
+        }
     }
     if now
         .status
@@ -1189,6 +1211,9 @@ impl Tab for Direct<'_> {
     fn in_front(&mut self) -> Option<&'static Agent> {
         agent::in_front(self.agents(), self.to.pid())
     }
+    fn front_job(&mut self) -> Option<u32> {
+        agent::front_job(self.to.pid())
+    }
 }
 
 /// A tab that is only looked at, each time in its turn of the queue. The screen
@@ -1258,6 +1283,9 @@ impl Tab for Watched<'_> {
     fn in_front(&mut self) -> Option<&'static Agent> {
         agent::in_front(self.agents(), self.to.pid())
     }
+    fn front_job(&mut self) -> Option<u32> {
+        agent::front_job(self.to.pid())
+    }
 }
 
 #[path = "deliver_agent.rs"]
@@ -1265,6 +1293,9 @@ pub(crate) mod agent;
 
 #[path = "deliver_agy.rs"]
 mod agy;
+
+#[path = "deliver_codex.rs"]
+mod codex;
 
 #[cfg(test)]
 #[path = "deliver_agy_tests.rs"]
@@ -2796,10 +2827,10 @@ mod tests {
     fn a_program_that_got_its_answer_gets_the_message_later() {
         let message = message("hi");
         let mut tab = Model::new(FakeClaude::default());
-        tab.screen = Some("\x1b]7501;app=codex:state=blocked\x07> ".into());
+        tab.screen = Some("\x1b]7501;app=other-agent:state=blocked\x07> ".into());
         let answer = try_now(&mut tab, &message);
         assert!(matches!(answer, Answer::Not { why, .. } if why.passes()));
-        tab.screen = Some("\x1b]7501;app=codex:state=idle\x07> ".into());
+        tab.screen = Some("\x1b]7501;app=other-agent:state=idle\x07> ".into());
         assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
         assert_eq!(tab.writes, [&b"hi"[..], b"\r"]);
     }
@@ -3250,29 +3281,29 @@ mod tests {
 
     #[test]
     fn another_agent_gets_text_only_behind_an_enter() {
-        let codex = |state: &str| {
+        let other = |state: &str| {
             let mut tab = Model::new(FakeClaude::default());
-            tab.screen = Some(format!("\x1b]7501;app=codex:state={state}\x07> "));
+            tab.screen = Some(format!("\x1b]7501;app=other-agent:state={state}\x07> "));
             tab
         };
-        let mut tab = codex("idle");
+        let mut tab = other("idle");
         assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
         assert_eq!(tab.writes, [&b"hi"[..], b"\r"]);
 
         // The text, or its Enter, can have arrived.
         for write in [1, 2] {
-            let mut tab = codex("idle");
+            let mut tab = other("idle");
             tab.lost_write = Some(write);
             assert_eq!(tab.send("hi"), not(Why::Unknown), "{write}");
             assert_eq!(tab.writes.len(), write);
         }
 
-        let mut tab = codex("idle");
+        let mut tab = other("idle");
         tab.half = true;
         assert_eq!(tab.send("hi"), not(Why::HalfWritten));
         assert!(tab.writes.is_empty() && Why::HalfWritten.passes());
 
-        let mut tab = codex("blocked");
+        let mut tab = other("blocked");
         assert_eq!(tab.send("hi"), not(Why::Question));
         assert!(tab.writes.is_empty());
     }

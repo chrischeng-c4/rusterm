@@ -153,7 +153,7 @@ fn an_enter_without_effect_is_not_known_and_not_pressed_again() {
     tab.writes.clear();
     assert_eq!(tab.send("again"), not(Why::DraftThere));
     assert!(tab.writes.is_empty(), "{:?}", tab.writes);
-    assert_eq!(tab.codex.text, "hi");
+    assert_eq!(tab.codex.text.trim(), "hi");
 }
 
 #[test]
@@ -287,7 +287,14 @@ fn a_long_message_is_known_by_its_mark() {
             if columns == 20 && text.chars().count() < 1000 {
                 continue;
             }
-            assert_eq!(tab.send(&text), Answer::Sent(Draft::None), "{columns}");
+            let answer = tab.send(&text);
+            let chars = text.chars().count();
+            assert_eq!(
+                answer,
+                Answer::Sent(Draft::None),
+                "{columns} {chars} {}",
+                tab.codex.screen()
+            );
             assert_eq!(tab.codex.sent, [text.trim()]);
         }
     }
