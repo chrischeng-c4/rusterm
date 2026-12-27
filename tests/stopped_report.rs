@@ -489,3 +489,61 @@ fn the_keyboard_mode_of_a_stopped_program_ends_at_the_shell() {
     }
     std::fs::remove_file(path).expect("remove");
 }
+
+/// `top` is setuid root: nothing can be read about its process. The job is
+/// there all the same, and what was not read is not kept over a stop.
+#[test]
+fn a_program_of_root_in_front_keeps_its_report() {
+    let shell = Shell::new(false);
+    // With something kept of another program, each look asks about the job.
+    shell.start("one");
+    shell.stop();
+    let path = script(
+        &shell,
+        "root",
+        "printf '\\033]7501;state=working:app=root\\007\\033[>1u'; read x
+         TERM=xterm exec /usr/bin/top -l 0 -s 1 -n 0",
+    );
+    shell.line("/bin/sh $SCRIPT");
+    shell.reports(working("root"));
+    let flags = || shell.terminal.snapshot().keyboard_flags;
+    let before = flags();
+    assert_ne!(before, KeyboardFlags::NONE);
+    shell.line("");
+    // Two samples: there was output, and so a look, after it was `top`.
+    let deadline = Instant::now() + PATIENCE;
+    let samples = || {
+        let screen = shell.terminal.tail_lines(500).join("\n");
+        screen.matches("Processes:").count()
+    };
+    while samples() < 2 {
+        assert!(Instant::now() < deadline, "no top");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(shell.report(), working("root"));
+    assert_eq!(flags(), before);
+    shell.stop();
+    shell.line("fg");
+    let count = samples();
+    while samples() < count + 2 {
+        assert!(Instant::now() < deadline, "no top after fg");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(shell.report(), None);
+    shell.keys(b"\x03");
+    std::fs::remove_file(path).expect("remove");
+}
+
+/// A message to a shell is refused while a program still reports something.
+#[test]
+fn a_result_of_an_ended_program_goes_away_when_it_was_seen() {
+    let shell = Shell::new(false);
+    shell.line("job one done");
+    shell.see("UP-one");
+    shell.reports(Some((State::Done, "one".to_owned())));
+    shell.line("quit");
+    shell.in_front();
+    shell.terminal.acknowledge_status();
+    shell.in_front();
+    shell.reports(None);
+}
