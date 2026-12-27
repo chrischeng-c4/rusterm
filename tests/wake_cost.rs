@@ -21,6 +21,7 @@ mod support;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -207,11 +208,17 @@ struct Window {
 
 impl Window {
     fn open(daemon: &SlowDaemon, size: (f32, f32)) -> Self {
+        Self::open_with_data(daemon, size, None)
+    }
+
+    /// With `file`, the window keeps its data there, and with it the count of
+    /// its turns (#467). It opens no control socket.
+    fn open_with_data(daemon: &SlowDaemon, size: (f32, f32), file: Option<PathBuf>) -> Self {
         let pending = Arc::new(AtomicBool::new(false));
         let (notify, wakes) = mpsc::channel();
         let mark = Arc::clone(&pending);
         // As the handle of Surface: many calls give one wake.
-        let app = rusterm::live_app_with_daemon(
+        let app = rusterm::live_app_with_daemon_and_control(
             move || {
                 if !mark.swap(true, Ordering::AcqRel) {
                     let _ = notify.send(());
@@ -219,9 +226,10 @@ impl Window {
             },
             || Err("no tab starts here".to_owned()),
             Clipboard::memory(),
-            None,
+            file,
             Arc::new(rusterm::notify::NoopNotifier),
             daemon.socket.clone(),
+            None,
         );
         let mut fonts = TextSystem::default();
         for font in rusterm::fonts() {
@@ -1141,4 +1149,87 @@ fn what_the_window_costs_on_a_laptop() {
 #[ignore = "a measurement, run in an optimized build and alone"]
 fn what_the_window_costs_on_a_large_display() {
     what_the_window_costs("costs-large", SIZES[1], 1.);
+}
+
+// What makes the thread of the window work (#467).
+
+/// Every this many wakes, one picture is drawn, for what it costs.
+const SAMPLE: usize = 10;
+
+fn what_wakes_the_window(tag: &str, size: (f32, f32), scale: f32) {
+    const APART: Duration = Duration::from_micros(16_667);
+    empty_home();
+    let daemon = SlowDaemon::start(tag);
+    let client = DaemonClient::connect(&daemon.direct).expect("connect");
+    let tabs = many_tabs(&client);
+    let shown = tabs[0][0];
+    let others: Vec<u64> = tabs.iter().flatten().copied().skip(1).collect();
+    let folder = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
+    // Each case: how many of the other tabs work, and whether the one in view does.
+    for (at, (working, prints)) in [(0, false), (5, false), (5, true), (16, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let data = folder.join(at.to_string());
+        std::fs::create_dir_all(&data).expect("a folder");
+        let counts = data.join("turns.jsonl");
+        let mut window = Window::open_with_data(&daemon, size, Some(data.join("workspaces.json")));
+        window.settle(Duration::from_millis(1500));
+        let mut gpu = Picture::new(&mut window, scale);
+        let lines = || {
+            let text = std::fs::read_to_string(&counts).unwrap_or_default();
+            text.lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        let mut pictures = Vec::new();
+        let working = &others[..working];
+        let spins = prints.then_some(shown);
+        let mut all = working.to_vec();
+        all.extend(spins);
+        let load_before = load();
+        // The first line has the start of the window. The second one counts.
+        let end = Instant::now() + Duration::from_secs(150);
+        std::thread::scope(|scope| {
+            let (daemon, client, all) = (&daemon, &client, &all);
+            scope.spawn(move || agents(daemon, client, all, spins, end));
+            let (mut wakes, mut last) = (0, Instant::now());
+            while lines().len() < 2 && Instant::now() < end {
+                std::thread::sleep((last + APART).saturating_duration_since(Instant::now()));
+                if window
+                    .wakes
+                    .recv_timeout(Duration::from_millis(250))
+                    .is_err()
+                {
+                    // A turn that ends writes the line when its time is over.
+                    continue;
+                }
+                last = Instant::now();
+                wakes += 1;
+                rusterm::slow_record::turn(|| {
+                    window.run();
+                });
+                if wakes % SAMPLE == 0 {
+                    pictures.push(gpu.draw(&window).0);
+                }
+            }
+        });
+        let line = lines().pop().expect("a count");
+        println!(
+            "\nwindow {}x{} at scale {scale}: {} other tabs work, the one in view {}, \
+             load {load_before:.0}-{:.0}, picture (thread, ms median/slowest) {}\n{line}",
+            size.0,
+            size.1,
+            working.len(),
+            if prints { "prints" } else { "is quiet" },
+            load(),
+            spread(pictures),
+        );
+        window.settle(Duration::from_millis(500));
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+#[ignore = "a measurement, run in an optimized build and alone"]
+fn what_wakes_a_small_window() {
+    what_wakes_the_window("wakes-small", SIZES[0], 2.);
 }
