@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::claude_tab::{self, PLUGIN_DIRS};
 use crate::cli::AGENT_BRIEF;
-use crate::names::var;
+use crate::names::{var, CLI};
 use crate::terminal::SpawnOptions;
 
 /// The id of the tab, when the hook gives the text in it.
@@ -76,12 +76,14 @@ pub(crate) fn agent_args(data: &Path) -> io::Result<String> {
     };
     let folder = data.join(FOLDER);
     let script = utf8(&folder.join("start"))?.replace('\'', r"'\''");
-    let hooks = json!({"rusterm": {"SessionStart": [
+    let hooks = json!({ (CLI): {"SessionStart": [
         {"type": "command", "command": format!("sh '{script}' agy")},
     ]}});
+    // An agent may have added to it, and that must not keep a changed hook.
     claude_tab::write_folder(
         data,
         FOLDER,
+        true,
         &[
             ("start", SCRIPT.to_owned()),
             ("agy.json", output("agy")),
@@ -470,11 +472,17 @@ mod tests {
             .map(|e| e.unwrap().path())
             .find(|p| p.join("agy/GEMINI.md").is_file());
         assert!(kept.is_some(), "what was added is kept aside");
-        // A linked folder is left alone, and nothing is offered.
+        // A linked folder inside is set aside, and nothing is written through it.
         let elsewhere = data.join("elsewhere");
         fs::create_dir(&elsewhere).unwrap();
         fs::remove_dir_all(data.join("agent-start/agy")).unwrap();
         symlink(&elsewhere, data.join("agent-start/agy")).unwrap();
+        agent_args(&data).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), good);
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        // The folder itself as a link is left alone, and nothing is offered.
+        fs::remove_dir_all(data.join(FOLDER)).unwrap();
+        symlink(&elsewhere, data.join(FOLDER)).unwrap();
         assert!(agent_args(&data).is_err());
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
         fs::remove_dir_all(data).unwrap();

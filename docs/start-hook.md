@@ -86,7 +86,9 @@ A `claude` in a tab with a shell that is not Rush, with a task on its line, with
 be able to write there, and a changed hook would run at the next start. So the
 folder `agent-start/` holds only the hook, its script and the texts: no socket, no
 program, no state. It is compared and written again **at each tab that opens**, and
-a symlink in it is never written through. The plugin folder of Claude Code is
+a symlink in it is never written through. When it holds something that Rusterm did
+not write, the clean folder takes its place and the old one is kept beside it as
+`.agent-start-kept-<id>`. The plugin folder of Claude Code is
 written the same way. A tab gets `RUSTERM_START_HOOK` only when the hook in the
 plugin folder is what this build writes.
 
@@ -114,6 +116,11 @@ folder could fail. Nothing was written to the settings of an agent.
 - With the shared server of `agy` or `codex`, the hook would decide by the
   environment of the server, not of the tab ([agy.md](agy.md)). Rusterm does not
   add its arguments to a line with `agy --server`.
+- A shell startup file that sets `CLAUDE_CODE_PLUGIN_DIRS` without keeping what is
+  there: Claude Code does not load the plugin, and the tab has no text. This cannot
+  be seen when the tab opens.
+- `disableAllHooks` or `allowManagedHooksOnly` from `managed-settings.d`, device
+  management or the server: not read.
 - `agy`: whether it asks to trust the added folder is not measured, and not whether
   the text comes again after a resume or `/clear`.
 

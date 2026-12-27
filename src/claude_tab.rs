@@ -72,15 +72,19 @@ pub(crate) fn plugin_in(data: &Path) -> Option<PathBuf> {
 
 /// Writes the plugin of this build below `data` and returns its folder.
 pub(crate) fn write_plugin(data: &Path) -> io::Result<PathBuf> {
-    write_folder(data, FOLDER, &plugin_files())
+    write_folder(data, FOLDER, false, &plugin_files())
 }
 
 /// Writes these files as the folder `name` below `data`. The folder is replaced
 /// in one step, so a session that loaded it always finds a whole one. Nothing is
 /// written through a link.
+///
+/// A folder that holds something that Rusterm did not write is left as it is.
+/// With `set_aside` it is replaced all the same, and kept under another name.
 pub(crate) fn write_folder(
     data: &Path,
     name: &str,
+    set_aside: bool,
     files: &[(&str, String)],
 ) -> io::Result<PathBuf> {
     let folder = data.join(name);
@@ -95,13 +99,17 @@ pub(crate) fn write_folder(
         Err(err) if err.kind() == io::ErrorKind::NotFound => false,
         Err(err) => return Err(err),
     };
+    let mut added = false;
     if there {
         if let Some(other) = foreign(&folder, &folder, files) {
-            return Err(io::Error::other(format!(
+            added = true;
+            if !set_aside {
+                return Err(io::Error::other(format!(
                 "{} holds {}, which is not of {CLI}. It is left as it is, and is not updated. Move it away to update it.",
                 folder.display(),
                 other.strip_prefix(&folder).unwrap_or(&other).display()
             )));
+            }
         }
     }
     let written = || {
@@ -109,7 +117,7 @@ pub(crate) fn write_folder(
             .iter()
             .all(|(file, text)| holds(&folder.join(file), text))
     };
-    if written() {
+    if !added && written() {
         return Ok(folder);
     }
     fs::create_dir_all(data)?;
@@ -127,7 +135,17 @@ pub(crate) fn write_folder(
         }
     });
     // Holds the old folder now, or a new one that was not placed.
-    remove_ours(&fresh, files);
+    if added && placed.is_ok() {
+        let kept = data.join(format!(".{name}-kept-{}", crate::tab_id::new()));
+        eprintln!(
+            "{CLI}: {} held files that are not of {CLI}. They are kept in {}.",
+            folder.display(),
+            kept.display()
+        );
+        fs::rename(&fresh, kept)?;
+    } else {
+        remove_ours(&fresh, files);
+    }
     // Another tab that opened at the same time may have written it.
     match placed {
         Err(err) if !written() => Err(err),
