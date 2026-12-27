@@ -526,6 +526,9 @@ impl Sessions {
             sys_metrics_tx.send(snap);
         })
         .ok();
+        if let Some(sampler) = &sys_metrics {
+            sampler.watch(&crate::seen::of_the_next_window());
+        }
         let auto_nudge_notices: Arc<Mutex<BTreeMap<SessionId, AutoNudgeNotice>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
         // Output and reports of a tab are when its Claude session changes, also
@@ -2023,7 +2026,10 @@ mod tests {
                 move || surface_app::View::new(surface::Node::new(surface::Role::Group, "test"))
             },
         );
-        assert!(heard.load(Ordering::SeqCst), "the window closure did not run");
+        assert!(
+            heard.load(Ordering::SeqCst),
+            "the window closure did not run"
+        );
         // The window takes it, as `of_this_window` does.
         crate::seen::of_this_window();
     }

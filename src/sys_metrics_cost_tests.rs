@@ -56,18 +56,23 @@ fn cost_of_the_thread() {
             })
             .collect(),
     );
-    thread::sleep(Duration::from_secs(5));
-    let name = "rusterm-sys-metrics";
-    let before = thread_cost::of_threads(name);
-    let began = Instant::now();
-    thread::sleep(Duration::from_secs(30));
-    let after = thread_cost::of_threads(name);
-    let secs = began.elapsed().as_secs_f64();
-    println!(
-        "rusterm-sys-metrics: user {:.1} ms, system {:.1} ms per minute",
-        (after.0 - before.0).as_secs_f64() * 1000.0 * 60.0 / secs,
-        (after.1 - before.1).as_secs_f64() * 1000.0 * 60.0 / secs,
-    );
+    let seen = crate::seen::Seen::default();
+    sampler.watch(&seen);
+    for (label, can_be_seen, time) in [("seen", true, 30), ("not seen", false, 60)] {
+        seen.set(can_be_seen);
+        thread::sleep(Duration::from_secs(5));
+        let name = "rusterm-sys-metrics";
+        let before = thread_cost::of_threads(name);
+        let began = Instant::now();
+        thread::sleep(Duration::from_secs(time));
+        let after = thread_cost::of_threads(name);
+        let secs = began.elapsed().as_secs_f64();
+        println!(
+            "rusterm-sys-metrics, {label}: user {:.1} ms, system {:.1} ms per minute",
+            (after.0 - before.0).as_secs_f64() * 1000.0 * 60.0 / secs,
+            (after.1 - before.1).as_secs_f64() * 1000.0 * 60.0 / secs,
+        );
+    }
 }
 
 #[test]

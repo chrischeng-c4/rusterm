@@ -18,6 +18,10 @@ use crate::live::SessionId;
 use crate::processes::{self, MacProbe, ProcessRequest, TabProcesses, Tracker};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+/// While nobody sees the window: the samples are only for what it draws. Not
+/// never, because a process is known as having left a tab only when it was
+/// seen in its tree before.
+const UNSEEN_INTERVAL: Duration = Duration::from_secs(10);
 const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
 const MIB_F64: f64 = 1024.0 * 1024.0;
 const NO_SESSION: u64 = u64::MAX;
@@ -839,10 +843,19 @@ struct SamplerSignal {
     poke: u64,
 }
 
+/// Has the thread sample now.
+fn poke((lock, cv): &(Mutex<SamplerSignal>, Condvar)) {
+    let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.poke = guard.poke.wrapping_add(1);
+    cv.notify_all();
+}
+
 /// Background 2.0 s host + per-session resource sampler with deadband coalescing.
 pub(crate) struct SysMetricsSampler {
     roots: Arc<Mutex<Vec<(SessionId, u32)>>>,
     panel_open: Arc<AtomicBool>,
+    /// Whether anybody can see the window.
+    seen: Arc<AtomicBool>,
     shown_session: Arc<AtomicU64>,
     signal: Arc<(Mutex<SamplerSignal>, Condvar)>,
     process_request: Arc<Mutex<ProcessRequest>>,
@@ -859,6 +872,7 @@ impl SysMetricsSampler {
         let latest_processes = Arc::new(Mutex::new(Vec::<TabProcesses>::new()));
         let panel_open = Arc::new(AtomicBool::new(false));
         let shown_session = Arc::new(AtomicU64::new(NO_SESSION));
+        let seen = Arc::new(AtomicBool::new(true));
         let signal = Arc::new((
             Mutex::new(SamplerSignal {
                 stop: false,
@@ -871,6 +885,7 @@ impl SysMetricsSampler {
         let t_open = Arc::clone(&panel_open);
         let t_shown = Arc::clone(&shown_session);
         let t_sig = Arc::clone(&signal);
+        let t_seen = Arc::clone(&seen);
         let t_request = Arc::clone(&process_request);
         let t_latest = Arc::clone(&latest_processes);
         let thread = thread::Builder::new()
@@ -917,7 +932,14 @@ impl SysMetricsSampler {
                         continue;
                     }
                     let (next_guard, _) = cv
-                        .wait_timeout(guard, SAMPLE_INTERVAL)
+                        .wait_timeout(
+                            guard,
+                            if t_seen.load(Ordering::SeqCst) {
+                                SAMPLE_INTERVAL
+                            } else {
+                                UNSEEN_INTERVAL
+                            },
+                        )
                         .unwrap_or_else(PoisonError::into_inner);
                     guard = next_guard;
                     if guard.stop {
@@ -930,6 +952,7 @@ impl SysMetricsSampler {
         Ok(Self {
             roots,
             panel_open,
+            seen,
             shown_session,
             signal,
             process_request,
@@ -968,10 +991,7 @@ impl SysMetricsSampler {
         };
         if changed {
             // Wake the sampler now, as set_panel_open does, so the page fills at once.
-            let (lock, cv) = &*self.signal;
-            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.poke = guard.poke.wrapping_add(1);
-            cv.notify_all();
+            poke(&self.signal);
         }
     }
 
@@ -989,20 +1009,26 @@ impl SysMetricsSampler {
     }
 
     /// Samples seldom while `seen` says that nobody sees the window.
-    pub(crate) fn watch(&self, _seen: &crate::seen::Seen) {}
+    pub(crate) fn watch(&self, seen: &crate::seen::Seen) {
+        let was = Arc::clone(&self.seen);
+        let signal = Arc::clone(&self.signal);
+        seen.tell(move |seen| {
+            if !was.swap(seen, Ordering::SeqCst) && seen {
+                // What is drawn now must not be what was true long ago.
+                poke(&signal);
+            }
+        });
+    }
 
     #[cfg(test)]
     pub(crate) fn is_seen(&self) -> bool {
-        true
+        self.seen.load(Ordering::SeqCst)
     }
 
     pub(crate) fn set_panel_open(&self, open: bool) {
         let prev = self.panel_open.swap(open, Ordering::SeqCst);
         if open && !prev {
-            let (lock, cv) = &*self.signal;
-            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.poke = guard.poke.wrapping_add(1);
-            cv.notify_all();
+            poke(&self.signal);
         }
     }
 }
