@@ -9,6 +9,7 @@ mod home;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,7 +68,19 @@ impl Daemon {
         let dir = PathBuf::from(format!("/tmp/hg-stop-{}-{n}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("pty.sock");
-        let child = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rusterm"));
+        // It inherits nothing: what started this test may have left descriptors
+        // open, and the programs of the tabs would get them too.
+        // SAFETY: `fcntl` may be called between `fork` and `exec`.
+        unsafe {
+            command.pre_exec(|| {
+                for fd in 3..1024 {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+                Ok(())
+            });
+        }
+        let child = command
             .args(["daemon", "serve", "--socket"])
             .arg(&socket)
             .alone()
