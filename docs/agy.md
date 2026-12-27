@@ -11,9 +11,11 @@ plain terminal there.
 
 ## Order of work
 
-Decided by the owner on 2026-12-27: the messages of part 3 (#414) are built at the
-same time as part 1, in a tab of their own. Agents of different kinds that reach
-each other through `rusterm msg send` are a thing no single vendor offers.
+Decided by the owner on 2026-12-27: the messages of part 3 (#414) are built now.
+Part 1 (#412) starts when the fixes of [#376](https://github.com/chrischeng-c4/rusterm/issues/376), [#125](https://github.com/chrischeng-c4/rusterm/issues/125), [#289](https://github.com/chrischeng-c4/rusterm/issues/289), [#281](https://github.com/chrischeng-c4/rusterm/issues/281) are merged,
+because they change the same files. Parts 4 and 5 follow. Agents of different
+kinds that reach each other through `rusterm msg send` are a thing no single
+vendor offers.
 
 | Part | What the user gets | Visible |
 |---|---|---|
