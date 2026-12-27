@@ -658,7 +658,7 @@ fn a_count_has_the_turns_that_nobody_saw() {
     count_ends();
     let line = first(&counts(&folder));
     assert_eq!(line["unseen"], 2, "{line}");
-    assert_eq!(line["turns"]["none"]["n"], 3, "{line}");
+    assert_eq!(line["turns"]["none"][0], 3, "{line}");
 }
 
 /// A name that is not on the list of the code does not get into the file.

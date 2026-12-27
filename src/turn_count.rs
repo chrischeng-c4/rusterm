@@ -7,13 +7,17 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use objc2_app_kit::NSEventType;
 use serde_json::{json, Map, Value};
 
 /// How long one line covers.
-const EVERY: Duration = Duration::from_secs(60);
+const EVERY: Duration = Duration::from_secs(300);
 
-/// What can make the thread work: the names of `redraws::arrived`, and of the
-/// parts of a turn that have none there.
+/// The key code of V.
+const KEY_V: u16 = 9;
+
+/// What can make the thread work: the names of `redraws::arrived`, those that
+/// `came` hears, those of [`of_event`], and [`OF_PARTS`].
 const CAUSES: &[&str] = &[
     "shown tab",
     "hidden tab",
@@ -27,11 +31,32 @@ const CAUSES: &[&str] = &[
     "answer",
     "telemetry",
     "hive",
+    "context",
+    "telemetry history",
+    "start facts",
+    "notice",
+    "sign in",
+    "update",
+    "rush version",
+    "resume",
+    "stop check",
+    "profile",
+    "pointer move",
+    "click",
+    "wheel",
     "key",
+    "key up",
+    "shortcut",
+    "paste",
+    "modifier key",
+    "system event",
     "start of a tab",
     "open window",
     "other",
 ];
+
+/// The causes that a part of a turn of the same name is.
+const OF_PARTS: [&str; 3] = ["key", "start of a tab", "open window"];
 
 #[derive(Clone, Copy, Default)]
 struct Sum {
@@ -48,19 +73,24 @@ pub(crate) struct Count {
     began: Instant,
     had_run: Duration,
     /// The causes of this turn, one bit for each.
-    now: u32,
+    now: u64,
     /// How often each cause came.
     values: [u64; CAUSES.len()],
     /// The turns, by all the causes that they had.
-    turns: BTreeMap<u32, Sum>,
+    turns: BTreeMap<u64, Sum>,
     unseen: u64,
 }
 
 impl Count {
     pub(crate) fn new(had_run: Duration) -> Self {
+        Self::since(Instant::now(), had_run)
+    }
+
+    /// A line that began at `began`, when the thread had run for `had_run`.
+    pub(crate) fn since(began: Instant, had_run: Duration) -> Self {
         Self {
             every: EVERY,
-            began: Instant::now(),
+            began,
             had_run,
             now: 0,
             values: [0; CAUSES.len()],
@@ -88,18 +118,13 @@ impl Count {
     /// A turn ended in which the thread ran for `ran`, with these parts.
     pub(crate) fn turn_ends(&mut self, parts: &[(&str, Duration)], ran: Duration, unseen: bool) {
         let has = |name: &str| parts.iter().any(|(part, _)| *part == name);
-        let mut causes = std::mem::take(&mut self.now);
-        if has("key") {
-            causes |= 1 << place("key");
-        }
-        if causes == 0 {
-            // A turn that only a part names.
-            for name in ["start of a tab", "open window"] {
-                if has(name) {
-                    causes |= 1 << place(name);
-                }
+        for name in OF_PARTS {
+            // Not once more when it came by another way too.
+            if has(name) && self.now & (1 << place(name)) == 0 {
+                self.came(name);
             }
         }
+        let causes = std::mem::take(&mut self.now);
         let sum = self.turns.entry(causes).or_default();
         sum.turns += 1;
         sum.views += u64::from(has("view"));
@@ -115,7 +140,7 @@ impl Count {
     pub(crate) fn take(&mut self, now: Instant, has_run: Duration) -> Map<String, Value> {
         let ms = |time: Duration| (time.as_secs_f64() * 10_000.).round() / 10.;
         let turns = self.turns.iter().map(|(&causes, sum)| {
-            let sum = json!({"n": sum.turns, "view": sum.views, "ms": ms(sum.ran)});
+            let sum = json!([sum.turns, sum.views, ms(sum.ran)]);
             (names(causes), sum)
         });
         let values = CAUSES.iter().zip(self.values);
@@ -140,10 +165,38 @@ impl Count {
     }
 }
 
-/// The cause that an event of AppKit is.
-#[cfg(test)]
-pub(crate) fn of_event(_: objc2_app_kit::NSEventType, _command: bool, _code: u16) -> &'static str {
-    ""
+/// The cause that an event of AppKit is. `command` says whether ⌘ was down
+/// and `code` which key, both only of a key.
+pub(crate) fn of_event(kind: NSEventType, command: bool, code: u16) -> &'static str {
+    match kind {
+        NSEventType::MouseMoved
+        | NSEventType::LeftMouseDragged
+        | NSEventType::RightMouseDragged
+        | NSEventType::OtherMouseDragged
+        | NSEventType::MouseEntered
+        | NSEventType::MouseExited => "pointer move",
+        NSEventType::LeftMouseDown
+        | NSEventType::LeftMouseUp
+        | NSEventType::RightMouseDown
+        | NSEventType::RightMouseUp
+        | NSEventType::OtherMouseDown
+        | NSEventType::OtherMouseUp
+        | NSEventType::Pressure => "click",
+        NSEventType::ScrollWheel
+        | NSEventType::Magnify
+        | NSEventType::SmartMagnify
+        | NSEventType::Swipe
+        | NSEventType::Rotate
+        | NSEventType::BeginGesture
+        | NSEventType::EndGesture
+        | NSEventType::Gesture => "wheel",
+        NSEventType::KeyDown if !command => "key",
+        NSEventType::KeyDown if code == KEY_V => "paste",
+        NSEventType::KeyDown => "shortcut",
+        NSEventType::KeyUp => "key up",
+        NSEventType::FlagsChanged => "modifier key",
+        _ => "system event",
+    }
 }
 
 fn place(cause: &str) -> usize {
@@ -154,7 +207,7 @@ fn place(cause: &str) -> usize {
         .unwrap_or(other)
 }
 
-fn names(causes: u32) -> String {
+fn names(causes: u64) -> String {
     let names = CAUSES.iter().enumerate();
     let names = names.filter(|(place, _)| causes & (1 << place) != 0);
     let names: Vec<&str> = names.map(|(_, &name)| name).collect();

@@ -44,21 +44,29 @@ A stage for the frame itself, with `gpu` and `drawable`, follows with the hook o
 
 ## What made the thread work: `turns.jsonl`
 
-Turns that were in time are not lines of the record, but many of them are what the window's thread costs (#467). Each turn is added up, and after about a minute one line goes to `turns.jsonl`, beside `slow.jsonl`, with the same largest size and one older file (`turns.1.jsonl`). Unlike the record it goes on while nobody sees the window.
+Turns that were in time are not lines of the record, but many of them are what the window's thread costs (#467). Each turn is added up, and after five minutes one line goes to `turns.jsonl`, beside `slow.jsonl`. At 1 MB it becomes `turns.1.jsonl`, so the two never take more than 2 MB. A line has some 1 to 2 KB and 12 are written in an hour of use, so the two hold three days of use or more. Unlike the record it goes on while nobody sees the window.
 
 ```json
-{"at":"…","s":60,"thread":312.4,"load":6.1,"unseen":0,"values":{"hidden tab":40,"shown tab":120,"system metrics":30},"turns":{"shown tab":{"n":118,"view":118,"ms":201.3},"system metrics":{"n":30,"view":30,"ms":48.0},"none":{"n":52,"view":9,"ms":20.1}}}
+{"at":"…","s":300,"thread":1562.4,"load":6.1,"unseen":0,"values":{"hidden tab":200,"shown tab":600,"pointer move":90},"turns":{"shown tab":[590,590,1006.5],"pointer move":[88,3,11.2],"none":[52,9,20.1]}}
 ```
 
 | Name | What it is |
 | --- | --- |
 | `s` | The seconds that the line covers. A time while the Mac slept does not count. |
-| `thread` | The processor time of the window's thread in them, in ms. What it has over the sum of the turns ran between turns. |
+| `thread` | The processor time of the window's thread in them, in ms. What it has over the sum of the turns ran between turns. In the first line it begins with the making of the window. |
 | `values` | How often something of each cause came. Several can share a turn. |
-| `turns` | The turns by all the causes that they had, as `hidden tab + system metrics`: `n` how many, `view` how many of them built the view, `ms` the processor time of the thread in them, the drawing included. |
+| `turns` | The turns by all the causes that they had, as `hidden tab + system metrics`, each with three numbers: how many, how many of them built the view, and the processor time of the thread in them in ms, the drawing included. |
 | `unseen` | The turns at whose end nobody could see the window. |
 
-The causes are the sources of `redraws` (`shown tab`, `hidden tab`, `closed tab`, `system metrics`, `elapsed time`, `changed files`, `transcripts`, `pull request`, `control command`, `answer`, `telemetry`, `hive`), `key`, `start of a tab`, `open window` and `other`. `control command` has also the work that comes back from another thread. A turn in `none` had none of them: the pointer, the wheel, a shortcut, what Surface, Weave or macOS do by themselves, and results that have no name yet. A line is written at the end of a turn, so a window with no turns writes none, and what was not written when the window ends is not kept.
+The causes:
+
+| From | Causes |
+| --- | --- |
+| What reaches the window from another thread | `shown tab`, `hidden tab`, `closed tab`, `system metrics`, `elapsed time`, `changed files`, `transcripts`, `pull request`, `control command` (also work that comes back), `answer`, `telemetry`, `hive`, `context`, `telemetry history`, `start facts`, `notice`, `sign in`, `update`, `rush version`, `resume`, `stop check`, `profile` |
+| The events of macOS | `pointer move` (also a drag), `click`, `wheel` (also the gestures of a trackpad), `key`, `key up`, `shortcut` (a key with ⌘), `paste` (⌘V), `modifier key`, `system event` (all others) |
+| A part of the turn | `key` (what was typed into the terminal, also by an input method), `start of a tab`, `open window` |
+
+A turn in `none` had no event and nothing from another thread. That is what Surface and Weave do by themselves: a blink of the caret, a redraw that Surface put off and gave later, and animations. Surface does not tell why it draws, so these cannot be told apart. A line is written at the end of a turn, so a window with no turns writes none, and what was not written when the window ends is not kept.
 
 ## What it cannot say
 

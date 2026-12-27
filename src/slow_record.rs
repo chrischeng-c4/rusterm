@@ -24,7 +24,7 @@ pub(crate) const LIMIT: Duration = Duration::from_millis(100);
 /// The largest size of the file. There is one older file beside it.
 pub(crate) const MOST_BYTES: u64 = 256 * 1024;
 /// The largest size of the count of the turns.
-pub(crate) const COUNT_MOST_BYTES: u64 = MOST_BYTES;
+pub(crate) const COUNT_MOST_BYTES: u64 = 1024 * 1024;
 /// Lines that wait for the disk.
 const MOST_WAITING: usize = 64;
 /// Parts of a turn that a line names.
@@ -323,7 +323,8 @@ impl Writer {
                 Ok(News::Count(line)) => {
                     self.look();
                     // Not worth a word: the next one comes in a minute.
-                    let _ = append(&self.file.with_file_name("turns.jsonl"), &(line + "\n"));
+                    let file = self.file.with_file_name("turns.jsonl");
+                    let _ = append(&file, &(line + "\n"), COUNT_MOST_BYTES);
                     #[cfg(test)]
                     self.open.fetch_sub(1, Ordering::AcqRel);
                 }
@@ -366,7 +367,7 @@ impl Writer {
         }
         line.lost += self.lost;
         self.lost = 0;
-        if let Err(error) = append(&self.file, &(line.json() + "\n")) {
+        if let Err(error) = append(&self.file, &(line.json() + "\n"), MOST_BYTES) {
             self.lost = line.lost + 1;
             if !std::mem::replace(&mut self.said, true) {
                 eprintln!("{CLI}: slow moments are not recorded: {error}");
@@ -376,14 +377,14 @@ impl Writer {
 }
 
 /// Opens the file for each line: lines are rare, and the user may delete it.
-fn append(path: &Path, line: &str) -> io::Result<()> {
+fn append(path: &Path, line: &str, most: u64) -> io::Result<()> {
     let open = || -> io::Result<File> {
         let mut options = OpenOptions::new();
         options.create(true).append(true).mode(0o600).open(path)
     };
     let mut file = open()?;
     let size = file.metadata()?.len();
-    if size > 0 && size + line.len() as u64 > MOST_BYTES {
+    if size > 0 && size + line.len() as u64 > most {
         std::fs::rename(path, path.with_extension("1.jsonl"))?;
         file = open()?;
     }
@@ -504,6 +505,7 @@ pub(crate) fn watch(record: &Record) {
     let first = TURN.with_borrow_mut(|now| now.replace(turn).is_none());
     if let Some(began) = OPENING.get() {
         in_turn(|turn| {
+            turn.count = Count::since(began.0, began.1);
             turn.began = Some(began);
             turn.number += 1;
             turn.record.turn_begins();
@@ -988,10 +990,17 @@ fn steps(from: Instant, ends: &[(&'static str, Option<Instant>)]) -> Vec<(&'stat
 mod macos {
     use std::cell::Cell;
     use std::ffi::{c_char, c_void};
+    use std::ptr::NonNull;
     use std::time::Duration;
 
-    use objc2_app_kit::{NSApplication, NSApplicationOcclusionState, NSEventType};
+    use block2::RcBlock;
+    use objc2_app_kit::{
+        NSApplication, NSApplicationOcclusionState, NSEvent, NSEventMask, NSEventModifierFlags,
+        NSEventType,
+    };
     use objc2_foundation::MainThreadMarker;
+
+    use crate::turn_count::of_event;
 
     type Ref = *const c_void;
 
@@ -1038,6 +1047,7 @@ mod macos {
     /// runs first. The end of a run (`kCFRunLoopExit`) is no end of a turn:
     /// AppKit handles the event after it.
     pub(super) fn observe_this_thread() {
+        watch_events();
         // SAFETY: the calls follow the rules of CoreFoundation. The run loop
         // keeps the observers, and both functions stay for the whole program.
         unsafe {
@@ -1053,6 +1063,35 @@ mod macos {
                 }
             }
         }
+    }
+
+    /// Tells the count of the turns of each event that the window gets. Surface
+    /// does not tell why the thread woke. Not off the main thread, as in a test.
+    fn watch_events() {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        let heard = RcBlock::new(|event: NonNull<NSEvent>| {
+            // SAFETY: AppKit hands the block a live event.
+            let found = unsafe { event.as_ref() };
+            let kind = found.r#type();
+            // Only a key has a key code.
+            let code = match kind {
+                NSEventType::KeyDown => found.keyCode(),
+                _ => 0,
+            };
+            let command = found
+                .modifierFlags()
+                .contains(NSEventModifierFlags::Command);
+            super::came(of_event(kind, command, code));
+            event.as_ptr()
+        });
+        // SAFETY: the block gives back the event that it was given.
+        let monitor = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::Any, &heard)
+        };
+        // It stays for the whole program.
+        std::mem::forget(monitor);
     }
 
     /// Whether no part of the window can be seen. Not known off the main
