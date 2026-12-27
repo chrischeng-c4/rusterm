@@ -1,0 +1,868 @@
+//! A question of an agent in the window (#466): the two ways in, the panel
+//! below the terminal, and what the caller gets back.
+
+#[path = "support/home.rs"]
+mod home;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use home::Alone;
+use rusterm::cli::send_request;
+use rusterm::terminal::SpawnOptions;
+use rusterm::Launch;
+use serde_json::{json, Value};
+use surface_app::{Key, KeyPress, Modifiers};
+use surface_platform::Clipboard;
+use weave_desktop::testing::Harness;
+
+const BIN: &str = env!("CARGO_BIN_EXE_rusterm");
+const LIMIT: Duration = Duration::from_secs(20);
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn socket_path(label: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = PathBuf::from(format!("/tmp/rt-ask-{label}-{}-{n}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+/// The tab that asks, as its environment names it.
+#[derive(Clone)]
+struct Caller {
+    socket: PathBuf,
+    session: u64,
+    profile: String,
+}
+
+struct Window {
+    harness: Harness,
+    socket: PathBuf,
+}
+
+impl Window {
+    fn open() -> Self {
+        let socket = socket_path("window");
+        let for_app = socket.clone();
+        let harness = Harness::open(1200., 800., move |wake| {
+            rusterm::live_app_with_control(
+                move || wake.wake(),
+                || {
+                    let mut options = SpawnOptions::new("/bin/sh", "/tmp")
+                        .env("PATH", "/usr/bin:/bin")
+                        .env("PS1", "$ ");
+                    options.alone();
+                    Ok(Launch {
+                        options,
+                        fallback: false,
+                    })
+                },
+                Clipboard::memory(),
+                None,
+                for_app,
+            )
+        });
+        Self { harness, socket }
+    }
+
+    fn rpc(&mut self, method: &str, params: Value) -> Value {
+        let socket = self.socket.clone();
+        let name = method.to_owned();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || tx.send(send_request(&socket, &name, params)));
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            if let Ok(result) = rx.try_recv() {
+                return result.unwrap_or_else(|why| panic!("{method}: {why}"));
+            }
+            assert!(Instant::now() < deadline, "no answer to {method}");
+            self.harness.take_wake(Duration::from_millis(10));
+        }
+    }
+
+    /// The tab that is shown.
+    fn caller(&mut self) -> Caller {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let tabs = self.rpc("tab.list", json!({}));
+            let tab = &tabs["tabs"][0];
+            if let Some(session) = tab["session_id"].as_u64() {
+                return Caller {
+                    socket: self.socket.clone(),
+                    session,
+                    profile: tab["profile_id"].as_str().expect("a profile").to_owned(),
+                };
+            }
+            assert!(Instant::now() < deadline, "the first shell did not start");
+            self.harness.take_wake(Duration::from_millis(20));
+        }
+    }
+
+    fn status(&mut self, caller: &Caller) -> Value {
+        self.rpc("tab.status", json!({"session_id": caller.session}))["status"].clone()
+    }
+
+    fn screen(&mut self, caller: &Caller) -> String {
+        let read = self.rpc("tab.read", json!({"session_id": caller.session, "lines": 200}));
+        read["text"].as_str().unwrap_or_default().to_owned()
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.harness.runtime().dom().by_id(id).is_some()
+    }
+
+    fn texts(&self) -> String {
+        let nodes = self.harness.runtime().snapshot().dom.nodes;
+        let mut all = String::new();
+        for node in &nodes {
+            all.push_str(node.name());
+            all.push('\n');
+            all.push_str(node.text_value().unwrap_or_default());
+            all.push('\n');
+        }
+        all
+    }
+
+    fn until(&mut self, what: &str, mut done: impl FnMut(&Self) -> bool) {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            self.harness.draw();
+            if done(self) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}:\n{}", self.texts());
+            self.harness.take_wake(Duration::from_millis(10));
+        }
+    }
+
+    fn shows(&mut self, id: &str) {
+        self.until(id, |window| window.has(id));
+    }
+
+    fn gone(&mut self, id: &str) {
+        self.until(&format!("{id} stays"), |window| !window.has(id));
+    }
+
+    fn press(&mut self, id: &str) {
+        self.shows(id);
+        self.harness
+            .runtime_mut()
+            .activate(id)
+            .unwrap_or_else(|why| panic!("{id}: {why:?}"));
+        self.harness.draw();
+    }
+
+    fn key(&mut self, key: Key, modifiers: Modifiers) {
+        self.harness
+            .runtime_mut()
+            .key(&KeyPress::new(key, modifiers))
+            .expect("the key is taken");
+        self.harness.draw();
+    }
+
+    fn focused(&self) -> Option<String> {
+        self.harness.runtime().focused().map(str::to_owned)
+    }
+
+    /// The output of `asked`, which the window has to draw for.
+    fn end_of(&mut self, mut asked: Child) -> (i32, String, String) {
+        let deadline = Instant::now() + LIMIT;
+        let status = loop {
+            if let Some(status) = asked.try_wait().expect("the command") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the command did not end");
+            self.harness.take_wake(Duration::from_millis(10));
+            self.harness.draw();
+        };
+        let mut out = String::new();
+        let mut err = String::new();
+        asked.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        asked.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+        (status.code().unwrap_or(-1), out, err)
+    }
+
+    fn answer_of(&mut self, asked: Child) -> Value {
+        let (code, out, err) = self.end_of(asked);
+        assert_eq!(code, 0, "{err}");
+        serde_json::from_str(&out).unwrap_or_else(|why| panic!("{why}: {out}"))
+    }
+}
+
+impl Caller {
+    fn environment(&self, command: &mut Command) {
+        command
+            .env("RUSTERM_SOCKET", &self.socket)
+            .env("RUSTERM_SESSION_ID", self.session.to_string())
+            .env("RUSTERM_PROFILE_ID", &self.profile);
+    }
+
+    /// `rusterm ask` with `question` on stdin.
+    fn ask(&self, args: &[&str], question: &Value) -> Child {
+        let mut command = Command::new(BIN);
+        command.alone();
+        self.environment(&mut command);
+        start(command.arg("ask").args(args), &question.to_string())
+    }
+}
+
+fn start(command: &mut Command, input: &str) -> Child {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("rusterm starts");
+    // A command that refuses its arguments does not read.
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    child
+}
+
+fn option(label: &str) -> Value {
+    json!({"label": label, "description": format!("About {label}.")})
+}
+
+fn question(name: &str, text: &str, labels: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "question": text,
+        "options": labels.iter().map(|label| option(label)).collect::<Vec<_>>(),
+    })
+}
+
+fn call(questions: &[Value]) -> Value {
+    json!({ "questions": questions })
+}
+
+fn login() -> Value {
+    call(&[question("Login", "Which sign-in?", &["Google", "Email"])])
+}
+
+fn answered(answers: Value) -> Value {
+    json!({"result": "answered", "answers": answers})
+}
+
+fn not_answered(reason: &str) -> Value {
+    json!({"result": "not_answered", "reason": reason})
+}
+
+#[test]
+fn a_click_picks_and_only_the_button_sends() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &login());
+
+    window.shows("ask-panel");
+    let texts = window.texts();
+    for text in ["Which sign-in?", "Google", "About Email."] {
+        assert!(texts.contains(text), "{text}: {texts}");
+    }
+    window.press("ask-option-1");
+    assert!(window.has("ask-panel"), "a pick does not send");
+    window.press("ask-send");
+
+    let answer = window.answer_of(asked);
+    assert_eq!(
+        answer,
+        answered(json!([{"name": "Login", "chosen": ["Email"], "own": null}]))
+    );
+    window.gone("ask-panel");
+    assert!(window.texts().contains("Answered: Email"));
+    let screen = window.screen(&caller);
+    assert!(!screen.contains("Email"), "nothing is typed: {screen}");
+}
+
+#[test]
+fn a_question_does_not_take_the_keyboard_and_command_j_goes_to_it() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    window.harness.draw();
+    let terminal = window.focused();
+    let asked = caller.ask(&[], &login());
+    window.shows("ask-panel");
+    assert_eq!(window.focused(), terminal, "the keyboard stays");
+
+    let command = Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    };
+    window.key(Key::Character("j".into()), command);
+    let on_question = window.focused().expect("something has the keyboard");
+    assert!(on_question.starts_with("ask-"), "{on_question}");
+
+    window.key(Key::Escape, Modifiers::default());
+    assert_eq!(window.focused(), terminal, "Esc gives it back");
+    window.key(Key::Character("j".into()), command);
+
+    window.key(Key::Character("2".into()), Modifiers::default());
+    window.key(Key::Enter, Modifiers::default());
+    let answer = window.answer_of(asked);
+    assert_eq!(answer["answers"][0]["chosen"], json!(["Email"]));
+    window.gone("ask-panel");
+    assert_eq!(window.focused(), terminal);
+}
+
+#[test]
+fn several_questions_are_listed_and_sent_together() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let mut notices = question("Notices", "What to tell?", &["Paid", "Sent", "Cheaper"]);
+    notices["multiple"] = json!(true);
+    let when = question("When", "When to start?", &["Monday", "Friday"]);
+    let asked = caller.ask(
+        &[],
+        &call(&[
+            question("Login", "Which sign-in?", &["Google", "Email"]),
+            notices,
+            when,
+        ]),
+    );
+
+    window.press("ask-option-0");
+    window.press("ask-send");
+    window.shows("ask-tab-1");
+    assert!(window.texts().contains("What to tell?"));
+    window.press("ask-option-0");
+    window.press("ask-option-2");
+    window.press("ask-option-1");
+    window.press("ask-option-2");
+    window.press("ask-back");
+    assert!(window.texts().contains("Which sign-in?"));
+    window.press("ask-option-1");
+    window.press("ask-send");
+    window.press("ask-send");
+    window.press("ask-option-0");
+    window.press("ask-send");
+
+    // All answers once more. A click on one changes it.
+    window.shows("ask-row-2");
+    assert!(window.texts().contains("Send these 3 answers?"));
+    assert!(window.texts().contains("Paid, Sent"));
+    window.press("ask-row-2");
+    window.press("ask-option-1");
+    window.press("ask-send");
+    window.press("ask-send");
+
+    let answer = window.answer_of(asked);
+    assert_eq!(
+        answer,
+        answered(json!([
+            {"name": "Login", "chosen": ["Email"], "own": null},
+            {"name": "Notices", "chosen": ["Paid", "Sent"], "own": null},
+            {"name": "When", "chosen": ["Friday"], "own": null},
+        ]))
+    );
+}
+
+fn write_own(window: &mut Window, text: &str) {
+    window.press("ask-own");
+    window
+        .harness
+        .runtime_mut()
+        .dispatch(surface_app::Event::Text(text.into()))
+        .expect("the text is taken");
+    window.harness.draw();
+}
+
+#[test]
+fn an_own_answer_takes_the_place_of_one_choice_and_joins_several() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &login());
+    window.press("ask-option-0");
+    write_own(&mut window, "先不要登入");
+    window.key(Key::Enter, Modifiers::default());
+    let answer = window.answer_of(asked);
+    assert_eq!(
+        answer["answers"][0],
+        json!({"name": "Login", "chosen": [], "own": "先不要登入"})
+    );
+
+    let mut several = login();
+    several["questions"][0]["multiple"] = json!(true);
+    let asked = caller.ask(&[], &several);
+    window.press("ask-option-0");
+    write_own(&mut window, "and a key");
+    window.press("ask-send");
+    let answer = window.answer_of(asked);
+    assert_eq!(
+        answer["answers"][0],
+        json!({"name": "Login", "chosen": ["Google"], "own": "and a key"})
+    );
+}
+
+#[test]
+fn a_closed_question_is_not_answered() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &login());
+    window.press("ask-close");
+    assert_eq!(window.answer_of(asked), not_answered("dismissed"));
+    window.gone("ask-panel");
+    assert!(!window.has("ask-notice"));
+}
+
+#[test]
+fn a_folded_question_still_waits() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &login());
+    window.press("ask-fold");
+    window.shows("ask-open");
+    assert!(!window.has("ask-option-0"));
+    window.press("ask-open");
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(window.answer_of(asked)["result"], "answered");
+}
+
+#[test]
+fn a_tab_with_a_question_waits_for_the_user() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let before = window.status(&caller);
+    assert_ne!(before, "waiting");
+    let asked = caller.ask(&[], &login());
+    window.shows("ask-panel");
+    assert_eq!(window.status(&caller), "waiting");
+    let tabs = window.rpc("tab.list", json!({}));
+    assert_eq!(tabs["tabs"][0]["status"], "waiting");
+    // Output does not change that.
+    window.rpc(
+        "tab.send",
+        json!({"session_id": caller.session, "text": "echo more"}),
+    );
+    window.until("output", |w| w.has("ask-panel"));
+    assert_eq!(window.status(&caller), "waiting");
+    window.press("ask-close");
+    window.answer_of(asked);
+    assert_eq!(window.status(&caller), before);
+}
+
+#[test]
+fn a_caller_that_ends_takes_its_question_with_it() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let mut asked = caller.ask(&[], &login());
+    window.shows("ask-panel");
+    asked.kill().unwrap();
+    asked.wait().unwrap();
+    window.gone("ask-panel");
+    window.shows("ask-notice");
+    assert!(window.texts().contains("Nothing was sent."));
+    assert!(window.has("ask-notice-copy"));
+    assert_ne!(window.status(&caller), "waiting");
+    window.press("ask-notice-dismiss");
+    window.gone("ask-notice");
+}
+
+#[test]
+fn the_time_of_the_caller_ends_the_question() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&["--timeout", "3"], &login());
+    window.shows("ask-panel");
+    assert_eq!(window.answer_of(asked), not_answered("timeout"));
+    window.shows("ask-notice");
+    window.gone("ask-panel");
+}
+
+#[test]
+fn a_closed_tab_ends_its_question() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &login());
+    window.shows("ask-panel");
+    window.rpc(
+        "tab.close",
+        json!({"session_id": caller.session, "force": true}),
+    );
+    assert_eq!(window.answer_of(asked), not_answered("tab_closed"));
+}
+
+#[test]
+fn calls_of_one_tab_follow_each_other_and_only_four_wait() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let mut asked = Vec::new();
+    for n in 1..=4 {
+        let text = format!("Number {n}?");
+        asked.push(caller.ask(&[], &call(&[question("N", &text, &["Yes", "No"])])));
+        // Each has arrived before the next one starts.
+        window.until("the call", |w| w.has("ask-panel"));
+        thread::sleep(Duration::from_millis(200));
+        window.harness.take_wake(Duration::from_millis(100));
+    }
+    let fifth = caller.ask(&[], &login());
+    let (code, _, err) = window.end_of(fifth);
+    assert_eq!(code, 1);
+    assert!(err.contains("4"), "{err}");
+
+    for (n, asked) in asked.into_iter().enumerate() {
+        let text = format!("Number {}?", n + 1);
+        window.until(&text, |w| w.texts().contains(&text));
+        window.press("ask-option-0");
+        window.press("ask-send");
+        assert_eq!(window.answer_of(asked)["result"], "answered");
+    }
+}
+
+/// The terminal gets smaller once, and once larger again.
+#[test]
+fn the_panel_changes_the_size_of_the_terminal_once() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    window.rpc(
+        "tab.send",
+        json!({
+            "session_id": caller.session,
+            "text": "trap 'echo SIZE-CHANGED' WINCH; echo ready; while :; do sleep 1; done",
+        }),
+    );
+    let changes = |screen: &str| screen.lines().filter(|l| l.trim() == "SIZE-CHANGED").count();
+    let wait = |window: &mut Window, caller: &Caller, want: usize| {
+        let deadline = Instant::now() + LIMIT;
+        while changes(&window.screen(caller)) < want {
+            assert!(Instant::now() < deadline, "{}", window.screen(caller));
+            window.harness.take_wake(Duration::from_millis(50));
+            window.harness.draw();
+        }
+        // None follows.
+        for _ in 0..30 {
+            window.harness.take_wake(Duration::from_millis(50));
+            window.harness.draw();
+        }
+        assert_eq!(changes(&window.screen(caller)), want);
+    };
+    window.until("the loop", |_| true);
+    let deadline = Instant::now() + LIMIT;
+    while !window.screen(&caller).lines().any(|l| l.trim() == "ready") {
+        assert!(Instant::now() < deadline);
+        window.harness.take_wake(Duration::from_millis(50));
+    }
+    wait(&mut window, &caller, 0);
+    let asked = caller.ask(&[], &login());
+    window.shows("ask-panel");
+    wait(&mut window, &caller, 1);
+    window.press("ask-close");
+    window.answer_of(asked);
+    // "The user closed it" has no notice, so the room comes back at once.
+    wait(&mut window, &caller, 2);
+}
+
+#[test]
+fn a_question_that_waits_costs_the_window_nothing() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let mut asked = caller.ask(&[], &login());
+    window.shows("ask-panel");
+    window
+        .harness
+        .settle(Duration::from_millis(500), LIMIT);
+    let before = window.harness.frame().clone();
+    window.harness.draw();
+    assert_eq!(&before, window.harness.frame());
+    asked.kill().unwrap();
+    asked.wait().unwrap();
+}
+
+#[test]
+fn a_program_outside_a_tab_cannot_ask() {
+    let mut command = Command::new(BIN);
+    command
+        .alone()
+        .env("RUSTERM_SOCKET", socket_path("outside"))
+        .arg("ask");
+    let child = start(&mut command, &login().to_string());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("tab"), "{err}");
+}
+
+#[test]
+fn a_tab_that_the_window_does_not_know_cannot_ask() {
+    let mut window = Window::open();
+    let mut caller = window.caller();
+    caller.session += 1000;
+    let asked = caller.ask(&[], &login());
+    let (code, _, err) = window.end_of(asked);
+    assert_eq!(code, 1);
+    assert!(err.contains("originating"), "{err}");
+    window.harness.draw();
+    assert!(!window.has("ask-panel"));
+}
+
+#[test]
+fn a_question_that_breaks_a_rule_is_refused_as_a_whole() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let ok = question("A", "Which?", &["x", "y"]);
+    let with = |key: &str, value: Value| {
+        let mut one = ok.clone();
+        one[key] = value;
+        call(&[one])
+    };
+    let long = "長".repeat(301);
+    let cases = [
+        (call(&[]), "questions"),
+        (
+            call(&[ok.clone(), ok.clone(), ok.clone(), ok.clone(), ok.clone()]),
+            "questions",
+        ),
+        (with("options", json!([])), "options"),
+        (with("options", json!([option("x")])), "options"),
+        (
+            with(
+                "options",
+                json!([option("1"), option("2"), option("3"), option("4"), option("5")]),
+            ),
+            "options",
+        ),
+        (with("options", json!([option("x"), option(" x ")])), "label"),
+        (
+            with(
+                "options",
+                json!([
+                    {"label": "x", "recommended": true},
+                    {"label": "y", "recommended": true}
+                ]),
+            ),
+            "recommended",
+        ),
+        (call(&[ok.clone(), ok.clone()]), "name"),
+        (with("question", json!("bell\u{7}")), "question"),
+        (with("question", json!("\u{202e}turned")), "question"),
+        (with("question", json!("   ")), "question"),
+        (with("question", json!(long)), "question"),
+        (with("question", json!("a\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}")), "question"),
+        (with("name", json!("a name that is far too long")), "name"),
+        (with("options", json!([option("x\ty"), option("y")])), "label"),
+        (with("name", json!("two\nlines")), "name"),
+        (with("multiSelect", json!(true)), "multiSelect"),
+    ];
+    for (input, field) in cases {
+        let asked = caller.ask(&[], &input);
+        let (code, _, err) = window.end_of(asked);
+        assert_eq!(code, 1, "{input}");
+        assert!(err.contains(field), "{field}: {err} for {input}");
+        window.harness.draw();
+        assert!(!window.has("ask-panel"), "{input}");
+    }
+}
+
+/// Agents write line breaks often, so they cost no second round.
+#[test]
+fn a_line_break_in_a_question_or_an_explanation_becomes_a_blank() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let mut input = login();
+    input["questions"][0]["question"] = json!("Which\r\nsign-in?");
+    input["questions"][0]["options"][0]["description"] = json!("No\tpasswords\u{2028}kept.");
+    let asked = caller.ask(&[], &input);
+    window.shows("ask-panel");
+    let texts = window.texts();
+    assert!(texts.contains("Which sign-in?"), "{texts}");
+    assert!(texts.contains("No passwords kept."), "{texts}");
+    window.press("ask-close");
+    window.answer_of(asked);
+}
+
+/// A window that reads one request and says `reply`, then closes.
+fn other_window(reply: &'static str) -> PathBuf {
+    let socket = socket_path("other");
+    let listener = UnixListener::bind(&socket).unwrap();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        (&stream).write_all(reply.as_bytes()).unwrap();
+    });
+    socket
+}
+
+fn ask_at(socket: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let caller = Caller {
+        socket: socket.to_owned(),
+        session: 1,
+        profile: "default".into(),
+    };
+    let output = caller.ask(args, &login()).wait_with_output().unwrap();
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn an_older_window_is_named_at_once() {
+    let socket = other_window(
+        "{\"id\":1,\"ok\":false,\"error\":\"unknown method: ask.user\",\"outcome\":\"not_done\"}\n",
+    );
+    let (code, err) = ask_at(&socket, &[]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("older"), "{err}");
+}
+
+#[test]
+fn a_window_that_ends_while_a_question_waits_is_an_error() {
+    let socket = other_window("{\"id\":1,\"ok\":true,\"result\":{\"state\":\"waiting\"}}\n");
+    let (code, err) = ask_at(&socket, &[]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("closed"), "{err}");
+}
+
+#[test]
+fn a_window_that_does_not_take_the_question_is_an_error() {
+    let socket = socket_path("silent");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let (code, err) = ask_at(&socket, &["--timeout", "1"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("did not"), "{err}");
+}
+
+#[test]
+fn no_window_is_an_error() {
+    let (code, err) = ask_at(&socket_path("nobody"), &[]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("not running"), "{err}");
+}
+
+/// `rusterm mcp` as a client of a tab starts it.
+struct Mcp {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: mpsc::Receiver<Value>,
+}
+
+impl Mcp {
+    fn start(caller: &Caller, extra: &[(&str, &str)]) -> Self {
+        let mut command = Command::new(BIN);
+        command.alone().arg("mcp");
+        caller.environment(&mut command);
+        command.envs(extra.iter().copied());
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("rusterm mcp starts");
+        let stdin = child.stdin.take();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                let _ = tx.send(serde_json::from_str(&line).expect("JSON-RPC"));
+            }
+        });
+        Self {
+            child,
+            stdin,
+            lines,
+        }
+    }
+
+    fn send(&mut self, message: Value) {
+        let stdin = self.stdin.as_mut().expect("the input is open");
+        writeln!(stdin, "{message}").expect("rusterm mcp reads");
+    }
+
+    /// The client goes: the input of the server ends.
+    fn close(&mut self) {
+        self.stdin = None;
+    }
+
+    fn next(&mut self, window: &mut Window) -> Value {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            if let Ok(line) = self.lines.try_recv() {
+                return line;
+            }
+            assert!(Instant::now() < deadline, "no MCP message");
+            window.harness.take_wake(Duration::from_millis(10));
+            window.harness.draw();
+        }
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn tool_call(id: u64, arguments: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": {"name": "rusterm_ask_user", "arguments": arguments}})
+}
+
+#[test]
+fn the_tool_says_what_it_is_not_for_and_goes_with_the_integration() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let tool = |answer: &Value| {
+        let tools = answer["result"]["tools"].as_array().expect("tools");
+        tools.iter().find(|t| t["name"] == "rusterm_ask_user").cloned()
+    };
+    let mut on = Mcp::start(&caller, &[]);
+    on.send(list.clone());
+    let found = tool(&on.next(&mut window)).expect("the tool");
+    let description = found["description"].as_str().unwrap();
+    for said in ["permission", "Do not decide", "rusterm ask"] {
+        assert!(description.contains(said), "{said}: {description}");
+    }
+    let mut off = Mcp::start(&caller, &[("RUSTERM_AGENT_CONTEXT", "0")]);
+    off.send(list);
+    assert_eq!(tool(&off.next(&mut window)), None);
+}
+
+#[test]
+fn the_tool_waits_for_the_answer_while_the_server_still_answers() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let mut mcp = Mcp::start(&caller, &[]);
+    mcp.send(tool_call(7, login()));
+    window.shows("ask-panel");
+    mcp.send(json!({"jsonrpc": "2.0", "id": 8, "method": "ping"}));
+    assert_eq!(mcp.next(&mut window)["id"], 8);
+    window.press("ask-option-0");
+    window.press("ask-send");
+    let done = mcp.next(&mut window);
+    assert_eq!(done["id"], 7);
+    assert_eq!(done["result"]["isError"], false, "{done}");
+    let text = done["result"]["content"][0]["text"].as_str().unwrap();
+    let answer: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(answer["answers"][0]["chosen"], json!(["Google"]));
+}
+
+#[test]
+fn a_cancelled_call_and_a_closed_input_take_the_question_away() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let mut mcp = Mcp::start(&caller, &[]);
+    mcp.send(tool_call(7, login()));
+    window.shows("ask-panel");
+    mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": 7}}));
+    window.gone("ask-panel");
+    window.shows("ask-notice");
+    // A cancelled call gets no answer.
+    mcp.send(json!({"jsonrpc": "2.0", "id": 8, "method": "ping"}));
+    assert_eq!(mcp.next(&mut window)["id"], 8);
+
+    // A server whose input closes takes its question with it.
+    window.press("ask-notice-dismiss");
+    mcp.send(tool_call(9, login()));
+    window.shows("ask-panel");
+    mcp.close();
+    window.gone("ask-panel");
+    window.shows("ask-notice");
+}

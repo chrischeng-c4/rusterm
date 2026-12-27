@@ -2,6 +2,8 @@
 
 Issue [#466](https://github.com/chrischeng-c4/rusterm/issues/466). An agent asks the user a question of choices, Rusterm shows it below the terminal of the agent's tab, and the answer goes back as the result of the call. Nothing is ever typed into the terminal.
 
+The window keeps a question by the number of the terminal that asked (`session_id`), and names that terminal. Every way in is the same request, so a later one (a hook, #469) needs no MCP.
+
 It is for choices only. It never asks for a permission of an agent, and an answer here never counts as one: the text of the tool says so.
 
 ## The two ways in
@@ -44,7 +46,7 @@ With `RUSTERM_AGENT_CONTEXT=0`, which a tab gets when the integration is switche
 
 An own answer is always offered. It takes the place of a single choice and is added to several ones. It has up to 2000 characters.
 
-A question is data that somebody else wrote, so a request that breaks a rule is refused as a whole, with the field in the error. Refused too are: a text of blanks only, a control character (a line break and a tab are ones), U+2028 and U+2029, a character that turns the direction of the text (U+202A to U+202E, U+2066 to U+2069), more than 8 characters of no width in a row, and a field that is not in the table. Labels and names are compared without blanks at their ends. The panel wraps long and wide texts and never draws outside its frame.
+A question is data that somebody else wrote, so a request that breaks a rule is refused as a whole. The error says which field and why, so that the agent can correct it. In `question` and `description` a line break, a tab, U+2028 and U+2029 become a blank, because agents write them often. Refused are: a text of blanks only, any other control character (in `name` and `label` also a line break and a tab), a character that turns the direction of the text (U+202A to U+202E, U+2066 to U+2069), more than 8 characters of no width in a row, and a field that is not in the table. Labels and names are compared without blanks at their ends. The panel wraps long and wide texts and never draws outside its frame.
 
 No text of a question or of an answer is written to a log or a file. That is also why the notification does not quote the question.
 
@@ -118,7 +120,7 @@ What the documentation and the source say, read on 2026-12-28. No agent was run,
 
 So:
 
-- **Claude Code** can finish its turn while its question still waits in the background. The question stays, and the answer reaches the agent when the call ends.
+- **Claude Code** can go on, and finish its turn, while its question still waits in the background. The question stays, and the answer reaches the agent when the call ends. The text of the tool says that the agent must not decide the question by itself in the meantime.
 - **The MCP server sends a progress message** every 5 minutes while a question waits, when the client asked for progress, so that the idle limit of Claude Code does not end it.
-- **Codex** gets an error from `ask_user` unless the server's `env_vars` names `RUSTERM_SESSION_ID`, `RUSTERM_PROFILE_ID`, `RUSTERM_TAB_SOCKET` and `RUSTERM_SOCKET`. With the default time it has 60 seconds; `tool_timeout_sec` raises that.
+- **Codex** asks with `rusterm ask` in its shell, not with the MCP tool: by its source its MCP server does not get `RUSTERM_*`, so the tool cannot tell the tab, and its error says to use the command. This is documented, not measured. Rusterm changes no setting of Codex.
 - **A client that gives up without saying so** leaves the question in the window. An answer then goes to the MCP server, which the client ignores. Which of the three does this is not measured.
