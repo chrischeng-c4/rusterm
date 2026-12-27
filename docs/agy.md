@@ -11,6 +11,10 @@ plain terminal there.
 
 ## Order of work
 
+Decided by the owner on 2026-12-27: the messages of part 3 (#414) are built at the
+same time as part 1, in a tab of their own. Agents of different kinds that reach
+each other through `rusterm msg send` are a thing no single vendor offers.
+
 | Part | What the user gets | Visible |
 |---|---|---|
 | 1. Resume | An `agy` tab comes back to its conversation after a restart or a closed tab | yes |
