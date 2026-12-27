@@ -596,12 +596,11 @@ fn attempt(
         return Ok(Err(Why::Ended));
     }
     // Before its report an agent can ask to trust a folder, and an Enter
-    // allows. Keys alone go in as told.
-    let agents = tab.agents();
-    if agent::of(agents, &now).is_none() && !text.trim().is_empty() {
-        if let Some(front) = tab.in_front() {
-            return Ok(Err(Why::NotReported(front.program)));
-        }
+    // allows. A report of another one can still be there. Keys alone go in as
+    // told.
+    let front = (!text.trim().is_empty()).then(|| tab.in_front()).flatten();
+    if let Some(front) = front.filter(|front| !front.reports(&now)) {
+        return Ok(Err(Why::NotReported(front.program)));
     }
     if now
         .status
@@ -619,7 +618,7 @@ fn attempt(
             return Ok(Err(Why::HalfWritten));
         }
         // At a prompt it is a shell, and the report an old one.
-        if let Some(agent) = agent::of(agents, &now).filter(|_| !tab.at_prompt()) {
+        if let Some(agent) = agent::of(tab.agents(), &now).filter(|_| !tab.at_prompt()) {
             return agent::attempt(agent, tab, message, &text, &now, course);
         }
         return as_before(tab, message, &now, course);

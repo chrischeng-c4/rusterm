@@ -137,6 +137,37 @@ A tab whose program reports nothing gets its text as before, and the answer come
 
 **A half written line** in Codex or Antigravity (for `agy` the box is read as well): letters and pastes make one, Enter and Ctrl+C end it. An empty paste (⌘V without a text, #301) changes nothing. The keys Up, Down, Ctrl+P and Ctrl+N make one too, because they can bring back an older prompt; it stays one when Down leads back to an empty line. Escape, other arrows, page keys, other control keys and the mouse change nothing, and neither do keys that answer a question.
 
+## The shared way: an agent whose box can only be read
+
+Issue [#438](https://github.com/chrischeng-c4/rusterm/issues/438). An agent
+whose input box has no stash is typed into in one way
+(`src/deliver_agent.rs`): look until the box rests, paste, look again, press
+Enter once, and see that the box is empty. A text in the box is never joined,
+a question gets neither the text nor an Enter, and no Enter is pressed a second
+time. `agy` is the one entry of the table today.
+Codex comes with [#442](https://github.com/chrischeng-c4/rusterm/issues/442);
+until then a `codex` tab is typed into as the table at the top says.
+
+| The shared way asks the agent | For `agy` |
+|---|---|
+| which program its report names | `antigravity` |
+| the names of its process, to know it before the first report | `agy`, `antigravity` |
+| what is in the box: empty, a text, shell mode, or not known | [below](#antigravity-agy) |
+| whether the box holds exactly this message, also as a mark for a long paste | [below](#antigravity-agy) |
+| whether a paste that ends in `\` needs a blank behind it | yes; `codex` needs none ([codex.md](codex.md)) |
+
+Before the first report of an agent, a text with Enter is not typed when its
+process runs in front, also when the report of another program is still in the
+tab. Both ways of writing look: the direct one of the window, for a tab without
+a report, hands the message over.
+
+**Claude Code does not use this way.** Its own puts a draft aside and gets it
+back (`Ctrl+S`, the stash), shows with a blank that the box takes input, waits
+for keys that are not drawn yet, compares only the end of a message that is
+taller than the box, and counts a message as sent by other signs. To fit that
+in would change what it does, or make the shared way carry all of it for one
+agent.
+
 ## Antigravity (`agy`)
 
 Issue [#414](https://github.com/chrischeng-c4/rusterm/issues/414). `msg send`,
@@ -220,7 +251,7 @@ Codex. `tab send --no-enter` types exactly what it is told, as before.
 
 ## Tests
 
-`src/input_box.rs` tests the reading with screens like those of the measurement. `src/deliver.rs` tests the steps against a model of the box, with each way to stop. `tests/message_draft.rs` uses the real window, control socket and `rustermd` with a stand-in for Claude Code. `src/last_keys.rs` tests what counts as drawn. In the tests for late letters the stand-in takes the keys only when the test opens a gate, so they do not depend on the speed of the machine. The rule for late keys was not tried on the real Claude Code.
+`src/input_box.rs` tests the reading with screens like those of the measurement. `src/deliver_agy_tests.rs` holds the bytes and the refusals for `agy`, and `src/deliver_agent_tests.rs` the shared way for an agent that behaves as `codex` was measured to, with a box that is made up. `src/deliver.rs` tests the steps against a model of the box, with each way to stop. `tests/message_draft.rs` uses the real window, control socket and `rustermd` with a stand-in for Claude Code. `src/last_keys.rs` tests what counts as drawn. In the tests for late letters the stand-in takes the keys only when the test opens a gate, so they do not depend on the speed of the machine. The rule for late keys was not tried on the real Claude Code.
 
 The same code was tried by hand on the real Claude Code 2.1.357 on 2026-12-23, in a test process with its own settings folder and without the API, in both modes of `tui`:
 

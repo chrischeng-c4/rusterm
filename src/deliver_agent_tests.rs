@@ -210,6 +210,17 @@ fn nothing_is_typed_before_the_first_report() {
     assert!(reason.starts_with("codex has not reported"), "{reason}");
 }
 
+/// The report of one agent can stay in the tab after it has ended.
+#[test]
+fn nothing_is_typed_when_another_agent_runs_than_the_report_names() {
+    let mut tab = CodexTab::new(FakeCodex::default());
+    tab.agents = &[CODEX, super::agy::AGY];
+    tab.screen = Some("\x1b[?2004h\x1b]7501;app=antigravity:state=done\x07Trust?".into());
+    tab.in_front = true;
+    assert_eq!(tab.send("hi"), not(Why::NotReported(Program::Codex)));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+}
+
 /// Until #442 puts it into the table, a `codex` tab is typed into as before.
 #[test]
 fn codex_is_not_in_the_table_yet() {

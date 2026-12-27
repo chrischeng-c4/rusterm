@@ -33,12 +33,18 @@ pub(crate) struct Agent {
 
 pub(crate) const AGENTS: &[Agent] = &[agy::AGY];
 
+impl Agent {
+    /// Whether the report of this look is its own.
+    pub(crate) fn reports(&self, now: &Now) -> bool {
+        let status = now.status.as_ref();
+        let app = status.and_then(|status| status.app.as_deref());
+        Program::from_app(app) == self.program
+    }
+}
+
 /// The one of `agents` whose report this look has.
 pub(crate) fn of(agents: &'static [Agent], now: &Now) -> Option<&'static Agent> {
-    let status = now.status.as_ref();
-    let app = status.and_then(|status| status.app.as_deref());
-    let program = Program::from_app(app);
-    agents.iter().find(|agent| agent.program == program)
+    agents.iter().find(|agent| agent.reports(now))
 }
 
 /// The one of `agents` that runs in front of the terminal of this shell. It
@@ -72,16 +78,9 @@ fn read(agent: &Agent, now: &Now) -> Option<Content> {
     (agent.read)(&now.screen)
 }
 
-/// Its report is the same.
-fn is(agent: &Agent, now: &Now) -> bool {
-    let status = now.status.as_ref();
-    let app = status.and_then(|status| status.app.as_deref());
-    Program::from_app(app) == agent.program
-}
-
 /// The agent still runs, and it takes a text as a paste.
 fn takes_paste(agent: &Agent, now: &Now) -> bool {
-    now.exit.is_none() && is(agent, now) && now.screen.bracketed_paste
+    now.exit.is_none() && agent.reports(now) && now.screen.bracketed_paste
 }
 
 pub(super) fn attempt(
@@ -174,7 +173,7 @@ fn rests(agent: &Agent, tab: &mut dyn Tab) -> io::Result<Result<(Now, Option<Con
     loop {
         tab.pause(QUIET)?;
         let (now, fresh) = look(tab)?;
-        if now.exit.is_some() || !is(agent, &now) {
+        if now.exit.is_some() || !agent.reports(&now) {
             return Ok(Err(Why::Ended));
         }
         if asks(&now) {
