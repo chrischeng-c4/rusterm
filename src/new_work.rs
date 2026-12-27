@@ -553,7 +553,9 @@ fn wait_for_agent(env: &Env, launch: &Launch, session: u64, agent: &str) -> Resu
                     return Ok(false);
                 }
                 if tab["status"] == "failed" {
-                    return Err(format!("{agent} reported a failure."));
+                    return Err(format!(
+                        "{agent} reported a failure. It may still run in the tab; read the tab before you start the work again."
+                    ));
                 }
                 waits = tab["status"] == "waiting";
                 settle = settle.saturating_mul(3);
@@ -727,7 +729,9 @@ pub fn exec(dir: &Path) -> i32 {
         read => read.unwrap_or_default(),
     };
     let Some(agent) = AGENTS.into_iter().find(|known| *known == agent) else {
-        eprintln!("{CLI} {GROUP}: nothing to start; the command gave up.");
+        let why = format!("{agent:?} is not an agent that this {CLI} starts.");
+        report(dir, &format!("error {why}"));
+        eprintln!("{CLI} {GROUP}: {why}");
         return 1;
     };
     let Some(program) = program_of(agent) else {
