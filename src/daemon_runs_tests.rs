@@ -52,7 +52,12 @@ fn small() -> Snapshot {
     ];
     cells[6].extra = Some("\u{301}".into());
     cells.extend((0..4).map(|_| text_cell(' ')));
-    cells.push(cell('\0', Color::Default, Color::Default, CellFlags::WRAPLINE));
+    cells.push(cell(
+        '\0',
+        Color::Default,
+        Color::Default,
+        CellFlags::WRAPLINE,
+    ));
     Snapshot {
         size: Size {
             columns: 6,
@@ -515,8 +520,14 @@ fn not_screens() -> Vec<(&'static str, String)> {
         ("too much text", one(4, 0, 0, "abcde")),
         ("too little text for wide ones", one(2, 0, 8, "a")),
         ("no colour", one(4, 257, 0, "abcd")),
-        ("no colour below the full ones", one(4, 0xff_ffff, 0, "abcd")),
-        ("no colour above the full ones", one(4, 0x200_0000, 0, "abcd")),
+        (
+            "no colour below the full ones",
+            one(4, 0xff_ffff, 0, "abcd"),
+        ),
+        (
+            "no colour above the full ones",
+            one(4, 0x200_0000, 0, "abcd"),
+        ),
         ("no style", one(4, 0, 1024, "abcd")),
         ("blanks that stand alone", one(4, 0, 256 | 512 | 8, "")),
         ("alone and not wide", one(4, 0, 512, "abcd")),

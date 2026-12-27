@@ -744,7 +744,8 @@ fn asked_as_the_enum(conn: &mut RpcConn, id: SessionId) -> Snapshot {
     let mut question = serde_json::to_vec(&DaemonRequest::Snapshot {
         id,
         forms: Vec::new(),
-    }).unwrap();
+    })
+    .unwrap();
     question.push(b'\n');
     conn.writer.write_all(&question).unwrap();
     let mut line = String::new();
