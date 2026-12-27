@@ -358,3 +358,27 @@ fn a_further_one_does_not_take_the_only_one_of_another_tab() {
     assert_eq!(ids(other), both(None, Some("f")));
     assert!(first(&shown).further_waiting_session_ids.is_empty());
 }
+
+/// The user runs the waiting one by hand: it is the tab's own from then on,
+/// and it is forgotten when it ends, as any other. The one that was not
+/// resumed still waits.
+#[test]
+fn what_ran_after_the_own_one_that_waits_is_forgotten_when_it_ends() {
+    for restart in [false, true] {
+        let home = Home::new();
+        home.unknown("a");
+        home.unknown("x");
+        let shown = launched(vec![tab(Some("a"), Some("x"))]);
+        let mut shown = after(shown, false, info("x", Some("x")));
+        if restart {
+            shown = from_file(saved_tab(&shown));
+            shown = after(shown, false, info("x", Some("x")));
+        }
+        let shown = after(shown, false, None);
+        assert_eq!(
+            held(&shown),
+            (Value::Null, json!("a"), Value::Null),
+            "restart: {restart}"
+        );
+    }
+}
