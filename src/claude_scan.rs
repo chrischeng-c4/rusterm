@@ -246,15 +246,18 @@ impl Scanner {
     /// which something else is known now. It is apart from the pass for Claude
     /// Code, which walks only when a file of Claude Code changed.
     fn agy_pass(&self) -> Vec<SessionId> {
-        let (data, tabs) = {
+        let new = {
             let mut agy = self.agy();
             // Only the scanner holds the slot of a tab whose window view is gone.
             agy.tabs.retain(|(_, slot)| Arc::strong_count(slot) > 1);
-            let new = agy.tabs.iter().any(|(id, _)| !agy.shells.contains_key(id));
-            if new {
-                for (id, shell) in (self.shells)().into_iter().flatten() {
-                    agy.shells.insert(id, (!shell.ended).then_some(shell.pid));
-                }
+            agy.tabs.iter().any(|(id, _)| !agy.shells.contains_key(id))
+        };
+        // Asked with nothing held: the window registers a tab meanwhile.
+        let told = new.then(|| (self.shells)()).flatten();
+        let (data, tabs) = {
+            let mut agy = self.agy();
+            for (id, shell) in told.into_iter().flatten() {
+                agy.shells.insert(id, (!shell.ended).then_some(shell.pid));
             }
             let shell = |(id, slot): &(SessionId, agy_scan::Slot)| {
                 Some((*id, (*agy.shells.get(id)?)?, Arc::clone(slot)))

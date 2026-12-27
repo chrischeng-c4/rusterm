@@ -584,7 +584,10 @@ impl Session {
             agy_scan::Look::Conversation(id) if Program::from_app(app) == Program::Agy => {
                 self.other_agent = Some(other_agent::AgentSession::agy(id));
             }
-            agy_scan::Look::Gone | agy_scan::Look::Fresh if ours => self.other_agent = None,
+            agy_scan::Look::Fresh if ours => self.other_agent = None,
+            agy_scan::Look::Gone if ours && !held.is_some_and(|held| held.waits) => {
+                self.other_agent = None;
+            }
             _ => {}
         }
     }
@@ -592,6 +595,10 @@ impl Session {
 
 fn apply_started_session(slot: &mut Session, started: Session) {
     slot.live = started.live;
+    // No `agy` is in a new shell yet.
+    if let Some(agent) = &mut slot.other_agent {
+        agent.waits = true;
+    }
     slot.folder = started.folder;
     slot.path = started.path;
     slot.branch = started.branch;
@@ -2255,6 +2262,7 @@ impl Rusterm {
                         let mut attached = attached;
                         attached.features = tab.features;
                         attached.pinned = tab.pinned;
+                        attached.other_agent = tab.other_agent.take();
                         *tab = attached;
                         continue;
                     }
@@ -5193,7 +5201,10 @@ pub(crate) fn restore_closed_tab(
             s.waiting_claude_session_id = kept.waiting_claude_session_id;
             s.further_waiting_session_ids = kept.further_waiting_session_ids;
             s.resume_pending = kept.resume_pending;
-            s.other_agent = kept.other_agent;
+            s.other_agent = kept.other_agent.map(|agent| other_agent::AgentSession {
+                waits: true,
+                ..agent
+            });
             s.own_waits = kept.own_waits;
             s.efforts = kept.efforts;
             let held_id = [&s.claude_session_id, &s.waiting_claude_session_id]

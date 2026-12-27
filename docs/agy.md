@@ -157,9 +157,15 @@ The `agy` in the foreground counts, and the lock that it holds, or that the
 program that it started itself holds. An `agy` that the agent runs comes through a
 shell and does not count. The id is taken only while the tab reports
 `antigravity`. It is kept while no single id can be read, and while `agy` is
-stopped or in the background. It is forgotten when no `agy` is left on the
-terminal, and when another `agy` comes to the front that has no conversation yet.
-The end of the shell forgets nothing.
+stopped or in the background. It is forgotten when no `agy` has been on the
+terminal for 2 seconds, so that a stop, which ends `agy` a moment before its
+shell, forgets nothing; and when another `agy` comes to the front that has no
+conversation yet. The end of the shell forgets nothing. A tab that got a new
+shell keeps its id until an `agy` is seen there (`waits` in the field).
+
+A limit: which process an id was read from is known only to the window that read
+it. After a restart of the window, another `agy` without a conversation that was
+started meanwhile leaves the old id until it has one.
 
 **Rusterm itself will refuse to open one conversation twice**, because `agy` does
 not.

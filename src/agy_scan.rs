@@ -7,7 +7,7 @@ use std::mem::{size_of, size_of_val};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::other_agent::is_agy_id;
 
@@ -57,7 +57,13 @@ pub(crate) struct Seen {
     pub look: Look,
     /// The process that the id was read from, and the id.
     from: Option<(u32, u64, String)>,
+    /// Since when no `agy` is on the terminal.
+    gone_since: Option<Instant>,
 }
+
+/// How long none must be there before its conversation has ended. A stop ends
+/// `agy` a moment before its shell, and that is no end of the conversation.
+const GONE_AFTER: Duration = Duration::from_secs(2);
 
 /// Shared by the thread that looks and the window.
 pub(crate) type Slot = Arc<Mutex<Seen>>;
@@ -72,12 +78,12 @@ impl Seen {
     /// As [`Self::see`], at the time `now`.
     pub(crate) fn see_at(
         &mut self,
-        _now: Instant,
+        now: Instant,
         shell: u32,
         system: &dyn Processes,
         data: &Path,
     ) -> bool {
-        let Some(next) = self.next(shell, system, data) else {
+        let Some(next) = self.next(now, shell, system, data) else {
             return false;
         };
         let changed = self.look != next;
@@ -85,13 +91,24 @@ impl Seen {
         changed
     }
 
-    fn next(&mut self, shell: u32, system: &dyn Processes, data: &Path) -> Option<Look> {
+    fn next(
+        &mut self,
+        now: Instant,
+        shell: u32,
+        system: &dyn Processes,
+        data: &Path,
+    ) -> Option<Look> {
         let terminal = system.terminal(shell)?;
         let agys: Vec<&Process> = terminal.all.iter().filter(|p| is_agy(p)).collect();
         if agys.is_empty() {
+            let since = *self.gone_since.get_or_insert(now);
+            if now.saturating_duration_since(since) < GONE_AFTER {
+                return None;
+            }
             self.from = None;
             return Some(Look::Gone);
         }
+        self.gone_since = None;
         // Stopped ones, and those in the background, keep what they had. So
         // does one below another `agy`, which is not the one of the tab.
         let below = |p: &&Process| agys.iter().any(|a| is_below(&terminal.all, p, a.pid));

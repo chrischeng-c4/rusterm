@@ -3334,6 +3334,9 @@ fn merge_tab(mine: &mut SavedTab, theirs: &SavedTab, newer: bool) -> Vec<String>
     if mine.auth_source.native() && !theirs.auth_source.native() {
         mine.auth_source = theirs.auth_source;
     }
+    if theirs.other_agent.is_some() && (newer || mine.other_agent.is_none()) {
+        mine.other_agent.clone_from(&theirs.other_agent);
+    }
     let lacks = ids_in(theirs).any(|id| !ids_in(mine).any(|have| have == id));
     if !lacks {
         return Vec::new();
