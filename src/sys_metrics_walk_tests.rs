@@ -49,6 +49,33 @@ fn only_the_processes_of_the_tabs_are_asked_for_their_numbers() {
     assert_eq!(state.processes()[0].rows.len(), session.procs);
 }
 
+/// Its numbers are only for the window, so one that nobody sees is sampled
+/// seldom, and at once when it can be seen again.
+#[test]
+fn a_window_that_nobody_sees_is_sampled_seldom() {
+    let (told, samples) = std::sync::mpsc::channel();
+    let sampler = SysMetricsSampler::start(move |_| {
+        let _ = told.send(());
+    })
+    .unwrap();
+    // Every sample is told while the panel is open.
+    sampler.set_panel_open(true);
+    let seen = crate::seen::Seen::default();
+    sampler.watch(&seen);
+    let wait = Duration::from_secs(5);
+    samples.recv_timeout(wait).unwrap();
+    seen.set(false);
+    thread::sleep(Duration::from_millis(300));
+    while samples.try_recv().is_ok() {}
+    // The wait that had begun may still end, and then none for a long time.
+    thread::sleep(SAMPLE_INTERVAL * 2 + Duration::from_millis(500));
+    let unseen = samples.try_iter().count();
+    assert!(unseen <= 1, "{unseen} samples while nobody sees the window");
+    seen.set(true);
+    let again = samples.recv_timeout(SAMPLE_INTERVAL / 2);
+    assert!(again.is_ok(), "no sample when the window can be seen again");
+}
+
 /// What left the tree still has its numbers.
 #[test]
 fn a_process_that_left_the_tree_is_still_asked() {

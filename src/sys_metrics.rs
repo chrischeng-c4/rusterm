@@ -988,6 +988,14 @@ impl SysMetricsSampler {
         self.panel_open.load(Ordering::SeqCst)
     }
 
+    /// Samples seldom while `seen` says that nobody sees the window.
+    pub(crate) fn watch(&self, _seen: &crate::seen::Seen) {}
+
+    #[cfg(test)]
+    pub(crate) fn is_seen(&self) -> bool {
+        true
+    }
+
     pub(crate) fn set_panel_open(&self, open: bool) {
         let prev = self.panel_open.swap(open, Ordering::SeqCst);
         if open && !prev {

@@ -1991,6 +1991,43 @@ mod tests {
         assert!(ran.load(Ordering::SeqCst), "the window closure did not run");
     }
 
+    /// The sampler of a window goes by what macOS says of that window (#453).
+    #[test]
+    fn the_sampler_hears_whether_the_window_is_seen() {
+        let seen = crate::seen::Seen::default();
+        crate::seen::tell_next_window(&seen);
+        let heard = Arc::new(AtomicBool::new(false));
+        let ran_in = Arc::clone(&heard);
+        let told = seen.clone();
+        let _app = weave_desktop::WeaveApp::new(
+            || {},
+            move |cx| {
+                let (woken_tx, _woken_rx) = cx.channel::<SessionId>();
+                let (answered_tx, _answered_rx) = cx.channel::<Answer>();
+                let (telem_tx, _telem_rx) = cx.channel::<TelemetrySnapshot>();
+                let (sys_tx, _sys_rx) = cx.channel::<SystemMetrics>();
+                let sessions = Sessions::new(
+                    || Err("no tab is started".into()),
+                    Clipboard::memory(),
+                    woken_tx,
+                    answered_tx,
+                    telem_tx,
+                    sys_tx,
+                    Arc::new(|_, _| {}),
+                );
+                let sampler = sessions.sys_metrics.as_ref().expect("a sampler");
+                assert!(sampler.is_seen());
+                told.set(false);
+                assert!(!sampler.is_seen());
+                ran_in.store(true, Ordering::SeqCst);
+                move || surface_app::View::new(surface::Node::new(surface::Role::Group, "test"))
+            },
+        );
+        assert!(heard.load(Ordering::SeqCst), "the window closure did not run");
+        // The window takes it, as `of_this_window` does.
+        crate::seen::of_this_window();
+    }
+
     /// #298: a tab is closed and opened again while its first start still
     /// waits for the disk. The record that the second shell has written by the
     /// time the first start reads the disk stays.
