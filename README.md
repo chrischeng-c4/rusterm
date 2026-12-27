@@ -205,6 +205,8 @@ rusterm tab open --worktree wt-probe --branch feat/probe --base main
 - `done` 和 `error` 在使用者對該終端機按鍵、輸入或貼上後變成 Idle；只切到那個分頁不會。
 - `working`、`blocked`、`idle` 在 shell 提示符號（OSC 133 A）、程式結束時移除。zsh 預設不送 OSC 133，
   所以送出回報的 job 消失、或 shell 回到前景時也會移除。
+- 只是被停止的 job（`Ctrl+Z`）例外：回報先收起來，分頁照一般 shell 顯示；同一個 job 回到前景（`fg`）時放回，
+  不必再回報一次。停止期間被結束（含 `kill -9`）的程式不放回（見 [docs/message-and-draft.md](docs/message-and-draft.md#a-program-that-was-stopped)）。
 - 回報是不可信的輸入：超過規格限制、base64 解不開或含控制字元的回報整筆丟棄；寫回 PTY 的只有查詢回覆。
   `title`、`msg`、`progress` 驗證後會顯示在 Inspector。
 

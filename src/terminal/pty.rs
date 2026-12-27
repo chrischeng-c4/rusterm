@@ -1,6 +1,7 @@
 //! The macOS side: open a PTY, start the program in it, and wait for events
 //! with kqueue.
 
+use super::status::Member;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
@@ -240,31 +241,13 @@ impl Process {
     /// the program's own and belongs to its session. A shell puts each job in
     /// a group of its own.
     pub(super) fn foreground_job(&self, master: &File) -> Option<libc::pid_t> {
-        // SAFETY: a plain call on an open fd.
-        let group = unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
-        (group != self.id() && self.has_group(group)).then_some(group)
+        job_in_front(master, self.id())
     }
 
     /// Whether a member of the group is in the program's session. The group's
     /// leader may have ended, so every member is asked.
     pub(super) fn has_group(&self, group: libc::pid_t) -> bool {
-        if group <= 1 {
-            return false;
-        }
-        let mut members = [0 as libc::pid_t; 256];
-        // SAFETY: the size given is that of the buffer.
-        let count = unsafe {
-            libc::proc_listpgrppids(
-                group,
-                members.as_mut_ptr().cast(),
-                std::mem::size_of_val(&members) as libc::c_int,
-            )
-        };
-        let count = usize::try_from(count).unwrap_or(0).min(members.len());
-        members[..count]
-            .iter()
-            // SAFETY: a plain system call.
-            .any(|&member| member > 0 && unsafe { libc::getsid(member) } == self.id())
+        !group_of(self.id(), group).is_empty()
     }
 
     /// Signal the program's process group, if the program is still ours.
@@ -284,6 +267,61 @@ impl Drop for Process {
             let _ = self.child.wait();
         }
     }
+}
+
+/// The process group in the foreground of the terminal of the session
+/// `session`, when it is not the session's first one.
+pub(super) fn job_in_front(master: &File, session: libc::pid_t) -> Option<libc::pid_t> {
+    // SAFETY: a plain call on an open fd.
+    let group = unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
+    (group != session && !group_of(session, group).is_empty()).then_some(group)
+}
+
+/// The processes of `group` that are in the session `session`.
+fn group_of(session: libc::pid_t, group: libc::pid_t) -> Vec<libc::pid_t> {
+    if group <= 1 {
+        return Vec::new();
+    }
+    let mut members = [0 as libc::pid_t; 256];
+    // SAFETY: the size given is that of the buffer.
+    let count = unsafe {
+        libc::proc_listpgrppids(
+            group,
+            members.as_mut_ptr().cast(),
+            std::mem::size_of_val(&members) as libc::c_int,
+        )
+    };
+    let count = usize::try_from(count).unwrap_or(0).min(members.len());
+    members[..count]
+        .iter()
+        .copied()
+        // SAFETY: a plain system call.
+        .filter(|&member| member > 0 && unsafe { libc::getsid(member) } == session)
+        .collect()
+}
+
+/// The same with the start and the state of each. A process that has ended and
+/// waits to be reaped is not among them.
+pub(super) fn members(session: libc::pid_t, group: libc::pid_t) -> Vec<Member> {
+    let member = |pid: libc::pid_t| {
+        // SAFETY: a plain struct that the call fills, with its size.
+        let (info, read, size) = unsafe {
+            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            let size = std::mem::size_of_val(&info) as libc::c_int;
+            let read =
+                libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size);
+            (info, read, size)
+        };
+        (read == size && info.pbi_status != libc::SZOMB).then(|| Member {
+            pid,
+            born: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+            stopped: info.pbi_status == libc::SSTOP,
+        })
+    };
+    group_of(session, group)
+        .into_iter()
+        .filter_map(member)
+        .collect()
 }
 
 pub(super) fn signal_group(group: libc::pid_t, signal: libc::c_int) {

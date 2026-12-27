@@ -36,6 +36,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -514,7 +515,31 @@ impl Terminal {
     /// What the programs in the terminal report of themselves with OSC 7501,
     /// of the most urgent record. `None` without a report.
     pub fn program_status(&self) -> Option<ProgramStatus> {
+        self.bring_back();
         self.shared.screen.lock().status()
+    }
+
+    /// A job that was stopped and has the terminal again gets its records back
+    /// with its next output. One that writes nothing gets them here.
+    fn bring_back(&self) {
+        let session = self.pid as libc::pid_t;
+        {
+            let mut screen = self.shared.screen.lock();
+            // SAFETY: a plain call on an open fd.
+            let group = unsafe { libc::tcgetpgrp(self.shared.master.as_raw_fd()) };
+            if screen.exit().is_some() || !screen.records.keeps(group) {
+                return;
+            }
+            let Some(front) = pty::job_in_front(&self.shared.master, session) else {
+                return;
+            };
+            screen.records.jobs(
+                Some(front),
+                |job| !pty::members(session, job).is_empty(),
+                |job| pty::members(session, job),
+            );
+        }
+        self.shared.report_status();
     }
 
     /// The user has turned to the terminal: what is done or failed is seen.
