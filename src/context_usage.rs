@@ -197,13 +197,14 @@ pub(crate) fn write_record(data_dir: &Path, tab_id: &str, record: &Record) -> io
 }
 
 /// The bytes of a plain file of at most `limit` bytes. A link is refused when
-/// `follow` is false.
-fn read_plain(path: &Path, limit: u64, follow: bool) -> Option<Vec<u8>> {
+/// `follow` is false. It never waits, whatever stands at `path`.
+pub(crate) fn read_plain(path: &Path, limit: u64, follow: bool) -> Option<Vec<u8>> {
     let mut options = OpenOptions::new();
-    options.read(true);
+    let mut flags = libc::O_NONBLOCK | libc::O_NOCTTY;
     if !follow {
-        options.custom_flags(libc::O_NOFOLLOW);
+        flags |= libc::O_NOFOLLOW;
     }
+    options.read(true).custom_flags(flags);
     let file = options.open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > limit {

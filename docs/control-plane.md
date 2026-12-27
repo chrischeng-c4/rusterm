@@ -50,9 +50,9 @@ The PTY daemon uses protocol 2 for profile-aware spawn, layout, and pipeline req
 
 ### Agent instructions
 
-Both the GUI and the PTY daemon use the Rush bridge to pass the built-in [brief](agent-context.md) as `RUSTERM_AGENT_BRIEF`. This is a startup handoff from Rusterm to the interactive shell. Rush consumes it before reading profile files. It passes the literal text as one extra `--append-system-prompt` argument to supported Claude Code launches. Shell assignments, workspace names, repository files and terminal output never supply the brief. `RUSTERM_AGENT_CONTEXT=0` disables the Rush addition. This does not change permissions.
+An agent in a tab gets the built-in [brief](agent-context.md) by a [start hook](start-hook.md). Both the GUI and the PTY daemon also use the Rush bridge to pass it as `RUSTERM_AGENT_BRIEF`, a startup handoff to the interactive shell, which Rush consumes before reading profile files and passes as one extra `--append-system-prompt` argument to supported Claude Code launches. A tab in which the hook gives the text gets an empty `RUSTERM_AGENT_BRIEF`, so the text is there once. Shell assignments, workspace names, repository files and terminal output never supply the brief. `RUSTERM_AGENT_CONTEXT=0` turns both ways off. This does not change permissions.
 
-`rusterm help agent` prints that same brief plus the [guide](agent-guide.md) offline. MCP clients receive server instructions during initialization. No MCP servers are automatically registered. Test the brief and the guide without sending commands to a live tab. Verify named launches, resume, explicit prompt overrides, noninteractive invocations, opt-out and the absence of the brief in child environments.
+`rusterm help agent` prints that same brief plus the [guide](agent-guide.md) offline. MCP clients receive server instructions during initialization. No MCP servers are automatically registered. Test the brief and the guide without sending commands to a live tab. Verify named launches, resume, explicit prompt overrides, noninteractive invocations, opt-out, the absence of the brief in child environments and that the text is there once.
 
 ### Wire Format
 
