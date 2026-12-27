@@ -1,0 +1,9 @@
+#!/bin/sh
+# Gives an agent the start text of Rusterm (docs/start-hook.md). The argument is
+# the name of the agent. It never fails the start of the agent.
+[ -t 0 ] || cat >/dev/null 2>&1
+[ -n "$RUSTERM_SESSION_ID" ] && [ -n "$RUSTERM_SOCKET" ] &&
+    [ "$RUSTERM_AGENT_CONTEXT" != 0 ] &&
+    { [ "$1" != claude ] || [ "$RUSTERM_START_HOOK" = "$RUSTERM_SESSION_ID" ]; } &&
+    cat "${0%/*}/$1.json" 2>/dev/null || echo '{}'
+exit 0
