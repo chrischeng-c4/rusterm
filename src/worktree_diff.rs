@@ -452,8 +452,8 @@ pub(crate) mod tests {
     /// Long enough for a busy Mac, where one start of git took 19 seconds.
     pub(crate) const PLENTY: Duration = Duration::from_secs(300);
 
-    /// The three steps that a count is made of, by a word of their arguments.
-    const STEPS: [&str; 3] = ["--name-status", "--numstat", "ls-files"];
+    /// The steps that a count is made of, by a word of their arguments.
+    const STEPS: [&str; 2] = ["--raw", "ls-files"];
 
     /// A folder of one test, with programs that stand in for `git`. None of
     /// them reads the configuration of the user.
@@ -546,6 +546,188 @@ pub(crate) mod tests {
         }
     }
 
+    /// The count of `repo`: files, added lines, deleted lines.
+    fn counted(scratch: &Scratch, repo: &Path) -> (usize, usize, usize) {
+        let diff = inspect_by(&scratch.git(), repo, DiffBase::Head, PLENTY).unwrap();
+        (diff.files.len(), diff.total_additions, diff.total_deletions)
+    }
+
+    /// A repository with one commit of a file of four lines.
+    fn committed(scratch: &Scratch, name: &str) -> PathBuf {
+        let repo = scratch.empty_repo("repo");
+        std::fs::write(repo.join(name), "one\ntwo\nthree\nfour\n").unwrap();
+        scratch.run(&repo, &["add", "."]);
+        scratch.run(&repo, &["commit", "-qm", "first"]);
+        repo
+    }
+
+    #[test]
+    fn a_renamed_file_is_one_file() {
+        let scratch = Scratch::new("renamed");
+        let repo = committed(&scratch, "old.txt");
+        std::fs::create_dir(repo.join("src")).unwrap();
+        scratch.run(&repo, &["mv", "old.txt", "src/new.txt"]);
+        assert_eq!(counted(&scratch, &repo), (1, 0, 0));
+    }
+
+    #[test]
+    fn a_renamed_and_changed_file_is_one_file_with_its_own_lines() {
+        let scratch = Scratch::new("renamed-changed");
+        let repo = committed(&scratch, "old.txt");
+        scratch.run(&repo, &["mv", "old.txt", "新.txt"]);
+        std::fs::write(repo.join("新.txt"), "one\ntwo\nthree\nfive\nsix\n").unwrap();
+        scratch.run(&repo, &["add", "."]);
+        // Also when the configuration says that renames are not looked for.
+        scratch.run(&repo, &["config", "diff.renames", "false"]);
+        assert_eq!(counted(&scratch, &repo), (1, 2, 1));
+    }
+
+    #[test]
+    fn the_lines_of_a_new_file_count_for_every_name() {
+        let scratch = Scratch::new("names");
+        let repo = committed(&scratch, "a.txt");
+        let names = [
+            "中文.txt",
+            "with space.txt",
+            "with\ttab",
+            "with\"quote",
+            "with\nbreak",
+        ];
+        for name in names {
+            std::fs::write(repo.join(name), "one\ntwo\n").unwrap();
+        }
+        assert_eq!(counted(&scratch, &repo), (5, 10, 0));
+    }
+
+    #[test]
+    fn a_tracked_file_with_an_unusual_name_counts_its_lines() {
+        let scratch = Scratch::new("tracked-names");
+        let repo = committed(&scratch, "中\t文.txt");
+        std::fs::write(repo.join("中\t文.txt"), "one\n").unwrap();
+        assert_eq!(counted(&scratch, &repo), (1, 0, 3));
+    }
+
+    /// The arguments of each start of git for one count.
+    fn starts(scratch: &Scratch, repo: &Path) -> Vec<String> {
+        let log = scratch.0.join("starts");
+        let _ = std::fs::remove_file(&log);
+        let git = scratch.program("git-log", &format!("echo \"$*\" >> '{}'", log.display()));
+        inspect_by(&git, repo, DiffBase::Head, PLENTY).unwrap();
+        let logged = std::fs::read_to_string(&log).unwrap();
+        logged.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_count_starts_git_three_times() {
+        let scratch = Scratch::new("three");
+        let repo = scratch.changed_repo("repo");
+        let starts = starts(&scratch, &repo);
+        assert_eq!(starts.len(), 3, "{starts:#?}");
+        for (start, word) in starts.iter().zip([" config ", " ls-files ", " diff "]) {
+            assert!(start.contains(word), "{starts:#?}");
+        }
+    }
+
+    /// Whether the folder has no working tree can then not be told from what
+    /// `ls-files` does, so it is asked for.
+    #[test]
+    fn a_working_tree_that_is_elsewhere_is_no_repository() {
+        let scratch = Scratch::new("elsewhere");
+        let repo = scratch.changed_repo("repo");
+        let other = scratch.0.join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("o.txt"), "o\n").unwrap();
+        scratch.run(&repo, &["config", "core.worktree", other.to_str().unwrap()]);
+        let count = inspect_by(&scratch.git(), &repo, DiffBase::Head, PLENTY);
+        assert_eq!(count, Err(CountError::NoRepository));
+    }
+
+    #[test]
+    fn a_working_tree_that_the_configuration_names_is_counted() {
+        let scratch = Scratch::new("named");
+        let repo = scratch.changed_repo("repo");
+        scratch.run(&repo, &["config", "core.worktree", repo.to_str().unwrap()]);
+        assert_eq!(counted(&scratch, &repo), (2, 3, 1));
+    }
+
+    #[test]
+    fn a_folder_without_a_working_tree_is_no_repository() {
+        let scratch = Scratch::new("no-tree");
+        let repo = scratch.changed_repo("repo");
+        let bare = scratch.0.join("bare");
+        std::fs::create_dir(&bare).unwrap();
+        scratch.run(&bare, &["init", "-q", "--bare"]);
+        for folder in [bare, repo.join(".git")] {
+            let count = inspect_by(&scratch.git(), &folder, DiffBase::Head, PLENTY);
+            assert_eq!(count, Err(CountError::NoRepository), "{folder:?}");
+        }
+    }
+
+    /// For example for a broken folder inside the repository.
+    #[test]
+    fn a_step_that_finds_no_repository_inside_one_is_a_failure() {
+        let scratch = Scratch::new("inside");
+        let repo = scratch.changed_repo("repo");
+        let says = "echo 'fatal: not a git repository' >&2; exit 128";
+        let (git, asked) = scratch.git_with("ls-files", says);
+        let count = inspect_by(&git, &repo, DiffBase::Head, PLENTY);
+        assert!(asked.exists());
+        assert!(matches!(count, Err(CountError::Failed(_))), "{count:?}");
+    }
+
+    /// What one count costs, in starts of git and in their processor time, for
+    /// a small and a larger repository. Run it alone, with a `HOME` of its own:
+    ///
+    /// ```text
+    /// env HOME=$(mktemp -d) cargo test --release --lib cost_of_one_count -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "a measurement, not a test"]
+    fn cost_of_one_count() {
+        const ROUNDS: u32 = 20;
+        let processor = || {
+            // SAFETY: the pointer is to a `rusage` of this function.
+            let usage = unsafe {
+                let mut usage: libc::rusage = std::mem::zeroed();
+                libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage);
+                usage
+            };
+            let time = |t: libc::timeval| t.tv_sec as f64 * 1e3 + t.tv_usec as f64 / 1e3;
+            time(usage.ru_utime) + time(usage.ru_stime)
+        };
+        for files in [30, 1500] {
+            let scratch = Scratch::new("cost");
+            let repo = scratch.empty_repo("repo");
+            for n in 0..files {
+                let dir = repo.join(format!("d{}", n % 30));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join(format!("f{n}.txt")), "one\ntwo\nthree\n").unwrap();
+            }
+            scratch.run(&repo, &["add", "."]);
+            scratch.run(&repo, &["commit", "-qm", "first"]);
+            for n in 0..5 {
+                std::fs::write(repo.join(format!("d{n}/f{n}.txt")), "other\n").unwrap();
+                std::fs::write(repo.join(format!("new{n}.txt")), "new\n").unwrap();
+            }
+            let log = scratch.0.join("starts");
+            let git = scratch.program("git-log", &format!("echo >> '{}'", log.display()));
+            inspect_by(&git, &repo, DiffBase::Head, PLENTY).unwrap();
+            let starts = std::fs::read_to_string(&log).unwrap().lines().count();
+            // Once before the clock: the first start of a program is slower.
+            inspect(&repo, DiffBase::Head).unwrap();
+            let (before, clock) = (processor(), Instant::now());
+            for _ in 0..ROUNDS {
+                inspect(&repo, DiffBase::Head).unwrap();
+            }
+            let processor = (processor() - before) / f64::from(ROUNDS);
+            let taken = clock.elapsed().as_secs_f64() * 1e3 / f64::from(ROUNDS);
+            println!(
+                "{files} files: {starts} starts of git, \
+                 {processor:.1} ms of processor, {taken:.1} ms for one count"
+            );
+        }
+    }
+
     #[test]
     fn a_step_that_fails_is_an_error_and_not_a_count() {
         let scratch = Scratch::new("fails");
@@ -612,11 +794,11 @@ pub(crate) mod tests {
             deadline: Instant::now() + PLENTY,
             overrides: Vec::new(),
         };
-        let files = repo.new_files("new.txt\n").expect("there is time");
+        let files = repo.new_files("new.txt\0").expect("there is time");
         assert_eq!(files[0].additions, 2);
 
         repo.deadline = Instant::now();
-        let files = repo.new_files("new.txt\n");
+        let files = repo.new_files("new.txt\0");
         assert!(files.is_err(), "the time is over, and yet: {files:?}");
     }
 

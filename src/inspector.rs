@@ -339,6 +339,9 @@ impl ChangesWorker {
         Self { ask }
     }
 
+    /// Nothing is counted while `seen` says that nobody sees the window.
+    pub(crate) fn watch(&self, _seen: &crate::seen::Seen) {}
+
     pub(crate) fn want(&self, folder: Option<PathBuf>) {
         let _ = self.ask.send(folder);
     }

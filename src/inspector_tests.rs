@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use crate::inspector::{
     count_by, elapsed, fits, next_change, one_line, width_of, Changes, ChangesWorker, Ticker,
 };
+use crate::process_page::InspectorPage;
+use crate::seen::Seen;
 use crate::terminal::{ProgramStatus, State};
 use crate::worktree_diff::tests::{Scratch, PLENTY};
 use crate::{Program, Rusterm, Session, Status, Workspace};
@@ -337,4 +339,61 @@ fn a_folder_that_was_made_again_does_not_keep_the_old_count() {
     std::fs::rename(&repo, scratch.0.join("old")).unwrap();
     std::fs::rename(&next, &repo).unwrap();
     assert_eq!(counts.next(), Some((repo.clone(), None)));
+}
+
+/// The count that is under way ends, and then there is no next one.
+fn no_count_after_this_one(counts: &Counts) {
+    counts.go.send(()).expect("the worker runs");
+    let told = counts.found.recv_timeout(2 * PLENTY);
+    assert!(told.is_ok(), "the count under way ends");
+    let next = counts.ready.recv_timeout(SECOND);
+    assert!(next.is_err(), "nobody sees the line, and yet it is counted");
+}
+
+#[test]
+fn nothing_is_counted_while_nobody_sees_the_window() {
+    let scratch = Scratch::new("unseen");
+    let repo = scratch.changed_repo("repo");
+    let seen = Seen::default();
+    let counts = Counts::of(&scratch, &repo);
+    counts.worker.watch(&seen);
+    seen.set(false);
+    no_count_after_this_one(&counts);
+    // Seen again: it is counted at once.
+    seen.set(true);
+    counts.wait();
+}
+
+#[test]
+fn nothing_is_counted_without_a_folder() {
+    let scratch = Scratch::new("closed");
+    let repo = scratch.changed_repo("repo");
+    let counts = Counts::of(&scratch, &repo);
+    counts.worker.want(None);
+    no_count_after_this_one(&counts);
+}
+
+#[test]
+fn a_folder_is_counted_only_while_its_line_can_be_seen() {
+    let folder = PathBuf::from("/made/up");
+    for program in [Program::Claude, Program::Shell] {
+        let mut session = Session::new("~/dev/a", None, program, Status::Idle);
+        session.path = Some(folder.clone());
+        let mut rusterm = Rusterm::new(vec![Workspace::new("w", vec![session])]);
+        rusterm.window = (1400., 900.);
+        rusterm.inspector_open = true;
+        assert_eq!(rusterm.counted_folder(), Some(folder.clone()));
+
+        rusterm.inspector_open = false;
+        assert_eq!(rusterm.counted_folder(), None, "the panel is closed");
+        rusterm.inspector_open = true;
+        rusterm.window = (600., 900.);
+        assert_eq!(rusterm.counted_folder(), None, "the panel is hidden");
+        rusterm.window = (1400., 900.);
+
+        rusterm.inspector_page = InspectorPage::Processes;
+        // A shell tab has no pages, so its line is there.
+        let counted = (program == Program::Shell).then(|| folder.clone());
+        assert_eq!(rusterm.counted_folder(), counted, "{program:?}");
+    }
 }

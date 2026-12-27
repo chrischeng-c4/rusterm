@@ -1461,6 +1461,11 @@ impl Rusterm {
             .flatten()
     }
 
+    /// The folder of the changes line, only while the line can be seen.
+    fn counted_folder(&self) -> Option<PathBuf> {
+        self.inspected()?.path.clone()
+    }
+
     /// When the elapsed time that the window shows changes next.
     fn next_tick(&self) -> Option<Instant> {
         let session = self.inspected()?;
@@ -3664,10 +3669,7 @@ fn window(
         let asked_tick = std::cell::Cell::new(None);
         let asked_folder = RefCell::new(None::<PathBuf>);
         effect(move || {
-            let (tick, folder) = state.with(|h| {
-                let folder = h.inspected().and_then(|session| session.path.clone());
-                (h.next_tick(), folder)
-            });
+            let (tick, folder) = state.with(|h| (h.next_tick(), h.counted_folder()));
             if asked_tick.replace(tick) != tick {
                 ticker.at(tick);
             }
