@@ -4,12 +4,12 @@
 
 Rusterm 與 Rush 的配對記錄在根目錄的 `rush.pair`，只有兩行：
 
-    tag=v0.9.1
-    commit=b016bafd92edff9b28058533229d668282356d2b
+    tag=v0.9.2
+    commit=edb9a97303fed7699fc4f2d309576130f6d31e8c
 
 - `tag` 是 Rush 的發行標籤，`commit` 是該標籤指向的完整 commit id。比對的是標籤指向的 commit，不是標籤物件，所以輕量標籤與附註標籤都能用（`git rev-parse <tag>^{commit}` 的結果）。
 - 改配對是一般的 pull request。升版的 PR 必須同時更新 `rush.pair`，而且 Rush 自己的 Cargo 版本也要是同一個號碼。
-- **從 0.7.0 起，兩者使用同一個版本號。** Rusterm `0.X.Y` 對應 Rush `v0.X.Y`，`tag` 必須等於 `v` 加上 Rusterm 的版本，腳本不符時拒絕安裝。在 0.7.0 之前，`tag` 直接寫出 Rush 標籤。目前的配對是 `v0.9.1`。
+- **從 0.7.0 起，兩者使用同一個版本號。** Rusterm `0.X.Y` 對應 Rush `v0.X.Y`，`tag` 必須等於 `v` 加上 Rusterm 的版本，腳本不符時拒絕安裝。在 0.7.0 之前，`tag` 直接寫出 Rush 標籤。目前的配對是 `v0.9.2`。
 - 兩個 repo 都以同一個號發行，即使其中一方沒有其他改動。順序是先為 Rush 打標籤（在 Rush 的 `main` CI 通過後），再在 Rusterm 記錄 commit 並發行。
 - 已發布的標籤不移動。Rush 需要修正時，兩邊一起發下一個版本號。
 - 通訊協定版本（`protocol_version`）獨立於版本號，只在通訊協定改變時增加。
@@ -57,9 +57,32 @@ Rush 也在 app 內（`Contents/Helpers/rush`，見 [bundled-rush.md](bundled-ru
 
 以上步驟只處理舊版 Hangar 在 `/tmp` 啟動的 daemon。現在的 Rusterm 在 `~/Library/Application Support/rusterm/rush` 啟動自己的 daemon，不會匯入這裡保存的計數（見 [rush-runtime.md](rush-runtime.md)）。
 
+## 從 0.9.1 或更早的 daemon 第一次切換
+
+交接由執行中的舊 daemon 決定能不能開始，新版改不了它。分頁裡常有長時間執行的命令，0.9.1 與更早的 daemon 因此可能一直不交接；「全部停止並離開」也不會結束它（#406）。略過下面的步驟沒有壞處：舊 daemon 照常工作，只是沒有換版。原理見 Rush 的 [docs/daemon.md](https://github.com/chrischeng-c4/rush/blob/v0.9.2/docs/daemon.md#the-first-switch-from-091-or-older)。
+
+1. 按 ⌘Q，選「全部停止並離開」。**先不要再開啟 Rusterm。**
+2. 在其他終端（例如「終端機」）貼上下面的指令。路徑太長的家目錄改用 `D="$HOME/.rusterm/rush"`。
+
+```sh
+D="$HOME/Library/Application Support/rusterm/rush"
+P="$(cat "$D/daemon.pid")"
+ps -ww -p "$P" -o command=
+"$D/bin/current/rush" stats --dir "$D" --json | grep -oE '"(daemon_pid|gate_active|gate_queued|http_pending)": *[0-9]+'
+```
+
+3. 只有在以下都成立時繼續：`ps` 顯示的是 `rush --daemon … --dir <上面的資料夾>`；`daemon_pid` 等於該程序；`gate_active`、`gate_queued`、`http_pending` 都是 0；`ps` 裡沒有 rush 的 `gsutil cat`。
+4. 送 SIGTERM（不要用 `-9`），再開啟 Rusterm：
+
+```sh
+kill "$P"
+```
+
+舊 daemon 不記下執行中的命令；之後的交接會保留它們。
+
 ## 後續自動更新
 
-RushBridge 每 30 秒比對已安裝版本、發行清單與 daemon。Rush 沒有及時回答版本時，保留原本的升級狀態，2 秒後再問，之後間隔加倍，最長 30 秒。還沒有狀態，或連續約 30 秒都沒有回答時，顯示 Unavailable。Update pending 表示等待連續閒置 10 秒、正在交接，或上次交接太晚、稍後再試。若缺少相符的 rush.previous、協定或 schema 不相容，顯示 Restart required。候選程序通過版本與 checkpoint 驗證後才接受工作。失敗時啟動上一版 daemon，安裝的 client 保留新版，面板顯示 Mismatch。太晚不是失敗，見[太晚與失敗](#太晚與失敗)。執行中的 daemon 狀態正常且就是要用的 commit 時，升級狀態一律是 Synced。App Settings 開啟時也會問新分頁使用的 Rush 是哪一版。daemon 已有升級狀態，而這個 Rush 已知不是配對的 commit 時，顯示 Mismatch。還在詢問，或問了兩次都沒有及時回答時，顯示上述已知的升級狀態（#338）。查看 runtime 內的 upgrade-error 記錄。排除問題後重新部署新的 SHA，保留錯誤記錄供追查。
+RushBridge 每 30 秒比對已安裝版本、發行清單與 daemon。Rush 沒有及時回答版本時，保留原本的升級狀態，2 秒後再問，之後間隔加倍，最長 30 秒。還沒有狀態，或連續約 30 秒都沒有回答時，顯示 Unavailable。Update pending 表示舊 daemon 回答忙碌、正在交接，或上次交接太晚、稍後再試。忙碌的意思依執行中的 daemon 版本而定：0.9.2 起只有 Gate 正在使用或有人排隊，以及等待回覆的 HTTP 請求；執行中的命令不算，會交給新 daemon。0.9.1 與更早的版本要等連續 10 秒沒有任何命令（見[從 0.9.1 或更早的 daemon 第一次切換](#從-091-或更早的-daemon-第一次切換)）。若缺少相符的 rush.previous、協定或 schema 不相容，顯示 Restart required。候選程序通過版本與 checkpoint 驗證後才接受工作。失敗時啟動上一版 daemon，安裝的 client 保留新版，面板顯示 Mismatch。太晚不是失敗，見[太晚與失敗](#太晚與失敗)。執行中的 daemon 狀態正常且就是要用的 commit 時，升級狀態一律是 Synced。App Settings 開啟時也會問新分頁使用的 Rush 是哪一版。daemon 已有升級狀態，而這個 Rush 已知不是配對的 commit 時，顯示 Mismatch。還在詢問，或問了兩次都沒有及時回答時，顯示上述已知的升級狀態（#338）。查看 runtime 內的 upgrade-error 記錄。排除問題後重新部署新的 SHA，保留錯誤記錄供追查。
 
 遙測面板只在開啟時查詢歷史，預設最近 30 個 UTC 分鐘，每 10 秒更新。亮色標示升級，陰影標示缺口。Gate 和 session 為即時值，命令形式為累計值。較舊的 daemon 只提供累計統計。
 
@@ -77,7 +100,7 @@ RushBridge 每 30 秒比對已安裝版本、發行清單與 daemon。Rush 沒�
 
 - 舊 daemon 以**程序已結束**為準，不看 `daemon.pid`：Rush 先刪除這個檔案，之後才放開 `daemon.lock` 與 `state/state.lock`。它的 pid 可能已被別的程式重用，所以 `daemon.lock` 連續 1 秒沒有人持有，也算結束；這個檔案不在時無法判斷，就繼續等。
 - 任何時候都不會有兩個 daemon 服務同一個資料夾：Rush 以 `daemon.lock` 保證。步驟 3 至 5 若有其他程序在這個資料夾回答，這次交接就結束，不判定成敗；步驟 4 已判定的失敗仍然算數。
-- **太晚之後**：從那次嘗試結束算起，1 分鐘後再試，再來 10 分鐘，之後每小時一次，直到成功或 `rustermd` 結束。每次仍要等 Rush 連續閒置 10 秒。太晚不寫 `upgrade-error`，只在 stderr 留一行。
+- **太晚之後**：從那次嘗試結束算起，1 分鐘後再試，再來 10 分鐘，之後每小時一次，直到成功或 `rustermd` 結束。每次仍要舊 daemon 答應（忙碌的意思見上文）。太晚不寫 `upgrade-error`，只在 stderr 留一行。
 - **失敗之後**：同一個 commit 不再嘗試，`rustermd` 重新啟動後也一樣。`upgrade-error` 的格式是 `Failed <新版>, rollback <舊版>, restored=<true|false>, reason=<原因>`。
 - **沒有 `reason` 的舊記錄不算數**：0.8.1 與更早的版本把太晚也寫成失敗，檔案看不出差別。新版會再試一次；Rush 若真的壞了，這次會寫下原因，之後不再嘗試。
 
