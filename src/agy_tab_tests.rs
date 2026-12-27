@@ -1,0 +1,122 @@
+//! The id of an `agy` conversation in the state and in the saved file (#412).
+
+use crate::agy_scan::Look;
+use crate::other_agent::{is_agy_id, AgentSession};
+use crate::store::SavedTab;
+use crate::terminal::{ExitStatus, ProgramStatus, State};
+use crate::{Program, Rusterm, Session, Status, Workspace};
+
+const A: &str = "11111111-2222-3333-4444-555555555555";
+
+fn saved(tab: serde_json::Value) -> SavedTab {
+    serde_json::from_value(tab).unwrap()
+}
+
+fn restored(tab: serde_json::Value) -> Session {
+    super::saved_tab_session(&saved(tab), "/x".to_owned())
+}
+
+fn tab() -> Session {
+    let mut tab = Session::new("/x", None, Program::Shell, Status::Idle);
+    tab.live = Some(7);
+    tab
+}
+
+fn report(app: &str) -> ProgramStatus {
+    ProgramStatus {
+        state: State::Idle,
+        app: Some(app.to_owned()),
+        kind: None,
+        title: None,
+        message: None,
+        progress: None,
+        subtasks: 0,
+    }
+}
+
+fn seen(tab: Session, app: Option<&str>, look: &Look) -> Option<AgentSession> {
+    let mut tab = tab;
+    tab.see_agent(None, app.map(report).as_ref(), look);
+    tab.other_agent
+}
+
+fn holding() -> Session {
+    let mut tab = tab();
+    tab.other_agent = Some(AgentSession::agy(A));
+    tab
+}
+
+#[test]
+fn only_a_well_formed_id_is_one_of_agy() {
+    assert!(is_agy_id(A));
+    for bad in [
+        "",
+        "abc-1",
+        "1111111122223333444455555555555555",
+        "a; rm -rf /",
+    ] {
+        assert!(!is_agy_id(bad), "{bad}");
+    }
+}
+
+#[test]
+fn the_id_round_trips_and_an_older_file_loads() {
+    let tab = restored(serde_json::json!({ "folder": "/x",
+        "other_agent": { "kind": "agy", "session_id": A } }));
+    assert_eq!(tab.other_agent, Some(AgentSession::agy(A)));
+    assert_eq!(tab.claude_session_id, None);
+    assert_eq!(
+        restored(serde_json::json!({ "folder": "/x" })).other_agent,
+        None
+    );
+    let mut app = Rusterm::default();
+    app.workspaces = vec![Workspace::new("w", vec![tab])];
+    let written = serde_json::to_value(app.saved()).unwrap();
+    let written = &written["workspaces"][0]["tabs"][0];
+    assert_eq!(written["other_agent"]["session_id"], A);
+    assert!(written["claude_session_id"].is_null(), "{written}");
+}
+
+#[test]
+fn an_ill_formed_id_is_dropped_and_another_agent_is_kept() {
+    let bad = restored(serde_json::json!({ "folder": "/x",
+        "other_agent": { "kind": "agy", "session_id": "x; rm -rf /" } }));
+    assert_eq!(bad.other_agent, None);
+    let later = restored(serde_json::json!({ "folder": "/x",
+        "other_agent": { "kind": "later", "session_id": "abc-1" } }));
+    assert_eq!(
+        later.other_agent.map(|agent| agent.kind).as_deref(),
+        Some("later")
+    );
+}
+
+#[test]
+fn what_is_read_is_the_id_of_a_tab_that_reports_antigravity() {
+    let read = Look::Conversation(A.to_owned());
+    assert_eq!(
+        seen(tab(), Some("antigravity"), &read),
+        Some(AgentSession::agy(A))
+    );
+    assert_eq!(seen(tab(), None, &read), None);
+    assert_eq!(seen(tab(), Some("claude-code"), &read), None);
+}
+
+#[test]
+fn an_agy_that_ended_is_forgotten_and_nothing_else_is() {
+    assert_eq!(seen(holding(), None, &Look::Gone), None);
+    assert_eq!(seen(holding(), Some("antigravity"), &Look::Fresh), None);
+    assert!(seen(holding(), None, &Look::Unknown).is_some());
+    let mut later = tab();
+    later.other_agent = Some(AgentSession {
+        kind: "later".to_owned(),
+        session_id: "abc-1".to_owned(),
+    });
+    assert!(seen(later, None, &Look::Gone).is_some());
+}
+
+#[test]
+fn the_end_of_the_shell_is_not_the_end_of_the_conversation() {
+    let mut tab = holding();
+    tab.see_agent(Some(ExitStatus::Code(0)), None, &Look::Gone);
+    assert!(tab.other_agent.is_some());
+}

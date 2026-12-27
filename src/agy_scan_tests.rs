@@ -1,0 +1,290 @@
+use super::*;
+use crate::home::Alone;
+use std::collections::HashMap;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const A: &str = "11111111-2222-3333-4444-555555555555";
+const B: &str = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+const DATA: &str = "/made-up/antigravity-cli";
+const SHELL: u32 = 100;
+
+fn lock(id: &str) -> PathBuf {
+    PathBuf::from(DATA)
+        .join("presence")
+        .join(format!("{id}.lock"))
+}
+
+fn process(pid: u32, ppid: u32, group: u32, name: &str) -> Process {
+    Process {
+        pid,
+        ppid,
+        group,
+        born: u64::from(pid),
+        name: name.as_bytes().to_vec(),
+    }
+}
+
+/// A terminal with a shell at `SHELL`, and what each process holds open.
+#[derive(Default)]
+struct Fake {
+    front: u32,
+    others: Vec<Process>,
+    open: HashMap<u32, Vec<PathBuf>>,
+    silent: bool,
+}
+
+impl Fake {
+    fn with(front: u32, others: Vec<Process>) -> Self {
+        Self {
+            front,
+            others,
+            ..Self::default()
+        }
+    }
+
+    fn holding(mut self, pid: u32, files: &[PathBuf]) -> Self {
+        self.open.insert(pid, files.to_vec());
+        self
+    }
+
+    /// One `agy` in front, with the pid 200.
+    fn agy(files: &[PathBuf]) -> Self {
+        Self::with(200, vec![process(200, SHELL, 200, "agy")]).holding(200, files)
+    }
+}
+
+impl Processes for Fake {
+    fn terminal(&self, shell: u32) -> Option<Terminal> {
+        assert_eq!(shell, SHELL);
+        let mut all = vec![process(SHELL, 1, SHELL, "rush")];
+        all.extend(self.others.iter().cloned());
+        (!self.silent).then_some(Terminal {
+            front: self.front,
+            all,
+        })
+    }
+
+    fn open_files(&self, pid: u32) -> Option<Vec<PathBuf>> {
+        Some(self.open.get(&pid).cloned().unwrap_or_default())
+    }
+}
+
+fn see(seen: &mut Seen, system: &Fake) -> Look {
+    seen.see(SHELL, system, Path::new(DATA));
+    seen.look.clone()
+}
+
+fn is(id: &str) -> Look {
+    Look::Conversation(id.to_owned())
+}
+
+#[test]
+fn the_lock_of_the_agy_in_front_is_its_conversation_and_the_id_follows_it() {
+    let mut seen = Seen::default();
+    let db = PathBuf::from(DATA).join(format!("conversations/{B}.db"));
+    assert!(seen.see(SHELL, &Fake::agy(&[db, lock(A)]), Path::new(DATA)));
+    assert_eq!(seen.look, is(A));
+    assert!(!seen.see(SHELL, &Fake::agy(&[lock(A)]), Path::new(DATA)));
+    assert_eq!(see(&mut seen, &Fake::agy(&[lock(B)])), is(B));
+}
+
+#[test]
+fn what_cannot_be_read_keeps_the_id() {
+    let mut seen = Seen::default();
+    see(&mut seen, &Fake::agy(&[lock(A)]));
+    // No lock, two locks, and a terminal that does not answer.
+    assert_eq!(see(&mut seen, &Fake::agy(&[])), is(A));
+    assert_eq!(see(&mut seen, &Fake::agy(&[lock(A), lock(B)])), is(A));
+    let silent = Fake {
+        silent: true,
+        ..Fake::default()
+    };
+    assert_eq!(see(&mut seen, &silent), is(A));
+}
+
+#[test]
+fn only_a_lock_with_a_well_formed_id_below_the_data_folder_counts() {
+    let files = [
+        PathBuf::from(format!("/elsewhere/presence/{A}.lock")),
+        PathBuf::from(DATA).join("presence/x;rm -rf.lock"),
+        PathBuf::from(DATA).join(format!("conversations/{A}.lock")),
+    ];
+    let mut seen = Seen::default();
+    assert_eq!(see(&mut seen, &Fake::agy(&files)), Look::Unknown);
+}
+
+#[test]
+fn without_an_agy_on_the_terminal_the_conversation_has_ended() {
+    let mut seen = Seen::default();
+    see(&mut seen, &Fake::agy(&[lock(A)]));
+    assert_eq!(see(&mut seen, &Fake::with(SHELL, Vec::new())), Look::Gone);
+}
+
+#[test]
+fn a_stopped_agy_keeps_its_id() {
+    let mut seen = Seen::default();
+    see(&mut seen, &Fake::agy(&[lock(A)]));
+    let stopped = Fake::with(SHELL, vec![process(200, SHELL, 200, "agy")]);
+    assert_eq!(see(&mut seen, &stopped), is(A));
+}
+
+#[test]
+fn a_second_agy_in_front_counts_also_before_it_has_a_conversation() {
+    let mut seen = Seen::default();
+    see(&mut seen, &Fake::agy(&[lock(A)]));
+    let two = vec![
+        process(200, SHELL, 200, "agy"),
+        process(300, SHELL, 300, "agy"),
+    ];
+    let second = Fake::with(300, two.clone()).holding(200, &[lock(A)]);
+    assert_eq!(see(&mut seen, &second), Look::Fresh);
+    // The first one is brought back.
+    let first = Fake::with(200, two).holding(200, &[lock(A)]);
+    assert_eq!(see(&mut seen, &first), is(A));
+}
+
+#[test]
+fn a_new_agy_does_not_get_the_conversation_of_the_one_before() {
+    let mut seen = Seen::default();
+    see(&mut seen, &Fake::agy(&[lock(A)]));
+    let next = Fake::with(300, vec![process(300, SHELL, 300, "agy")]);
+    assert_eq!(see(&mut seen, &next), Look::Fresh);
+}
+
+#[test]
+fn an_agy_below_the_agy_does_not_count() {
+    let below = vec![
+        process(200, SHELL, 200, "agy"),
+        process(210, 200, 200, "sh"),
+        process(220, 210, 200, "agy"),
+    ];
+    let system = Fake::with(200, below).holding(220, &[lock(B)]);
+    let mut seen = Seen::default();
+    assert_eq!(see(&mut seen, &system), Look::Unknown);
+}
+
+#[test]
+fn the_program_that_agy_itself_starts_holds_the_lock() {
+    let chain = vec![
+        process(200, SHELL, 200, "agy"),
+        process(210, 200, 200, "antigravity"),
+    ];
+    let system = Fake::with(200, chain).holding(210, &[lock(A)]);
+    let mut seen = Seen::default();
+    assert_eq!(see(&mut seen, &system), is(A));
+}
+
+#[test]
+fn a_process_lists_the_files_that_it_holds_open() {
+    let dir = scratch("open");
+    let path = dir.join("held");
+    let _file = std::fs::File::create(&path).unwrap();
+    let files = Mac.open_files(std::process::id()).unwrap();
+    assert!(files.contains(&path), "{files:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn scratch(label: &str) -> PathBuf {
+    let dir = PathBuf::from(format!("/tmp/hg-agy-{}-{label}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::canonicalize(dir).unwrap()
+}
+
+/// A shell on a terminal of its own, with a stand-in for `agy` under it: a
+/// copy of this test program with that name.
+struct Tab {
+    shell: Child,
+    /// Closed before the shell is waited for: a terminal that nobody reads
+    /// holds back the end of a process.
+    master: Option<std::fs::File>,
+    dir: PathBuf,
+}
+
+impl Tab {
+    fn start(label: &str, id: &str) -> Self {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let dir = scratch(label);
+        std::fs::create_dir_all(dir.join("presence")).unwrap();
+        let agy = dir.join("agy");
+        std::fs::copy(std::env::current_exe().unwrap(), &agy).unwrap();
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: both fds are filled, and the other arguments may be null.
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(opened, 0);
+        // SAFETY: openpty gave two fds that nothing else owns.
+        let (master, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                r#""$0" --exact agy_scan::tests::stand_in --include-ignored; true"#,
+            ])
+            .arg(&agy)
+            .alone()
+            .env("HOME", &dir)
+            .env("HISTFILE", "/dev/null")
+            .env(
+                "STAND_IN_LOCK",
+                dir.join("presence").join(format!("{id}.lock")),
+            )
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave));
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY.into(), 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Self {
+            shell: command.spawn().unwrap(),
+            master: Some(std::fs::File::from(master)),
+            dir,
+        }
+    }
+}
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+        // SAFETY: the group of the shell that this test started, not reaped yet.
+        unsafe { libc::killpg(self.shell.id() as libc::pid_t, libc::SIGKILL) };
+        self.master = None;
+        let _ = self.shell.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+#[ignore = "runs only in a copy of the test program named agy"]
+fn stand_in() {
+    let path = std::env::var_os("STAND_IN_LOCK").expect("a lock to hold");
+    let _lock = std::fs::File::create(path).unwrap();
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+#[test]
+fn the_conversation_of_a_real_process_on_a_terminal_is_read() {
+    let tab = Tab::start("real", A);
+    let mut seen = Seen::default();
+    let end = Instant::now() + Duration::from_secs(10);
+    while seen.look != is(A) && Instant::now() < end {
+        seen.see(tab.shell.id(), &Mac, &tab.dir);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(seen.look, is(A));
+}

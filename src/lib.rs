@@ -15,6 +15,9 @@ use crate::strip::StripController;
 #[cfg(test)]
 extern crate self as rusterm;
 
+mod agy_scan;
+#[cfg(test)]
+mod agy_tab_tests;
 mod app_rush;
 pub mod auth;
 use crate::tab_id::TabRef;
@@ -89,6 +92,7 @@ pub mod old_install;
 pub mod old_rush;
 pub mod open_files;
 mod opening;
+mod other_agent;
 pub mod peer;
 mod picker;
 mod profile_view;
@@ -559,6 +563,18 @@ fn saved_tab_session(saved: &SavedTab, folder: String) -> Session {
     session
 }
 
+impl Session {
+    /// Takes what a look at the processes of the tab said of its `agy`.
+    #[allow(dead_code)]
+    pub(crate) fn see_agent(
+        &mut self,
+        _exit: Option<ExitStatus>,
+        _report: Option<&ProgramStatus>,
+        _look: &agy_scan::Look,
+    ) {
+    }
+}
+
 fn apply_started_session(slot: &mut Session, started: Session) {
     slot.live = started.live;
     slot.folder = started.folder;
@@ -777,6 +793,8 @@ pub struct Session {
     pub waiting_claude_session_id: Option<String>,
     /// More such conversations, behind that one, the newest first (#289).
     pub further_waiting_session_ids: Vec<String>,
+    /// The conversation of another agent than Claude Code (#412).
+    pub other_agent: Option<other_agent::AgentSession>,
     /// The tab's own conversation was not resumed, and not seen since, while
     /// it waits for another one too. For this run.
     own_waits: bool,
@@ -846,6 +864,7 @@ impl Session {
             claude_session_id: None,
             waiting_claude_session_id: None,
             further_waiting_session_ids: Vec::new(),
+            other_agent: None,
             own_waits: false,
             taken_up_early: None,
             counted_resume: None,
@@ -2401,6 +2420,7 @@ impl Rusterm {
             claude_session_id: session.claude_session_id.clone(),
             waiting_claude_session_id: session.waiting_claude_session_id.clone(),
             further_waiting_session_ids: session.further_waiting_session_ids.clone(),
+            other_agent: None,
             resume_pending: session.resume_pending,
             own_waits: session.own_waits,
             session_name: session.session_name.clone(),
@@ -2499,6 +2519,7 @@ impl Rusterm {
                     claude_session_id: None,
                     waiting_claude_session_id: None,
                     further_waiting_session_ids: Vec::new(),
+                    other_agent: None,
                     resume_pending: false,
                     own_waits: false,
                     session_name: None,
@@ -8437,6 +8458,7 @@ mod tests {
                             claude_session_id: None,
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
+                            other_agent: None,
                             resume_pending: false,
                             own_waits: false,
                             session_name: None,
@@ -8454,6 +8476,7 @@ mod tests {
                             claude_session_id: None,
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
+                            other_agent: None,
                             resume_pending: false,
                             own_waits: false,
                             session_name: None,
@@ -9255,6 +9278,7 @@ mod tests {
                             claude_session_id: None,
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
+                            other_agent: None,
                             resume_pending: false,
                             own_waits: false,
                             session_name: None,
@@ -9272,6 +9296,7 @@ mod tests {
                             claude_session_id: None,
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
+                            other_agent: None,
                             resume_pending: false,
                             own_waits: false,
                             session_name: None,
@@ -9289,6 +9314,7 @@ mod tests {
                             claude_session_id: None,
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
+                            other_agent: None,
                             resume_pending: false,
                             own_waits: false,
                             session_name: None,
@@ -9341,6 +9367,7 @@ mod tests {
                             claude_session_id: Some("uuid-1111-aaaa".to_owned()),
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
+                            other_agent: None,
                             resume_pending: false,
                             own_waits: false,
                             session_name: Some("  qa:console  ".to_owned()),
@@ -9358,6 +9385,7 @@ mod tests {
                             claude_session_id: Some("bad; rm -rf /".to_owned()),
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
+                            other_agent: None,
                             resume_pending: false,
                             own_waits: false,
                             session_name: Some("   ".to_owned()),

@@ -222,6 +222,10 @@ pub(crate) struct SavedTab {
     /// them loads, and an older version leaves them out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub further_waiting_session_ids: Vec<String>,
+    /// The conversation of another agent than Claude Code (#412). An older
+    /// version ignores it and leaves it out at its next save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_agent: Option<crate::other_agent::AgentSession>,
     /// `--resume` was asked for the conversation and no Claude has been seen
     /// since: a window that attaches meanwhile must not take its absence for an
     /// end of the conversation.
@@ -563,6 +567,7 @@ mod tests {
                         claude_session_id: None,
                         waiting_claude_session_id: None,
                         further_waiting_session_ids: Vec::new(),
+                        other_agent: None,
                         resume_pending: false,
                         own_waits: false,
                         session_name: None,
