@@ -84,6 +84,10 @@ pub(crate) trait Tab {
     /// The shell shows an empty prompt, so the reported program has ended.
     fn at_prompt(&mut self) -> bool;
     fn to_bottom(&mut self);
+    /// The program in front of the terminal is Antigravity CLI.
+    fn agy_in_front(&mut self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -179,12 +183,18 @@ pub enum Why {
     LostFirst,
     /// Several lines go into an empty box only.
     HasDraft,
+    /// The box of `agy` has a text, which cannot be put aside.
+    DraftThere,
     NotShown,
     /// Nobody can see what became of the text.
     NotRead,
     /// The text is in the box, but the last look was not good enough for Enter.
     NotReady,
     QuestionCame,
+    /// The same in `agy`, whose box keeps the text behind the question.
+    QuestionBehind,
+    /// `agy` runs, and nothing tells yet what it shows.
+    NotReported,
     OtherInput,
     /// The same behind the message, so an Enter there has sent it.
     TypedBehind,
@@ -215,6 +225,8 @@ impl Why {
                 | Self::HalfWritten
                 | Self::Full
                 | Self::HasDraft
+                | Self::DraftThere
+                | Self::NotReported
                 | Self::Slow
         )
     }
@@ -243,6 +255,11 @@ impl Why {
             Self::Unknown => {
                 "the connection was lost while the message was typed; it may have been sent"
             }
+            Self::QuestionBehind => {
+                "a question came up while the message was typed, so Enter was not pressed; \
+                 the message can still be in the input box"
+            }
+            Self::NotReported => "agy has not reported its state yet, so nothing was typed",
             Self::NoStash => "Ctrl+S did not put the draft aside",
             Self::TakesNothing => {
                 "the input box did not react to a key as it should, so the message was not typed"
@@ -271,6 +288,7 @@ impl Why {
                  input, so Enter was not pressed"
             }
             Self::HasDraft => "the input box has a draft, so several lines were not typed",
+            Self::DraftThere => "the input box has a draft, so the message was not typed",
             Self::NotRead => {
                 "the input box could not be read after the message was typed, so Enter was not \
                  pressed; the message may have arrived"
@@ -568,6 +586,11 @@ fn attempt(
     if now.exit.is_some() {
         return Ok(Err(Why::Ended));
     }
+    // Before its report `agy` can ask to trust a folder, and an Enter allows.
+    // Keys alone go in as told.
+    if !is_agy(&now) && !text.trim().is_empty() && tab.agy_in_front() {
+        return Ok(Err(Why::NotReported));
+    }
     if now
         .status
         .as_ref()
@@ -582,6 +605,10 @@ fn attempt(
         if tab.half_written() && !tab.at_prompt() {
             remember(message, &now);
             return Ok(Err(Why::HalfWritten));
+        }
+        // At a prompt it is a shell, and the report an old one.
+        if is_agy(&now) && !tab.at_prompt() {
+            return agy::attempt(tab, message, &text, &now, course);
         }
         return as_before(tab, message, &now, course);
     }
@@ -706,6 +733,13 @@ fn attempt(
     };
     tab.keys_are_drawn();
     Ok(Ok(draft))
+}
+
+/// Antigravity CLI, which has a box of its own.
+fn is_agy(now: &Now) -> bool {
+    let status = now.status.as_ref();
+    let app = status.and_then(|status| status.app.as_deref());
+    crate::Program::from_app(app) == crate::Program::Agy
 }
 
 /// Line ends and other control characters.
@@ -1147,6 +1181,10 @@ impl Tab for Direct<'_> {
     fn to_bottom(&mut self) {
         self.to.scroll_to_bottom();
     }
+
+    fn agy_in_front(&mut self) -> bool {
+        agy::in_front(self.to.pid())
+    }
 }
 
 /// A tab that is only looked at, each time in its turn of the queue. The screen
@@ -1212,7 +1250,18 @@ impl Tab for Watched<'_> {
     fn to_bottom(&mut self) {
         self.to.scroll_to_bottom();
     }
+
+    fn agy_in_front(&mut self) -> bool {
+        agy::in_front(self.to.pid())
+    }
 }
+
+#[path = "deliver_agy.rs"]
+pub(crate) mod agy;
+
+#[cfg(test)]
+#[path = "deliver_agy_tests.rs"]
+mod agy_tests;
 
 #[cfg(test)]
 #[path = "../tests/support/fake_claude.rs"]

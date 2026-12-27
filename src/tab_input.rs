@@ -329,6 +329,8 @@ struct Course {
     left: usize,
     /// A write needs a new look before it is repeated, so it is not.
     once: bool,
+    /// The shell of the tab, as the last look heard it.
+    shell: Option<u32>,
 }
 
 impl Shared {
@@ -563,6 +565,7 @@ impl Shared {
             return Err(odd());
         };
         course.counted = Some(state.user_input_seq);
+        course.shell = state.pid;
         Ok(Now {
             screen: Arc::new(snapshot),
             exit: state.exit,
@@ -749,6 +752,12 @@ impl Tab for InTurn<'_> {
     fn to_bottom(&mut self) {
         let id = self.shared.id;
         let _ = self.shared.ask_again(&DaemonRequest::ScrollToBottom { id });
+    }
+
+    fn agy_in_front(&mut self) -> bool {
+        // Asked for by the look before: no request of its own, and one that
+        // fails or is given up ends the message there.
+        crate::deliver::agy::in_front(self.course.shell)
     }
 }
 
