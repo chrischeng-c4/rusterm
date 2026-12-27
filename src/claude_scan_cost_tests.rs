@@ -115,7 +115,9 @@ impl World {
     }
 }
 
-fn run(label: &str, at_work: bool) {
+/// `woken` is whether the tabs of those at work ask for passes, as a tab that
+/// is shown does. Without it only the timer does.
+fn run(label: &str, at_work: bool, woken: bool) {
     let world = world(label);
     let walks = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&walks);
@@ -135,7 +137,9 @@ fn run(label: &str, at_work: bool) {
     while began.elapsed() < time {
         if at_work {
             (0..AT_WORK).for_each(|at| world.say(at));
-            scan.request();
+            if woken {
+                scan.request();
+            }
         }
         round += 1;
         std::thread::sleep(Duration::from_millis(200));
@@ -154,13 +158,19 @@ fn run(label: &str, at_work: bool) {
 #[test]
 #[ignore = "a measurement"]
 fn cost_with_nobody_at_work() {
-    run("cost-idle", false);
+    run("cost-idle", false, false);
 }
 
 #[test]
 #[ignore = "a measurement"]
 fn cost_with_five_at_work() {
-    run("cost-busy", true);
+    run("cost-busy", true, true);
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn cost_with_five_at_work_and_no_wake() {
+    run("cost-busy-unwoken", true, false);
 }
 
 #[test]
