@@ -1,0 +1,124 @@
+# A question of an agent in the window
+
+Issue [#466](https://github.com/chrischeng-c4/rusterm/issues/466). An agent asks the user a question of choices, Rusterm shows it below the terminal of the agent's tab, and the answer goes back as the result of the call. Nothing is ever typed into the terminal.
+
+It is for choices only. It never asks for a permission of an agent, and an answer here never counts as one: the text of the tool says so.
+
+## The two ways in
+
+| Way | For |
+|---|---|
+| MCP tool `rusterm_ask_user` | an agent |
+| `rusterm ask [--timeout SECONDS]`, JSON on stdin, JSON on stdout | a shell, a script and, later, the hooks of [#469](https://github.com/chrischeng-c4/rusterm/issues/469) |
+
+Both send the same request, `ask.user`, over the control socket, and both wait for the answer.
+
+The tab is the one that the caller runs in, told by the environment of the tab, as for the other commands ([control-plane.md](control-plane.md#profile-scope)). No argument names a tab. A program outside a Rusterm tab gets an error. As with every command, a program of the same user that sets these variables itself is taken at its word.
+
+With `RUSTERM_AGENT_CONTEXT=0`, which a tab gets when the integration is switched off, the MCP server does not offer the tool. The command stays.
+
+## The question
+
+```json
+{"questions": [{
+  "name": "Login",
+  "question": "Which sign-in should the app support?",
+  "multiple": false,
+  "options": [
+    {"label": "Google", "description": "No passwords to keep.", "recommended": true},
+    {"label": "Email", "description": "Needs a way to reset a password."}
+  ]
+}]}
+```
+
+| Field | Rule |
+|---|---|
+| `questions` | 1 to 4 |
+| `name` | 1 to 20 characters, no two equal. It names the question at the top of the panel and in the answer |
+| `question` | 1 to 300 characters |
+| `multiple` | optional, `false`: one choice. `true`: one or several |
+| `options` | 2 to 4 |
+| `label` | 1 to 60 characters, no two equal in one question |
+| `description` | optional, up to 200 characters |
+| `recommended` | optional, `true` for at most one option of a question |
+
+An own answer is always offered. It takes the place of a single choice and is added to several ones. It has up to 2000 characters.
+
+A question is data that somebody else wrote, so a request that breaks a rule is refused as a whole, with the field in the error. Refused too are: a text of blanks only, a control character (a line break and a tab are ones), U+2028 and U+2029, a character that turns the direction of the text (U+202A to U+202E, U+2066 to U+2069), more than 8 characters of no width in a row, and a field that is not in the table. Labels and names are compared without blanks at their ends. The panel wraps long and wide texts and never draws outside its frame.
+
+No text of a question or of an answer is written to a log or a file. That is also why the notification does not quote the question.
+
+## What the caller gets
+
+With an answer, one entry for each question, in the order asked:
+
+```json
+{"result": "answered", "answers": [{"name": "Login", "chosen": ["Google"], "own": null}]}
+```
+
+`chosen` holds labels, in the order of the options. It is empty when an own answer took the place of a single choice.
+
+Without one, `{"result": "not_answered", "reason": "…"}`:
+
+| `reason` | What happened |
+|---|---|
+| `dismissed` | The user closed the question |
+| `timeout` | The time of `--timeout` was over |
+| `tab_closed` | The tab was closed, or its program ended |
+
+Both are results: `rusterm ask` ends with 0, and the MCP tool has `isError: false`. No answer is never an approval.
+
+With an error, `rusterm ask` ends with 1, the text is on stderr, and the MCP tool has `isError: true`. Nothing is shown in the window then, or it is gone, and the agent asks in its own way.
+
+| Case | When |
+|---|---|
+| Not called from a Rusterm tab, or from a tab of another instance | at once |
+| The window does not know the tab, or it is the temporary tab of `rusterm tty` | at once |
+| The window is not running | at once |
+| The window is older than this command and does not know `ask.user` | at once |
+| The question breaks a rule | at once |
+| The tab already has 4 calls that wait, or the window has 64 | at once |
+| A private sign-in is in progress | at once |
+| The window does not take the question in 15 seconds (45 for the MCP tool) | then; it is not shown later |
+| The window ends or is restarted while the question waits | at once |
+
+`rustermd` has no part in a question, so an older one changes nothing. A tab whose environment does not say which tab it is gets the first case.
+
+## When the question goes away
+
+The window keeps a question only while its caller is connected. It goes away when the caller ends or closes the connection, when the MCP client cancels the call (`notifications/cancelled`) or closes the server's input, when `--timeout` is over, when the tab is closed and when the program of the tab ends. An agent that starts anew ends its MCP server or its command with it, so this covers it too.
+
+When the caller left, the tab says "The agent no longer waits for an answer. Nothing was sent.", with "Copy the question", until the user closes the notice.
+
+Restarting Rusterm replaces the window, so a question that waits is lost there, and its caller gets an error at once. Questions are not saved.
+
+## In the window
+
+The design is the page "Next: Questions of agents (#466)" of the canvas [Rusterm Design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy).
+
+- One place only: below the terminal of the tab that asked. The Inspector shows only the state of its own tab, never a list.
+- Several calls of one tab are shown one after the other, the oldest first.
+- While a tab has a question, it counts as waiting: in the sidebar, on the tab, in the count at the top, in `tab list` and `tab status`, and for ⌘J. Afterwards it shows again what its program reports.
+- A tab that is not shown, or a window that is not in front, gets one notification, "needs an answer".
+- A question never takes the keyboard by itself. A click in it does, and ⌘J does: it goes to the next tab that waits and puts the keyboard on its question. Esc gives the keyboard back to the terminal.
+- With the keyboard on the question: 1 to 4 picks (with several choices, turns on and off), Tab and the arrow keys move, Enter goes on or sends. A click picks, and nothing is sent before the button.
+- The panel can be folded to one line. An answered question shows "Answered: …" for 3 seconds.
+- With the panel the terminal is shorter: its size changes once when the panel appears and once when it goes.
+- A question that waits costs no turn of the window and no timer.
+
+## Time limits of the agents
+
+What the documentation and the source say, read on 2026-12-28. No agent was run, so nothing here is measured.
+
+| Agent | How long it waits for an MCP tool | When the time is over | Environment of the MCP server |
+|---|---|---|---|
+| Claude Code | `MCP_TOOL_TIMEOUT`, about 28 hours. Without a response or a progress message for 30 minutes (`CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`) the call is aborted. After 2 minutes the call moves to the background and the agent goes on ([MCP](https://code.claude.com/docs/en/mcp), [variables](https://code.claude.com/docs/en/env-vars)) | the call is aborted; whether a cancel notification is sent is not documented | that of the agent |
+| Codex | `tool_timeout_sec`, 60 seconds ([MCP](https://developers.openai.com/codex/mcp)) | not documented; not measured | a short list of variables (`HOME`, `PATH` and a few more, [source](https://github.com/openai/codex/blob/main/codex-rs/rmcp-client/src/utils.rs)) plus `env` and `env_vars` of the server |
+| `agy` | 3 minutes, `timeoutSeconds` of the server changes it, -1 takes the limit away ([MCP](https://antigravity.google/docs/mcp)). A hook has 30 seconds ([hooks](https://antigravity.google/docs/hooks)) | not documented; not measured | not documented |
+
+So:
+
+- **Claude Code** can finish its turn while its question still waits in the background. The question stays, and the answer reaches the agent when the call ends.
+- **The MCP server sends a progress message** every 5 minutes while a question waits, when the client asked for progress, so that the idle limit of Claude Code does not end it.
+- **Codex** gets an error from `ask_user` unless the server's `env_vars` names `RUSTERM_SESSION_ID`, `RUSTERM_PROFILE_ID`, `RUSTERM_TAB_SOCKET` and `RUSTERM_SOCKET`. With the default time it has 60 seconds; `tool_timeout_sec` raises that.
+- **A client that gives up without saying so** leaves the question in the window. An answer then goes to the MCP server, which the client ignores. Which of the three does this is not measured.
