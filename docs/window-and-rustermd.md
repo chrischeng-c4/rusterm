@@ -646,3 +646,18 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - The lock of the readers is held: a build that shows and hides no tab does not wait. A tab without news wakes no reader when it is shown. After a broken subscription, and after it was attached again, the shown tab gets its screens (`src/window_transport.rs`).
 - The wakes are held for 100 ms and for 1 s: commands are done once and in their order, a program that ended is shown as ended, a quit does not wait, and a key right after a change of tab goes to the new tab (`tests/held_redraws.rs`).
 - An equal answer, and a report of a hidden tab that the window does not show, give no frame; the newest one is there when the tab is shown, after 5 s and at a quit (`tests/window_redraws.rs`, `src/window_transport.rs`).
+
+## What the window costs with many tabs (#432)
+
+Measured in an optimized build, without a window: 30 tabs in 8 workspaces, 16 of them with a program that reports, on a laptop window (1440x900 at scale 2, screen 143x41) and on a large one (2560x2880 at scale 1, screen 287x158). `tests/wake_cost.rs` has it:
+
+```text
+cargo test --release --test wake_cost -- --ignored --nocapture --test-threads=1 what_the_window_costs
+```
+
+Each thing is done 100 times, with a picture drawn to a texture for up to 40 of them. The table of the run is on the issue. What it showed:
+
+- **The work of the window itself stays far below one frame of 16 ms.** What runs before the view, the view, the comparison with the view before and the layout are each about 1 ms or less in the median. A picture, which is the part of Surface, takes up to about 3 ms of the thread on the laptop window and about 6 ms on the large one.
+- **What took longer than a frame was the wait for a screen** of the large size: about 16 to 20 ms in the median for a change of tab, a change of workspace and a key. With the shorter form of a screen (#335) it was 3 to 7 ms.
+- So nothing in the window was changed for this.
+- `rustermd` tells a status at most once in 100 ms. The measurement leaves that much time between two changes: a change that is taken back within it wakes nobody.
