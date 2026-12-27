@@ -2,7 +2,7 @@
 
 手動安裝時漏掉簽章，macOS 之後就不停詢問資料夾權限（#458、#459）。這個指令讓每次安裝都走同樣的步驟。
 
-本文是寫程式前的設計。標了 **待定** 的項目還沒有決定，列在最後一節。
+本文是寫程式前的設計。
 
 ## 指令
 
@@ -29,7 +29,7 @@
 
 用 DMG 安裝的人，app 通常在 `/Applications`，而且 `PATH` 上沒有 `rusterm`（#213）。第一次要輸入 `/Applications/Rusterm.app/Contents/MacOS/rusterm update`。`~/Applications` 與 `/Applications` 各有一份時，指令只更新執行中的那一份，並說另一份在哪裡。
 
-兩個通道（`Rusterm`、`Rusterm Preview`）各有自己的 app、bundle id、執行檔、指令連結與資料夾；一個通道的指令不讀寫另一個的任何路徑。**待定**：Preview 沒有發行檔（P1）。
+兩個通道（`Rusterm`、`Rusterm Preview`）各有自己的 app、bundle id、執行檔、指令連結與資料夾；一個通道的指令不讀寫另一個的任何路徑。Preview 沒有發行檔：`rusterm-preview update`（含 `--check`）說明這一點，結束碼 `1`，不改任何東西，也不從正式版的 DMG 改造出 Preview。
 
 ## 步驟
 
@@ -41,19 +41,19 @@
 
 - 問 `https://api.github.com/repos/chrischeng-c4/rusterm/releases/latest`（草稿與 pre-release 不算）。`--version` 時不問最新版，直接用該標籤。
 - 回答只取標籤，必須是 `vX.Y.Z`。**其他網址都由程式用固定的前綴與這個標籤組成**，不使用回答裡的任何網址。
-- 目前版本讀 `Info.plist`。不比最新版舊就結束：`Nothing new`。例外是步驟 8 的指令檔沒有更新完，這時只做步驟 8。
+- 目前版本讀 `Info.plist`，顯示的是 build（版本加 commit，例如 `0.9.2+1a2b3c4`）。只比版本號：不比最新版舊就結束（`Nothing new`）。自己在本機建置的同版本 commit 可能不同，看得到 build；`--version 0.9.2` 安裝發行的那一個。例外是步驟 8 的指令檔沒有更新完，這時只做步驟 8。
 - 這裡顯示版本與更新內容的連結。`--check` 到此結束。
 
 ### 2. 檢查誰在呼叫，以及簽章身分
 
-**代理呼叫**：以下任一成立就算。沒有 `--yes` 時停止，什麼都不改，並印出使用者要自己輸入的指令。
+**代理呼叫**：以下任一成立就算。沒有 `--yes` 時停止，什麼都不改，並印出使用者要自己輸入的指令。在 Claude Code 裡用 `! …` 開頭的那一行也算代理（沒有終端機，上層是 `claude`），所以訊息要說兩個可行的方法：在 Claude Code 裡輸入 `! rusterm update --yes`，或在終端機輸入 `rusterm update`。
 
 - stdin 或 stdout 不是終端機；
 - 環境有 `CLAUDECODE`；
 - 上層程序裡有 `claude`、`codex` 或 `agy`；
 - 在 Rusterm 分頁裡，而那個分頁的程式是代理（`RUSTERM_SESSION_ID` 問視窗）。
 
-**簽章身分**：`RUSTERM_SIGN_IDENTITY`，否則 `Rusterm Local Signing`。用 `security find-identity -v -p codesigning` 查。沒有時，說明後果（更新後 macOS 會重新詢問權限，而且可能反覆詢問）與建立方法，然後詢問。指令不建立身分，也不改鑰匙圈。**待定**：`--yes` 是否也回答這一題（P2）。
+**簽章身分**：`RUSTERM_SIGN_IDENTITY`，否則 `Rusterm Local Signing`。用 `security find-identity -v -p codesigning` 查。沒有時，說明後果（更新後 macOS 會重新詢問權限，而且可能反覆詢問）與建立方法，然後詢問。指令不建立身分，也不改鑰匙圈。**`--yes` 不回答這一題**：一定要有人在終端機回答，代理呼叫時直接停止。
 
 接著問版本的問題（`--yes` 跳過）。兩個問題都在下載之前。回答不是 `y` 就結束。
 
@@ -104,11 +104,11 @@
 
 執行中的視窗與 `rustermd` 繼續使用原來的檔案。**舊版不能在還有程序從它執行時刪除**，否則 macOS 無法核對它的簽章。
 
-**待定**（P3）：保留位置與份數。建議 `<本通道資料夾>/previous.noindex/<build>/Rusterm.app`，名稱以 `.noindex` 結尾，Spotlight 不索引（要在實作時驗證）。保留上一版一份；更舊的只有在沒有程序從它執行時（`proc_pidpath`）才刪。
+保留位置是 `<本通道資料夾>/previous.noindex/<build>/Rusterm.app`，名稱以 `.noindex` 結尾，Spotlight 不索引（要在實作時驗證）。保留上一版一份；更舊的只有在沒有程序從它執行時（`proc_pidpath`）才刪。這裡保留資料夾而不是 ZIP，因為還在執行的舊 `rustermd` 與視窗要從原樣的 bundle 讀檔與通過簽章核對。
+
+交換後讓 Launch Services 認得新版：對暫存與保留位置的舊版執行 `lsregister -u`，再對安裝位置執行 `lsregister -f`（與 `bundle-app.sh` 同一個程式）。核對方式：向 `NSWorkspace` 查本通道 bundle id 會開啟哪一個路徑（`open -b` 用的就是它）。結果在更新用的資料夾裡時，回報警告並說明路徑；是另一份安裝（例如 `~/Applications`）時只說明。
 
 ### 8. `rusterm` 與 `rush` 指令
-
-**待定**（P4）。建議：
 
 - `~/.local/bin/rusterm`（Preview 是 `rusterm-preview`）：已經是指向本 app 的連結時，路徑沒變，不用動。不存在時建立連結（暫存名稱後改名）。是別的東西時不動，並說明。
 - `~/.local/bin/rush`（只有正式版）：只有旁邊有 `rush.sha`（表示是 Rusterm 裝的）才更新。複製新 app 裡簽好章的 rush；commit 不同時，舊的存成 `rush.previous`；改名換上，寫 `rush.sha`。不存在時不安裝；不是 Rusterm 裝的時不動並說明。分頁用的是 app 內的副本，不受它影響。
@@ -127,7 +127,7 @@
 另外：
 
 - 需要全部停止時，列出對話不會自動接回的分頁（`program` 是 `agy`，#412）。問不到視窗時說無法列出。
-- Rush daemon 仍是舊版時（#406），說明並指向 [rush-upgrade.md](rush-upgrade.md#從-091-或更早的-daemon-第一次切換)。**待定**（P5）。
+- Rush daemon 仍是舊版時（#406），說明並指向 [rush-upgrade.md](rush-upgrade.md#從-091-或更早的-daemon-第一次切換)。指令不對它送 signal。
 
 ## 在某一步中斷或失敗時
 
@@ -146,7 +146,7 @@
 ## 使用者看到的文字（範例）
 
     $ rusterm update
-    Installed: Rusterm 0.9.1  (/Applications/Rusterm.app)
+    Installed: Rusterm 0.9.1+1a2b3c4  (/Applications/Rusterm.app)
     Newest:    Rusterm 0.9.2
     Notes:     https://github.com/chrischeng-c4/rusterm/releases/tag/v0.9.2
     Signing:   Rusterm Local Signing
@@ -172,12 +172,13 @@
 代理呼叫時：
 
     Nothing was changed: this was run by an agent or without a terminal.
-    Type this yourself in a terminal:
-      rusterm update
+    In Claude Code, type:  ! rusterm update --yes
+    In a terminal, type:   rusterm update
 
 其他：
 
-    Nothing new: Rusterm 0.9.2 is installed.
+    Nothing new: Rusterm 0.9.2+1a2b3c4 is installed.
+    To install the published 0.9.2 again: rusterm update --version 0.9.2
     Nothing was changed: the checksum of the download does not match.
     Nothing was changed: cannot reach github.com.
 
@@ -188,13 +189,3 @@
 ## 不做的事
 
 停止分頁、重新啟動、建立簽章身分、改鑰匙圈、詢問密碼、自動檢查新版、App settings 裡的按鈕（看得到的改動，需要先有設計）。
-
-## 待定事項
-
-| | 問題 | 建議 |
-| --- | --- | --- |
-| P1 | Preview 沒有發行檔，`rusterm-preview update` 做什麼 | 說沒有 Preview 的發行檔，結束碼 `1`，不改任何東西。不從正式版的 DMG 改造出 Preview |
-| P2 | 沒有簽章身分時，`--yes` 算不算「答應」 | 不算。要有人在終端機回答 |
-| P3 | 舊版放哪裡、保留幾份。AGENTS.md 說備份用 ZIP，但還在執行的舊程序需要原樣的資料夾 | 步驟 7 的位置，保留一份資料夾 |
-| P4 | `~/.local/bin` 的 `rusterm` 與 `rush` 怎麼改 | 步驟 8 |
-| P5 | Rush daemon 的交換要不要由指令做 | 第一版只說明，不送 signal |
