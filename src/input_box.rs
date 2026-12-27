@@ -232,6 +232,11 @@ mod tests {
         for rows in [hint.as_str(), ">"] {
             assert_eq!(agy(rows, shortcuts, at_start), Some(Content::Empty), "{rows}");
         }
+        let queued = "  Press up to edit queued messages";
+        for footer in ["esc to cancel", queued] {
+            assert_eq!(agy(">", footer, at_start), Some(Content::Empty), "{footer}");
+            assert_eq!(agy("> text", footer, at_start), None, "{footer}");
+        }
         assert_eq!(agy("> half 行", "", "\x1b[3;10H"), Some(draft("half 行")));
         let lines = "> one\r\n  two";
         assert_eq!(agy(lines, "", "\x1b[4;6H"), Some(draft("one\ntwo")));

@@ -138,7 +138,8 @@ impl FakeAgy {
             let mut rows: Vec<&str> = shown.split('\n').collect();
             let hint = format!("{GREY}Auto mode: edits are approved\x1b[m");
             if shown.is_empty() {
-                rows = vec![if self.shell { "" } else { &hint }];
+                // It shows no hint while it works.
+                rows = vec![if self.shell || self.working { "" } else { &hint }];
             }
             for (n, row) in rows.iter().enumerate() {
                 let start = match n {
@@ -155,6 +156,9 @@ impl FakeAgy {
             lines.push(edge);
             let footer = match () {
                 () if self.shell => " activated bash mode · esc to cancel",
+                () if self.working && !self.sent.is_empty() && shown.is_empty() => {
+                    "  Press up to edit queued messages"
+                }
                 () if self.working => "esc to cancel",
                 () if shown.is_empty() && !self.other_footer => "? for shortcuts",
                 () => "",

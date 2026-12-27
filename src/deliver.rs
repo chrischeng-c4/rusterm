@@ -181,8 +181,6 @@ pub enum Why {
     HasDraft,
     /// The box of `agy` has a text, which cannot be put aside.
     DraftThere,
-    /// `agy` works.
-    Busy,
     NotShown,
     /// Nobody can see what became of the text.
     NotRead,
@@ -220,7 +218,6 @@ impl Why {
                 | Self::Full
                 | Self::HasDraft
                 | Self::DraftThere
-                | Self::Busy
                 | Self::Slow
         )
     }
@@ -278,7 +275,6 @@ impl Why {
             }
             Self::HasDraft => "the input box has a draft, so several lines were not typed",
             Self::DraftThere => "the input box has a draft, so the message was not typed",
-            Self::Busy => "the program is working, so the message was not typed",
             Self::NotRead => {
                 "the input box could not be read after the message was typed, so Enter was not \
                  pressed; the message may have arrived"

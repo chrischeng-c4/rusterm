@@ -22,8 +22,6 @@ struct AgyTab {
     /// Instead of the stand-in: a program that draws this.
     screen: Option<String>,
     no_paste: bool,
-    /// From this much time on it has ended its work.
-    idle_from: Option<Instant>,
 }
 
 impl AgyTab {
@@ -38,7 +36,6 @@ impl AgyTab {
             other_after: None,
             screen: None,
             no_paste: false,
-            idle_from: None,
         }
     }
 
@@ -67,9 +64,6 @@ impl AgyTab {
 
 impl Tab for AgyTab {
     fn look(&mut self) -> io::Result<Now> {
-        if self.idle_from.is_some_and(|from| self.time >= from) {
-            self.agy.working = false;
-        }
         let mut screen = self.screen.clone().unwrap_or_else(|| self.agy.screen());
         if self.no_paste {
             screen.push_str("\x1b[?2004l");
@@ -203,22 +197,21 @@ fn a_question_that_comes_up_behind_the_text_gets_no_enter() {
     assert_eq!(tab.agy.allowed, 0);
 }
 
-/// What Enter does while it works was not measured.
+/// Measured: it queues the message and handles it once, after the turn.
 #[test]
-fn nothing_is_typed_while_agy_works_and_later_it_is_sent() {
+fn a_message_goes_into_the_queue_of_an_agy_that_works() {
     let mut agy = FakeAgy::default();
     agy.working = true;
-    held_back(&mut AgyTab::new(agy.clone()), Why::Busy);
     let mut tab = AgyTab::new(agy);
-    tab.idle_from = Some(tab.time + Duration::from_secs(2));
-    let message = tab.message("hi");
-    let mut answer = try_now(&mut tab, &message);
-    while answer == not(Why::Busy) {
-        tab.time += NEXT_TRY;
-        answer = try_now(&mut tab, &message);
-    }
-    assert_eq!(answer, Answer::Sent(Draft::None));
-    assert_eq!(tab.agy.sent, ["hi"]);
+    assert_eq!(tab.send("one\ntwo"), Answer::Sent(Draft::None));
+    assert_eq!(tab.agy.sent, ["one\ntwo"]);
+    // And behind one that is queued already.
+    assert_eq!(tab.send("next"), Answer::Sent(Draft::None));
+    assert_eq!(tab.agy.sent, ["one\ntwo", "next"]);
+    // A draft stops it then too.
+    tab.writes.clear();
+    tab.agy.key(b"mine");
+    held_back(&mut tab, Why::DraftThere);
 }
 
 #[test]

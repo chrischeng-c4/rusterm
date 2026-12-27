@@ -51,14 +51,15 @@ folder, with `--no-server`.
 ## Messages: the input box and the state, measured 2026-12-27
 
 `agy` 1.6.4 in a terminal without a window, 100 columns, `--no-server`, an empty
-folder that was trusted for this run, five turns. Every permission was answered
+folder that was trusted for this run, seven turns. Every permission was answered
 with no.
 
 | Question | Result |
 |---|---|
 | The box | Two rows of `─` over the full width in one colour, and between them `>` in the first column and the text from the third. Further rows of the text start in the third column. The cursor stands behind the text |
 | The empty box | Below the box stands `? for shortcuts`. With a text in the box it does not. The box can show a hint in grey ("Auto mode: …"), with the cursor in front of it |
-| A long pasted text (40 lines) | `[Pasted text #1 +40 lines]` |
+| A long pasted text | 40 lines: `[Pasted text #1 +40 lines]`. One line of 3000 letters: `[Pasted text #1 3000 chars]`. 10 lines are shown as they are |
+| The empty box at 40 columns | `? for shortcuts` still stands below |
 | A pasted text that starts with `/`, `!` or `@` | stays text in the box: no menu, no shell mode (no Enter was pressed) |
 | A typed `!` | shell mode: the sign is `!`, and below stands `activated bash mode` |
 | Ctrl+C with a text in the box | does **not** empty it. `agy` asks for Ctrl+C once more to end |
@@ -66,16 +67,20 @@ with no.
 | Backspace | empties the box |
 | A bracketed paste of 26 lines with Chinese, and Enter right behind it | sent once, whole. No pause was needed |
 | Several lines typed with `\n`, without a paste, up to 32 bytes, and Enter right behind them | sent once, as several lines |
-| A text pasted while `agy` works, without Enter | stays in the box |
+| A text pasted while `agy` works, without Enter | stays in the box. The empty box has no hint then, and `esc to cancel` below |
+| Enter while `agy` works | the text is queued: `▸ … (alt+m to send immediately)`, the box is empty, and `Press up to edit queued messages` stands below. It is handled once, after the turn |
 | At a tool permission | `blocked`, `kind=permission`. The box is gone, the cursor is hidden, and `1. Yes, run command` is chosen: an Enter allows |
 | At a question of the question tool | `blocked`, `kind=question` |
 | After an answer, or a question that was skipped | `idle` or `done` |
 | `env` run by the agent | ran without asking in the default agent mode ("auto"), and had `RUSTERM_SESSION_ID` and `RUSTERM_SOCKET` |
 | `rusterm msg send` run by the agent | asks for permission |
-| `blocked`, `kind=auth` at the start | not seen in the two starts of this measurement |
+| `blocked`, `kind=auth` at the start of a signed-in session | seen in one of four starts, for 0.9 s |
 
-Not measured: Enter while `agy` works (whether a text is queued and sent once),
-the box in a narrow window, the box with more rows than it shows, a `\r` in a
+An agent in `agy` gets no start text of Rusterm, and its `rusterm msg send`
+asks for a permission: to answer a message, the user has to allow it once or set
+that in `agy`.
+
+Not measured: a window narrower than 40 columns, the box with more rows than it shows, a `\r` in a
 typed text, Enter on a text that starts with `/`, `!` or `@`.
 
 Not measured: ⌘V of a picture (#301) and of files (#305), skills in an `--add-dir`

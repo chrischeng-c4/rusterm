@@ -146,12 +146,12 @@ message waits or is refused.
 
 | What the tab shows | What Rusterm does |
 |---|---|
-| Empty box: `>`, the cursor in the third column, and `? for shortcuts` below | Pastes the message, sees that the box holds exactly it, and presses Enter |
+| Empty box: `>`, the cursor in the third column, and `? for shortcuts` below (`esc to cancel` or `Press up to edit queued messages` while it works) | Pastes the message, sees that the box holds exactly it, and presses Enter |
 | A text in the box | Does not type |
 | Shell mode | Does not type |
 | A question (`blocked`) | Does not type |
 | A line that may be half written in this window | Does not type |
-| `agy` works | Does not type: what Enter does then was not measured |
+| `agy` works | The same as above: `agy` queues the message and handles it once after the turn |
 | No box that can be read, also without bracketed paste | Does not type, and says so |
 
 Each of these is tried again for 5 s, and then the sender hears the reason. The
@@ -159,9 +159,10 @@ message is pasted, never typed as letters. The two looks before the paste are
 150 ms apart, and the box, the keys of others and the state must not change in
 between. After the paste, 200 ms later, the same is looked at again, so a
 question that came up gets no Enter. The message is sent when the box is empty
-after Enter, or `agy` works. When that does not show, the answer says that the
-message may still be in the box. A message that `agy` shows as
-`[Pasted text #1 +N lines]` counts when N is its number of lines.
+after Enter. When that does not show, the answer says that the message may still
+be in the box. A message that `agy` shows as `[Pasted text #1 +N lines]` counts
+when N is its number of lines, and `[Pasted text #1 N chars]` when N is its
+number of letters.
 
 Ctrl+C does not empty the box of `agy`, so a text that is left there after it
 stops a message, because the box is read. A report of `agy` that stays after it
