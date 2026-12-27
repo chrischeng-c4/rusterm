@@ -1180,7 +1180,7 @@ fn what_wakes_the_window(tag: &str, size: (f32, f32), scale: f32) {
             let text = std::fs::read_to_string(&counts).unwrap_or_default();
             text.lines().map(str::to_owned).collect::<Vec<_>>()
         };
-        let mut pictures = Vec::new();
+        let (mut pictures, mut costs) = (Vec::new(), Vec::<Cost>::new());
         let working = &others[..working];
         let spins = prints.then_some(shown);
         let mut all = working.to_vec();
@@ -1204,15 +1204,26 @@ fn what_wakes_the_window(tag: &str, size: (f32, f32), scale: f32) {
                 }
                 last = Instant::now();
                 wakes += 1;
-                rusterm::slow_record::turn(|| {
-                    window.run();
-                });
+                rusterm::slow_record::turn(|| costs.push(window.run()));
                 if wakes % SAMPLE == 0 {
                     pictures.push(gpu.draw(&window).0);
                 }
             }
         });
         let line = lines().pop().expect("a count");
+        // All the wakes, those of the first line too.
+        let each = |part: fn(&Cost) -> Duration| {
+            let sum: Duration = costs.iter().map(part).sum();
+            sum.as_secs_f64() * 1000. / costs.len().max(1) as f64
+        };
+        println!(
+            "\neach of {} wakes, ms mean: before view {:.2}, view {:.2}, diff {:.2}, layout {:.2}",
+            costs.len(),
+            each(|cost| cost.wake),
+            each(|cost| cost.view),
+            each(|cost| cost.build.saturating_sub(cost.view)),
+            each(|cost| cost.layout),
+        );
         println!(
             "\nwindow {}x{} at scale {scale}: {} other tabs work, the one in view {}, \
              load {load_before:.0}-{:.0}, picture (thread, ms median/slowest) {}\n{line}",
