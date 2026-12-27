@@ -59,7 +59,7 @@ This is in `rustermd` alone, so the user has it after the next start of `rusterm
 
 Two threads wait for a stop: `rustermd-signal` for SIGTERM and SIGINT, and `rustermd-stop-limit` for the start of any stop, from which it counts the time limit. Before, each looked every 50 ms, so an idle `rustermd` woke up to 40 times in a second for them.
 
-Now both sleep until there is something to do.
+Now both sleep until there is something to do. An idle `rustermd` without a tab, or with quiet shells, woke 37 times in a second before and does not wake now (release build, 60 s). With a tab of `rush` it still wakes twice in a second to ask the daemon of Rush.
 
 - **The signal handler writes one byte** to a pair of sockets that is made before the handler is set. It does nothing else: a signal can come in the middle of any call, also of one that holds a lock. `rustermd-signal` sleeps in a read at the other end. A signal that comes during the start waits there until the thread reads it. The write does not block; when the buffer is full, a byte is there already, so no signal is lost. The handler puts back `errno`, which the interrupted call may be about to read.
 - **A program in a tab gets nothing of it.** Both ends close when a program starts, and a handler that is set is the default again there. `rustermd` changes no signal mask.
