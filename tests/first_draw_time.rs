@@ -8,6 +8,9 @@
 //! thread that draws and in wall time. It checks nothing.
 //! `cargo test --test first_draw_time -- --ignored --nocapture`
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
