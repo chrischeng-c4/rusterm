@@ -102,6 +102,7 @@ pub mod resume_guard;
 mod resume_look;
 pub(crate) mod resume_notice;
 mod resume_once;
+pub(crate) mod two_tabs;
 use profiles::{AuthSource, Binding, ProfileState};
 #[cfg(test)]
 mod claude_tab_ui_tests;
