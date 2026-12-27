@@ -219,6 +219,9 @@ struct Shared {
     exited: Box<dyn Fn() + Send + Sync>,
     /// Called when the status of the program is another.
     status: Box<dyn Fn() + Send + Sync>,
+    /// Another thread changed the status. The I/O thread calls `status` for
+    /// it.
+    untold: AtomicBool,
 }
 
 impl Shared {
@@ -350,6 +353,7 @@ impl Terminal {
             wake: Box::new(wake),
             output: Box::new(output),
             exited: Box::new(exited),
+            untold: AtomicBool::new(false),
             status: Box::new(status),
         });
         let hangup_grace = options.hangup_grace;
@@ -539,7 +543,10 @@ impl Terminal {
                 |job| pty::members(session, job),
             );
         }
-        self.shared.report_status();
+        // Not on this thread: who only asks can hold a lock that the one who
+        // is told takes too, and the thread of the window does not wait.
+        self.shared.untold.store(true, Ordering::Release);
+        self.shared.queue.wake();
     }
 
     /// The user has turned to the terminal: what is done or failed is seen.

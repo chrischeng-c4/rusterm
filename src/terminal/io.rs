@@ -60,6 +60,8 @@ pub(super) fn run(shared: Arc<Shared>, process: Process, slave: File, hangup_gra
         io.write();
         if changed {
             io.shared.notify();
+        }
+        if io.shared.untold.swap(false, Ordering::AcqRel) || changed {
             io.shared.report_status();
         }
         if exited {
