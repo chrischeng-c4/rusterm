@@ -7,9 +7,13 @@
 mod home;
 
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use home::Alone;
+use rusterm::daemon::{DaemonServer, SpawnSessionRequest};
+use rusterm::daemon_client::DaemonClient;
 use rusterm::terminal::{SpawnOptions, State, Terminal};
 
 /// Far above what a test needs, so a loaded machine does not fail it.
@@ -27,6 +31,29 @@ while read -r line; do
   esac
 done"#;
 
+fn bash(marks_prompt: bool) -> SpawnOptions {
+    let prompt = if marks_prompt {
+        r"\[\e]133;A\a\]$ \[\e]133;B\a\]"
+    } else {
+        "$ "
+    };
+    let mut options = SpawnOptions::new("/bin/bash", "/")
+        .args(["--norc", "--noprofile", "-i"])
+        .env("PATH", "/usr/bin:/bin")
+        .env("PS1", prompt)
+        .env("HISTFILE", "/dev/null")
+        .env("PROGRAM", PROGRAM);
+    options.alone();
+    options
+}
+
+/// The line that defines `job <app> [state]`.
+const JOB: &str = r#"job() { /bin/sh -c "$PROGRAM" job "$1" "${2:-working}"; }"#;
+
+/// `fg` after a while, and without a word of output: the terminal has read all
+/// it gets when the program has it again.
+const QUIET_FG: &str = "sleep 1; fg >/dev/null 2>&1";
+
 struct Shell {
     terminal: Terminal,
     marks: AtomicU32,
@@ -41,24 +68,12 @@ fn working(app: &str) -> Report {
 impl Shell {
     /// `marks_prompt`: the shell says where its prompt is, with OSC 133.
     fn new(marks_prompt: bool) -> Self {
-        let prompt = if marks_prompt {
-            r"\[\e]133;A\a\]$ \[\e]133;B\a\]"
-        } else {
-            "$ "
-        };
-        let mut options = SpawnOptions::new("/bin/bash", "/")
-            .args(["--norc", "--noprofile", "-i"])
-            .env("PATH", "/usr/bin:/bin")
-            .env("PS1", prompt)
-            .env("HISTFILE", "/dev/null")
-            .env("PROGRAM", PROGRAM);
-        options.alone();
-        let terminal = Terminal::spawn(options, || {}).expect("spawn");
+        let terminal = Terminal::spawn(bash(marks_prompt), || {}).expect("spawn");
         let shell = Self {
             terminal,
             marks: AtomicU32::new(0),
         };
-        shell.line(r#"job() { /bin/sh -c "$PROGRAM" job "$1" "${2:-working}"; }"#);
+        shell.line(JOB);
         shell.in_front();
         shell
     }
@@ -230,4 +245,104 @@ fn a_program_that_was_killed_under_its_wrapper_leaves_no_report() {
     shell.line("fg");
     shell.see("AFTER");
     assert_eq!(shell.report(), None);
+}
+
+/// The one who asks for the status of a program that is back and silent makes
+/// `rustermd` tell its subscribers. That must not happen while `rustermd`
+/// holds what the telling needs.
+#[test]
+fn a_status_request_after_fg_is_answered() {
+    let path = std::path::PathBuf::from(format!("/tmp/rt-st-{}.sock", std::process::id()));
+    let server = DaemonServer::start(&path).expect("daemon");
+    let client = Arc::new(DaemonClient::connect(&path).expect("client"));
+    let request = SpawnSessionRequest::from_options("w".into(), bash(false), false);
+    let id = client.spawn_session(request).expect("spawn").id;
+    let line = |line: &str| {
+        client
+            .write_user(id, format!("{line}\r").as_bytes())
+            .expect("write")
+    };
+    let app = || {
+        let status = client.program_status(id).expect("status").status;
+        status.and_then(|status| status.app)
+    };
+    let waits = |wanted: Option<&str>| {
+        let deadline = Instant::now() + PATIENCE;
+        while app().as_deref() != wanted {
+            assert!(Instant::now() < deadline, "not {wanted:?}: {:?}", app());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    line(JOB);
+    line("job one");
+    waits(Some("one"));
+    client.write_user(id, CTRL_Z).expect("stop");
+    waits(None);
+    line(QUIET_FG);
+
+    // On a thread of its own: a `rustermd` that hangs does not hold the test.
+    let (answered, answers) = mpsc::channel();
+    let asks = Arc::clone(&client);
+    std::thread::spawn(move || loop {
+        let back = asks.status().map(|status| {
+            status.sessions.iter().any(|session| {
+                let app = session.status.as_ref().and_then(|status| status.app.as_ref());
+                app.is_some()
+            })
+        });
+        let done = !matches!(back, Ok(false));
+        if answered.send(back.map_err(|error| error.to_string())).is_err() || done {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    });
+    let deadline = Instant::now() + PATIENCE;
+    let failed = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match answers.recv_timeout(left.min(Duration::from_secs(5))) {
+            Ok(Ok(true)) => break None,
+            Ok(Ok(false)) if !left.is_zero() => {}
+            other => break Some(format!("{other:?}")),
+        }
+    };
+    if let Some(failed) = failed {
+        // Its shutdown would wait for the lock that hangs.
+        std::mem::forget(server);
+        panic!("no status after `fg`: {failed}");
+    }
+    server.shutdown();
+}
+
+/// Who only asks is not the one who is told: the caller can hold a lock that
+/// the telling takes, and the window's thread does not wait for it.
+#[test]
+fn a_status_that_is_asked_for_is_told_on_another_thread() {
+    let told = Arc::new(Mutex::new(Vec::<ThreadId>::new()));
+    let tells = Arc::clone(&told);
+    let terminal = Terminal::spawn_watched(
+        bash(false),
+        || {},
+        |_| {},
+        || {},
+        move || tells.lock().unwrap().push(std::thread::current().id()),
+    )
+    .expect("spawn");
+    let shell = Shell {
+        terminal,
+        marks: AtomicU32::new(0),
+    };
+    shell.line(JOB);
+    shell.in_front();
+    shell.start("one");
+    shell.stop();
+    shell.line(QUIET_FG);
+    let before = told.lock().unwrap().len();
+    shell.reports(working("one"));
+    let deadline = Instant::now() + PATIENCE;
+    while told.lock().unwrap().len() == before {
+        assert!(Instant::now() < deadline, "nobody is told");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let asker = std::thread::current().id();
+    assert!(!told.lock().unwrap().contains(&asker));
 }
