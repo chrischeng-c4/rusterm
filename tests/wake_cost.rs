@@ -1092,6 +1092,9 @@ fn what_the_window_costs(tag: &str, size: (f32, f32), scale: f32) {
     // Wakes with no change, and with a change of a tab that is not shown.
     for hidden in [false, true] {
         let mut wakes = Vec::new();
+        // `rustermd` tells a status at most once in 100 ms. A change that is
+        // taken back within that time is no change and wakes nobody.
+        window.settle(Duration::from_millis(300));
         let load_before = load();
         for n in 0..TIMES {
             let clock = Instant::now();
@@ -1113,7 +1116,7 @@ fn what_the_window_costs(tag: &str, size: (f32, f32), scale: f32) {
             parts.clock = clock.elapsed();
             wakes.push(parts);
             if hidden {
-                window.settle(Duration::from_millis(40));
+                window.settle(Duration::from_millis(150));
             } else {
                 std::thread::sleep(Duration::from_millis(5));
             }
