@@ -5,6 +5,7 @@
 // Each test binary uses its own part of this.
 #![allow(dead_code)]
 
+pub mod fake_agy;
 pub mod fake_claude;
 pub mod held;
 pub mod home;

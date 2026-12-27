@@ -139,7 +139,11 @@ impl FakeAgy {
             let hint = format!("{GREY}Auto mode: edits are approved\x1b[m");
             if shown.is_empty() {
                 // It shows no hint while it works.
-                rows = vec![if self.shell || self.working { "" } else { &hint }];
+                rows = vec![if self.shell || self.working {
+                    ""
+                } else {
+                    &hint
+                }];
             }
             for (n, row) in rows.iter().enumerate() {
                 let start = match n {
@@ -166,7 +170,7 @@ impl FakeAgy {
             lines.push(format!("{GREY}{footer}\x1b[m"));
         }
         let mut out = format!(
-            "\x1b[H\x1b[2J\x1b[?2004h\x1b]7501;app=antigravity:state={state}\x07{}",
+            "\x1b[?2004h\x1b[H\x1b[J\x1b]7501;app=antigravity:state={state}\x07{}",
             lines.join("\r\n")
         );
         match cursor {

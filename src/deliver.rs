@@ -587,6 +587,10 @@ fn attempt(
             remember(message, &now);
             return Ok(Err(Why::HalfWritten));
         }
+        // At a prompt it is a shell, and the report an old one.
+        if is_agy(&now) && !tab.at_prompt() {
+            return agy::attempt(tab, message, &text, &now, course);
+        }
         return as_before(tab, message, &now, course);
     }
     let Some(found) = input_box::read(&now.screen).filter(|_| now.screen.bracketed_paste) else {
@@ -710,6 +714,13 @@ fn attempt(
     };
     tab.keys_are_drawn();
     Ok(Ok(draft))
+}
+
+/// Antigravity CLI, which has a box of its own.
+fn is_agy(now: &Now) -> bool {
+    let status = now.status.as_ref();
+    let app = status.and_then(|status| status.app.as_deref());
+    crate::Program::from_app(app) == crate::Program::Agy
 }
 
 /// Line ends and other control characters.
@@ -1217,6 +1228,9 @@ impl Tab for Watched<'_> {
         self.to.scroll_to_bottom();
     }
 }
+
+#[path = "deliver_agy.rs"]
+mod agy;
 
 #[cfg(test)]
 #[path = "deliver_agy_tests.rs"]

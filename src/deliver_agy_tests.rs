@@ -130,11 +130,7 @@ fn held_back(tab: &mut AgyTab, why: Why) {
 
 #[test]
 fn several_lines_are_pasted_and_sent_once() {
-    for text in [
-        "hi",
-        "[Message from x] one\ntwo\n第三行中文",
-        "one\r\ntwo",
-    ] {
+    for text in ["hi", "[Message from x] one\ntwo\n第三行中文", "one\r\ntwo"] {
         let mut tab = AgyTab::new(FakeAgy::default());
         assert_eq!(tab.send(text), Answer::Sent(Draft::None), "{text:?}");
         assert_eq!(tab.agy.sent, [text.replace("\r\n", "\n")]);
@@ -211,7 +207,10 @@ fn a_message_goes_into_the_queue_of_an_agy_that_works() {
     // A draft stops it then too.
     tab.writes.clear();
     tab.agy.key(b"mine");
-    held_back(&mut tab, Why::DraftThere);
+    assert_eq!(tab.send("third"), not(Why::DraftThere));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+    assert_eq!(tab.agy.sent.len(), 2);
+    assert_eq!(tab.agy.text, "mine");
 }
 
 #[test]

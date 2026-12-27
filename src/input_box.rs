@@ -156,13 +156,43 @@ fn has_menu(screen: &Snapshot, top: u16, low: u16, cursor: (u16, u16)) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgyBox {
     pub(crate) content: Content,
-    /// The cursor stands where a text starts, and the box has one row.
-    pub(crate) at_start: bool,
 }
 
-/// `None` when nobody can tell what is in the box of `agy`.
-pub(crate) fn read_agy(_screen: &Snapshot) -> Option<AgyBox> {
-    None
+/// What `agy` writes below an empty box while it rests. With a text in the box
+/// it is not there.
+const AGY_RESTS: &str = "? for shortcuts";
+/// What it writes there while it works, with a text in the box or without.
+const AGY_WORKS: [&str; 2] = ["esc to cancel", "Press up to edit queued messages"];
+
+/// `None` when nobody can tell what is in the box of `agy`. Read as `agy` 1.6.4
+/// drew it (`docs/agy.md`).
+pub(crate) fn read_agy(screen: &Snapshot) -> Option<AgyBox> {
+    let (column, line) = screen.cursor_cell?;
+    let (top, low) = edges(screen)?;
+    let sign = screen.row(top + 1).first()?.character;
+    if !matches!(sign, '>' | '!') {
+        return None;
+    }
+    let rows = (top + 1..low).map(|row| typed(screen.row(row), None));
+    let text = rows.collect::<Vec<_>>().join("\n").trim_end().to_owned();
+    if sign == '!' {
+        return Some(AgyBox {
+            content: Content::Shell,
+        });
+    }
+    let below = (low + 1..screen.size.rows)
+        .map(|row| screen.row_text(row).trim().to_owned())
+        .find(|row| !row.is_empty())
+        .unwrap_or_default();
+    let at_start = (line, usize::from(column)) == (top + 1, INDENT) && low == top + 2;
+    let content = match at_start {
+        false => Content::Draft(text),
+        // What stands there then is a hint.
+        true if below.starts_with(AGY_RESTS) => Content::Empty,
+        true if text.is_empty() && AGY_WORKS.iter().any(|w| below.starts_with(w)) => Content::Empty,
+        true => return None,
+    };
+    Some(AgyBox { content })
 }
 
 /// The text of a row of the box. What is dim is a hint and not typed. The
@@ -230,7 +260,11 @@ mod tests {
         let shortcuts = "? for shortcuts";
         let at_start = "\x1b[3;3H";
         for rows in [hint.as_str(), ">"] {
-            assert_eq!(agy(rows, shortcuts, at_start), Some(Content::Empty), "{rows}");
+            assert_eq!(
+                agy(rows, shortcuts, at_start),
+                Some(Content::Empty),
+                "{rows}"
+            );
         }
         let queued = "  Press up to edit queued messages";
         for footer in ["esc to cancel", queued] {

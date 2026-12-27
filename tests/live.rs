@@ -1851,7 +1851,11 @@ fn a_sign_in_report_of_agy_notifies_when_it_stays_for_5_seconds() {
         let left = PATIENCE.saturating_sub(start.elapsed());
         assert!(harness.take_wake(left), "notification never delivered");
     }
-    assert!(start.elapsed() >= Duration::from_secs(5), "{:?}", start.elapsed());
+    assert!(
+        start.elapsed() >= Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
     let notes = notes.lock().unwrap();
     assert_eq!(notes.len(), 1);
     assert!(notes[0].title.contains("(agy) · Auth"), "{:?}", notes[0]);
@@ -1867,7 +1871,11 @@ fn a_sign_in_report_of_agy_that_is_replaced_notifies_nobody() {
     while start.elapsed() < Duration::from_secs(7) {
         harness.take_wake(Duration::from_millis(100));
     }
-    assert!(notes.lock().unwrap().is_empty(), "{:?}", notes.lock().unwrap());
+    assert!(
+        notes.lock().unwrap().is_empty(),
+        "{:?}",
+        notes.lock().unwrap()
+    );
 }
 
 type Notes = std::sync::Arc<std::sync::Mutex<Vec<rusterm::notify::Notification>>>;

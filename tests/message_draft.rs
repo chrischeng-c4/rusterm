@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use rusterm::daemon::SpawnSessionRequest;
 use rusterm::terminal::SpawnOptions;
 use serde_json::{json, Value};
+use support::fake_agy::FakeAgy;
 use support::fake_claude::FakeClaude;
 use support::home::Alone;
 use support::slow_app::{empty_home, App, ECHO};
@@ -699,4 +700,84 @@ fn a_message_that_never_had_its_turn_is_said_to_be_not_typed() {
     until(&app, 1, "the key", |s| s.contains('x'));
     app.serve(Duration::from_millis(1500));
     assert!(!screen(&app, 1).contains("the message"));
+}
+
+/// Runs in a tab: `AGY` says how it starts.
+#[test]
+#[ignore = "the stand-in for Antigravity CLI"]
+fn stand_in_agy() {
+    let Ok(setup) = std::env::var("AGY") else {
+        return;
+    };
+    let mut agy = FakeAgy::default();
+    match setup.split_once('=') {
+        Some(("draft", text)) => agy.key(text.as_bytes()),
+        _ if setup == "question" => agy.asks = Some("permission"),
+        _ => assert_eq!(setup, ""),
+    }
+    let mut bytes = [0; 65536];
+    loop {
+        // SAFETY: the call fills a plain struct that is ours.
+        let columns = unsafe {
+            let mut size: libc::winsize = std::mem::zeroed();
+            libc::ioctl(0, libc::TIOCGWINSZ, &mut size);
+            size.ws_col
+        };
+        agy.columns = usize::from(columns);
+        let mut out = std::io::stdout();
+        let _ = out.write_all(agy.screen().as_bytes());
+        let _ = out.flush();
+        match std::io::stdin().read(&mut bytes) {
+            Ok(n @ 1..) => agy.key(&bytes[..n]),
+            _ => return,
+        }
+    }
+}
+
+fn agy(setup: &str) -> SpawnOptions {
+    let me = std::env::current_exe().expect("this test");
+    sh(&format!(
+        "stty raw -echo; exec '{}' --exact stand_in_agy --ignored --nocapture",
+        me.display()
+    ))
+    .env("AGY", setup)
+}
+
+#[test]
+fn agy_gets_a_message_once_and_a_draft_or_a_question_is_left_alone() {
+    empty_home();
+    let mut app = App::with("agy", Clipboard::memory(), |client| {
+        let tabs = [sh(ECHO), agy(""), agy("draft=mine"), agy("question")];
+        for options in tabs {
+            let tab = SpawnSessionRequest::from_options("w".into(), options, false);
+            client.spawn_session(tab).expect("spawn");
+        }
+    });
+    for id in 1..=3 {
+        until(&app, id, "agy", |text| text.contains("Antigravity CLI"));
+    }
+
+    let sent = send(&mut app, 1, "one\ntwo").expect("sent");
+    assert_eq!(sent["sent"], true, "{sent}");
+    let asked = ask(
+        &app,
+        "msg.send",
+        json!({"to": "1", "message": "hello\nthere"}),
+    );
+    let sent = answer(&mut app, &asked).expect("an answer");
+    assert_eq!(sent["deliveries"][0]["status"], "delivered", "{sent}");
+    let text = screen(&app, 1);
+    assert!(text.contains("SENT<one|two>"), "{text}");
+    assert!(text.contains("hello|there>"), "{text}");
+    assert_eq!(text.matches("SENT<").count(), 2, "{text}");
+
+    let error = send(&mut app, 2, "the message").expect_err("a draft");
+    assert!(error.contains("has a draft"), "{error}");
+    assert!(screen(&app, 2).contains("> mine"), "{}", screen(&app, 2));
+
+    let error = send(&mut app, 3, "the message").expect_err("a question");
+    assert!(error.contains("waits for an answer"), "{error}");
+    let text = screen(&app, 3);
+    assert!(text.contains("Run this command?"), "{text}");
+    assert!(!text.contains("the message"), "{text}");
 }
