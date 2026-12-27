@@ -182,6 +182,35 @@ A limit: which process an id was read from is known only to the window that read
 it. After a restart of the window, another `agy` without a conversation that was
 started meanwhile leaves the old id until it has one.
 
+**The resume** ([#412](https://github.com/chrischeng-c4/rusterm/issues/412)). A
+tab whose new shell waits for a conversation types
+`agy --no-server --conversation <id>` into it, by the rules of the resume of
+Claude Code: when the tab is first shown, at the start of the window when it is
+pinned, and when a closed tab is reopened; only while the user has typed nothing
+there. It does so only when:
+
+- `agy` has the conversation (`conversations/<id>.db`). Else the tab says that it
+  no longer has it, and stays a shell.
+- No process holds `presence/<id>.lock`. A lock that is left behind is held by
+  nothing. When a process holds it, or that cannot be told, the tab says so.
+- No other tab has the conversation, or was just given it.
+
+The notices are those of the [approved design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-agy-notices).
+"Resume" of the notice that could not check types the command all the same: the
+user has read that it could not be told. When both Claude Code and `agy` were in
+a tab, the one whose conversation was written last is resumed and the other waits
+in the tab; Claude Code comes first when the times cannot be read. After the
+command is typed the id is kept until `agy` is seen with its lock, also when it
+ends before, and nothing is typed again.
+
+Two tabs in which one `agy` conversation runs say so, as for Claude Code
+([restart-window.md](restart-window.md#a-conversation-in-two-tabs-291)).
+
+Limits: a window that ends between the new shell of a tab and the command types
+nothing into that shell later, and the id stays. When the conversation of `agy`
+was used last and cannot be resumed, the conversation of Claude Code is not
+resumed in its place.
+
 **Rusterm itself will refuse to open one conversation twice**, because `agy` does
 not.
 

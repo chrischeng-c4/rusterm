@@ -112,6 +112,10 @@ pub(crate) struct Starts {
 impl Session {
     /// Whether the tab has a conversation, or waits for one.
     pub(crate) fn has_conversation(&self) -> bool {
+        self.waiting_agy().is_some() || self.has_claude_conversation()
+    }
+
+    pub(crate) fn has_claude_conversation(&self) -> bool {
         [&self.claude_session_id, &self.waiting_claude_session_id]
             .into_iter()
             .flatten()

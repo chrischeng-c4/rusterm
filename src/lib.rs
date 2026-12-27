@@ -15,6 +15,7 @@ use crate::strip::StripController;
 #[cfg(test)]
 extern crate self as rusterm;
 
+mod agy_resume;
 mod agy_scan;
 #[cfg(test)]
 mod agy_tab_tests;
@@ -580,6 +581,11 @@ impl Session {
         if exit.is_some() {
             return;
         }
+        // The `agy` that Rusterm started is there: its end, or a lock that
+        // does not come, forgets nothing.
+        if matches!(look, agy_scan::Look::Conversation(_) | agy_scan::Look::Gone) {
+            self.agy_started = false;
+        }
         let held = self.other_agent.as_ref();
         let ours = held.is_none_or(|held| held.kind == other_agent::AGY);
         let app = report.and_then(|report| report.app.as_deref());
@@ -594,6 +600,7 @@ impl Session {
             // tab came back with.
             agy_scan::Look::Running
                 if ours
+                    && !self.agy_started
                     && Program::from_app(app) == Program::Agy
                     && held.is_some_and(|held| held.waits) =>
             {
@@ -832,6 +839,9 @@ pub struct Session {
     pub further_waiting_session_ids: Vec<String>,
     /// The conversation of another agent than Claude Code (#412).
     pub other_agent: Option<other_agent::AgentSession>,
+    /// Rusterm has typed the line that resumes `agy`, and it was not seen with
+    /// the conversation yet.
+    agy_started: bool,
     /// The tab's own conversation was not resumed, and not seen since, while
     /// it waits for another one too. For this run.
     own_waits: bool,
@@ -902,6 +912,7 @@ impl Session {
             waiting_claude_session_id: None,
             further_waiting_session_ids: Vec::new(),
             other_agent: None,
+            agy_started: false,
             own_waits: false,
             taken_up_early: None,
             counted_resume: None,
@@ -5230,11 +5241,13 @@ pub(crate) fn restore_closed_tab(
             let held_id = [&s.claude_session_id, &s.waiting_claude_session_id]
                 .iter()
                 .any(|id| id.is_some());
-            if held_id {
+            if held_id || s.waiting_agy().is_some() {
                 // Kept while it is asked about, off this thread.
-                s.program = Program::Claude;
-                s.resume_pending = true;
-                s.restored_status_pending = true;
+                if held_id {
+                    s.program = Program::Claude;
+                    s.resume_pending = true;
+                    s.restored_status_pending = true;
+                }
                 if let Some((id, live)) = s
                     .live
                     .and_then(|id| sessions.live(id).map(|live| (id, live)))

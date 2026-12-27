@@ -42,6 +42,8 @@ pub(crate) enum State {
     Unknown { end: Option<String> },
     /// Nothing has it: it can be resumed.
     Free,
+    /// The agent no longer has it.
+    Missing,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +69,8 @@ pub(crate) struct Notice {
     /// The other conversation that the tab had when the notice came. The
     /// notice goes when that one runs in the tab.
     pub own: Option<String>,
+    /// A conversation of `agy`, and not of Claude Code.
+    pub agy: bool,
 }
 
 impl Notice {
@@ -82,14 +86,28 @@ impl Notice {
             left: false,
             end: None,
             own: None,
+            agy: false,
         }
     }
 
     pub(crate) fn title(&self) -> &'static str {
+        if self.agy {
+            return match self.state {
+                State::Job { .. } | State::Elsewhere => {
+                    "This tab’s agy conversation is still open somewhere else"
+                }
+                State::Unknown { .. } | State::Missing => {
+                    "This tab’s agy conversation was not resumed"
+                }
+                State::Free => "This tab’s agy conversation can be resumed",
+            };
+        }
         match self.state {
             State::Job { .. } => "This tab’s Claude conversation still runs in the background",
             State::Elsewhere => "This tab’s Claude conversation is still open somewhere else",
-            State::Unknown { .. } => "This tab’s Claude conversation was not resumed",
+            State::Unknown { .. } | State::Missing => {
+                "This tab’s Claude conversation was not resumed"
+            }
             State::Free => "This tab’s Claude conversation can be resumed",
         }
     }
@@ -98,6 +116,10 @@ impl Notice {
     pub(crate) fn text(&self, off: Option<&str>) -> String {
         let command = self.command.as_deref();
         let mut text = match self.state {
+            State::Unknown { .. } if self.agy => {
+                format!("{APP} could not check whether it is open somewhere else.")
+            }
+            State::Missing => "agy no longer has it. To begin a new one, run: agy".to_owned(),
             State::Job { .. } => {
                 let run = command.map(|line| format!(" To open it here, run: {line}"));
                 format!(
@@ -116,6 +138,7 @@ impl Notice {
                     run.unwrap_or_default()
                 )
             }
+            State::Free if self.agy => "It is no longer open anywhere else.".to_owned(),
             State::Free => "It no longer runs anywhere else.".to_owned(),
         };
         if let Some(off) = off.filter(|_| self.state == State::Free) {
@@ -162,7 +185,7 @@ fn command(state: &State, binding: &Binding, home: Option<&Path>) -> Option<Stri
             let own = home.map(|home| binding.config(home));
             (resume_line(end.as_deref()?)?, own)
         }
-        State::Elsewhere | State::Free => return None,
+        State::Elsewhere | State::Free | State::Missing => return None,
     };
     if binding.profile_id == DEFAULT {
         return Some(line);
@@ -387,6 +410,10 @@ impl Rusterm {
         let notice = self.notices.get(tab_id)?;
         let (_, tab) = self.tab(tab_id)?;
         let id = Some(notice.id.as_str());
+        if notice.agy {
+            let keeps = tab.waiting_agy() == id && !tab.agy_started;
+            return keeps.then_some(notice);
+        }
         let keeps = if tab.claude_session_id.as_deref() == id {
             // Else the conversation runs in the tab.
             tab.resume_pending
@@ -401,11 +428,12 @@ impl Rusterm {
     /// The conversation that the tab `tab_id` did not resume, and why, as long
     /// as the tab keeps it.
     pub(crate) fn not_resumed(&self, tab_id: &str) -> Option<(&str, Why)> {
-        let notice = self.notice(tab_id).filter(|notice| !notice.listed)?;
+        let notice = self.notice(tab_id);
+        let notice = notice.filter(|notice| !notice.listed && !notice.agy)?;
         let why = match notice.state {
             State::Job { .. } | State::Elsewhere => Why::Held,
             State::Unknown { .. } => Why::Unknown,
-            State::Free => return None,
+            State::Free | State::Missing => return None,
         };
         Some((&notice.id, why))
     }
@@ -480,12 +508,16 @@ impl Rusterm {
         let Some(notice) = self.notice(tab_id).filter(|notice| !notice.checking) else {
             return false;
         };
-        let id = notice.id.clone();
+        let (id, agy) = (notice.id.clone(), notice.agy);
         if let Some(notice) = self.notices.get_mut(tab_id) {
             notice.checking = true;
         }
         if kind == Kind::Resume {
             self.await_pressed(tab_id, sessions);
+        }
+        if agy {
+            self.press_agy(kind, tab_id, id, sessions);
+            return true;
         }
         self.ask(kind, tab_id, &id, sessions);
         true
@@ -574,6 +606,95 @@ impl Rusterm {
         }
     }
 
+    /// The same for a conversation of `agy`. "Resume" types also when it
+    /// cannot be told whether something has it: the notice says so.
+    fn press_agy(&mut self, kind: Kind, tab_id: &str, id: String, sessions: &Sessions) {
+        let live = self.tab(tab_id).and_then(|(_, tab)| tab.live);
+        let transport = live.and_then(|id| Some(sessions.live(id)?.transport().clone()));
+        let other = crate::agy_resume::holder(self, tab_id, &id).is_some();
+        let (home, typed) = (Places::current().home, self.typed.clone());
+        let tab_id = tab_id.to_owned();
+        self.off_this_thread(move || {
+            if let Some(transport) = &transport {
+                let _ = transport.sync_state();
+            }
+            let seq = transport.as_ref().map_or(0, |t| t.user_input_seq());
+            let state = match other {
+                true => State::Elsewhere,
+                false => crate::agy_resume::check(home.as_deref(), &id),
+            };
+            let types =
+                kind == Kind::Resume && matches!(state, State::Free | State::Unknown { .. });
+            let outcome = match (types, transport) {
+                (true, Some(transport)) => Outcome::Ready(Line {
+                    end: crate::agy_resume::key(&id),
+                    line: crate::agy_resume::line(&id),
+                    typed,
+                    transport,
+                    seq,
+                }),
+                (true, None) => Outcome::NotTyped,
+                (false, _) if state == State::Free => Outcome::Free,
+                (false, _) => Outcome::Refused(state),
+            };
+            Told {
+                kind,
+                tab_id,
+                id,
+                live,
+                outcome,
+            }
+        });
+    }
+
+    /// The answer to a press on the notice of `agy`.
+    fn agy_is_told(&mut self, told: Told) {
+        let Told {
+            kind,
+            tab_id,
+            id,
+            live,
+            outcome,
+        } = told;
+        let Some(notice) = self.notices.get(&tab_id) else {
+            return;
+        };
+        let (dismissed, before) = (notice.dismissed, notice.state.clone());
+        let state = match outcome {
+            Outcome::Refused(state) => state,
+            Outcome::Free => State::Free,
+            Outcome::Ready(line) => {
+                if let Some(notice) = self.notices.get_mut(&tab_id) {
+                    notice.checking = true;
+                }
+                self.off_this_thread(move || Told {
+                    kind,
+                    outcome: line.type_for(&tab_id),
+                    tab_id,
+                    id,
+                    live,
+                });
+                return;
+            }
+            Outcome::Typed(_) => {
+                self.notices.remove(&tab_id);
+                let all = self.profiles.iter_mut().flat_map(|p| &mut p.workspaces);
+                let mut tabs = all.flat_map(|w| &mut w.sessions);
+                if let Some(tab) = tabs.find(|tab| tab.tab_id == tab_id) {
+                    tab.typed_agy();
+                }
+                return;
+            }
+            Outcome::NotTyped => return,
+        };
+        let same = kind == Kind::Check && before == state && state != State::Free;
+        self.note_agy(&tab_id, &id, state);
+        if let Some(notice) = self.notices.get_mut(&tab_id) {
+            notice.dismissed = dismissed;
+            notice.checked = same.then(clock);
+        }
+    }
+
     fn ask(&mut self, kind: Kind, tab_id: &str, id: &str, sessions: &Sessions) {
         if let Some(click) = self.click(tab_id, id) {
             self.run(kind, click, sessions);
@@ -647,6 +768,20 @@ impl Rusterm {
             if dropped {
                 self.press_failed(&tab_id);
             }
+            return;
+        }
+        if self
+            .notices
+            .get(&tab_id)
+            .is_some_and(|n| n.agy && n.id == id)
+        {
+            self.agy_is_told(Told {
+                kind,
+                tab_id,
+                id,
+                live,
+                outcome,
+            });
             return;
         }
         // Its own conversation came up while this one was watched.
@@ -785,7 +920,8 @@ fn bar_naming(
 ) -> V {
     let theme = crate::dialog::theme();
     let colors = &theme.colors;
-    let (severity, symbol, ink, action) = if matches!(notice.state, State::Unknown { .. }) {
+    let unsure = matches!(notice.state, State::Unknown { .. });
+    let (severity, symbol, ink, action) = if unsure && !notice.agy {
         let ink = colors.on_tertiary_container;
         (BannerSeverity::Warning, MaterialSymbol::Warning, ink, ink)
     } else {
@@ -805,7 +941,18 @@ fn bar_naming(
         let press = Some(on(Button::Copy));
         buttons.push(button("resume-copy", "Copy command", action, press));
     }
-    buttons.push(match (notice.checking, &notice.state) {
+    // Of `agy` there is no command to copy: "Resume" runs it.
+    if notice.agy && unsure && !notice.checking {
+        let press = off.is_none().then(|| on(Button::Resume));
+        buttons.push(button(
+            "resume-check",
+            "Check again",
+            action,
+            Some(on(Button::Check)),
+        ));
+        buttons.push(button("resume-now", "Resume", action, press));
+    }
+    let check = match (notice.checking, &notice.state) {
         (true, _) => button("resume-check", "Checking…", action, None),
         (false, State::Free) => {
             let press = off.is_none().then(|| on(Button::Resume));
@@ -815,7 +962,11 @@ fn bar_naming(
             let press = Some(on(Button::Check));
             button("resume-check", "Check again", action, press)
         }
-    });
+    };
+    let alone = notice.agy && !notice.checking && (unsure || notice.state == State::Missing);
+    if !alone {
+        buttons.push(check);
+    }
     buttons.push(
         icon_button_colored(
             "resume-notice-dismiss",
@@ -839,7 +990,14 @@ fn bar_naming(
     };
     let words = View::new(
         Node::new(Role::Status, text.as_str())
-            .text_spans(spans(&text, notice.command.as_deref()))
+            .text_spans(match notice.state {
+                // The program to run is the last word.
+                State::Missing => vec![
+                    TextSpan::new(text.trim_end_matches("agy")),
+                    TextSpan::new("agy").monospace(),
+                ],
+                _ => spans(&text, notice.command.as_deref()),
+            })
             .styled(type_style(14., ink, UI_FONT_FAMILY)),
     );
     frame(

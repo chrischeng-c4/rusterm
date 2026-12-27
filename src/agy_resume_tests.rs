@@ -108,7 +108,12 @@ fn a_reopened_agy_tab_is_resumed() {
         closed_at: Instant::now(),
     });
     let (_harness, state, sessions) = open(shown, Some(bin));
-    crate::reopen_closed_tab_now(state, &Some(sessions)).unwrap();
+    crate::reopen_closed_tab_now(state, &Some(sessions.clone())).unwrap();
+    // Without a window, what waits for its check is asked about here.
+    state.1.update(|h| {
+        let pending = std::mem::take(&mut h.pending_resume);
+        h.resume_confirmed(crate::resume_once::look(pending), &sessions);
+    });
     assert_eq!(started(&log, 1), [line(A)]);
 }
 
@@ -221,4 +226,185 @@ fn a_typed_command_without_a_lock_forgets_nothing() {
     let tab = &mut shown.workspaces[0].sessions[0];
     tab.see_agent(None, None, &crate::agy_scan::Look::Gone);
     assert_eq!(kept(tab), Some(A));
+}
+
+fn notice_of(shown: &Rusterm, at: usize) -> &crate::resume_notice::Notice {
+    let tab = &shown.workspaces[0].sessions[at];
+    shown.notice(&tab.tab_id).expect("a notice")
+}
+
+#[test]
+fn the_notices_have_the_approved_words() {
+    let binding = Default::default();
+    let notice = |state| {
+        let mut notice = crate::resume_notice::Notice::new(A, state, &binding, None);
+        notice.agy = true;
+        (notice.title(), notice.text(None))
+    };
+    assert_eq!(
+        notice(State::Elsewhere),
+        (
+            "This tab’s agy conversation is still open somewhere else",
+            "It was not opened a second time. Close it there, then check again.".to_owned()
+        )
+    );
+    assert_eq!(
+        notice(State::Free),
+        (
+            "This tab’s agy conversation can be resumed",
+            "It is no longer open anywhere else.".to_owned()
+        )
+    );
+    assert_eq!(
+        notice(State::Missing),
+        (
+            "This tab’s agy conversation was not resumed",
+            "agy no longer has it. To begin a new one, run: agy".to_owned()
+        )
+    );
+    assert_eq!(
+        notice(State::Unknown { end: None }),
+        (
+            "This tab’s agy conversation was not resumed",
+            "Rusterm could not check whether it is open somewhere else.".to_owned()
+        )
+    );
+}
+
+#[test]
+fn a_tab_that_does_not_get_it_names_the_tab_that_has_it() {
+    let home = Home::new();
+    said(&home, A, 120);
+    let mut first = agy_tab(A);
+    first.session_name = Some("api-gateway".to_owned());
+    let (shown, log, _window) = launch(&home, vec![first, agy_tab(A)]);
+    assert_eq!(started(&log, 1), [line(A)]);
+    let second = &shown.workspaces[0].sessions[1].tab_id;
+    let says = crate::agy_resume::says(&shown, second, notice_of(&shown, 1)).unwrap();
+    assert_eq!(
+        says.title,
+        "This tab’s agy conversation is open in another tab"
+    );
+    assert_eq!(
+        says.text,
+        "It was not opened a second time. Tab “api-gateway” has it."
+    );
+}
+
+#[test]
+fn check_again_and_resume_of_the_notice_type_the_line_of_agy() {
+    let home = Home::new();
+    said(&home, A, 120);
+    let presence = data(&home).join("presence");
+    fs::create_dir_all(&presence).unwrap();
+    let held = fs::File::create(presence.join(format!("{A}.lock"))).unwrap();
+    let (bin, log) = fakes(&home);
+    // A shell at a marked prompt that notes what is typed.
+    let prompt = format!(
+        "stty raw -echo\nprintf '\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'\n\
+         exec cat >> {}\n",
+        log.display()
+    );
+    fs::write(bin.join("prompt.sh"), prompt).unwrap();
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), Some(bin));
+    let mut shown = rusterm(vec![agy_tab(A)]);
+    shown.resume_every_tab(&sessions);
+    assert_eq!(notice_of(&shown, 0).state, State::Elsewhere);
+    let id = shown.workspaces[0].sessions[0].tab_id.clone();
+    drop(held);
+    shown.check_again(&id, &sessions);
+    assert_eq!(notice_of(&shown, 0).state, State::Free);
+    assert!(started(&log, 0).is_empty());
+    let live = shown.workspaces[0].sessions[0].live.unwrap();
+    let live = sessions.live(live).unwrap();
+    let until = Instant::now() + Duration::from_secs(60);
+    while live.transport().prompt() != crate::terminal::Prompt::Ready {
+        assert!(Instant::now() < until, "no prompt");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    shown.resume_again(&id, &sessions);
+    let typed = || fs::read_to_string(&log).unwrap_or_default();
+    while !typed().contains(&format!("{}\r", line(A))) {
+        assert!(Instant::now() < until, "{:?}", typed());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(shown.notice(&id).is_none());
+}
+
+#[test]
+fn the_agy_that_was_typed_keeps_the_id_until_its_lock_is_there() {
+    use crate::agy_scan::Look;
+    let report = crate::terminal::ProgramStatus {
+        state: crate::terminal::State::Idle,
+        app: Some("antigravity".to_owned()),
+        kind: None,
+        title: None,
+        message: None,
+        progress: None,
+        subtasks: 0,
+    };
+    let home = Home::new();
+    said(&home, A, 120);
+    let (mut shown, log, _window) = launch(&home, vec![agy_tab(A)]);
+    assert_eq!(started(&log, 1), [line(A)]);
+    let tab = &mut shown.workspaces[0].sessions[0];
+    assert!(tab.runs_agy());
+    // It reports, and has no lock yet.
+    tab.see_agent(None, Some(&report), &Look::Running);
+    assert_eq!(kept(tab), Some(A));
+    tab.see_agent(None, Some(&report), &Look::Gone);
+    assert_eq!(kept(tab), Some(A));
+    // One that the person starts after it takes nothing over.
+    tab.see_agent(None, Some(&report), &Look::Running);
+    assert_eq!(kept(tab), None);
+}
+
+#[test]
+fn a_text_for_an_agy_tab_goes_once_its_agy_reports() {
+    let home = Home::new();
+    said(&home, A, 120);
+    let (bin, log) = fakes(&home);
+    let script = format!(
+        "#!/bin/sh\nprintf '\\033]7501;app=antigravity:state=idle\\007'\n\
+         echo agy \"$@\" >> {}\nsleep 30\n",
+        log.display()
+    );
+    fs::write(bin.join("agy"), script).unwrap();
+    let (_harness, state, sessions) = open(rusterm(vec![agy_tab(A)]), Some(bin));
+    state.1.update(|h| h.resume_every_tab(&sessions));
+    assert_eq!(started(&log, 1), [line(A)]);
+    let live = state.0.with(|h| h.workspaces[0].sessions[0].live).unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    while !state.0.with(|h| h.texts_are_due(&sessions)) {
+        assert!(Instant::now() < until, "the text waits on");
+        sessions.sync_claude(live);
+        crate::apply_claude(state, &sessions, live);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn two_tabs_in_which_one_agy_conversation_runs_say_so() {
+    let running = |name: &str, id: &str| {
+        let mut tab = agy_tab(id);
+        tab.session_name = Some(name.to_owned());
+        tab.program = crate::Program::Agy;
+        tab.live = Some(1);
+        tab
+    };
+    let two = rusterm(vec![running("one", A), running("two", A)]);
+    let id = |at: usize| two.workspaces[0].sessions[at].tab_id.clone();
+    let says = crate::two_tabs::says(&two, &id(0)).expect("a notice");
+    assert_eq!(
+        says.title,
+        "This tab’s agy conversation is also open in another tab"
+    );
+    assert_eq!(
+        says.text,
+        "Tab “two” has it too. What you write in one does not appear in the other."
+    );
+    assert_eq!(says.go, id(1));
+    let apart = rusterm(vec![running("one", A), running("two", B)]);
+    let first = apart.workspaces[0].sessions[0].tab_id.clone();
+    assert!(crate::two_tabs::says(&apart, &first).is_none());
 }
