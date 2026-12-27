@@ -280,7 +280,7 @@ The protocol version stays 2. A name that `rustermd` does not know means nothing
 ```json
 {"kind":"runs",
  "snapshot":{"size":{"columns":6,"rows":1},"cells":[],"cursor":null,…},
- "cells":{"text":"ab終","runs":[[2,2,0,0],[1,0,0,8],[2,0,0,256]]}}
+ "cells":{"text":"ab終  ","runs":[[2,2,0,0],[1,0,0,8],[2,0,0,0]]}}
 ```
 
 - `snapshot` is the screen as in today's form, with `cells` empty and without `above` and `below`. A field that the screen gets later comes along by itself.
@@ -290,12 +290,12 @@ The protocol version stays 2. A name that `rustermd` does not know means nothing
   - The style is the bits of the flags of a cell (0 to 255), plus `256` for a run of blanks, which are not in `text`, or `512` for wide characters that stand alone.
   - A run whose style has `WIDE` (8) and neither of the two counts **characters**, and each stands for two cells: the character, and a second cell `'\0'` with the same colours and the flags without `WIDE`. That is what the terminal makes, so Chinese text is one run.
 - `marks` is `[[place, text]]` for the cells that have combining marks or variation selectors; the place is the number of the cell from 0. It is left out when there are none.
-- Blanks at the end of a row are not special: 16 blanks or more of one style are a run of their own, fewer are in the text.
+- Blanks at the end of a row are not special. `rustermd` writes 16 blanks or more of one style as a run of their own (style `256`, nothing in the text), and fewer in the text, as the two in the example. The window reads a run of blanks of any length from 1.
 
 **Reading it.** An answer whose line begins `{"kind":"runs"` is read straight into its type, any other as before, so an old `rustermd` costs no second reading. The cells are made again and the screen goes through the same check as today (`Snapshot::checked`). With runs a very short line can name a very large screen, so the sizes are checked **before a cell is made**:
 
 - `columns` and `rows` are 1 to 1000, the most that the terminal makes;
-- the runs of the screen give exactly `columns * rows` cells;
+- the runs of the screen give exactly `columns * rows` cells. They are added up with checked arithmetic and the adding stops at the first run that goes over, so no count can overflow the sum;
 - `above` and `below` are whole rows, at most 128 each (the terminal sends at most 65).
 
 A line that breaks one of these, has too few or too many characters for its runs, a colour or a style that does not exist, a run of no cells, or a mark outside its cells is an error of that question, never another screen: the tab keeps its last one.
