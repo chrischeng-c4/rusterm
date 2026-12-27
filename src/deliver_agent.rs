@@ -30,6 +30,8 @@ pub(crate) struct Agent {
     /// Whether the box holds this pasted text and nothing else, also when the
     /// agent shows a mark for a long paste.
     pub(crate) holds: fn(&Snapshot, &str) -> bool,
+    /// Why a message cannot be typed as it is.
+    pub(crate) refuses: fn(&str) -> Option<Why>,
     /// What is pasted for a message.
     pub(crate) pasted: fn(&str) -> String,
     /// What else on the screen stops the Enter.
@@ -66,6 +68,16 @@ pub(crate) fn in_front(agents: &'static [Agent], shell: Option<u32>) -> Option<&
             names.any(|member| self::name(member).is_some_and(|name| is(agent, &name)))
         };
         agents.iter().find(below)
+    })
+}
+
+/// Whether the one of [`in_front`] is known only as a program below a wrapper.
+pub(crate) fn wrapped(agents: &'static [Agent], shell: Option<u32>) -> bool {
+    let front = shell.and_then(process).map(|shell| shell.e_tpgid);
+    let leader = front.and_then(name);
+    in_front(agents, shell).is_some_and(|agent| {
+        let named = |leader: &Vec<u8>| agent.names.contains(&leader.as_slice());
+        !leader.as_ref().is_some_and(named)
     })
 }
 
@@ -138,6 +150,9 @@ pub(super) fn attempt(
     remember(message, first);
     if text.trim().is_empty() {
         return Ok(Err(Why::NoText));
+    }
+    if let Some(why) = (agent.refuses)(text) {
+        return Ok(Err(why));
     }
     if first.screen.scroll_offset > 0 {
         tab.to_bottom();

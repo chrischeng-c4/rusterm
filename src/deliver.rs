@@ -291,8 +291,14 @@ impl Why {
                 "a menu is open at the input box, so Enter was not pressed; \
                  the message can still be in the input box"
             }
-            Self::UnknownJob => "",
-            Self::CommandLines => "",
+            Self::UnknownJob => {
+                "this rustermd cannot tell whether the report belongs to the running codex, \
+                 so nothing was typed; type anything in the tab once"
+            }
+            Self::CommandLines => {
+                "a message that starts with / is a command of codex, and its other lines \
+                 would be lost, so nothing was typed"
+            }
             Self::NotReported(Program::Codex) => {
                 "codex has not reported its state yet, so nothing was typed"
             }
@@ -630,14 +636,26 @@ fn attempt(
     if let Some(front) = front {
         // An earlier run can have left its report: of its reports, only a
         // result stays when it ends. An older `rustermd` does not say which job
-        // sent one, so no result of it counts.
+        // sent one.
         let job = tab.front_job();
-        let other = now.status.as_ref().is_some_and(|status| match status.job {
-            Some(of) => job.is_some_and(|job| job != of),
-            None => status.state.is_a_result(),
+        let status = now.status.as_ref();
+        // A `node` that reports itself is not the agent below it, such as
+        // Claude Code with a `codex mcp-server`.
+        let itself = status.is_some_and(|status| match status.job {
+            Some(of) => job == Some(of) && !front.reports(&now),
+            None => status.app.as_deref() == Some("claude-code"),
         });
-        if !front.reports(&now) || other {
-            return Ok(Err(Why::NotReported(front.program)));
+        if !(itself && tab.wrapped()) {
+            let other = status.and_then(|status| status.job);
+            if !front.reports(&now) || other.is_some_and(|of| job.is_some_and(|job| job != of)) {
+                return Ok(Err(Why::NotReported(front.program)));
+            }
+            // A worker that has just finished is the most common receiver, so
+            // for `agy` such a result counts, as before.
+            let result = status.is_some_and(|s| s.job.is_none() && s.state.is_a_result());
+            if result && front.program == Program::Codex {
+                return Ok(Err(Why::UnknownJob));
+            }
         }
     }
     if now
@@ -1227,6 +1245,9 @@ impl Tab for Direct<'_> {
     fn in_front(&mut self) -> Option<&'static Agent> {
         agent::in_front(self.agents(), self.to.pid())
     }
+    fn wrapped(&mut self) -> bool {
+        agent::wrapped(self.agents(), self.to.pid())
+    }
     fn front_job(&mut self) -> Option<u32> {
         agent::front_job(self.to.pid())
     }
@@ -1298,6 +1319,9 @@ impl Tab for Watched<'_> {
 
     fn in_front(&mut self) -> Option<&'static Agent> {
         agent::in_front(self.agents(), self.to.pid())
+    }
+    fn wrapped(&mut self) -> bool {
+        agent::wrapped(self.agents(), self.to.pid())
     }
     fn front_job(&mut self) -> Option<u32> {
         agent::front_job(self.to.pid())

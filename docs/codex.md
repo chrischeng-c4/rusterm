@@ -120,7 +120,8 @@ model.
   message that starts with `!` is meant to run as a command
   ([message-and-draft.md](message-and-draft.md)).
 - **A command with `/` stays a command**, as in Claude Code: `tab send /status`
-  runs it. Only `!` is made into text.
+  runs it. Only `!` is made into text. Such a text with more lines is not typed,
+  because `codex` would run the first line and drop the others.
 - **A blank at the end**, for the menus of `@` and `$`. Before Enter no menu may
   be open.
 - **Not before the first report of this run.** The screen shows a box before

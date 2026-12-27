@@ -168,10 +168,24 @@ a report, hands the message over.
 A `done` or `error` stays in the tab when its program has ended. So an `agy` or
 `codex` that is started again must not count it: it can be asking to trust its
 folder. `rustermd` says which job sent a report, and it has to be the job in
-front. A `rustermd` of an earlier version does not say it. Then it cannot be
-told, and no `done` or `error` counts: a tab whose agent has finished its turn
-gets no text with Enter until `rustermd` was restarted. The other states count,
-because such a `rustermd` drops them when their job loses the terminal.
+front.
+
+A `rustermd` of an earlier version does not say it:
+
+- For `codex` it then cannot be told, and no `done` or `error` counts. The sender
+  hears that. Typing anything in the tab once ends it: a `done` or `error` that
+  the user has seen becomes `idle`.
+- For `agy` they count, as in 0.9.2: an `agy` that has just finished is the most
+  common receiver. So there an `agy` that was started again can be typed into
+  before its first report.
+
+The other states count, because such a `rustermd` drops them when their job
+loses the terminal.
+
+`codex` is also looked for below a `node` in front, as an install with npm
+starts it. That is not done when the `node` has itself reported another program,
+such as Claude Code with a `codex mcp-server` below it. With an older `rustermd`
+it is not done when the report names `claude-code`.
 
 **Claude Code does not use this way.** Its own puts a draft aside and gets it
 back (`Ctrl+S`, the stash), shows with a blank that the box takes input, waits
@@ -251,7 +265,7 @@ it sends. Enter is not pressed while such a menu is open. A message that ends
 with `\` needs nothing else.
 
 **Commands with `/`** work as when the user types them: `tab send /status` runs
-it. `msg send` puts the name of the sender first, so its text is never a command.
+it. `msg send` puts the name of the sender first, so its text is never a command. A text that starts with `/` and has more lines is not typed: `codex` would drop them.
 
 **The first report.** `codex` draws a box before it asks to trust a folder. So
 nothing is typed until the `codex` in front has reported in this run
@@ -288,7 +302,7 @@ it; that would need a design first.
 - A shell in whose tab the report of an `agy` stays, and that does not mark its
   prompt, gets no message: there is no box to read. `agy` takes its report back
   when it ends with `/exit`.
-- After an update of Rusterm, the `rustermd` that still runs can be of an earlier version. Then `agy` and `codex` get no message after a turn, until it was restarted.
+- After an update of Rusterm, the `rustermd` that still runs can be of an earlier version. Then `codex` gets no message after a turn, until something is typed in its tab.
 - A `codex` that never reports (`codex exec`, `codex login`, an older version) gets no text with Enter for as long as it runs. `tab send --no-enter` still types it.
 - Before its first report a `codex` is known by the name of the program in front, or of a program in the group of a `node` in front. Under another name the message is typed as into a shell. The install with npm was not tried.
 - A `tab send` to `codex` that names a command and gets an error from it (`/model and words`) is answered as sent: the box is empty, and nothing tells the two apart.

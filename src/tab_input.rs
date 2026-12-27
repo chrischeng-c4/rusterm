@@ -760,6 +760,9 @@ impl Tab for InTurn<'_> {
         // fails or is given up ends the message there.
         agent::in_front(self.agents(), self.course.shell)
     }
+    fn wrapped(&mut self) -> bool {
+        agent::wrapped(self.agents(), self.course.shell)
+    }
     fn front_job(&mut self) -> Option<u32> {
         agent::front_job(self.course.shell)
     }

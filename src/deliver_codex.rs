@@ -14,6 +14,7 @@ pub(crate) const CODEX: Agent = Agent {
     wrappers: &[b"node"],
     read,
     holds,
+    refuses,
     pasted,
     hindrance,
     // It draws its box before its first report.
@@ -30,6 +31,13 @@ fn hindrance(screen: &Snapshot) -> Option<Why> {
     } else {
         found.menu.then_some(Why::MenuBehind)
     }
+}
+
+/// A `/` at the start is a command, as when the user types it. `codex` drops the
+/// lines behind it.
+fn refuses(text: &str) -> Option<Why> {
+    let lines = text.starts_with('/') && text.trim_end().contains(['\n', '\r']);
+    lines.then_some(Why::CommandLines)
 }
 
 /// `codex` removes the blanks at both ends of what it sends. The one behind

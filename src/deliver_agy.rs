@@ -13,6 +13,7 @@ pub(crate) const AGY: Agent = Agent {
     wrappers: &[],
     read,
     holds,
+    refuses: |_| None,
     pasted,
     hindrance: |_| None,
 };
