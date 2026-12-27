@@ -203,6 +203,37 @@ fn a_picture_that_was_pasted_is_a_draft() {
     assert!(screen.contains("❯ [Image #1]"), "{screen}");
 }
 
+/// #379: the text is in the box, and the tab is closed before the Enter.
+#[test]
+fn a_tab_closed_before_the_enter_says_that_the_text_can_stand_there() {
+    let mut app = open("closed", &[""]);
+    show(&mut app, 1);
+    let writes = app.daemon.asked("write_user", Some(1));
+    // The gate: the paste waits, then the first look behind it.
+    app.daemon.hold(&["write_user"], Duration::from_secs(60));
+    let asked = ask(
+        &app,
+        "tab.send",
+        json!({"session_id": 1, "text": "the message"}),
+    );
+    let deadline = Instant::now() + PATIENCE;
+    while app.daemon.asked("write_user", Some(1)) == writes {
+        assert!(Instant::now() < deadline, "nothing is typed");
+        app.harness.take_wake(Duration::from_millis(5));
+    }
+    app.daemon.hold(&["snapshot"], Duration::from_secs(60));
+    app.daemon.let_through("write_user");
+    until(&app, 1, "the text", |s| s.contains("❯ the message"));
+    support::slow_app::command(&mut app.harness, "w", false);
+    let error = answer(&mut app, &asked).expect_err("not sent");
+    app.daemon.release();
+    assert!(error.contains("Enter was not pressed"), "{error}");
+    assert!(error.contains("still be in the input box"), "{error}");
+    let screen = screen(&app, 1);
+    assert!(screen.contains("❯ the message"), "{screen}");
+    assert!(!screen.contains("SENT<"), "{screen}");
+}
+
 /// What is typed meanwhile goes on with the draft.
 #[test]
 fn keys_of_the_user_stay_behind_the_message() {
