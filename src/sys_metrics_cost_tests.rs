@@ -5,6 +5,7 @@
 use std::process::{Child, Command, Stdio};
 
 use super::*;
+use crate::home::Alone;
 use crate::thread_cost;
 
 const TABS: usize = 33;
@@ -26,7 +27,7 @@ fn sleepers() -> Sleepers {
             .map(|_| {
                 Command::new("/bin/sleep")
                     .arg("300")
-                    .env_clear()
+                    .alone()
                     .stdin(Stdio::null())
                     .spawn()
                     .unwrap()

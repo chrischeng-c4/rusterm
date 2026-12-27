@@ -7,6 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::UNIX_EPOCH;
 
 use super::*;
+use crate::home::Alone;
 use crate::thread_cost;
 
 /// The tabs of the window in the issue.
@@ -47,7 +48,7 @@ fn world(label: &str) -> World {
             .map(|_| {
                 Command::new("/bin/sleep")
                     .arg("300")
-                    .env_clear()
+                    .alone()
                     .stdin(Stdio::null())
                     .spawn()
                     .unwrap()
