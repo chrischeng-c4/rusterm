@@ -1575,6 +1575,11 @@ impl Sessions {
         }
     }
 
+    /// A copy whose text another thread brings, and where it goes.
+    pub(crate) fn copy_on_its_way(&self) -> (crate::copies::Copying, Clipboard) {
+        (self.copies.start(), self.clipboard.clone())
+    }
+
     #[cfg(test)]
     pub(crate) fn copied(&self) -> Option<String> {
         self.clipboard.get_text().ok().flatten()

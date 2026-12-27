@@ -218,11 +218,19 @@ pub(crate) struct SavedTab {
     /// A conversation that was not resumed. A file without it loads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_claude_session_id: Option<String>,
+    /// More conversations that wait, the newest first (#289). A file without
+    /// them loads, and an older version leaves them out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub further_waiting_session_ids: Vec<String>,
     /// `--resume` was asked for the conversation and no Claude has been seen
     /// since: a window that attaches meanwhile must not take its absence for an
     /// end of the conversation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resume_pending: bool,
+    /// Its own conversation was not resumed while another one waits too, and
+    /// the tab did not see it since (#289).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_waits: bool,
     /// Optional Claude Code / user session name (e.g. from `/rename`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
@@ -554,7 +562,9 @@ mod tests {
                         pinned: false,
                         claude_session_id: None,
                         waiting_claude_session_id: None,
+                        further_waiting_session_ids: Vec::new(),
                         resume_pending: false,
+                        own_waits: false,
                         session_name: None,
                         former_name: None,
                         last_status: None,

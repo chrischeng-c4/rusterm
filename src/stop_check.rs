@@ -146,6 +146,7 @@ impl Rusterm {
             if session.live.is_none() {
                 let other = session.waiting_claude_session_id.replace(id.to_owned());
                 session.claude_session_id = other.filter(|other| other != id);
+                session.tidy_waiting();
                 continue;
             }
             let own = match session.live {

@@ -1110,6 +1110,45 @@ mod tests {
         assert_eq!(look(&mut all, SHELL, &[]), [0; 0]);
     }
 
+    /// A result of a job that has ended costs nothing while another job runs:
+    /// each look asks only whether that job is there.
+    #[test]
+    fn a_left_result_costs_one_call_while_another_job_is_in_front() {
+        struct Counted(Seen, RefCell<Vec<(&'static str, i32)>>);
+        impl Look for Counted {
+            fn group(&self) -> i32 {
+                self.1.borrow_mut().push(("group", 0));
+                self.0.group
+            }
+            fn there(&self, job: i32) -> bool {
+                self.1.borrow_mut().push(("there", job));
+                self.0.there(job)
+            }
+            fn members(&self, job: i32) -> Vec<Member> {
+                self.1.borrow_mut().push(("members", job));
+                self.0.members(job)
+            }
+            fn holds_terminal(&self, pid: i32) -> bool {
+                self.1.borrow_mut().push(("holds_terminal", pid));
+                self.0.holds_terminal(pid)
+            }
+        }
+        let mut all = job_reports("state=done:app=a", &[runs(7, 100)]);
+        shell_in_front(&mut all, &[]);
+        assert!(!all.follows_jobs());
+        for _ in 0..3 {
+            let processes = vec![runs(8, 200)];
+            let seen = Seen {
+                group: 8,
+                processes,
+            };
+            let counted = Counted(seen, Default::default());
+            assert_eq!(all.jobs(SHELL, &counted), Some(8));
+            assert_eq!(counted.1.into_inner(), [("group", 0), ("there", 8)]);
+        }
+        assert_eq!(shown(&all), Some((State::Done, Some("a".into()))));
+    }
+
     #[test]
     fn a_result_that_was_seen_stays_seen_when_it_comes_back() {
         let mut all = job_reports("state=done:app=a", &[runs(7, 100)]);
