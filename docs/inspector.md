@@ -493,6 +493,9 @@ Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exis
 | #245 | 3. No repository, no line | `a_folder_that_is_no_repository_any_more_loses_its_count`, `the_changes_line_counts_a_repository_and_is_absent_elsewhere` | unit, integration |
 | #245 | 4. A repository without a commit counts its new files | `a_repository_without_a_commit_counts_its_new_files`, `a_branch_that_cannot_be_read_is_not_a_repository_without_a_commit` | unit |
 | #245 | A kept count does not outlive its folder | `a_failed_count_shows_no_number_of_another_folder`, `a_folder_that_was_made_again_does_not_keep_the_old_count` | unit (worker) |
+| #449 | A renamed file is one file; new files count their lines for every name | `a_renamed_file_is_one_file`, `a_renamed_and_changed_file_is_one_file_with_its_own_lines`, `the_lines_of_a_new_file_count_for_every_name`, `a_tracked_file_with_an_unusual_name_counts_its_lines` | unit |
+| #449 | Three starts of git, and "no repository" is still certain | `a_count_starts_git_three_times`, `a_working_tree_that_is_elsewhere_is_no_repository`, `a_working_tree_that_the_configuration_names_is_counted`, `a_folder_without_a_working_tree_is_no_repository`, `a_step_that_finds_no_repository_inside_one_is_a_failure` | unit |
+| #449 | No count while nobody can see the line | `a_folder_is_counted_only_while_its_line_can_be_seen`, `nothing_is_counted_without_a_folder`, `nothing_is_counted_while_nobody_sees_the_window` | unit |
 
 ## 8. Out of scope
 

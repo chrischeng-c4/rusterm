@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ use crate::look::{
     PRIMARY, RUNNING, SECONDARY_CONTAINER, SURFACE, SURFACE_HIGH, WAITING, WARNING_CONTAINER,
 };
 use crate::process_page;
+use crate::seen::Seen;
 use crate::sessions::Tab;
 use crate::terminal::{BlockKind, ExitStatus};
 use crate::view::{
@@ -275,10 +277,20 @@ struct Counted {
     of: Option<(u64, u64)>,
 }
 
+/// What the worker of the changes is told.
+enum Ask {
+    /// The folder whose line can be seen, if one can.
+    Want(Option<PathBuf>),
+    /// Whether anybody can see the window.
+    Seen(bool),
+}
+
 /// Counts the changes of the folder that is asked for, on its own thread. It
-/// runs git only for that folder, and at most once in [`REFRESH`].
+/// runs git only for that folder, only while the window is seen, and at most
+/// once in [`REFRESH`].
 pub(crate) struct ChangesWorker {
-    ask: mpsc::Sender<Option<PathBuf>>,
+    /// Shared with [`Self::watch`] weakly, so that the thread ends with this.
+    ask: Arc<mpsc::Sender<Ask>>,
 }
 
 impl ChangesWorker {
@@ -294,27 +306,31 @@ impl ChangesWorker {
         count: impl Fn(&Path) -> Result<Option<Changes>, String> + Send + 'static,
         found: impl Fn(PathBuf, Option<Changes>) + Send + 'static,
     ) -> Self {
-        let (ask, asked) = mpsc::channel::<Option<PathBuf>>();
+        let (ask, asked) = mpsc::channel::<Ask>();
         let _ = thread::Builder::new()
             .name("inspector changes".to_owned())
             .spawn(move || {
                 let mut counted: HashMap<PathBuf, Counted> = HashMap::new();
                 let mut wanted: Option<PathBuf> = None;
+                let mut seen = true;
                 loop {
-                    let Some(folder) = &wanted else {
-                        match asked.recv() {
-                            Ok(next) => wanted = next,
-                            Err(_) => return,
+                    let next = match wanted.as_ref().filter(|_| seen) {
+                        None => asked.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                        Some(folder) => {
+                            asked.recv_timeout(counted.get(folder).map_or(Duration::ZERO, |last| {
+                                refresh.saturating_sub(last.at.elapsed())
+                            }))
                         }
-                        continue;
                     };
-                    let left = counted.get(folder).map_or(Duration::ZERO, |last| {
-                        refresh.saturating_sub(last.at.elapsed())
-                    });
-                    match asked.recv_timeout(left) {
-                        Ok(next) => wanted = next,
+                    match next {
+                        Ok(Ask::Want(folder)) => wanted = folder,
+                        Ok(Ask::Seen(now)) => seen = now,
                         Err(RecvTimeoutError::Disconnected) => return,
                         Err(RecvTimeoutError::Timeout) => {
+                            // Only a wait for a folder ends this way.
+                            let Some(folder) = &wanted else {
+                                continue;
+                            };
                             let count = count(folder);
                             // After the count: the folder can be made again
                             // while it runs.
@@ -336,14 +352,21 @@ impl ChangesWorker {
                     }
                 }
             });
-        Self { ask }
+        Self { ask: Arc::new(ask) }
     }
 
     /// Nothing is counted while `seen` says that nobody sees the window.
-    pub(crate) fn watch(&self, _seen: &crate::seen::Seen) {}
+    pub(crate) fn watch(&self, seen: &Seen) {
+        let ask = Arc::downgrade(&self.ask);
+        seen.tell(move |seen| {
+            if let Some(ask) = ask.upgrade() {
+                let _ = ask.send(Ask::Seen(seen));
+            }
+        });
+    }
 
     pub(crate) fn want(&self, folder: Option<PathBuf>) {
-        let _ = self.ask.send(folder);
+        let _ = self.ask.send(Ask::Want(folder));
     }
 }
 
