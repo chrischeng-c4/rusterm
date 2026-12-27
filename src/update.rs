@@ -635,6 +635,8 @@ struct Exchange {
     /// The inode of the new app.
     inode: u64,
     version: String,
+    /// Its CFBundleVersion.
+    build: String,
     commit: String,
     protocol: u32,
     /// The folder that the old app goes to.
@@ -670,6 +672,7 @@ fn is_exchanged(setup: &Setup, exchange: &Exchange) -> bool {
     inode(&setup.app) == Some(exchange.inode)
         && plist(setup, &setup.app, "CFBundleShortVersionString").as_deref()
             == Some(exchange.version.as_str())
+        && build_of(setup, &setup.app) == exchange.build
         && rush_commit(&setup.app).as_deref() == Some(exchange.commit.as_str())
 }
 
@@ -1066,7 +1069,7 @@ fn open_exchange(setup: &Setup, folders: &Folders) -> Option<Exchange> {
 fn settle(setup: &Setup, folders: &Folders, host: &mut dyn Host) -> Result<Option<Report>, Stop> {
     tidy(setup, folders, host)?;
     match open_exchange(setup, folders) {
-        Some(open) => resume(setup, folders, host, &open).map(Some),
+        Some(open) => Ok(Some(resume(setup, folders, host, &open))),
         None => {
             let _ = fs::remove_file(folders.mark());
             Ok(None)
@@ -1234,6 +1237,7 @@ fn install(
         inode: inode(&folders.staged)
             .ok_or_else(|| Stop::Failed("cannot read the new app".to_owned()))?,
         version: version.to_owned(),
+        build: build_of(setup, &folders.staged),
         commit,
         protocol,
         kept_in: keep.clone(),
@@ -1263,21 +1267,24 @@ fn install(
     Ok(finish(setup, folders, host, &open))
 }
 
-/// Ends an update that was cut after the app had been exchanged.
-fn resume(
-    setup: &Setup,
-    folders: &Folders,
-    host: &mut dyn Host,
-    open: &Exchange,
-) -> Result<Report, Stop> {
+/// Ends an update that was cut after the app had been exchanged. The new app
+/// is in place, so a rush that cannot be replaced is only a warning.
+fn resume(setup: &Setup, folders: &Folders, host: &mut dyn Host, open: &Exchange) -> Report {
     let mut rush = open.rush;
+    let mut warning = None;
     if rush == Rushed::Updated {
         match rush_wants(setup, folders, &setup.app) {
             Rushed::Updated => {
-                prepare_rush(folders, &setup.app)?;
-                let done = switch_rush(folders, host);
+                let done =
+                    prepare_rush(folders, &setup.app).and_then(|()| switch_rush(folders, host));
                 drop_rush_files(folders);
-                done?;
+                if let Err(stop) = done {
+                    rush = Rushed::Current;
+                    warning = Some(match stop {
+                        Stop::Failed(why) => why,
+                        _ => "cannot replace ~/.local/bin/rush".to_owned(),
+                    });
+                }
             }
             // The cut run had replaced it.
             Rushed::Current => {}
@@ -1290,7 +1297,8 @@ fn resume(
         report.rush = rush;
         report.rush_previous = None;
     }
-    Ok(report)
+    report.warning = warning;
+    report
 }
 
 /// The steps after the app and rush are in place. Each can be done twice, and

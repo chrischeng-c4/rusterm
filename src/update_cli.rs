@@ -59,19 +59,21 @@ pub(crate) fn run<W: Write, E: Write>(options: &Options, stdout: &mut W, stderr:
         out: stdout,
         setup: &setup,
         named: options.version.is_some(),
+        resumed: false,
     };
     let done = update::run(&setup, options, &mut host);
+    let resumed = host.resumed;
     let out = host.out;
     match done {
-        Ok(done) => say(done, &setup, false, out),
+        Ok(done) => say(done, &setup, resumed, out),
         Err(stop) => {
-            let _ = writeln!(stderr, "{}", why(&stop, &setup, options, false));
+            let _ = writeln!(stderr, "{}", why(&stop, &setup, options, resumed));
             1
         }
     }
 }
 
-fn say<W: Write>(done: Done, setup: &Setup, _resumed: bool, out: &mut W) -> i32 {
+fn say<W: Write>(done: Done, setup: &Setup, resumed: bool, out: &mut W) -> i32 {
     let _ = match &done {
         Done::Nothing {
             installed,
@@ -83,6 +85,7 @@ fn say<W: Write>(done: Done, setup: &Setup, _resumed: bool, out: &mut W) -> i32 
             "Installed: {APP} {installed}  ({})\nNewest:    {APP} {newest}\nNotes:     {NOTES}/v{newest}",
             setup.app.display()
         ),
+        Done::Declined if resumed => writeln!(out, "No new version was installed."),
         Done::Declined => writeln!(out, "Nothing was changed."),
         Done::Updated(report) => report_lines(report, out),
     };
@@ -219,8 +222,12 @@ fn report_lines<W: Write>(report: &Report, out: &mut W) -> std::io::Result<()> {
     Ok(())
 }
 
-fn why(stop: &Stop, setup: &Setup, options: &Options, _resumed: bool) -> String {
-    let nothing = "Nothing was changed: ";
+fn why(stop: &Stop, setup: &Setup, options: &Options, resumed: bool) -> String {
+    // A cut update that was finished first did change something.
+    let nothing = match resumed {
+        true => "No new version was installed: ",
+        false => "Nothing was changed: ",
+    };
     let text = match stop {
         Stop::NoRelease => {
             format!("there is no published build of {APP} Preview, so {CLI_PREVIEW} cannot update.")
@@ -267,6 +274,8 @@ struct Mac<'a, W: Write> {
     out: &'a mut W,
     setup: &'a Setup,
     named: bool,
+    /// A cut update was finished before the rest of the run.
+    resumed: bool,
 }
 
 /// `(parent, name of the program)` of `pid`.
@@ -444,6 +453,7 @@ impl<W: Write> Host for Mac<'_, W> {
     }
 
     fn resumed(&mut self, report: &Report) {
+        self.resumed = true;
         let _ = writeln!(self.out, "An earlier update was cut; it is finished now.");
         let _ = report_lines(report, self.out);
         let _ = writeln!(self.out);
