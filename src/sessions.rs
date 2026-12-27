@@ -1951,6 +1951,8 @@ mod tests {
         let home = root.join("home");
         std::fs::create_dir_all(home.join(".claude")).unwrap();
         let settings = home.join(".claude/settings.json");
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join(".claude")).unwrap();
         let apply = |on| {
             let setup = ClaudeSetup {
                 data: data.clone(),
@@ -1961,7 +1963,7 @@ mod tests {
                 on,
                 since: SystemTime::now(),
             };
-            let mut options = crate::terminal::SpawnOptions::new("/bin/sh", "/");
+            let mut options = crate::terminal::SpawnOptions::new("/bin/sh", &project);
             setup.apply(&mut options, "tab", &crate::profiles::Binding::default());
             options
         };
@@ -1983,6 +1985,16 @@ mod tests {
             "changed by an agent"
         );
         assert!(has(&blocked, crate::start_hook::MARK));
+
+        // Also the settings of the project that the tab opens in.
+        std::fs::remove_file(&settings).unwrap();
+        for name in ["settings.json", "settings.local.json"] {
+            let file = project.join(".claude").join(name);
+            std::fs::write(&file, r#"{"disableAllHooks":true}"#).unwrap();
+            assert!(has(&apply(true), crate::start_hook::MARK), "{name}");
+            std::fs::remove_file(file).unwrap();
+        }
+        assert!(!has(&apply(true), crate::start_hook::MARK));
 
         let off = apply(false);
         assert!(!has(&off, crate::start_hook::ARGS));

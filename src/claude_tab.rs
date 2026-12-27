@@ -449,6 +449,134 @@ mod tests {
         assert_eq!(back.into_spawn_options().env_remove, options.env_remove);
     }
 
+    fn mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The folders that were set aside below `data`.
+    fn aside(data: &Path) -> usize {
+        fs::read_dir(data)
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().contains("-kept-")
+            })
+            .count()
+    }
+
+    fn put(file: PathBuf, text: &str) {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+
+    /// (#422) Claude Code gets the folder only when what it runs or loads from
+    /// there is what this build writes.
+    #[test]
+    fn a_folder_that_is_not_as_written_is_not_given() {
+        let data = temp("given");
+        let folder = write_plugin(&data).unwrap();
+        assert_eq!(plugin_in(&data), Some(folder.clone()));
+        // A note can make nothing run.
+        put(folder.join("notes.txt"), "mine");
+        assert_eq!(plugin_in(&data), Some(folder.clone()));
+        fs::remove_file(folder.join("notes.txt")).unwrap();
+        for file in [
+            ".claude-plugin/plugin.json",
+            "hooks/hooks.json",
+            "hooks/start",
+            "hooks/claude.json",
+            "skills/new-wt/SKILL.md",
+            "hooks/more",
+            "commands/x.md",
+            "agents/x.md",
+            "bin/git",
+            ".mcp.json",
+            ".lsp.json",
+            "settings.json",
+            "SKILL.md",
+        ] {
+            fs::remove_dir_all(&folder).unwrap();
+            write_plugin(&data).unwrap();
+            put(folder.join(file), "changed");
+            assert_eq!(plugin_in(&data), None, "{file}");
+        }
+        // The right bytes behind a link can change later.
+        fs::remove_dir_all(&folder).unwrap();
+        write_plugin(&data).unwrap();
+        let outside = temp("given-outside");
+        fs::rename(folder.join("hooks"), outside.join("hooks")).unwrap();
+        symlink(outside.join("hooks"), folder.join("hooks")).unwrap();
+        assert_eq!(plugin_in(&data), None);
+        fs::remove_dir_all(data).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn a_folder_with_something_that_can_run_is_set_aside_and_made_again() {
+        for (name, file) in [
+            ("hook", "hooks/more"),
+            ("command", "commands/x.md"),
+            ("mcp", ".mcp.json"),
+            // A note, and a hook that was changed.
+            ("note", "notes.txt"),
+        ] {
+            let data = temp(name);
+            let folder = write_plugin(&data).unwrap();
+            fs::write(folder.join("hooks/start"), "changed").unwrap();
+            put(folder.join(file), "added");
+            write_plugin(&data).unwrap();
+            assert_eq!(plugin_in(&data), Some(folder.clone()), "{file}");
+            assert!(!folder.join(file).exists(), "{file}");
+            assert_eq!(aside(&data), 1, "nothing is deleted: {file}");
+            fs::remove_dir_all(data).unwrap();
+        }
+        // A linked folder of hooks is not written through.
+        let data = temp("linked-hooks");
+        let outside = temp("linked-hooks-outside");
+        let folder = write_plugin(&data).unwrap();
+        fs::remove_dir_all(folder.join("hooks")).unwrap();
+        symlink(&outside, folder.join("hooks")).unwrap();
+        write_plugin(&data).unwrap();
+        assert_eq!(plugin_in(&data), Some(folder));
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        fs::remove_dir_all(data).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_made_again() {
+        let data = temp("unlisted");
+        let folder = write_plugin(&data).unwrap();
+        fs::write(folder.join("hooks/more"), "added").unwrap();
+        // It can be entered and written, not listed.
+        mode(&folder.join("hooks"), 0o311);
+        assert_eq!(plugin_in(&data), None);
+        write_plugin(&data).unwrap();
+        assert!(!folder.join("hooks/more").exists());
+        assert_eq!(plugin_in(&data), Some(folder));
+        for entry in fs::read_dir(&data).unwrap() {
+            let hooks = entry.unwrap().path().join("hooks");
+            mode(&hooks, 0o755);
+        }
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_made_again_is_not_given() {
+        let data = temp("stuck");
+        let folder = write_plugin(&data).unwrap();
+        put(folder.join("commands/x.md"), "added");
+        // Every file of ours is right, and no new folder can be made beside it.
+        mode(&data, 0o555);
+        let written = write_plugin(&data);
+        let given = plugin_in(&data);
+        mode(&data, 0o755);
+        assert!(written.is_err());
+        assert_eq!(given, None);
+        fs::remove_dir_all(data).unwrap();
+    }
+
     #[test]
     fn a_symlink_in_its_place_is_refused() {
         let data = temp("link");

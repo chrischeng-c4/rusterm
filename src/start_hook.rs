@@ -438,6 +438,35 @@ mod tests {
         fs::remove_dir_all(data).unwrap();
     }
 
+    fn mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_folder_of_agy_that_cannot_be_listed_or_replaced_is_not_offered() {
+        let data = data("unlisted");
+        agent_args(&data).unwrap();
+        let added = data.join("agent-start/agy");
+        fs::write(added.join("GEMINI.md"), "added").unwrap();
+        mode(&added, 0o311);
+        agent_args(&data).unwrap();
+        assert!(!added.join("GEMINI.md").exists());
+        for entry in fs::read_dir(&data).unwrap() {
+            let old = entry.unwrap().path().join("agy");
+            if old.is_dir() {
+                mode(&old, 0o755);
+            }
+        }
+        // No new folder can be made, and something is added to the one there.
+        fs::write(added.join("GEMINI.md"), "added").unwrap();
+        mode(&data, 0o555);
+        let offered = agent_args(&data);
+        mode(&data, 0o755);
+        assert!(offered.is_err());
+        fs::remove_dir_all(data).unwrap();
+    }
+
     #[test]
     fn a_changed_hook_is_restored_and_a_link_is_not_written_through() {
         let data = data("restore");
