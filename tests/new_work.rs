@@ -1240,15 +1240,17 @@ fn agy_gets_its_model_effort_and_task_as_one_word_each() {
     let world = World::new();
     let mut asked = agy("fix");
     asked.model = Some("some-model".into());
-    asked.effort = Some("none".into());
+    asked.effort = Some("xhigh".into());
     let task = "-n \"two\" 'words'\n$HOME `x`";
     asked.prompt = Some(task.into());
     let made = world.run(&asked).expect("started");
     assert_eq!(
         world.args(),
         [
+            // What was measured: no shared server, so the tab's own environment.
+            "--no-server".to_owned(),
             "--model=some-model".to_owned(),
-            "--effort=none".to_owned(),
+            "--effort=xhigh".to_owned(),
             format!("--prompt-interactive={task}"),
         ]
     );
@@ -1264,7 +1266,7 @@ fn agy_without_a_task_gets_no_argument_and_no_brief_of_claude() {
         .app
         .set(|s| s.tab_env = vec![("RUSTERM_CLAUDE_SETTINGS".into(), "{}".into())]);
     world.run(&agy("fix")).expect("started");
-    assert_eq!(world.args(), Vec::<String>::new());
+    assert_eq!(world.args(), ["--no-server"]);
 }
 
 #[test]
@@ -1273,7 +1275,7 @@ fn a_task_of_one_word_is_a_task_for_agy() {
     let mut asked = agy("fix");
     asked.prompt = Some("mcp".into());
     world.run(&asked).expect("started");
-    assert_eq!(world.args(), ["--prompt-interactive=mcp"]);
+    assert_eq!(world.args(), ["--no-server", "--prompt-interactive=mcp"]);
 }
 
 #[test]
@@ -1296,16 +1298,17 @@ fn what_agy_does_not_have_makes_nothing() {
     let mut effort = agy("fix");
     effort.effort = Some("huge".into());
     let error = world.run(&effort).unwrap_err();
-    assert!(error.contains("none, low, medium"), "{error}");
+    assert!(error.contains("low, medium"), "{error}");
     world.nothing_made();
 }
 
 #[test]
-fn claude_still_has_no_effort_none() {
+fn both_agents_take_the_same_levels_and_not_none() {
     let world = World::new();
-    let mut asked = request("fix");
-    asked.effort = Some("none".into());
-    assert!(world.run(&asked).unwrap_err().contains("effort"));
+    for mut asked in [request("fix"), agy("fix")] {
+        asked.effort = Some("none".into());
+        assert!(world.run(&asked).unwrap_err().contains("effort"));
+    }
     world.nothing_made();
 }
 
