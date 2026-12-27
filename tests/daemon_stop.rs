@@ -6,6 +6,7 @@
 #[path = "support/home.rs"]
 mod home;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -111,6 +112,21 @@ impl Daemon {
             std::thread::sleep(Duration::from_millis(10));
         };
         (id, pid)
+    }
+
+    /// Opens a tab with an interactive shell that waits for a key. Its home
+    /// folder is its own.
+    fn open_quiet(&mut self, n: usize, shell: PathBuf) {
+        let home = self.dir.join(format!("home-{n}"));
+        fs::create_dir_all(&home).unwrap();
+        let mut options = SpawnOptions::new(shell, "/").args(["-i"]);
+        options.alone();
+        let options = options
+            .env("HOME", home)
+            .env("HISTFILE", "/dev/null")
+            .env("PATH", "/usr/bin:/bin");
+        let request = SpawnSessionRequest::from_options("stop".into(), options, false);
+        self.client().spawn_session(request).unwrap();
     }
 
     /// Waits until `rustermd` has ended and its socket is gone. Returns what
@@ -421,6 +437,42 @@ fn a_second_rustermd_cannot_start_while_the_first_stops() {
     assert_gone(&[pid]);
 }
 
+/// What an idle `rustermd` costs in a minute: without a tab, with five quiet
+/// shells, and with a tab of a program named `rush`, for which `rustermd` asks
+/// the daemon of Rush. A thread whose processor time does not grow did not wake.
+///
+/// cargo test --release --test daemon_stop measure_the_wakes -- --ignored --nocapture
+#[test]
+#[ignore = "a measurement"]
+fn measure_the_wakes_of_an_idle_rustermd() {
+    for (tabs, rush) in [(0, false), (5, false), (0, true)] {
+        let mut daemon = Daemon::start();
+        for n in 0..tabs {
+            daemon.open_quiet(n, "/bin/sh".into());
+        }
+        if rush {
+            let stand_in = daemon.dir.join("rush");
+            std::os::unix::fs::symlink("/bin/sh", &stand_in).unwrap();
+            daemon.open_quiet(tabs, stand_in);
+        }
+        let pid = daemon.child.id() as libc::pid_t;
+        std::thread::sleep(Duration::from_secs(3));
+        let (before, were, since) = (used(pid), threads(pid), Instant::now());
+        std::thread::sleep(Duration::from_secs(60));
+        let (after, seconds) = (used(pid), since.elapsed().as_secs_f64());
+        println!(
+            "{tabs} quiet shells, rush tab {rush}: {:.1} ms of the processor, \
+             {:.1} wakes in a second",
+            (after.0 - before.0).as_secs_f64() * 1e3,
+            (after.1 - before.1) as f64 / seconds
+        );
+        for (thread, (name, time)) in threads(pid) {
+            let was = were.get(&thread).map_or(Duration::ZERO, |was| was.1);
+            println!("  {name:?}: {:.3} ms", (time - was).as_secs_f64() * 1e3);
+        }
+    }
+}
+
 /// What an idle `rustermd` costs in a minute, and how long a new connection
 /// takes until its first answer, and until the status after it.
 ///
@@ -465,8 +517,48 @@ fn measure_an_idle_rustermd() {
     }
 }
 
-/// The processor time of this process so far, and how often it was woken.
+/// The threads of a process: each with its name and its processor time.
+fn threads(pid: libc::pid_t) -> BTreeMap<u64, (String, Duration)> {
+    const LIST_THREADS: libc::c_int = 6;
+    let mut handles = [0u64; 256];
+    let room = std::mem::size_of_val(&handles) as libc::c_int;
+    // SAFETY: `handles` has room for the number of bytes that is named.
+    let filled =
+        unsafe { libc::proc_pidinfo(pid, LIST_THREADS, 0, handles.as_mut_ptr().cast(), room) };
+    assert!(filled > 0, "{}", std::io::Error::last_os_error());
+    let count = filled as usize / std::mem::size_of::<u64>();
+    let size = std::mem::size_of::<libc::proc_threadinfo>() as libc::c_int;
+    let mut found = BTreeMap::new();
+    for &handle in &handles[..count] {
+        // SAFETY: a structure of numbers, for which zeros are valid.
+        let mut info: libc::proc_threadinfo = unsafe { std::mem::zeroed() };
+        let place: *mut libc::proc_threadinfo = &mut info;
+        // SAFETY: `place` has room for `size` bytes.
+        let filled = unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDTHREADINFO, handle, place.cast(), size)
+        };
+        // It has ended meanwhile.
+        if filled != size {
+            continue;
+        }
+        let name = info.pth_name.iter().take_while(|&&byte| byte != 0);
+        let name = name.map(|&byte| byte as u8 as char).collect();
+        // Already in nanoseconds, unlike the times of the whole process.
+        let time = Duration::from_nanos(info.pth_user_time + info.pth_system_time);
+        found.insert(handle, (name, time));
+    }
+    found
+}
+
 #[allow(deprecated)] // The clock of macOS in `libc`; the other crate is not used here.
+fn ticks(ticks: u64) -> Duration {
+    let mut base = libc::mach_timebase_info { numer: 0, denom: 0 };
+    // SAFETY: `base` is valid for the call.
+    unsafe { libc::mach_timebase_info(&mut base) };
+    Duration::from_nanos(ticks * u64::from(base.numer) / u64::from(base.denom))
+}
+
+/// The processor time of this process so far, and how often it was woken.
 fn used(pid: libc::pid_t) -> (Duration, u64) {
     // SAFETY: a structure of numbers, for which zeros are valid.
     let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
@@ -474,10 +566,6 @@ fn used(pid: libc::pid_t) -> (Duration, u64) {
     // SAFETY: `place` has room for the version that is asked for.
     let result = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, place.cast()) };
     assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
-    let mut base = libc::mach_timebase_info { numer: 0, denom: 0 };
-    // SAFETY: `base` is valid for the call.
-    unsafe { libc::mach_timebase_info(&mut base) };
-    let ticks = info.ri_user_time + info.ri_system_time;
-    let time = Duration::from_nanos(ticks * u64::from(base.numer) / u64::from(base.denom));
+    let time = ticks(info.ri_user_time + info.ri_system_time);
     (time, info.ri_interrupt_wkups + info.ri_pkg_idle_wkups)
 }
