@@ -368,6 +368,7 @@ impl NotificationTracker {
         }
 
         let reason = match (current, session.block_kind) {
+            (Status::Waiting, _) if session.asking => "needs an answer",
             (Status::Waiting, Some(kind)) => kind.label(),
             (Status::Waiting, None) => "Waiting",
             (Status::Failed, _) => "Failed",
@@ -379,11 +380,17 @@ impl NotificationTracker {
             sanitize(session.name()),
             session.program.label()
         );
-        let body = session
-            .task_summary
-            .as_deref()
-            .map(sanitize)
-            .filter(|s| !s.is_empty())
+        // The text of a question stays in the window: a notification is kept.
+        let asked = (current == Status::Waiting && session.asking)
+            .then(|| "A question is waiting in the window".to_owned());
+        let body = asked
+            .or_else(|| {
+                session
+                    .task_summary
+                    .as_deref()
+                    .map(sanitize)
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_else(|| match current {
                 Status::Waiting => "Waiting for reply".to_owned(),
                 Status::Failed => "Agent reported error".to_owned(),
@@ -447,6 +454,22 @@ mod tests {
             .check(2, false, &waiting, t0 + MIN_NOTIFY_INTERVAL)
             .expect("notifies after cooldown");
         assert_eq!(n2.title, "auth-service (agy) · Permission");
+    }
+
+    #[test]
+    fn a_question_is_notified_without_its_text() {
+        let mut tracker = NotificationTracker::default();
+        let mut asking = session(
+            Status::Waiting,
+            Some(BlockKind::Permission),
+            Some("Which sign-in?"),
+        );
+        asking.asking = true;
+        let n = tracker
+            .check(2, false, &asking, Instant::now())
+            .expect("a hidden tab with a question notifies");
+        assert_eq!(n.title, "auth-service (agy) · needs an answer");
+        assert_eq!(n.body, "A question is waiting in the window");
     }
 
     #[test]

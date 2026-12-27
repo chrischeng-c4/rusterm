@@ -447,6 +447,15 @@ fn make_wakeup_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((read_fd, write_fd))
 }
 
+/// One of the connections that are served at the same time.
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn accept_loop(
     listener: UnixListener,
     wake_read: OwnedFd,
@@ -514,14 +523,8 @@ fn accept_loop(
                     let spawned = thread::Builder::new()
                         .name("rusterm-ctl-client".to_owned())
                         .spawn(move || {
-                            struct ActiveGuard(Arc<AtomicUsize>);
-                            impl Drop for ActiveGuard {
-                                fn drop(&mut self) {
-                                    self.0.fetch_sub(1, Ordering::AcqRel);
-                                }
-                            }
-                            let _guard = ActiveGuard(active);
-                            handle_client(stream, &dispatch, &shutdown, &limits);
+                            let slot = ActiveGuard(active);
+                            handle_client(stream, &dispatch, &shutdown, &limits, slot);
                         });
                     if spawned.is_err() {
                         active_clients.fetch_sub(1, Ordering::AcqRel);
@@ -602,6 +605,7 @@ fn handle_client(
     dispatch: &Arc<dyn Fn(ControlEnvelope) + Send + Sync>,
     shutdown: &AtomicBool,
     limits: &SharedLimits,
+    slot: ActiveGuard,
 ) {
     let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
     let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
@@ -656,6 +660,15 @@ fn handle_client(
         // Both sides can have been held back for longer than the caller waits.
         if caller_is_gone(&stream) {
             break;
+        }
+
+        if request.method == crate::ask::METHOD {
+            // A question can wait for hours. The window has a limit of its own
+            // for them, so it takes no place of the other commands.
+            drop(slot);
+            let window = read_limits(limits).window;
+            crate::ask::held::hold(&stream, &mut reader, request, &**dispatch, shutdown, window);
+            return;
         }
 
         let id = request.id.clone();
@@ -995,7 +1008,8 @@ mod tests {
             let _ = env.reply.send(ControlResponse::ok(json!(1), json!(true)));
         });
         let limits = Arc::new(Mutex::new(LIMITS));
-        handle_client(stream, &dispatch, &AtomicBool::new(false), &limits);
+        let slot = ActiveGuard(Arc::new(AtomicUsize::new(1)));
+        handle_client(stream, &dispatch, &AtomicBool::new(false), &limits, slot);
         count.load(Ordering::SeqCst)
     }
 

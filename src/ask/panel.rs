@@ -1,0 +1,606 @@
+//! The question below the terminal, as the artboards "Next: Questions of
+//! agents" draw it. Every control has a name for a screen reader, and none
+//! takes the keyboard by itself.
+
+use std::rc::Rc;
+
+use surface::{Align, Color, Length, Node, Role, Style, TextSpan};
+use surface_app::{CursorStyle, Key, KeyPress, Modifiers, View};
+use surface_material::MaterialSymbol;
+use weave_desktop::{action, Action};
+
+use super::window::{act, Act, Waiting};
+use crate::live::SessionId;
+use crate::look::{
+    focusable, DIALOG, DONE, ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE,
+    PRIMARY, SECONDARY_CONTAINER, SURFACE_HIGH, SURFACE_LOWEST, UI_FONT_FAMILY, WAITING,
+};
+use crate::resume_notice::button;
+use crate::sessions::Sessions;
+use crate::view::{control, gap, group, icon_button, medium, pad, symbol, type_style, V};
+use crate::{Rusterm, Session, Shared, Ui};
+
+/// Below this room for the panel the choices stand below each other.
+const NARROW: f32 = 640.;
+/// What the sidebar and the Inspector take from the window.
+const SIDEBAR: f32 = 264.;
+
+/// What the controls of one panel need.
+#[derive(Clone)]
+struct Of {
+    shared: Shared,
+    sessions: Rc<Sessions>,
+    id: SessionId,
+}
+
+impl Of {
+    fn does(&self, what: Act) -> Action {
+        let of = self.clone();
+        action(move || act(of.shared, &of.sessions, of.id, what.clone()))
+    }
+
+    /// The same, and the keyboard goes to the question that is shown then.
+    fn goes(&self, what: Act) -> Action {
+        let of = self.clone();
+        action(move || {
+            act(of.shared, &of.sessions, of.id, what.clone());
+            if let Some(node) = of.shared.0.with(super::window::first_node) {
+                of.sessions.focus_node(node);
+            }
+        })
+    }
+
+    fn to_terminal(&self) -> Action {
+        let of = self.clone();
+        action(move || of.sessions.focus(Some(of.id)))
+    }
+
+    fn to_node(&self, node: String) -> Action {
+        let of = self.clone();
+        action(move || of.sessions.focus_node(&node))
+    }
+}
+
+/// The panel of the shown tab, or what it says of its last question.
+pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> Option<Vec<V>> {
+    let id = session.live?;
+    let of = Of {
+        shared: state,
+        sessions: Rc::clone(ui.as_ref()?),
+        id,
+    };
+    let shown = match app.asks.of(id) {
+        Some(one) if one.draft.folded => folded(one, &of),
+        Some(one) => open(app, session, one, &of),
+        None => match app.asks.notices.get(&id) {
+            Some(copy) => left(copy.clone(), &of),
+            None => answered(&app.asks.answered.get(&id)?.1),
+        },
+    };
+    let wrap = View::new(
+        Node::new(Role::Group, "")
+            .styled(Style::column().grow(1.))
+            .shrink_to_fit_width(),
+    )
+    .children([shown]);
+    Some(vec![
+        group("", Style::row(), [pad(8.), wrap, pad(8.)]),
+        gap(4.),
+    ])
+}
+
+/// Text that takes as many lines as it needs.
+fn wrapped(content: &str, style: Style) -> V {
+    View::new(
+        Node::new(Role::Text, content)
+            .text_spans(vec![TextSpan::new(content)])
+            .styled(style)
+            .shrink_to_fit_width(),
+    )
+}
+
+fn plain(content: &str, size: f32, color: Color) -> V {
+    wrapped(content, type_style(size, color, UI_FONT_FAMILY))
+}
+
+/// A column that takes the room of its row, so that its text wraps.
+fn column(spacing: f32, children: impl IntoIterator<Item = V>) -> V {
+    View::new(
+        Node::new(Role::Group, "")
+            .styled(Style::column().grow(1.).gap(spacing))
+            .shrink_to_fit_width(),
+    )
+    .children(children)
+}
+
+fn row(spacing: f32, children: impl IntoIterator<Item = V>) -> V {
+    group("", Style::row().align(Align::Center).gap(spacing), children)
+}
+
+/// The frame of everything that the panel can be.
+fn frame(node: Node, id: &str, padding: f32, children: Vec<V>) -> V {
+    let style = Style::column()
+        .background(DIALOG)
+        .border(1., OUTLINE)
+        .radius(14.)
+        .padding(padding)
+        .gap(10.)
+        .clip(true);
+    View::new(node.id(id).styled(style).shrink_to_fit_width()).children(children)
+}
+
+fn ago(one: &Waiting) -> String {
+    match one.since.elapsed().as_secs() / 60 {
+        0 => "just now".to_owned(),
+        minutes => format!("{minutes} min ago"),
+    }
+}
+
+fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
+    let count = one.questions.len();
+    let at = one.draft.at;
+    let title = format!("{} asks", session.display_name());
+    let mut head = vec![
+        symbol("ask-symbol", MaterialSymbol::Help, WAITING),
+        medium(&title, 13., ON_SURFACE),
+        plain_line(&format!("{}, {}", one.program.label(), ago(one))),
+        group("", Style::default().grow(1.), []),
+    ];
+    if count > 1 {
+        head.extend((0..count).map(|n| name_of(one, n, of)));
+    }
+    head.push(
+        icon_button(
+            "ask-fold",
+            "Fold the question",
+            32.,
+            MaterialSymbol::KeyboardArrowDown,
+        )
+        .on_press(of.does(Act::Fold(true)))
+        .on_key(escape(of)),
+    );
+    head.push(
+        icon_button("ask-close", "Do not answer", 32., MaterialSymbol::Close)
+            .on_press(of.does(Act::Dismiss))
+            .on_key(escape(of)),
+    );
+    let mut all = vec![row(8., head)];
+    if at == count {
+        all.extend(list(one, of));
+    } else {
+        all.extend(question(app, one, of));
+    }
+    let name = format!("Question of the agent in {}", session.display_name());
+    let node = Node::new(Role::Group, name);
+    frame(node, "ask-panel", 14., all)
+}
+
+/// A line that does not wrap.
+fn plain_line(content: &str) -> V {
+    crate::view::text(content, 12., ON_SURFACE_VARIANT)
+}
+
+/// The name of the question `n` at the top.
+fn name_of(one: &Waiting, n: usize, of: &Of) -> V {
+    let question = &one.questions[n];
+    let chosen = one.draft.at == n;
+    let done = one.is_answered(n) && !chosen;
+    let color = match chosen {
+        true => ON_SECONDARY_CONTAINER,
+        false => ON_SURFACE_VARIANT,
+    };
+    let mut style = Style::row()
+        .height(Length::Px(32.))
+        .radius(16.)
+        .align(Align::Center)
+        .gap(6.)
+        .state_layer(ON_SURFACE);
+    if chosen {
+        style = style.background(SECONDARY_CONTAINER);
+    }
+    let name = format!("Question {}: {}", n + 1, question.name);
+    let node = focusable(Role::Tab, name, style)
+        .id(format!("ask-tab-{n}"))
+        .selected(chosen);
+    let mark = match done {
+        true => symbol(&format!("ask-tab-{n}-done"), MaterialSymbol::Check, DONE),
+        false => medium(&(n + 1).to_string(), 12., color),
+    };
+    View::new(node)
+        .children([pad(6.), mark, medium(&question.name, 12., color), pad(6.)])
+        .cursor(CursorStyle::Pointer)
+        .on_press(of.goes(Act::At(n)))
+        .on_key(escape(of))
+}
+
+fn unmodified(press: &KeyPress) -> bool {
+    press.modifiers == Modifiers::default()
+}
+
+fn escape(of: &Of) -> impl Fn(&KeyPress) -> Option<Action> + 'static {
+    let of = of.clone();
+    move |press| (press.key == Key::Escape && unmodified(press)).then(|| of.to_terminal())
+}
+
+/// The keys of a choice and of the button: the numbers pick, Enter goes on and
+/// the arrows move.
+fn choosing(
+    of: &Of,
+    here: usize,
+    options: usize,
+) -> impl Fn(&KeyPress) -> Option<Action> + 'static {
+    let of = of.clone();
+    move |press| {
+        if !unmodified(press) {
+            return None;
+        }
+        // The choices, then the own answer, then the button.
+        let node = |n: usize| match n {
+            n if n < options => format!("ask-option-{n}"),
+            n if n == options => "ask-own".to_owned(),
+            _ => "ask-send".to_owned(),
+        };
+        let stops = options + 2;
+        match &press.key {
+            Key::Escape => Some(of.to_terminal()),
+            Key::Enter => Some(of.goes(Act::Go)),
+            Key::ArrowDown | Key::ArrowRight => Some(of.to_node(node((here + 1) % stops))),
+            Key::ArrowUp | Key::ArrowLeft => Some(of.to_node(node((here + stops - 1) % stops))),
+            Key::Character(text) => {
+                let number: usize = text.parse().ok()?;
+                (1..=options)
+                    .contains(&number)
+                    .then(|| of.does(Act::Pick(number - 1)))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn question(app: &Rusterm, one: &Waiting, of: &Of) -> Vec<V> {
+    let at = one.draft.at;
+    let count = one.questions.len();
+    let question = &one.questions[at];
+    let options = question.options.len();
+    let mut head = vec![wrapped(
+        &question.text,
+        type_style(16., ON_SURFACE, UI_FONT_FAMILY).font_weight(500),
+    )];
+    if question.multiple {
+        head.push(plain("Choose one or more.", 12., ON_SURFACE_VARIANT));
+    }
+    let inspector = match app.inspector_shown() {
+        true => crate::inspector::WIDTH,
+        false => 0.,
+    };
+    let narrow = app.window.0 - SIDEBAR - inspector < NARROW;
+    let choices = (0..options).map(|n| choice(one, n, of, narrow));
+    let style = match narrow {
+        true => Style::column(),
+        false => Style::row(),
+    };
+    let choices = View::new(
+        Node::new(Role::Group, "Answers")
+            .id("ask-answers")
+            .styled(style.gap(8.))
+            .shrink_to_fit_width(),
+    )
+    .children(choices);
+
+    let mut bottom = Vec::new();
+    if at > 0 {
+        let back = button("ask-back", "Back", PRIMARY, Some(of.goes(Act::Back)));
+        bottom.push(back.on_key(escape(of)));
+    }
+    bottom.push(own_field(one, of, options));
+    if question.multiple {
+        let chosen = format!("{} chosen", one.draft.picks[at].len());
+        bottom.push(plain_line(&chosen));
+    }
+    let label = match count {
+        1 => "Answer",
+        _ => "Next",
+    };
+    bottom.push(send(one.is_answered(at), label, of, options));
+    vec![column(2., head), choices, row(8., bottom)]
+}
+
+/// The filled button. It is off until there is an answer.
+fn send(ready: bool, label: &str, of: &Of, options: usize) -> V {
+    let (fill, ink) = match ready {
+        true => (PRIMARY, SURFACE_LOWEST),
+        false => (SURFACE_HIGH, ON_SURFACE_VARIANT),
+    };
+    let style = Style::row()
+        .height(Length::Px(32.))
+        .radius(16.)
+        .align(Align::Center)
+        .background(fill)
+        .state_layer(ink);
+    let node = focusable(Role::Button, label, style)
+        .id("ask-send")
+        .disabled(!ready);
+    let view = View::new(node).children([pad(14.), medium(label, 13., ink), pad(14.)]);
+    match ready {
+        true => view
+            .cursor(CursorStyle::Pointer)
+            .on_press(of.goes(Act::Go))
+            .on_key(choosing(of, options + 1, options)),
+        false => view,
+    }
+}
+
+fn own_field(one: &Waiting, of: &Of, options: usize) -> V {
+    let text = one.draft.own[one.draft.at].as_str();
+    let style = type_style(13., ON_SURFACE, UI_FONT_FAMILY)
+        .height(Length::Px(24.))
+        .grow(1.);
+    let node = focusable(Role::TextInput, "Own answer", style)
+        .id("ask-own")
+        .text(text);
+    let typed = of.clone();
+    let keys = of.clone();
+    let input = View::new(node)
+        .on_input(move |text| typed.does(Act::Own(text.clone())))
+        .on_key(move |press| {
+            if !unmodified(press) {
+                return None;
+            }
+            match press.key {
+                Key::Escape => Some(keys.to_terminal()),
+                Key::Enter => Some(keys.goes(Act::Go)),
+                Key::ArrowUp => Some(keys.to_node(format!("ask-option-{}", options - 1))),
+                Key::ArrowDown => Some(keys.to_node("ask-send".to_owned())),
+                _ => None,
+            }
+        })
+        .text_input_placeholder("Or write your own answer", ON_SURFACE_VARIANT)
+        .center_single_line_text();
+    let style = Style::row()
+        .grow(1.)
+        .height(Length::Px(36.))
+        .radius(18.)
+        .border(1., OUTLINE)
+        .align(Align::Center)
+        .background(SURFACE_LOWEST)
+        .clip(true);
+    View::new(
+        Node::new(Role::Group, "")
+            .styled(style)
+            .shrink_to_fit_width(),
+    )
+    .children([pad(14.), input, pad(14.)])
+}
+
+fn choice(one: &Waiting, n: usize, of: &Of, narrow: bool) -> V {
+    let question = &one.questions[one.draft.at];
+    let choice = &question.options[n];
+    let picked = one.draft.picks[one.draft.at].contains(&n);
+    let (fill, line, about) = match picked {
+        true => (SECONDARY_CONTAINER, PRIMARY, ON_SECONDARY_CONTAINER),
+        false => (SURFACE_HIGH, OUTLINE, ON_SURFACE_VARIANT),
+    };
+    let mut label = vec![column(
+        2.,
+        [wrapped(
+            &choice.label,
+            type_style(14., ON_SURFACE, UI_FONT_FAMILY).font_weight(500),
+        )],
+    )];
+    if choice.recommended {
+        label.push(medium("Recommended", 11., ON_SECONDARY_CONTAINER));
+    }
+    let mut lines = vec![row(8., label)];
+    if let Some(description) = &choice.description {
+        lines.push(plain(description, 12., about));
+    }
+    let number = medium(&(n + 1).to_string(), 12., ON_SURFACE_VARIANT);
+    let mut parts = vec![pad(12.), number, pad(10.), column(4., lines)];
+    if question.multiple {
+        parts.push(pad(8.));
+        parts.push(tick(n, picked));
+    }
+    parts.push(pad(12.));
+    let mut style = Style::row()
+        .radius(12.)
+        .border(1., line)
+        .background(fill)
+        .state_layer(ON_SURFACE);
+    if !narrow {
+        style = style.grow(1.).width(Length::Px(0.));
+    }
+    let mut name = choice.label.clone();
+    if choice.recommended {
+        name.push_str(", recommended");
+    }
+    if let Some(description) = &choice.description {
+        name.push_str(": ");
+        name.push_str(description);
+    }
+    let role = match question.multiple {
+        true => Role::Checkbox,
+        false => Role::Radio,
+    };
+    let node = focusable(role, name, style)
+        .id(format!("ask-option-{n}"))
+        .checked(picked);
+    let inside = group(
+        "",
+        Style::column().grow(1.),
+        [gap(10.), group("", Style::row(), parts), gap(10.)],
+    );
+    View::new(node)
+        .children([inside])
+        .cursor(CursorStyle::Pointer)
+        .on_press(of.does(Act::Pick(n)))
+        .on_key(choosing(of, n, question.options.len()))
+}
+
+/// The box of a question with several choices.
+fn tick(n: usize, picked: bool) -> V {
+    let style = Style::row()
+        .width(Length::Px(20.))
+        .height(Length::Px(20.))
+        .radius(4.)
+        .border(2., if picked { PRIMARY } else { ON_SURFACE_VARIANT })
+        .align(Align::Center)
+        .justify(Align::Center);
+    let mark = picked.then(|| symbol(&format!("ask-tick-{n}"), MaterialSymbol::Check, PRIMARY));
+    group("", style, mark)
+}
+
+/// All answers once more, before they are sent.
+fn list(one: &Waiting, of: &Of) -> Vec<V> {
+    let count = one.questions.len();
+    let title = format!("Send these {count} answers?");
+    let rows = (0..count).map(|n| {
+        let said = one.said(n);
+        let text = &one.questions[n].text;
+        let style = Style::row()
+            .radius(12.)
+            .align(Align::Center)
+            .background(SURFACE_HIGH)
+            .state_layer(ON_SURFACE);
+        let name = format!("Change the answer to {text}: {said}");
+        let node = focusable(Role::Button, name, style).id(format!("ask-row-{n}"));
+        let lines = column(
+            2.,
+            [
+                plain(text, 12., ON_SURFACE_VARIANT),
+                wrapped(
+                    &said,
+                    type_style(13., ON_SURFACE, UI_FONT_FAMILY).font_weight(500),
+                ),
+            ],
+        );
+        let inside = group(
+            "",
+            Style::column().grow(1.),
+            [
+                gap(8.),
+                group(
+                    "",
+                    Style::row().align(Align::Center),
+                    [
+                        pad(12.),
+                        lines,
+                        symbol(
+                            &format!("ask-row-{n}-edit"),
+                            MaterialSymbol::Edit,
+                            ON_SURFACE_VARIANT,
+                        ),
+                        pad(12.),
+                    ],
+                ),
+                gap(8.),
+            ],
+        );
+        View::new(node)
+            .children([inside])
+            .cursor(CursorStyle::Pointer)
+            .on_press(of.goes(Act::At(n)))
+            .on_key(escape(of))
+    });
+    let back = button("ask-back", "Back", PRIMARY, Some(of.goes(Act::Back))).on_key(escape(of));
+    let ready = (0..count).all(|n| one.is_answered(n));
+    vec![
+        medium(&title, 16., ON_SURFACE),
+        column(6., rows),
+        row(
+            8.,
+            [
+                back,
+                group("", Style::default().grow(1.), []),
+                send(ready, "Send answers", of, 0),
+            ],
+        ),
+    ]
+}
+
+/// The panel as one line. The question still waits.
+fn folded(one: &Waiting, of: &Of) -> V {
+    let at = one.draft.at.min(one.questions.len() - 1);
+    let text = column(
+        0.,
+        [crate::view::text(&one.questions[at].text, 13., ON_SURFACE)],
+    );
+    let text = group("", Style::row().grow(1.).clip(true), [text]);
+    let open = button("ask-open", "Open", PRIMARY, Some(of.goes(Act::Fold(false))));
+    let line = row(
+        10.,
+        [
+            symbol("ask-symbol", MaterialSymbol::Help, WAITING),
+            text,
+            open.on_key(escape(of)),
+        ],
+    );
+    let node = Node::new(Role::Group, "A question waits");
+    frame(node, "ask-folded", 6., vec![line])
+}
+
+fn answered(said: &str) -> V {
+    let text = format!("Answered: {said}");
+    let line = row(
+        12.,
+        [
+            symbol("ask-answered-symbol", MaterialSymbol::CheckCircle, DONE),
+            column(0., [plain(&text, 13., ON_SURFACE)]),
+        ],
+    );
+    let node = Node::new(Role::Status, text.clone());
+    frame(node, "ask-answered", 10., vec![line])
+}
+
+/// The caller left before the answer.
+fn left(copy: String, of: &Of) -> V {
+    const TITLE: &str = "The agent no longer waits for an answer";
+    let lines = column(
+        0.,
+        [
+            medium(TITLE, 14., ON_SURFACE),
+            plain(
+                "Nothing was sent. You can write to it in the terminal.",
+                13.,
+                ON_SURFACE_VARIANT,
+            ),
+        ],
+    );
+    let sessions = Rc::clone(&of.sessions);
+    let copy = action(move || sessions.copy_text(&copy));
+    let copy = button("ask-notice-copy", "Copy the question", PRIMARY, Some(copy));
+    let (of_now, id) = (of.clone(), of.id);
+    let dismiss = action(move || {
+        of_now.shared.1.update(|app| {
+            app.asks.notices.remove(&id);
+        });
+        of_now.sessions.focus(Some(id));
+    });
+    let close = control(
+        "ask-notice-dismiss",
+        "Dismiss notice",
+        Style::row()
+            .width(Length::Px(32.))
+            .height(Length::Px(32.))
+            .radius(16.)
+            .align(Align::Center)
+            .justify(Align::Center)
+            .state_layer(ON_SURFACE),
+        [symbol(
+            "ask-notice-dismiss-symbol",
+            MaterialSymbol::Close,
+            ON_SURFACE_VARIANT,
+        )],
+    )
+    .on_press(dismiss);
+    let line = row(
+        12.,
+        [
+            symbol("ask-notice-symbol", MaterialSymbol::Info, ON_SURFACE),
+            lines,
+            copy.on_key(escape(of)),
+            close.on_key(escape(of)),
+        ],
+    );
+    let node = Node::new(Role::Status, TITLE);
+    frame(node, "ask-notice", 8., vec![line])
+}

@@ -51,6 +51,13 @@ pub(crate) fn request(
     mut params: Value,
     patience: &mut Patience,
 ) -> Result<Value, Failed> {
+    add_caller(socket, &mut params)?;
+    crate::caller::ask(socket, method, params, patience)
+}
+
+/// Says in `params` which tab asks, when the command runs in one of the window
+/// at `socket`.
+pub(crate) fn add_caller(socket: &Path, params: &mut Value) -> Result<(), String> {
     if let Some(obj) = params.as_object_mut() {
         // Session scope comes from the client process, not MCP arguments.
         obj.remove("_caller");
@@ -68,7 +75,7 @@ pub(crate) fn request(
             );
         }
     }
-    crate::caller::ask(socket, method, params, patience)
+    Ok(())
 }
 
 /// [`request`] for a command that a person or a script started: it says once
@@ -101,6 +108,7 @@ fn failed(
 /// Which help text to display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HelpTopic {
+    Ask,
     Main,
     Pipeline,
     Agent,
@@ -123,6 +131,8 @@ pub struct RpcCall {
 /// Parsed CLI command.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    /// `ask [--timeout SECONDS]`.
+    Ask(Option<std::time::Duration>),
     Help(HelpTopic),
     Pipeline(Vec<String>),
     Tty(Vec<String>),
@@ -256,6 +266,9 @@ fn execute_parsed<W: Write, E: Write>(
             }
         },
         Ok(Command::Mcp) => crate::mcp::run_stdio(),
+        Ok(Command::Ask(take)) => {
+            crate::ask::run_cli(socket, take, &mut std::io::stdin().lock(), stdout, stderr)
+        }
         Ok(Command::NewWork { request, json }) => new_work(&request, json, socket, stdout, stderr),
         Ok(Command::StartAgent(dir)) => crate::new_work::exec(&dir),
         Ok(Command::MoveIn { yes }) => move_in(yes, stdout, stderr),
@@ -609,6 +622,7 @@ pub fn parse_command(
             _ => Err(help_text(HelpTopic::Tty).to_owned()),
         }),
         "mcp" => Some(parse_mcp(rest)),
+        "ask" => Some(parse_ask(rest)),
         "profile" => Some(parse_profile(rest)),
         "config" => Some(parse_config(rest)),
         "msg" => Some(parse_msg(rest, default_ws)),
@@ -673,6 +687,20 @@ fn parse_help(args: &[String]) -> Result<Command, String> {
         Some(other) => Err(format!(
             "unknown help topic '{other}'. Run '{CLI} --help' for usage."
         )),
+    }
+}
+
+fn parse_ask(args: &[String]) -> Result<Command, String> {
+    match args {
+        [] => Ok(Command::Ask(None)),
+        [help] if matches!(help.as_str(), "--help" | "-h") => Ok(Command::Help(HelpTopic::Ask)),
+        [flag, seconds] if flag == "--timeout" => match seconds.parse() {
+            Ok(seconds @ 1..=86_400) => {
+                Ok(Command::Ask(Some(std::time::Duration::from_secs(seconds))))
+            }
+            _ => Err("--timeout takes 1 to 86400 seconds".to_owned()),
+        },
+        _ => Err(help_text(HelpTopic::Ask).trim_end().to_owned()),
     }
 }
 
@@ -2980,6 +3008,17 @@ fn write_pretty_fallback<W: Write>(result: &Value, out: &mut W) {
 /// Returns usage text for the given [`HelpTopic`].
 pub fn help_text(topic: HelpTopic) -> &'static str {
     match topic {
+        HelpTopic::Ask => concat!(
+            "Usage: ",
+            crate::names::cli!(),
+            " ask [--timeout SECONDS] < question.json\n\n",
+            "Shows 1 to 4 questions of choices below the terminal of this tab, waits for the\n",
+            "answer and writes it as JSON. It is never a permission.\n\n",
+            "{\"questions\": [{\"name\": \"Login\", \"question\": \"Which sign-in?\",\n",
+            "  \"multiple\": false, \"options\": [\n",
+            "    {\"label\": \"Google\", \"description\": \"No passwords.\", \"recommended\": true},\n",
+            "    {\"label\": \"Email\"}]}]}\n"
+        ),
         HelpTopic::Pipeline if !crate::hive::enabled() => {
             concat!("Hive pipelines are off in this ", crate::names::app!(), ". Use scripts/hive-preview to try them.\n")
         }

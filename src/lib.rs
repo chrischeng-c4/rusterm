@@ -18,6 +18,7 @@ extern crate self as rusterm;
 mod app_rush;
 pub mod auth;
 use crate::tab_id::TabRef;
+mod ask;
 pub mod auto_nudge;
 pub mod awake;
 #[cfg(test)]
@@ -714,6 +715,11 @@ fn resolved_session_update(
                 subtasks,
             )
         };
+    // A question of the agent waits for the user, whatever it reports.
+    let status = match session.asking {
+        true => Status::Waiting,
+        false => status,
+    };
 
     let claude = resolved_claude(session, exit.is_some(), reports_claude, detected_claude);
 
@@ -737,6 +743,8 @@ fn resolved_session_update(
 /// One tab: a working folder and the program that runs in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
+    /// A question of its agent waits in this window, so it waits for the user.
+    pub(crate) asking: bool,
     pub auth_source: AuthSource,
     /// The id that stays the same across restarts (`RUSTERM_TAB_ID`).
     tab_id: String,
@@ -829,6 +837,7 @@ impl Session {
         Self {
             auth_source: AuthSource::Native,
             tab_id: tab_id::new(),
+            asking: false,
             folder: folder.to_owned(),
             branch: branch.map(str::to_owned),
             program,
@@ -1252,6 +1261,8 @@ pub(crate) struct QuitDialog {
 }
 
 pub struct Rusterm {
+    /// The questions of agents that wait for an answer here (#466).
+    pub(crate) asks: ask::window::Asks,
     /// The closed tabs that are on their way back.
     reopening: Vec<Reopened>,
     hive: Option<hive_view::Panel>,
@@ -1432,6 +1443,7 @@ impl Rusterm {
             update_build: None,
             update_needs_stop: false,
             restart_ask: None,
+            asks: Default::default(),
             restart_error: None,
             arrived: None,
             holders_gone: None,
@@ -3928,6 +3940,7 @@ fn window(
             set_state.update(|rusterm| hive_view::receive(rusterm, reply));
         });
         let reap_sessions = Rc::clone(&sessions);
+        let (looks, asked_looks) = (Rc::clone(&heard), Rc::clone(&heard));
         cx.receive(sys_rx, move |snapshot| {
             let _part = part("metrics");
             redraws::arrived("system metrics");
@@ -3938,11 +3951,36 @@ fn window(
                 hive_view::refresh_if_open(rusterm);
             });
         });
+        let (gone_tx, gone_rx) = cx.channel::<Vec<SessionId>>();
+        cx.receive(gone_rx, move |gone| {
+            ask::window::close_orphans((state, set_state), gone);
+            ask::window::take_news((state, set_state))
+                .into_iter()
+                .for_each(&*looks);
+        });
+        effect(move || {
+            let gone = state.with(|h| match h.asks.is_empty() {
+                true => Vec::new(),
+                false => ask::window::orphans(h),
+            });
+            if !gone.is_empty() {
+                gone_tx.send(gone);
+            }
+        });
+        let (answered_tx, answered_rx) = cx.channel::<(SessionId, u64)>();
+        sessions.hear_answered(answered_tx);
+        cx.receive(answered_rx, move |line| {
+            ask::window::forget_answered((state, set_state), line);
+        });
         let ctl_sessions = Rc::clone(&sessions);
         cx.receive(control_rx, move |envelope| {
             let _part = part(slow_record::control_part(&envelope.request.method));
             redraws::arrived("control command");
             handle_control_request((state, set_state), &ctl_sessions, envelope);
+            // A question came or went: the tab says it at once.
+            ask::window::take_news((state, set_state))
+                .into_iter()
+                .for_each(&*asked_looks);
         });
         let fitted = Rc::clone(&sessions);
         cx.cell_grid_fit_changed(move |node, fit| fitted.fit(node, fit));
@@ -6102,7 +6140,7 @@ fn shortcuts(
         ];
     }
     let mut shortcuts = vec![
-        Shortcut::new(key("j"), command, to(Rusterm::select_next_waiting)),
+        Shortcut::new(key("j"), command, next_waiting(shared, ui)),
         Shortcut::new(key("j"), command_shift, to(Rusterm::select_waiting_any)),
         Shortcut::new(key("J"), command_shift, to(Rusterm::select_waiting_any)),
         Shortcut::new(key("p"), command, toggle_picker(shared, ui)),
@@ -6290,6 +6328,17 @@ fn shortcuts(
     shortcuts
 }
 
+/// `⌘J`: the next tab that waits, and the keyboard to its question.
+fn next_waiting(state: Shared, ui: &Ui) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        show(state.1, &ui, Rusterm::select_next_waiting);
+        if let (Some(sessions), Some(node)) = (&ui, state.0.with(ask::window::first_node)) {
+            sessions.focus_node(node);
+        }
+    })
+}
+
 fn handle_control_request(
     shared: Shared,
     sessions: &Rc<Sessions>,
@@ -6303,6 +6352,11 @@ fn handle_control_request(
         .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
     {
         tty::handle(shared, sessions, envelope);
+        return;
+    }
+    // As for a private terminal: the caller of a question says it once.
+    if envelope.request.method == ask::LEFT {
+        ask::window::left(shared, &envelope.request.params);
         return;
     }
     let call = &envelope.call;
@@ -6336,6 +6390,10 @@ fn handle_control_request(
             envelope.request.id,
             "Private sign-in in progress",
         ));
+        return;
+    }
+    if envelope.request.method == ask::METHOD {
+        ask::window::take(shared, sessions, envelope);
         return;
     }
     if envelope.request.method == "tty.run" {
