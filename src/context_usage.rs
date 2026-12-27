@@ -1161,3 +1161,7 @@ fn work(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "context_usage_cost_tests.rs"]
+mod cost_tests;

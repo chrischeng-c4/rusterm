@@ -120,49 +120,87 @@ impl Tracker {
         Self::default()
     }
 
+    /// The processes that the next [`Self::update`] with these can show: the
+    /// trees of the shells, of what left them, and what those started.
+    pub(crate) fn wanted(&self, tree: &ProcTree<'_>, roots: &[TabRoot]) -> HashSet<u32> {
+        let mut wanted = HashSet::new();
+        for root in roots {
+            wanted.extend(tree.descendants(root.pid));
+            for &(pid, started) in self.seen.get(&root.tab_id).into_iter().flatten() {
+                let alive = tree.get(pid).is_some_and(|s| s.started_us == started);
+                if alive && !wanted.contains(&pid) {
+                    wanted.extend(tree.descendants(pid));
+                }
+            }
+        }
+        wanted
+    }
+
+    /// Notes what is in the tree of each tab now, without the rows. Only a
+    /// look that sees a process below the shell makes it part of the tab, so
+    /// this is done also at a tick at which no numbers are wanted.
+    pub(crate) fn follow(&mut self, procs: &[ProcSample], roots: &[TabRoot]) {
+        let tree = ProcTree::new(procs);
+        self.forget_closed(roots);
+        for root in roots {
+            self.follow_tab(&tree, root);
+        }
+    }
+
+    fn forget_closed(&mut self, roots: &[TabRoot]) {
+        self.seen
+            .retain(|tab, _| roots.iter().any(|root| &root.tab_id == tab));
+        self.shell
+            .retain(|tab, _| roots.iter().any(|root| &root.tab_id == tab));
+    }
+
+    /// Returns what is below the shell of the tab now.
+    fn follow_tab(&mut self, tree: &ProcTree<'_>, root: &TabRoot) -> HashSet<(u32, u64)> {
+        let alive = |pid: u32, started: u64| tree.get(pid).is_some_and(|s| s.started_us == started);
+        let seen = self.seen.entry(root.tab_id.clone()).or_default();
+        // Dead keys go first: a pid that ended and was used again must not be
+        // walked as the old process.
+        seen.retain(|&(pid, started)| alive(pid, started));
+        let shell = tree.get(root.pid).and_then(|sample| {
+            let known = self
+                .shell
+                .entry(root.tab_id.clone())
+                .or_insert((root.pid, sample.started_us));
+            if known.0 != root.pid {
+                *known = (root.pid, sample.started_us);
+            }
+            (known.1 == sample.started_us).then_some(root.pid)
+        });
+        let mut in_tree = HashSet::new();
+        if let Some(shell) = shell {
+            for pid in tree.descendants(shell) {
+                if let Some(sample) = tree.get(pid) {
+                    in_tree.insert((sample.pid, sample.started_us));
+                }
+            }
+        }
+        seen.extend(in_tree.iter().copied());
+        // Walk again from the processes that left the tree: what they start
+        // later is part of the tab too.
+        let detached: Vec<(u32, u64)> = seen.iter().copied().collect();
+        for (pid, _) in detached {
+            for below in tree.descendants(pid) {
+                if let Some(sample) = tree.get(below) {
+                    seen.insert((sample.pid, sample.started_us));
+                }
+            }
+        }
+        in_tree
+    }
+
     /// One refresh: the rows of every tab in `input.roots`.
     pub(crate) fn update(&mut self, input: Input<'_>, probe: &mut dyn Probe) -> Vec<TabProcesses> {
         let tree = ProcTree::new(input.procs);
-        let alive = |pid: u32, started: u64| tree.get(pid).is_some_and(|s| s.started_us == started);
-        self.seen
-            .retain(|tab, _| input.roots.iter().any(|root| &root.tab_id == tab));
-        self.shell
-            .retain(|tab, _| input.roots.iter().any(|root| &root.tab_id == tab));
+        self.forget_closed(input.roots);
         let mut out = Vec::with_capacity(input.roots.len());
         for root in input.roots {
-            let seen = self.seen.entry(root.tab_id.clone()).or_default();
-            // Dead keys go first: a pid that ended and was used again must not be
-            // walked as the old process.
-            seen.retain(|&(pid, started)| alive(pid, started));
-            let shell = tree.get(root.pid).and_then(|sample| {
-                let known = self
-                    .shell
-                    .entry(root.tab_id.clone())
-                    .or_insert((root.pid, sample.started_us));
-                if known.0 != root.pid {
-                    *known = (root.pid, sample.started_us);
-                }
-                (known.1 == sample.started_us).then_some(root.pid)
-            });
-            let mut in_tree = HashSet::new();
-            if let Some(shell) = shell {
-                for pid in tree.descendants(shell) {
-                    if let Some(sample) = tree.get(pid) {
-                        in_tree.insert((sample.pid, sample.started_us));
-                    }
-                }
-            }
-            seen.extend(in_tree.iter().copied());
-            // Walk again from the processes that left the tree: what they start
-            // later is part of the tab too.
-            let detached: Vec<(u32, u64)> = seen.iter().copied().collect();
-            for (pid, _) in detached {
-                for below in tree.descendants(pid) {
-                    if let Some(sample) = tree.get(below) {
-                        seen.insert((sample.pid, sample.started_us));
-                    }
-                }
-            }
+            let in_tree = self.follow_tab(&tree, root);
+            let seen = &self.seen[&root.tab_id];
 
             let on_page = input.detail_tab == Some(root.tab_id.as_str());
             let mut rows: Vec<ProcessRow> = seen
