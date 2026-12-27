@@ -363,6 +363,47 @@ mod tests {
         assert_eq!(page.title(), crate::window_title(crate::instance_name()));
     }
 
+    /// The record begins while the window is made, so the turn is measured
+    /// from before (#435).
+    #[test]
+    fn the_making_of_the_window_is_in_the_record() {
+        let folder = std::env::temp_dir().join(format!("rt-start-record-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("slow.jsonl");
+        let (wake, wakes) = mpsc::channel();
+        let wake = Arc::new(move || {
+            let _ = wake.send(());
+        });
+        let kept = file.clone();
+        let window = StartWindow::asking(
+            wake,
+            || Asked::Alone,
+            move |asked| {
+                std::thread::sleep(Duration::from_millis(200));
+                let record = crate::slow_record::Record::with(kept, || false, || false);
+                crate::slow_record::watch(&record.unwrap());
+                then(asked)
+            },
+        );
+        let mut window = Runtime::new(window).unwrap();
+        while said(&window).is_none() {
+            wakes.recv_timeout(Duration::from_secs(30)).unwrap();
+            window.wake().unwrap();
+        }
+        crate::slow_record::turn_ends();
+        let end = Instant::now() + Duration::from_secs(20);
+        let line = loop {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            if text.ends_with('\n') {
+                break text;
+            }
+            assert!(Instant::now() < end, "no line");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(line.contains(r#""open window":"#), "{line}");
+    }
+
     /// The next window hears what the host told the first one.
     #[test]
     fn the_window_that_follows_knows_its_host() {

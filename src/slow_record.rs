@@ -419,7 +419,7 @@ fn turn_begins() {
     });
 }
 
-fn turn_ends() {
+pub(crate) fn turn_ends() {
     in_turn(|turn| {
         let shared = &turn.record.0;
         shared.turns.open.store(false, Ordering::SeqCst);
@@ -464,6 +464,15 @@ pub(crate) fn watch(record: &Record) {
     if first {
         macos::observe_this_thread();
     }
+}
+
+/// The window is being made, and with it the record: what [`watch`] measures
+/// first began here.
+#[must_use]
+pub(crate) struct Opening;
+
+pub(crate) fn opening() -> Opening {
+    Opening
 }
 
 /// One turn of this thread, for a test without a run loop.
