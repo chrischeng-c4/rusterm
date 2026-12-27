@@ -17,7 +17,6 @@ pub(crate) const CODEX: Agent = Agent {
     pasted,
     hindrance,
     // It draws its box before its first report.
-    reports_by_job: true,
 };
 
 fn read(screen: &Snapshot) -> Option<Content> {

@@ -119,11 +119,14 @@ model.
   Enter the box must not be in shell mode. This differs from Claude Code, where a
   message that starts with `!` is meant to run as a command
   ([message-and-draft.md](message-and-draft.md)).
+- **A command with `/` stays a command**, as in Claude Code: `tab send /status`
+  runs it. Only `!` is made into text.
 - **A blank at the end**, for the menus of `@` and `$`. Before Enter no menu may
   be open.
 - **Not before the first report of this run.** The screen shows a box before
   that, which proves nothing. A report that another job of the tab has sent does
-  not count.
+  not count, and neither does a result whose job `rustermd` does not say
+  ([message-and-draft.md](message-and-draft.md#a-report-of-an-earlier-run)).
 
 ## Hooks
 

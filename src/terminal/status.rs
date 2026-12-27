@@ -43,7 +43,7 @@ pub enum State {
 
 impl State {
     /// Whether the state stays when its program has ended.
-    fn is_a_result(self) -> bool {
+    pub(crate) fn is_a_result(self) -> bool {
         matches!(self, State::Done | State::Error)
     }
 }

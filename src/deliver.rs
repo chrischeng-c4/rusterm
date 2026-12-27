@@ -616,10 +616,14 @@ fn attempt(
     // told.
     let front = (!text.trim().is_empty()).then(|| tab.in_front()).flatten();
     if let Some(front) = front {
-        // An earlier run can have left its report. An older `rustermd` does not
-        // say which job sent it.
-        let job = now.status.as_ref().and_then(|status| status.job);
-        let other = front.reports_by_job && job.zip(tab.front_job()).is_some_and(|(a, b)| a != b);
+        // An earlier run can have left its report: of its reports, only a
+        // result stays when it ends. An older `rustermd` does not say which job
+        // sent one, so no result of it counts.
+        let job = tab.front_job();
+        let other = now.status.as_ref().is_some_and(|status| match status.job {
+            Some(of) => job.is_some_and(|job| job != of),
+            None => status.state.is_a_result(),
+        });
         if !front.reports(&now) || other {
             return Ok(Err(Why::NotReported(front.program)));
         }

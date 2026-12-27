@@ -15,7 +15,6 @@ pub(crate) const AGY: Agent = Agent {
     holds,
     pasted,
     hindrance: |_| None,
-    reports_by_job: false,
 };
 
 /// An Enter right behind a backslash only makes a new line. As for Claude Code;

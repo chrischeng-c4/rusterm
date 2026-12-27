@@ -156,12 +156,22 @@ time. The table has `agy` and, since
 | whether the box holds exactly this message, also as a mark for a long paste | [below](#antigravity-agy) | [below](#codex) |
 | what is pasted | the message, with a blank behind a final `\` | the message with a blank behind it, and one in front of a first `!` |
 | what else stops the Enter | nothing | shell mode, an open menu |
-| which report counts | that of `agy` | that of the `codex` in front, not one of an earlier job |
+| which report counts | that of `agy`, [of this run](#a-report-of-an-earlier-run) | that of `codex`, of this run |
 
 Before the first report of an agent, a text with Enter is not typed when its
 process runs in front, also when the report of another program is still in the
 tab. Both ways of writing look: the direct one of the window, for a tab without
 a report, hands the message over.
+
+### A report of an earlier run
+
+A `done` or `error` stays in the tab when its program has ended. So an `agy` or
+`codex` that is started again must not count it: it can be asking to trust its
+folder. `rustermd` says which job sent a report, and it has to be the job in
+front. A `rustermd` of an earlier version does not say it. Then it cannot be
+told, and no `done` or `error` counts: a tab whose agent has finished its turn
+gets no text with Enter until `rustermd` was restarted. The other states count,
+because such a `rustermd` drops them when their job loses the terminal.
 
 **Claude Code does not use this way.** Its own puts a draft aside and gets it
 back (`Ctrl+S`, the stash), shows with a blank that the box takes input, waits
@@ -244,11 +254,8 @@ with `\` needs nothing else.
 it. `msg send` puts the name of the sender first, so its text is never a command.
 
 **The first report.** `codex` draws a box before it asks to trust a folder. So
-nothing is typed until the `codex` in front has reported in this run. After a
-`codex` that was killed, its last `done` or `error` can still be in the tab. It
-does not count: `rustermd` says which job sent the report, and it has to be the
-job in front. A `rustermd` of an earlier version does not say it, and then the
-name of the program in the report is all there is until `rustermd` was updated.
+nothing is typed until the `codex` in front has reported in this run
+([above](#a-report-of-an-earlier-run)).
 
 The message is sent when the box is empty after Enter. When that does not show,
 because the text is still there (seen once in three tries while `codex` worked)
@@ -281,6 +288,7 @@ it; that would need a design first.
 - A shell in whose tab the report of an `agy` stays, and that does not mark its
   prompt, gets no message: there is no box to read. `agy` takes its report back
   when it ends with `/exit`.
+- After an update of Rusterm, the `rustermd` that still runs can be of an earlier version. Then `agy` and `codex` get no message after a turn, until it was restarted.
 - A `codex` that never reports (`codex exec`, `codex login`, an older version) gets no text with Enter for as long as it runs. `tab send --no-enter` still types it.
 - Before its first report a `codex` is known by the name of the program in front, or of a program in the group of a `node` in front. Under another name the message is typed as into a shell. The install with npm was not tried.
 - A `tab send` to `codex` that names a command and gets an error from it (`/model and words`) is answered as sent: the box is empty, and nothing tells the two apart.

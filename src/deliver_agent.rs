@@ -34,8 +34,6 @@ pub(crate) struct Agent {
     pub(crate) pasted: fn(&str) -> String,
     /// What else on the screen stops the Enter.
     pub(crate) hindrance: fn(&Snapshot) -> Option<Why>,
-    /// A report counts only when the job in front has sent it.
-    pub(crate) reports_by_job: bool,
 }
 
 pub(crate) const AGENTS: &[Agent] = &[agy::AGY, codex::CODEX];
@@ -76,7 +74,7 @@ pub(crate) fn in_front(agents: &'static [Agent], shell: Option<u32>) -> Option<&
 pub(crate) fn front_job(shell: Option<u32>) -> Option<u32> {
     let shell = shell.and_then(process)?;
     let group = shell.e_tpgid;
-    (group != 0).then(|| if group == shell.pbi_pgid { 0 } else { group })
+    (group != 0).then_some(if group == shell.pbi_pgid { 0 } else { group })
 }
 
 fn name(pid: u32) -> Option<Vec<u8>> {
