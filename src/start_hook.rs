@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use crate::claude_tab::{self, PLUGIN_DIRS};
 use crate::cli::AGENT_BRIEF;
+use crate::context_usage::{read_plain, INPUT_LIMIT};
 use crate::names::{var, CLI};
 use crate::terminal::SpawnOptions;
 
@@ -110,11 +111,14 @@ pub(crate) fn offer(options: &mut SpawnOptions, args: Option<String>) {
 }
 
 /// Keeps a tab from being marked, when a settings file of Claude Code that it
-/// uses turns the hook off.
+/// uses turns the hook off, or is there and cannot be read to tell.
 pub(crate) fn respect(options: &mut SpawnOptions, settings: &[&Path]) {
     let off = settings
         .iter()
-        .any(|file| fs::read_to_string(file).is_ok_and(|text| turned_off(&text)));
+        .any(|file| match read_plain(file, INPUT_LIMIT, true) {
+            Some(text) => turned_off(&String::from_utf8_lossy(&text)),
+            None => fs::metadata(file).is_ok(),
+        });
     if off {
         options.env.push((MARK.into(), NEVER.into()));
     }

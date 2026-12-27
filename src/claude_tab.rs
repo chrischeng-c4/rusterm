@@ -82,16 +82,22 @@ fn intact(folder: &Path, files: &[(&str, String)]) -> bool {
             .all(|(file, text)| holds(&folder.join(file), text))
 }
 
-/// A file of the user beside the plugin that Claude Code neither runs nor reads:
-/// a text file or what Finder leaves, directly in the folder.
-fn is_note(folder: &Path, path: &Path) -> bool {
+/// A file itself that nobody can run.
+fn is_data(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    let named = path.extension() == Some(OsStr::new("txt"))
-        || path.file_name() == Some(OsStr::new(".DS_Store"));
-    named
-        && path.parent() == Some(folder)
-        && fs::symlink_metadata(path)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 == 0)
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 == 0)
+}
+
+/// What Finder leaves in a folder that somebody opened. It never counts.
+fn is_finder(path: &Path) -> bool {
+    path.file_name() == Some(OsStr::new(".DS_Store")) && is_data(path)
+}
+
+/// A text file of the user beside the plugin, directly in the folder. Claude Code
+/// neither runs nor reads it.
+fn is_note(folder: &Path, path: &Path) -> bool {
+    path.extension() == Some(OsStr::new("txt")) && path.parent() == Some(folder) && is_data(path)
 }
 
 /// Writes the plugin of this build below `data` and returns its folder.
@@ -105,7 +111,7 @@ pub(crate) fn write_plugin(data: &Path) -> io::Result<PathBuf> {
 ///
 /// A folder with something in it that Rusterm did not write is replaced all the
 /// same, and kept under another name. Only when `may_stay` says so for all of it,
-/// and the hooks are as written, it is left as it is, with an error.
+/// and every file is as written, it is left as it is.
 pub(crate) fn write_folder(
     data: &Path,
     name: &str,
@@ -130,25 +136,12 @@ pub(crate) fn write_folder(
         Vec::new()
     };
     let added = !strange.is_empty();
-    let hooks_as_written = || {
-        files
-            .iter()
-            .filter(|(file, _)| file.starts_with("hooks/"))
-            .all(|(file, text)| holds(&folder.join(file), text))
-    };
-    if added && strange.iter().all(|path| may_stay(&folder, path)) && hooks_as_written() {
-        return Err(io::Error::other(format!(
-            "{} holds {}, which is not of {CLI}. It is left as it is, and is not updated. Move it away to update it.",
-            folder.display(),
-            strange[0].strip_prefix(&folder).unwrap_or(&strange[0]).display()
-        )));
-    }
     let written = || {
         files
             .iter()
             .all(|(file, text)| holds(&folder.join(file), text))
     };
-    if !added && written() {
+    if strange.iter().all(|path| may_stay(&folder, path)) && written() {
         return Ok(folder);
     }
     fs::create_dir_all(data)?;
@@ -203,9 +196,9 @@ fn strangers(folder: &Path, files: &[(&str, String)]) -> Vec<PathBuf> {
                 true => Path::new(file).starts_with(name),
                 false => Path::new(file) == name,
             });
-            if !ours {
+            if !ours && !is_finder(&path) {
                 found.push(path);
-            } else if is_dir {
+            } else if ours && is_dir {
                 open.push(path);
             }
         }
@@ -229,7 +222,14 @@ fn remove_ours(folder: &Path, files: &[(&str, String)]) {
         let file = folder.join(name);
         let _ = fs::remove_file(&file);
         for dir in file.ancestors().skip(1) {
-            if !dir.starts_with(folder) || fs::remove_dir(dir).is_err() {
+            if !dir.starts_with(folder) {
+                break;
+            }
+            let finder = dir.join(".DS_Store");
+            if is_finder(&finder) {
+                let _ = fs::remove_file(finder);
+            }
+            if fs::remove_dir(dir).is_err() {
                 break;
             }
         }

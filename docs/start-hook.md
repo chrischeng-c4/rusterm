@@ -43,7 +43,9 @@ which way it has:
   `RUSTERM_START_HOOK` away from it.
 - The `settings.json` of Claude Code that the tab uses can turn hooks off
   (`disableAllHooks`, `allowManagedHooksOnly`) or set `CLAUDE_CODE_PLUGIN_DIRS`
-  itself. Then the tab keeps the old way.
+  itself. Then the tab keeps the old way. The same when such a file is there and
+  cannot be read to tell: it is no regular file, or is larger than 1 MiB. Reading
+  it never waits.
 
 ### Claude Code: what the hook does
 
@@ -92,10 +94,14 @@ again **at each tab that opens**, and nothing is written through a link.
 
 - A folder with something in it that Rusterm did not write, or with a part that
   cannot be listed, gives way to a clean one. The old one is kept beside it as
-  `.<name>-kept-<id>`; nothing is deleted.
-- One exception for the plugin folder: a text file or `.DS_Store` of the user,
-  directly in it, stays, as long as the hooks are as written. The folder is then
-  not updated.
+  `.<name>-kept-<id>`; nothing is deleted. Rusterm does not remove these folders
+  later either: they hold what somebody else wrote, and a removal cannot be undone.
+  They are moved, not copied, and one appears only when something was added to
+  the folder.
+- A `.DS_Store` that Finder leaves does not count.
+- One exception for the plugin folder: a text file of the user, directly in it,
+  stays while every file of Rusterm is as written. At an update it moves with the
+  old folder.
 - A folder is given to an agent only when every file in it that Rusterm writes is
   as this build writes it, is a file itself, and nothing else stands there but such
   a note. Otherwise the tab gets none and is not marked, and Rush adds the text as
