@@ -888,6 +888,23 @@ mod tests {
         assert_eq!(missing, ["waits", "also-waits"]);
     }
 
+    /// As `also_holding` orders them: by the profiles, not the active one
+    /// first. The tab that is named is the one that loses the id.
+    #[test]
+    fn doubles_are_named_in_the_order_of_the_profiles() {
+        let desk = |name: &str| {
+            serde_json::json!({ "workspaces": [{ "tabs": [
+                { "folder": name, "claude_session_id": "x" },
+            ] }] })
+        };
+        let mut saved = desk("/second");
+        saved["profile_index"] = 1.into();
+        saved["inactive"] = serde_json::json!([desk("/first")]);
+        let mut missing = Vec::new();
+        name_the_doubles(&saved, &mut missing);
+        assert_eq!(missing, ["second"]);
+    }
+
     pub(super) fn scratch(label: &str) -> PathBuf {
         let dir = PathBuf::from(format!(
             "/tmp/hg-claude-scan-{}-{label}",
