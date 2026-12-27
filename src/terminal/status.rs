@@ -729,7 +729,9 @@ impl Records {
                 || (record.done_with() && record.sender != Some(group))
                 || (record.sender == Some(group) && record.processes.is_some() && !record.left)
         };
-        if group != shell && self.kept.is_empty() && self.list.iter().all(settled) {
+        let settled = self.kept.is_empty() && self.list.iter().all(settled);
+        // It can have ended with the terminal still its own.
+        if group != shell && settled && look.there(group) {
             return Some(group);
         }
         let seen = RefCell::new(Vec::<(i32, Vec<Member>)>::new());

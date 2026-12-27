@@ -36,7 +36,7 @@ A report comes back only when it is certain that it is not an old one. In doubt 
 - Each job has its own copy. A second Claude Code that was started while the first one is stopped never gets the report of the first.
 - This is all in `rustermd`, and the protocol has not changed. A restart of the window while a program is stopped changes nothing: the new window gets the report from `rustermd` after `fg`. A `rustermd` of an earlier version drops the report as before, until it was restarted.
 
-What this costs after each piece of output: while the job in front has sent every report, one `tcgetpgrp`. While a stopped job is kept, one list of each such job's processes, with two calls for each process. The calls for the open files of a process are made once after a report.
+What this costs after each piece of output: while the job in front has sent every report, one `tcgetpgrp` and a check that the job is still there (one list of its processes and one call for each). While a stopped job is kept, one list of each such job's processes, with two calls for each process. The calls for the open files of a process are made once after a report.
 
 What it cannot see: a program that reported and ended before `rustermd` looked at its processes, a few milliseconds. Its report comes back when the rest of its job was stopped with it. A program whose stdin, stdout and stderr are all redirected, that writes its report to `/dev/tty` and ends under a wrapper before `Ctrl+Z`, has its report back after `fg`: it cannot be told apart from a hook that ends early and whose report has to stay. And a shell that reports with OSC 7501 by itself makes every stopped program in its tab lose the reports that it names.
 
