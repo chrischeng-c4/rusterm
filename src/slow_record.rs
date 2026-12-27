@@ -504,6 +504,14 @@ impl Drop for Opening {
     }
 }
 
+/// Writes the count of the turns now.
+#[cfg(test)]
+pub(crate) fn count_ends() {}
+
+/// How long one line of the count covers.
+#[cfg(test)]
+pub(crate) fn count_every(_every: Duration) {}
+
 /// One turn of this thread, for a test without a run loop.
 #[doc(hidden)]
 pub fn turn<T>(act: impl FnOnce() -> T) -> T {

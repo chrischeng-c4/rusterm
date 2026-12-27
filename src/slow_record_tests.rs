@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::slow_record::{
-    control_part, opening, part, pressed, turn, turn_ends, watch, Record, Times, LIMIT, MOST_BYTES,
+    control_part, count_ends, count_every, opening, part, pressed, turn, turn_ends, watch, Record,
+    Times, LIMIT, MOST_BYTES,
 };
 
 const LATE: Duration = Duration::from_millis(150);
@@ -566,4 +567,107 @@ fn a_turn_of_the_run_loop_is_measured_without_its_waits() {
     assert!(ms(&line["parts"]["telemetry"]) >= LATE.as_millis());
     assert!(ms(&line["rest"]) < 1000, "with a wait: {line}");
     assert_eq!(read(&folder.file()).len(), 1);
+}
+
+fn counts(folder: &Folder) -> PathBuf {
+    folder.0.join("turns.jsonl")
+}
+
+/// The thread runs on a processor for so long.
+fn busy(how_long: Duration) {
+    // SAFETY: the clock is one that macOS knows.
+    let ran = || unsafe {
+        let mut now: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now);
+        Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+    };
+    let start = ran();
+    while ran() - start < how_long {}
+}
+
+/// What made the thread work, as `redraws` and the parts say it (#467).
+#[test]
+fn a_count_says_what_made_the_thread_work() {
+    let folder = Folder::new("count");
+    watch(&record(&folder));
+    for _ in 0..3 {
+        turn(|| {
+            crate::redraws::arrived("shown tab");
+            let _view = part("view");
+            busy(Duration::from_millis(2));
+        });
+    }
+    turn(|| {
+        crate::redraws::arrived("hidden tab");
+        crate::redraws::arrived("hidden tab");
+    });
+    turn(|| {
+        crate::redraws::arrived("system metrics");
+        crate::redraws::arrived("hidden tab");
+    });
+    turn(|| drop(part("key")));
+    turn(|| {});
+    count_ends();
+    let line = first(&counts(&folder));
+    let turns = &line["turns"];
+    assert_eq!(turns["shown tab"]["n"], 3, "{line}");
+    assert_eq!(turns["shown tab"]["view"], 3, "{line}");
+    assert!(turns["shown tab"]["ms"].as_f64().unwrap() >= 6., "{line}");
+    assert_eq!(turns["hidden tab"]["n"], 1, "{line}");
+    assert_eq!(turns["hidden tab"]["view"], 0, "{line}");
+    assert_eq!(turns["hidden tab + system metrics"]["n"], 1, "{line}");
+    assert_eq!(turns["key"]["n"], 1, "{line}");
+    assert_eq!(turns["none"]["n"], 1, "{line}");
+    assert_eq!(line["values"]["hidden tab"], 3, "{line}");
+    assert_eq!(line["values"]["shown tab"], 3, "{line}");
+    assert!(line["thread"].as_f64().unwrap() >= 6., "{line}");
+    assert!(line["s"].is_u64(), "{line}");
+}
+
+#[test]
+fn a_count_is_written_when_its_time_is_over_and_starts_anew() {
+    let folder = Folder::new("period");
+    watch(&record(&folder));
+    turn(|| crate::redraws::arrived("answer"));
+    assert!(!counts(&folder).exists(), "its time is not over");
+    count_every(Duration::ZERO);
+    turn(|| crate::redraws::arrived("hive"));
+    turn(|| crate::redraws::arrived("telemetry"));
+    let lines = until("two counts", || {
+        let lines = read(&counts(&folder));
+        (lines.len() >= 2).then_some(lines)
+    });
+    assert_eq!(lines[0]["values"]["answer"], 1, "{}", lines[0]);
+    assert_eq!(lines[0]["values"]["hive"], 1, "{}", lines[0]);
+    assert!(lines[1]["values"].get("answer").is_none(), "{}", lines[1]);
+    assert_eq!(lines[1]["turns"]["telemetry"]["n"], 1, "{}", lines[1]);
+}
+
+static UNSEEN: AtomicBool = AtomicBool::new(false);
+
+#[test]
+fn a_count_has_the_turns_that_nobody_saw() {
+    let folder = Folder::new("unseen");
+    let hidden = || UNSEEN.load(Ordering::SeqCst);
+    watch(&Record::with(folder.file(), hidden, || false).unwrap());
+    turn(|| {});
+    UNSEEN.store(true, Ordering::SeqCst);
+    turn(|| {});
+    turn(|| {});
+    count_ends();
+    let line = first(&counts(&folder));
+    assert_eq!(line["unseen"], 2, "{line}");
+    assert_eq!(line["turns"]["none"]["n"], 3, "{line}");
+}
+
+/// A name that is not on the list of the code does not get into the file.
+#[test]
+fn a_count_has_only_names_from_its_list() {
+    let folder = Folder::new("names");
+    watch(&record(&folder));
+    turn(|| crate::redraws::arrived("made up"));
+    count_ends();
+    let line = first(&counts(&folder));
+    assert_eq!(line["values"]["other"], 1, "{line}");
+    assert!(!line.to_string().contains("made up"), "{line}");
 }
