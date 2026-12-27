@@ -32,6 +32,7 @@ mod shell;
 mod snapshot;
 mod status;
 
+use status::Look as _;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fmt;
@@ -218,6 +219,9 @@ struct Shared {
     exited: Box<dyn Fn() + Send + Sync>,
     /// Called when the status of the program is another.
     status: Box<dyn Fn() + Send + Sync>,
+    /// Another thread changed the status. The I/O thread calls `status` for
+    /// it.
+    untold: AtomicBool,
 }
 
 impl Shared {
@@ -349,6 +353,7 @@ impl Terminal {
             wake: Box::new(wake),
             output: Box::new(output),
             exited: Box::new(exited),
+            untold: AtomicBool::new(false),
             status: Box::new(status),
         });
         let hangup_grace = options.hangup_grace;
@@ -514,7 +519,32 @@ impl Terminal {
     /// What the programs in the terminal report of themselves with OSC 7501,
     /// of the most urgent record. `None` without a report.
     pub fn program_status(&self) -> Option<ProgramStatus> {
+        self.bring_back();
         self.shared.screen.lock().status()
+    }
+
+    /// A job that was stopped and has the terminal again gets its records back
+    /// with its next output. One that writes nothing gets them here.
+    fn bring_back(&self) {
+        let jobs = pty::Jobs {
+            master: &self.shared.master,
+            session: self.pid as libc::pid_t,
+        };
+        {
+            let mut screen = self.shared.screen.lock();
+            // Without anything kept, no system call.
+            if screen.exit().is_some() || !screen.records.keeps_any() {
+                return;
+            }
+            if !screen.records.keeps(jobs.group()) {
+                return;
+            }
+            screen.records.jobs(jobs.session, &jobs);
+        }
+        // Not on this thread: who only asks can hold a lock that the one who
+        // is told takes too, and the thread of the window does not wait.
+        self.shared.untold.store(true, Ordering::Release);
+        self.shared.queue.wake();
     }
 
     /// The user has turned to the terminal: what is done or failed is seen.

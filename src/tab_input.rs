@@ -2,6 +2,7 @@
 //! window puts it in a queue for each tab, and a worker sends one after the
 //! other. See `docs/window-and-rustermd.md`.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::daemon::{DaemonRequest, DaemonResponse};
 use crate::daemon_client::{DaemonClient, CLIENT_IO_TIMEOUT};
-use crate::deliver::{asks, half_written_after, try_now, Answer, Message, Tab};
+use crate::deliver::{self, asks, half_written_after, try_now, Answer, Message, Tab};
 use crate::last_keys::LastKeys;
 use crate::live::SessionId;
 use crate::names::CLI;
@@ -601,8 +602,18 @@ impl Shared {
         if self.given_up(course) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        self.wait_for(request, &|on_its_way| !on_its_way && self.given_up(course))
-            .map(|_| ())
+        let left = Cell::new(false);
+        let sent = self.wait_for(request, &|on_its_way| {
+            left.set(on_its_way);
+            !on_its_way && self.given_up(course)
+        });
+        match sent {
+            // A tab that closes for good does not wait for the answer.
+            Err(error) if left.get() && error.kind() == io::ErrorKind::Interrupted => {
+                Err(deliver::on_its_way())
+            }
+            sent => sent.map(|_| ()),
+        }
     }
 
     /// The answer to a question that changes nothing, so it may be asked
@@ -631,7 +642,8 @@ impl Shared {
                     crate::names::daemon!()
                 );
             }
-            self.stop.load(Ordering::Acquire) || give_up(on_its_way)
+            // Asked first, so that it hears how far the request is.
+            give_up(on_its_way) || self.stop.load(Ordering::Acquire)
         })
     }
 
@@ -742,6 +754,9 @@ impl Tab for InTurn<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::{channel, Sender};
 
     use super::*;
@@ -791,6 +806,107 @@ mod tests {
 
     fn end() -> Instant {
         Instant::now() + Duration::from_secs(20)
+    }
+
+    /// A `rustermd` that is late with one answer: it gets the write of this
+    /// number and carries it out, and its answer stays here.
+    fn late_with(write: usize, real: &std::path::Path, path: &std::path::Path) {
+        let listener = UnixListener::bind(path).unwrap();
+        let real = real.to_owned();
+        let writes = Arc::new(AtomicUsize::new(0));
+        thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let Ok(server) = UnixStream::connect(&real) else {
+                    return;
+                };
+                let writes = Arc::clone(&writes);
+                thread::spawn(move || {
+                    let mut requests = BufReader::new(client.try_clone().unwrap());
+                    let mut answers = BufReader::new(server.try_clone().unwrap());
+                    let (mut client, mut server) = (client, server);
+                    let (mut request, mut answer) = (String::new(), String::new());
+                    while requests.read_line(&mut request).is_ok_and(|n| n > 0) {
+                        server.write_all(request.as_bytes()).unwrap();
+                        if answers.read_line(&mut answer).unwrap() == 0 {
+                            return;
+                        }
+                        let typed = request.contains(r#""op":"write_user""#);
+                        if typed && writes.fetch_add(1, Ordering::SeqCst) + 1 == write {
+                            // Held until the client gives the connection up.
+                            let _ = requests.read_line(&mut request);
+                            return;
+                        }
+                        if client.write_all(answer.as_bytes()).is_err() {
+                            return;
+                        }
+                        request.clear();
+                        answer.clear();
+                    }
+                });
+            }
+        });
+    }
+
+    /// The answer to a message for a shell whose tab is closed while the write
+    /// of this number is on its way.
+    fn closed_while_sending(name: &str, write: usize) -> (String, crate::caller::Outcome) {
+        let socket = |end: &str| {
+            std::path::PathBuf::from(format!(
+                "/tmp/rt-in-{}-{name}{end}.sock",
+                std::process::id()
+            ))
+        };
+        let (real, path) = (socket("-real"), socket(""));
+        let server = DaemonServer::start(&real).unwrap();
+        late_with(write, &real, &path);
+        let client = Arc::new(DaemonClient::connect(&path).unwrap());
+        let request = SpawnSessionRequest::from_options(
+            "w".into(),
+            SpawnOptions::new("/bin/cat", "/"),
+            false,
+        );
+        let id = client.spawn_session(request).unwrap().id;
+        let queue = Queue::new(&client, id, Arc::<Told>::default() as Arc<dyn Heard>);
+        let (reply, answer) = sync_channel(1);
+        let message = Message {
+            text: "hi".to_owned(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now(),
+            whom: Default::default(),
+            met: Default::default(),
+        };
+        queue.put(Change::Message { message, reply }).unwrap();
+        let deadline = end();
+        let sent = loop {
+            let typed = server.state().get_session_info(id).unwrap().user_input_seq;
+            if typed == write as u64 {
+                break typed;
+            }
+            assert!(Instant::now() < deadline, "{typed} writes");
+            thread::sleep(Duration::from_millis(5));
+        };
+        queue.close();
+        let answer = answer.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(sent, write as u64);
+        server.shutdown();
+        let _ = std::fs::remove_file(&path);
+        answer.not_sent().expect("not sent")
+    }
+
+    /// The Enter is at `rustermd` when the tab is closed for good.
+    #[test]
+    fn a_message_whose_enter_is_on_its_way_may_have_been_sent() {
+        let (reason, outcome) = closed_while_sending("late-enter", 2);
+        assert_eq!(outcome, crate::caller::Outcome::Unknown, "{reason}");
+        assert!(reason.contains("may have been sent"), "{reason}");
+    }
+
+    /// The same for the text of a shell: it can have run.
+    #[test]
+    fn a_message_whose_text_is_on_its_way_may_have_been_sent() {
+        let (reason, outcome) = closed_while_sending("late-text", 1);
+        assert_eq!(outcome, crate::caller::Outcome::Unknown, "{reason}");
     }
 
     #[test]

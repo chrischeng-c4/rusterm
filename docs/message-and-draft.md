@@ -21,6 +21,25 @@ These rules hold for `msg send`, for `tab send` with a text and Enter, and for t
 
 **Auto-Ask** runs in `rustermd` and not in the queue of the window. It types only into an empty box and never presses `Ctrl+S`: with a draft in the box the user is writing already. It works like this only after `rustermd` was updated.
 
+## A program that was stopped
+
+Issue [#375](https://github.com/chrischeng-c4/rusterm/issues/375). A report is tied to the job that had the terminal when it arrived: its process group. `rustermd` drops the unfinished reports of a job when the shell has the terminal again, which it sees after it has read output, and at a prompt mark (OSC 133). Claude Code does not report again after `fg`.
+
+So before a report goes, `rustermd` keeps a copy when the job is **stopped**. From then on the unfinished report is not shown, and the tab is a shell: a text is typed at the shell, keys that waited for Claude Code are not typed, and Auto-Ask does nothing. When the job has the terminal again, the report is back and the rules above hold as before `Ctrl+Z`. A `done` or `error` stays shown meanwhile, as after the end of a program. A shell that runs inside the job and marks no prompts has the job's process group, so `rustermd` does not see it as a shell.
+
+A report comes back only when it is certain that it is not an old one. In doubt it is dropped, and the tab is as it was before #375.
+
+- **The same processes.** At the first look after a report, `rustermd` notes the processes of the job that have the terminal as their input or output, each by its id and its start time (all of the job when none has). Each of them has to be there at the stop and at `fg`. So the report of a program that had the terminal and has ended does not come back, also under a wrapper that lives on, and a process id that another program has got by then counts for nothing. A helper without the terminal, such as `caffeinate` under Claude Code, may come and go.
+- **Another user.** Nothing can be read about a process of another user. When the leader of the job is one, as with `top` or `sudo`, its report stays while the job is in front, and is not kept over a stop. Another such process, such as the `ps` that Claude Code runs while it starts, is left out. So a report that such a process sent below a leader of the user can come back after `fg`, also when it has ended.
+- **Nothing newer.** A newer report of the same job takes the place of the kept one, also a `clear` or a `done`. So does a report that arrives while the shell has the terminal, whoever sent it, when it names the same record: it can be one of a job in the background.
+- **Not in the background.** When the job is seen to run again without having the terminal (`bg`), the copy is dropped.
+- Each job has its own copy. A second Claude Code that was started while the first one is stopped never gets the report of the first.
+- This is all in `rustermd`, and the protocol has not changed. A restart of the window while a program is stopped changes nothing: the new window gets the report from `rustermd` after `fg`. A `rustermd` of an earlier version drops the report as before, until it was restarted.
+
+What this costs after each piece of output: while the job in front has sent every report, one `tcgetpgrp` and a check that the job is still there (one list of its processes and one call for each). While a stopped job is kept, one list of each such job's processes, with two calls for each process. The calls for the open files of a process are made once after a report.
+
+What it cannot see: a program that reported and ended before `rustermd` looked at its processes, a few milliseconds. Its report comes back when the rest of its job was stopped with it. A program whose stdin, stdout and stderr are all redirected, that writes its report to `/dev/tty` and ends under a wrapper before `Ctrl+Z`, has its report back after `fg`: it cannot be told apart from a hook that ends early and whose report has to stay. And a shell that reports with OSC 7501 by itself makes every stopped program in its tab lose the reports that it names.
+
 ## How the box is read
 
 The screen is the only sign. `src/input_box.rs` reads the cells with their colours and attributes, not only the text. What it relies on was looked at in Claude Code 2.1.357 on 2026-12-23, at 100, 50, 30 and 24 columns, in both modes of its setting `tui`: `fullscreen`, and the default mode, which draws into the normal screen and hides the cursor.
@@ -109,6 +128,9 @@ A tab whose program reports nothing gets its text as before, and the answer come
 | Something else typed into the tab behind the message; it may have been sent with that | no |
 | The message is still in the input box after Enter | no |
 | The program has ended, or the tab was closed | no |
+| The program has ended, or the tab was closed, after the text was typed, or while the paste of a message was on its way: Enter was not pressed, and the message can still be in the input box. A tab that was closed with ⌘W can be brought back | no |
+| The program has ended, or the tab was closed, while the Enter, or a write that can submit (keys, or a text for a shell), was on its way: the reason is that of a lost connection, it may have been sent | no |
+| The program has ended, or the tab was closed, after only a blank or a Backspace was typed: the message was not typed, and a blank may be in the input box | no |
 | `rustermd` did not answer; the message was not typed, and a blank may be in the box when the answer says so | no |
 | The connection was lost while the message was typed; it may have been sent. No part of a message is typed a second time | no |
 
@@ -119,6 +141,7 @@ A tab whose program reports nothing gets its text as before, and the answer come
 - Claude Code can change how its box looks. Then the box cannot be read, nothing is typed, and the sender is told. The tests use a stand-in and do not notice such a change.
 - A question that appears between the last look and the Enter gets the Enter. That is some milliseconds. Keys of the user have the same risk.
 - With vim mode in normal mode a `!command` before a blank is text and not a command. So one of several lines, or one for a box with only blanks, is not sent there: it stays in the box, and the sender is told.
+- A report is lost at `Ctrl+Z` all the same when the program cleared it itself before it stopped, or when a process of the job that had the terminal has ended since the report, also a helper with the terminal. A program that writes nothing after `fg` has its report again when `rustermd` is next asked for it, so the window can show it late.
 - For Codex and Antigravity Rusterm knows only the keys that went through this window. After a restart of the window it does not know of an older half written line.
 - The box can still be read too early in three cases: when a key that the box cannot prove (the second and third row of the table [above](#keys-that-are-not-drawn-yet)) is drawn more than 1 s late, when text is drawn more than 10 s late, and when another client typed the key, which gets only the 150 ms. The same holds for keys that went through an earlier window. Then the message is typed behind the key. The exact comparison before the Enter still stops it, except for a message that is taller than the box. A `Ctrl+S` of the user in that time can lose their stash.
 - Claude Code reads a picture from the clipboard after ⌘V, and shows `Pasting…` meanwhile. Rusterm does not read that sign. When the picture takes longer than 1 s, the message can be typed before it, and the exact comparison before the Enter stops a message that has the picture in it by then.

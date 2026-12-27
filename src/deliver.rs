@@ -37,6 +37,35 @@ const NEXT_TRY: Duration = Duration::from_millis(250);
 const STAYS: Duration = Duration::from_secs(2);
 
 /// The tab, for the one who types into it.
+/// A write that was on its way when the tab was closed: nobody waits for its
+/// answer, and it can still arrive.
+#[derive(Debug)]
+struct OnItsWay;
+
+impl std::fmt::Display for OnItsWay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the tab was closed while the write was on its way")
+    }
+}
+
+impl std::error::Error for OnItsWay {}
+
+/// The error of such a write. A plain `Interrupted` is one that never left.
+pub(crate) fn on_its_way() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, OnItsWay)
+}
+
+fn may_arrive(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<OnItsWay>())
+}
+
+/// A write that can submit what it types. Once it is out, nobody can say that
+/// nothing was sent.
+fn write_to_submit(tab: &mut dyn Tab, bytes: &[u8], course: &mut Course) -> io::Result<()> {
+    tab.write(bytes)
+        .inspect_err(|error| course.entered |= may_arrive(error))
+}
+
 pub(crate) trait Tab {
     fn look(&mut self) -> io::Result<Now>;
     /// One write of its own.
@@ -161,6 +190,10 @@ pub enum Why {
     TypedBehind,
     StillThere,
     Ended,
+    /// The same, after the text was typed and before its Enter.
+    EndedTyped,
+    /// The same, when only a blank was typed or blanks were removed.
+    EndedBlank,
     Gone,
     NoAnswer,
     /// The connection was lost after something was typed.
@@ -252,6 +285,14 @@ impl Why {
             }
             Self::StillThere => "the message is still in the input box after Enter",
             Self::Ended => "the program has ended, or the tab was closed",
+            Self::EndedTyped => {
+                "the program has ended, or the tab was closed, so Enter was not pressed; \
+                 the message can still be in the input box"
+            }
+            Self::EndedBlank => {
+                "the program has ended, or the tab was closed, so the message was not typed; \
+                 a blank may be in the input box"
+            }
             Self::Gone => "the sender did not wait",
             Self::NoAnswer => concat!(
                 crate::names::daemon!(),
@@ -464,6 +505,8 @@ struct Course {
     /// Blanks were typed or removed, and nobody has seen the box empty since.
     blanks: bool,
     typed: bool,
+    /// A write of the text has gone through.
+    written: bool,
     entered: bool,
 }
 
@@ -474,6 +517,8 @@ pub(crate) fn try_now(tab: &mut dyn Tab, message: &Message) -> Answer {
         // The tab was closed, or there was no answer.
         Err(match (error.kind(), course.typed, course.entered) {
             (_, _, true) => Why::Unknown,
+            (io::ErrorKind::Interrupted, _, false) if course.written => Why::EndedTyped,
+            (io::ErrorKind::Interrupted, _, false) if course.blanks => Why::EndedBlank,
             (io::ErrorKind::Interrupted, _, false) => Why::Ended,
             (_, true, false) => Why::Unknown,
             (_, false, false) if course.blanks => Why::LostFirst,
@@ -600,7 +645,9 @@ fn attempt(
     course.typed = true;
     // An Enter right behind a backslash only makes a new line.
     let end = if text.ends_with('\\') { " " } else { "" };
-    tab.write(&input::paste(&format!("{text}{end}"), true))?;
+    let pasted = tab.write(&input::paste(&format!("{text}{end}"), true));
+    course.written = pasted.as_ref().map_or_else(may_arrive, |()| true);
+    pasted?;
     writes += 1;
     let shown = |found: Option<&InputBox>| found.is_some_and(|b| holds(b, &text));
     let end = tab.now() + SHOWS;
@@ -631,8 +678,13 @@ fn attempt(
         return Ok(Err(Why::NotReady));
     }
     note_work(message, &now);
+    // A write that a closed tab refuses has not reached it, unless it was on
+    // its way by then.
+    if let Err(error) = tab.write(ENTER) {
+        course.entered = error.kind() != io::ErrorKind::Interrupted || may_arrive(&error);
+        return Err(error);
+    }
     course.entered = true;
-    tab.write(ENTER)?;
     // Another text is not enough: it can be a new line or a suggestion.
     let stash = found.stashed || course.stashed;
     let left = |now: Option<&InputBox>| match now {
@@ -1014,7 +1066,8 @@ fn keys(
     course.typed = true;
     for (pause, bytes) in writes {
         tab.pause(pause)?;
-        tab.write(&bytes)?;
+        write_to_submit(tab, &bytes, course)?;
+        course.written = true;
     }
     Ok(Ok(Draft::None))
 }
@@ -1042,7 +1095,8 @@ fn as_before(
     course.typed = true;
     for (pause, bytes) in steps(&message.text, message.paste, true, now) {
         tab.pause(pause)?;
-        tab.write(&bytes)?;
+        write_to_submit(tab, &bytes, course)?;
+        course.written = true;
     }
     if now.screen.scroll_offset > 0 {
         tab.to_bottom();
@@ -1204,6 +1258,13 @@ mod tests {
         hangs_until: Option<Instant>,
         /// The sender goes away in the first pause.
         leaves: Option<Arc<AtomicBool>>,
+        /// The user closes the tab after so many writes.
+        closed_after: Option<usize>,
+        /// The same, right when the Enter is to be written.
+        closed_at_enter: bool,
+        /// The tab is closed while this write is on its way: it arrives, and
+        /// nobody hears that it did.
+        closed_during: Option<usize>,
         /// How often it was looked at, and in which look the program is at work
         /// for the first time. A question is answered by then.
         looks: usize,
@@ -1280,6 +1341,9 @@ mod tests {
                 prompts: Vec::new(),
                 scrolled: 0,
                 leaves: None,
+                closed_after: None,
+                closed_at_enter: false,
+                closed_during: None,
                 looks: 0,
                 works_from: None,
                 worked_after: None,
@@ -1375,6 +1439,9 @@ mod tests {
             if self.broken_after.is_some_and(|n| self.writes.len() >= n) {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
+            if self.closed_after.is_some_and(|n| self.writes.len() >= n) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             // The first one was there before.
             let mut seen = self.drawn.iter().skip(1);
             let hangs = self.hangs_until.is_some_and(|until| self.time < until);
@@ -1408,6 +1475,12 @@ mod tests {
         }
 
         fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+            if self.closed_at_enter && bytes == ENTER {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if self.closed_after.is_some_and(|n| self.writes.len() >= n) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             self.writes.push(bytes.to_vec());
             let old = self.last_keys.are_old(Drawn::NoProof, self.time, self.time);
             self.undrawn.push(!old);
@@ -1424,12 +1497,18 @@ mod tests {
             if self.lost_write == Some(self.writes.len()) {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
+            if self.closed_during == Some(self.writes.len()) {
+                return Err(on_its_way());
+            }
             Ok(())
         }
 
         fn pause(&mut self, pause: Duration) -> io::Result<()> {
             if let Some(gone) = self.leaves.take() {
                 gone.store(true, Ordering::SeqCst);
+            }
+            if self.closed_after.is_some_and(|n| self.writes.len() >= n) {
+                return Err(io::ErrorKind::Interrupted.into());
             }
             self.time += pause;
             Ok(())
@@ -1461,6 +1540,126 @@ mod tests {
         fn to_bottom(&mut self) {
             self.scrolled = 0;
         }
+    }
+
+    const CLOSED_TAB: &str = "the program has ended, or the tab was closed";
+
+    /// The reason for a tab that was closed after `writes` writes. Nothing
+    /// behind them is typed, and it counts as not carried out.
+    fn closed(writes: usize, claude: FakeClaude, text: &str, whom: For) -> (String, Model) {
+        let mut tab = Model::new(claude);
+        tab.closed_after = Some(writes);
+        let answer = held(&mut tab, text, whom);
+        assert_eq!(tab.writes.len(), writes);
+        assert!(tab.claude.sent.is_empty(), "{:?}", tab.claude.sent);
+        let (reason, outcome) = answer.not_sent().expect("not sent");
+        assert_eq!(outcome, Outcome::NotDone, "{reason}");
+        (reason, tab)
+    }
+
+    /// #379: the text stands in the box of a tab that can be brought back.
+    #[test]
+    fn a_tab_closed_before_the_enter_says_that_the_text_can_stand_there() {
+        // After the paste, and after keys that waited for Claude Code.
+        for whom in [For::Anyone, KEYS] {
+            let (reason, tab) = closed(1, FakeClaude::default(), "hi", whom);
+            assert_eq!(tab.claude.text, "hi");
+            assert!(reason.starts_with(CLOSED_TAB), "{reason}");
+            assert!(reason.contains("Enter was not pressed"), "{reason}");
+            assert!(reason.contains("still be in the input box"), "{reason}");
+        }
+        // Behind a draft, which is stashed then: `Ctrl+S` and the paste.
+        let (reason, _) = closed(2, FakeClaude::with_draft("mine"), "hi", For::Anyone);
+        assert!(reason.contains("still be in the input box"), "{reason}");
+        assert!(
+            reason.contains("The draft of the user is stashed"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_tab_closed_at_the_enter_has_not_sent_it() {
+        let mut tab = Model::new(FakeClaude::default());
+        tab.closed_at_enter = true;
+        let (reason, outcome) = tab.send("hi").not_sent().expect("not sent");
+        assert_eq!(outcome, Outcome::NotDone, "{reason}");
+        assert!(reason.contains("Enter was not pressed"), "{reason}");
+        assert!(tab.claude.sent.is_empty());
+    }
+
+    /// What the sender reads when the tab is closed while the write of this
+    /// number is on its way, after all went well up to there.
+    fn closed_during(write: usize, claude: FakeClaude, whom: For) -> (String, Outcome, Model) {
+        let mut tab = Model::new(claude);
+        tab.closed_during = Some(write);
+        let answer = held(&mut tab, "hi", whom);
+        assert_eq!(tab.writes.len(), write);
+        let (reason, outcome) = answer.not_sent().expect("not sent");
+        (reason, outcome, tab)
+    }
+
+    /// The Enter arrives: "not sent" would make the sender send it twice.
+    #[test]
+    fn an_enter_that_is_on_its_way_may_have_been_sent() {
+        for (write, claude, whom) in [
+            (2, FakeClaude::default(), For::Anyone),
+            (3, FakeClaude::with_draft("mine"), For::Anyone),
+            (2, FakeClaude::default(), KEYS),
+        ] {
+            let (reason, outcome, tab) = closed_during(write, claude, whom);
+            assert_eq!(tab.claude.sent, ["hi"]);
+            assert_eq!(outcome, Outcome::Unknown, "{reason}");
+            assert!(reason.contains("may have been sent"), "{reason}");
+            assert!(!reason.contains("Enter was not pressed"), "{reason}");
+        }
+    }
+
+    /// No Enter follows it, so that much is certain.
+    #[test]
+    fn a_paste_that_is_on_its_way_can_stand_in_the_box() {
+        let (reason, outcome, tab) = closed_during(1, FakeClaude::default(), For::Anyone);
+        assert_eq!(tab.claude.text, "hi");
+        assert_eq!(outcome, Outcome::NotDone, "{reason}");
+        assert!(reason.contains("Enter was not pressed"), "{reason}");
+        assert!(reason.contains("still be in the input box"), "{reason}");
+    }
+
+    /// A shell gets the text and the Enter as two writes.
+    #[test]
+    fn a_tab_of_a_shell_closed_before_the_enter_says_that_the_text_can_stand_there() {
+        let mut tab = Model::new(FakeClaude::default());
+        tab.screen = Some("$ ".into());
+        tab.closed_after = Some(1);
+        let (reason, outcome) = tab.send("hi").not_sent().expect("not sent");
+        assert_eq!(tab.writes.len(), 1);
+        assert_eq!(outcome, Outcome::NotDone, "{reason}");
+        assert!(reason.contains("Enter was not pressed"), "{reason}");
+    }
+
+    /// Several lines get a blank and two Backspaces first.
+    #[test]
+    fn a_tab_closed_at_the_blank_says_that_a_blank_can_stand_there() {
+        let (reason, _) = closed(1, FakeClaude::default(), "a\nb", For::Anyone);
+        assert!(reason.starts_with(CLOSED_TAB), "{reason}");
+        assert!(
+            reason.contains("a blank may be in the input box"),
+            "{reason}"
+        );
+        assert!(!reason.contains("Enter was not pressed"), "{reason}");
+    }
+
+    #[test]
+    fn a_tab_closed_before_anything_was_typed_has_the_reason_of_before() {
+        for whom in [For::Anyone, KEYS] {
+            let (reason, _) = closed(0, FakeClaude::default(), "hi", whom);
+            assert_eq!(reason, CLOSED_TAB);
+        }
+        // `Ctrl+S` alone types no text.
+        let (reason, _) = closed(1, FakeClaude::with_draft("mine"), "hi", For::Anyone);
+        assert!(
+            reason.starts_with(&format!("{CLOSED_TAB}. The draft")),
+            "{reason}"
+        );
     }
 
     #[test]

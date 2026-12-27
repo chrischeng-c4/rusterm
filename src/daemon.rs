@@ -737,8 +737,12 @@ impl DaemonState {
     }
 
     pub fn list_sessions(&self) -> Vec<SessionInfo> {
-        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        sessions.values().map(|s| s.info()).collect()
+        // What a tab says of itself is asked without the lock of them all.
+        let all: Vec<_> = {
+            let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            sessions.values().cloned().collect()
+        };
+        all.iter().map(|s| s.info()).collect()
     }
 
     pub fn get_session_info(&self, id: SessionId) -> Option<SessionInfo> {

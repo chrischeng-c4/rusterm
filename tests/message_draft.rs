@@ -13,6 +13,7 @@ use rusterm::daemon::SpawnSessionRequest;
 use rusterm::terminal::SpawnOptions;
 use serde_json::{json, Value};
 use support::fake_claude::FakeClaude;
+use support::home::Alone;
 use support::slow_app::{empty_home, App, ECHO};
 use support::slow_daemon::Cut;
 use support::{sh, PATIENCE};
@@ -28,6 +29,8 @@ fn stand_in() {
     };
     let (mut claude, mut lag, mut gate) = (FakeClaude::default(), 0, None);
     let (mut deaf, mut paste) = (false, true);
+    // For a tab with a shell: it sets the terminal itself, and reports once.
+    let (mut job, mut once) = (false, false);
     for part in setup.split(';').filter(|part| !part.is_empty()) {
         match part.split_once('=') {
             Some(("draft", text)) => claude.paste(text),
@@ -39,9 +42,15 @@ fn stand_in() {
             _ if part == "inline" => claude.inline = true,
             _ if part == "deaf" => deaf = true,
             _ if part == "no-paste" => paste = false,
+            _ if part == "job" => job = true,
+            _ if part == "once" => once = true,
             _ => panic!("{part}"),
         }
     }
+    if job {
+        raw();
+    }
+    let mut reported = false;
     let mut late = Vec::new();
     let (send, keys) = mpsc::channel();
     std::thread::spawn(move || {
@@ -51,8 +60,13 @@ fn stand_in() {
                 std::thread::park();
             }
         }
-        while let Ok(n @ 1..) = std::io::stdin().read(&mut bytes) {
-            let _ = send.send(bytes[..n].to_vec());
+        loop {
+            match std::io::stdin().read(&mut bytes) {
+                Ok(n @ 1..) => drop(send.send(bytes[..n].to_vec())),
+                // As a read that a stop has broken off.
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                _ => return,
+            }
         }
     });
     loop {
@@ -66,13 +80,27 @@ fn stand_in() {
         let mut out = std::io::stdout();
         if size != (claude.columns, claude.rows) || claude.columns > 0 {
             (claude.columns, claude.rows) = size;
-            let _ = out.write_all(claude.screen().as_bytes());
+            let mut screen = claude.screen();
+            if once && std::mem::replace(&mut reported, true) {
+                let from = screen.find("\x1b]7501;").expect("a report");
+                let to = from + screen[from..].find('\x07').expect("its end");
+                screen.replace_range(from..=to, "");
+            }
+            let _ = out.write_all(screen.as_bytes());
             if !paste {
                 let _ = out.write_all(b"\x1b[?2004l");
             }
             let _ = out.flush();
         }
         match keys.recv_timeout(Duration::from_millis(100)) {
+            // As Claude Code does it at Ctrl+Z: it stops itself, and draws
+            // again when the shell lets it go on.
+            Ok(bytes) if job && bytes == b"\x1a" => {
+                // SAFETY: the process group of this stand-in, which the
+                // shell of the test has made for it.
+                unsafe { libc::kill(0, libc::SIGSTOP) };
+                raw();
+            }
             Ok(bytes) => {
                 late.push(bytes);
                 std::thread::sleep(Duration::from_millis(lag));
@@ -84,6 +112,17 @@ fn stand_in() {
         if gate.as_ref().is_none_or(|gate| gate.exists()) {
             late.drain(..).for_each(|bytes| claude.key(&bytes));
         }
+    }
+}
+
+/// As `stty raw -echo`.
+fn raw() {
+    // SAFETY: the calls fill and read a plain struct that is ours.
+    unsafe {
+        let mut tty: libc::termios = std::mem::zeroed();
+        libc::tcgetattr(0, &mut tty);
+        libc::cfmakeraw(&mut tty);
+        libc::tcsetattr(0, libc::TCSANOW, &tty);
     }
 }
 
@@ -201,6 +240,95 @@ fn a_picture_that_was_pasted_is_a_draft() {
     assert!(screen.contains("SENT<the message>"), "{screen}");
     assert_eq!(screen.matches("SENT<").count(), 1, "{screen}");
     assert!(screen.contains("❯ [Image #1]"), "{screen}");
+}
+
+/// #379: the text is in the box, and the tab is closed before the Enter.
+#[test]
+fn a_tab_closed_before_the_enter_says_that_the_text_can_stand_there() {
+    let mut app = open("closed", &[""]);
+    show(&mut app, 1);
+    let writes = app.daemon.asked("write_user", Some(1));
+    // The gate: the paste waits, then the first look behind it.
+    app.daemon.hold(&["write_user"], Duration::from_secs(60));
+    let asked = ask(
+        &app,
+        "tab.send",
+        json!({"session_id": 1, "text": "the message"}),
+    );
+    let deadline = Instant::now() + PATIENCE;
+    while app.daemon.asked("write_user", Some(1)) == writes {
+        assert!(Instant::now() < deadline, "nothing is typed");
+        app.harness.take_wake(Duration::from_millis(5));
+    }
+    app.daemon.hold(&["snapshot"], Duration::from_secs(60));
+    app.daemon.let_through("write_user");
+    until(&app, 1, "the text", |s| s.contains("❯ the message"));
+    support::slow_app::command(&mut app.harness, "w", false);
+    let error = answer(&mut app, &asked).expect_err("not sent");
+    app.daemon.release();
+    assert!(error.contains("Enter was not pressed"), "{error}");
+    assert!(error.contains("still be in the input box"), "{error}");
+    let screen = screen(&app, 1);
+    assert!(screen.contains("❯ the message"), "{screen}");
+    assert!(!screen.contains("SENT<"), "{screen}");
+}
+
+/// #375: the stand-in was started from a shell, stopped with Ctrl+Z and
+/// brought back with `fg`. It does not report again.
+#[test]
+fn a_draft_stays_after_ctrl_z_and_fg() {
+    empty_home();
+    let app = App::with("stopped", Clipboard::memory(), |client| {
+        let mut shell = SpawnOptions::new("/bin/bash", "/")
+            .args(["--norc", "--noprofile", "-i"])
+            .env("PATH", "/usr/bin:/bin")
+            .env("PS1", "$ ")
+            .env("HISTFILE", "/dev/null");
+        shell.alone();
+        for options in [sh(ECHO), shell] {
+            let tab = SpawnSessionRequest::from_options("w".into(), options, false);
+            client.spawn_session(tab).expect("spawn");
+        }
+    });
+    let mut app = app;
+    let type_in = |app: &App, keys: &str| app.direct.write_user(1, keys.as_bytes()).expect("keys");
+    let claude_reports = |app: &App, there: bool| {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let status = app.direct.program_status(1).expect("status").status;
+            if status.and_then(|status| status.app).is_some() == there {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{there}: {}", screen(app, 1));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let me = std::env::current_exe().expect("this test");
+    let line = format!(
+        "FAKE='job;once;draft=my draft' '{}' --exact stand_in --ignored --nocapture\r",
+        me.display()
+    );
+    type_in(&app, &line);
+    until(&app, 1, "Claude Code", |s| s.contains("❯ my draft"));
+    claude_reports(&app, true);
+
+    type_in(&app, "\x1a");
+    until(&app, 1, "the shell", |s| s.contains("Stopped"));
+    claude_reports(&app, false);
+    // The tab is a shell: the text goes to it, as before.
+    let sent = send(&mut app, 1, "echo at-$((40+2))").expect("sent");
+    assert_eq!(sent["draft"], json!(null), "{sent}");
+    until(&app, 1, "the line", |s| s.contains("at-42"));
+
+    type_in(&app, "fg\r");
+    claude_reports(&app, true);
+    until(&app, 1, "the draft", |s| s.contains("❯ my draft"));
+    let sent = send(&mut app, 1, "the message").expect("sent");
+    assert_eq!(sent["draft"], "restored", "{sent}");
+    let screen = screen(&app, 1);
+    assert!(screen.contains("SENT<the message>"), "{screen}");
+    assert_eq!(screen.matches("SENT<").count(), 1, "{screen}");
+    assert!(screen.contains("❯ my draft"), "{screen}");
 }
 
 /// What is typed meanwhile goes on with the draft.

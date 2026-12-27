@@ -60,6 +60,8 @@ pub(super) fn run(shared: Arc<Shared>, process: Process, slave: File, hangup_gra
         io.write();
         if changed {
             io.shared.notify();
+        }
+        if io.shared.untold.swap(false, Ordering::AcqRel) || changed {
             io.shared.report_status();
         }
         if exited {
@@ -109,15 +111,19 @@ impl Io {
     }
 
     /// Drops what a job reported (and resets main-screen Kitty keyboard flags
-    /// it enabled) when it is gone or the shell has the terminal again.
+    /// it enabled) when it is gone or the shell has the terminal again. What
+    /// a stopped job reported is back when it has the terminal again.
     fn drop_gone_jobs(&mut self) {
         let mut screen = self.shared.screen.lock();
-        if !screen.records.has_jobs() && !screen.keyboard.has_main_owner() {
+        if !screen.records.follows_jobs() && !screen.keyboard.has_main_owner() {
             return;
         }
-        let shell_in_front = self.process.foreground_job(&self.shared.master).is_none();
-        let gone = |job| shell_in_front || !self.process.has_group(job);
-        screen.records.drop_jobs(gone);
+        let jobs = pty::Jobs {
+            master: &self.shared.master,
+            session: self.process.id(),
+        };
+        let front = screen.records.jobs(jobs.session, &jobs);
+        let gone = |job| front != Some(job) && (front.is_none() || !self.process.has_group(job));
         if screen.keyboard.drop_gone_job(gone) {
             screen.invalidate();
         }
@@ -152,6 +158,7 @@ impl Io {
         let replies = screen.end_sync(&mut self.parser);
         screen.set_exit(status);
         screen.records.end_of_work();
+        screen.records.forget_kept();
         screen.keyboard.reset_all();
         drop(screen);
         self.shared.queue_replies(&replies);
