@@ -480,10 +480,16 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
 ];
 
 /// The test files that have no home of their own, and why.
-const WITHOUT: &[(&str, &str)] = &[(
-    "tests/names.rs",
-    "CI compiles it alone on Linux; it starts only `git ls-files`",
-)];
+const WITHOUT: &[(&str, &str)] = &[
+    (
+        "tests/input_sign.rs",
+        "it starts no program: it reads the defaults of its own process and src/main.rs",
+    ),
+    (
+        "tests/names.rs",
+        "CI compiles it alone on Linux; it starts only `git ls-files`",
+    ),
+];
 
 /// How often each word is in the code of a file. Comments do not count.
 fn uses(source: &str) -> BTreeMap<&'static str, usize> {

@@ -11,7 +11,7 @@ security-framework = "3.7"
 zeroize = "1.9"
 objc2 = "0.6"
 block2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSString", "NSURL", "NSBundle", "NSProcessInfo", "NSNotification", "NSOperation", "block2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSString", "NSURL", "NSBundle", "NSProcessInfo", "NSNotification", "NSOperation", "NSUserDefaults", "NSDictionary", "NSValue", "block2"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "NSAlert", "NSButton", "NSControl", "NSWindow", "NSView",
     "NSSecureTextField", "NSTextField", "NSResponder", "NSWorkspace",

@@ -57,6 +57,7 @@ mod hive_view;
 mod home;
 mod input;
 mod input_box;
+pub mod input_sign;
 mod last_keys;
 mod later;
 mod layouts;
