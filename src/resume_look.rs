@@ -770,7 +770,7 @@ impl Rusterm {
             }
             let mut links = Links::of(&known);
             let elsewhere = |id: &str| self.is_elsewhere_than(&tab.tab_id, id);
-            let notice = self.notices.get(&tab.tab_id);
+            let notice = self.notices.get(&tab.tab_id).filter(|n| !n.left);
             let outcome = decide(&mut next, sight, &mut links, notice, &elsewhere);
             let missing = links.missing;
             if !missing.is_empty() {
@@ -797,7 +797,10 @@ impl Rusterm {
             next.changes.list.pop_front();
             *tab = next;
             decided = true;
-            if outcome.notice_is_over {
+            // The notice of a conversation that was given up is over, and stays
+            // so, once the tab has one of its own.
+            let left = self.notices.get(&tab.tab_id).is_some_and(|n| n.left);
+            if outcome.notice_is_over || left && tab.claude_session_id.is_some() {
                 self.notices.remove(&tab.tab_id);
             }
             if outcome.wants_sign_in {
