@@ -102,6 +102,7 @@ fn the_report_says_what_is_left_to_do() {
         rush_previous: Some("/home/.local/bin/rush.previous".into()),
         asks_again: true,
         agy_profile: Some("work".into()),
+        warning: Some("cannot remove a file".into()),
         old_rush_daemon: true,
         opens_old: Some("/kept/Rusterm.app".into()),
     };
@@ -122,6 +123,7 @@ fn the_report_says_what_is_left_to_do() {
         "rush.previous",
         "macOS will ask",
         "profile work",
+        "cannot remove a file",
     ] {
         assert!(stop.contains(part), "{part}: {stop}");
     }

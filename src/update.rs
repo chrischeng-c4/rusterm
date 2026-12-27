@@ -143,6 +143,8 @@ pub(crate) trait Host {
     /// An app that an earlier run left was kept at `at`, without knowing
     /// whether it is the old one.
     fn kept_unsure(&mut self, _at: &std::path::Path) {}
+    /// An update that had been cut is finished, and this run goes on.
+    fn resumed(&mut self, _report: &Report) {}
 }
 
 /// What is left to do after an update.
@@ -193,6 +195,8 @@ pub(crate) struct Report {
     pub agy_profile: Option<String>,
     /// A Rush daemon of another commit still answers.
     pub old_rush_daemon: bool,
+    /// What could not be cleaned up after a good update.
+    pub warning: Option<String>,
     /// macOS would open this old copy for the bundle id.
     pub opens_old: Option<PathBuf>,
 }
@@ -1252,6 +1256,7 @@ fn finish(setup: &Setup, folders: &Folders, host: &mut dyn Host, open: &Exchange
             .opens(setup.channel.bundle_id)
             .filter(|app| app.starts_with(&folders.data)),
         kept,
+        warning: None,
     };
     let _ = fs::remove_file(folders.mark());
     report

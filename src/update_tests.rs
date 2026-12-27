@@ -330,6 +330,11 @@ struct Person {
     opens: Option<PathBuf>,
     killed_at: Option<Step>,
     unsure: Vec<PathBuf>,
+    resumed: Vec<crate::update::Report>,
+    /// Runs when the person is asked.
+    on_ask: Option<Box<dyn FnMut()>>,
+    /// At this step a file that cannot be removed appears in this folder.
+    stuck: Option<(Step, PathBuf)>,
 }
 
 impl Default for Person {
@@ -346,6 +351,9 @@ impl Default for Person {
             opens: None,
             killed_at: None,
             unsure: Vec::new(),
+            resumed: Vec::new(),
+            on_ask: None,
+            stuck: None,
         }
     }
 }
@@ -356,6 +364,9 @@ impl Host for Person {
     }
     fn ask(&mut self, question: &Question) -> bool {
         self.asked.push(question.clone());
+        if let Some(on_ask) = &mut self.on_ask {
+            on_ask();
+        }
         self.answers
     }
     fn in_use(&self, folder: &Path) -> bool {
@@ -370,7 +381,14 @@ impl Host for Person {
     fn kept_unsure(&mut self, at: &Path) {
         self.unsure.push(at.to_owned());
     }
+    fn resumed(&mut self, report: &crate::update::Report) {
+        self.resumed.push(report.clone());
+    }
     fn reached(&mut self, step: Step) {
+        if let Some((_, folder)) = self.stuck.as_ref().filter(|(at, _)| *at == step) {
+            write(&folder.join("stuck"), "");
+            chflags("uchg", &folder.join("stuck"));
+        }
         assert!(self.killed_at != Some(step), "killed at {step:?}");
     }
 }
@@ -1140,4 +1158,133 @@ fn without_a_readable_mark_no_app_is_deleted() {
         assert_eq!(tree(&kept), old, "{garbage:?}");
         assert_eq!(person.unsure, [kept]);
     }
+}
+
+fn chflags(flag: &str, file: &Path) {
+    let done = std::process::Command::new("/usr/bin/chflags")
+        .arg(flag)
+        .arg(file)
+        .status()
+        .unwrap();
+    assert!(done.success());
+}
+
+fn named(version: &str) -> Options {
+    Options {
+        version: Some(version.into()),
+        ..Options::default()
+    }
+}
+
+#[test]
+fn every_run_finishes_a_cut_update_before_it_goes_on() {
+    for step in [Step::Swapped, Step::Kept, Step::RushRenamed, Step::Switched] {
+        // A later install that fails, and one that the person does not want.
+        for fails in [true, false] {
+            let world = World::new();
+            kill(&world, step);
+            if fails {
+                write(&world.server().join("sign-fails"), "");
+            }
+            let mut person = Person {
+                answers: fails,
+                ..Person::default()
+            };
+            let done = world.run(named("0.9.2"), &mut person);
+            match fails {
+                true => assert!(matches!(done, Err(Stop::Sign)), "{step:?} {done:?}"),
+                false => assert!(matches!(done, Ok(Done::Declined)), "{step:?} {done:?}"),
+            }
+            assert_eq!(person.resumed.len(), 1, "{step:?} {fails}");
+            assert_eq!(person.resumed[0].rush, Rushed::Updated, "{step:?}");
+            let rush = fs::read_to_string(world.home().join(".local/bin/rush.sha")).unwrap();
+            assert_eq!(rush.trim(), NEW_RUSH, "{step:?}");
+            assert!(!world.data().join("update.pending").exists(), "{step:?}");
+        }
+    }
+}
+
+#[test]
+fn an_agent_without_yes_finishes_nothing() {
+    let world = World::new();
+    kill(&world, Step::Kept);
+    let before = tree(world.home());
+    let mut person = Person::default();
+    person.caller.claudecode = true;
+    let done = world.run(named("0.9.2"), &mut person);
+    assert!(matches!(done, Err(Stop::Agent)), "{done:?}");
+    assert_eq!(tree(world.home()), before);
+}
+
+#[test]
+fn a_mark_is_not_trusted_for_another_build_in_the_same_folder() {
+    for (version, commit) in [("0.9.3", NEW_RUSH), ("0.9.2", OLD_RUSH)] {
+        let world = World::new();
+        kill(&world, Step::Swapped);
+        // As scripts/bundle-app.sh does: the folder stays, the files are new.
+        let ran = world.server().join("ran-old");
+        make_app(&world.setup.app, version, commit, Some(IDENTITY), &ran);
+        let mut person = Person::default();
+        let done = world.run(Options::default(), &mut person);
+        assert!(
+            matches!(done, Ok(Done::Nothing { .. })),
+            "{version} {done:?}"
+        );
+        assert!(person.resumed.is_empty());
+        assert!(!world.data().join("update.pending").exists(), "{version}");
+    }
+}
+
+#[test]
+fn a_finished_update_reports_the_rush_that_it_found() {
+    let world = World::new();
+    kill(&world, Step::Kept);
+    fs::remove_file(world.home().join(".local/bin/rush")).unwrap();
+    let report = updated(world.update());
+    assert_eq!(report.rush, Rushed::Absent);
+    assert_eq!(report.rush_previous, None);
+}
+
+#[test]
+fn a_cleanup_that_fails_keeps_the_mark_and_the_report() {
+    // After a failed install: the mark says what the staged app is.
+    let world = World::new();
+    write(&world.server().join("sign-fails"), "");
+    let staging = world.data().join("update.noindex");
+    let mut person = Person {
+        stuck: Some((Step::Copied, staging.clone())),
+        ..Person::default()
+    };
+    let done = world.run(Options::default(), &mut person);
+    let marked = world.data().join("update.pending").exists();
+    chflags("nouchg", &staging.join("stuck"));
+    assert!(matches!(done, Err(Stop::Sign)), "{done:?}");
+    assert!(marked);
+
+    // After a good one: the report is there, with a warning.
+    let world = World::new();
+    let staging = world.data().join("update.noindex");
+    let mut person = Person {
+        stuck: Some((Step::Kept, staging.clone())),
+        ..Person::default()
+    };
+    let done = world.run(Options::default(), &mut person);
+    chflags("nouchg", &staging.join("stuck"));
+    let report = updated(done);
+    assert!(report.warning.is_some());
+}
+
+#[test]
+fn an_update_that_another_run_made_meanwhile_is_not_made_again() {
+    let world = World::new();
+    let app = world.setup.app.clone();
+    let ran = world.server().join("ran-old");
+    let mut person = Person {
+        on_ask: Some(Box::new(move || {
+            make_app(&app, "0.9.2", NEW_RUSH, Some(IDENTITY), &ran);
+        })),
+        ..Person::default()
+    };
+    let done = world.run(Options::default(), &mut person);
+    assert!(matches!(done, Ok(Done::Nothing { .. })), "{done:?}");
 }
