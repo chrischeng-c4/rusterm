@@ -13,6 +13,8 @@ use crate::input_box::{self, Content, InputBox};
 use crate::last_keys::{Drawn, LastKeys};
 use crate::terminal::{Prompt, State};
 use crate::transport::{Now, SessionTransport, Steps};
+use crate::Program;
+use agent::{Agent, AGENTS};
 
 const CTRL_S: &[u8] = b"\x13";
 const ENTER: &[u8] = b"\r";
@@ -84,9 +86,13 @@ pub(crate) trait Tab {
     /// The shell shows an empty prompt, so the reported program has ended.
     fn at_prompt(&mut self) -> bool;
     fn to_bottom(&mut self);
-    /// The program in front of the terminal is Antigravity CLI.
-    fn agy_in_front(&mut self) -> bool {
-        false
+    /// The agents that are typed into by the shared way.
+    fn agents(&self) -> &'static [Agent] {
+        AGENTS
+    }
+    /// The one of them that runs in front of the terminal.
+    fn in_front(&mut self) -> Option<&'static Agent> {
+        None
     }
 }
 
@@ -193,8 +199,8 @@ pub enum Why {
     QuestionCame,
     /// The same in `agy`, whose box keeps the text behind the question.
     QuestionBehind,
-    /// `agy` runs, and nothing tells yet what it shows.
-    NotReported,
+    /// The agent runs, and nothing tells yet what it shows.
+    NotReported(Program),
     OtherInput,
     /// The same behind the message, so an Enter there has sent it.
     TypedBehind,
@@ -226,7 +232,7 @@ impl Why {
                 | Self::Full
                 | Self::HasDraft
                 | Self::DraftThere
-                | Self::NotReported
+                | Self::NotReported(_)
                 | Self::Slow
         )
     }
@@ -259,7 +265,10 @@ impl Why {
                 "a question came up while the message was typed, so Enter was not pressed; \
                  the message can still be in the input box"
             }
-            Self::NotReported => "agy has not reported its state yet, so nothing was typed",
+            Self::NotReported(Program::Codex) => {
+                "codex has not reported its state yet, so nothing was typed"
+            }
+            Self::NotReported(_) => "agy has not reported its state yet, so nothing was typed",
             Self::NoStash => "Ctrl+S did not put the draft aside",
             Self::TakesNothing => {
                 "the input box did not react to a key as it should, so the message was not typed"
@@ -586,10 +595,13 @@ fn attempt(
     if now.exit.is_some() {
         return Ok(Err(Why::Ended));
     }
-    // Before its report `agy` can ask to trust a folder, and an Enter allows.
-    // Keys alone go in as told.
-    if !is_agy(&now) && !text.trim().is_empty() && tab.agy_in_front() {
-        return Ok(Err(Why::NotReported));
+    // Before its report an agent can ask to trust a folder, and an Enter
+    // allows. Keys alone go in as told.
+    let agents = tab.agents();
+    if agent::of(agents, &now).is_none() && !text.trim().is_empty() {
+        if let Some(front) = tab.in_front() {
+            return Ok(Err(Why::NotReported(front.program)));
+        }
     }
     if now
         .status
@@ -607,8 +619,8 @@ fn attempt(
             return Ok(Err(Why::HalfWritten));
         }
         // At a prompt it is a shell, and the report an old one.
-        if is_agy(&now) && !tab.at_prompt() {
-            return agy::attempt(tab, message, &text, &now, course);
+        if let Some(agent) = agent::of(agents, &now).filter(|_| !tab.at_prompt()) {
+            return agent::attempt(agent, tab, message, &text, &now, course);
         }
         return as_before(tab, message, &now, course);
     }
@@ -733,13 +745,6 @@ fn attempt(
     };
     tab.keys_are_drawn();
     Ok(Ok(draft))
-}
-
-/// Antigravity CLI, which has a box of its own.
-fn is_agy(now: &Now) -> bool {
-    let status = now.status.as_ref();
-    let app = status.and_then(|status| status.app.as_deref());
-    crate::Program::from_app(app) == crate::Program::Agy
 }
 
 /// Line ends and other control characters.
@@ -1182,8 +1187,8 @@ impl Tab for Direct<'_> {
         self.to.scroll_to_bottom();
     }
 
-    fn agy_in_front(&mut self) -> bool {
-        agy::in_front(self.to.pid())
+    fn in_front(&mut self) -> Option<&'static Agent> {
+        agent::in_front(self.agents(), self.to.pid())
     }
 }
 
@@ -1251,13 +1256,16 @@ impl Tab for Watched<'_> {
         self.to.scroll_to_bottom();
     }
 
-    fn agy_in_front(&mut self) -> bool {
-        agy::in_front(self.to.pid())
+    fn in_front(&mut self) -> Option<&'static Agent> {
+        agent::in_front(self.agents(), self.to.pid())
     }
 }
 
+#[path = "deliver_agent.rs"]
+pub(crate) mod agent;
+
 #[path = "deliver_agy.rs"]
-pub(crate) mod agy;
+mod agy;
 
 #[cfg(test)]
 #[path = "deliver_agy_tests.rs"]
