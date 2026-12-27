@@ -441,25 +441,49 @@ mod tests {
         fs::remove_dir_all(data).unwrap();
     }
 
+    /// (#422) A note keeps the folder as it is only while nothing of ours has to
+    /// change. An update must not stop at it.
     #[test]
-    fn a_file_of_somebody_else_stays_where_it_is_and_nothing_is_replaced() {
+    fn a_note_stays_until_an_update_and_is_then_kept_aside() {
         let data = temp("foreign");
         let folder = write_plugin(&data).unwrap();
-        let manifest = folder.join(".claude-plugin/plugin.json");
         fs::write(folder.join("notes.txt"), "mine").unwrap();
-        fs::write(&manifest, "old").unwrap();
-        let said = write_plugin(&data).unwrap_err().to_string();
-        assert!(said.contains("notes.txt"), "{said}");
-        assert_eq!(
-            fs::read_to_string(folder.join("notes.txt")).unwrap(),
-            "mine"
-        );
-        assert_eq!(fs::read_to_string(&manifest).unwrap(), "old");
-        let names: Vec<String> = fs::read_dir(&data)
+        assert_eq!(write_plugin(&data).unwrap(), folder);
+        assert!(folder.join("notes.txt").is_file());
+        assert_eq!(aside(&data), 0);
+        for file in [".claude-plugin/plugin.json", "skills/new-wt/SKILL.md"] {
+            fs::write(folder.join(file), "old").unwrap();
+            fs::write(folder.join("notes.txt"), "mine").unwrap();
+            write_plugin(&data).unwrap();
+            assert_eq!(plugin_in(&data), Some(folder.clone()), "{file}");
+            assert!(!folder.join("notes.txt").exists(), "{file}");
+        }
+        let kept: Vec<_> = fs::read_dir(&data)
             .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .map(|e| e.unwrap().path().join("notes.txt"))
+            .filter(|note| note.is_file())
             .collect();
-        assert_eq!(names, ["claude-plugin"], "no hidden folder is left");
+        assert_eq!(kept.len(), 2, "no note is deleted");
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    /// (#422) Finder leaves this in a folder that somebody opened.
+    #[test]
+    fn what_finder_leaves_stops_nothing_and_leaves_nothing_behind() {
+        let data = temp("finder");
+        let folder = write_plugin(&data).unwrap();
+        fs::write(folder.join(".DS_Store"), "finder").unwrap();
+        put(folder.join("skills/.DS_Store"), "finder");
+        assert_eq!(write_plugin(&data).unwrap(), folder);
+        assert_eq!(plugin_in(&data), Some(folder.clone()));
+        fs::write(folder.join(".claude-plugin/plugin.json"), "old").unwrap();
+        write_plugin(&data).unwrap();
+        assert_eq!(plugin_in(&data), Some(folder.clone()));
+        let names: Vec<_> = fs::read_dir(&data)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["claude-plugin"]);
         fs::remove_dir_all(data).unwrap();
     }
 

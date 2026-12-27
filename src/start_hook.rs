@@ -372,6 +372,53 @@ mod tests {
         }
     }
 
+    /// (#422) A settings file that cannot be read safely: nobody can tell what it
+    /// says, so the tab keeps the old way, and opening it does not wait.
+    #[test]
+    fn a_settings_file_that_cannot_be_read_keeps_the_old_way_without_waiting() {
+        let data = data("unsafe-settings");
+        let fifo = data.join("fifo");
+        let made = Command::new("/usr/bin/mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        let device = data.join("device");
+        symlink("/dev/null", &device).unwrap();
+        let large = data.join("large");
+        let spaces = " ".repeat(crate::context_usage::INPUT_LIMIT as usize);
+        fs::write(&large, format!("{{}}{spaces}")).unwrap();
+        let folder = data.join("folder");
+        fs::create_dir(&folder).unwrap();
+        let plain = data.join("plain");
+        fs::write(&plain, "{}").unwrap();
+        let link = data.join("link");
+        symlink(&plain, &link).unwrap();
+        let dangling = data.join("dangling");
+        symlink(data.join("nothing"), &dangling).unwrap();
+
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let off = |file: &Path| {
+                let mut options = SpawnOptions::new("/bin/sh", "/");
+                respect(&mut options, &[file]);
+                // The status line reads the settings of the user on this path too.
+                let exe = Path::new("/bin/rusterm");
+                assert!(crate::context_usage::launch_settings(exe, Some(file)).is_some());
+                options.env.iter().any(|(name, _)| name == MARK)
+            };
+            let unsafe_files = [fifo, device, large, folder];
+            let safe = [plain, link, dangling, data.join("missing")];
+            let got = (
+                unsafe_files.map(|file| off(&file)),
+                safe.map(|file| off(&file)),
+            );
+            fs::remove_dir_all(data).unwrap();
+            done.send(got).unwrap();
+        });
+        let got = result
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a settings file never holds up a tab");
+        assert_eq!(got, ([true; 4], [false; 4]), "(cannot tell, can tell)");
+    }
+
     #[test]
     fn what_rush_is_told_about_agy() {
         let data = data("args");
