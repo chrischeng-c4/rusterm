@@ -64,6 +64,11 @@ in `/config`, `--server`, `agy agentview`; read in the documentation). With it,
 which process holds the conversation files, which environment the agent's commands
 get, and whether work goes on after the tab is closed are all unknown.
 
+A risk to measure first: Codex 0.180.0 with its shared daemon gave the hooks and
+commands of a second tab the `RUSTERM_SESSION_ID` of the first one. If the server
+of `agy` does the same, `rusterm inside` and the hook of #422 name the wrong tab
+there.
+
 ## Decisions
 
 **Rusterm starts `agy` with `--no-server`**, for new work and for a resume. Then
