@@ -1,0 +1,356 @@
+//! Pictures of the window, its menus, its settings and a terminal, drawn on the
+//! GPU with no window and with the fonts that Rusterm uses (#410).
+//! `RUSTERM_TEST_PICTURES` is the folder for them. Run with `--ignored
+//! --nocapture`. Each picture is printed with the number of its operations
+//! that paint wrapped text (`ExtendedPaintOp::WrappedText`).
+
+#[path = "support/home.rs"]
+mod home;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rusterm::{Program, Rusterm, Session, Status, Workspace, FONT_FAMILY};
+use surface::{
+    Cell, CellFlags, CellGrid, CellGridPaint, Color, ExtendedDisplayList, ExtendedPaintOp,
+    FontFamily, Rect,
+};
+use surface_app::{Modifiers, PointerButton, PointerInput, PointerPhase, Runtime};
+use surface_wgpu::Renderer;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+use weave_desktop::WeaveApp;
+
+/// The window of a picture, in points. The picture has twice as many pixels.
+const SIZE: (f32, f32) = (900., 600.);
+/// A narrow window for the settings.
+const NARROW: (f32, f32) = (420., 600.);
+
+fn sample(workspaces: usize, tabs: usize) -> Rusterm {
+    Rusterm::new(
+        (0..workspaces)
+            .map(|w| {
+                let tabs = (0..tabs)
+                    .map(|t| {
+                        Session::new(&format!("/tmp/p{t}"), None, Program::Claude, Status::Idle)
+                    })
+                    .collect();
+                Workspace::new(&format!("workspace-{w}"), tabs)
+            })
+            .collect(),
+    )
+}
+
+/// A renderer with the fonts that Rusterm uses.
+fn gpu_renderer() -> Renderer {
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(Renderer::request(&instance, None)).expect("a GPU");
+    let mut renderer = pollster::block_on(Renderer::new(&adapter, wgpu::TextureFormat::Rgba8Unorm))
+        .expect("a renderer");
+    for font in rusterm::fonts() {
+        renderer.text.add_shared_font(Arc::new(font));
+    }
+    for path in rusterm::system_fallback_font_paths() {
+        let _ = renderer.text.add_font_file(path);
+    }
+    renderer
+}
+
+/// A window with the real fonts: its frames are drawn with them.
+struct Shot {
+    runtime: Runtime<WeaveApp>,
+    renderer: Renderer,
+    size: (f32, f32),
+}
+
+impl Shot {
+    fn open(size: (f32, f32), rusterm: Rusterm) -> Self {
+        let renderer = gpu_renderer();
+        let mut runtime = Runtime::new(rusterm::app(|| {}, rusterm)).expect("a view");
+        runtime.set_viewport(size.0, size.1).expect("a size");
+        let mut shot = Self {
+            runtime,
+            renderer,
+            size,
+        };
+        shot.frame();
+        shot
+    }
+
+    /// Draws frames until the view has settled, and returns the last one.
+    fn frame(&mut self) -> ExtendedDisplayList {
+        let mut list = None;
+        for _ in 0..8 {
+            let (width, height) = self.size;
+            list = Some(
+                self.runtime
+                    .render_extended(width, height, &mut self.renderer.text)
+                    .expect("a frame"),
+            );
+            if !self.runtime.needs_frame() {
+                break;
+            }
+        }
+        list.expect("a frame")
+    }
+
+    /// Activates a node by its id, and draws the frames that follow.
+    fn act(&mut self, id: &str) {
+        self.runtime
+            .activate(id)
+            .unwrap_or_else(|error| panic!("{id}: {error:?}"));
+        self.frame();
+    }
+
+    /// Activates a node that is shown, and says so when it is not.
+    fn act_if_shown(&mut self, id: &str) -> bool {
+        if self.runtime.dom().by_id(id).is_none() {
+            println!("{id}: not shown");
+            return false;
+        }
+        self.act(id);
+        true
+    }
+
+    fn bounds(&self, id: &str) -> Rect {
+        let node = self
+            .runtime
+            .dom()
+            .by_id(id)
+            .unwrap_or_else(|| panic!("no node {id} is shown"));
+        self.runtime.computed().expect("a layout").nodes[node.index()].bounds
+    }
+
+    /// Right-clicks the node at a point given as fractions of its box.
+    fn right_click(&mut self, id: &str, fx: f32, fy: f32) {
+        let b = self.bounds(id);
+        let position = (b.x + b.width * fx, b.y + b.height * fy);
+        for phase in [PointerPhase::Down, PointerPhase::Up] {
+            self.runtime
+                .dispatch_pointer_input(PointerInput {
+                    phase,
+                    button: Some(PointerButton::Secondary),
+                    position,
+                    bounds: Rect::default(),
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                })
+                .unwrap();
+        }
+    }
+
+    /// Writes the picture of the frame, and prints its wrapped operations.
+    fn write(&mut self, folder: &Path, name: &str) {
+        let list = self.frame();
+        let size = (self.size.0 as u32 * 2, self.size.1 as u32 * 2);
+        save(&mut self.renderer, folder, name, &list, size);
+    }
+}
+
+/// Writes the picture of `list` as a bitmap with twice the pixels of `size`,
+/// and prints how many of its operations paint wrapped text.
+fn save(
+    renderer: &mut Renderer,
+    folder: &Path,
+    name: &str,
+    list: &ExtendedDisplayList,
+    size: (u32, u32),
+) {
+    let wrapped = list
+        .ops()
+        .iter()
+        .filter(|op| format!("{op:?}").starts_with("WrappedText"))
+        .count();
+    println!("{name}: {wrapped} WrappedText operations");
+    let shot = renderer
+        .capture_extended(list, size.0, size.1, 2.)
+        .expect("a picture");
+    // A bitmap needs no library: the size, then the rows from the bottom.
+    let mut file = b"BM".to_vec();
+    let length = 54 + shot.rgba.len() as u32;
+    for word in [length, 0, 54, 40, shot.width, shot.height] {
+        file.extend(word.to_le_bytes());
+    }
+    file.extend([1, 0, 32, 0]);
+    file.extend([0; 24]);
+    for row in shot.rgba.chunks(shot.width as usize * 4).rev() {
+        for pixel in row.chunks(4) {
+            file.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+    }
+    std::fs::write(folder.join(format!("{name}.bmp")), file).unwrap();
+}
+
+fn picture_folder() -> PathBuf {
+    PathBuf::from(std::env::var_os("RUSTERM_TEST_PICTURES").expect("a folder"))
+}
+
+#[test]
+#[ignore = "draws on a GPU and writes pictures"]
+fn the_window_and_its_menus_in_pictures() {
+    let folder = picture_folder();
+
+    let mut shot = Shot::open(SIZE, sample(1, 3));
+    shot.write(&folder, "main");
+
+    let mut shot = Shot::open(SIZE, sample(1, 3));
+    shot.right_click("session-0", 0.5, 0.5);
+    shot.write(&folder, "tab-menu");
+
+    let mut shot = Shot::open(SIZE, sample(2, 1));
+    shot.right_click("workspace-0", 0.01, 0.5);
+    shot.write(&folder, "workspace-menu");
+
+    let mut shot = Shot::open(SIZE, sample(1, 1));
+    shot.act("profile-menu-button");
+    shot.write(&folder, "profile-menu");
+
+    let mut shot = Shot::open(SIZE, sample(1, 3));
+    shot.act("tab-count");
+    shot.write(&folder, "tab-list");
+
+    // A low window: the menu of a tab stays in view and its focus ring shows.
+    let mut shot = Shot::open((SIZE.0, 260.), sample(1, 3));
+    shot.right_click("session-0", 0.5, 0.5);
+    shot.write(&folder, "tab-menu-low");
+}
+
+/// The inspector, with its panel open, on an agent tab that waits. The
+/// panel is laid out in a wide window only, as `tests/inspector_layout.rs`
+/// uses it.
+fn inspecting() -> Rusterm {
+    let session = |status| Session::new("~/dev/repo", Some("main"), Program::Claude, status);
+    let mut rusterm = Rusterm::new(vec![
+        Workspace::new(
+            "alpha",
+            vec![session(Status::Running), session(Status::Waiting)],
+        ),
+        Workspace::new("beta", vec![session(Status::Done)]),
+    ]);
+    rusterm.inspector_open = true;
+    rusterm
+}
+
+/// The settings, each of their dialogs and tabs, at the usual size and at a
+/// narrow one. The inspector and the tab settings are shown at the wide size.
+#[test]
+#[ignore = "draws on a GPU and writes pictures"]
+fn the_settings_with_their_tabs_in_pictures() {
+    let folder = picture_folder();
+    for (prefix, size) in [("", SIZE), ("narrow-", NARROW)] {
+        let mut shot = Shot::open(size, sample(1, 3));
+        shot.act("app-settings-button");
+        shot.write(&folder, &format!("{prefix}app-settings"));
+        shot.act("app-settings-close");
+
+        let mut shot = Shot::open(size, sample(1, 3));
+        shot.act("profile-menu-button");
+        shot.act("profile-manage");
+        shot.write(&folder, &format!("{prefix}profile-settings"));
+    }
+
+    // The pill of the tab settings belongs to the overview page, so the
+    // processes page is opened in a window of its own.
+    let mut shot = Shot::open((1280., 800.), inspecting());
+    shot.write(&folder, "wide-inspector-overview");
+    shot.act("info-auto-nudge");
+    shot.write(&folder, "wide-tab-settings");
+
+    let mut shot = Shot::open((1280., 800.), inspecting());
+    if shot.act_if_shown("inspector-tab-processes") {
+        shot.write(&folder, "wide-inspector-processes");
+    }
+}
+
+/// One terminal screen: Chinese in halves and in full, emoji with a joiner
+/// and a skin tone, bold and italic Chinese, wide characters beside box
+/// lines, and a composed letter.
+fn terminal_grid(columns: usize, rows: usize) -> CellGrid {
+    const FG: Color = Color::rgb(220, 226, 232);
+    const BG: Color = Color::rgb(10, 14, 18);
+    let mut cells = vec![Cell::new(' ', FG, BG); columns * rows];
+    let lines: [(&str, CellFlags); 10] = [
+        (
+            "half:  终端机 ab 测试 cd 文字 ef 排版 gh 中文 ij 字元",
+            CellFlags::NONE,
+        ),
+        (
+            "all:   中文字元全部都是宽字元的一行内容测试用文字来看排版",
+            CellFlags::NONE,
+        ),
+        ("emoji: 😀 🙂 🚀 ✅ 🔥 ⭐ 🌏 🎉 test", CellFlags::NONE),
+        (
+            "joiner: 👨\u{200d}👩\u{200d}👧 and 👩\u{200d}💻 coder",
+            CellFlags::NONE,
+        ),
+        ("skin:  👍🏽 👋🏿 ✋🏻 ok", CellFlags::NONE),
+        ("bold:  粗体中文字元 and bold text", CellFlags::BOLD),
+        ("italic: 斜体中文字元 and italic text", CellFlags::ITALIC),
+        ("box:   ┌──────┐中文字│ 字 │", CellFlags::NONE),
+        ("        └──────┘ 中文 │ 字元 └", CellFlags::NONE),
+        (
+            "composed: e\u{301} a\u{308} 中\u{20dd} done",
+            CellFlags::NONE,
+        ),
+    ];
+    for (row, (text, flags)) in lines.iter().enumerate() {
+        put(&mut cells, columns, row, text, *flags);
+    }
+    CellGrid::new(columns as u32, rows as u32, cells)
+        .expect("a grid")
+        .font_family(FontFamily::Named(FONT_FAMILY.to_owned()))
+        .ligatures(false)
+}
+
+/// Writes the graphemes of `text` into a row. A wide grapheme takes two
+/// columns, and a grapheme of several characters is kept as one cell.
+fn put(cells: &mut [Cell], columns: usize, row: usize, text: &str, flags: CellFlags) {
+    const FG: Color = Color::rgb(220, 226, 232);
+    const BG: Color = Color::rgb(10, 14, 18);
+    let mut column = 0;
+    for grapheme in text.graphemes(true) {
+        let width = UnicodeWidthStr::width(grapheme).clamp(1, 2);
+        if column + width > columns {
+            break;
+        }
+        let base = grapheme.chars().next().expect("a character");
+        let mut cell = Cell::new(base, FG, BG);
+        if grapheme.chars().count() > 1 {
+            cell = cell.with_extra(grapheme);
+        }
+        if width == 2 {
+            cell = cell.flags(flags | CellFlags::WIDE);
+        } else {
+            cell = cell.flags(flags);
+        }
+        cells[row * columns + column] = cell;
+        if width == 2 {
+            cells[row * columns + column + 1] = Cell::new(' ', FG, BG);
+        }
+        column += width;
+    }
+}
+
+#[test]
+#[ignore = "draws on a GPU and writes pictures"]
+fn a_terminal_with_chinese_and_emoji_in_pictures() {
+    let folder = picture_folder();
+    let mut renderer = gpu_renderer();
+    let (columns, rows) = (100, 12);
+    let grid = terminal_grid(columns, rows);
+    let rect = Rect {
+        x: 0.,
+        y: 0.,
+        width: 900.,
+        height: 260.,
+    };
+    let paint = CellGridPaint::new(grid, rect, rect).expect("a paint");
+    let list = ExtendedDisplayList::new(rect, vec![ExtendedPaintOp::CellGrid(paint)]);
+    save(
+        &mut renderer,
+        &folder,
+        "terminal-chinese-emoji",
+        &list,
+        (1800, 520),
+    );
+}
