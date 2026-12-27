@@ -240,6 +240,19 @@ fn an_older_rustermd_gives_no_terminal_that_a_tab_shows() {
     assert_eq!(direct.status().unwrap().sessions.len(), 2);
 }
 
+/// Only a `rustermd` from before the mark is asked by the tab id.
+#[test]
+fn a_question_that_gets_no_answer_takes_no_terminal_by_the_tab_id() {
+    let daemon = SlowDaemon::start("spawn-unsure");
+    let (window, direct) = clients(&daemon);
+    direct.spawn_session(request()).expect("the other one");
+    daemon.cut("spawn_session", Cut::Before);
+    daemon.cut("started_by", Cut::After);
+    let taken = window.spawn_session(request()).map(|info| info.id);
+    assert!(taken.is_err(), "{taken:?}");
+    assert_eq!(direct.status().unwrap().sessions.len(), 1);
+}
+
 #[test]
 fn an_older_rustermd_still_has_the_shell_of_a_lost_answer_found() {
     let daemon = SlowDaemon::start("spawn-older-lost");

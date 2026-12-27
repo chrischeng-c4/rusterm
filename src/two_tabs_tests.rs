@@ -223,9 +223,20 @@ fn names_the_tab(app: &mut Rusterm) {
     assert_eq!(says(app, "b"), None);
     let notice = app.notice("b").expect("the notice stays");
     assert_eq!(notice.state, State::Elsewhere);
-    // It goes when the tab has a conversation of its own.
+    // It goes when the tab has a conversation of its own, and stays gone when
+    // that Claude ends.
     app.workspaces[0].sessions.insert(0, gone);
-    app.workspaces[0].sessions[1].claude_session_id = Some("y".to_owned());
+    app.workspaces[0].sessions[1].live = Some(77);
+    let own = crate::claude_session::ClaudeSessionInfo {
+        id: "y".to_owned(),
+        name: None,
+        resumed: None,
+    };
+    app.session_changed(77, None, None, Some(&own), false);
+    assert_eq!(ids(&app.workspaces[0].sessions[1]).0.as_deref(), Some("y"));
+    assert_eq!(app.notice("b"), None);
+    assert_eq!(says(app, "b"), None);
+    app.session_changed(77, None, None, None, false);
     assert_eq!(app.notice("b"), None);
     assert_eq!(says(app, "b"), None);
 }
@@ -263,6 +274,78 @@ fn a_tab_that_waits_names_the_tab_that_has_it() {
     };
     app.note(&id, "x", job, &binding);
     assert_eq!(says(&app, &id), None);
+}
+
+/// `x` went on as `y`, and another tab has that.
+fn went_on() -> Home {
+    let home = Home::new();
+    home.moved("x", "y");
+    home.said("y");
+    home
+}
+
+/// The tab `b` names the tab `a`, which has the conversation under its new id.
+fn names_the_holder_of_the_new_id(app: &Rusterm) {
+    let said = says(app, "b").expect("a notice");
+    assert_eq!(said.title, LEFT);
+    assert_eq!(said.text, format!("{NOT_OPENED} Tab “api-gateway” has it."));
+    assert_eq!(said.go, "a");
+}
+
+#[test]
+fn a_tab_that_gave_up_a_conversation_that_went_on_names_its_holder() {
+    let _home = went_on();
+    let mut tabs = saved_twice();
+    tabs[0].claude_session_id = Some("y".to_owned());
+    names_the_holder_of_the_new_id(&launched(tabs));
+}
+
+#[test]
+fn a_tab_that_waits_for_a_conversation_that_went_on_names_its_holder() {
+    let _home = went_on();
+    let mut tabs = saved_twice();
+    tabs[0].claude_session_id = Some("y".to_owned());
+    tabs[1].claude_session_id = None;
+    tabs[1].waiting_claude_session_id = Some("x".to_owned());
+    names_the_holder_of_the_new_id(&launched(tabs));
+}
+
+/// The other tab got it while the disk was read.
+#[test]
+fn a_resume_that_another_tab_was_first_with_names_it_under_the_new_id() {
+    use crate::resume_once::{Found, Look, Pending};
+    let home = Home::new();
+    let (mut window, state, sessions) = window(&home);
+    state.1.update(|h| {
+        let tabs = &mut h.workspaces[0].sessions;
+        for (tab, id) in tabs.iter_mut().zip(["y", "x"]) {
+            tab.program = Program::Claude;
+            tab.claude_session_id = Some(id.to_owned());
+        }
+        tabs[0].session_name = Some("api-gateway".to_owned());
+        let wait = Pending {
+            tab_id: "b".to_owned(),
+            live: tabs[1].live.expect("a shell"),
+            binding: h.profile.binding(),
+            places: home.places(),
+            input_seq: 0,
+            seen: Some("x".to_owned()),
+            look: Look::First {
+                tab: Box::new(tab(Some("x"), None)),
+                held: std::collections::HashSet::new(),
+                gone: None,
+                left: None,
+            },
+        };
+        let found = Found::Free {
+            saved: "x".to_owned(),
+            end: "y".to_owned(),
+            waiting: None,
+        };
+        h.resume_confirmed(vec![(wait, found)], &sessions);
+    });
+    redraw(&mut window);
+    state.0.with(names_the_holder_of_the_new_id);
 }
 
 // ----- in the window ----------------------------------------------------------
@@ -351,6 +434,49 @@ fn the_window_shows_it_without_taking_the_keyboard_and_goes_there() {
     });
     redraw(&mut window);
     assert!(!has(&window, "two-tabs-notice"));
+}
+
+#[test]
+fn go_to_that_tab_of_a_shell_that_was_left_behind_shows_it() {
+    let home = Home::new();
+    let (mut window, state, _sessions) = window(&home);
+    state.1.update(|h| {
+        let tab = &mut h.workspaces[0].sessions[0];
+        tab.program = Program::Claude;
+        tab.claude_session_id = Some("x".to_owned());
+        let binding = h.profile.binding();
+        h.note_left("b", "x", &binding);
+        h.workspaces[0].selected = 1;
+    });
+    redraw(&mut window);
+    assert!(has(&window, "resume-notice"));
+    window
+        .runtime_mut()
+        .activate("two-tabs-go")
+        .expect("the button");
+    redraw(&mut window);
+    assert_eq!(state.0.with(|h| h.workspaces[0].selected), 0);
+}
+
+#[test]
+fn what_the_x_hid_is_shown_again_once_the_tabs_have_changed_and_come_back() {
+    let home = Home::new();
+    let (mut window, state, _sessions) = window(&home);
+    both_run_it(state);
+    redraw(&mut window);
+    window
+        .runtime_mut()
+        .activate("two-tabs-dismiss")
+        .expect("the X");
+    redraw(&mut window);
+    assert!(!has(&window, "two-tabs-notice"));
+    for id in [None, Some("x".to_owned())] {
+        state
+            .1
+            .update(|h| h.workspaces[0].sessions[1].claude_session_id = id.clone());
+        redraw(&mut window);
+    }
+    assert!(has(&window, "two-tabs-notice"));
 }
 
 /// The place above the terminal, as wide as the window of the test.

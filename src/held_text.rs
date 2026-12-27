@@ -780,6 +780,30 @@ pub(crate) mod tests {
         }
     }
 
+    /// The notice of a conversation that the tab gave up is not about the one
+    /// that it waits for (#291).
+    #[test]
+    fn a_text_waits_on_in_a_tab_that_gave_up_another_conversation() {
+        let home = Home::new();
+        let bin = home.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("prompt.sh"), "exec cat > /dev/null\n").unwrap();
+        let (_window, state, sessions) = open(rusterm(vec![tab(None, None)]), Some(bin));
+        let id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        state.1.update(|h| {
+            h.start_tab(&id, None, &sessions);
+            let tab = &mut h.workspaces[0].sessions[0];
+            tab.starting = None;
+            tab.waiting_claude_session_id = Some("w".to_owned());
+            let binding = h.profile.binding();
+            h.note_left(&id, "x", &binding);
+            h.await_claude(&id);
+            h.awaited.get_mut(&id).unwrap().texts.push(held(1));
+        });
+        assert!(state.0.with(|h| h.notice(&id).is_some()));
+        assert!(!state.0.with(|h| h.texts_are_due(&sessions)));
+    }
+
     #[test]
     fn the_time_limit_ends_a_press_that_is_never_answered() {
         crate::start_on_show::set_text_wait(Duration::from_millis(300));
