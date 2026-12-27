@@ -818,6 +818,49 @@ fn a_command_is_copied_as_it_is_shown() {
     assert!(words(&window).contains("run: claude attach j1"));
 }
 
+/// The conversation went on under another id while the notice stood (#281).
+#[test]
+fn a_command_that_has_gone_on_is_not_copied() {
+    let home = Home::new();
+    home.said("x");
+    unsure_beside(&home);
+    let (mut window, _, sessions, _) = window(&home, vec![tab(Some("x"), None)]);
+    assert!(words(&window).contains("run: claude --resume x"));
+    home.moved("x", "y");
+    home.said("y");
+    press(&mut window, "resume-copy");
+    wait_copied(&sessions, "claude --resume y");
+    redraw(&mut window);
+    assert!(words(&window).contains("run: claude --resume y"));
+}
+
+/// Where it went on cannot be told: nothing is copied, and no command stays.
+#[test]
+fn a_command_whose_end_cannot_be_told_is_not_copied() {
+    let home = Home::new();
+    home.said("x");
+    unsure_beside(&home);
+    let (mut window, _, sessions, _) = window(&home, vec![tab(Some("x"), None)]);
+    let broken = r#"{"type":"continued-in"}"#.to_owned();
+    home.write("default", "x", &[said("user"), broken]);
+    press(&mut window, "resume-copy");
+    let until = Instant::now() + Duration::from_secs(20);
+    while words(&window).contains("claude --resume") {
+        assert!(Instant::now() < until, "{}", words(&window));
+        redraw(&mut window);
+    }
+    assert_eq!(sessions.copied(), None);
+}
+
+/// The text is written off the thread of the window.
+fn wait_copied(sessions: &Sessions, text: &str) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while sessions.copied().as_deref() != Some(text) {
+        assert!(Instant::now() < until, "{:?}", sessions.copied());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// With the real fonts: the harness has cells in place of letters.
 #[test]
 fn a_long_command_wraps() {

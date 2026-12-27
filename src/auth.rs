@@ -613,6 +613,17 @@ fn launch() -> Result<(), String> {
     Err(cmd.args(args).exec().to_string())
 }
 
+/// The configuration folder that `claude attach` keeps, when the line of a
+/// notice gave one (#281).
+fn attach_folder(
+    _binding: &Binding,
+    _args: &[OsString],
+    _given: Option<OsString>,
+    _home: &Path,
+) -> Option<PathBuf> {
+    None
+}
+
 /// Takes the first `--settings` out of `args` when Rusterm made it: a status
 /// line and nothing else, which cannot choose an account. Any other stays, to
 /// be refused.
@@ -1168,5 +1179,44 @@ mod link_tests {
         assert_eq!(fs::symlink_metadata(&link).unwrap().ino(), first);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A job that runs in an older folder of the profile can be attached; no
+    /// other folder is taken, and no other command keeps one.
+    #[test]
+    fn attach_keeps_a_known_folder_of_its_profile() {
+        let binding = Binding {
+            profile_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            auth_source: AuthSource::OAuth,
+        };
+        let home = Path::new("/h");
+        let of = |name: &str, profile: &str| {
+            OsString::from(format!("/h/.{name}/profiles/{profile}/claude"))
+        };
+        let folder = |args: &[&str], given: OsString| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            attach_folder(&binding, &args, Some(given), home)
+        };
+        let attach = ["attach", "j1"];
+        for name in [
+            crate::names::CLI,
+            crate::names::OLD.cli,
+            crate::names::NEW.cli,
+        ] {
+            let given = of(name, &binding.profile_id);
+            assert_eq!(folder(&attach, given.clone()), Some(given.into()), "{name}");
+        }
+        let other = "ffffffffffffffffffffffffffffffff";
+        for given in [
+            of(crate::names::OLD.cli, other),
+            OsString::from("/h/.claude"),
+            OsString::from("/elsewhere"),
+            OsString::from(""),
+        ] {
+            assert_eq!(folder(&attach, given.clone()), None, "{given:?}");
+        }
+        let old = of(crate::names::OLD.cli, &binding.profile_id);
+        assert_eq!(folder(&["--resume", "x"], old.clone()), None);
+        assert_eq!(folder(&[], old), None);
     }
 }
