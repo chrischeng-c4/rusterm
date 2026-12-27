@@ -325,10 +325,14 @@ impl Look for Jobs<'_> {
                     born: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
                     stopped: info.pbi_status == libc::SSTOP,
                 }),
-                // It is here and of another user: nothing is known of the
-                // job. One that has ended just now is in no session.
+                // The leader is here and of another user, as with `sudo`:
+                // nothing is known of the job. Another such process is
+                // skipped: a program runs `ps` for a moment. One that has
+                // ended just now is in no session.
                 // SAFETY: a plain system call.
-                None if unsafe { libc::getsid(pid) } == self.session => return Vec::new(),
+                None if pid == job && unsafe { libc::getsid(pid) } == self.session => {
+                    return Vec::new()
+                }
                 None => {}
             }
         }

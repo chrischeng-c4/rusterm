@@ -513,8 +513,8 @@ pub(super) trait Look {
     fn group(&self) -> i32;
     /// Whether the job `job` has a process left.
     fn there(&self, job: i32) -> bool;
-    /// The processes of the job `job`. None of them when one cannot be read,
-    /// as that of another user.
+    /// The processes of the job `job` that can be read. None of them when its
+    /// leader cannot be read, as that of another user.
     fn members(&self, job: i32) -> Vec<Member>;
     /// Whether the process reads or writes the terminal itself. A helper of a
     /// program often does not, and comes and goes.
