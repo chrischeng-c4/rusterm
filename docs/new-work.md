@@ -66,7 +66,7 @@ When the command gives up, it removes the folder, so a line that the shell reads
 Limits, checked before anything is made:
 
 - The task is at most 256 KiB and holds no NUL byte.
-- A task that is one lowercase ASCII word is refused: `claude` reads `claude -- mcp` as its command `mcp`, also after `--`.
+- For `claude` only, a task that is one lowercase ASCII word is refused: `claude` reads `claude -- mcp` as its command `mcp`, also after `--`.
 
 ## The agent
 
@@ -86,13 +86,14 @@ Its arguments are `--no-server`, `--model=<model>` and `--effort=<level>` when g
 - The levels of `--effort` are those of Claude Code. `agy` also knows `none`, which is not taken.
 - `--session-name` is refused: `agy` has no name for a session.
 - It gets no start text of Rusterm and no skill.
+- Not measured: whether a task whose first line starts with `/` or `!` is read by `agy` as one of its commands.
 - A folder that `agy` does not know yet makes it ask whether to trust it. Rusterm does not answer and does not write that setting.
 
 ## When it returns
 
 It returns when the agent runs: the app sees `claude` in the tab, or the agent's process is still there after 5 seconds. A new folder can make Claude Code ask whether to trust it; the command cannot see that question, so look at the tab. After 60 seconds without an agent it gives up.
 
-`agy` reports its state, and says `waiting` for about a second at its start also when it is signed in. So for `agy` the command returns when it works, and else after 15 seconds of reports. When it then waits, the answer says so (`waits_for_user` in `--json`): look at the tab.
+`agy` reports its state, and says `waiting` for about a second at its start also when it is signed in. So for `agy` the command returns when it works, and else 15 seconds after the start. When it then waits, the answer says so (`waits_for_user` in `--json`): look at the tab. When it reports a failure, the command ends with an error that says so; the worktree and the tab stay.
 
 An error after the worktree was made says what exists: the worktree, the branch and the tab. Nothing is removed.
 

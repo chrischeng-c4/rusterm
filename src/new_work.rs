@@ -552,6 +552,9 @@ fn wait_for_agent(env: &Env, launch: &Launch, session: u64, agent: &str) -> Resu
                 if agent != AGY || tab["status"] == "running" || tab["status"] == "done" {
                     return Ok(false);
                 }
+                if tab["status"] == "failed" {
+                    return Err(format!("{agent} reported a failure."));
+                }
                 waits = tab["status"] == "waiting";
                 settle = settle.saturating_mul(3);
             }
@@ -717,7 +720,12 @@ pub fn exec(dir: &Path) -> i32 {
         eprintln!("{CLI} {GROUP}: nothing to start; the command gave up.");
         return 1;
     };
-    let agent = fs::read_to_string(dir.join(AGENT)).unwrap_or_default();
+    // A `rusterm mcp` that runs since before #413 writes no agent: it means
+    // `claude`.
+    let agent = match fs::read_to_string(dir.join(AGENT)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => CLAUDE.to_owned(),
+        read => read.unwrap_or_default(),
+    };
     let Some(agent) = AGENTS.into_iter().find(|known| *known == agent) else {
         eprintln!("{CLI} {GROUP}: nothing to start; the command gave up.");
         return 1;
