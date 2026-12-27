@@ -533,7 +533,7 @@ impl Terminal {
         {
             let mut screen = self.shared.screen.lock();
             // Without anything kept, no system call.
-            if screen.exit().is_some() || !screen.records.follows_jobs() {
+            if screen.exit().is_some() || !screen.records.keeps_any() {
                 return;
             }
             if !screen.records.keeps(jobs.group()) {

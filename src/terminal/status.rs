@@ -681,6 +681,10 @@ impl Records {
         !self.kept.is_empty() || self.list.iter().any(looked_at)
     }
 
+    pub fn keeps_any(&self) -> bool {
+        !self.kept.is_empty()
+    }
+
     /// Whether something of the job `job` is kept.
     pub fn keeps(&self, job: i32) -> bool {
         self.kept.iter().any(|record| record.sender == Some(job))
@@ -894,7 +898,11 @@ mod tests {
 
         fn members(&self, job: i32) -> Vec<Member> {
             let there = job == 7 || job == self.group;
-            there.then(|| self.processes.clone()).unwrap_or_default()
+            if there {
+                self.processes.clone()
+            } else {
+                Vec::new()
+            }
         }
 
         fn holds_terminal(&self, pid: i32) -> bool {
