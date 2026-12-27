@@ -306,6 +306,9 @@ pub(crate) enum DaemonRequest {
     },
     Snapshot {
         id: SessionId,
+        /// The forms of the answer that the asker reads besides today's (#335).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        forms: Vec<String>,
     },
     TailLines {
         id: SessionId,
@@ -368,22 +371,58 @@ pub(crate) enum DaemonRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum DaemonResponse {
-    Pipeline { value: serde_json::Value },
+    Pipeline {
+        value: serde_json::Value,
+    },
     Ok,
-    Error { message: String },
+    Error {
+        message: String,
+    },
     Hello(HelloInfo),
     Status(DaemonStatus),
-    SessionSpawned { session: SessionInfo },
-    Resize { changed: bool },
-    Snapshot { snapshot: Snapshot },
-    TailLines { lines: Vec<String> },
-    Text { text: String },
+    SessionSpawned {
+        session: SessionInfo,
+    },
+    Resize {
+        changed: bool,
+    },
+    Snapshot {
+        snapshot: Snapshot,
+    },
+    /// A screen in the shorter form. Read, it is a [`Self::Snapshot`].
+    Runs(RunsScreen),
+    TailLines {
+        lines: Vec<String>,
+    },
+    Text {
+        text: String,
+    },
     ProgramStatus(ProgramStatusReply),
-    Prompt { prompt: Prompt },
-    Matches { matches: Vec<SearchMatch> },
-    Found { found: Option<SearchMatch> },
-    Telemetry { snapshot: Option<TelemetrySnapshot> },
+    Prompt {
+        prompt: Prompt,
+    },
+    Matches {
+        matches: Vec<SearchMatch>,
+    },
+    Found {
+        found: Option<SearchMatch>,
+    },
+    Telemetry {
+        snapshot: Option<TelemetrySnapshot>,
+    },
     ShutdownAck,
+}
+
+/// [`DaemonResponse::Runs`] as it is sent, without the enum around it.
+#[derive(Deserialize)]
+struct RunsAnswer<'a> {
+    kind: &'a str,
+    snapshot: Snapshot,
+    cells: runs_form::Runs,
+    #[serde(default)]
+    above: runs_form::Runs,
+    #[serde(default)]
+    below: runs_form::Runs,
 }
 
 /// [`DaemonResponse::Snapshot`] as it is sent, without the enum around it.
@@ -394,6 +433,14 @@ struct ScreenAnswer<'a> {
 }
 
 impl DaemonRequest {
+    /// The question of this program for the screen of a tab.
+    pub(crate) fn screen_of(id: SessionId) -> Self {
+        Self::Snapshot {
+            id,
+            forms: vec![runs_form::RUNS.to_owned()],
+        }
+    }
+
     /// Whether it must not reach another `rustermd`, which uses the same numbers
     /// for other tabs: it changes a tab that it names by its number, starts one
     /// that gets a number, or takes text of one for a user or an agent. The
@@ -429,7 +476,21 @@ impl DaemonRequest {
     /// when its size is right, in whichever way it was read.
     pub(crate) fn read_answer(&self, line: &str) -> serde_json::Result<DaemonResponse> {
         if matches!(self, Self::Snapshot { .. }) {
-            if let Ok(ScreenAnswer {
+            // The start of the line says the form, so that the other one is
+            // not tried first: a `rustermd` of before #335 sends today's.
+            if line.trim_start().starts_with(r#"{"kind":"runs""#) {
+                if let Ok(RunsAnswer {
+                    kind: "runs",
+                    snapshot,
+                    cells,
+                    above,
+                    below,
+                }) = serde_json::from_str(line)
+                {
+                    let screen = RunsScreen::from_parts(snapshot, cells, above, below);
+                    return DaemonResponse::Runs(screen).checked();
+                }
+            } else if let Ok(ScreenAnswer {
                 kind: "snapshot",
                 snapshot,
             }) = serde_json::from_str(line)
@@ -447,6 +508,10 @@ impl DaemonResponse {
         match self {
             Self::Snapshot { snapshot } => snapshot
                 .checked()
+                .map(|snapshot| Self::Snapshot { snapshot })
+                .map_err(serde::de::Error::custom),
+            Self::Runs(screen) => screen
+                .into_snapshot()
                 .map(|snapshot| Self::Snapshot { snapshot })
                 .map_err(serde::de::Error::custom),
             other => Ok(other),
@@ -1739,14 +1804,19 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
             session.transport.scroll_to_bottom();
             DaemonResponse::Ok
         }
-        DaemonRequest::Snapshot { id } => {
+        DaemonRequest::Snapshot { id, forms } => {
             let Some(session) = state.get_managed(id) else {
                 return DaemonResponse::Error {
                     message: format!("unknown session {id}"),
                 };
             };
-            let snapshot = (*session.transport.snapshot()).clone();
-            DaemonResponse::Snapshot { snapshot }
+            let screen = session.transport.snapshot();
+            if forms.iter().any(|form| form == runs_form::RUNS) {
+                DaemonResponse::Runs(RunsScreen::of(&screen))
+            } else {
+                let snapshot = (*screen).clone();
+                DaemonResponse::Snapshot { snapshot }
+            }
         }
         DaemonRequest::TailLines { id, max_lines } => {
             let Some(session) = state.get_managed(id) else {
@@ -1995,6 +2065,10 @@ fn write_json_line<T: Serialize>(writer: &mut UnixStream, value: &T) -> io::Resu
     writer.write_all(&payload)?;
     writer.flush()
 }
+
+#[path = "daemon_runs.rs"]
+pub(crate) mod runs_form;
+use runs_form::RunsScreen;
 
 #[cfg(test)]
 #[path = "daemon_subscribe_tests.rs"]
@@ -2292,7 +2366,7 @@ mod tests {
                 id: 9999,
                 delta_lines: 1,
             },
-            DaemonRequest::Snapshot { id: 9999 },
+            DaemonRequest::screen_of(9999),
             DaemonRequest::TailLines {
                 id: 9999,
                 max_lines: 5,
