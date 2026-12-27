@@ -1,0 +1,263 @@
+//! Messages into the box of `agy` (#414), against a stand-in that behaves as
+//! measured. The rules are in `docs/message-and-draft.md`.
+
+use super::*;
+use crate::terminal::{program_status_from_vt, snapshot_from_vt};
+use std::sync::Arc;
+
+#[path = "../tests/support/fake_agy.rs"]
+mod fake_agy;
+use fake_agy::FakeAgy;
+
+/// A tab with the stand-in. Time passes only in the pauses.
+struct AgyTab {
+    agy: FakeAgy,
+    typed: u64,
+    half: bool,
+    prompt: bool,
+    time: Instant,
+    writes: Vec<Vec<u8>>,
+    /// Somebody else types after this many writes.
+    other_after: Option<usize>,
+    /// Instead of the stand-in: a program that draws this.
+    screen: Option<String>,
+    no_paste: bool,
+    /// From this much time on it has ended its work.
+    idle_from: Option<Instant>,
+}
+
+impl AgyTab {
+    fn new(agy: FakeAgy) -> Self {
+        Self {
+            agy,
+            typed: 7,
+            half: false,
+            prompt: false,
+            time: Instant::now(),
+            writes: Vec::new(),
+            other_after: None,
+            screen: None,
+            no_paste: false,
+            idle_from: None,
+        }
+    }
+
+    fn with_draft(text: &str) -> Self {
+        let mut agy = FakeAgy::default();
+        agy.key(text.as_bytes());
+        Self::new(agy)
+    }
+
+    fn send(&mut self, text: &str) -> Answer {
+        let message = self.message(text);
+        try_now(self, &message)
+    }
+
+    fn message(&self, text: &str) -> Message {
+        Message {
+            text: text.into(),
+            paste: false,
+            call: Call::default(),
+            came: self.time,
+            whom: For::Anyone,
+            met: Met::default(),
+        }
+    }
+}
+
+impl Tab for AgyTab {
+    fn look(&mut self) -> io::Result<Now> {
+        if self.idle_from.is_some_and(|from| self.time >= from) {
+            self.agy.working = false;
+        }
+        let mut screen = self.screen.clone().unwrap_or_else(|| self.agy.screen());
+        if self.no_paste {
+            screen.push_str("\x1b[?2004l");
+        }
+        let columns = self.agy.columns as u16;
+        Ok(Now {
+            screen: Arc::new(snapshot_from_vt(columns, 60, screen.as_bytes())),
+            exit: None,
+            status: program_status_from_vt(screen.as_bytes()),
+            typed: self.typed,
+        })
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.writes.push(bytes.to_vec());
+        self.typed += 1;
+        self.agy.key(bytes);
+        if self.other_after == Some(self.writes.len()) {
+            self.typed += 1;
+        }
+        Ok(())
+    }
+
+    fn pause(&mut self, pause: Duration) -> io::Result<()> {
+        self.time += pause;
+        Ok(())
+    }
+
+    fn now(&self) -> Instant {
+        self.time
+    }
+
+    fn half_written(&self) -> bool {
+        self.half
+    }
+
+    fn at_prompt(&mut self) -> bool {
+        self.prompt
+    }
+
+    fn to_bottom(&mut self) {}
+}
+
+fn not(why: Why) -> Answer {
+    Answer::Not {
+        why,
+        stashed: false,
+    }
+}
+
+/// Nothing was typed, the sender hears why, and another try can be better.
+#[track_caller]
+fn held_back(tab: &mut AgyTab, why: Why) {
+    let before = tab.agy.text.clone();
+    let answer = tab.send("hello");
+    assert_eq!(answer, not(why));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+    assert!(tab.agy.sent.is_empty() && tab.agy.allowed == 0);
+    assert_eq!(tab.agy.text, before);
+    let (reason, outcome) = answer.not_sent().expect("not sent");
+    assert_eq!(outcome, Outcome::NotDone, "{reason}");
+    assert!(why.passes(), "{reason}");
+}
+
+#[test]
+fn several_lines_are_pasted_and_sent_once() {
+    for text in [
+        "hi",
+        "[Message from x] one\ntwo\n第三行中文",
+        "one\r\ntwo",
+    ] {
+        let mut tab = AgyTab::new(FakeAgy::default());
+        assert_eq!(tab.send(text), Answer::Sent(Draft::None), "{text:?}");
+        assert_eq!(tab.agy.sent, [text.replace("\r\n", "\n")]);
+        assert_eq!(tab.writes, [input::paste(text, true), ENTER.to_vec()]);
+    }
+}
+
+#[test]
+fn a_message_that_agy_shows_as_a_mark_is_recognised() {
+    let tall: String = (0..40).map(|n| format!("row {n}\n")).collect::<String>() + "end";
+    let long = "word ".repeat(400);
+    for text in [tall, long] {
+        let mut tab = AgyTab::new(FakeAgy::default());
+        assert_eq!(tab.send(&text), Answer::Sent(Draft::None));
+        assert_eq!(tab.agy.sent, [text]);
+    }
+}
+
+#[test]
+fn a_text_in_the_box_is_never_joined() {
+    held_back(&mut AgyTab::with_draft("half a line"), Why::DraftThere);
+    // Ctrl+C does not empty the box of `agy`.
+    let mut tab = AgyTab::with_draft("half a line");
+    tab.agy.key(b"\x03");
+    held_back(&mut tab, Why::DraftThere);
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.agy.paste(&"x\n".repeat(40));
+    held_back(&mut tab, Why::DraftThere);
+}
+
+#[test]
+fn a_line_that_may_be_half_written_in_this_window_stops_it() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.half = true;
+    held_back(&mut tab, Why::HalfWritten);
+}
+
+#[test]
+fn nothing_is_typed_in_shell_mode() {
+    held_back(&mut AgyTab::with_draft("!"), Why::ShellMode);
+    held_back(&mut AgyTab::with_draft("!ls"), Why::ShellMode);
+}
+
+#[test]
+fn nothing_is_typed_into_a_question() {
+    for kind in ["permission", "question", "auth"] {
+        let mut agy = FakeAgy::default();
+        agy.asks = Some(kind);
+        held_back(&mut AgyTab::new(agy), Why::Question);
+    }
+}
+
+#[test]
+fn a_question_that_comes_up_behind_the_text_gets_no_enter() {
+    let mut agy = FakeAgy::default();
+    agy.asks_after_paste = true;
+    let mut tab = AgyTab::new(agy);
+    assert_eq!(tab.send("one\ntwo"), not(Why::QuestionCame));
+    assert_eq!(tab.writes.len(), 1, "{:?}", tab.writes);
+    assert_eq!(tab.agy.allowed, 0);
+}
+
+/// What Enter does while it works was not measured.
+#[test]
+fn nothing_is_typed_while_agy_works_and_later_it_is_sent() {
+    let mut agy = FakeAgy::default();
+    agy.working = true;
+    held_back(&mut AgyTab::new(agy.clone()), Why::Busy);
+    let mut tab = AgyTab::new(agy);
+    tab.idle_from = Some(tab.time + Duration::from_secs(2));
+    let message = tab.message("hi");
+    let mut answer = try_now(&mut tab, &message);
+    while answer == not(Why::Busy) {
+        tab.time += NEXT_TRY;
+        answer = try_now(&mut tab, &message);
+    }
+    assert_eq!(answer, Answer::Sent(Draft::None));
+    assert_eq!(tab.agy.sent, ["hi"]);
+}
+
+#[test]
+fn nothing_is_typed_when_the_box_cannot_be_told() {
+    let mut agy = FakeAgy::default();
+    agy.other_footer = true;
+    held_back(&mut AgyTab::new(agy), Why::NoBox);
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.no_paste = true;
+    held_back(&mut tab, Why::NoBox);
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.screen = Some("\x1b[?2004h\x1b]7501;app=antigravity:state=idle\x07> ".into());
+    held_back(&mut tab, Why::NoBox);
+}
+
+#[test]
+fn an_enter_that_is_not_taken_is_said_and_not_repeated() {
+    let mut agy = FakeAgy::default();
+    agy.ignores_enter = true;
+    let mut tab = AgyTab::new(agy);
+    let answer = tab.send("hi");
+    assert_eq!(answer, not(Why::StillThere));
+    assert_eq!(tab.writes.iter().filter(|w| *w == ENTER).count(), 1);
+}
+
+#[test]
+fn keys_of_somebody_else_behind_the_text_stop_the_enter() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.other_after = Some(1);
+    assert_eq!(tab.send("hi"), not(Why::TypedBehind));
+    assert!(tab.agy.sent.is_empty());
+}
+
+/// Its last report can still be there.
+#[test]
+fn a_shell_after_agy_has_ended_gets_its_text_as_before() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.screen = Some("\x1b]7501;app=antigravity:state=done\x07$ ".into());
+    (tab.prompt, tab.half) = (true, true);
+    assert_eq!(tab.send("ls"), Answer::Sent(Draft::None));
+    assert_eq!(tab.writes, [&b"ls"[..], b"\r"]);
+}

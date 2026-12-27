@@ -152,6 +152,19 @@ fn has_menu(screen: &Snapshot, top: u16, low: u16, cursor: (u16, u16)) -> bool {
     chosen || end.is_some_and(|end| end + 3 < cells.len())
 }
 
+/// The box of Antigravity CLI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgyBox {
+    pub(crate) content: Content,
+    /// The cursor stands where a text starts, and the box has one row.
+    pub(crate) at_start: bool,
+}
+
+/// `None` when nobody can tell what is in the box of `agy`.
+pub(crate) fn read_agy(_screen: &Snapshot) -> Option<AgyBox> {
+    None
+}
+
 /// The text of a row of the box. What is dim is a hint and not typed. The
 /// cursor can stand on the first letter of one.
 fn typed(row: &[Cell], cursor: Option<usize>) -> String {
@@ -201,6 +214,36 @@ mod tests {
 
     fn draft(text: &str) -> Content {
         Content::Draft(text.into())
+    }
+
+    /// As `agy` 1.6.4 drew it: the sign, the text, and a hint below.
+    fn agy(rows: &str, footer: &str, cursor: &str) -> Option<Content> {
+        let edge = "─".repeat(40);
+        let screen = format!("hint\r\n{edge}\r\n{rows}\r\n{edge}\r\n{footer}{cursor}");
+        read_agy(&snapshot_from_vt(40, 12, screen.as_bytes())).map(|b| b.content)
+    }
+
+    #[test]
+    fn the_box_of_agy_is_read() {
+        let grey = "\x1b[38;2;154;160;166m";
+        let hint = format!("> {grey}Auto mode: edits approved\x1b[m");
+        let shortcuts = "? for shortcuts";
+        let at_start = "\x1b[3;3H";
+        for rows in [hint.as_str(), ">"] {
+            assert_eq!(agy(rows, shortcuts, at_start), Some(Content::Empty), "{rows}");
+        }
+        assert_eq!(agy("> half 行", "", "\x1b[3;10H"), Some(draft("half 行")));
+        let lines = "> one\r\n  two";
+        assert_eq!(agy(lines, "", "\x1b[4;6H"), Some(draft("one\ntwo")));
+        // The cursor at the start of a text: no hint below shows that.
+        assert_eq!(agy("> text", "", at_start), None);
+        let bash = " activated bash mode · esc to cancel";
+        assert_eq!(agy("!", bash, at_start), Some(Content::Shell));
+        assert_eq!(agy("! env", bash, "\x1b[3;6H"), Some(Content::Shell));
+        // Nobody knows with another hint, and there is no box in a question.
+        assert_eq!(agy(">", "press ctrl+c again to exit", at_start), None);
+        assert_eq!(agy("  text", shortcuts, at_start), None);
+        assert_eq!(agy(">", shortcuts, "\x1b[1;1H"), None);
     }
 
     #[test]
