@@ -169,13 +169,13 @@ impl Runs {
     /// How many cells the runs give, when that is at most `most`. The adding
     /// stops at the first run that goes over.
     fn count(&self, most: usize) -> Result<usize, String> {
+        let wide = u32::from(CellFlags::WIDE.bits());
         let mut sum = 0usize;
         for &(count, _, _, style) in &self.runs {
-            let wide = u32::from(CellFlags::WIDE.bits());
             let pairs = style & (wide | ALONE | BLANKS) == wide;
-            let sized = style & (wide | ALONE | BLANKS) != ALONE;
-            let lone_blanks = style & (ALONE | BLANKS) == ALONE | BLANKS;
-            if count == 0 || style >= ALONE << 1 || !sized || lone_blanks {
+            // Only wide characters stand alone, and blanks never do.
+            let alone = style & ALONE != 0 && (style & wide == 0 || style & BLANKS != 0);
+            if count == 0 || style >= ALONE << 1 || alone {
                 return Err(format!("no run [{count}, _, _, {style}]"));
             }
             sum = usize::try_from(count)

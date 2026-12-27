@@ -238,7 +238,7 @@ So the answer to the question for a screen, and only that one, is read straight 
 
 ### How the answer with a screen gets through the socket (#353)
 
-A screen of 200x60 is an answer of about 900 KB. macOS gives a Unix socket a send buffer of 8 KB. So `rustermd` wrote 8 KB and slept, the reader woke, took 8 KB and slept, 109 times for one screen, and on a busy Mac each change of thread waits for the processor. The answer was always made completely and written with one call, and no lock of a tab is held while it is written: the rounds came from the buffer alone.
+A screen of 200x60 is an answer of about 900 KB in the form of then, which a window from before [#335](#the-shorter-form-of-a-screen-335) still gets; as runs it is mostly far smaller. macOS gives a Unix socket a send buffer of 8 KB. So `rustermd` wrote 8 KB and slept, the reader woke, took 8 KB and slept, 109 times for one screen, and on a busy Mac each change of thread waits for the processor. The answer was always made completely and written with one call, and no lock of a tab is held while it is written: the rounds came from the buffer alone.
 
 - **`rustermd` asks for a send buffer of 2 MB (`ANSWER_ROOM`) before the first answer of a connection.** Then macOS takes a whole answer at once, up to a screen of about 28,000 cells of plain text or 22,000 full of colours (200x60 has 12,000), and `rustermd` is done with it before the reader begins. A larger answer still goes in a few pieces. Only the buffer of the sender counts: a larger receive buffer in the window changed nothing, so the window cannot correct this for an older `rustermd`.
 - **The window reads up to 256 KB at a time (`READ_SIZE`)**, so it takes such an answer with 4 or 5 calls and not with 109. Each connection keeps this memory, and at most four idle ones are kept.
@@ -299,6 +299,8 @@ The protocol version stays 2. A name that `rustermd` does not know means nothing
 - `above` and `below` are whole rows, at most 128 each (the terminal sends at most 65).
 
 A line that breaks one of these, has too few or too many characters for its runs, a colour or a style that does not exist, a run of no cells, or a mark outside its cells is an error of that question, never another screen: the tab keeps its last one.
+
+The form is in `src/daemon_runs.rs`. `src/daemon_runs_tests.rs` has the fixed lines, the four combinations, a screen with something in every field, random screens that go there and back, broken and damaged answers, and the measurement (`measure_the_runs_of_a_screen`). `measure_the_way_of_a_screen` in `src/daemon_socket_tests.rs` times a real question in both forms. A change of what the form means needs a new name in the question.
 
 ## Keys (part 2, first pull request)
 
