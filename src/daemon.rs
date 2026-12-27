@@ -2403,6 +2403,44 @@ mod tests {
         let _ = fs::remove_dir_all(&fake_dir);
     }
 
+    /// (#422) rustermd tells the shell that the hook gives the text in it.
+    #[test]
+    fn a_shell_with_the_hook_in_its_plugin_is_marked() {
+        let dir = tmp_dir("start-hook");
+        let data = dir.join("Library/Application Support/rusterm");
+        fs::create_dir_all(&data).unwrap();
+        let plugin = crate::claude_tab::write_plugin(&data).unwrap();
+        let mut state = DaemonState::new();
+        state.rush_dirs = None;
+        let state = Arc::new(state);
+        let out = dir.join("seen");
+        let line = format!(
+            "printf '%s|%s|%s' \"$RUSTERM_START_HOOK\" \"$RUSTERM_SESSION_ID\" \
+             \"${{RUSTERM_AGENT_BRIEF-unset}}\" > '{0}.tmp' && mv '{0}.tmp' '{0}'",
+            out.display()
+        );
+        let mut options = SpawnOptions::new("/bin/sh", "/")
+            .args(["-c", line.as_str()])
+            .env(crate::claude_tab::PLUGIN_DIRS, &plugin);
+        options.alone();
+        let spawned = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .unwrap();
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !out.exists() && Instant::now() < limit {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let seen = fs::read_to_string(&out).unwrap_or_default();
+        state.close_session(spawned.id);
+        state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(seen, format!("{0}|{0}|", spawned.id));
+    }
+
     #[test]
     fn shutdown_ends_a_session_that_is_being_opened() {
         let dir = tmp_dir("open-at-stop");

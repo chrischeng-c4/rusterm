@@ -328,7 +328,13 @@ mod tests {
         let data = temp("write");
         let folder = write_plugin(&data).unwrap();
         assert_eq!(folder, data.join("claude-plugin"));
-        let expected = [".claude-plugin/plugin.json", "skills/new-wt/SKILL.md"];
+        let expected = [
+            ".claude-plugin/plugin.json",
+            "hooks/claude.json",
+            "hooks/hooks.json",
+            "hooks/start",
+            "skills/new-wt/SKILL.md",
+        ];
         assert_eq!(files(&folder), expected);
         let manifest = folder.join(expected[0]);
         assert_eq!(
@@ -339,7 +345,7 @@ mod tests {
         fs::write(&manifest, "old").unwrap();
         write_plugin(&data).unwrap();
         assert_ne!(fs::read_to_string(&manifest).unwrap(), "old");
-        assert_eq!(files(&data).len(), 2, "no temporary folder stays");
+        assert_eq!(files(&data).len(), 5, "no temporary folder stays");
         fs::remove_dir_all(data).unwrap();
     }
 

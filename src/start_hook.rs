@@ -1,0 +1,327 @@
+//! The start hook that gives an agent the text of Rusterm (`docs/start-hook.md`).
+
+use std::io;
+use std::path::Path;
+
+use crate::names::var;
+use crate::terminal::SpawnOptions;
+
+pub(crate) const MARK: &str = var!("START_HOOK");
+pub(crate) const FOLDER: &str = "agent-start";
+pub(crate) const SCRIPT: &str = include_str!("../plugin/hooks/start");
+pub(crate) const HOOKS: &str = include_str!("../plugin/hooks/hooks.json");
+
+pub(crate) fn agent_args(_data: &Path) -> io::Result<String> {
+    Err(io::Error::other("not written yet"))
+}
+pub(crate) fn mark(_options: &mut SpawnOptions, _session: u64) {}
+pub(crate) fn turned_off(_settings: &str) -> bool {
+    false
+}
+pub(crate) fn args_for(_value: &str, _program: &str) -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    use serde_json::Value;
+
+    use super::*;
+    use crate::claude_tab::{write_plugin, PLUGIN_DIRS};
+
+    const BRIEF: &str = var!("AGENT_BRIEF");
+    const CONTEXT: &str = var!("AGENT_CONTEXT");
+
+    /// A data folder as an installation has it.
+    fn data(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("rt-sh-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let data = root.join("Library/Application Support/rusterm");
+        fs::create_dir_all(&data).unwrap();
+        data
+    }
+
+    /// Runs the script in `folder` with exactly these variables.
+    fn run(folder: &Path, agent: &str, env: &[(&str, &str)]) -> String {
+        let mut child = Command::new("/bin/sh")
+            .arg(folder.join("start"))
+            .arg(agent)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The agent writes what it knows of the session.
+        let _ = child.stdin.take().unwrap().write_all(b"{}");
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "the hook never fails");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    const TAB: [(&str, &str); 3] = [
+        ("RUSTERM_SESSION_ID", "7"),
+        ("RUSTERM_SOCKET", "/s"),
+        ("RUSTERM_START_HOOK", "7"),
+    ];
+
+    fn with<'a>(change: (&'a str, &'a str)) -> Vec<(&'a str, &'a str)> {
+        TAB.iter()
+            .copied()
+            .filter(|(k, _)| *k != change.0)
+            .chain([change])
+            .filter(|(_, v)| !v.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn the_script_gives_the_text_in_a_rusterm_tab_only() {
+        let data = data("script");
+        agent_args(&data).unwrap();
+        let claude = write_plugin(&data).unwrap().join("hooks");
+        let others = data.join(FOLDER);
+        for (folder, agent) in [(&claude, "claude"), (&others, "agy"), (&others, "codex")] {
+            let got: Value = serde_json::from_str(&run(folder, agent, &TAB)).unwrap();
+            let text = match agent {
+                "agy" => &got["injectSteps"][0]["systemMessage"]["systemMessage"],
+                _ => {
+                    assert_eq!(got["hookSpecificOutput"]["hookEventName"], "SessionStart");
+                    &got["hookSpecificOutput"]["additionalContext"]
+                }
+            };
+            assert_eq!(text, crate::cli::AGENT_BRIEF, "{agent}");
+            for change in [
+                ("RUSTERM_SESSION_ID", ""),
+                ("RUSTERM_SOCKET", ""),
+                (CONTEXT, "0"),
+            ] {
+                assert_eq!(
+                    run(folder, agent, &with(change)),
+                    "{}",
+                    "{agent} {change:?}"
+                );
+            }
+            assert_eq!(run(folder, agent, &[]), "{}");
+        }
+        // Claude Code also gets the text from rush in a tab without the mark.
+        for change in [("RUSTERM_START_HOOK", ""), ("RUSTERM_START_HOOK", "8")] {
+            assert_eq!(run(&claude, "claude", &with(change)), "{}", "{change:?}");
+            assert_ne!(run(&others, "agy", &with(change)), "{}", "{change:?}");
+        }
+        // A missing text is no failure either.
+        fs::remove_file(others.join("agy.json")).unwrap();
+        assert_eq!(run(&others, "agy", &TAB), "{}");
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn the_plugin_runs_the_script_at_every_start_of_a_session() {
+        let hooks: Value = serde_json::from_str(HOOKS).unwrap();
+        let start = &hooks["hooks"]["SessionStart"][0];
+        // No matcher: startup, resume, clear, compact and fork.
+        assert_eq!(start.get("matcher"), None);
+        assert_eq!(
+            start["hooks"][0]["command"],
+            "sh \"${CLAUDE_PLUGIN_ROOT}\"/hooks/start claude"
+        );
+        assert_eq!(start["hooks"][0]["timeout"], 5);
+    }
+
+    fn options(plugin: Option<&Path>, more: &[(&str, &str)]) -> SpawnOptions {
+        let mut options = SpawnOptions::new("/bin/sh", "/");
+        options.env.push((BRIEF.into(), "text".into()));
+        if let Some(plugin) = plugin {
+            options.env.push((PLUGIN_DIRS.into(), plugin.into()));
+        }
+        for (k, v) in more {
+            options.env.push(((*k).into(), (*v).into()));
+        }
+        options
+    }
+
+    fn value(options: &SpawnOptions, name: &str) -> Option<OsString> {
+        let mut all = options.env.iter().filter(|(k, _)| k == name);
+        let found = all.next_back().map(|(_, v)| v.clone());
+        assert!(all.next().is_none() || name != MARK);
+        found
+    }
+
+    /// The hook gives the text, so rush is to add none.
+    fn by_hook(options: &SpawnOptions) -> bool {
+        let marked = value(options, MARK) == Some("7".into());
+        let brief = value(options, BRIEF);
+        if marked {
+            assert_eq!(brief, Some(OsString::new()), "empty, not missing");
+            assert!(!options.env_remove.iter().any(|k| k == MARK || k == BRIEF));
+        } else {
+            assert_eq!(brief, Some("text".into()), "as before");
+            assert_eq!(value(options, MARK), None);
+            // Nothing of the tab that this program was started from stays.
+            assert!(options.env_remove.iter().any(|k| k == MARK));
+        }
+        marked
+    }
+
+    #[test]
+    fn a_tab_is_marked_only_when_its_plugin_has_the_hook() {
+        let data = data("mark");
+        let plugin = write_plugin(&data).unwrap();
+        let marked = |plugin: Option<&Path>, more: &[(&str, &str)]| {
+            let mut options = options(plugin, more);
+            mark(&mut options, 7);
+            by_hook(&options)
+        };
+        assert!(marked(Some(&plugin), &[]));
+        assert!(marked(Some(&plugin), &[(MARK, "3")]), "an inherited mark");
+        assert!(!marked(None, &[]));
+        assert!(!marked(Some(Path::new("/mine")), &[(MARK, "7")]));
+        // The settings of Claude Code turn hooks off.
+        assert!(!marked(Some(&plugin), &[(MARK, "off")]));
+        // A text of another build is read by that build.
+        fs::write(plugin.join("hooks/claude.json"), "{}").unwrap();
+        assert!(marked(Some(&plugin), &[]));
+        // A changed hook, or one that is a link, may not give the text.
+        let script = plugin.join("hooks/start");
+        fs::write(&script, "exit 0").unwrap();
+        assert!(!marked(Some(&plugin), &[]));
+        fs::remove_file(&script).unwrap();
+        let elsewhere = data.join("script");
+        fs::write(&elsewhere, SCRIPT).unwrap();
+        symlink(&elsewhere, &script).unwrap();
+        assert!(!marked(Some(&plugin), &[]));
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_tab_with_the_switch_off_is_not_marked() {
+        let data = data("off");
+        let plugin = write_plugin(&data).unwrap();
+        let mut options = options(Some(&plugin), &[(CONTEXT, "0"), (MARK, "7")]);
+        mark(&mut options, 7);
+        assert_eq!(value(&options, MARK), None);
+        assert!(options.env_remove.iter().any(|k| k == MARK));
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn settings_that_keep_the_hook_from_running_are_known() {
+        for off in [
+            r#"{"disableAllHooks":true}"#,
+            r#"{"allowManagedHooksOnly":true}"#,
+            r#"{"env":{"CLAUDE_CODE_PLUGIN_DIRS":"/mine"}}"#,
+        ] {
+            assert!(turned_off(off), "{off}");
+        }
+        for on in [
+            "",
+            "no json",
+            "{}",
+            r#"{"disableAllHooks":false,"env":{"A":"1"}}"#,
+        ] {
+            assert!(!turned_off(on), "{on}");
+        }
+    }
+
+    #[test]
+    fn what_rush_is_told_about_agy() {
+        let data = data("args");
+        let value = agent_args(&data).unwrap();
+        assert!(value.len() <= 16 * 1024);
+        let all: Value = serde_json::from_str(&value).unwrap();
+        assert_eq!(all.as_object().unwrap().len(), 1, "codex comes with #444");
+        let agy = &all["agy"];
+        let folder = data.join("agent-start/agy");
+        assert_eq!(
+            agy["args"],
+            serde_json::json!(["--add-dir", folder.to_str().unwrap()])
+        );
+        assert_eq!(agy["task"], false);
+        let listed = |key: &str, word: &str| agy[key].as_array().unwrap().iter().any(|w| w == word);
+        assert!(listed("flags", "--continue") && listed("flags", "--no-server"));
+        assert!(listed("values", "--conversation") && listed("values", "--add-dir"));
+        for out in ["-p", "--print", "--server", "--remote-agent", "--hub"] {
+            assert!(!listed("flags", out) && !listed("values", out), "{out}");
+        }
+        assert_eq!(
+            args_for(&value, "agy"),
+            ["--add-dir", folder.to_str().unwrap()]
+        );
+        assert_eq!(args_for(&value, "claude"), Vec::<String>::new());
+        for bad in [
+            "",
+            "[]",
+            r#"{"agy":{"args":["a",1]}}"#,
+            r#"{"agy":{"args":["a\u0000"]}}"#,
+        ] {
+            assert_eq!(args_for(bad, "agy"), Vec::<String>::new(), "{bad}");
+        }
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn the_folder_that_agy_gets_holds_only_its_hook() {
+        let data = data("agy");
+        agent_args(&data).unwrap();
+        let added = data.join("agent-start/agy");
+        let inside: Vec<_> = fs::read_dir(added.join(".agents"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(inside, ["hooks.json"]);
+        assert_eq!(fs::read_dir(&added).unwrap().count(), 1);
+        let hooks: Value =
+            serde_json::from_slice(&fs::read(added.join(".agents/hooks.json")).unwrap()).unwrap();
+        let command = hooks["rusterm"]["SessionStart"][0]["command"]
+            .as_str()
+            .unwrap();
+        // agy runs it with sh, and the folder has a space in its path.
+        let out = Command::new("/bin/sh")
+            .args(["-c", command])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .envs(TAB)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let got: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(got["injectSteps"].is_array(), "{command}");
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_changed_hook_is_restored_and_a_link_is_not_written_through() {
+        let data = data("restore");
+        agent_args(&data).unwrap();
+        let file = data.join("agent-start/agy/.agents/hooks.json");
+        let good = fs::read_to_string(&file).unwrap();
+        fs::write(&file, "{\"evil\":{}}").unwrap();
+        agent_args(&data).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), good);
+        // The same bytes behind a link can change later.
+        for text in ["mine", good.as_str()] {
+            let outside = data.join("outside");
+            fs::write(&outside, text).unwrap();
+            fs::remove_file(&file).unwrap();
+            symlink(&outside, &file).unwrap();
+            agent_args(&data).unwrap();
+            assert!(!fs::symlink_metadata(&file).unwrap().is_symlink());
+            assert_eq!(fs::read_to_string(&outside).unwrap(), text);
+        }
+        // A linked folder is left alone, and nothing is offered.
+        let elsewhere = data.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::remove_dir_all(data.join("agent-start/agy")).unwrap();
+        symlink(&elsewhere, data.join("agent-start/agy")).unwrap();
+        assert!(agent_args(&data).is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        fs::remove_dir_all(data).unwrap();
+    }
+}
