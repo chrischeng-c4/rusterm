@@ -25,14 +25,8 @@ Nothing here has a new screen. If a part gets one, it goes to Claude Design firs
 
 Messages (#442) use the shared way of typing of
 [#438](https://github.com/chrischeng-c4/rusterm/issues/438)
-([message-and-draft.md](message-and-draft.md)). What it still needs for Codex:
-
-- an entry in the table of `src/deliver_agent.rs`, with `app=codex` and no blank
-  behind a backslash;
-- how the box of `codex` is read, and how it shows a long paste. Neither was
-  measured;
-- the name of the process in front, to know `codex` before its first report. Not
-  measured. An install from npm may run it below `node` (not checked).
+([message-and-draft.md](message-and-draft.md#codex)). What it has to know of
+Codex is measured [below](#messages-the-input-box-measured-2026-12-27).
 
 ## The shared server
 
@@ -70,6 +64,66 @@ no real model.
 | The lock file | held (`flock`) while it runs; after `kill -9` the file stays and is free |
 | `codex resume <id> --no-daemon` | resumes |
 | First run of hooks | at the first turn, not at the start |
+
+## Messages: the input box, measured 2026-12-27
+
+`codex` 0.180.0 in a terminal without a window, `--no-daemon`, a temporary `HOME`
+and `CODEX_HOME`, a stand-in model on the same Mac and no network beside it.
+100 columns and 30 rows where nothing else is said. The screens were read with
+the terminal emulator of Rusterm.
+
+| Question | Result |
+|---|---|
+| Screen | the alternate screen, bracketed paste on, the cursor shown while the box takes keys |
+| The box, when the terminal answers the colour queries (Rusterm does) | rows with a background colour: one blank row, the text, one blank row. `›` in bold in the first column of the first row of text, the text from the third column. Further rows start in the third column. Below it the rows of the status line, without that colour |
+| The same, when the terminal does not answer | a row of `─` over the full width above and below the text, in the place of the colour |
+| The empty box | the placeholder "Ask Codex to do anything" in dim, the cursor in the third column |
+| A tall text | the box shows its end; `↑` in dim at the end of the first row, which still starts with `›`. `↓` when the cursor is moved up |
+| A long paste | more than 1000 letters, whatever the number of lines: `[Pasted Content 1001 chars]`, the number of letters (Chinese counts as one each, a line end too). 1000 letters and fewer are shown as they are |
+| A narrow window | at 20 columns the mark stands on two rows |
+| A menu (`/`, `@`, `$`) | stands above the box; the box keeps its text and the cursor |
+| A question, the model list, the status page | the cursor is hidden. The chosen line of a question starts with `›` too |
+| `Ctrl+R` | the box stays, the cursor is in the search line below it |
+| A message that was sent | stands in the history as `›` in bold and dim |
+| `!` typed, or a paste that starts with `!` | shell mode: `!` in the place of `›`, "Shell mode" below. **Enter runs the command**, without asking |
+| A paste that starts with blanks or a new line and then `!` or `/` | sent to the model as text |
+| A paste of more than 1000 letters that starts with `!` or `/` | sent to the model as text |
+| A paste of `/status`, alone, with a blank behind it, or with a second line, Enter | the command runs; a second line is lost |
+| A paste of `/status and more words` or `/tmp/made/up is broken`, Enter | sent as text |
+| A paste of `/model is broken` or `/zzz`, Enter | an error, nothing is sent |
+| A paste of `/st`, Enter | `/status` runs; `/st ` with a blank is "Unrecognized command" |
+| Blanks and new lines at both ends of what is sent | removed, also for more than 1000 letters |
+| A paste that ends in `@name` or `$name` with a match, Enter | the name is completed, **nothing is sent** |
+| The same with a blank at the end | sent; no menu is open |
+| Below the menu of `@` and `$` | "enter/tab insert · esc close" and "enter insert · esc close". The menu of `/` has no such row |
+| `@name` or `$name` in the middle, the cursor at the end | no menu, sent |
+| Exit of `codex` | it reports `state=clear` |
+| Enter while it works | sent to the model at once |
+| Tab while it works | "Queued follow-up inputs", the box is empty |
+| Ctrl+C in an empty box | `codex` ends |
+| Before the first report | for about 2 s the screen shows a box with a cursor, and no report. In a git folder that is not trusted the question about trust comes after that, with `blocked` |
+| The process in front | `codex`, the leader of its process group (the Homebrew cask, a native binary) |
+
+Not measured: an install with npm. Its `codex` is a script for `node`, which
+starts the native binary as a child (read in the source of the project, not
+tried), so Rusterm also looks for `codex` in the group of a `node` in front. Not
+measured either: a question of the question tool, a paste onto a question, a
+question that comes up while a text is queued, the overlays of `Ctrl+T` and a
+user's own status line or key bindings, a window below 20 columns, and a real
+model.
+
+### What a message to `codex` gets
+
+- **Never a command of the shell.** The shell mode of `codex` asks for no
+  approval. A message whose first letter is `!` gets a blank in front. Before
+  Enter the box must not be in shell mode. This differs from Claude Code, where a
+  message that starts with `!` is meant to run as a command
+  ([message-and-draft.md](message-and-draft.md)).
+- **A blank at the end**, for the menus of `@` and `$`. Before Enter no menu may
+  be open.
+- **Not before the first report of this run.** The screen shows a box before
+  that, which proves nothing. A report that another job of the tab has sent does
+  not count.
 
 ## Hooks
 
