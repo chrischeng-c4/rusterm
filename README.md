@@ -218,13 +218,14 @@ Rusterm 在原工作目錄開一個暫時分頁。原命令等待，結束時只
 
 ## 讓 agent 認識 Rusterm
 
-Rusterm 在建立 Rush 分頁時提供[啟動提示](docs/agent-context.md)，讓 agent 知道如何查詢自己的身分、探索 workspace、開分頁與協調其他 agent。提示只含固定文字與變數名稱，不掃描專案或讀取分頁內容，也不修改 `~/.claude`、`CLAUDE.md` 或 `AGENTS.md`。
+Rusterm 在分頁裡的 agent 啟動時提供[啟動提示](docs/agent-context.md)，讓 agent 知道如何查詢自己的身分、探索 workspace、開分頁與協調其他 agent。提示只含固定文字與變數名稱，不掃描專案或讀取分頁內容，也不修改 `~/.claude`、`~/.gemini`、`CLAUDE.md` 或 `AGENTS.md`。詳見[啟動 hook](docs/start-hook.md)。
 
-- **Claude Code** 透過支援此功能的互動式 Rush 執行 `claude`、`claude --name api-check`、`claude --continue` 或 `claude --resume <id>` 時，Rush 會以 `--append-system-prompt` 附加提示。Claude 若沿用先前的 system prompt 快照，舊對話可能仍採用舊提示。
+- **Claude Code** 由 Rusterm plugin 裡的 `SessionStart` hook 取得提示，任何 shell 都一樣；啟動、接續、`/clear` 和壓縮對話後都會有一份。`rusterm wt new` 啟動的 `claude` 仍以 `--append-system-prompt` 附加。比舊版的 system prompt 位置弱一些。
+- **agy** 由 hook 取得提示。自己輸入的 `agy` 需要支援此功能的 Rush（[rush#366](https://github.com/chrischeng-c4/rush/issues/366)）；`rusterm wt new --agent agy` 不需要。
 - **MCP** 已連上 `rusterm mcp` 的客戶端會在初始化收到 `instructions`。是否將它帶給模型由客戶端決定。未自動註冊或變更任何 agent 的設定。
 - **手動查閱** 任何 agent 或使用者都能執行 `rusterm help agent`，查看啟動提示和[操作範例](docs/agent-guide.md)。查說明不需要啟動視窗、連線或取得其他分頁的資料。
 
-單次略過 Rush 注入可用 `RUSTERM_AGENT_CONTEXT=0 claude`，整個 shell 可執行 `export RUSTERM_AGENT_CONTEXT=0`。自訂 system prompt、直接帶任務文字、`-p`、管理子命令、未辨識的選項與非互動腳本皆保留原參數。詳見[控制介面](docs/control-plane.md)。
+單次略過可用 `RUSTERM_AGENT_CONTEXT=0 claude`，整個 shell 可執行 `export RUSTERM_AGENT_CONTEXT=0`。詳見[控制介面](docs/control-plane.md)。
 
 ## 一個指令開始新工作
 

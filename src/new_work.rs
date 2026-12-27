@@ -752,8 +752,18 @@ pub fn exec(dir: &Path) -> i32 {
         let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
         args.splice(at..at, more);
     }
+    // `agy` gets the text by its hook, which rush brings in for one that it runs.
+    if agent == AGY && brief {
+        let offered = std::env::var(crate::start_hook::ARGS).unwrap_or_default();
+        args.splice(0..0, crate::start_hook::args_for(&offered, AGY));
+    }
     report(dir, &format!("pid {}", std::process::id()));
-    let why = Command::new(&program).args(args).exec();
+    let mut command = Command::new(&program);
+    // It has the text in its system prompt, so the hook is not to give it too.
+    if agent == CLAUDE && brief {
+        command.env_remove(crate::start_hook::MARK);
+    }
+    let why = command.args(args).exec();
     report(
         dir,
         &format!("error cannot start {}: {why}", program.display()),
