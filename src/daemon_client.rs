@@ -891,7 +891,10 @@ impl DaemonClient {
     fn started(&self, status: DaemonStatus, asked: &str, tab: &str) -> Option<SessionInfo> {
         let marked = self.started_within(asked, LIST);
         let layout = status.layout.iter().flat_map(|layout| &layout.workspaces);
-        let shown: Vec<SessionId> = layout.flat_map(|w| &w.tabs).filter_map(|t| t.live).collect();
+        let shown: Vec<SessionId> = layout
+            .flat_map(|w| &w.tabs)
+            .filter_map(|t| t.live)
+            .collect();
         let is_it = |s: &SessionInfo| match marked {
             Ok(id) => Some(s.id) == id,
             Err(_) => s.tab_id.as_deref() == Some(tab) && !shown.contains(&s.id),
