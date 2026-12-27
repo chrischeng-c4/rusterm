@@ -664,9 +664,13 @@ fn inode(path: &Path) -> Option<u64> {
     fs::symlink_metadata(path).ok().map(|meta| meta.ino())
 }
 
-/// The new app of `exchange` is at the installed path.
+/// The new app of `exchange` is at the installed path. The folder alone does
+/// not say it: scripts/bundle-app.sh writes another build into the same one.
 fn is_exchanged(setup: &Setup, exchange: &Exchange) -> bool {
     inode(&setup.app) == Some(exchange.inode)
+        && plist(setup, &setup.app, "CFBundleShortVersionString").as_deref()
+            == Some(exchange.version.as_str())
+        && rush_commit(&setup.app).as_deref() == Some(exchange.commit.as_str())
 }
 
 /// In a kept folder whose app nobody can tell apart: no later update removes it.
@@ -1050,6 +1054,26 @@ fn newest_or_named(setup: &Setup, options: &Options) -> Result<String, Stop> {
     }
 }
 
+/// The exchange that was made and whose other steps are still open.
+fn open_exchange(setup: &Setup, folders: &Folders) -> Option<Exchange> {
+    read_mark(folders)
+        .flatten()
+        .filter(|open| is_exchanged(setup, open))
+}
+
+/// Ends what an earlier run left, under the lock. Returns the report of an
+/// update that had been cut.
+fn settle(setup: &Setup, folders: &Folders, host: &mut dyn Host) -> Result<Option<Report>, Stop> {
+    tidy(setup, folders, host)?;
+    match open_exchange(setup, folders) {
+        Some(open) => resume(setup, folders, host, &open).map(Some),
+        None => {
+            let _ = fs::remove_file(folders.mark());
+            Ok(None)
+        }
+    }
+}
+
 pub(crate) fn run(setup: &Setup, options: &Options, host: &mut dyn Host) -> Result<Done, Stop> {
     // There is no published build of Preview, and none is made from the main one.
     if setup.channel != MAIN {
@@ -1057,37 +1081,60 @@ pub(crate) fn run(setup: &Setup, options: &Options, host: &mut dyn Host) -> Resu
     }
     let folders = Folders::of(setup);
     let old = installed(setup, &folders)?;
-    let version = newest_or_named(setup, options)?;
+    let agent = is_agent(&host.caller());
+    let mut held = None;
+    let mut finished = None;
+    let left = inode(&folders.staged).is_some() || folders.mark().exists();
+    // Before anything that can fail or be refused: what a cut update left open
+    // is done first.
+    if !options.check && left {
+        if agent && !options.yes {
+            if open_exchange(setup, &folders).is_some() {
+                return Err(Stop::Agent);
+            }
+        } else {
+            held = Some(lock(&folders)?);
+            finished = settle(setup, &folders, host)?;
+        }
+    }
+
+    // A report that the run does not end with is said before it goes on.
+    let say = |finished: &mut Option<Report>, host: &mut dyn Host| {
+        if let Some(report) = finished.take() {
+            host.resumed(&report);
+        }
+    };
+    let version = match newest_or_named(setup, options) {
+        Ok(version) => version,
+        Err(stop) => {
+            say(&mut finished, host);
+            return Err(stop);
+        }
+    };
     if options.check {
         return Ok(Done::Checked {
             installed: old.build,
             newest: version,
         });
     }
-    let agent = is_agent(&host.caller());
     let wanted = version_of(&version).ok_or(Stop::Network)?;
-    if options.version.is_none() && old.version >= wanted {
-        if inode(&folders.staged).is_some() || folders.mark().exists() {
-            if agent && !options.yes {
-                return Err(Stop::Agent);
-            }
-            let _lock = lock(&folders)?;
-            tidy(setup, &folders, host)?;
-            match read_mark(&folders).flatten() {
-                Some(open) if is_exchanged(setup, &open) => {
-                    return Ok(Done::Updated(resume(setup, &folders, host, &open)?));
-                }
-                _ => {
-                    let _ = fs::remove_file(folders.mark());
-                }
-            }
+    let is_new = |old: &Installed| options.version.is_some() || old.version < wanted;
+    let nothing = |old: Installed| Done::Nothing {
+        adhoc: !is_fixed(setup, &setup.app),
+        rush_differs: rush_wants(setup, &folders, &setup.app) == Rushed::Updated,
+        installed: old.build,
+    };
+    if !is_new(&old) {
+        if let Some(report) = finished {
+            return Ok(Done::Updated(report));
         }
-        return Ok(Done::Nothing {
-            adhoc: !is_fixed(setup, &setup.app),
-            rush_differs: rush_wants(setup, &folders, &setup.app) == Rushed::Updated,
-            installed: old.build,
-        });
+        // Only an agent without `--yes` has left something here.
+        if left && held.is_none() {
+            return Err(Stop::Agent);
+        }
+        return Ok(nothing(old));
     }
+    say(&mut finished, host);
     if agent && !options.yes {
         return Err(Stop::Agent);
     }
@@ -1111,21 +1158,30 @@ pub(crate) fn run(setup: &Setup, options: &Options, host: &mut dyn Host) -> Resu
         return Ok(Done::Declined);
     }
 
-    let _lock = lock(&folders)?;
-    tidy(setup, &folders, host)?;
+    if held.is_none() {
+        held = Some(lock(&folders)?);
+    }
+    if let Some(report) = settle(setup, &folders, host)? {
+        host.resumed(&report);
+    }
+    // Another run can have installed it while this one asked.
+    let old = installed(setup, &folders)?;
+    if !is_new(&old) {
+        return Ok(nothing(old));
+    }
     let done = install(setup, &folders, host, &old, &version, identity);
     // A kill skips this, and the next run does it. The mark goes after the
     // staging folder: it says what the app there is.
     let tidied = tidy(setup, &folders, host);
-    if done.is_err()
-        && !read_mark(&folders)
-            .flatten()
-            .is_some_and(|open| is_exchanged(setup, &open))
-    {
+    if done.is_err() && tidied.is_ok() && open_exchange(setup, &folders).is_none() {
         let _ = fs::remove_file(folders.mark());
     }
-    let report = done?;
-    tidied?;
+    let mut report = done?;
+    report.warning = tidied.err().map(|stop| match stop {
+        Stop::Failed(why) => why,
+        _ => "cannot clean up after the update".to_owned(),
+    });
+    drop(held);
     Ok(Done::Updated(report))
 }
 
@@ -1214,13 +1270,27 @@ fn resume(
     host: &mut dyn Host,
     open: &Exchange,
 ) -> Result<Report, Stop> {
-    if open.rush == Rushed::Updated && rush_wants(setup, folders, &setup.app) == Rushed::Updated {
-        prepare_rush(folders, &setup.app)?;
-        let done = switch_rush(folders, host);
-        drop_rush_files(folders);
-        done?;
+    let mut rush = open.rush;
+    if rush == Rushed::Updated {
+        match rush_wants(setup, folders, &setup.app) {
+            Rushed::Updated => {
+                prepare_rush(folders, &setup.app)?;
+                let done = switch_rush(folders, host);
+                drop_rush_files(folders);
+                done?;
+            }
+            // The cut run had replaced it.
+            Rushed::Current => {}
+            // It is gone, or no longer one that Rusterm installed.
+            other => rush = other,
+        }
     }
-    Ok(finish(setup, folders, host, open))
+    let mut report = finish(setup, folders, host, open);
+    if rush != Rushed::Updated {
+        report.rush = rush;
+        report.rush_previous = None;
+    }
+    Ok(report)
 }
 
 /// The steps after the app and rush are in place. Each can be done twice, and

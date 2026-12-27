@@ -156,6 +156,9 @@ fn report_lines<W: Write>(report: &Report, out: &mut W) -> std::io::Result<()> {
     if let Some(previous) = &report.rush_previous {
         writeln!(out, "The earlier rush is at {}.", previous.display())?;
     }
+    if let Some(warning) = &report.warning {
+        writeln!(out, "Warning: {warning}.")?;
+    }
     if let Some(old) = &report.opens_old {
         writeln!(
             out,
@@ -438,6 +441,12 @@ impl<W: Write> Host for Mac<'_, W> {
                 .and_then(|profile| profile["name"].as_str().map(str::to_owned)),
             rush_daemon,
         }
+    }
+
+    fn resumed(&mut self, report: &Report) {
+        let _ = writeln!(self.out, "An earlier update was cut; it is finished now.");
+        let _ = report_lines(report, self.out);
+        let _ = writeln!(self.out);
     }
 
     fn kept_unsure(&mut self, at: &Path) {
