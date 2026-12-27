@@ -13,7 +13,7 @@ use weave_surface::desktop::BannerSeverity;
 use crate::look::UI_FONT_FAMILY;
 use crate::profiles::ProfileState;
 use crate::resume_look::{has_by_now, own_by_now};
-use crate::resume_notice::State;
+use crate::resume_notice::{Notice, State};
 use crate::view::{banner_inset, icon_button_colored, medium, type_style, V};
 use crate::{Program, Rusterm, Session, Shared, Ui, Workspace};
 
@@ -116,11 +116,14 @@ fn named(me: At<'_>, other: At<'_>) -> String {
     name
 }
 
-/// What a tab that waits for the conversation `id` says, when a tab has it.
+/// What a tab that waits for the conversation of `notice` says, when a tab has
+/// it, under its id or the one that it went on with.
 /// One in which it runs is named before one that only holds its id.
-fn left(app: &Rusterm, me: At<'_>, id: &str) -> Option<Says> {
+fn left(app: &Rusterm, me: At<'_>, notice: &Notice) -> Option<Says> {
+    let ids = [Some(&notice.id), notice.end.as_ref()];
+    let has = |tab: &Session| ids.iter().flatten().any(|id| has_by_now(tab, id));
     let other = all(app)
-        .filter(|at| at.tab.tab_id != me.tab.tab_id && has_by_now(at.tab, id))
+        .filter(|at| at.tab.tab_id != me.tab.tab_id && has(at.tab))
         .min_by_key(|at| (running(at.tab).is_none(), at.tab.tab_id.clone()))?;
     Some(Says {
         title: "This tab’s Claude conversation is open in another tab",
@@ -139,7 +142,7 @@ pub(crate) fn says(app: &Rusterm, tab_id: &str) -> Option<Says> {
     let me = find(app, tab_id)?;
     if let Some(notice) = app.notice(tab_id).filter(|notice| !notice.dismissed) {
         return match notice.state {
-            State::Elsewhere => left(app, me, &notice.id),
+            State::Elsewhere => left(app, me, notice),
             _ => None,
         };
     }

@@ -61,6 +61,9 @@ pub(crate) struct Notice {
     /// (#291). It is `listed` too: the tab does not keep it. A message to the
     /// tab is told what it was told without this notice.
     pub left: bool,
+    /// The id that the conversation went on with, when another tab got that
+    /// one. A tab holds `id` or this one.
+    pub end: Option<String>,
     /// The other conversation that the tab had when the notice came. The
     /// notice goes when that one runs in the tab.
     pub own: Option<String>,
@@ -77,6 +80,7 @@ impl Notice {
             dismissed: false,
             listed: false,
             left: false,
+            end: None,
             own: None,
         }
     }
@@ -429,6 +433,13 @@ impl Rusterm {
         }
     }
 
+    /// Notes where the conversation of the notice of the tab went on.
+    pub(crate) fn note_went_on(&mut self, tab_id: &str, end: &str) {
+        if let Some(notice) = self.notices.get_mut(tab_id) {
+            notice.end = (notice.id != end).then(|| end.to_owned());
+        }
+    }
+
     /// What a press in the tab asks about. The tabs that have a conversation
     /// count, and not those that wait for one: each of them may get it.
     pub(crate) fn click(&self, tab_id: &str, id: &str) -> Option<Click> {
@@ -653,6 +664,7 @@ impl Rusterm {
         let dismissed = kind != Kind::Listed && known.is_some_and(|notice| notice.dismissed);
         let listed = known.map_or(kind == Kind::Listed, |notice| notice.listed);
         let left = known.is_some_and(|notice| notice.left);
+        let end = known.and_then(|notice| notice.end.clone());
         let before = known.map(|notice| notice.state.clone());
         let state = match outcome {
             Outcome::Refused(state) => state,
@@ -684,6 +696,7 @@ impl Rusterm {
         if let Some(notice) = self.notices.get_mut(&tab_id) {
             notice.listed = listed;
             notice.left = left;
+            notice.end = end;
             notice.dismissed = dismissed;
             notice.checked = same.then(clock);
         }

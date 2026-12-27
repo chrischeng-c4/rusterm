@@ -873,8 +873,12 @@ impl DaemonClient {
             let Some(status) = status.filter(|status| self.has_the_tabs(status.daemon_pid)) else {
                 return Err(error);
             };
-            if let Some(session) = self.started(status, &asked, &tab) {
-                return Ok(session);
+            // Without an answer to which terminal it is, none is taken and the
+            // request is not sent again.
+            match self.started(status, &asked, &tab) {
+                Ok(Some(session)) => return Ok(session),
+                Ok(None) => {}
+                Err(_) => return Err(error),
             }
             if lost || error.kind() == io::ErrorKind::TimedOut {
                 return Err(error);
@@ -888,24 +892,34 @@ impl DaemonClient {
     /// id, and another tab can show one of them (#291). A `rustermd` from
     /// before the mark knows no `StartedBy`: there a terminal is taken by the
     /// tab id, and never one that a tab of its layout has.
-    fn started(&self, status: DaemonStatus, asked: &str, tab: &str) -> Option<SessionInfo> {
-        let marked = self.started_within(asked, LIST);
+    fn started(
+        &self,
+        status: DaemonStatus,
+        asked: &str,
+        tab: &str,
+    ) -> io::Result<Option<SessionInfo>> {
+        let marked = self.started_within(asked, LIST)?;
         let layout = status.layout.iter().flat_map(|layout| &layout.workspaces);
         let shown: Vec<SessionId> = layout
             .flat_map(|w| &w.tabs)
             .filter_map(|t| t.live)
             .collect();
         let is_it = |s: &SessionInfo| match marked {
-            Ok(id) => Some(s.id) == id,
-            Err(_) => s.tab_id.as_deref() == Some(tab) && !shown.contains(&s.id),
+            Some(id) => Some(s.id) == id,
+            None => s.tab_id.as_deref() == Some(tab) && !shown.contains(&s.id),
         };
         let mut newest_first = status.sessions.into_iter().rev();
-        newest_first.find(|s| s.exit.is_none() && is_it(s))
+        Ok(newest_first.find(|s| s.exit.is_none() && is_it(s)))
     }
 
-    /// The number of the terminal that the request `asked` started. An error
-    /// when `rustermd` cannot say.
-    fn started_within(&self, asked: &str, limit: Duration) -> io::Result<Option<SessionId>> {
+    /// The number of the terminal that the request `asked` started, if it
+    /// started one. `None` when `rustermd` is from before the mark, which it
+    /// says by refusing the question.
+    fn started_within(
+        &self,
+        asked: &str,
+        limit: Duration,
+    ) -> io::Result<Option<Option<SessionId>>> {
         let request = DaemonRequest::StartedBy {
             asked: asked.to_owned(),
         };
@@ -913,7 +927,8 @@ impl DaemonClient {
         let mut conn = RpcConn::connect(&self.socket_path)?;
         conn.set_limit(limit)?;
         match conn.call(&request)? {
-            DaemonResponse::StartedBy { id } => Ok(id),
+            DaemonResponse::StartedBy { id } => Ok(Some(id)),
+            DaemonResponse::Error { message } if message.starts_with("invalid request") => Ok(None),
             _ => Err(io::ErrorKind::InvalidData.into()),
         }
     }

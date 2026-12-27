@@ -332,7 +332,8 @@ impl Rusterm {
             if let Some(refusal) = self.refusal(tab_id, tab.live) {
                 return Now::NotResumed(refusal.why);
             }
-            if !tab.has_conversation() || self.notice(tab_id).is_some() {
+            let noticed = self.notice(tab_id).is_some_and(|notice| !notice.left);
+            if !tab.has_conversation() || noticed {
                 return Now::NotResumed(NOT_RESUMED);
             }
         }
