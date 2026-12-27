@@ -1014,6 +1014,36 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn the_shells_of_the_agy_pass_go_with_their_tabs_and_their_daemon() {
+        let shells: Shells = Arc::new(|| {
+            let shell = Shell {
+                pid: 1,
+                ended: false,
+            };
+            Some(HashMap::from([(7, shell), (8, shell), (9, shell)]))
+        });
+        let scanner = Scanner::new(shells, Arc::new(Vec::new));
+        let slot = agy_scan::Slot::default();
+        let other = agy_scan::Slot::default();
+        scanner.watch_agy(7, Arc::clone(&slot));
+        scanner.watch_agy(8, Arc::clone(&other));
+        scanner.agy_pass();
+        let known = |scanner: &Scanner| {
+            let mut ids: Vec<_> = scanner.agy().shells.keys().copied().collect();
+            ids.sort_unstable();
+            ids
+        };
+        // Also none of a session that no tab has.
+        assert_eq!(known(&scanner), [7, 8]);
+        drop(other);
+        scanner.agy_pass();
+        assert_eq!(known(&scanner), [7]);
+        scanner.unreachable.store(true, Ordering::SeqCst);
+        scanner.agy_pass();
+        assert!(known(&scanner).is_empty());
+    }
+
+    #[test]
     fn doubles_across_both_fields() {
         let saved = serde_json::json!({ "workspaces": [{ "tabs": [
             { "folder": "/waits", "waiting_claude_session_id": "x" },

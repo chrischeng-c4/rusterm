@@ -3714,6 +3714,16 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_made_from_another_has_not_its_agent() {
+        let proto: SavedTab = serde_json::from_str(
+            r#"{"folder":null,"other_agent":{"kind":"agy","session_id":"a"}}"#,
+        )
+        .unwrap();
+        assert_eq!(displaced_tab(&proto, "x").other_agent, None);
+        assert_eq!(blank_like(&proto).other_agent, None);
+    }
+
+    #[test]
     fn a_merge_keeps_the_conversation_of_another_agent() {
         let tab = |id: Option<&str>| -> SavedTab {
             let agent = id.map(|id| format!(r#"{{"kind":"agy","session_id":"{id}"}}"#));

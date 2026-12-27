@@ -190,3 +190,55 @@ fn a_tab_of_an_old_daemon_taken_by_its_folder_keeps_the_id() {
     assert_eq!(tabs.len(), 1);
     assert_eq!(tabs[0].other_agent, Some(AgentSession::agy(A)));
 }
+
+#[test]
+fn an_agy_that_is_used_in_the_new_shell_ends_the_wait() {
+    let mut tab = holding();
+    tab.other_agent.as_mut().unwrap().waits = true;
+    // Not the report of `agy` yet: it may be another program of that name.
+    tab.see_agent(None, None, &Look::Running);
+    assert!(tab.other_agent.is_some());
+    tab.see_agent(None, Some(&report("antigravity")), &Look::Running);
+    assert_eq!(tab.other_agent, None);
+    // One that has its shell keeps what it had.
+    let kept = seen(holding(), Some("antigravity"), &Look::Running);
+    assert_eq!(kept, Some(AgentSession::agy(A)));
+}
+
+#[test]
+fn the_conversation_of_a_stopped_agy_comes_back() {
+    let stopped = Look::Stopped(A.to_owned());
+    assert_eq!(seen(tab(), None, &stopped), Some(AgentSession::agy(A)));
+}
+
+#[test]
+fn a_shape_of_a_later_version_is_dropped_and_the_file_still_loads() {
+    for other in [
+        serde_json::json!({ "kind": null, "session_id": A }),
+        serde_json::json!({ "kind": "agy", "session_id": ["two"] }),
+        serde_json::json!([A]),
+        serde_json::json!(7),
+    ] {
+        let tab = serde_json::json!({ "folder": "/x", "other_agent": other });
+        let tab: SavedTab = serde_json::from_value(tab).expect(&other.to_string());
+        assert_eq!(tab.other_agent, None, "{other}");
+    }
+}
+
+#[test]
+fn start_again_keeps_the_id_for_the_new_shell() {
+    use crate::resume_guard::tests::{open, rusterm, Home};
+    let _home = Home::new();
+    let mut ended = holding();
+    ended.live = Some(99);
+    let (_harness, state, sessions) = open(rusterm(vec![ended]), Some("/var/empty".into()));
+    crate::start_again(state, &Some(sessions), 99)();
+    let now = state
+        .0
+        .with(|h| h.workspaces[0].sessions[0].other_agent.clone());
+    let waits = AgentSession {
+        waits: true,
+        ..AgentSession::agy(A)
+    };
+    assert_eq!(now, Some(waits));
+}

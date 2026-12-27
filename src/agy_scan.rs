@@ -48,6 +48,11 @@ pub(crate) enum Look {
     Gone,
     /// Another `agy` than the one that had it is in front, with none yet.
     Fresh,
+    /// An `agy` is in front with no conversation, and none was known before.
+    Running,
+    /// The one that had this conversation is stopped, after another one came
+    /// and went.
+    Stopped(String),
     Conversation(String),
 }
 

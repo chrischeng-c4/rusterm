@@ -1414,6 +1414,13 @@ impl Sessions {
 
     /// Test seam: reads the Claude session files of this folder.
     #[cfg(test)]
+    pub(crate) fn set_agy_dir(&self, dir: PathBuf) {
+        if let Some(scan) = &self.claude_scan {
+            scan.scanner().set_agy_dir(dir);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_claude_sessions_dir(&self, dir: PathBuf) {
         if let Some(scan) = &self.claude_scan {
             scan.scanner().set_dir(dir);
@@ -2552,3 +2559,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+#[cfg(test)]
+#[path = "agy_wiring_tests.rs"]
+mod agy_wiring_tests;

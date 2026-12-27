@@ -9754,6 +9754,10 @@ mod tests {
                             "session_name": "Build room",
                             "last_status": "waiting",
                             "task_summary": "Checking the build",
+                            "other_agent": {
+                                "kind": "agy",
+                                "session_id": "11111111-2222-3333-4444-555555555555"
+                            },
                             "features": { "auto_nudge": "off" }
                         },
                         {
