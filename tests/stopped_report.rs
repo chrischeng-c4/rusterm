@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use home::Alone;
 use rusterm::daemon::{DaemonServer, SpawnSessionRequest};
 use rusterm::daemon_client::DaemonClient;
-use rusterm::terminal::{SpawnOptions, State, Terminal};
+use rusterm::terminal::{KeyboardFlags, SpawnOptions, State, Terminal};
 
 /// Far above what a test needs, so a loaded machine does not fail it.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -352,4 +352,139 @@ fn a_status_that_is_asked_for_is_told_on_another_thread() {
     }
     let asker = std::thread::current().id();
     assert!(!told.lock().unwrap().contains(&asker));
+}
+
+/// A file that tells a program to go on, in a folder of its own.
+struct Gate(std::path::PathBuf);
+
+impl Gate {
+    fn new(name: &str) -> Self {
+        let path = format!("/tmp/rt-gate-{}-{name}", std::process::id());
+        let _ = std::fs::remove_file(&path);
+        Self(path.into())
+    }
+
+    fn open(&self) {
+        std::fs::write(&self.0, "").expect("gate");
+    }
+
+    /// The shell lines that wait for it. Its `sleep` does not have the
+    /// terminal, as a helper of a program often does not.
+    fn wait(&self) -> String {
+        format!(
+            "until [ -e {} ]; do sleep 0.02 </dev/null >/dev/null 2>&1; done",
+            self.0.display()
+        )
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Reports `working`, waits, and reports `then` if there is one.
+fn script(shell: &Shell, name: &str, body: &str) -> std::path::PathBuf {
+    let path = std::path::PathBuf::from(format!("/tmp/rt-st-{}-{name}.sh", std::process::id()));
+    let say = "say() { printf \"\\033]7501;state=$1:app=one\\007\"; }\n";
+    std::fs::write(&path, format!("{say}{body}\n")).expect("script");
+    shell.line(&format!("SCRIPT={}", path.display()));
+    path
+}
+
+/// What a program says after `bg` is newer than what was kept of it.
+#[test]
+fn what_a_program_reports_in_the_background_is_not_overwritten_at_fg() {
+    for (then, after) in [("clear", None), ("done", Some(State::Done))] {
+        let shell = Shell::new(true);
+        let gate = Gate::new(then);
+        let reads = Gate::new(&format!("{then}-reads"));
+        let path = script(
+            &shell,
+            then,
+            &format!(
+                "say working; echo UP\n{}\nsay {then}; echo SAID\n\
+                 {}\nread y; echo BACK-$y; read y",
+                gate.wait(),
+                reads.wait()
+            ),
+        );
+        shell.line("/bin/sh $SCRIPT");
+        shell.reports(working("one"));
+        shell.keys(CTRL_Z);
+        shell.reports(None);
+        shell.in_front();
+        shell.line("bg");
+        shell.in_front();
+        gate.open();
+        shell.see("SAID");
+        shell.line("fg");
+        reads.open();
+        shell.line("now");
+        shell.see("BACK-now");
+        assert_eq!(shell.report().map(|(state, _)| state), after, "{then}");
+        std::fs::remove_file(path).expect("remove");
+    }
+}
+
+/// The wrapper lives on; the program that reported has ended and said no more.
+#[test]
+fn a_program_that_has_ended_before_the_stop_does_not_report_again() {
+    let shell = Shell::new(true);
+    let gate = Gate::new("ended");
+    let path = script(
+        &shell,
+        "ended",
+        &format!("say working; echo UP\n{}", gate.wait()),
+    );
+    shell.line("/bin/sh -c '/bin/sh $1; echo AFTER; read y; echo BACK-$y; read y' wrapper $SCRIPT");
+    shell.reports(working("one"));
+    gate.open();
+    shell.see("AFTER");
+    shell.stop();
+    shell.line("fg");
+    shell.line("now");
+    shell.see("BACK-now");
+    assert_eq!(shell.report(), None);
+    std::fs::remove_file(path).expect("remove");
+}
+
+/// A helper without the terminal, such as `caffeinate` under Claude Code, ends
+/// whenever it likes.
+#[test]
+fn a_helper_without_the_terminal_may_end_before_the_stop() {
+    let shell = Shell::new(true);
+    let path = script(
+        &shell,
+        "helper",
+        "sleep 60 </dev/null >/dev/null 2>&1 &\nsay working; echo UP\n\
+         read x; kill $!; wait; echo GONE; read x",
+    );
+    shell.line("/bin/sh $SCRIPT");
+    shell.reports(working("one"));
+    shell.line("");
+    shell.see("GONE");
+    shell.stop();
+    shell.line("fg");
+    shell.reports(working("one"));
+    std::fs::remove_file(path).expect("remove");
+}
+
+/// The keys of a program that was stopped are not the keys of the shell.
+#[test]
+fn the_keyboard_mode_of_a_stopped_program_ends_at_the_shell() {
+    let shell = Shell::new(true);
+    let path = script(&shell, "keys", "printf '\\033[>1u'; echo UP; read x");
+    shell.line("/bin/sh $SCRIPT");
+    shell.see("UP");
+    let flags = || shell.terminal.snapshot().keyboard_flags;
+    assert_ne!(flags(), KeyboardFlags::NONE);
+    shell.keys(CTRL_Z);
+    let deadline = Instant::now() + PATIENCE;
+    while flags() != KeyboardFlags::NONE {
+        assert!(Instant::now() < deadline, "{:?}", flags());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::remove_file(path).expect("remove");
 }

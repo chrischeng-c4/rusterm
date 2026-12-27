@@ -1624,6 +1624,18 @@ mod tests {
         assert!(reason.contains("still be in the input box"), "{reason}");
     }
 
+    /// A shell gets the text and the Enter as two writes.
+    #[test]
+    fn a_tab_of_a_shell_closed_before_the_enter_says_that_the_text_can_stand_there() {
+        let mut tab = Model::new(FakeClaude::default());
+        tab.screen = Some("$ ".into());
+        tab.closed_after = Some(1);
+        let (reason, outcome) = tab.send("hi").not_sent().expect("not sent");
+        assert_eq!(tab.writes.len(), 1);
+        assert_eq!(outcome, Outcome::NotDone, "{reason}");
+        assert!(reason.contains("Enter was not pressed"), "{reason}");
+    }
+
     /// Several lines get a blank and two Backspaces first.
     #[test]
     fn a_tab_closed_at_the_blank_says_that_a_blank_can_stand_there() {
