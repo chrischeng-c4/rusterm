@@ -60,6 +60,7 @@ Both were taken on 2026-12-22 while #227 was open, so both have the differences 
 | `design/v0.8.0/` | `1797950517-70de` | 71 artboards and `canvas.json` |
 | `design/v0.8.1/` | `1798044171-f0cd` | 74 artboards and `canvas.json` |
 | `design/v0.9.0/` | `1798199336-3794` | 77 artboards and `canvas.json` |
+| `design/v0.9.1/` | `1798353980-7685` | no folder: release 0.9.1 changes no screen. The 77 Current artboards have the same sha256 as in `design/v0.9.0/` (checked on 2026-12-27 with `list_files`), and the names are the same. `canvas.json` differs only by Next pages (agy, two tabs), which are not built yet |
 
 `design/v0.8.1/` has the differences that #227 lists and, not listed there yet, these of the three artboards of a tab that has not started (#217, `Next-resume-*`), compared with `e902aa3`:
 

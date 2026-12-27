@@ -90,7 +90,7 @@ Rusterm 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源�
   全部都沒有時，分頁顯示錯誤。
 - 啟動 `rush` 時會以 login shell（`-l`）啟動，確保直接取得完整開發環境 `PATH` 與 locale。
 - 子行程的環境：`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=rusterm`；
-  `TERM_PROGRAM_VERSION` 是 Rusterm 版本（`rusterm --version` 開頭的版本號，例如 `0.9.0`），
+  `TERM_PROGRAM_VERSION` 是 Rusterm 版本（`rusterm --version` 開頭的版本號，例如 `0.9.1`），
   `LC_TERMINAL=rusterm` 與 `LC_TERMINAL_VERSION`（同一版本號）可透過 ssh 的 `SendEnv LC_*` 帶到遠端。
   每個分頁有 `RUSTERM_TAB_ID`：建立分頁時產生的 UUID，隨 workspace 一起保存；重新啟動、
   重新連上 `rustermd`、移動、釘選、排序與 `tab reopen` 都不會改變它。舊版保存的分頁在第一次載入時取得 id。
@@ -228,7 +228,7 @@ Rusterm 在建立 Rush 分頁時提供[啟動提示](docs/agent-context.md)，�
 
 ## 一個指令開始新工作
 
-`rusterm wt new <name> --prompt "…"` 會從最新的 `origin/main` 開新的 worktree 和分支、在裡面開一個分頁，並啟動帶著第一個任務的 Claude Code。資料夾或分支已經存在時會停下，不沿用舊的。`--model` 和 `--effort`（`low`、`medium`、`high`、`xhigh`、`max`）交給 Claude Code。MCP 工具 `rusterm_new_worktree` 做同一件事。詳見[新工作](docs/new-work.md)。
+`rusterm wt new <name> --prompt "…"` 會從最新的 `origin/main` 開新的 worktree 和分支、在裡面開一個分頁，並啟動帶著第一個任務的 Claude Code。資料夾或分支已經存在時會停下，不沿用舊的。`--model` 和 `--effort`（`low`、`medium`、`high`、`xhigh`、`max`）交給 Claude Code。`--agent agy` 改為啟動 Antigravity CLI（不收 `--session-name`）。MCP 工具 `rusterm_new_worktree` 做同一件事。詳見[新工作](docs/new-work.md)。
 
 App 設定的 **Rusterm Skills and Startup Text**（預設 On）讓 Rusterm 分頁裡的 Claude Code 有 `/rusterm:new-wt` skill（需 Claude Code 2.1.280 以上）和關於 Rusterm 分頁的啟動文字，不用手動安裝。Off 就是一般終端機。變更只影響之後開的分頁。
 
