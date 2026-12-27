@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::names::{app, cli, var, CLI, CLI_PREVIEW};
+use crate::start_hook;
 use crate::terminal::SpawnOptions;
 
 /// The words of the card in App settings, as the owner approved them.
@@ -29,29 +30,95 @@ pub(crate) const PLUGIN_DIRS: &str = "CLAUDE_CODE_PLUGIN_DIRS";
 const FOLDER: &str = "claude-plugin";
 
 /// The files of the plugin, as this build carries them.
-const FILES: [(&str, &str); 2] = [
-    (
-        ".claude-plugin/plugin.json",
-        include_str!("../plugin/.claude-plugin/plugin.json"),
-    ),
-    (
-        "skills/new-wt/SKILL.md",
-        include_str!("../plugin/skills/new-wt/SKILL.md"),
-    ),
-];
-
-/// The plugin folder below `data`, when it is there.
-pub(crate) fn plugin_in(data: &Path) -> Option<PathBuf> {
-    let folder = data.join(FOLDER);
-    let manifest = folder.join(FILES[0].0);
-    (!folder.is_symlink() && manifest.is_file()).then_some(folder)
+fn plugin_files() -> [(&'static str, String); 5] {
+    [
+        (
+            ".claude-plugin/plugin.json",
+            include_str!("../plugin/.claude-plugin/plugin.json").to_owned(),
+        ),
+        ("hooks/claude.json", start_hook::output("claude")),
+        ("hooks/hooks.json", start_hook::HOOKS.to_owned()),
+        ("hooks/start", start_hook::SCRIPT.to_owned()),
+        (
+            "skills/new-wt/SKILL.md",
+            include_str!("../plugin/skills/new-wt/SKILL.md").to_owned(),
+        ),
+    ]
 }
 
-/// Writes the plugin of this build below `data` and returns its folder. The
-/// folder is replaced in one step, so a session that loaded it always finds a
-/// whole plugin.
-pub(crate) fn write_plugin(data: &Path) -> io::Result<PathBuf> {
+/// A file that is there itself, not through a link.
+fn holds(file: &Path, text: &str) -> bool {
+    fs::symlink_metadata(file).is_ok_and(|meta| meta.is_file())
+        && fs::read(file).is_ok_and(|old| old == text.as_bytes())
+}
+
+/// Whether `dir` is a plugin folder of Rusterm whose hook gives the start text.
+/// The text itself may be of another build.
+pub(crate) fn hook_in(dir: &Path) -> bool {
+    let hooks = dir.join("hooks");
+    is_ours(dir)
+        && fs::symlink_metadata(&hooks).is_ok_and(|meta| meta.is_dir())
+        && holds(&hooks.join("hooks.json"), start_hook::HOOKS)
+        && holds(&hooks.join("start"), start_hook::SCRIPT)
+        && hooks.join("claude.json").is_file()
+}
+
+/// The plugin folder below `data`, when it may be given to Claude Code: what it
+/// runs or loads from there is what this build writes.
+pub(crate) fn plugin_in(data: &Path) -> Option<PathBuf> {
     let folder = data.join(FOLDER);
+    intact(&folder, &plugin_files()).then_some(folder)
+}
+
+/// Whether `folder` is a folder itself, holds every file as given, and nothing
+/// else that could make Claude Code run or load something.
+fn intact(folder: &Path, files: &[(&str, String)]) -> bool {
+    fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_dir())
+        && strangers(folder, files)
+            .iter()
+            .all(|path| is_note(folder, path))
+        && files
+            .iter()
+            .all(|(file, text)| holds(&folder.join(file), text))
+}
+
+/// A file itself that nobody can run.
+fn is_data(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 == 0)
+}
+
+/// What Finder leaves in a folder that somebody opened. It never counts.
+fn is_finder(path: &Path) -> bool {
+    path.file_name() == Some(OsStr::new(".DS_Store")) && is_data(path)
+}
+
+/// A text file of the user beside the plugin, directly in the folder. Claude Code
+/// neither runs nor reads it.
+fn is_note(folder: &Path, path: &Path) -> bool {
+    path.extension() == Some(OsStr::new("txt")) && path.parent() == Some(folder) && is_data(path)
+}
+
+/// Writes the plugin of this build below `data` and returns its folder.
+pub(crate) fn write_plugin(data: &Path) -> io::Result<PathBuf> {
+    write_folder(data, FOLDER, is_note, &plugin_files())
+}
+
+/// Writes these files as the folder `name` below `data`. The folder is replaced
+/// in one step, so a session that loaded it always finds a whole one. Nothing is
+/// written through a link.
+///
+/// A folder with something in it that Rusterm did not write is replaced all the
+/// same, and kept under another name. Only when `may_stay` says so for all of it,
+/// and every file is as written, it is left as it is.
+pub(crate) fn write_folder(
+    data: &Path,
+    name: &str,
+    may_stay: fn(&Path, &Path) -> bool,
+    files: &[(&str, String)],
+) -> io::Result<PathBuf> {
+    let folder = data.join(name);
     let there = match fs::symlink_metadata(&folder) {
         Ok(meta) if !meta.is_dir() => {
             return Err(io::Error::other(format!(
@@ -63,25 +130,24 @@ pub(crate) fn write_plugin(data: &Path) -> io::Result<PathBuf> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => false,
         Err(err) => return Err(err),
     };
-    if FILES
-        .iter()
-        .all(|(name, text)| fs::read(folder.join(name)).is_ok_and(|old| old == text.as_bytes()))
-    {
+    let strange = if there {
+        strangers(&folder, files)
+    } else {
+        Vec::new()
+    };
+    let added = !strange.is_empty();
+    let written = || {
+        files
+            .iter()
+            .all(|(file, text)| holds(&folder.join(file), text))
+    };
+    if strange.iter().all(|path| may_stay(&folder, path)) && written() {
         return Ok(folder);
     }
-    if there {
-        if let Some(other) = foreign(&folder, &folder) {
-            return Err(io::Error::other(format!(
-                "{} holds {}, which is not of {CLI}. It is left as it is, and the plugin is not updated. Move it away to update the plugin.",
-                folder.display(),
-                other.strip_prefix(&folder).unwrap_or(&other).display()
-            )));
-        }
-    }
     fs::create_dir_all(data)?;
-    let fresh = data.join(format!(".{FOLDER}-{}", crate::tab_id::new()));
-    let made = FILES.iter().try_for_each(|(name, text)| {
-        let file = fresh.join(name);
+    let fresh = data.join(format!(".{name}-{}", crate::tab_id::new()));
+    let made = files.iter().try_for_each(|(file, text)| {
+        let file = fresh.join(file);
         fs::create_dir_all(file.parent().unwrap_or(&fresh))?;
         fs::write(file, text)
     });
@@ -92,33 +158,52 @@ pub(crate) fn write_plugin(data: &Path) -> io::Result<PathBuf> {
             fs::rename(&fresh, &folder)
         }
     });
-    // Holds the old plugin now, or a new one that was not placed.
-    remove_ours(&fresh);
-    placed.map(|()| folder)
+    // Holds the old folder now, or a new one that was not placed.
+    if added && placed.is_ok() {
+        let kept = data.join(format!(".{name}-kept-{}", crate::tab_id::new()));
+        eprintln!(
+            "{CLI}: {} held files that are not of {CLI}. They are kept in {}.",
+            folder.display(),
+            kept.display()
+        );
+        fs::rename(&fresh, kept)?;
+    } else {
+        remove_ours(&fresh, files);
+    }
+    // Another tab that opened at the same time may have written it.
+    match placed {
+        Err(err) if added || !written() => Err(err),
+        _ => Ok(folder),
+    }
 }
 
-/// The first thing below `dir` that Rusterm did not write.
-fn foreign(root: &Path, dir: &Path) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = path.strip_prefix(root).ok()?;
-        let ours_below = FILES
-            .iter()
-            .any(|(file, _)| Path::new(file).starts_with(name));
-        let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
-        if !ours_below {
-            return Some(path);
-        }
-        if is_dir {
-            if let Some(other) = foreign(root, &path) {
-                return Some(other);
+/// What stands in `folder` that Rusterm did not write. A folder that cannot be
+/// listed counts too, because nobody knows what it holds.
+fn strangers(folder: &Path, files: &[(&str, String)]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut open = vec![folder.to_path_buf()];
+    while let Some(dir) = open.pop() {
+        let Ok(entries) = fs::read_dir(&dir).and_then(Iterator::collect::<io::Result<Vec<_>>>)
+        else {
+            found.push(dir);
+            continue;
+        };
+        for entry in entries {
+            let path = entry.path();
+            let name = path.strip_prefix(folder).unwrap_or(&path);
+            let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+            let ours = files.iter().any(|(file, _)| match is_dir {
+                true => Path::new(file).starts_with(name),
+                false => Path::new(file) == name,
+            });
+            if !ours && !is_finder(&path) {
+                found.push(path);
+            } else if ours && is_dir {
+                open.push(path);
             }
-        } else if !FILES.iter().any(|(file, _)| Path::new(file) == name) {
-            return Some(path);
         }
     }
-    None
+    found
 }
 
 fn swap(one: &Path, other: &Path) -> io::Result<()> {
@@ -132,12 +217,19 @@ fn swap(one: &Path, other: &Path) -> io::Result<()> {
 }
 
 /// Removes the files that Rusterm writes, and the folders that are then empty.
-fn remove_ours(folder: &Path) {
-    for (name, _) in FILES {
+fn remove_ours(folder: &Path, files: &[(&str, String)]) {
+    for (name, _) in files {
         let file = folder.join(name);
         let _ = fs::remove_file(&file);
         for dir in file.ancestors().skip(1) {
-            if !dir.starts_with(folder) || fs::remove_dir(dir).is_err() {
+            if !dir.starts_with(folder) {
+                break;
+            }
+            let finder = dir.join(".DS_Store");
+            if is_finder(&finder) {
+                let _ = fs::remove_file(finder);
+            }
+            if fs::remove_dir(dir).is_err() {
                 break;
             }
         }
@@ -328,7 +420,13 @@ mod tests {
         let data = temp("write");
         let folder = write_plugin(&data).unwrap();
         assert_eq!(folder, data.join("claude-plugin"));
-        let expected = [".claude-plugin/plugin.json", "skills/new-wt/SKILL.md"];
+        let expected = [
+            ".claude-plugin/plugin.json",
+            "hooks/claude.json",
+            "hooks/hooks.json",
+            "hooks/start",
+            "skills/new-wt/SKILL.md",
+        ];
         assert_eq!(files(&folder), expected);
         let manifest = folder.join(expected[0]);
         assert_eq!(
@@ -339,29 +437,59 @@ mod tests {
         fs::write(&manifest, "old").unwrap();
         write_plugin(&data).unwrap();
         assert_ne!(fs::read_to_string(&manifest).unwrap(), "old");
-        assert_eq!(files(&data).len(), 2, "no temporary folder stays");
+        assert_eq!(files(&data).len(), 5, "no temporary folder stays");
         fs::remove_dir_all(data).unwrap();
     }
 
+    /// (#422) A note keeps the folder as it is only while nothing of ours has to
+    /// change. An update must not stop at it.
     #[test]
-    fn a_file_of_somebody_else_stays_where_it_is_and_nothing_is_replaced() {
+    fn a_note_stays_until_an_update_and_is_then_kept_aside() {
         let data = temp("foreign");
         let folder = write_plugin(&data).unwrap();
-        let manifest = folder.join(".claude-plugin/plugin.json");
         fs::write(folder.join("notes.txt"), "mine").unwrap();
-        fs::write(&manifest, "old").unwrap();
-        let said = write_plugin(&data).unwrap_err().to_string();
-        assert!(said.contains("notes.txt"), "{said}");
-        assert_eq!(
-            fs::read_to_string(folder.join("notes.txt")).unwrap(),
-            "mine"
-        );
-        assert_eq!(fs::read_to_string(&manifest).unwrap(), "old");
-        let names: Vec<String> = fs::read_dir(&data)
+        assert_eq!(write_plugin(&data).unwrap(), folder);
+        assert!(folder.join("notes.txt").is_file());
+        assert_eq!(aside(&data), 0);
+        for file in [".claude-plugin/plugin.json", "skills/new-wt/SKILL.md"] {
+            fs::write(folder.join(file), "old").unwrap();
+            fs::write(folder.join("notes.txt"), file).unwrap();
+            write_plugin(&data).unwrap();
+            assert_eq!(plugin_in(&data), Some(folder.clone()), "{file}");
+            assert!(!folder.join("notes.txt").exists(), "{file}");
+        }
+        let mut kept: Vec<_> = fs::read_dir(&data)
             .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .map(|e| e.unwrap().path())
+            .filter(|path| *path != folder)
+            .filter_map(|path| fs::read_to_string(path.join("notes.txt")).ok())
             .collect();
-        assert_eq!(names, ["claude-plugin"], "no hidden folder is left");
+        kept.sort();
+        assert_eq!(
+            kept,
+            [".claude-plugin/plugin.json", "skills/new-wt/SKILL.md"],
+            "each note is kept as it was"
+        );
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    /// (#422) Finder leaves this in a folder that somebody opened.
+    #[test]
+    fn what_finder_leaves_stops_nothing_and_leaves_nothing_behind() {
+        let data = temp("finder");
+        let folder = write_plugin(&data).unwrap();
+        fs::write(folder.join(".DS_Store"), "finder").unwrap();
+        put(folder.join("skills/.DS_Store"), "finder");
+        assert_eq!(write_plugin(&data).unwrap(), folder);
+        assert_eq!(plugin_in(&data), Some(folder.clone()));
+        fs::write(folder.join(".claude-plugin/plugin.json"), "old").unwrap();
+        write_plugin(&data).unwrap();
+        assert_eq!(plugin_in(&data), Some(folder.clone()));
+        let names: Vec<_> = fs::read_dir(&data)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["claude-plugin"]);
         fs::remove_dir_all(data).unwrap();
     }
 
@@ -385,6 +513,134 @@ mod tests {
         let sent = serde_json::to_string(&wire).unwrap();
         let back: crate::daemon::WireSpawnOptions = serde_json::from_str(&sent).unwrap();
         assert_eq!(back.into_spawn_options().env_remove, options.env_remove);
+    }
+
+    fn mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The folders that were set aside below `data`.
+    fn aside(data: &Path) -> usize {
+        fs::read_dir(data)
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().contains("-kept-")
+            })
+            .count()
+    }
+
+    fn put(file: PathBuf, text: &str) {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+
+    /// (#422) Claude Code gets the folder only when what it runs or loads from
+    /// there is what this build writes.
+    #[test]
+    fn a_folder_that_is_not_as_written_is_not_given() {
+        let data = temp("given");
+        let folder = write_plugin(&data).unwrap();
+        assert_eq!(plugin_in(&data), Some(folder.clone()));
+        // A note can make nothing run.
+        put(folder.join("notes.txt"), "mine");
+        assert_eq!(plugin_in(&data), Some(folder.clone()));
+        fs::remove_file(folder.join("notes.txt")).unwrap();
+        for file in [
+            ".claude-plugin/plugin.json",
+            "hooks/hooks.json",
+            "hooks/start",
+            "hooks/claude.json",
+            "skills/new-wt/SKILL.md",
+            "hooks/more",
+            "commands/x.md",
+            "agents/x.md",
+            "bin/git",
+            ".mcp.json",
+            ".lsp.json",
+            "settings.json",
+            "SKILL.md",
+        ] {
+            fs::remove_dir_all(&folder).unwrap();
+            write_plugin(&data).unwrap();
+            put(folder.join(file), "changed");
+            assert_eq!(plugin_in(&data), None, "{file}");
+        }
+        // The right bytes behind a link can change later.
+        fs::remove_dir_all(&folder).unwrap();
+        write_plugin(&data).unwrap();
+        let outside = temp("given-outside");
+        fs::rename(folder.join("hooks"), outside.join("hooks")).unwrap();
+        symlink(outside.join("hooks"), folder.join("hooks")).unwrap();
+        assert_eq!(plugin_in(&data), None);
+        fs::remove_dir_all(data).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn a_folder_with_something_that_can_run_is_set_aside_and_made_again() {
+        for (name, file) in [
+            ("hook", "hooks/more"),
+            ("command", "commands/x.md"),
+            ("mcp", ".mcp.json"),
+            // A note, and a hook that was changed.
+            ("note", "notes.txt"),
+        ] {
+            let data = temp(name);
+            let folder = write_plugin(&data).unwrap();
+            fs::write(folder.join("hooks/start"), "changed").unwrap();
+            put(folder.join(file), "added");
+            write_plugin(&data).unwrap();
+            assert_eq!(plugin_in(&data), Some(folder.clone()), "{file}");
+            assert!(!folder.join(file).exists(), "{file}");
+            assert_eq!(aside(&data), 1, "nothing is deleted: {file}");
+            fs::remove_dir_all(data).unwrap();
+        }
+        // A linked folder of hooks is not written through.
+        let data = temp("linked-hooks");
+        let outside = temp("linked-hooks-outside");
+        let folder = write_plugin(&data).unwrap();
+        fs::remove_dir_all(folder.join("hooks")).unwrap();
+        symlink(&outside, folder.join("hooks")).unwrap();
+        write_plugin(&data).unwrap();
+        assert_eq!(plugin_in(&data), Some(folder));
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        fs::remove_dir_all(data).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_made_again() {
+        let data = temp("unlisted");
+        let folder = write_plugin(&data).unwrap();
+        fs::write(folder.join("hooks/more"), "added").unwrap();
+        // It can be entered and written, not listed.
+        mode(&folder.join("hooks"), 0o311);
+        assert_eq!(plugin_in(&data), None);
+        write_plugin(&data).unwrap();
+        assert!(!folder.join("hooks/more").exists());
+        assert_eq!(plugin_in(&data), Some(folder));
+        for entry in fs::read_dir(&data).unwrap() {
+            let hooks = entry.unwrap().path().join("hooks");
+            mode(&hooks, 0o755);
+        }
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_made_again_is_not_given() {
+        let data = temp("stuck");
+        let folder = write_plugin(&data).unwrap();
+        put(folder.join("commands/x.md"), "added");
+        // Every file of ours is right, and no new folder can be made beside it.
+        mode(&data, 0o555);
+        let written = write_plugin(&data);
+        let given = plugin_in(&data);
+        mode(&data, 0o755);
+        assert!(written.is_err());
+        assert_eq!(given, None);
+        fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

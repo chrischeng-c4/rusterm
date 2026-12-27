@@ -411,6 +411,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "the app: what a tab without rush does not get",
     ),
     (
+        "src/start_hook.rs",
+        "env_remove.push(",
+        2,
+        "the app: what a new tab does not take over for the start hook",
+    ),
+    (
         "src/terminal/mod.rs",
         "inherit_env",
         2,

@@ -430,6 +430,15 @@ impl ClaudeSetup {
         tab_id: &str,
         binding: &crate::profiles::Binding,
     ) {
+        // What an agent wrote into the folder of a hook does not stay.
+        let args = self.on.then(|| {
+            if let Err(err) = claude_tab::write_plugin(&self.data) {
+                eprintln!("{CLI}: cannot write the plugin for Claude Code: {err}");
+            }
+            crate::start_hook::agent_args(&self.data)
+                .inspect_err(|err| eprintln!("{CLI}: cannot write the start hook: {err}"))
+        });
+        crate::start_hook::offer(options, args.and_then(Result::ok));
         // Not one that could not be written.
         let plugin = claude_tab::plugin_in(&self.data);
         claude_tab::apply(options, plugin.as_deref(), self.on, |name| {
@@ -440,6 +449,15 @@ impl ClaudeSetup {
             // nothing would replace it.
             crate::context_usage::remove_record_before(&folders.data, tab_id, self.since);
             let user = binding.config(&folders.home).join("settings.json");
+            let managed =
+                Path::new("/Library/Application Support/ClaudeCode/managed-settings.json");
+            // Of the project only the folder that the tab opens in is known.
+            let project = options.cwd.join(".claude");
+            let project = [
+                project.join("settings.json"),
+                project.join("settings.local.json"),
+            ];
+            crate::start_hook::respect(options, &[&user, managed, &project[0], &project[1]]);
             let exe = std::env::current_exe().ok()?;
             crate::context_usage::launch_settings(&exe, Some(&user))
         });
@@ -1294,11 +1312,11 @@ impl Sessions {
         binding: &crate::profiles::Binding,
     ) -> Result<Tab, String> {
         let mut launch = (self.launch)()?;
-        if let Some(claude) = self.claude_setup() {
-            claude.apply(&mut launch.options, tab_id, binding);
-        }
         if let Some(folder) = folder {
             launch.options.cwd = folder.to_path_buf();
+        }
+        if let Some(claude) = self.claude_setup() {
+            claude.apply(&mut launch.options, tab_id, binding);
         }
         // Unconditionally inject Rusterm session identity & control-plane socket
         // into every spawned PTY (including `$SHELL` fallback).
@@ -1347,6 +1365,7 @@ impl Sessions {
                 }
             }
         }
+        crate::start_hook::mark(&mut launch.options, id);
         binding.prepare_shell(&mut launch.options)?;
         let fallback = launch.fallback.then(|| launch.options.program.clone());
         let live = self.start_local(id, launch.options, visible)?;
@@ -1932,6 +1951,67 @@ mod other_rustermd;
 mod tests {
     use super::*;
     use crate::home::Alone;
+
+    /// (#422) A tab that opens gets the hook of `agy` written again and offered,
+    /// and is kept unmarked when the settings of Claude turn hooks off.
+    #[test]
+    fn a_new_tab_gets_the_start_hook_and_respects_the_settings() {
+        let root = std::env::temp_dir().join(format!("rt-setup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("Library/Application Support/rusterm");
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let settings = home.join(".claude/settings.json");
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join(".claude")).unwrap();
+        let apply = |on| {
+            let setup = ClaudeSetup {
+                data: data.clone(),
+                folders: Some(crate::context_usage::Folders {
+                    data: data.clone(),
+                    home: home.clone(),
+                }),
+                on,
+                since: SystemTime::now(),
+            };
+            let mut options = crate::terminal::SpawnOptions::new("/bin/sh", &project);
+            setup.apply(&mut options, "tab", &crate::profiles::Binding::default());
+            options
+        };
+        let has = |options: &crate::terminal::SpawnOptions, name: &str| {
+            options.env.iter().any(|(k, _)| k == name)
+        };
+        let hook = data.join("agent-start/agy/.agents/hooks.json");
+
+        let on = apply(true);
+        assert!(has(&on, crate::start_hook::ARGS) && hook.is_file());
+        assert!(data.join("claude-plugin/hooks/hooks.json").is_file());
+        assert!(!has(&on, crate::start_hook::MARK), "rustermd marks it");
+
+        std::fs::write(&hook, "changed by an agent").unwrap();
+        std::fs::write(&settings, r#"{"disableAllHooks":true}"#).unwrap();
+        let blocked = apply(true);
+        assert_ne!(
+            std::fs::read_to_string(&hook).unwrap(),
+            "changed by an agent"
+        );
+        assert!(has(&blocked, crate::start_hook::MARK));
+
+        // Also the settings of the project that the tab opens in.
+        std::fs::remove_file(&settings).unwrap();
+        for name in ["settings.json", "settings.local.json"] {
+            let file = project.join(".claude").join(name);
+            std::fs::write(&file, r#"{"disableAllHooks":true}"#).unwrap();
+            assert!(has(&apply(true), crate::start_hook::MARK), "{name}");
+            std::fs::remove_file(file).unwrap();
+        }
+        assert!(!has(&apply(true), crate::start_hook::MARK));
+
+        let off = apply(false);
+        assert!(!has(&off, crate::start_hook::ARGS));
+        assert!(off.env_remove.iter().any(|k| k == crate::start_hook::ARGS));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn parse_picked_path_strips_newlines_and_trailing_slashes() {
