@@ -84,6 +84,10 @@ pub(crate) trait Tab {
     /// The shell shows an empty prompt, so the reported program has ended.
     fn at_prompt(&mut self) -> bool;
     fn to_bottom(&mut self);
+    /// The program in front of the terminal is Antigravity CLI.
+    fn agy_in_front(&mut self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -187,6 +191,10 @@ pub enum Why {
     /// The text is in the box, but the last look was not good enough for Enter.
     NotReady,
     QuestionCame,
+    /// The same in `agy`, whose box keeps the text behind the question.
+    QuestionBehind,
+    /// `agy` runs, and nothing tells yet what it shows.
+    NotReported,
     OtherInput,
     /// The same behind the message, so an Enter there has sent it.
     TypedBehind,
@@ -218,6 +226,7 @@ impl Why {
                 | Self::Full
                 | Self::HasDraft
                 | Self::DraftThere
+                | Self::NotReported
                 | Self::Slow
         )
     }
@@ -246,6 +255,11 @@ impl Why {
             Self::Unknown => {
                 "the connection was lost while the message was typed; it may have been sent"
             }
+            Self::QuestionBehind => {
+                "a question came up while the message was typed, so Enter was not pressed; \
+                 the message can still be in the input box"
+            }
+            Self::NotReported => "agy has not reported its state yet, so nothing was typed",
             Self::NoStash => "Ctrl+S did not put the draft aside",
             Self::TakesNothing => {
                 "the input box did not react to a key as it should, so the message was not typed"

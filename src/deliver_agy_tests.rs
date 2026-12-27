@@ -22,6 +22,11 @@ struct AgyTab {
     /// Instead of the stand-in: a program that draws this.
     screen: Option<String>,
     no_paste: bool,
+    /// Runs in each pause, with the number of the pause.
+    during: Option<fn(&mut AgyTab, usize)>,
+    pauses: usize,
+    /// The program in front of the terminal is `agy`.
+    in_front: bool,
 }
 
 impl AgyTab {
@@ -36,6 +41,9 @@ impl AgyTab {
             other_after: None,
             screen: None,
             no_paste: false,
+            during: None,
+            pauses: 0,
+            in_front: false,
         }
     }
 
@@ -89,6 +97,10 @@ impl Tab for AgyTab {
 
     fn pause(&mut self, pause: Duration) -> io::Result<()> {
         self.time += pause;
+        self.pauses += 1;
+        if let Some(during) = self.during {
+            during(self, self.pauses);
+        }
         Ok(())
     }
 
@@ -105,6 +117,16 @@ impl Tab for AgyTab {
     }
 
     fn to_bottom(&mut self) {}
+
+    fn agy_in_front(&mut self) -> bool {
+        self.in_front
+    }
+}
+
+/// The box stays on the screen, and the report says that it asks.
+fn asks_behind_the_box(tab: &mut AgyTab) {
+    let screen = tab.agy.screen();
+    tab.screen = Some(screen.replace("state=idle", "state=blocked:kind=permission"));
 }
 
 fn not(why: Why) -> Answer {
@@ -188,7 +210,7 @@ fn a_question_that_comes_up_behind_the_text_gets_no_enter() {
     let mut agy = FakeAgy::default();
     agy.asks_after_paste = true;
     let mut tab = AgyTab::new(agy);
-    assert_eq!(tab.send("one\ntwo"), not(Why::QuestionCame));
+    assert_eq!(tab.send("one\ntwo"), not(Why::QuestionBehind));
     assert_eq!(tab.writes.len(), 1, "{:?}", tab.writes);
     assert_eq!(tab.agy.allowed, 0);
 }
@@ -252,4 +274,112 @@ fn a_shell_after_agy_has_ended_gets_its_text_as_before() {
     (tab.prompt, tab.half) = (true, true);
     assert_eq!(tab.send("ls"), Answer::Sent(Draft::None));
     assert_eq!(tab.writes, [&b"ls"[..], b"\r"]);
+}
+
+/// Its Enter would allow the command.
+#[test]
+fn a_question_that_comes_up_before_the_enter_gets_none() {
+    // The box showed the text, and the question is there a pause later.
+    let drawn: fn(&mut AgyTab, usize) = |tab, _| {
+        if tab.writes.len() == 1 {
+            tab.agy.asks = Some("permission");
+        }
+    };
+    // Reported, and not drawn yet.
+    let reported: fn(&mut AgyTab, usize) = |tab, _| {
+        if tab.writes.len() == 1 {
+            asks_behind_the_box(tab);
+        }
+    };
+    for during in [drawn, reported] {
+        let mut tab = AgyTab::new(FakeAgy::default());
+        tab.during = Some(during);
+        let answer = tab.send("hi");
+        assert_eq!(answer, not(Why::QuestionBehind));
+        assert_eq!(tab.writes.len(), 1, "{:?}", tab.writes);
+        assert_eq!(tab.agy.allowed, 0);
+        let (reason, _) = answer.not_sent().expect("not sent");
+        assert!(reason.contains("still be in the input box"), "{reason}");
+    }
+}
+
+#[test]
+fn a_question_that_comes_up_before_the_paste_gets_nothing() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.during = Some(|tab, pause| {
+        if pause == 1 {
+            asks_behind_the_box(tab);
+        }
+    });
+    assert_eq!(tab.send("hi"), not(Why::Question));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+}
+
+/// The letter was typed before the first look and is drawn after the second.
+#[test]
+fn keys_that_are_drawn_late_are_a_draft() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.during = Some(|tab, pause| match pause {
+        1 => tab.typed += 1,
+        2 => tab.agy.key(b"x"),
+        _ => {}
+    });
+    assert_eq!(tab.send("hi"), not(Why::DraftThere));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+}
+
+#[test]
+fn a_box_with_more_than_the_message_gets_no_enter() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.during = Some(|tab, _| {
+        if tab.writes.len() == 1 && !tab.agy.text.ends_with('x') {
+            tab.agy.key(b"x");
+        }
+    });
+    // It comes up with the paste already there.
+    tab.agy.text.clear();
+    assert_eq!(tab.send("hi"), not(Why::NotShown));
+    assert_eq!(tab.writes.len(), 1, "{:?}", tab.writes);
+    assert!(tab.agy.sent.is_empty());
+}
+
+#[test]
+fn a_mark_that_names_another_size_gets_no_enter() {
+    let tall = "row\n".repeat(40) + "end";
+    let long = "word ".repeat(400);
+    for text in [tall, long] {
+        let mut agy = FakeAgy::default();
+        agy.miscounts = 3;
+        let mut tab = AgyTab::new(agy);
+        assert_eq!(tab.send(&text), not(Why::NotShown));
+        assert_eq!(tab.writes.len(), 1, "{:?}", tab.writes);
+        assert!(tab.agy.sent.is_empty());
+    }
+}
+
+/// An Enter right behind a backslash only makes a new line, as in Claude Code.
+#[test]
+fn a_text_that_ends_with_a_backslash_gets_a_blank() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    assert_eq!(tab.send("C:\\"), Answer::Sent(Draft::None));
+    assert_eq!(tab.agy.sent, ["C:\\ "]);
+}
+
+/// It can show a question next, and nothing tells yet what is on the screen.
+#[test]
+fn nothing_is_typed_before_agy_has_reported() {
+    let stale = "\x1b]7501;app=claude-code:state=done\x07";
+    for report in ["", stale] {
+        let mut tab = AgyTab::new(FakeAgy::default());
+        tab.screen = Some(format!("\x1b[?2004h{report}Do you trust this folder?"));
+        tab.in_front = true;
+        held_back(&mut tab, Why::NotReported);
+    }
+}
+
+#[test]
+fn after_its_report_an_agy_in_front_gets_the_message() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.in_front = true;
+    assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
 }

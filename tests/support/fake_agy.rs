@@ -25,6 +25,8 @@ pub struct FakeAgy {
     /// It asks as soon as something is pasted.
     pub asks_after_paste: bool,
     pub ignores_enter: bool,
+    /// The mark of a paste names so much more than was pasted.
+    pub miscounts: usize,
     /// It draws no hint below the empty box, as a version that changed it.
     pub other_footer: bool,
     pub sent: Vec<String>,
@@ -43,6 +45,7 @@ impl Default for FakeAgy {
             asks: None,
             asks_after_paste: false,
             ignores_enter: false,
+            miscounts: 0,
             other_footer: false,
             sent: Vec::new(),
             allowed: 0,
@@ -57,8 +60,10 @@ impl FakeAgy {
         let chars = text.chars().count();
         if self.text.is_empty() {
             if lines >= MARKS_LINES {
+                let lines = lines + self.miscounts;
                 self.mark = Some(format!("[Pasted text #1 +{lines} lines]"));
             } else if chars >= MARKS_CHARS {
+                let chars = chars + self.miscounts;
                 self.mark = Some(format!("[Pasted text #1 {chars} chars]"));
             }
         }

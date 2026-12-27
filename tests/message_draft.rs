@@ -710,6 +710,18 @@ fn stand_in_agy() {
         return;
     };
     let mut agy = FakeAgy::default();
+    // It has not reported yet, and writes down what reaches it.
+    if setup == "silent" {
+        print!("Antigravity CLI starts\r\n");
+        let mut bytes = [0; 65536];
+        loop {
+            let _ = std::io::stdout().flush();
+            match std::io::stdin().read(&mut bytes) {
+                Ok(n @ 1..) => print!("GOT<{}>", bytes[..n].escape_ascii()),
+                _ => return,
+            }
+        }
+    }
     match setup.split_once('=') {
         Some(("draft", text)) => agy.key(text.as_bytes()),
         _ if setup == "question" => agy.asks = Some("permission"),
@@ -780,4 +792,30 @@ fn agy_gets_a_message_once_and_a_draft_or_a_question_is_left_alone() {
     let text = screen(&app, 3);
     assert!(text.contains("Run this command?"), "{text}");
     assert!(!text.contains("the message"), "{text}");
+}
+
+#[test]
+fn an_agy_that_has_not_reported_gets_nothing() {
+    empty_home();
+    // The name of the program is what tells.
+    let folder = std::env::temp_dir().join(format!("rusterm-agy-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("a folder");
+    let named = folder.join("antigravity");
+    std::os::unix::fs::symlink(std::env::current_exe().expect("this test"), &named).expect("link");
+    let program = format!(
+        "stty raw -echo; exec '{}' --exact stand_in_agy --ignored --nocapture",
+        named.display()
+    );
+    let mut app = App::with("agy-starts", Clipboard::memory(), |client| {
+        let options = sh(&program).env("AGY", "silent");
+        for options in [sh(ECHO), options] {
+            let tab = SpawnSessionRequest::from_options("w".into(), options, false);
+            client.spawn_session(tab).expect("spawn");
+        }
+    });
+    until(&app, 1, "agy", |text| text.contains("Antigravity CLI starts"));
+    let error = send(&mut app, 1, "the message").expect_err("no report yet");
+    assert!(error.contains("has not reported"), "{error}");
+    assert!(!screen(&app, 1).contains("GOT<"), "{}", screen(&app, 1));
+    std::fs::remove_dir_all(&folder).expect("removed");
 }
