@@ -215,6 +215,8 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
 }
 
 fn run_gui(window: &WindowArgs) -> Result<ExitCode, HostError> {
+    // Before the window starts: macOS reads the default when the window opens (#405).
+    rusterm::input_sign::turn_off_for_this_app();
     let mut options = Options {
         width: 1280,
         height: 800,
