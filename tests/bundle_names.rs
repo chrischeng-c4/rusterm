@@ -253,14 +253,14 @@ fn the_package_names_both_channels_when_the_bundle_is_not_right() {
 }
 
 #[test]
-fn the_signing_identity_keeps_its_name() {
+fn the_signing_identity_has_the_name_of_the_app() {
     // create-signing-identity.sh stops at once when the identity is already valid.
     let scratch = Scratch::new("identity");
     let stubs = scratch.folder("stubs", 0o755);
     fs::write(
         stubs.join("security"),
         "#!/bin/sh\nif [ \"$1\" = find-identity ]; then\n\
-         echo '  1) 0123 \"Hangar Local Signing\"'\nfi\n",
+         echo '  1) 0123 \"Rusterm Local Signing\"'\nfi\n",
     )
     .unwrap();
     fs::set_permissions(stubs.join("security"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -275,7 +275,7 @@ fn the_signing_identity_keeps_its_name() {
     assert!(output.status.success(), "{}", text(&output));
     assert!(
         String::from_utf8_lossy(&output.stdout).contains(
-            "The code-signing identity \"Hangar Local Signing\" is already in the keychain"
+            "The code-signing identity \"Rusterm Local Signing\" is already in the keychain"
         ),
         "{}",
         text(&output)

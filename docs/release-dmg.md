@@ -85,4 +85,17 @@ App 是 ad-hoc 簽章，**沒有 Apple 公證**：
 - 下載後第一次開啟會被 Gatekeeper 擋下。先試著開啟一次，再到「系統設定 → 隱私權與安全性」選「強制打開」。
 - 每次更新後，macOS 可能重新詢問資料夾與通知等隱私權限，因為 ad-hoc 簽章每次建置都不同。
 
+### 用自己的身分簽章後再安裝
+
+想讓 macOS 在更新後保留權限時，在**取代**已安裝的 app **之前**，用自己的固定身分（預設 `Rusterm Local Signing`，以 `./scripts/create-signing-identity.sh` 建立一次）重簽從 DMG 拿出的 app。先結束 Rusterm，把 app 從 DMG 拖到一個暫存資料夾（不要直接拖到 Applications），然後：
+
+```sh
+APP="<暫存資料夾>/Rusterm.app"
+codesign --force --identifier com.faberline.rush --sign "Rusterm Local Signing" "$APP/Contents/Helpers/rush"
+codesign --force --sign "Rusterm Local Signing" "$APP"
+codesign --verify --deep --strict "$APP"
+```
+
+不要用 `--deep` 簽章，它會換掉 rush 的 identifier（見 [bundled-rush.md](bundled-rush.md)）。驗證通過後再把它移到原本的安裝位置。每次更新都用同一個身分，macOS 只問一次。仍然沒有公證，第一次開啟的步驟相同。
+
 簽章只在一個地方設定：`.github/workflows/dmg.yml` 開頭的 `RUSTERM_SIGN_IDENTITY`。目前的值是鑰匙圈裡不存在的名稱，所以 `bundle-app.sh` 改用 ad-hoc。之後要用固定的身分時，先把憑證匯入 runner 的鑰匙圈，再改這個值。公證是另外的步驟。屆時也要更新本節與 `scripts/draft-release.sh` 寫入草稿的說明。

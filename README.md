@@ -90,7 +90,7 @@ Rusterm 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源�
   全部都沒有時，分頁顯示錯誤。
 - 啟動 `rush` 時會以 login shell（`-l`）啟動，確保直接取得完整開發環境 `PATH` 與 locale。
 - 子行程的環境：`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=rusterm`；
-  `TERM_PROGRAM_VERSION` 是 Rusterm 版本（`rusterm --version` 開頭的版本號，例如 `0.9.1`），
+  `TERM_PROGRAM_VERSION` 是 Rusterm 版本（`rusterm --version` 開頭的版本號，例如 `0.9.2`），
   `LC_TERMINAL=rusterm` 與 `LC_TERMINAL_VERSION`（同一版本號）可透過 ssh 的 `SendEnv LC_*` 帶到遠端。
   每個分頁有 `RUSTERM_TAB_ID`：建立分頁時產生的 UUID，隨 workspace 一起保存；重新啟動、
   重新連上 `rustermd`、移動、釘選、排序與 `tab reopen` 都不會改變它。舊版保存的分頁在第一次載入時取得 id。
@@ -352,7 +352,7 @@ macOS 把隱私權限（桌面、文件、下載項目等資料夾的存取、�
 
 有固定的簽章身分時，designated requirement 會改為「bundle id 加上憑證」，重新建置後不會改變，已授予的權限會保留。
 
-- 預設身分名稱是 `Hangar Local Signing`，可用 `RUSTERM_SIGN_IDENTITY` 覆寫。
+- 預設身分名稱是 `Rusterm Local Signing`，可用 `RUSTERM_SIGN_IDENTITY` 覆寫。0.9.1 及更早版本的預設名稱不同（#458）：鑰匙圈只有舊名稱時，腳本用 ad-hoc 簽章並說明；建立一次新身分，或用 `RUSTERM_SIGN_IDENTITY` 指定舊名稱。腳本不會刪除舊的憑證。
 - `scripts/bundle-app.sh` 會以 `security find-identity -v -p codesigning` 查詢身分。找到時以 `codesign --force --deep --sign "<身分>"` 簽章 `Rusterm.app` 與 `~/.local/bin/rush`；找不到時改用 ad-hoc 簽章，並印出一行警告。
 - 執行 `./scripts/bundle-app.sh --print-sign-identity` 可查看將使用的身分（找不到時印出 `adhoc`）。
 
@@ -362,7 +362,7 @@ macOS 把隱私權限（桌面、文件、下載項目等資料夾的存取、�
 ./scripts/create-signing-identity.sh
 ```
 
-腳本會在暫存資料夾產生自簽的 code-signing 憑證，匯入登入鑰匙圈（`login.keychain-db`），並把它設為信任 code signing。金鑰與憑證不會寫入這個 repo，暫存資料夾在結束時刪除。完成後執行 `security find-identity -v -p codesigning`，應能看到 `Hangar Local Signing`。
+腳本會在暫存資料夾產生自簽的 code-signing 憑證，匯入登入鑰匙圈（`login.keychain-db`），並把它設為信任 code signing。金鑰與憑證不會寫入這個 repo，暫存資料夾在結束時刪除。完成後執行 `security find-identity -v -p codesigning`，應能看到 `Rusterm Local Signing`。
 
 - 腳本使用 `openssl`（取 `PATH` 上的第一個；可用 `RUSTERM_OPENSSL` 指定），並明確指定 PKCS#12 的舊式 PBE 與 SHA-1 MAC 參數。Homebrew 的 OpenSSL 3 預設值會被 macOS `security import` 拒絕（"MAC verification failed"），所以不依賴預設值。
 - 若同名的憑證已在鑰匙圈中但不是有效身分（例如上次信任步驟被取消），腳本**不會再匯入**，只會重做信任步驟。若同名憑證有兩張以上，腳本會停止並請你手動刪除多出的那一張（腳本不會替你刪除）。
