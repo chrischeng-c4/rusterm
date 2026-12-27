@@ -461,7 +461,11 @@ fn decide(
     // A further one that is shown is taken up. Without a sign-in it takes the
     // waiting place, and is taken up from there as that one is.
     let mut took_further = false;
-    if !sight.keep {
+    // The waiting one that is shown is in the tab, whatever else its process
+    // names.
+    let waits_is_shown = claude
+        .is_some_and(|claude| tab.waiting_claude_session_id.as_deref() == Some(claude.id.as_str()));
+    if !sight.keep && !waits_is_shown {
         let further = tab.further_waiting_session_ids.iter();
         let shown = further
             .enumerate()
