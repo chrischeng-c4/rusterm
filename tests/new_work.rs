@@ -1400,6 +1400,12 @@ fn a_launch_folder_with_an_unknown_agent_starts_nothing() {
         .expect("runs");
     assert_eq!(status.code(), Some(1));
     assert!(!world.dir.join("out/args").exists());
+    // The caller is told at once, and what was written.
+    let told = fs::read_to_string(launch.join("status")).expect("a status");
+    assert!(
+        told.starts_with("error ") && told.contains("\"other\""),
+        "{told}"
+    );
 }
 
 fn agy_app(world: &World, states: Vec<&'static str>) {
@@ -1455,6 +1461,8 @@ fn an_agy_that_reports_a_failure_is_said_to_have_failed() {
     let error = new_work::run(&agy("fix"), &env).expect_err("failed");
     assert!(began.elapsed() < Duration::from_secs(15));
     assert!(error.contains("agy reported a failure"), "{error}");
+    let still = "It may still run in the tab; read the tab before you start the work again.";
+    assert!(error.contains(still), "{error}");
     assert!(
         error.contains("#7") && error.contains("branch fix"),
         "{error}"
