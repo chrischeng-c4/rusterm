@@ -62,13 +62,14 @@ Rush 也在 app 內（`Contents/Helpers/rush`，見 [bundled-rush.md](bundled-ru
 交接由執行中的舊 daemon 決定能不能開始，新版改不了它。分頁裡常有長時間執行的命令，0.9.1 與更早的 daemon 因此可能一直不交接；「全部停止並離開」也不會結束它（#406）。略過下面的步驟沒有壞處：舊 daemon 照常工作，只是沒有換版。原理見 Rush 的 [docs/daemon.md](https://github.com/chrischeng-c4/rush/blob/v0.9.2/docs/daemon.md#the-first-switch-from-091-or-older)。
 
 1. 按 ⌘Q，選「全部停止並離開」。**先不要再開啟 Rusterm。**
-2. 在其他終端（例如「終端機」）貼上下面的指令。家目錄路徑太長時，只有 `daemon.pid` 與 `--dir` 在 `$HOME/.rusterm/rush`（這時把 `D` 改成它），`bin/current/rush` 仍在 Application Support 下面，最後一行的程式路徑不改。
+2. 在其他終端（例如「終端機」）貼上下面的指令。家目錄路徑太長時，只有 `daemon.pid` 與 `--dir` 在 `$HOME/.rusterm/rush`：這時只把 `D` 改成它。`bin/current/rush` 仍在 Application Support 下面，所以 `R` 不改。
 
 ```sh
-D="$HOME/Library/Application Support/rusterm/rush"
+R="$HOME/Library/Application Support/rusterm/rush"
+D="$R"
 P="$(cat "$D/daemon.pid")"
 ps -ww -p "$P" -o command=
-"$D/bin/current/rush" stats --dir "$D" --json | grep -oE '"(daemon_pid|gate_active|gate_queued|http_pending)": *[0-9]+'
+"$R/bin/current/rush" stats --dir "$D" --json | grep -oE '"(daemon_pid|gate_active|gate_queued|http_pending)": *[0-9]+'
 ps -ax -o command= | grep '[g]sutil cat'
 ```
 
