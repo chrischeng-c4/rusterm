@@ -1,12 +1,12 @@
 # New work: `rusterm wt new` and the skill `/rusterm:new-wt`
 
-Issue: #203. Code: `src/new_work.rs`.
+Issues: #203, #413 (`agy`). Code: `src/new_work.rs`.
 
 One command makes a new worktree on a new branch, opens a tab in it and starts an agent there.
 
 ```text
 rusterm wt new <name> [--ws <ws>] [--branch <br>] [--base <ref>]
-               [--agent claude] [--model <model>] [--effort <level>]
+               [--agent claude|agy] [--model <model>] [--effort <level>]
                [--session-name <name>]
                [--prompt <text> | --prompt-file <file>] [--bg] [--json]
 ```
@@ -70,7 +70,7 @@ Limits, checked before anything is made:
 
 ## The agent
 
-Only `claude`. Its arguments are `--name=<session name>`, `--model=<model>` and `--effort=<level>` when given, `--append-system-prompt <brief>`, then `--` and the task.
+`claude` (the default) or `agy`, the [Antigravity CLI](#agy). The arguments of `claude` are `--name=<session name>`, `--model=<model>` and `--effort=<level>` when given, `--append-system-prompt <brief>`, then `--` and the task.
 
 - **Effort** ([#383](https://github.com/chrischeng-c4/rusterm/issues/383)). `--effort <level>` says how much the new session thinks. The levels are those of Claude Code: `low`, `medium`, `high`, `xhigh`, `max` (one list, `src/effort.rs`). Another word is refused before anything is made. Without the option the line is as before, and Claude Code takes its own setting. A choice that works: Haiku 5.5 `medium` for most work, Sonnet 5.6 `medium` for work that needs judgment, Opus 5.6 `low` for the few hard tasks. The effort of a tab is [kept over a resume](restart-window.md#the-effort-of-a-resumed-conversation-384).
 - **Brief.** Rush adds the [start text](agent-context.md) to a `claude` that it starts, but not when the line has a task, and this `claude` is not started by Rush. So `wt exec` adds it, once. `RUSTERM_AGENT_CONTEXT=0` turns it off.
@@ -78,9 +78,21 @@ Only `claude`. Its arguments are `--name=<session name>`, `--model=<model>` and 
 - **Program.** `claude` is looked up in the `PATH` of the tab. A shell alias or function called `claude` is not used.
 - **Session name.** `<workspace>:<name>` (#75), or `--session-name`. When an open tab has the name, a number is added.
 
+### `agy`
+
+Its arguments are `--no-server`, `--model=<model>` and `--effort=<level>` when given, and `--prompt-interactive=<task>`. Each value is one word with its flag, so a task that starts with `-`, or is one word, is not read as something else.
+
+- `--no-server` keeps the session in the tab: without it a user setting can attach `agy` to a shared server, and then the agent's commands would not have the environment of this tab. Only this mode was measured.
+- The levels of `--effort` are those of Claude Code. `agy` also knows `none`, which is not taken.
+- `--session-name` is refused: `agy` has no name for a session.
+- It gets no start text of Rusterm and no skill.
+- A folder that `agy` does not know yet makes it ask whether to trust it. Rusterm does not answer and does not write that setting.
+
 ## When it returns
 
 It returns when the agent runs: the app sees `claude` in the tab, or the agent's process is still there after 5 seconds. A new folder can make Claude Code ask whether to trust it; the command cannot see that question, so look at the tab. After 60 seconds without an agent it gives up.
+
+`agy` reports its state, and says `waiting` for about a second at its start also when it is signed in. So for `agy` the command returns when it works, and else after 15 seconds of reports. When it then waits, the answer says so (`waits_for_user` in `--json`): look at the tab.
 
 An error after the worktree was made says what exists: the worktree, the branch and the tab. Nothing is removed.
 
@@ -111,4 +123,4 @@ Decided by the owner on 2026-12-22: **one switch** controls both the Rusterm ski
 
 ## Not in this
 
-Removing worktrees, Codex and agy, a button in the app (#75).
+Removing worktrees, Codex, a button in the app (#75).
