@@ -300,3 +300,22 @@ fn tab_list_shows_the_further_ids() {
     let listed = crate::tab_info_json(&shown, &sessions, 0, 0).unwrap();
     assert_eq!(listed["further_waiting_session_ids"], json!(["f"]));
 }
+
+/// Claude shows the conversation that waits, and names a further one as what
+/// it was started with: the waiting one is in the tab, and it stays as long as
+/// without that name.
+#[test]
+fn the_waiting_one_that_is_shown_is_not_displaced_by_a_further_one() {
+    let home = Home::new();
+    for id in ["b", "c"] {
+        home.said(id);
+    }
+    let mut shown = rusterm(vec![waiting(&["b"])]);
+    shown.workspaces[0].sessions[0].waiting_claude_session_id = Some("c".to_owned());
+    shown.profile.id = PROFILE.to_owned();
+    let shown = after(shown, false, info("c", Some("b")));
+    let shown = after(shown, false, None);
+    let tab = first(&shown);
+    assert_eq!(ids(tab), both(None, Some("c")));
+    assert_eq!(tab.further_waiting_session_ids, ["b"]);
+}
