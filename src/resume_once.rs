@@ -742,10 +742,14 @@ impl Rusterm {
                     self.refuse_texts(&wait.tab_id, wait.live, NO_PROMPT, wait.input_seq);
                 }
                 Found::Left(waiting) => {
+                    let gave_up = tab.claude_session_id.clone();
                     leave_the_conversation(tab);
                     tab.waiting_claude_session_id = waiting;
                     tab.tidy_waiting();
                     self.refuse_texts(&wait.tab_id, wait.live, TAKEN, wait.input_seq);
+                    if let Some(id) = gave_up {
+                        self.note_left(&wait.tab_id, &id, &wait.binding);
+                    }
                 }
             }
         }

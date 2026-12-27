@@ -25,6 +25,7 @@ use crate::start_claude::{resume_line, Click};
 use crate::start_claude_view::reason;
 use crate::terminal::Prompt;
 use crate::transport::SessionTransport;
+use crate::two_tabs::Says;
 use crate::view::{banner_inset, group, icon_button_colored, medium, pad, type_style, V};
 use crate::{Program, Rusterm, Session, Shared, Ui};
 
@@ -56,6 +57,10 @@ pub(crate) struct Notice {
     pub dismissed: bool,
     /// "Resume" of the Inspector asked for it: the tab does not keep it.
     pub listed: bool,
+    /// The tab gave the conversation up at the start, as another tab got it
+    /// (#291). It is `listed` too: the tab does not keep it. A message to the
+    /// tab is told what it was told without this notice.
+    pub left: bool,
     /// The other conversation that the tab had when the notice came. The
     /// notice goes when that one runs in the tab.
     pub own: Option<String>,
@@ -71,6 +76,7 @@ impl Notice {
             checked: None,
             dismissed: false,
             listed: false,
+            left: false,
             own: None,
         }
     }
@@ -383,7 +389,9 @@ impl Rusterm {
         } else {
             tab.waiting_claude_session_id.as_deref() == id
         };
-        (notice.listed || keeps).then_some(notice)
+        // Not over a conversation that the tab has by now.
+        let over = notice.left && tab.claude_session_id.is_some();
+        ((notice.listed || keeps) && !over).then_some(notice)
     }
 
     /// The conversation that the tab `tab_id` did not resume, and why, as long
@@ -411,6 +419,14 @@ impl Rusterm {
             }
         };
         self.notices.insert(tab_id.to_owned(), notice);
+    }
+
+    /// Notes that the tab gave `id` up, as another tab got it at the start.
+    pub(crate) fn note_left(&mut self, tab_id: &str, id: &str, binding: &Binding) {
+        self.note(tab_id, id, State::Elsewhere, binding);
+        if let Some(notice) = self.notices.get_mut(tab_id) {
+            (notice.listed, notice.left) = (true, true);
+        }
     }
 
     /// What a press in the tab asks about. The tabs that have a conversation
@@ -636,6 +652,7 @@ impl Rusterm {
         }
         let dismissed = kind != Kind::Listed && known.is_some_and(|notice| notice.dismissed);
         let listed = known.map_or(kind == Kind::Listed, |notice| notice.listed);
+        let left = known.is_some_and(|notice| notice.left);
         let before = known.map(|notice| notice.state.clone());
         let state = match outcome {
             Outcome::Refused(state) => state,
@@ -666,6 +683,7 @@ impl Rusterm {
         self.note(&tab_id, &id, state, &binding);
         if let Some(notice) = self.notices.get_mut(&tab_id) {
             notice.listed = listed;
+            notice.left = left;
             notice.dismissed = dismissed;
             notice.checked = same.then(clock);
         }
@@ -728,6 +746,8 @@ fn clock() -> String {
 /// The buttons of the bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Button {
+    /// "Go to that tab".
+    Go,
     Copy,
     Check,
     Resume,
@@ -738,6 +758,16 @@ pub(crate) enum Button {
 /// width: a long command would push the buttons out of the window. So what is in
 /// the box is laid out here.
 pub(crate) fn bar(notice: &Notice, off: Option<&str>, on: &dyn Fn(Button) -> Action) -> V {
+    bar_naming(notice, off, None, on)
+}
+
+/// [`bar`], with the tab that has the conversation, when one does.
+fn bar_naming(
+    notice: &Notice,
+    off: Option<&str>,
+    other: Option<&Says>,
+    on: &dyn Fn(Button) -> Action,
+) -> V {
     let theme = crate::dialog::theme();
     let colors = &theme.colors;
     let (severity, symbol, ink, action) = if matches!(notice.state, State::Unknown { .. }) {
@@ -753,6 +783,9 @@ pub(crate) fn bar(notice: &Notice, off: Option<&str>, on: &dyn Fn(Button) -> Act
         )
     };
     let mut buttons = Vec::new();
+    if other.is_some() {
+        buttons.push(crate::two_tabs::go_button(action, on(Button::Go)));
+    }
     if notice.command.is_some() {
         let press = Some(on(Button::Copy));
         buttons.push(button("resume-copy", "Copy command", action, press));
@@ -778,24 +811,51 @@ pub(crate) fn bar(notice: &Notice, off: Option<&str>, on: &dyn Fn(Button) -> Act
         )
         .on_press(on(Button::Dismiss)),
     );
-    let text = notice.text(off);
+    let (title, text) = match other {
+        Some(says) => {
+            let checked = notice.checked.as_deref();
+            let checked = checked.map(|time| format!(" Last checked at {time}."));
+            (
+                says.title,
+                format!("{}{}", says.text, checked.unwrap_or_default()),
+            )
+        }
+        None => (notice.title(), notice.text(off)),
+    };
+    let words = View::new(
+        Node::new(Role::Status, text.as_str())
+            .text_spans(spans(&text, notice.command.as_deref()))
+            .styled(type_style(14., ink, UI_FONT_FAMILY)),
+    );
+    frame(
+        "resume-notice",
+        &text,
+        (severity, symbol, ink),
+        [medium(title, 14., ink), words],
+        buttons,
+    )
+}
+
+/// The box of a notice above a terminal: the sign, the title over the text, and
+/// the buttons, which go below the text in a very narrow window.
+pub(crate) fn frame(
+    id: &str,
+    summary: &str,
+    (severity, symbol, ink): (BannerSeverity, MaterialSymbol, Color),
+    lines: [V; 2],
+    buttons: Vec<V>,
+) -> V {
+    let title = lines[0].node().name().to_owned();
     let copy = View::new(
         Node::new(Role::Group, "").styled(Style::column().width(Length::Px(200.)).grow(1.).gap(2.)),
     )
-    .children([
-        medium(notice.title(), 14., ink),
-        View::new(
-            Node::new(Role::Status, text.as_str())
-                .text_spans(spans(&text, notice.command.as_deref()))
-                .styled(type_style(14., ink, UI_FONT_FAMILY)),
-        ),
-    ]);
-    BannerView::new("resume-notice", &text)
-        .title(notice.title())
+    .children(lines);
+    BannerView::new(id, summary)
+        .title(&title)
         .severity(severity)
-        .build(theme)
+        .build(crate::dialog::theme())
         .children([
-            crate::view::symbol("resume-notice-icon", symbol, ink),
+            crate::view::symbol(&format!("{id}-icon"), symbol, ink),
             // In a very narrow window the buttons go below the text.
             View::new(
                 Node::new(Role::Group, "")
@@ -835,7 +895,7 @@ fn spans(text: &str, command: Option<&str>) -> Vec<TextSpan> {
 }
 
 /// A text button. Without `press` it is off.
-fn button(id: &str, label: &str, color: Color, press: Option<Action>) -> V {
+pub(crate) fn button(id: &str, label: &str, color: Color, press: Option<Action>) -> V {
     let ink = if press.is_some() {
         color
     } else {
@@ -872,11 +932,16 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
     } else {
         reason(Prompt::Busy)
     };
+    let other = crate::two_tabs::says(app, &session.tab_id);
     let on = |button: Button| {
+        if let (Button::Go, Some(says)) = (button, &other) {
+            return crate::two_tabs::go(state, ui, says.go.clone());
+        }
         let (sessions, tab_id) = (Rc::clone(sessions), session.tab_id.clone());
         let live = session.live;
         action(move || {
             match button {
+                Button::Go => {}
                 Button::Copy => state.1.update(|h| {
                     h.copy_command(&tab_id, &sessions);
                 }),
@@ -895,7 +960,7 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
             sessions.focus(live);
         })
     };
-    Some(banner_inset(bar(notice, off, &on)))
+    Some(banner_inset(bar_naming(notice, off, other.as_ref(), &on)))
 }
 
 /// Where the answers of the presses come from.

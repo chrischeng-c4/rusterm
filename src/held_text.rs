@@ -227,7 +227,8 @@ impl Rusterm {
         if live.exit().is_some() || live.claude_session().is_some() {
             return TextFor::Goes;
         }
-        let notice = self.notice(tab_id);
+        // The notice of a conversation that the tab gave up changes nothing here.
+        let notice = self.notice(tab_id).filter(|notice| !notice.left);
         let typed = live.transport().user_input_seq();
         // Once the user has dismissed the notice or typed something, it is a
         // plain shell. A report of an earlier Claude does not make it one.

@@ -1276,6 +1276,10 @@ pub struct Rusterm {
     pub(crate) refusals: held_text::Refusals,
     /// Why a tab did not resume its conversation, by tab id. For this run.
     pub(crate) notices: std::collections::HashMap<String, resume_notice::Notice>,
+    /// The notices of a conversation in two tabs that the X has closed, by the
+    /// id of the tab. Reading the view drops those that have changed.
+    pub(crate) two_tabs_hidden:
+        std::cell::RefCell<std::collections::HashMap<String, two_tabs::Hidden>>,
     /// The conversations that a tab resumes just now.
     pub(crate) typed: resume_notice::Typed,
     pub(crate) notice_tx: Option<resume_notice::Answers>,
@@ -1412,6 +1416,7 @@ impl Rusterm {
             awaited: Default::default(),
             refusals: Default::default(),
             notices: Default::default(),
+            two_tabs_hidden: Default::default(),
             typed: Default::default(),
             notice_tx: None,
             looks: Default::default(),

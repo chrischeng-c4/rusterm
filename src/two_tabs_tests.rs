@@ -405,3 +405,103 @@ fn the_bar_has_two_lines_of_text_at_the_usual_width_and_wraps_in_a_narrow_one() 
     let very = height(&says, 360.);
     assert!(narrow > usual && very > narrow, "{usual} {narrow} {very}");
 }
+
+// ----- pictures -------------------------------------------------------------
+
+/// Draws `runtime` with the fonts of Rusterm and writes it as a bitmap with
+/// twice the pixels. No window is opened.
+fn save(runtime: &mut Runtime<WeaveApp>, size: (f32, f32), name: &str) {
+    let folder = std::env::var_os("RUSTERM_TEST_PICTURES").expect("a folder");
+    let instance = wgpu::Instance::default();
+    let adapter =
+        pollster::block_on(surface_wgpu::Renderer::request(&instance, None)).expect("GPU");
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut gpu = pollster::block_on(surface_wgpu::Renderer::new(&adapter, format)).unwrap();
+    for font in crate::fonts() {
+        gpu.text.add_font(font);
+    }
+    let mut list = None;
+    for _ in 0..8 {
+        let frame = runtime.render_extended(size.0, size.1, &mut gpu.text);
+        list = Some(frame.expect("a frame"));
+    }
+    let size = (size.0 as u32 * 2, size.1 as u32 * 2);
+    let shot = gpu
+        .capture_extended(&list.unwrap(), size.0, size.1, 2.)
+        .expect("a picture");
+    let mut file = b"BM".to_vec();
+    let length = 54 + shot.rgba.len() as u32;
+    for word in [length, 0, 54, 40, shot.width, shot.height] {
+        file.extend(word.to_le_bytes());
+    }
+    file.extend([1, 0, 32, 0]);
+    file.extend([0; 24]);
+    for row in shot.rgba.chunks(shot.width as usize * 4).rev() {
+        for pixel in row.chunks(4) {
+            file.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+    }
+    let path = std::path::PathBuf::from(folder).join(format!("{name}.bmp"));
+    std::fs::write(path, file).unwrap();
+}
+
+/// The states of the approved artboards, one bar under the other.
+fn states() -> Vec<Says> {
+    let of = |app: &Rusterm, id: &str| says(app, id).expect("a notice");
+    let mut app = rusterm(vec![runs("a", "shell", "x"), runs("b", "api-gateway", "x")]);
+    let mut all = vec![of(&app, "a")];
+    let notes = runs("b", "meeting-notes", "x");
+    app.workspaces[0].sessions.pop();
+    app.workspaces
+        .push(Workspace::new("docs-site", vec![notes]));
+    all.push(of(&app, "a"));
+    let notes = app.workspaces.pop().unwrap();
+    let acme = app.add_profile("Acme").unwrap();
+    app.profiles[acme].workspaces.push(notes);
+    all.push(of(&app, "a"));
+    let mut three = two();
+    three.workspaces[0].sessions.push(runs("c", "three", "x"));
+    three.workspaces[0].sessions.push(runs("d", "four", "x"));
+    all.push(of(&three, "c"));
+    let mut long = rusterm(vec![runs("a", "shell", "x")]);
+    let worker = runs("b", "checkout-platform-payments-worker", "x");
+    long.workspaces
+        .push(Workspace::new("client: acme", vec![worker]));
+    all.push(of(&long, "a"));
+    all
+}
+
+#[test]
+#[ignore = "draws on a GPU and writes pictures"]
+fn the_notices_in_pictures() {
+    // A window has one notice, so each is drawn alone.
+    for (at, says) in states().into_iter().enumerate() {
+        for width in [1000., 620.] {
+            let says = says.clone();
+            let app = WeaveApp::new(
+                || {},
+                move |_| {
+                    let says = says.clone();
+                    move || pane(width, bar(&says, action(|| {}), action(|| {})))
+                },
+            );
+            let mut runtime = Runtime::new(app).expect("a window");
+            runtime.set_viewport(width, 110.).expect("a view");
+            save(&mut runtime, (width, 110.), &format!("state-{at}-{width}"));
+        }
+    }
+    let home = Home::new();
+    let (mut window, state, _sessions) = window(&home);
+    both_run_it(state);
+    redraw(&mut window);
+    save(window.runtime_mut(), (1280., 800.), "window");
+    // The shell that was left behind, which has no conversation of its own.
+    state.1.update(|h| {
+        let binding = h.profile.binding();
+        h.workspaces[0].sessions[0].claude_session_id = None;
+        h.workspaces[0].sessions[0].program = Program::Shell;
+        h.note_left("a", "x", &binding);
+    });
+    redraw(&mut window);
+    save(window.runtime_mut(), (1280., 800.), "left");
+}

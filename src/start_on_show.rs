@@ -207,7 +207,9 @@ impl Rusterm {
             .iter()
             .map(|&loser| !self.is_surely_held(loser, &losers))
             .collect();
+        let mut gave_up = Vec::new();
         for (place, unsure) in losers.into_iter().zip(unsure) {
+            let binding = self.profiles[place.0].profile.binding();
             let tab = self.tab_mut(place);
             if tab.live.is_none() {
                 // Another one that it waits for is still its own to resume.
@@ -217,11 +219,19 @@ impl Rusterm {
                 if unsure {
                     resume_once::wait_for_its_own(tab, other);
                 } else {
+                    if let Some(id) = own {
+                        let mut binding = binding;
+                        binding.auth_source = tab.auth_source;
+                        gave_up.push((tab.tab_id.clone(), id, binding));
+                    }
                     resume_once::leave_the_conversation(tab);
                     tab.waiting_claude_session_id = other;
                 }
                 tab.tidy_waiting();
             }
+        }
+        for (tab_id, id, binding) in gave_up {
+            self.note_left(&tab_id, &id, &binding);
         }
         for (place, id) in self.waiting_for_another() {
             self.tab_mut(place).stop_waiting_for(&id);
@@ -625,7 +635,8 @@ impl Rusterm {
         };
         let tab = self.tab_at(place);
         let ready = tab.reported && tab.program == Program::Claude;
-        if !tab.pinned || tab.exit.is_some() || ready || self.notice(tab_id).is_some() {
+        let noticed = self.notice(tab_id).is_some_and(|notice| !notice.left);
+        if !tab.pinned || tab.exit.is_some() || ready || noticed {
             return false;
         }
         let failed = |id| matches!(sessions.tab(id), Some(Tab::Failed(_)) | None);
