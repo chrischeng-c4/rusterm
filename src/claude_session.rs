@@ -439,6 +439,11 @@ impl Folder {
         self.files.is_empty()
     }
 
+    /// The processes that have a session file here.
+    pub(crate) fn pids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.files.keys().copied()
+    }
+
     /// Whether the folder is there and cannot be listed.
     pub(crate) fn is_unreadable(&self) -> bool {
         self.unreadable
@@ -703,7 +708,7 @@ fn read_up_to(file: &mut File, limit: u64) -> std::io::Result<Vec<u8>> {
 }
 
 /// Where the end of a transcript says its conversation is.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Tail {
     Here,
     Moved(String),
@@ -774,8 +779,8 @@ pub(crate) struct Transcripts {
     tails: HashMap<(PathBuf, bool), (Version, Tail)>,
     /// The project folders, listed once in a pass.
     projects: HashMap<PathBuf, Vec<PathBuf>>,
-    /// What this pass read, as it was then.
-    read: Vec<(PathBuf, Version)>,
+    /// Which of `tails` this pass read, and as the file was then.
+    read: Vec<((PathBuf, bool), Version)>,
 }
 
 impl Transcripts {
@@ -784,9 +789,29 @@ impl Transcripts {
         self.read.clear();
     }
 
-    /// Whether what the last pass read is as it was.
-    pub(crate) fn unchanged(&self) -> bool {
-        self.read.iter().all(|(path, was)| version(path) == *was)
+    /// Whether what the last pass read still says the same. A file that only
+    /// grew, as one of an agent at work does all the time, is read again and
+    /// compared by what its end says.
+    pub(crate) fn unchanged(&mut self) -> bool {
+        let tails = &mut self.tails;
+        self.read.iter_mut().all(|(key, was)| {
+            let now = version(&key.0);
+            if now == *was {
+                return true;
+            }
+            let said = tails.get_mut(key);
+            let same = said.is_some_and(|(at, tail)| {
+                let same = read_tail(&key.0, key.1).is_ok_and(|read| read == *tail);
+                if same {
+                    *at = now;
+                }
+                same
+            });
+            if same {
+                *was = now;
+            }
+            same
+        })
     }
 
     /// The transcript of this session, in whichever project it is.
@@ -813,8 +838,8 @@ impl Transcripts {
 
     fn tail(&mut self, path: &Path, past_turns: bool) -> Option<Tail> {
         let now = version(path);
-        self.read.push((path.to_owned(), now));
         let key = (path.to_owned(), past_turns);
+        self.read.push((key.clone(), now));
         if let Some((was, tail)) = self.tails.get(&key) {
             if *was == now {
                 return Some(tail.clone());
@@ -1188,9 +1213,14 @@ fn descendants_bfs(root_pid: u32, edges: &[(u32, u32)]) -> Vec<u32> {
     Children::of(edges).under(root_pid)
 }
 
-/// The `(pid, ppid)` pairs of the living processes of this user, from one call.
-/// `None` when they have to be asked one by one.
+/// [`listed_table`] as `(pid, ppid)` pairs.
 fn process_table() -> Option<Vec<(u32, u32)>> {
+    listed_table().map(pairs_of)
+}
+
+/// The living processes of this user, from one call. `None` when they have to
+/// be asked one by one.
+fn listed_table() -> Option<Vec<Listed>> {
     // SAFETY: these only say who this process is.
     let (ppid, uid) = unsafe { (libc::getppid(), libc::geteuid()) };
     let asker = Asker {
@@ -1230,7 +1260,7 @@ fn process_table() -> Option<Vec<(u32, u32)>> {
             )
         };
         if read == 0 {
-            return pairs(answer.get(..size)?, &asker, |pid| {
+            return listed(answer.get(..size)?, &asker, |pid| {
                 process_start(pid).is_some()
             });
         }
@@ -1251,6 +1281,8 @@ struct Asker {
 /// The size of a `struct kinfo_proc` of macOS, which `libc` does not have, and
 /// where its fields are that matter here (`sys/sysctl.h`, 64 bit).
 const KINFO: usize = 648;
+/// The start of the process, a `struct timeval`.
+const KINFO_START: usize = 0;
 const KINFO_FLAGS: usize = 32;
 const KINFO_STATE: usize = 36;
 const KINFO_PID: usize = 40;
@@ -1259,13 +1291,13 @@ const KINFO_PPID: usize = 560;
 /// `P_WEXIT` of `sys/proc.h`: the process has begun to exit.
 const EXITS: u32 = 0x2000;
 
-/// The pairs in the answer of the kernel, without what single questions do not
+/// The processes in the answer of the kernel, without what single questions do not
 /// give: processes of other users, unless root asks, and those that ended.
 /// One that has begun to exit is there for a while longer, and at some point it
 /// answers no question any more: `answers` is asked about these.
 /// `None` when the answer has not the expected form, or the asker is not in it
 /// as expected: then the places of the fields may be others.
-fn pairs(answer: &[u8], asker: &Asker, answers: impl Fn(u32) -> bool) -> Option<Vec<(u32, u32)>> {
+fn listed(answer: &[u8], asker: &Asker, answers: impl Fn(u32) -> bool) -> Option<Vec<Listed>> {
     let (processes, rest) = answer.as_chunks::<KINFO>();
     if processes.is_empty() || !rest.is_empty() {
         return None;
@@ -1278,6 +1310,10 @@ fn pairs(answer: &[u8], asker: &Asker, answers: impl Fn(u32) -> bool) -> Option<
             Some(u32::from_ne_bytes(bytes))
         };
         let (pid, ppid, uid) = (number(KINFO_PID)?, number(KINFO_PPID)?, number(KINFO_UID)?);
+        let seconds = one.get(KINFO_START..KINFO_START + 8)?.try_into().ok()?;
+        let started_us = u64::from_ne_bytes(seconds)
+            .saturating_mul(1_000_000)
+            .saturating_add(u64::from(number(KINFO_START + 8)?));
         if pid == asker.pid {
             asks = ppid == asker.ppid && uid == asker.uid;
         }
@@ -1285,10 +1321,24 @@ fn pairs(answer: &[u8], asker: &Asker, answers: impl Fn(u32) -> bool) -> Option<
         let exits = number(KINFO_FLAGS)? & EXITS != 0;
         let ours = uid == asker.uid || asker.uid == 0;
         if pid > 0 && !ended && ours && (!exits || answers(pid)) {
-            found.push((pid, ppid));
+            found.push(Listed {
+                pid,
+                ppid,
+                started_us,
+            });
         }
     }
     asks.then_some(found)
+}
+
+/// [`listed`] as `(pid, ppid)` pairs.
+#[cfg(test)]
+fn pairs(answer: &[u8], asker: &Asker, answers: impl Fn(u32) -> bool) -> Option<Vec<(u32, u32)>> {
+    listed(answer, asker, answers).map(pairs_of)
+}
+
+fn pairs_of(listed: Vec<Listed>) -> Vec<(u32, u32)> {
+    listed.iter().map(|one| (one.pid, one.ppid)).collect()
 }
 
 /// A process of the table, with its start.
@@ -1302,7 +1352,7 @@ pub(crate) struct Listed {
 
 /// [`list_pid_ppid`] with the start of each process.
 pub(crate) fn list_processes() -> Vec<Listed> {
-    Vec::new()
+    listed_table().unwrap_or_else(listed_one_by_one)
 }
 
 /// Lists `(pid, ppid)` for the living processes of this user.
@@ -1316,8 +1366,13 @@ fn list_from(table: Option<Vec<(u32, u32)>>) -> Vec<(u32, u32)> {
     table.unwrap_or_else(one_by_one)
 }
 
-/// The process table with one question for each process (`libproc`).
+/// [`listed_one_by_one`] as `(pid, ppid)` pairs.
 fn one_by_one() -> Vec<(u32, u32)> {
+    pairs_of(listed_one_by_one())
+}
+
+/// The process table with one question for each process (`libproc`).
+fn listed_one_by_one() -> Vec<Listed> {
     // SAFETY: Standard macOS libproc `proc_listpids` + `proc_pidinfo` calls.
     unsafe {
         let bytes = libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0);
@@ -1351,7 +1406,14 @@ fn one_by_one() -> Vec<(u32, u32)> {
                 bsd_sz,
             ) == bsd_sz
             {
-                out.push((pid as u32, bsd.pbi_ppid));
+                out.push(Listed {
+                    pid: pid as u32,
+                    ppid: bsd.pbi_ppid,
+                    started_us: bsd
+                        .pbi_start_tvsec
+                        .saturating_mul(1_000_000)
+                        .saturating_add(bsd.pbi_start_tvusec),
+                });
             }
         }
         out

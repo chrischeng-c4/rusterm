@@ -120,6 +120,22 @@ impl Tracker {
         Self::default()
     }
 
+    /// The processes that the next [`Self::update`] with these can show: the
+    /// trees of the shells, of what left them, and what those started.
+    pub(crate) fn wanted(&self, tree: &ProcTree<'_>, roots: &[TabRoot]) -> HashSet<u32> {
+        let mut wanted = HashSet::new();
+        for root in roots {
+            wanted.extend(tree.descendants(root.pid));
+            for &(pid, started) in self.seen.get(&root.tab_id).into_iter().flatten() {
+                let alive = tree.get(pid).is_some_and(|s| s.started_us == started);
+                if alive && !wanted.contains(&pid) {
+                    wanted.extend(tree.descendants(pid));
+                }
+            }
+        }
+        wanted
+    }
+
     /// One refresh: the rows of every tab in `input.roots`.
     pub(crate) fn update(&mut self, input: Input<'_>, probe: &mut dyn Probe) -> Vec<TabProcesses> {
         let tree = ProcTree::new(input.procs);

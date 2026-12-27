@@ -651,8 +651,6 @@ fn mach_timebase_ratio() -> (u64, u64) {
     }
 }
 
-const PROC_ALL_PIDS: u32 = 1;
-
 /// How often this thread asked a process for its CPU time and memory.
 #[cfg(test)]
 pub(crate) mod counted {
@@ -661,74 +659,51 @@ pub(crate) mod counted {
     }
 }
 
-fn list_proc_samples(numer: u64, denom: u64) -> Vec<ProcSample> {
-    // SAFETY: Standard macOS libproc `proc_listpids` + `proc_pidinfo` calls.
-    unsafe {
-        let bytes = libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0);
-        if bytes <= 0 {
-            return Vec::new();
-        }
-        let capacity = (bytes as usize / size_of::<libc::pid_t>()) + 64;
-        let mut pids = vec![0 as libc::pid_t; capacity];
-        let written = libc::proc_listpids(
-            PROC_ALL_PIDS,
-            0,
-            pids.as_mut_ptr().cast(),
-            (pids.len() * size_of::<libc::pid_t>()) as c_int,
-        );
-        if written <= 0 {
-            return Vec::new();
-        }
-        let count = written as usize / size_of::<libc::pid_t>();
-        let mut out = Vec::with_capacity(count);
-        for &pid in &pids[..count] {
-            if pid <= 0 {
-                continue;
-            }
-            let mut bsd: libc::proc_bsdinfo = zeroed();
-            let bsd_sz = size_of::<libc::proc_bsdinfo>() as c_int;
-            if libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                (&raw mut bsd).cast(),
-                bsd_sz,
-            ) != bsd_sz
-            {
-                continue;
-            }
-            #[cfg(test)]
-            counted::TASKS.set(counted::TASKS.get() + 1);
+/// Every process of this user, from the one call that `claude_scan` makes too,
+/// without numbers yet: see [`measure`].
+fn list_proc_samples() -> Vec<ProcSample> {
+    crate::claude_session::list_processes()
+        .iter()
+        .map(|one| ProcSample {
+            pid: one.pid,
+            ppid: one.ppid,
+            rss_bytes: 0,
+            cpu_time_ns: 0,
+            started_us: one.started_us,
+        })
+        .collect()
+}
+
+/// Asks the processes in `wanted` for their CPU time and memory, and returns
+/// those times. One that does not answer keeps 0.
+fn measure(
+    procs: &mut [ProcSample],
+    wanted: &HashSet<u32>,
+    (numer, denom): (u64, u64),
+) -> HashMap<u32, u64> {
+    let mut times = HashMap::with_capacity(wanted.len());
+    for sample in procs.iter_mut().filter(|s| wanted.contains(&s.pid)) {
+        let Ok(pid) = c_int::try_from(sample.pid) else {
+            continue;
+        };
+        #[cfg(test)]
+        counted::TASKS.set(counted::TASKS.get() + 1);
+        // SAFETY: an all-zero `proc_taskinfo` is valid, and its size is passed.
+        unsafe {
             let mut task: libc::proc_taskinfo = zeroed();
-            let task_sz = size_of::<libc::proc_taskinfo>() as c_int;
-            let (rss_bytes, cpu_time_ns) = if libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTASKINFO,
-                0,
-                (&raw mut task).cast(),
-                task_sz,
-            ) == task_sz
-            {
-                let raw_ticks = task.pti_total_user.saturating_add(task.pti_total_system);
-                let ns = (u128::from(raw_ticks) * u128::from(numer) / u128::from(denom)) as u64;
-                (task.pti_resident_size, ns)
-            } else {
-                (0, 0)
-            };
-            let started_us = bsd
-                .pbi_start_tvsec
-                .saturating_mul(1_000_000)
-                .saturating_add(bsd.pbi_start_tvusec);
-            out.push(ProcSample {
-                pid: pid as u32,
-                ppid: bsd.pbi_ppid,
-                rss_bytes,
-                cpu_time_ns,
-                started_us,
-            });
+            let size = size_of::<libc::proc_taskinfo>() as c_int;
+            let read =
+                libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, (&raw mut task).cast(), size);
+            if read == size {
+                let ticks = task.pti_total_user.saturating_add(task.pti_total_system);
+                sample.cpu_time_ns =
+                    (u128::from(ticks) * u128::from(numer) / u128::from(denom)) as u64;
+                sample.rss_bytes = task.pti_resident_size;
+            }
         }
-        out
+        times.insert(sample.pid, sample.cpu_time_ns);
     }
+    times
 }
 
 pub(crate) struct SamplerState {
@@ -815,7 +790,14 @@ impl SamplerState {
             self.tabs.clear();
             Vec::new()
         } else {
-            let procs = list_proc_samples(self.timebase.0, self.timebase.1);
+            let mut procs = list_proc_samples();
+            // Only those of the tabs are asked for their numbers.
+            let tree = ProcTree::new(&procs);
+            let mut wanted = self.tracker.wanted(&tree, &process.roots);
+            for &(_, root) in roots {
+                wanted.extend(tree.descendants(root));
+            }
+            let times = measure(&mut procs, &wanted, self.timebase);
             self.tabs = self.tracker.update(
                 processes::Input {
                     roots: &process.roots,
@@ -828,11 +810,7 @@ impl SamplerState {
                 &mut MacProbe,
             );
             let agg = aggregate_session_trees(roots, &procs, &self.prev_proc_cpu, elapsed_ns);
-            self.prev_proc_cpu.clear();
-            self.prev_proc_cpu.reserve(procs.len());
-            for p in &procs {
-                self.prev_proc_cpu.insert(p.pid, p.cpu_time_ns);
-            }
+            self.prev_proc_cpu = times;
             agg
         };
 

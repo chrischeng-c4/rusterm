@@ -78,7 +78,6 @@ fn cost_of_the_parts_of_a_sample() {
         .zip(&tabs.0)
         .map(|(id, child)| (id, child.id()))
         .collect();
-    let (numer, denom) = mach_timebase_ratio();
     let iokit = CachedIoKit::open();
     let mut state = SamplerState::new();
     let request = ProcessRequest::default();
@@ -99,9 +98,9 @@ fn cost_of_the_parts_of_a_sample() {
             }),
         ),
         (
-            "processes: list and ask each",
+            "processes: the table",
             thread_cost::one(30, || {
-                list_proc_samples(numer, denom);
+                list_proc_samples();
             }),
         ),
         (
