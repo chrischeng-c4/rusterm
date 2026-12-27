@@ -1701,6 +1701,57 @@ mod tests {
             fs::remove_dir_all(&dir).unwrap();
         }
 
+        /// The ids of the one saved tab after a stop that saw `running` in it.
+        fn stopped_with(name: &str, mut tab: Value, running: &str) -> Value {
+            let dir = scratch(name);
+            claude(&dir, 101, running);
+            tab["folder"] = "/p".into();
+            let file = write(&dir, json!([tab]));
+            let status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            assert_eq!(
+                save_ids(&status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            let tab = tabs(&file)[0].clone();
+            fs::remove_dir_all(&dir).unwrap();
+            json!([
+                tab["claude_session_id"],
+                tab["waiting_claude_session_id"],
+                tab["further_waiting_session_ids"]
+            ])
+        }
+
+        /// A stop writes what runs into the tab, and keeps what the tab had and
+        /// did not resume (#289).
+        #[test]
+        fn a_stop_loses_no_conversation_of_a_tab_with_two() {
+            let two = |more: Value| {
+                let mut tab = json!({ "claude_session_id": "a",
+                                      "waiting_claude_session_id": "w" });
+                for (key, value) in more.as_object().unwrap() {
+                    tab[key] = value.clone();
+                }
+                tab
+            };
+            // The one that waits runs: the two change places.
+            for more in [json!({ "resume_pending": true }), json!({})] {
+                let got = stopped_with("save-swap", two(more), "w");
+                assert_eq!(got, json!(["w", "a", null]));
+            }
+            // A third one runs, and the own one was not resumed.
+            for more in [
+                json!({ "resume_pending": true }),
+                json!({ "own_waits": true }),
+            ] {
+                let got = stopped_with("save-third", two(more), "c");
+                assert_eq!(got, json!(["c", "w", ["a"]]));
+            }
+            // A further one runs: it is taken up.
+            let tab = two(json!({ "further_waiting_session_ids": ["f"] }));
+            let got = stopped_with("save-further", tab, "f");
+            assert_eq!(got, json!(["f", "w", ["a"]]));
+        }
+
         #[test]
         fn two_tabs_that_keep_one_id_without_proof_are_not_silent() {
             let dir = scratch("save-both");

@@ -97,6 +97,22 @@ fn only_what_the_user_or_claude_said_counts() {
             text("<local-command-caveat>x</local-command-caveat>"),
         ),
         entry("user", 30, text("[Request interrupted by user]")),
+        entry("user", 30, text("<task-notification>x</task-notification>")),
+        entry("user", 30, text("<system-reminder>x</system-reminder>")),
+        entry("user", 30, text("<cross-session-message from=\"x\">y")),
+        entry(
+            "user",
+            30,
+            text("Another Claude session sent a message:\nx"),
+        ),
+        entry(
+            "user",
+            30,
+            text("[SYSTEM NOTIFICATION - NOT USER INPUT]\nx"),
+        ),
+        entry("user", 30, text("<teammate-message teammate_id=\"a\">x")),
+        entry("user", 30, text("<bash-stdout>x</bash-stdout>")),
+        entry("user", 30, text("<bash-stderr>x</bash-stderr>")),
         entry("user", 30, json!({"message": {"content": result}})),
         entry("assistant", 30, json!({ "message": synthetic })),
         entry(

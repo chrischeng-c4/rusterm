@@ -319,3 +319,42 @@ fn the_waiting_one_that_is_shown_is_not_displaced_by_a_further_one() {
     assert_eq!(ids(tab), both(None, Some("c")));
     assert_eq!(tab.further_waiting_session_ids, ["b"]);
 }
+
+/// The own one of two that were not resumed outlives restarts of the window,
+/// also when no look and no start has said so to this window.
+#[test]
+fn the_own_one_stays_when_a_report_comes_before_the_process_after_a_restart() {
+    let home = Home::new();
+    home.said("c");
+    let mut saved = tab(Some("a"), Some("x"));
+    saved.resume_pending = true;
+    let file = |shown: &Rusterm| from_file(saved_tab(shown));
+    let mut shown = file(&rusterm(vec![saved]));
+    shown.workspaces[0].sessions[0].live = Some(1);
+    let report = crate::terminal::ProgramStatus {
+        state: crate::terminal::State::Working,
+        app: Some("claude-code".to_owned()),
+        kind: None,
+        title: None,
+        message: None,
+        progress: None,
+        subtasks: 0,
+    };
+    shown.session_changed(1, None, Some(&report), None, false);
+    // And the window starts again before the process is seen.
+    let shown = after(file(&shown), false, info("c", None));
+    assert_eq!(held(&shown), (json!("c"), json!("x"), json!(["a"])));
+}
+
+/// A further one never takes a conversation from the tab that waits for it
+/// before all else.
+#[test]
+fn a_further_one_does_not_take_the_only_one_of_another_tab() {
+    let home = Home::new();
+    home.unknown("x");
+    home.unknown("f");
+    let shown = launched(vec![waiting(&["f"]), tab(None, Some("f"))]);
+    let other = &shown.workspaces[0].sessions[1];
+    assert_eq!(ids(other), both(None, Some("f")));
+    assert!(first(&shown).further_waiting_session_ids.is_empty());
+}

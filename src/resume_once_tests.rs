@@ -281,3 +281,25 @@ fn a_holder_whose_shell_has_ended_does_not_take_it_either() {
     shown.sort_out_saved_tabs(&sessions);
     assert_eq!(ids_of(&shown)[1], (None, Some("x")));
 }
+
+/// A reopened tab waits, as a saved one does at a start, when the open tab may
+/// let the conversation go (#125).
+#[test]
+fn a_reopened_tab_waits_for_what_a_shell_without_claude_holds() {
+    let mut shown = rusterm(vec![shell_with("a", "x")]);
+    shown.closed_tabs.push(ClosedTab {
+        workspace_name: "home".to_owned(),
+        workspace_folder: None,
+        tab_index: 1,
+        session: tab("closed", "x"),
+        closed_at: Instant::now(),
+    });
+    let (_harness, state, sessions) = open(shown);
+    reopen_closed_tab_now(state, &Some(sessions)).unwrap();
+    let back = state.0.with(|h| {
+        let tab = &h.workspaces[0].sessions[1];
+        let claude = tab.claude_session_id.clone();
+        (claude, tab.waiting_claude_session_id.clone())
+    });
+    assert_eq!(back, (None, Some("x".to_owned())));
+}
