@@ -1940,6 +1940,52 @@ mod tests {
     use super::*;
     use crate::home::Alone;
 
+    /// (#422) A tab that opens gets the hook of `agy` written again and offered,
+    /// and is kept unmarked when the settings of Claude turn hooks off.
+    #[test]
+    fn a_new_tab_gets_the_start_hook_and_respects_the_settings() {
+        let root = std::env::temp_dir().join(format!("rt-setup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("Library/Application Support/rusterm");
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let settings = home.join(".claude/settings.json");
+        let apply = |on| {
+            let setup = ClaudeSetup {
+                data: data.clone(),
+                folders: Some(crate::context_usage::Folders {
+                    data: data.clone(),
+                    home: home.clone(),
+                }),
+                on,
+                since: SystemTime::now(),
+            };
+            let mut options = crate::terminal::SpawnOptions::new("/bin/sh", "/");
+            setup.apply(&mut options, "tab", &crate::profiles::Binding::default());
+            options
+        };
+        let has = |options: &crate::terminal::SpawnOptions, name: &str| {
+            options.env.iter().any(|(k, _)| k == name)
+        };
+        let hook = data.join("agent-start/agy/.agents/hooks.json");
+
+        let on = apply(true);
+        assert!(has(&on, crate::start_hook::ARGS) && hook.is_file());
+        assert!(data.join("claude-plugin/hooks/hooks.json").is_file());
+        assert!(!has(&on, crate::start_hook::MARK), "rustermd marks it");
+
+        std::fs::write(&hook, "changed by an agent").unwrap();
+        std::fs::write(&settings, r#"{"disableAllHooks":true}"#).unwrap();
+        let blocked = apply(true);
+        assert_ne!(std::fs::read_to_string(&hook).unwrap(), "changed by an agent");
+        assert!(has(&blocked, crate::start_hook::MARK));
+
+        let off = apply(false);
+        assert!(!has(&off, crate::start_hook::ARGS));
+        assert!(off.env_remove.iter().any(|k| k == crate::start_hook::ARGS));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn parse_picked_path_strips_newlines_and_trailing_slashes() {
         assert_eq!(
