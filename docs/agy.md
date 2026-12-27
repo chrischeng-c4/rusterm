@@ -15,9 +15,11 @@ plain terminal there.
 |---|---|---|
 | 1. Resume | An `agy` tab comes back to its conversation after a restart or a closed tab | yes |
 | 2. New work | `rusterm wt new --agent agy` | no (command line) |
-| 3. State and messages | The state of the tab is reliable, Auto-Ask and messages work | to be decided |
+| 3. State and messages | The state of the tab is reliable and messages work | to be decided |
 | 4. Inspector | Model and context of the conversation | yes |
 | 5. Skills | The skills of Rusterm are there in an `agy` tab | no |
+
+Auto-Ask is not in this: see [#414](https://github.com/chrischeng-c4/rusterm/issues/414).
 
 Messages of the Ember bridge to `agy` stay in [ember-bridge.md](ember-bridge.md)
 ([#106](https://github.com/chrischeng-c4/rusterm/issues/106)).
