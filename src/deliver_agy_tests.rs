@@ -150,8 +150,8 @@ impl Tab for AgyTab {
 
     fn to_bottom(&mut self) {}
 
-    fn agy_in_front(&mut self) -> bool {
-        self.in_front
+    fn in_front(&mut self) -> Option<&'static super::agent::Agent> {
+        self.in_front.then_some(&super::agy::AGY)
     }
 }
 
@@ -405,7 +405,7 @@ fn nothing_is_typed_before_agy_has_reported() {
         let mut tab = AgyTab::new(FakeAgy::default());
         tab.screen = Some(format!("\x1b[?2004h{report}Do you trust this folder?"));
         tab.in_front = true;
-        held_back(&mut tab, Why::NotReported);
+        held_back(&mut tab, Why::NotReported(crate::Program::Agy));
     }
 }
 

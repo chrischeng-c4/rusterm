@@ -1264,6 +1264,10 @@ pub(crate) mod agy;
 mod agy_tests;
 
 #[cfg(test)]
+#[path = "deliver_agent_tests.rs"]
+mod agent_tests;
+
+#[cfg(test)]
 #[path = "../tests/support/fake_claude.rs"]
 pub(crate) mod fake_claude;
 
