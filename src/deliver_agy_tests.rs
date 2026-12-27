@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::terminal::{program_status_from_vt, snapshot_from_vt};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 #[path = "../tests/support/fake_agy.rs"]
@@ -27,16 +28,28 @@ struct AgyTab {
     pauses: usize,
     /// The program in front of the terminal is `agy`.
     in_front: bool,
+    /// When each write was made.
+    at: Vec<Duration>,
+    start: Instant,
+    /// The answer to the write with this number is lost, and it arrives.
+    lost_write: Option<usize>,
+    /// The tab is closed before the write with this number.
+    refused_write: Option<usize>,
+    /// The tab is closed after so many writes.
+    closed_after: Option<usize>,
+    /// Each look takes long from so many writes on.
+    slow_from: Option<usize>,
 }
 
 impl AgyTab {
     fn new(agy: FakeAgy) -> Self {
+        let time = Instant::now();
         Self {
             agy,
             typed: 7,
             half: false,
             prompt: false,
-            time: Instant::now(),
+            time,
             writes: Vec::new(),
             other_after: None,
             screen: None,
@@ -44,6 +57,12 @@ impl AgyTab {
             during: None,
             pauses: 0,
             in_front: false,
+            at: Vec::new(),
+            start: time,
+            lost_write: None,
+            refused_write: None,
+            closed_after: None,
+            slow_from: None,
         }
     }
 
@@ -72,6 +91,9 @@ impl AgyTab {
 
 impl Tab for AgyTab {
     fn look(&mut self) -> io::Result<Now> {
+        if self.slow_from.is_some_and(|n| self.writes.len() >= n) {
+            self.time += Duration::from_millis(300);
+        }
         let mut screen = self.screen.clone().unwrap_or_else(|| self.agy.screen());
         if self.no_paste {
             screen.push_str("\x1b[?2004l");
@@ -86,16 +108,26 @@ impl Tab for AgyTab {
     }
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.refused_write == Some(self.writes.len() + 1) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.at.push(self.time - self.start);
         self.writes.push(bytes.to_vec());
         self.typed += 1;
         self.agy.key(bytes);
         if self.other_after == Some(self.writes.len()) {
             self.typed += 1;
         }
+        if self.lost_write == Some(self.writes.len()) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         Ok(())
     }
 
     fn pause(&mut self, pause: Duration) -> io::Result<()> {
+        if self.closed_after.is_some_and(|n| self.writes.len() >= n) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         self.time += pause;
         self.pauses += 1;
         if let Some(during) = self.during {
@@ -118,8 +150,8 @@ impl Tab for AgyTab {
 
     fn to_bottom(&mut self) {}
 
-    fn agy_in_front(&mut self) -> bool {
-        self.in_front
+    fn in_front(&mut self) -> Option<&'static super::agent::Agent> {
+        self.in_front.then_some(&super::agy::AGY)
     }
 }
 
@@ -373,7 +405,7 @@ fn nothing_is_typed_before_agy_has_reported() {
         let mut tab = AgyTab::new(FakeAgy::default());
         tab.screen = Some(format!("\x1b[?2004h{report}Do you trust this folder?"));
         tab.in_front = true;
-        held_back(&mut tab, Why::NotReported);
+        held_back(&mut tab, Why::NotReported(crate::Program::Agy));
     }
 }
 
@@ -382,4 +414,140 @@ fn after_its_report_an_agy_in_front_gets_the_message() {
     let mut tab = AgyTab::new(FakeAgy::default());
     tab.in_front = true;
     assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+}
+
+/// The paste and the Enter, each in a write of its own, in this order and with
+/// a rest before the Enter. A new line goes as a Return.
+#[test]
+fn the_bytes_and_their_order() {
+    let cases: [(&str, &[u8]); 3] = [
+        ("one\ntwo", b"\x1b[200~one\rtwo\x1b[201~"),
+        ("C:\\", b"\x1b[200~C:\\ \x1b[201~"),
+        ("a\x1bb\x03c", b"\x1b[200~abc\x1b[201~"),
+    ];
+    for (text, paste) in cases {
+        let mut tab = AgyTab::new(FakeAgy::default());
+        assert_eq!(tab.send(text), Answer::Sent(Draft::None), "{text:?}");
+        assert_eq!(tab.writes, [paste, &b"\r"[..]], "{text:?}");
+        assert!(tab.at[0] >= QUIET, "{:?}", tab.at);
+        assert!(tab.at[1] - tab.at[0] >= BEFORE_ENTER, "{:?}", tab.at);
+    }
+}
+
+/// Nothing was typed, and no later try can be better.
+#[track_caller]
+fn refused(tab: &mut AgyTab, message: &Message, why: Why) {
+    assert_eq!(try_now(tab, message), not(why));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+    assert!(tab.agy.sent.is_empty() && tab.agy.allowed == 0);
+}
+
+#[test]
+fn a_message_without_a_text_is_not_typed() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    let message = tab.message(" \n\x1b");
+    refused(&mut tab, &message, Why::NoText);
+}
+
+#[test]
+fn a_message_for_claude_is_not_for_agy() {
+    for whom in [For::Claude, For::ClaudeKeys { enter: true }] {
+        let mut tab = AgyTab::new(FakeAgy::default());
+        let message = Message {
+            whom,
+            ..tab.message("hi")
+        };
+        refused(&mut tab, &message, Why::Ended);
+    }
+}
+
+#[test]
+fn a_message_that_met_another_program_is_not_for_agy() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    let message = tab.message("hi");
+    let _ = message.met.set("codex".into());
+    refused(&mut tab, &message, Why::Ended);
+}
+
+#[test]
+fn a_sender_that_went_away_types_nothing() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    let message = tab.message("hi");
+    message.call.gone.store(true, Ordering::SeqCst);
+    refused(&mut tab, &message, Why::Gone);
+}
+
+#[test]
+fn an_agy_that_ends_while_it_is_looked_at_gets_nothing() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.during = Some(|tab, _| tab.screen = Some("$ ".into()));
+    let message = tab.message("hi");
+    refused(&mut tab, &message, Why::Ended);
+}
+
+#[test]
+fn a_box_that_changes_all_the_time_gets_nothing() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.during = Some(|tab, _| tab.typed += 1);
+    held_back(&mut tab, Why::Typing);
+}
+
+#[test]
+fn looks_that_are_too_slow_get_nothing_typed() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.slow_from = Some(0);
+    held_back(&mut tab, Why::Slow);
+}
+
+/// The text is in the box, and nothing tells that it is still the same.
+#[test]
+fn looks_that_are_too_slow_get_no_enter() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.slow_from = Some(1);
+    assert_eq!(tab.send("hi"), not(Why::NotReady));
+    assert_eq!(tab.writes.len(), 1, "{:?}", tab.writes);
+}
+
+#[test]
+fn a_box_that_cannot_be_read_behind_the_text_gets_no_enter() {
+    let no_paste: fn(&mut AgyTab, usize) = |tab, _| tab.no_paste = !tab.writes.is_empty();
+    let at_prompt: fn(&mut AgyTab, usize) = |tab, _| {
+        if !tab.writes.is_empty() {
+            tab.agy.other_footer = true;
+            tab.agy.text.clear();
+            tab.prompt = true;
+        }
+    };
+    for during in [no_paste, at_prompt] {
+        let mut tab = AgyTab::new(FakeAgy::default());
+        tab.during = Some(during);
+        assert_eq!(tab.send("hi"), not(Why::NotRead));
+        assert_eq!(tab.writes.len(), 1, "{:?}", tab.writes);
+    }
+}
+
+#[test]
+fn a_tab_that_closes_behind_the_text_gets_no_enter() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.closed_after = Some(1);
+    assert_eq!(tab.send("hi"), not(Why::EndedTyped));
+    assert_eq!(tab.writes.len(), 1, "{:?}", tab.writes);
+    // Also when the Enter is what finds it closed.
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.refused_write = Some(2);
+    assert_eq!(tab.send("hi"), not(Why::EndedTyped));
+    assert_eq!(tab.writes.len(), 1, "{:?}", tab.writes);
+}
+
+/// Nobody can say that such a message was not sent, and nothing is typed again.
+#[test]
+fn a_lost_answer_to_a_write_is_not_known() {
+    for lost in [1, 2] {
+        let mut tab = AgyTab::new(FakeAgy::default());
+        tab.lost_write = Some(lost);
+        let answer = tab.send("hi");
+        assert_eq!(answer, not(Why::Unknown), "write {lost}");
+        assert_eq!(answer.not_sent().expect("why").1, Outcome::Unknown);
+        assert_eq!(tab.writes.len(), lost, "{:?}", tab.writes);
+    }
 }
