@@ -174,6 +174,8 @@ impl StartWindow {
                 Asked::Silent(io::Error::other("the question ended with an error"))
             }
         };
+        // The record begins inside, so the turn is measured from here (#435).
+        let opening = crate::slow_record::opening();
         let mut app = (wait.then)(asked);
         if let Some(queue) = &self.host.queue {
             app.attach_queue(queue.clone());
@@ -196,6 +198,7 @@ impl StartWindow {
             }
         }
         self.before = Some(std::mem::replace(&mut self.app, app));
+        drop(opening);
     }
 }
 
