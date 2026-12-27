@@ -335,6 +335,16 @@ pub enum Program {
 }
 
 impl Program {
+    /// The program that a report names.
+    pub(crate) fn from_app(app: Option<&str>) -> Self {
+        match app {
+            Some("claude-code") => Program::Claude,
+            Some("codex" | "codex-cli" | "openai-codex") => Program::Codex,
+            Some("agy" | "agy-cli" | "antigravity" | "antigravity-cli") => Program::Agy,
+            _ => Program::Shell,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Program::Claude => "claude",
@@ -360,12 +370,7 @@ pub(crate) fn shown_state(
         };
         return (Program::Shell, status);
     };
-    let program = match report.app.as_deref() {
-        Some("claude-code") => Program::Claude,
-        Some("codex" | "codex-cli" | "openai-codex") => Program::Codex,
-        Some("agy" | "agy-cli" | "antigravity" | "antigravity-cli") => Program::Agy,
-        _ => Program::Shell,
-    };
+    let program = Program::from_app(report.app.as_deref());
     let status = match report.state {
         State::Blocked => Status::Waiting,
         State::Error => Status::Failed,
@@ -3396,6 +3401,7 @@ fn window(
         // Before the sessions take it.
         let seen = seen::of_the_next_window();
         // Before all else: without its threads this window shows no tabs.
+        let due = woken.clone();
         let sessions = Sessions::new_with_daemon(
             launch,
             clipboard.clone(),
@@ -3739,7 +3745,9 @@ fn window(
 
         let woken_sessions = Rc::clone(&sessions);
         let notify_tracker = Rc::new(std::cell::RefCell::new(
-            notify::NotificationTracker::default(),
+            notify::NotificationTracker::waking(move |id| {
+                due.send(id);
+            }),
         ));
         let notify_sink = Arc::clone(&notifier);
         let heard = Rc::new(move |id| {
@@ -3796,6 +3804,7 @@ fn window(
             let claude_info = live.claude_session();
             let nudge_notice = woken_sessions.take_auto_nudge_notice(id);
             if nudge_notice.is_some()
+                || notify_tracker.borrow().is_due(id, Instant::now())
                 || state.with(|rusterm| {
                     rusterm.is_outdated(id, exit, report.as_ref(), claude_info.as_ref())
                 })

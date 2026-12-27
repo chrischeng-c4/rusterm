@@ -54,8 +54,56 @@ folder, with `--no-server`.
 | A turn with one subagent | the process held one presence lock all along (one run, sampled every second) |
 | Shell command of the agent | not seen among the descendants of the `agy` process. To be checked again before #106 relies on it |
 
-Not measured: ⌘V of a picture (#301) and of files (#305), skills in an `--add-dir`
-folder, whether `--conversation` keeps the model, what files a session with
+## Messages: the input box and the state, measured 2026-12-27
+
+`agy` 1.6.4 in a terminal without a window, 100 columns, `--no-server`, an empty
+folder that was trusted for this run, seven turns. Every permission was answered
+with no.
+
+| Question | Result |
+|---|---|
+| The box | Two rows of `─` over the full width in one colour, and between them `>` in the first column and the text from the third. Further rows of the text start in the third column. The cursor stands behind the text |
+| The empty box | Below the box stands `? for shortcuts`. With a text in the box it does not. The box can show a hint in grey ("Auto mode: …"), with the cursor in front of it |
+| A long pasted text | 40 lines: `[Pasted text #1 +40 lines]`. One line of 3000 letters: `[Pasted text #1 3000 chars]`. 10 lines are shown as they are |
+| The empty box at 40 columns | `? for shortcuts` still stands below |
+| A pasted text that starts with `/`, `!` or `@` | stays text in the box: no menu, no shell mode (no Enter was pressed) |
+| A typed `!` | shell mode: the sign is `!`, and below stands `activated bash mode` |
+| Ctrl+C with a text in the box | does **not** empty it. `agy` asks for Ctrl+C once more to end |
+| Escape, twice | the text of the box stayed |
+| Backspace | empties the box |
+| A bracketed paste of 26 lines with Chinese, and Enter right behind it | sent once, whole. No pause was needed |
+| Several lines typed with `\n`, without a paste, up to 32 bytes, and Enter right behind them | sent once, as several lines |
+| A text pasted while `agy` works, without Enter | stays in the box. The empty box has no hint then, and `esc to cancel` below |
+| Enter while `agy` works | the text is queued: `▸ … (alt+m to send immediately)`, the box is empty, and `Press up to edit queued messages` stands below. It is handled once, after the turn |
+| At a tool permission | `blocked`, `kind=permission`. The box is gone, the cursor is hidden, and `1. Yes, run command` is chosen: an Enter allows |
+| At a question of the question tool | `blocked`, `kind=question` |
+| After an answer, or a question that was skipped | `idle` or `done` |
+| `env` run by the agent | ran without asking in the default agent mode ("auto"), and had `RUSTERM_SESSION_ID` and `RUSTERM_SOCKET` |
+| `rusterm msg send` run by the agent | asks for permission |
+| `blocked`, `kind=auth` at the start of a signed-in session | seen in one of four starts, for 0.9 s |
+
+An agent in `agy` gets no start text of Rusterm, and its `rusterm msg send`
+asks for a permission: to answer a message, the user has to allow it once or set
+that in `agy`.
+
+Not measured: a window narrower than 40 columns, the box with more rows than it shows, a `\r` in a
+typed text, Enter on a text that starts with `/`, `!` or `@`, or ends with a
+backslash, a paste onto a question, a question that comes up while a message is
+queued, the text below the box with a status line of the user or in other modes.
+
+More on what reaches the agent, and on hooks:
+
+| Fact | Where it comes from |
+|---|---|
+| A permission question comes with `Yes` selected | measured |
+| A `SessionStart` hook, a `PreInvocation` hook with `injectSteps`, and a rule in `.agents/rules/` with `trigger: always_on`, all below an `--add-dir` folder, reach the agent | measured |
+| A skill in `.agents/skills/` of that folder loads | measured |
+| Injected text stays in the history of the conversation | documentation |
+| Hooks for every session are in `~/.gemini/config/hooks.json` and in `hooks.json` of a plugin below `~/.gemini/config/plugins/`; hooks in `settings.json` are not loaded | documentation |
+
+Rusterm's hook uses `SessionStart` only. It adds no `PreToolUse` hook.
+
+Not measured: ⌘V of a picture (#301) and of files (#305), whether `--conversation` keeps the model, what files a session with
 the agent view holds open.
 
 **Not measured: the shared server** (`agy` 1.6.0 and later). Every run above had
@@ -64,10 +112,20 @@ in `/config`, `--server`, `agy agentview`; read in the documentation). With it,
 which process holds the conversation files, which environment the agent's commands
 get, and whether work goes on after the tab is closed are all unknown.
 
+A risk to measure first: Codex 0.180.0 with its shared daemon gave the hooks and
+commands of a second tab the `RUSTERM_SESSION_ID` of the first one. If the server
+of `agy` does the same, `rusterm inside` and the hook of #422 name the wrong tab
+there.
+
 ## Decisions
 
 **Rusterm starts `agy` with `--no-server`**, for new work and for a resume. Then
 the session is the process of the tab, which is the case that was measured.
+
+**Rusterm's hook is given at start** (#422, decided by the owner on 2026-12-27,
+for Claude Code, `agy` and Codex alike): for `agy` it is in a folder of Rusterm
+that is added with `--add-dir`. Nothing is written below `~/.gemini`. An `agy`
+that is started around Rush gets no text.
 
 **The conversation id is read from the open files of the `agy` process.** Rusterm
 writes nothing to the settings of `agy`. For an `agy` that runs without a shared
@@ -91,3 +149,13 @@ not.
 
 **Rusterm does not mark a folder as trusted.** A new worktree shows the trust
 dialog of `agy`, the tab is shown as waiting, and the user answers it.
+
+## Sign-in report at the start
+
+Issue [#414](https://github.com/chrischeng-c4/rusterm/issues/414). A signed-in
+`agy` reports `blocked` with `kind=auth` for about a second when it starts. So for
+`agy` this report raises no notification at once. When the tab still waits to
+sign in 5 seconds later, it does, unless the user looks at the tab then. Another
+report in the meantime takes its place: a permission question notifies at once,
+also within the 5 seconds. The tab is shown as waiting all along, as before.
+Claude Code and Codex notify at once, as before.

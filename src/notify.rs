@@ -10,15 +10,19 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::live::SessionId;
-use crate::terminal::ExitStatus;
-use crate::{Session, Status};
+use crate::terminal::{BlockKind, ExitStatus};
+use crate::{Program, Session, Status};
 
 /// Minimum interval between notifications for the same session.
 pub const MIN_NOTIFY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// A signed-in `agy` says for about a second at its start that it waits to sign
+/// in (#414). Only a report that stays this long is worth a notification.
+pub const AUTH_GRACE: Duration = Duration::from_secs(5);
 
 /// Only enabled by `main.rs` for real interactive GUI launches (not `--sample`,
 /// not `--smoke`, and never in unit or `Harness` tests).
@@ -215,12 +219,28 @@ struct SessionState {
     last_status: Status,
     last_exit: Option<ExitStatus>,
     last_notified_at: Option<Instant>,
+    sign_in: SignIn,
 }
+
+/// How far the sign-in report of an `agy` is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignIn {
+    None,
+    /// It notifies then, if it is still there.
+    Due(Instant),
+    /// It was there for long enough.
+    Over,
+}
+
+type Waker = Arc<dyn Fn(SessionId) + Send + Sync>;
 
 /// Tracks per-session transitions and rate-limits background notifications.
 pub struct NotificationTracker {
     window_focused: bool,
     sessions: HashMap<SessionId, SessionState>,
+    /// Asks to be checked again for a tab. A tab whose report stays says
+    /// nothing more by itself.
+    wake: Option<Waker>,
 }
 
 impl Default for NotificationTracker {
@@ -228,11 +248,26 @@ impl Default for NotificationTracker {
         Self {
             window_focused: true,
             sessions: HashMap::new(),
+            wake: None,
         }
     }
 }
 
 impl NotificationTracker {
+    /// The same, which calls `wake` when a tab has to be checked again.
+    pub(crate) fn waking(wake: impl Fn(SessionId) + Send + Sync + 'static) -> Self {
+        Self {
+            wake: Some(Arc::new(wake)),
+            ..Self::default()
+        }
+    }
+
+    /// Whether a report that was held back is due, so the tab has to be checked.
+    pub(crate) fn is_due(&self, id: SessionId, now: Instant) -> bool {
+        let of = self.sessions.get(&id);
+        of.is_some_and(|of| matches!(of.sign_in, SignIn::Due(at) if now >= at))
+    }
+
     pub fn set_window_focused(&mut self, focused: bool) {
         self.window_focused = focused;
     }
@@ -255,18 +290,53 @@ impl NotificationTracker {
             last_status: Status::Idle,
             last_exit: None,
             last_notified_at: None,
+            sign_in: SignIn::None,
         });
-        let previous = entry.last_status;
+        let mut previous = entry.last_status;
         let previous_exit = entry.last_exit;
         let current = session.status;
         let current_exit = session.exit;
         entry.last_status = current;
         entry.last_exit = current_exit;
 
+        let signs_in = session.program == Program::Agy
+            && current == Status::Waiting
+            && session.block_kind == Some(BlockKind::Auth)
+            && current_exit.is_none();
+        let mut stayed = false;
+        match (signs_in, entry.sign_in) {
+            (true, SignIn::None) => {
+                entry.sign_in = SignIn::Due(now + AUTH_GRACE);
+                if let Some(wake) = self.wake.clone() {
+                    // Without a thread it notifies at the next report only.
+                    let _ = std::thread::Builder::new()
+                        .name("rusterm-sign-in".to_owned())
+                        .spawn(move || {
+                            std::thread::sleep(AUTH_GRACE);
+                            wake(id);
+                        });
+                }
+                return None;
+            }
+            (true, SignIn::Due(at)) if now < at => return None,
+            (true, SignIn::Due(_)) => {
+                entry.sign_in = SignIn::Over;
+                stayed = true;
+            }
+            (true, SignIn::Over) => {}
+            (false, state) => {
+                // Another report took its place before it notified anybody.
+                if matches!(state, SignIn::Due(_)) {
+                    previous = Status::Idle;
+                }
+                entry.sign_in = SignIn::None;
+            }
+        }
+
         let failed_exit =
             current_exit.is_some_and(|e| !e.success()) && previous_exit != current_exit;
         let status_changed = matches!(current, Status::Waiting | Status::Failed | Status::Done)
-            && previous != current;
+            && (previous != current || stayed);
 
         if !status_changed && !failed_exit {
             return None;
@@ -327,8 +397,6 @@ impl NotificationTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::BlockKind;
-    use crate::Program;
 
     fn session(status: Status, kind: Option<BlockKind>, summary: Option<&str>) -> Session {
         let mut s = Session::new("~/dev/auth-service", Some("main"), Program::Agy, status);
@@ -445,5 +513,69 @@ mod tests {
         tracker.forget(12);
         let n2 = tracker.check(12, false, &failed, t0).unwrap();
         assert_eq!(n2.title, "auth-service (agy) · Failed");
+    }
+
+    fn agy(status: Status, kind: Option<BlockKind>) -> Session {
+        session(status, kind, None)
+    }
+
+    /// A signed-in `agy` says this for about a second at its start (#414).
+    #[test]
+    fn a_sign_in_report_of_agy_that_is_replaced_raises_nothing() {
+        let mut tracker = NotificationTracker::default();
+        let t0 = Instant::now();
+        let auth = agy(Status::Waiting, Some(BlockKind::Auth));
+        assert_eq!(tracker.check(1, false, &auth, t0), None);
+        let idle = agy(Status::Idle, None);
+        let later = t0 + Duration::from_secs(1);
+        assert_eq!(tracker.check(1, false, &idle, later), None);
+        let late = t0 + Duration::from_secs(10);
+        assert_eq!(tracker.check(1, false, &idle, late), None);
+    }
+
+    #[test]
+    fn a_sign_in_report_of_agy_that_stays_notifies_once_after_5_seconds() {
+        let mut tracker = NotificationTracker::default();
+        let t0 = Instant::now();
+        let auth = agy(Status::Waiting, Some(BlockKind::Auth));
+        assert_eq!(tracker.check(1, false, &auth, t0), None);
+        let early = t0 + Duration::from_millis(4999);
+        assert_eq!(tracker.check(1, false, &auth, early), None);
+        let due = t0 + Duration::from_secs(5);
+        let note = tracker.check(1, false, &auth, due).expect("it stayed");
+        assert_eq!(note.title, "auth-service (agy) · Auth");
+        let late = t0 + Duration::from_secs(20);
+        assert_eq!(tracker.check(1, false, &auth, late), None);
+    }
+
+    #[test]
+    fn a_question_of_agy_behind_the_sign_in_report_notifies_at_once() {
+        let mut tracker = NotificationTracker::default();
+        let t0 = Instant::now();
+        let auth = agy(Status::Waiting, Some(BlockKind::Auth));
+        assert_eq!(tracker.check(1, false, &auth, t0), None);
+        let asks = agy(Status::Waiting, Some(BlockKind::Permission));
+        let soon = t0 + Duration::from_secs(1);
+        let note = tracker.check(1, false, &asks, soon).expect("a question");
+        assert_eq!(note.title, "auth-service (agy) · Permission");
+    }
+
+    /// The user sees the tab when the 5 seconds are over.
+    #[test]
+    fn a_sign_in_report_of_agy_on_the_tab_in_view_raises_nothing() {
+        let mut tracker = NotificationTracker::default();
+        let t0 = Instant::now();
+        let auth = agy(Status::Waiting, Some(BlockKind::Auth));
+        assert_eq!(tracker.check(1, false, &auth, t0), None);
+        let due = t0 + Duration::from_secs(5);
+        assert_eq!(tracker.check(1, true, &auth, due), None);
+    }
+
+    #[test]
+    fn a_sign_in_report_of_another_agent_notifies_at_once() {
+        let mut tracker = NotificationTracker::default();
+        let mut auth = agy(Status::Waiting, Some(BlockKind::Auth));
+        auth.program = Program::Codex;
+        assert!(tracker.check(1, false, &auth, Instant::now()).is_some());
     }
 }
