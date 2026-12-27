@@ -145,6 +145,9 @@ mod threads;
 pub mod transport;
 mod tty;
 mod typed_ahead;
+mod update;
+#[cfg(test)]
+mod update_tests;
 mod view;
 mod waiting_ids;
 mod wake;
