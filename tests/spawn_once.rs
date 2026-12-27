@@ -172,7 +172,7 @@ fn a_connection_that_is_lost_twice_says_so() {
 }
 
 /// What a `rustermd` from before the mark of a request does not know.
-const NEWER: &[&str] = &["asked", "marks_asked"];
+const NEWER: &[&str] = &["asked"];
 
 /// The layout of a window of which one tab shows the terminal `live`.
 fn showing(live: u64) -> DaemonLayout {

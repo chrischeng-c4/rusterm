@@ -168,6 +168,10 @@ pub struct SpawnSessionRequest {
     pub workspace: String,
     pub options: WireSpawnOptions,
     pub fallback: bool,
+    /// Marks this one request, so that its terminal is found again when the
+    /// answer is lost. An older daemon drops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
 }
 
 impl SpawnSessionRequest {
@@ -177,6 +181,7 @@ impl SpawnSessionRequest {
             binding: Default::default(),
             options: WireSpawnOptions::from(&options),
             fallback,
+            asked: None,
         }
     }
 }
@@ -275,6 +280,11 @@ pub(crate) enum DaemonRequest {
         client_protocol: u32,
     },
     Status,
+    /// Which terminal the request with this mark started. An older daemon
+    /// does not know the question.
+    StartedBy {
+        asked: String,
+    },
     SaveLayout {
         layout: DaemonLayout,
     },
@@ -380,6 +390,9 @@ pub(crate) enum DaemonResponse {
     },
     Hello(HelloInfo),
     Status(DaemonStatus),
+    StartedBy {
+        id: Option<SessionId>,
+    },
     SessionSpawned {
         session: SessionInfo,
     },
@@ -579,6 +592,7 @@ struct ManagedSession {
     pub binding: crate::profiles::Binding,
     id: SessionId,
     tab_id: String,
+    asked: Option<String>,
     workspace: String,
     fallback: Option<PathBuf>,
     folder: Arc<Mutex<PathBuf>>,
@@ -822,6 +836,13 @@ impl DaemonState {
             sessions: self.list_sessions(),
             layout: self.layout(),
         }
+    }
+
+    /// The terminal that the request with the mark `asked` started.
+    fn started_by(&self, asked: &str) -> Option<SessionId> {
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let mine = |s: &&Arc<ManagedSession>| s.asked.as_deref() == Some(asked);
+        sessions.values().find(mine).map(|s| s.id)
     }
 
     pub fn list_sessions(&self) -> Vec<SessionInfo> {
@@ -1135,6 +1156,7 @@ impl DaemonState {
         let managed = Arc::new(ManagedSession {
             id,
             tab_id,
+            asked: req.asked,
             workspace: req.workspace.clone(),
             binding: req.binding,
             fallback,
@@ -1760,6 +1782,9 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
             DaemonResponse::Hello(state.hello_info())
         }
         DaemonRequest::Status => DaemonResponse::Status(state.status()),
+        DaemonRequest::StartedBy { asked } => DaemonResponse::StartedBy {
+            id: state.started_by(&asked),
+        },
         DaemonRequest::SaveLayout { layout } => {
             state.save_layout(layout);
             DaemonResponse::Ok

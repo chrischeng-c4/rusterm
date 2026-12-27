@@ -827,8 +827,8 @@ impl DaemonClient {
     /// Starts the shell of a tab, and waits for it until `stop` says so. A
     /// request that may have arrived is not sent again: a second shell would
     /// run without a tab. When its answer is lost, the shell is looked up by
-    /// the id of its tab, and only a shell that is not there is asked for once
-    /// more.
+    /// the mark of this request, and only a shell that is not there is asked for
+    /// once more. See [`Self::started`].
     pub fn spawn_until(
         &self,
         mut request: SpawnSessionRequest,
@@ -842,6 +842,8 @@ impl DaemonClient {
             env.push((tab_id::VARIABLE.to_owned(), id.clone()));
             id
         });
+        let asked = tab_id::new();
+        request.asked = Some(asked.clone());
         let request = DaemonRequest::SpawnSession { request };
         let mut ask = || match self.ask_patiently(&request, &mut |_| stop())? {
             DaemonResponse::SessionSpawned { session } => Ok(session),
@@ -871,14 +873,45 @@ impl DaemonClient {
             let Some(status) = status.filter(|status| self.has_the_tabs(status.daemon_pid)) else {
                 return Err(error);
             };
-            let of_tab = |s: &SessionInfo| s.tab_id.as_deref() == Some(&*tab) && s.exit.is_none();
-            if let Some(session) = status.sessions.into_iter().rev().find(of_tab) {
+            if let Some(session) = self.started(status, &asked, &tab) {
                 return Ok(session);
             }
             if lost || error.kind() == io::ErrorKind::TimedOut {
                 return Err(error);
             }
             lost = true;
+        }
+    }
+
+    /// The terminal that the request `asked` started for the tab `tab`, if it
+    /// is in `status`. More than one terminal can have been started with a tab
+    /// id, and another tab can show one of them (#291). A `rustermd` from
+    /// before the mark knows no `StartedBy`: there a terminal is taken by the
+    /// tab id, and never one that a tab of its layout has.
+    fn started(&self, status: DaemonStatus, asked: &str, tab: &str) -> Option<SessionInfo> {
+        let marked = self.started_within(asked, LIST);
+        let layout = status.layout.iter().flat_map(|layout| &layout.workspaces);
+        let shown: Vec<SessionId> = layout.flat_map(|w| &w.tabs).filter_map(|t| t.live).collect();
+        let is_it = |s: &SessionInfo| match marked {
+            Ok(id) => Some(s.id) == id,
+            Err(_) => s.tab_id.as_deref() == Some(tab) && !shown.contains(&s.id),
+        };
+        let mut newest_first = status.sessions.into_iter().rev();
+        newest_first.find(|s| s.exit.is_none() && is_it(s))
+    }
+
+    /// The number of the terminal that the request `asked` started. An error
+    /// when `rustermd` cannot say.
+    fn started_within(&self, asked: &str, limit: Duration) -> io::Result<Option<SessionId>> {
+        let request = DaemonRequest::StartedBy {
+            asked: asked.to_owned(),
+        };
+        note_request(&request);
+        let mut conn = RpcConn::connect(&self.socket_path)?;
+        conn.set_limit(limit)?;
+        match conn.call(&request)? {
+            DaemonResponse::StartedBy { id } => Ok(id),
+            _ => Err(io::ErrorKind::InvalidData.into()),
         }
     }
 
