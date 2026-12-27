@@ -524,6 +524,7 @@ fn status_words(session: &Session) -> (String, Status, Color) {
         None => session.status,
     };
     let words = match (status, session.block_kind) {
+        _ if session.asking => "Waiting for your answer",
         (Status::Waiting, Some(BlockKind::Permission)) => "Waiting for permission",
         (Status::Waiting, Some(BlockKind::Auth)) => "Waiting for sign-in",
         _ => status.label(),
@@ -551,9 +552,10 @@ fn color_of(status: Status) -> Color {
     }
 }
 
-/// The state of the agent and since when. Only a tab with a report has one.
+/// The state of the agent and since when. Only a tab with a report or with a
+/// question has one.
 fn status_line(app: &Rusterm, session: &Session) -> Option<V> {
-    if !session.reported {
+    if !session.reported && !session.asking {
         return None;
     }
     let (words, status, fill) = status_words(session);

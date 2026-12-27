@@ -480,6 +480,15 @@ fn a_tab_with_a_question_waits_for_the_user() {
     let asked = caller.ask(&[], &login());
     window.shows("ask-panel");
     assert_eq!(window.status(&caller), "waiting");
+    assert!(window.texts().contains("Next waiting, and its question"));
+    let inspector = Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    };
+    window.key(Key::Character("i".into()), inspector);
+    window.until("the Inspector", |w| {
+        w.texts().contains("Waiting for your answer")
+    });
     let tabs = window.rpc("tab.list", json!({}));
     assert_eq!(tabs["tabs"][0]["status"], "waiting");
     // Output does not change that.
