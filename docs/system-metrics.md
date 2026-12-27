@@ -22,13 +22,14 @@ All sampling runs on one dedicated background thread (`rusterm-sys-metrics`) at 
 | Host GPU Util % & Wired Unified VRAM | Cached `IOServiceGetMatchingServices("IOAccelerator")` `io_registry_entry_t` -> `IORegistryEntryCreateCFProperty("PerformanceStatistics")` (`"Device Utilization %"`, `"In use system memory"`) | ~2.0 µs |
 | Host Disk Free / Total Space | `statvfs("/")` | ~1.4 µs |
 | Host Disk Read / Write MB/s | Cached `IOBlockStorageDriver` `io_registry_entry_t` handles -> `IORegistryEntryCreateCFProperty("Statistics")` (`"Bytes (Read)"`, `"Bytes (Write)"`) delta | ~56.5 µs |
-| Per-Session Agent Tree (procs, CPU%, RSS) | `proc_listpids` + `proc_pidinfo(PROC_PIDTBSDINFO / PROC_PIDTASKINFO)` parent->children tree walk rooted at each live session's shell PID | ~0.71 µs / PID (~142 µs @ 200 PIDs) |
-| **Total per 2.0 s sample** | **Zero subprocess spawns** | **~200 µs (< 0.01% CPU)** |
+| Per-Session Agent Tree (procs, CPU%, RSS) | One `sysctl(KERN_PROC_ALL)` for the id, parent and start time of every process (the call of `claude_scan`, `claude_session::list_processes`), then `proc_pidinfo(PROC_PIDTASKINFO)` only for the processes of the tabs: their trees, and what left them and still runs | ~225 µs for 940 processes, then ~1 µs for each process of a tab |
+| **Total per 2.0 s sample** | **Zero subprocess spawns** | **below 1 ms with 940 processes (#453: 2.2 ms when each process was asked twice)** |
 
 ### IOKit Handle Caching & Graceful Degradation
 
 - Walking the IORegistry tree on every tick costs ~1.1 ms. The sampler resolves `IOAccelerator` and `IOBlockStorageDriver` `io_registry_entry_t` handles **once at startup** (releasing them cleanly on `Drop`), reducing steady-state GPU reads to ~2.0 µs and disk I/O reads to ~56.5 µs.
 - If an IOKit service or property is unavailable (e.g., restricted sandbox, virtualized CI runner, or missing GPU driver), the corresponding fields degrade cleanly to `None` / `0` without failing or logging noise.
+- A process that joins the processes of the tabs without being new (a tab that is added with programs that already run) shows 0 % CPU for one sample, because its time was not read before.
 - Per-session CPU% is computed from delta `pti_total_user + pti_total_system` Mach time across the 2.0 s interval summed over the session's root shell PID and all live descendants (so multi-core workloads can exceed 100%, matching `top` / Activity Monitor).
 
 ## 3. UI Redraw & Two-Tier Noise Trade-Off (`surface` + `weave-desktop`)
