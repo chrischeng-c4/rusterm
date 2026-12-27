@@ -74,6 +74,11 @@ there.
 **Rusterm starts `agy` with `--no-server`**, for new work and for a resume. Then
 the session is the process of the tab, which is the case that was measured.
 
+**Rusterm's hook is given at start** (#422, decided by the owner on 2026-12-27,
+for Claude Code, `agy` and Codex alike): for `agy` it is in a folder of Rusterm
+that is added with `--add-dir`. Nothing is written below `~/.gemini`. An `agy`
+that is started around Rush gets no text.
+
 **The conversation id is read from the open files of the `agy` process.** Rusterm
 writes nothing to the settings of `agy`. For an `agy` that runs without a shared
 server this also works when the user typed it into a shell tab. With a shared
