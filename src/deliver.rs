@@ -55,6 +55,17 @@ pub(crate) fn on_its_way() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, OnItsWay)
 }
 
+fn may_arrive(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<OnItsWay>())
+}
+
+/// A write that can submit what it types. Once it is out, nobody can say that
+/// nothing was sent.
+fn write_to_submit(tab: &mut dyn Tab, bytes: &[u8], course: &mut Course) -> io::Result<()> {
+    tab.write(bytes)
+        .inspect_err(|error| course.entered |= may_arrive(error))
+}
+
 pub(crate) trait Tab {
     fn look(&mut self) -> io::Result<Now>;
     /// One write of its own.
@@ -634,8 +645,9 @@ fn attempt(
     course.typed = true;
     // An Enter right behind a backslash only makes a new line.
     let end = if text.ends_with('\\') { " " } else { "" };
-    tab.write(&input::paste(&format!("{text}{end}"), true))?;
-    course.written = true;
+    let pasted = tab.write(&input::paste(&format!("{text}{end}"), true));
+    course.written = pasted.as_ref().map_or_else(may_arrive, |()| true);
+    pasted?;
     writes += 1;
     let shown = |found: Option<&InputBox>| found.is_some_and(|b| holds(b, &text));
     let end = tab.now() + SHOWS;
@@ -666,9 +678,10 @@ fn attempt(
         return Ok(Err(Why::NotReady));
     }
     note_work(message, &now);
-    // A write that a closed tab refuses has not reached it.
+    // A write that a closed tab refuses has not reached it, unless it was on
+    // its way by then.
     if let Err(error) = tab.write(ENTER) {
-        course.entered = error.kind() != io::ErrorKind::Interrupted;
+        course.entered = error.kind() != io::ErrorKind::Interrupted || may_arrive(&error);
         return Err(error);
     }
     course.entered = true;
@@ -1053,7 +1066,7 @@ fn keys(
     course.typed = true;
     for (pause, bytes) in writes {
         tab.pause(pause)?;
-        tab.write(&bytes)?;
+        write_to_submit(tab, &bytes, course)?;
         course.written = true;
     }
     Ok(Ok(Draft::None))
@@ -1082,7 +1095,7 @@ fn as_before(
     course.typed = true;
     for (pause, bytes) in steps(&message.text, message.paste, true, now) {
         tab.pause(pause)?;
-        tab.write(&bytes)?;
+        write_to_submit(tab, &bytes, course)?;
         course.written = true;
     }
     if now.screen.scroll_offset > 0 {

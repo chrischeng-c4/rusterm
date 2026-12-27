@@ -2,6 +2,7 @@
 //! window puts it in a queue for each tab, and a worker sends one after the
 //! other. See `docs/window-and-rustermd.md`.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::daemon::{DaemonRequest, DaemonResponse};
 use crate::daemon_client::{DaemonClient, CLIENT_IO_TIMEOUT};
-use crate::deliver::{asks, half_written_after, try_now, Answer, Message, Tab};
+use crate::deliver::{self, asks, half_written_after, try_now, Answer, Message, Tab};
 use crate::last_keys::LastKeys;
 use crate::live::SessionId;
 use crate::names::CLI;
@@ -601,8 +602,18 @@ impl Shared {
         if self.given_up(course) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        self.wait_for(request, &|on_its_way| !on_its_way && self.given_up(course))
-            .map(|_| ())
+        let left = Cell::new(false);
+        let sent = self.wait_for(request, &|on_its_way| {
+            left.set(on_its_way);
+            !on_its_way && self.given_up(course)
+        });
+        match sent {
+            // A tab that closes for good does not wait for the answer.
+            Err(error) if left.get() && error.kind() == io::ErrorKind::Interrupted => {
+                Err(deliver::on_its_way())
+            }
+            sent => sent.map(|_| ()),
+        }
     }
 
     /// The answer to a question that changes nothing, so it may be asked
@@ -631,7 +642,8 @@ impl Shared {
                     crate::names::daemon!()
                 );
             }
-            self.stop.load(Ordering::Acquire) || give_up(on_its_way)
+            // Asked first, so that it hears how far the request is.
+            give_up(on_its_way) || self.stop.load(Ordering::Acquire)
         })
     }
 
