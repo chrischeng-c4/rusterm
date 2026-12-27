@@ -312,19 +312,27 @@ impl Look for Jobs<'_> {
         unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) }
     }
 
+    fn there(&self, job: libc::pid_t) -> bool {
+        !group_of(self.session, job).is_empty()
+    }
+
     fn members(&self, job: libc::pid_t) -> Vec<Member> {
-        let member = |pid| {
-            let info = bsd_info(pid)?;
-            Some(Member {
-                pid,
-                born: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
-                stopped: info.pbi_status == libc::SSTOP,
-            })
-        };
-        group_of(self.session, job)
-            .into_iter()
-            .filter_map(member)
-            .collect()
+        let mut all = Vec::new();
+        for pid in group_of(self.session, job) {
+            match bsd_info(pid) {
+                Some(info) => all.push(Member {
+                    pid,
+                    born: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+                    stopped: info.pbi_status == libc::SSTOP,
+                }),
+                // It is here and of another user: nothing is known of the
+                // job. One that has ended just now is in no session.
+                // SAFETY: a plain system call.
+                None if unsafe { libc::getsid(pid) } == self.session => return Vec::new(),
+                None => {}
+            }
+        }
+        all
     }
 
     /// Whether one of its standard streams is its controlling terminal.

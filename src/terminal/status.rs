@@ -511,7 +511,10 @@ pub(super) struct Member {
 pub(super) trait Look {
     /// The process group that has the terminal now.
     fn group(&self) -> i32;
-    /// The processes of the job `job`.
+    /// Whether the job `job` has a process left.
+    fn there(&self, job: i32) -> bool;
+    /// The processes of the job `job`. None of them when one cannot be read,
+    /// as that of another user.
     fn members(&self, job: i32) -> Vec<Member>;
     /// Whether the process reads or writes the terminal itself. A helper of a
     /// program often does not, and comes and goes.
@@ -535,9 +538,16 @@ struct Record {
     processes: Option<Vec<(i32, u64)>>,
     /// It is in [`Records::kept`], and its job was seen stopped.
     stopped: bool,
-    /// It is a result whose job has lost the terminal: nothing more to look
-    /// at.
+    /// Its job has lost the terminal.
     left: bool,
+}
+
+impl Record {
+    /// A result whose job has lost the terminal: nothing more to look at,
+    /// until the user has seen it.
+    fn done_with(&self) -> bool {
+        self.left && self.state.is_a_result()
+    }
 }
 
 /// The records of one terminal.
@@ -616,7 +626,7 @@ impl Records {
 
     /// A shell prompt began, or the program of the terminal ended.
     pub fn end_of_work(&mut self) {
-        self.keep(|record| !record.left);
+        self.keep(|record| !record.done_with());
         self.list.retain(|record| record.state.is_a_result());
     }
 
@@ -677,7 +687,7 @@ impl Records {
 
     /// Whether [`Records::jobs`] has something to do.
     pub fn follows_jobs(&self) -> bool {
-        let looked_at = |record: &Record| record.sender.is_some() && !record.left;
+        let looked_at = |record: &Record| record.sender.is_some() && !record.done_with();
         !self.kept.is_empty() || self.list.iter().any(looked_at)
     }
 
@@ -693,7 +703,7 @@ impl Records {
     /// Takes the unfinished records of the jobs that `gone` names out of the
     /// list. A result stays there, and both are kept for the look.
     fn drop_jobs(&mut self, gone: impl Fn(i32) -> bool) {
-        let goes = |record: &Record| !record.left && record.sender.is_some_and(&gone);
+        let goes = |record: &Record| !record.done_with() && record.sender.is_some_and(&gone);
         self.keep(goes);
         self.list
             .retain(|record| record.state.is_a_result() || !goes(record));
@@ -716,6 +726,7 @@ impl Records {
         let group = look.group();
         let settled = |record: &Record| {
             record.sender.is_none()
+                || (record.done_with() && record.sender != Some(group))
                 || (record.sender == Some(group) && record.processes.is_some() && !record.left)
         };
         if group != shell && self.kept.is_empty() && self.list.iter().all(settled) {
@@ -731,7 +742,9 @@ impl Records {
             seen.push((job, members.clone()));
             members
         };
-        let front = (group != shell && !members(group).is_empty()).then_some(group);
+        // A job whose processes cannot be read is there all the same.
+        let there = |job: i32| !members(job).is_empty() || look.there(job);
+        let front = (group != shell && there(group)).then_some(group);
         for record in self.list.iter_mut().chain(&mut self.kept) {
             if record.sender == front {
                 record.left = false;
@@ -750,15 +763,16 @@ impl Records {
             }
         }
         // Another job in front does not take the records of one that is there.
-        self.drop_jobs(|job| front.is_none() || (front != Some(job) && members(job).is_empty()));
+        self.drop_jobs(|job| front.is_none() || (front != Some(job) && !there(job)));
         self.kept.retain_mut(|record| {
             let (Some(job), Some(known)) = (record.sender, record.processes.as_ref()) else {
                 return false;
             };
             let now = members(job);
-            let there =
+            let still =
                 |&(pid, born): &(i32, u64)| now.iter().any(|m| (m.pid, m.born) == (pid, born));
-            if known.is_empty() || !known.iter().all(there) {
+            // `known` is empty for a job that could not be read.
+            if known.is_empty() || !known.iter().all(still) {
                 return false;
             }
             if front == Some(job) {
@@ -894,6 +908,10 @@ mod tests {
     impl Look for Seen {
         fn group(&self) -> i32 {
             self.group
+        }
+
+        fn there(&self, job: i32) -> bool {
+            !self.members(job).is_empty()
         }
 
         fn members(&self, job: i32) -> Vec<Member> {
@@ -1047,6 +1065,9 @@ mod tests {
         impl Look for Counted {
             fn group(&self) -> i32 {
                 self.0.group
+            }
+            fn there(&self, job: i32) -> bool {
+                self.0.there(job)
             }
             fn members(&self, job: i32) -> Vec<Member> {
                 self.1.borrow_mut().push(job);
