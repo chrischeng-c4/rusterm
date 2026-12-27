@@ -93,6 +93,7 @@ folder could fail. Nothing was written to the settings of an agent.
 - Hooks turned off by the settings of a project or of an organisation, or
   `--bare`: no text.
 - `agy` started by its full path or from another shell: no text.
+- `codex` with any hook on the line, for example only a `PreToolUse`: no text.
 - `agy`: whether it asks to trust the added folder is not measured, and not whether
   the text comes again after a resume or `/clear`.
 
@@ -120,7 +121,7 @@ A JSON object. Each key is the name of a program.
   },
   "codex": {
     "args": ["--no-daemon"],
-    "more": { "args": ["-c", "hooks.SessionStart=[…]"], "unless": ["hooks.SessionStart", "hooks="] },
+    "more": { "args": ["-c", "hooks.SessionStart=[…]"], "unless": ["hooks"] },
     "flags": ["--search"],
     "values": ["-m", "--model"],
     "task": true,
@@ -137,7 +138,7 @@ A JSON object. Each key is the name of a program.
 | `flags` | strings | Known options without a value |
 | `values` | strings | Known options with one value: the next argument, or `--name=value` for a long option |
 | `task` | boolean, default `false` | One argument that is a task is allowed. A task is what Rush already takes for a task of `claude`: it does not start with `-` and has a character other than ASCII letters, digits, `-` and `_` |
-| `more` | object | A second group of arguments: `args` (strings) are added after `args`, **unless** a value of an option on the line starts with one of the strings of `unless`. Then only `args` of the program are added |
+| `more` | object | A second group of arguments: `args` (strings) are added after `args`, **unless** a value of an option on the line, without its leading spaces, starts with one of the strings of `unless`. Then only `args` of the program are added |
 | `commands` | object | Subcommands that start a session. The key is the word |
 | `commands.<word>.flags`, `.values` | strings | Known options of this command, **besides** those of the program |
 | `commands.<word>.words` | number, default `0` | How many arguments that are not options may follow the word. Any text, also a plain word such as a session id |
@@ -187,7 +188,8 @@ The arguments go to the program as they are: no expansion, no split, no shell.
 - Limits: 16 KiB in all, which holds whatever the other limits allow; 8 programs;
   `args` 16 entries of at most 4 KiB each, no NUL byte; `flags` and `values` 64
   entries each; 8 commands; `words` at most 8. A name of a program or a command is
-  `[a-z][a-z0-9_-]{0,31}`.
+  `[a-z][a-z0-9_-]{0,31}`. `more.args` has the limits of `args`; `unless` holds
+  at most 64 strings, none of them empty.
 - **All of it is ignored** when it is not valid JSON, has a key twice, has a name of
   a program or command that is not as above, is over a limit or has a wrong type.
   The shell starts as usual, without a message on each prompt.
@@ -228,9 +230,12 @@ question (`--dangerously-bypass-hook-trust`, which Rusterm never passes).
 | `codex resume --no-daemon -c ours <id>`, and the same with `fork` | ours and the user's: the arguments work directly after the word |
 | `-c ours -c theirs` | theirs: the later one replaces the earlier |
 | `-c theirs resume -c ours <id>` | **ours**: a `-c` after the word wins over one before it |
+| `-c 'hooks={SessionStart=…}'`, and `-c ' hooks.SessionStart=…'` with a leading space | theirs: both spellings are taken |
+| `-c '"hooks".SessionStart=…'`, `'hooks'.SessionStart`, `hooks."SessionStart"` | none: `codex` ends with "unknown configuration field" |
 
-The last row is why `more` has `unless`: a user who gives hooks on the line keeps
-them, and gets no start text of Rusterm.
+The row with `-c` on both sides is why `more` has `unless`: a user who gives hooks
+on the line keeps them, and gets no start text of Rusterm. That is so for every
+hook, also one that is not `SessionStart`.
 
 For `agy`: that options work in front of the others is read in its help only, and
 that two `--add-dir` both load their hooks is **not measured** (a run needs a
