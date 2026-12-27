@@ -227,7 +227,8 @@ impl Rusterm {
         if live.exit().is_some() || live.claude_session().is_some() {
             return TextFor::Goes;
         }
-        let notice = self.notice(tab_id);
+        // The notice of a conversation that the tab gave up changes nothing here.
+        let notice = self.notice(tab_id).filter(|notice| !notice.left);
         let typed = live.transport().user_input_seq();
         // Once the user has dismissed the notice or typed something, it is a
         // plain shell. A report of an earlier Claude does not make it one.
@@ -331,7 +332,8 @@ impl Rusterm {
             if let Some(refusal) = self.refusal(tab_id, tab.live) {
                 return Now::NotResumed(refusal.why);
             }
-            if !tab.has_conversation() || self.notice(tab_id).is_some() {
+            let noticed = self.notice(tab_id).is_some_and(|notice| !notice.left);
+            if !tab.has_conversation() || noticed {
                 return Now::NotResumed(NOT_RESUMED);
             }
         }
@@ -727,7 +729,8 @@ pub(crate) mod tests {
         assert_eq!(text_for(), TextFor::Goes);
     }
 
-    /// The tab has no notice and no id then (#258).
+    /// The tab has no id then (#258). Its notice only names the other tab
+    /// (#291), and changes nothing here.
     #[test]
     fn a_tab_whose_conversation_another_tab_took_refuses_texts_until_it_is_used() {
         let home = Home::new();
@@ -750,7 +753,7 @@ pub(crate) mod tests {
             });
             state.0.with(|h| {
                 assert!(!h.workspaces[0].sessions[0].has_conversation());
-                assert!(h.notice(&id).is_none());
+                assert!(h.notice(&id).is_some_and(|notice| notice.left));
             });
             let text_for = || state.0.with(|h| h.text_for(&id, &sessions));
             let refused = || match text_for() {
@@ -776,6 +779,30 @@ pub(crate) mod tests {
             }
             assert_eq!(text_for(), TextFor::Goes, "{end}");
         }
+    }
+
+    /// The notice of a conversation that the tab gave up is not about the one
+    /// that it waits for (#291).
+    #[test]
+    fn a_text_waits_on_in_a_tab_that_gave_up_another_conversation() {
+        let home = Home::new();
+        let bin = home.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("prompt.sh"), "exec cat > /dev/null\n").unwrap();
+        let (_window, state, sessions) = open(rusterm(vec![tab(None, None)]), Some(bin));
+        let id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        state.1.update(|h| {
+            h.start_tab(&id, None, &sessions);
+            let tab = &mut h.workspaces[0].sessions[0];
+            tab.starting = None;
+            tab.waiting_claude_session_id = Some("w".to_owned());
+            let binding = h.profile.binding();
+            h.note_left(&id, "x", &binding);
+            h.await_claude(&id);
+            h.awaited.get_mut(&id).unwrap().texts.push(held(1));
+        });
+        assert!(state.0.with(|h| h.notice(&id).is_some()));
+        assert!(!state.0.with(|h| h.texts_are_due(&sessions)));
     }
 
     #[test]

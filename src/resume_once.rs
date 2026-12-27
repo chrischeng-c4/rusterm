@@ -76,8 +76,12 @@ pub(crate) enum Found {
         typed: bool,
     },
     Kept(String, State),
-    /// Another tab has it; the waiting id that stays.
-    Left(Option<String>),
+    /// As `Kept`, and another tab gets it under the id that it went on with,
+    /// which is the last.
+    Taken(String, State, String),
+    /// Another tab has it; the waiting id that stays, and the id that the one
+    /// that was given up went on with.
+    Left(Option<String>, Option<String>),
     /// The shell is in use, so nothing is typed into it.
     InUse,
 }
@@ -148,8 +152,20 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
                         };
                         None
                     }
-                    Err(Some((saved, why))) => Some(Found::Kept(saved, guard.why(why))),
-                    Err(None) => Some(Found::Left(tab.waiting_claude_session_id.clone())),
+                    Err(Refused {
+                        why: Some((saved, why)),
+                        gone_to,
+                    }) => {
+                        let state = guard.why(why);
+                        Some(match gone_to {
+                            Some(end) => Found::Taken(saved, state, end),
+                            None => Found::Kept(saved, state),
+                        })
+                    }
+                    Err(Refused { why: None, gone_to }) => {
+                        let waiting = tab.waiting_claude_session_id.clone();
+                        Some(Found::Left(waiting, gone_to))
+                    }
                 }
             }
         };
@@ -338,6 +354,16 @@ pub(crate) fn keep(tab: &mut Session, id: &str) {
     tab.restored_status_pending = false;
 }
 
+/// Why [`decide`] resumes nothing.
+#[derive(Default)]
+pub(crate) struct Refused {
+    /// The conversation that the notice is about, and why it is not resumed.
+    /// Without one, the tab gave its own up.
+    why: Option<(String, Why)>,
+    /// Where that conversation went on, when another tab gets it there.
+    gone_to: Option<String>,
+}
+
 /// Asks the guard for the conversation of `tab`, of two the one that was used
 /// last. When it
 /// is free, its end is the tab's saved id; else the tab is a plain shell that
@@ -348,7 +374,7 @@ pub(crate) fn decide(
     tab: &mut Session,
     guard: &mut Guard,
     taken: impl Fn(&str) -> bool,
-) -> Result<(String, Free), Option<(String, Why)>> {
+) -> Result<(String, Free), Refused> {
     let (claude, waiting) = ids(tab);
     let shown = claude.clone();
     let had_waiting = waiting.is_some();
@@ -360,10 +386,11 @@ pub(crate) fn decide(
                 (claude, Some(waiting))
             }
         }
-        (claude, waiting) => (claude.or(waiting).ok_or(None)?, None),
+        (claude, waiting) => (claude.or(waiting).ok_or_else(Refused::default)?, None),
     };
     // Its own conversation, when the one asked first is only waited for.
     let own = shown.clone().filter(|own| *own != first);
+    let mut gone_to = None;
     let why = match guard.ask(&first) {
         Answer::Free(free) if !taken(&free.end) => {
             tab.claude_session_id = Some(free.end.clone());
@@ -372,13 +399,20 @@ pub(crate) fn decide(
             tab.program = Program::Claude;
             return Ok((first, free));
         }
-        Answer::Free(_) if shown.as_ref() == Some(&first) => {
+        Answer::Free(free) if shown.as_ref() == Some(&first) => {
             leave_the_conversation(tab);
             tab.waiting_claude_session_id = other;
             tab.tidy_waiting();
-            return Err(None);
+            return Err(Refused {
+                why: None,
+                gone_to: Some(free.end),
+            });
         }
-        Answer::Free(_) | Answer::Held => Why::Held,
+        Answer::Free(free) => {
+            gone_to = Some(free.end);
+            Why::Held
+        }
+        Answer::Held => Why::Held,
         Answer::Unknown => Why::Unknown,
     };
     if let Some(own) = own {
@@ -406,7 +440,10 @@ pub(crate) fn decide(
     }
     (guard.job, guard.by_hand) = (job, by_hand);
     keep(tab, &first);
-    Err(Some((first, why)))
+    Err(Refused {
+        why: Some((first, why)),
+        gone_to,
+    })
 }
 
 /// Those that are asked after the first one and the tab's own, when the tab
@@ -650,6 +687,7 @@ impl Rusterm {
                     ..
                 } => runs(saved, end),
                 Found::Kept(saved, _) => runs(saved, saved),
+                Found::Taken(saved, _, end) => runs(saved, end),
                 _ => false,
             };
             if runs {
@@ -710,6 +748,7 @@ impl Rusterm {
                         State::Free
                     };
                     self.note(&wait.tab_id, &saved, state, &wait.binding);
+                    self.note_went_on(&wait.tab_id, &end);
                 }
                 Found::Sent {
                     saved,
@@ -738,14 +777,27 @@ impl Rusterm {
                     keep(tab, &saved);
                     self.note(&wait.tab_id, &saved, state, &wait.binding);
                 }
+                Found::Taken(saved, state, end) => {
+                    say_kept(tab, &saved);
+                    keep(tab, &saved);
+                    self.note(&wait.tab_id, &saved, state, &wait.binding);
+                    self.note_went_on(&wait.tab_id, &end);
+                }
                 Found::InUse => {
                     self.refuse_texts(&wait.tab_id, wait.live, NO_PROMPT, wait.input_seq);
                 }
-                Found::Left(waiting) => {
+                Found::Left(waiting, end) => {
+                    let gave_up = tab.claude_session_id.clone();
                     leave_the_conversation(tab);
                     tab.waiting_claude_session_id = waiting;
                     tab.tidy_waiting();
                     self.refuse_texts(&wait.tab_id, wait.live, TAKEN, wait.input_seq);
+                    if let Some(id) = gave_up {
+                        self.note_left(&wait.tab_id, &id, &wait.binding);
+                        if let Some(end) = end {
+                            self.note_went_on(&wait.tab_id, &end);
+                        }
+                    }
                 }
             }
         }

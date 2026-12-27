@@ -944,6 +944,7 @@ fn workspace_context_menu(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
 
 fn main_area(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     let mut children = Vec::new();
+    crate::two_tabs::forget_dismissals(app);
     match app.current() {
         Some(workspace) => {
             children.push(tab_bar(app, workspace, state, ui));
@@ -1194,9 +1195,10 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
             if let Some(strip) = auto_nudge_strip(session, state) {
                 parts.extend(strip);
             }
-            let notice = state
-                .0
-                .with(|rusterm| crate::resume_notice::view(rusterm, session, state, ui));
+            let notice = state.0.with(|rusterm| {
+                crate::resume_notice::view(rusterm, session, state, ui)
+                    .or_else(|| crate::two_tabs::view(rusterm, session, state, ui))
+            });
             parts.extend(notice.into_iter().flatten());
             let body = Live::view(&live, session.tty_parent.is_none(), move || {
                 state.0.with(|rusterm| rusterm.filter_focused.set(false));
