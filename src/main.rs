@@ -1,11 +1,14 @@
 use rusterm::names::{CLI, DAEMON};
 use std::cell::RefCell;
 use std::ffi::OsString;
+use std::io::Read;
+use std::os::fd::IntoRawFd;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
 use rusterm::auto_nudge::{attach_auto_nudge, AutoNudgeConfig};
@@ -18,10 +21,37 @@ use rusterm::StartWindow;
 use surface_app::Runtime;
 use surface_platform::{Clipboard, HostConfig, HostError, Options};
 
-static DAEMON_STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
+/// The end of [`daemon_signal_pair`] that the signal handler writes to.
+static DAEMON_SIGNAL_END: AtomicI32 = AtomicI32::new(-1);
 
+/// Writes one byte, which is all that is allowed here and all that is needed.
 extern "C" fn handle_daemon_signal(_sig: libc::c_int) {
-    DAEMON_STOP_SIGNAL.store(true, Ordering::SeqCst);
+    // SAFETY: `write` and `__error` may be called in a signal handler. The
+    // descriptor stays open, and `errno` is put back for the call that this
+    // signal interrupted.
+    unsafe {
+        let errno = *libc::__error();
+        let end = DAEMON_SIGNAL_END.load(Ordering::SeqCst);
+        // When the buffer is full, a byte is there already.
+        while libc::write(end, [1u8].as_ptr().cast(), 1) == -1 && *libc::__error() == libc::EINTR {}
+        *libc::__error() = errno;
+    }
+}
+
+/// From now on SIGTERM and SIGINT can be read at the end that is returned. Both
+/// ends close when a program starts, so no tab gets one.
+fn daemon_signal_pair() -> std::io::Result<UnixStream> {
+    let (read, write) = UnixStream::pair()?;
+    write.set_nonblocking(true)?;
+    // Never closed: a signal can come until the process is gone.
+    DAEMON_SIGNAL_END.store(write.into_raw_fd(), Ordering::SeqCst);
+    // SAFETY: `handle_daemon_signal` only does what a signal handler may do.
+    unsafe {
+        let handler = handle_daemon_signal as *const () as libc::sighandler_t;
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGINT, handler);
+    }
+    Ok(read)
 }
 
 fn main() -> ExitCode {
@@ -101,18 +131,13 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
 
     match sub {
         "serve" => {
-            DAEMON_STOP_SIGNAL.store(false, Ordering::SeqCst);
-            // SAFETY: `handle_daemon_signal` only stores an atomic bool.
-            unsafe {
-                libc::signal(
-                    libc::SIGTERM,
-                    handle_daemon_signal as *const () as libc::sighandler_t,
-                );
-                libc::signal(
-                    libc::SIGINT,
-                    handle_daemon_signal as *const () as libc::sighandler_t,
-                );
-            }
+            let mut signals = match daemon_signal_pair() {
+                Ok(signals) => signals,
+                Err(err) => {
+                    eprintln!("{DAEMON}: cannot listen for signals: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
             // Before the first tab, so that no program gets the higher limit.
             if let Err(err) = rusterm::open_files::raise() {
                 eprintln!("{DAEMON}: cannot raise the limit of open files: {err}");
@@ -124,25 +149,20 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let stopping = server.state().clone();
             let left = socket.clone();
             // Only the socket of this daemon is removed, never a newer one.
             let bound = std::fs::symlink_metadata(&socket).map(|m| m.ino()).ok();
             let limit = rusterm::daemon::STOP_LIMIT;
-            let watched = rusterm::daemon::watch_stop(
-                move || stopping.is_shutting_down(),
-                limit,
-                move || {
-                    eprintln!(
-                        "{DAEMON}: the stop did not finish in {}s, ending now",
-                        limit.as_secs()
-                    );
-                    if std::fs::symlink_metadata(&left).map(|m| m.ino()).ok() == bound {
-                        let _ = std::fs::remove_file(&left);
-                    }
-                    std::process::exit(1);
-                },
-            );
+            let watched = rusterm::daemon::watch_stop(server.state(), limit, move || {
+                eprintln!(
+                    "{DAEMON}: the stop did not finish in {}s, ending now",
+                    limit.as_secs()
+                );
+                if std::fs::symlink_metadata(&left).map(|m| m.ino()).ok() == bound {
+                    let _ = std::fs::remove_file(&left);
+                }
+                std::process::exit(1);
+            });
             if let Err(err) = watched {
                 eprintln!("{DAEMON}: the stop has no time limit: {err}");
             }
@@ -151,13 +171,12 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
             let _watcher = std::thread::Builder::new()
                 .name("rustermd-signal".into())
                 .spawn(move || {
-                    while !state.is_shutting_down() {
-                        if DAEMON_STOP_SIGNAL.load(Ordering::SeqCst) {
-                            state.shutdown();
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
+                    // `read_exact` goes on after an interrupted read.
+                    if signals.read_exact(&mut [0]).is_ok() {
+                        state.shutdown();
                     }
+                    // Kept: a later signal writes to the other end.
+                    std::mem::forget(signals);
                 });
             server.join();
             ExitCode::SUCCESS

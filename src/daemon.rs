@@ -710,6 +710,12 @@ pub struct DaemonState {
     rush: Mutex<Option<RushBridge>>,
     latest_telemetry: Mutex<Option<TelemetrySnapshot>>,
     shutting_down: AtomicBool,
+    /// Who waits for a stop to begin sleeps here. See
+    /// [`DaemonState::wait_until_stopping`].
+    stop_began: (Mutex<()>, Condvar),
+    /// How often somebody who waits for a stop to begin has looked.
+    #[cfg(test)]
+    stop_looks: AtomicU64,
     /// One for each accept loop on this state. It listens at the other end, and
     /// hears there that a stop has begun.
     accepting: Mutex<Vec<UnixStream>>,
@@ -746,6 +752,9 @@ impl DaemonState {
             rush: Mutex::new(None),
             latest_telemetry: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
+            stop_began: (Mutex::new(()), Condvar::new()),
+            #[cfg(test)]
+            stop_looks: AtomicU64::new(0),
             accepting: Mutex::new(Vec::new()),
             stopping: Mutex::new(false),
             opening: RwLock::new(()),
@@ -771,6 +780,20 @@ impl DaemonState {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::Acquire)
+    }
+
+    /// Returns when a stop has begun, also one that began before this call.
+    fn wait_until_stopping(&self) {
+        let (lock, began) = &self.stop_began;
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            #[cfg(test)]
+            self.stop_looks.fetch_add(1, Ordering::Relaxed);
+            if self.is_shutting_down() {
+                return;
+            }
+            guard = began.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     pub fn uptime_secs(&self) -> u64 {
@@ -1280,6 +1303,12 @@ impl DaemonState {
     /// the process ends when the accept loop returns.
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
+        {
+            // Under the lock, so that nobody falls asleep after this wake.
+            let (lock, began) = &self.stop_began;
+            let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            began.notify_all();
+        }
         for end in std::mem::take(&mut *self.accept_loops()) {
             // It fails only when that loop is gone.
             let _ = (&end).write_all(&[1]);
@@ -1366,20 +1395,19 @@ impl DaemonState {
     }
 }
 
-/// Calls `overdue` when this process is still there `limit` after `stopping`
-/// first says that a stop has begun. A stop that finishes ends the process,
-/// and this thread with it.
+/// Calls `overdue` when this process is still there `limit` after a stop of
+/// `state` has begun. A stop that finishes ends the process, and this thread
+/// with it.
 pub fn watch_stop(
-    stopping: impl Fn() -> bool + Send + 'static,
+    state: &Arc<DaemonState>,
     limit: Duration,
     overdue: impl FnOnce() + Send + 'static,
 ) -> io::Result<JoinHandle<()>> {
+    let state = Arc::clone(state);
     thread::Builder::new()
         .name("rustermd-stop-limit".into())
         .spawn(move || {
-            while !stopping() {
-                thread::sleep(Duration::from_millis(50));
-            }
+            state.wait_until_stopping();
             thread::sleep(limit);
             overdue();
         })
@@ -2492,20 +2520,44 @@ mod tests {
     fn a_stop_that_does_not_finish_is_given_up_after_the_limit() {
         assert_eq!(STOP_LIMIT, Duration::from_secs(20));
         let limit = Duration::from_millis(200);
-        let stopping = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(DaemonState::new());
         let (told, overdue) = std::sync::mpsc::channel();
-        let seen = Arc::clone(&stopping);
-        watch_stop(
-            move || seen.load(Ordering::Acquire),
-            limit,
-            move || told.send(Instant::now()).unwrap(),
-        )
-        .unwrap();
+        watch_stop(&state, limit, move || told.send(Instant::now()).unwrap()).unwrap();
         // Nothing happens while no stop is asked for.
         assert!(overdue.recv_timeout(limit * 2).is_err());
+        // This one hangs: something holds what it waits for.
+        let held = state.stopping.lock().unwrap();
         let asked = Instant::now();
-        stopping.store(true, Ordering::Release);
+        let stop = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || state.shutdown())
+        };
         let given_up = overdue.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(given_up - asked >= limit);
+        drop(held);
+        stop.join().unwrap();
+    }
+
+    #[test]
+    fn the_time_limit_does_not_look_for_a_stop_again_and_again() {
+        let state = Arc::new(DaemonState::new());
+        let (told, overdue) = std::sync::mpsc::channel();
+        watch_stop(&state, Duration::ZERO, move || told.send(()).unwrap()).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        state.shutdown();
+        overdue.recv_timeout(Duration::from_secs(5)).unwrap();
+        // One before it sleeps, one when it is woken, and one that macOS may
+        // add without a reason.
+        let looks = state.stop_looks.load(Ordering::Relaxed);
+        assert!(looks <= 3, "it looked {looks} times");
+    }
+
+    #[test]
+    fn a_stop_that_began_before_the_time_limit_counts() {
+        let state = Arc::new(DaemonState::new());
+        state.shutdown();
+        let (told, overdue) = std::sync::mpsc::channel();
+        watch_stop(&state, Duration::ZERO, move || told.send(()).unwrap()).unwrap();
+        overdue.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 }

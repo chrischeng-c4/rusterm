@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::slow_record::{
-    control_part, part, pressed, turn, watch, Record, Times, LIMIT, MOST_BYTES,
+    control_part, opening, part, pressed, turn, turn_ends, watch, Record, Times, LIMIT, MOST_BYTES,
 };
 
 const LATE: Duration = Duration::from_millis(150);
@@ -88,6 +88,47 @@ fn a_late_turn_names_what_took_the_time() {
     assert!(line["at"].as_str().unwrap().len() == 29, "{line}");
     let mode = std::fs::metadata(folder.file()).unwrap().permissions();
     assert_eq!(mode.mode() & 0o777, 0o600);
+}
+
+/// The turn in which the window gets its tabs begins before there is a record
+/// (#435).
+#[test]
+fn the_turn_in_which_the_tabs_open_is_measured_from_its_start() {
+    let folder = Folder::new("open");
+    let open = opening();
+    sleep(LATE);
+    watch(&record(&folder));
+    {
+        let _view = part("view");
+        sleep(Duration::from_millis(30));
+    }
+    drop(open);
+    turn_ends();
+    let line = first(&folder.file());
+    assert_eq!(line["stage"], "turn");
+    let (all, window) = (ms(&line["ms"]), ms(&line["parts"]["open window"]));
+    let view = ms(&line["parts"]["view"]);
+    assert!(window >= LATE.as_millis(), "{line}");
+    // Without the part inside it, or both were more than all.
+    assert!(view >= 30 && all >= window + view, "{line}");
+}
+
+/// A window that has no record, or a start that leads to no tabs.
+#[test]
+fn an_opening_without_a_record_leaves_nothing_behind() {
+    let folder = Folder::new("open-none");
+    let open = opening();
+    sleep(LATE);
+    drop(open);
+    watch(&record(&folder));
+    turn_ends();
+    turn(|| {
+        let _marker = part("save");
+        sleep(LATE);
+    });
+    let line = first(&folder.file());
+    assert!(line["parts"].get("save").is_some(), "{line}");
+    assert!(line["parts"].get("open window").is_none(), "{line}");
 }
 
 #[test]
