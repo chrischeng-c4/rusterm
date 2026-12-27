@@ -105,6 +105,8 @@ pub(crate) struct Running {
     pub rustermd: Option<Rustermd>,
     /// The tabs whose conversation is not resumed. `None`: nobody to ask.
     pub agy_tabs: Option<Vec<String>>,
+    /// The profile whose tabs were read.
+    pub agy_profile: Option<String>,
     /// The commit of the Rush daemon that answers.
     pub rush_daemon: Option<String>,
 }
@@ -120,6 +122,10 @@ pub(crate) enum Step {
     Swapped,
     /// The old app is in its place.
     Kept,
+    /// The new rush has its name, and `rush.sha` still names the old one.
+    RushRenamed,
+    /// The commands are done; Launch Services has not heard of the app.
+    Switched,
 }
 
 /// What the update asks of the system and of the person.
@@ -134,6 +140,9 @@ pub(crate) trait Host {
     fn reached(&mut self, _step: Step) {}
     /// The installed build and the version that is about to be installed.
     fn found(&mut self, _installed: &str, _version: &str) {}
+    /// An app that an earlier run left was kept at `at`, without knowing
+    /// whether it is the old one.
+    fn kept_unsure(&mut self, _at: &std::path::Path) {}
 }
 
 /// What is left to do after an update.
@@ -145,12 +154,14 @@ pub(crate) enum Next {
 }
 
 /// What became of the command in `~/.local/bin`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Linked {
     Kept,
     Made,
     /// Something else is there.
     Foreign,
+    /// It could not be made, and why.
+    Failed(String),
 }
 
 /// What became of `~/.local/bin/rush`.
@@ -161,6 +172,8 @@ pub(crate) enum Rushed {
     Absent,
     /// Rusterm did not install it.
     Foreign,
+    /// It has a fixed identity and the new one has none.
+    KeptSigned,
 }
 
 #[derive(Clone, Debug)]
@@ -173,6 +186,11 @@ pub(crate) struct Report {
     pub agy_tabs: Option<Vec<String>>,
     pub link: Linked,
     pub rush: Rushed,
+    /// Where the earlier rush was written.
+    pub rush_previous: Option<PathBuf>,
+    /// macOS asks for the permissions once more, and a full stop is needed.
+    pub asks_again: bool,
+    pub agy_profile: Option<String>,
     /// A Rush daemon of another commit still answers.
     pub old_rush_daemon: bool,
     /// macOS would open this old copy for the bundle id.
@@ -183,6 +201,10 @@ pub(crate) struct Report {
 pub(crate) enum Done {
     Nothing {
         installed: String,
+        /// The installed app has no fixed identity.
+        adhoc: bool,
+        /// `~/.local/bin/rush` is another than the one of the app.
+        rush_differs: bool,
     },
     Checked {
         installed: String,
@@ -190,10 +212,6 @@ pub(crate) enum Done {
     },
     Declined,
     Updated(Report),
-    /// The app was up to date; the commands were not.
-    Repaired {
-        rush: Rushed,
-    },
 }
 
 /// Why nothing, or not all, was done.
@@ -236,7 +254,7 @@ const ROOM: u64 = 500 * 1024 * 1024;
 /// The first start of a new program can take long: macOS looks at it.
 const PROBE: Duration = Duration::from_secs(30);
 /// What curl needs behind a proxy. Nothing else of the environment is passed on.
-const PASSED_ON: &[&str] = &[
+pub(crate) const PASSED_ON: &[&str] = &[
     "http_proxy",
     "https_proxy",
     "HTTPS_PROXY",
@@ -927,18 +945,6 @@ fn newest_or_named(setup: &Setup, options: &Options) -> Result<String, Stop> {
     }
 }
 
-/// Ends an update whose app was exchanged but not the rest.
-fn repair(setup: &Setup, folders: &Folders, rush: Rushed) -> Result<Done, Stop> {
-    tidy(setup, folders)?;
-    if rush == Rushed::Updated {
-        let done = prepare_rush(folders, &setup.app).and_then(|()| switch_rush(folders));
-        drop_rush_files(folders);
-        done?;
-    }
-    link(setup, folders)?;
-    Ok(Done::Repaired { rush })
-}
-
 pub(crate) fn run(setup: &Setup, options: &Options, host: &mut dyn Host) -> Result<Done, Stop> {
     // There is no published build of Preview, and none is made from the main one.
     if setup.channel != MAIN {
@@ -961,13 +967,14 @@ pub(crate) fn run(setup: &Setup, options: &Options, host: &mut dyn Host) -> Resu
         if !left {
             return Ok(Done::Nothing {
                 installed: old.build,
+                adhoc: false,
+                rush_differs: false,
             });
         }
         if agent && !options.yes {
             return Err(Stop::Agent);
         }
-        let _lock = lock(&folders)?;
-        return repair(setup, &folders, rush);
+        return Err(Stop::Failed("not yet".to_owned()));
     }
     if agent && !options.yes {
         return Err(Stop::Agent);
@@ -1082,6 +1089,9 @@ fn install(
         signed: identity,
         next: next(setup, &running, protocol),
         agy_tabs: running.agy_tabs,
+        agy_profile: running.agy_profile,
+        rush_previous: None,
+        asks_again: false,
         old_rush_daemon: running.rush_daemon.is_some_and(|sha| sha != commit),
         link,
         rush,

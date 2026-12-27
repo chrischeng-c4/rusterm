@@ -329,6 +329,7 @@ struct Person {
     used: Vec<PathBuf>,
     opens: Option<PathBuf>,
     killed_at: Option<Step>,
+    unsure: Vec<PathBuf>,
 }
 
 impl Default for Person {
@@ -344,6 +345,7 @@ impl Default for Person {
             used: Vec::new(),
             opens: None,
             killed_at: None,
+            unsure: Vec::new(),
         }
     }
 }
@@ -364,6 +366,9 @@ impl Host for Person {
     }
     fn running(&self) -> Running {
         self.running.clone()
+    }
+    fn kept_unsure(&mut self, at: &Path) {
+        self.unsure.push(at.to_owned());
     }
     fn reached(&mut self, step: Step) {
         assert!(self.killed_at != Some(step), "killed at {step:?}");
@@ -570,7 +575,7 @@ fn a_second_run_changes_nothing() {
     let before = tree(world.home());
     let signed = world.log().matches("--sign").count();
     match world.update() {
-        Ok(Done::Nothing { installed }) => assert_eq!(installed, "0.9.2+abcdef1"),
+        Ok(Done::Nothing { installed, .. }) => assert_eq!(installed, "0.9.2+abcdef1"),
         other => panic!("{other:?}"),
     }
     assert_eq!(tree(world.home()), before);
@@ -862,6 +867,7 @@ fn what_is_left_to_do_for_a_rustermd_that_runs() {
                 protocol,
             }),
             agy_tabs: Some(vec!["review".into()]),
+            agy_profile: Some("work".into()),
             rush_daemon: Some(OLD_RUSH.into()),
         };
         let mut person = Person {
@@ -872,6 +878,7 @@ fn what_is_left_to_do_for_a_rustermd_that_runs() {
         assert_eq!(report.next, next, "{protocol:?} {requirement}");
         assert_eq!(report.agy_tabs, Some(vec!["review".into()]));
         assert!(report.old_rush_daemon);
+        assert_eq!(report.agy_profile.as_deref(), Some("work"));
     }
 }
 
@@ -927,19 +934,210 @@ fn one_update_at_a_time() {
     world.refuses(Options::default(), &mut Person::default(), Stop::Busy);
 }
 
-/// A kill after the new rush was renamed into place and before `rush.sha`.
+fn kill(world: &World, step: Step) {
+    let mut person = Person {
+        killed_at: Some(step),
+        ..Person::default()
+    };
+    let killed = catch_unwind(AssertUnwindSafe(|| {
+        world.run(Options::default(), &mut person)
+    }));
+    assert!(killed.is_err(), "{step:?}");
+}
+
+const LEAF: &str =
+    "designated => identifier \"x\" and certificate leaf = H\"Rusterm Local Signing\"\n";
+
+/// A person whose `rustermd` of an older protocol runs.
+fn with_rustermd(world: &World, protocol: u32) -> Person {
+    write(&world.server().join("running-requirement"), LEAF);
+    Person {
+        running: Running {
+            window: true,
+            rustermd: Some(Rustermd {
+                pid: 4242,
+                protocol: Some(protocol),
+            }),
+            ..Running::default()
+        },
+        ..Person::default()
+    }
+}
+
 #[test]
-fn the_earlier_rush_stays_when_the_update_of_rush_was_cut() {
+fn a_cut_update_ends_with_the_steps_and_the_report_of_a_whole_one() {
+    for step in [Step::Swapped, Step::Kept, Step::RushRenamed, Step::Switched] {
+        let world = World::new();
+        let old = world.installed();
+        kill(&world, step);
+        let before = world.log().len();
+
+        let mut person = with_rustermd(&world, 1);
+        let report = updated(world.run(Options::default(), &mut person));
+        assert_eq!(report.version, "0.9.2", "{step:?}");
+        assert_eq!(report.next, Next::StopAll, "{step:?}");
+        assert_eq!(report.rush, Rushed::Updated, "{step:?}");
+        assert_eq!(tree(&report.kept), old, "{step:?}");
+        let said = format!("lsregister -f {}", world.setup.app.display());
+        assert!(world.log()[before..].contains(&said), "{step:?}");
+        let bin = world.home().join(".local/bin");
+        assert_eq!(
+            fs::read_to_string(bin.join("rush.sha")).unwrap().trim(),
+            NEW_RUSH,
+            "{step:?}"
+        );
+        let previous = fs::read_to_string(bin.join("rush.previous")).unwrap();
+        assert!(previous.contains("old-rush"), "{step:?} {previous}");
+        assert_eq!(report.rush_previous, Some(bin.join("rush.previous")));
+        assert!(matches!(world.update(), Ok(Done::Nothing { .. })));
+    }
+}
+
+#[test]
+fn nothing_new_leaves_a_rush_that_was_built_by_hand() {
     let world = World::new();
     updated(world.update());
     let bin = world.home().join(".local/bin");
+    script(&bin.join("rush"), "echo my-own");
     write(&bin.join("rush.sha"), &format!("{OLD_RUSH}\n"));
-    assert!(matches!(world.update(), Ok(Done::Repaired { .. })));
-    assert!(fs::read_to_string(bin.join("rush.previous"))
-        .unwrap()
-        .contains("old-rush"));
-    assert_eq!(
-        fs::read_to_string(bin.join("rush.sha")).unwrap().trim(),
-        NEW_RUSH
+    let before = tree(world.home());
+    match world.update() {
+        Ok(Done::Nothing {
+            rush_differs,
+            adhoc,
+            ..
+        }) => assert_eq!((rush_differs, adhoc), (true, false)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(tree(world.home()), before);
+}
+
+#[test]
+fn a_signed_rush_is_not_replaced_by_one_without_an_identity() {
+    let world = World::new();
+    write(&world.server().join("identities"), "");
+    let rush = world.home().join(".local/bin/rush");
+    script(&rush, &format!("echo old-rush\n# signed:{IDENTITY}"));
+    let report = updated(world.update());
+    assert_eq!(report.rush, Rushed::KeptSigned);
+    assert_eq!(report.rush_previous, None);
+    assert!(fs::read_to_string(rush).unwrap().contains("old-rush"));
+}
+
+#[test]
+fn a_command_that_cannot_be_made_does_not_stop_the_rest() {
+    let world = World::new();
+    let bin = world.home().join(".local/bin");
+    for name in ["rusterm", "rush", "rush.sha"] {
+        fs::remove_file(bin.join(name)).unwrap();
+    }
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o555)).unwrap();
+    let mut person = with_rustermd(&world, 1);
+    let done = world.run(Options::default(), &mut person);
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let report = updated(done);
+    assert!(
+        matches!(report.link, Linked::Failed(_)),
+        "{:?}",
+        report.link
     );
+    assert_eq!(report.next, Next::StopAll);
+    assert!(world.log().contains("lsregister -f"));
+}
+
+#[test]
+fn another_signature_than_the_old_app_has_needs_a_full_stop() {
+    // The old app has the identity: the new one shares its permissions.
+    let world = World::new();
+    let mut person = with_rustermd(&world, 2);
+    let report = updated(world.run(Options::default(), &mut person));
+    assert_eq!((report.asks_again, report.next), (false, Next::Restart));
+
+    // The old app is signed ad hoc, as one from the DMG is.
+    let world = World::new();
+    make_app(
+        &world.setup.app,
+        "0.9.1",
+        OLD_RUSH,
+        None,
+        &world.server().join("ran-old"),
+    );
+    let mut person = with_rustermd(&world, 2);
+    let report = updated(world.run(Options::default(), &mut person));
+    assert_eq!((report.asks_again, report.next), (true, Next::StopAll));
+
+    let world = World::new();
+    make_app(
+        &world.setup.app,
+        "0.9.2",
+        NEW_RUSH,
+        None,
+        &world.server().join("ran-old"),
+    );
+    match world.update() {
+        Ok(Done::Nothing { adhoc, .. }) => assert!(adhoc),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_rush_sha_that_cannot_be_written_brings_app_and_rush_back() {
+    let world = World::new();
+    let bin = world.home().join(".local/bin");
+    let flag = |flag: &str| {
+        let done = std::process::Command::new("/usr/bin/chflags")
+            .arg(flag)
+            .arg(bin.join("rush.sha"))
+            .status()
+            .unwrap();
+        assert!(done.success());
+    };
+    let (app, commands) = (world.installed(), tree(&bin));
+    flag("uchg");
+    let done = world.update();
+    flag("nouchg");
+    assert!(matches!(done, Err(Stop::Failed(_))), "{done:?}");
+    assert_eq!(world.installed(), app);
+    assert_eq!(tree(&bin), commands);
+}
+
+#[test]
+fn a_kept_copy_is_not_updated() {
+    let mut world = World::new();
+    let kept = world
+        .data()
+        .join("previous.noindex/0.9.1+abcdef1/Rusterm.app");
+    make_app(
+        &kept,
+        "0.9.1",
+        OLD_RUSH,
+        None,
+        &world.server().join("ran-old"),
+    );
+    world.setup.app = kept;
+    assert!(matches!(world.update(), Err(Stop::Place(_))));
+}
+
+#[test]
+fn without_a_readable_mark_no_app_is_deleted() {
+    for garbage in [Some("garbage"), None] {
+        let world = World::new();
+        let old = world.installed();
+        kill(&world, Step::Swapped);
+        let mark = world.data().join("update.pending");
+        match garbage {
+            Some(text) => write(&mark, text),
+            None => {
+                let _ = fs::remove_file(&mark);
+            }
+        }
+        let mut person = Person::default();
+        let done = world.run(Options::default(), &mut person);
+        assert!(matches!(done, Ok(Done::Nothing { .. })), "{done:?}");
+        let kept = world
+            .data()
+            .join("previous.noindex/0.9.1+abcdef1/Rusterm.app");
+        assert_eq!(tree(&kept), old, "{garbage:?}");
+        assert_eq!(person.unsure, [kept]);
+    }
 }

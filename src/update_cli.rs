@@ -73,7 +73,7 @@ pub(crate) fn run<W: Write, E: Write>(options: &Options, stdout: &mut W, stderr:
 
 fn say<W: Write>(done: Done, setup: &Setup, out: &mut W) -> i32 {
     let _ = match &done {
-        Done::Nothing { installed } => {
+        Done::Nothing { installed, .. } => {
             let published = installed.split('+').next().unwrap_or(installed);
             writeln!(
                 out,
@@ -88,14 +88,6 @@ fn say<W: Write>(done: Done, setup: &Setup, out: &mut W) -> i32 {
         ),
         Done::Declined => writeln!(out, "Nothing was changed."),
         Done::Updated(report) => report_lines(report, out),
-        Done::Repaired { rush } => writeln!(
-            out,
-            "The app was up to date. An earlier update is now complete{}.",
-            match rush {
-                Rushed::Updated => ", with ~/.local/bin/rush",
-                _ => "",
-            }
-        ),
     };
     match done {
         Done::Declined => 1,
@@ -119,6 +111,7 @@ fn report_lines<W: Write>(report: &Report, out: &mut W) -> std::io::Result<()> {
             out,
             "~/.local/bin/{CLI} is not a link to this app; it was left as it is."
         )?,
+        Linked::Failed(_) => {}
         Linked::Kept => {}
     }
     match report.rush {
@@ -127,7 +120,7 @@ fn report_lines<W: Write>(report: &Report, out: &mut W) -> std::io::Result<()> {
             out,
             "~/.local/bin/rush was not installed by {APP}; it was left as it is."
         )?,
-        Rushed::Current | Rushed::Absent => {}
+        Rushed::Current | Rushed::Absent | Rushed::KeptSigned => {}
     }
     if let Some(old) = &report.opens_old {
         writeln!(
@@ -393,6 +386,7 @@ impl<W: Write> Host for Mac<'_, W> {
             window: tabs.is_some(),
             rustermd,
             agy_tabs,
+            agy_profile: None,
             rush_daemon,
         }
     }
@@ -402,7 +396,9 @@ impl<W: Write> Host for Mac<'_, W> {
             Step::Downloaded => "Downloaded, checksum OK.",
             Step::Copied => "The app in the image is the one of the release.",
             Step::Signed => "Signature OK.",
-            Step::Prepared | Step::Swapped | Step::Kept => return,
+            Step::Prepared | Step::Swapped | Step::Kept | Step::RushRenamed | Step::Switched => {
+                return
+            }
         };
         let _ = writeln!(self.out, "{line}");
     }

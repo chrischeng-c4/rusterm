@@ -58,6 +58,7 @@ fn update_and_upgrade_are_one_command_and_the_help_names_update() {
 fn an_agent_reads_what_works_in_claude_code_and_in_a_terminal() {
     let text = why(&Stop::Agent, &setup(), &Options::default());
     assert!(text.starts_with("Nothing was changed: "), "{text}");
+    assert!(text.contains("do not run it yourself"), "{text}");
     assert!(text.contains("! rusterm update --yes\n"), "{text}");
     assert!(text.ends_with("rusterm update"), "{text}");
     let named = Options {
@@ -76,6 +77,8 @@ fn nothing_new_shows_the_build_and_how_to_install_the_published_one() {
     let mut out = Vec::new();
     let done = Done::Nothing {
         installed: "0.9.2+abcdef1".into(),
+        adhoc: false,
+        rush_differs: false,
     };
     assert_eq!(say(done, &setup(), &mut out), 0);
     let text = String::from_utf8(out).unwrap();
@@ -96,6 +99,9 @@ fn the_report_says_what_is_left_to_do() {
         agy_tabs: Some(vec!["review".into()]),
         link: Linked::Foreign,
         rush: Rushed::Foreign,
+        rush_previous: Some("/home/.local/bin/rush.previous".into()),
+        asks_again: true,
+        agy_profile: Some("work".into()),
         old_rush_daemon: true,
         opens_old: Some("/kept/Rusterm.app".into()),
     };
@@ -113,6 +119,9 @@ fn the_report_says_what_is_left_to_do() {
         "~/.local/bin/rush was not installed",
         "rush daemon",
         "Warning: macOS would open",
+        "rush.previous",
+        "macOS will ask",
+        "profile work",
     ] {
         assert!(stop.contains(part), "{part}: {stop}");
     }
@@ -222,4 +231,25 @@ fn an_update_from_the_published_release_in_a_temporary_folder() {
     assert!(of_app.is_some_and(|line| line.contains("cdhash")));
     assert!(of_process.is_some());
     assert!(matches!(again, Ok(Done::Nothing { .. })), "{again:?}");
+}
+
+#[test]
+fn ad_hoc_and_another_rush_are_said_when_nothing_is_new() {
+    let mut out = Vec::new();
+    let done = Done::Nothing {
+        installed: "0.9.2+abcdef1".into(),
+        adhoc: true,
+        rush_differs: true,
+    };
+    say(done, &setup(), &mut out);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("signed ad hoc"), "{text}");
+    assert!(text.contains("~/.local/bin/rush differs"), "{text}");
+}
+
+#[test]
+fn only_the_proxy_settings_are_passed_on() {
+    for name in crate::update::PASSED_ON {
+        assert!(name.to_ascii_lowercase().ends_with("_proxy"), "{name}");
+    }
 }
