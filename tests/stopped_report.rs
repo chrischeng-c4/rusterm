@@ -475,7 +475,7 @@ fn a_helper_without_the_terminal_may_end_before_the_stop() {
 /// The keys of a program that was stopped are not the keys of the shell.
 #[test]
 fn the_keyboard_mode_of_a_stopped_program_ends_at_the_shell() {
-    let shell = Shell::new(true);
+    let shell = Shell::new(false);
     let path = script(&shell, "keys", "printf '\\033[>1u'; echo UP; read x");
     shell.line("/bin/sh $SCRIPT");
     shell.see("UP");
