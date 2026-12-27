@@ -44,7 +44,7 @@ A stage for the frame itself, with `gpu` and `drawable`, follows with the hook o
 
 ## What made the thread work: `turns.jsonl`
 
-Turns that were in time are not lines of the record, but many of them are what the window's thread costs (#467). Each turn is added up, and after five minutes one line goes to `turns.jsonl`, beside `slow.jsonl`. At 1 MB it becomes `turns.1.jsonl`, so the two never take more than 2 MB. A line has some 1 to 2 KB and 12 are written in an hour of use, so the two hold three days of use or more. Unlike the record it goes on while nobody sees the window.
+Turns that were in time are not lines of the record, but many of them are what the window's thread costs (#467). Each turn is added up, and after five minutes one line goes to `turns.jsonl`, beside `slow.jsonl`. At 1 MB it becomes `turns.1.jsonl`, so the two never take more than 2 MB. 12 lines are written in an hour of use. With lines of 1 KB the two hold more than three days of a Mac that never sleeps; a line with many sets of causes is longer. Unlike the record it goes on while nobody sees the window.
 
 ```json
 {"at":"…","s":300,"thread":1562.4,"load":6.1,"unseen":0,"values":{"hidden tab":200,"shown tab":600,"pointer move":90},"turns":{"shown tab":[590,590,1006.5],"pointer move":[88,3,11.2],"none":[52,9,20.1]}}

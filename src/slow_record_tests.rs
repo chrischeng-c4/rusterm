@@ -561,9 +561,13 @@ fn a_turn_of_the_run_loop_is_measured_without_its_waits() {
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 2.5, 0);
             CFRelease(timer);
         }
+        count_ends();
     })
     .join()
     .unwrap();
+    // The observers of the run loop count its turns too.
+    let count = first(&folder.0.join("turns.jsonl"));
+    assert!(count["turns"]["none"][0].as_u64() >= Some(1), "{count}");
     let line = first(&folder.file());
     assert!(ms(&line["parts"]["telemetry"]) >= LATE.as_millis());
     assert!(ms(&line["rest"]) < 1000, "with a wait: {line}");

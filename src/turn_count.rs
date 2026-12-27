@@ -99,7 +99,6 @@ impl Count {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn every(&mut self, every: Duration) {
         self.every = every;
     }

@@ -559,9 +559,10 @@ pub(crate) fn count_ends() {
     in_turn(|turn| turn.write_count(Instant::now(), thread_ran()));
 }
 
-/// How long one line of the count covers.
-#[cfg(test)]
-pub(crate) fn count_every(every: Duration) {
+/// How long one line of the count of this thread covers from now on. A
+/// measurement does not wait as long as the app does.
+#[doc(hidden)]
+pub fn count_every(every: Duration) {
     in_turn(|turn| turn.count.every(every));
 }
 

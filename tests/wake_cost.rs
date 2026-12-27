@@ -1,8 +1,8 @@
 //! What one wake of the window costs, with 100 made-up tabs (#329).
 //!
 //! It prints numbers and checks nothing. Nothing here opens a window, and only
-//! `what_the_window_costs_*` (#432) uses the GPU, for at most 300 pictures in
-//! one test, drawn to a texture. Run it in an optimized build and one test at a time:
+//! `what_the_window_costs_*` (#432) and `what_wakes_a_small_window` (#467) use
+//! the GPU, for some hundreds of pictures in one test, drawn to a texture. Run it in an optimized build and one test at a time:
 //! the time of a thread is that of all threads with its name in the process.
 //!
 //! ```text
@@ -1174,6 +1174,7 @@ fn what_wakes_the_window(tag: &str, size: (f32, f32), scale: f32) {
         std::fs::create_dir_all(&data).expect("a folder");
         let counts = data.join("turns.jsonl");
         let mut window = Window::open_with_data(&daemon, size, Some(data.join("workspaces.json")));
+        rusterm::slow_record::count_every(Duration::from_secs(60));
         window.settle(Duration::from_millis(1500));
         let mut gpu = Picture::new(&mut window, scale);
         let lines = || {
