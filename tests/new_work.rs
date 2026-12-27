@@ -104,6 +104,8 @@ struct AppState {
     tab_env: Vec<(String, String)>,
     /// What `tab.status` names as the program.
     program: String,
+    /// What it names as the state, one answer for each call; the last stays.
+    states: Vec<&'static str>,
     /// Whether the typed line is run.
     run_line: bool,
     /// `tab.open` loses its connection before the answer.
@@ -134,6 +136,7 @@ impl App {
         let out = dir.join("out");
         fs::create_dir_all(&out).unwrap();
         script(&bin.join("claude"), STAYS);
+        script(&bin.join("agy"), STAYS);
         let home = dir.join("home");
         fs::create_dir_all(&home).unwrap();
         let thread = thread::spawn(move || {
@@ -193,7 +196,14 @@ impl App {
                         }
                         json!({ "session_id": 7, "workspace": "ws" })
                     }
-                    "tab.status" => json!({ "session_id": 7, "program": state.program }),
+                    "tab.status" => {
+                        let now = if state.states.len() > 1 {
+                            state.states.remove(0)
+                        } else {
+                            state.states.first().copied().unwrap_or("idle")
+                        };
+                        json!({ "session_id": 7, "program": state.program, "status": now })
+                    }
                     other => panic!("unexpected method {other}"),
                 };
                 let reply = json!({"id": request["id"], "ok": true, "result": result});
@@ -1215,4 +1225,139 @@ fn workspaces_of_one_name_are_told_to_the_app_by_their_number() {
     world.app.set(|s| s.workspaces = vec![first, second]);
     world.run(&request("fix")).expect("started");
     assert_eq!(world.app.opened().unwrap()["workspace"], 0);
+}
+
+/// A request for an `agy` (#413).
+fn agy(name: &str) -> Request {
+    Request {
+        agent: Some("agy".into()),
+        ..request(name)
+    }
+}
+
+#[test]
+fn agy_gets_its_model_effort_and_task_as_one_word_each() {
+    let world = World::new();
+    let mut asked = agy("fix");
+    asked.model = Some("some-model".into());
+    asked.effort = Some("none".into());
+    let task = "-n \"two\" 'words'\n$HOME `x`";
+    asked.prompt = Some(task.into());
+    let made = world.run(&asked).expect("started");
+    assert_eq!(
+        world.args(),
+        [
+            "--model=some-model".to_owned(),
+            "--effort=none".to_owned(),
+            format!("--prompt-interactive={task}"),
+        ]
+    );
+    let program = fs::read_to_string(world.dir.join("out/program")).unwrap();
+    assert!(program.ends_with("/agy"), "{program}");
+    assert_eq!(made.agent, "agy");
+}
+
+#[test]
+fn agy_without_a_task_gets_no_argument_and_no_brief_of_claude() {
+    let world = World::new();
+    world
+        .app
+        .set(|s| s.tab_env = vec![("RUSTERM_CLAUDE_SETTINGS".into(), "{}".into())]);
+    world.run(&agy("fix")).expect("started");
+    assert_eq!(world.args(), Vec::<String>::new());
+}
+
+#[test]
+fn a_task_of_one_word_is_a_task_for_agy() {
+    let world = World::new();
+    let mut asked = agy("fix");
+    asked.prompt = Some("mcp".into());
+    world.run(&asked).expect("started");
+    assert_eq!(world.args(), ["--prompt-interactive=mcp"]);
+}
+
+#[test]
+fn an_agy_tab_has_no_session_name() {
+    let world = World::new();
+    let made = world.run(&agy("fix")).expect("started");
+    assert_eq!(made.session_name, "");
+    assert!(!made.text().contains("session"), "{}", made.text());
+    assert_eq!(made.json().get("session_name"), None);
+}
+
+#[test]
+fn what_agy_does_not_have_makes_nothing() {
+    let world = World::new();
+    let mut named = agy("fix");
+    named.session_name = Some("n".into());
+    let error = world.run(&named).unwrap_err();
+    assert!(error.contains("session name"), "{error}");
+
+    let mut effort = agy("fix");
+    effort.effort = Some("huge".into());
+    let error = world.run(&effort).unwrap_err();
+    assert!(error.contains("none, low, medium"), "{error}");
+    world.nothing_made();
+}
+
+#[test]
+fn claude_still_has_no_effort_none() {
+    let world = World::new();
+    let mut asked = request("fix");
+    asked.effort = Some("none".into());
+    assert!(world.run(&asked).unwrap_err().contains("effort"));
+    world.nothing_made();
+}
+
+#[test]
+fn an_agy_that_waits_at_a_question_is_said_to_wait() {
+    let world = World::new();
+    // Its first report is about the sign-in, also when it is signed in.
+    world.app.set(|s| {
+        s.program = "agy".into();
+        s.states = vec!["waiting", "idle", "waiting"];
+    });
+    let mut env = world.env();
+    env.settle = Duration::from_millis(600);
+    let made = new_work::run(&agy("fix"), &env).expect("started");
+    assert!(made.text().contains("waits for you"), "{}", made.text());
+    assert_eq!(made.json()["waits_for_user"], true);
+}
+
+#[test]
+fn an_agy_that_works_ends_the_wait_at_once() {
+    let world = World::new();
+    world.app.set(|s| {
+        s.program = "agy".into();
+        s.states = vec!["waiting", "running"];
+    });
+    let mut env = world.env();
+    env.settle = Duration::from_secs(60);
+    let began = Instant::now();
+    let made = new_work::run(&agy("fix"), &env).expect("started");
+    assert!(began.elapsed() < Duration::from_secs(15));
+    assert_eq!(made.json().get("waits_for_user"), None);
+}
+
+#[test]
+fn an_agy_that_is_not_installed_is_named() {
+    let world = World::new();
+    fs::remove_file(world.dir.join("bin/agy")).unwrap();
+    let error = new_work::run(&agy("fix"), &world.env()).unwrap_err();
+    assert!(error.contains("agy is not installed"), "{error}");
+}
+
+#[test]
+fn the_tool_and_the_command_take_agy() {
+    let args: Map<String, Value> =
+        serde_json::from_value(json!({"name": "fix", "agent": "agy"})).unwrap();
+    let taken = new_work::request_from_tool(&args).unwrap();
+    assert_eq!(taken.agent.as_deref(), Some("agy"));
+    assert_eq!(new_work::AGENTS, ["claude", "agy"]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let line = words(&["rusterm", "help", "wt"]);
+    rusterm::cli::run_with_io(&line, Path::new("/nonexistent"), None, &mut out, &mut err);
+    let usage = String::from_utf8(out).unwrap();
+    assert!(usage.contains("[--agent claude|agy]"), "{usage}");
 }
