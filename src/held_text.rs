@@ -728,7 +728,8 @@ pub(crate) mod tests {
         assert_eq!(text_for(), TextFor::Goes);
     }
 
-    /// The tab has no notice and no id then (#258).
+    /// The tab has no id then (#258). Its notice only names the other tab
+    /// (#291), and changes nothing here.
     #[test]
     fn a_tab_whose_conversation_another_tab_took_refuses_texts_until_it_is_used() {
         let home = Home::new();
@@ -751,7 +752,7 @@ pub(crate) mod tests {
             });
             state.0.with(|h| {
                 assert!(!h.workspaces[0].sessions[0].has_conversation());
-                assert!(h.notice(&id).is_none());
+                assert!(h.notice(&id).is_some_and(|notice| notice.left));
             });
             let text_for = || state.0.with(|h| h.text_for(&id, &sessions));
             let refused = || match text_for() {
