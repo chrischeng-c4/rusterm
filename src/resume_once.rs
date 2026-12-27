@@ -712,6 +712,25 @@ impl Rusterm {
     }
 }
 
+/// Makes `tab`, whose conversation a tab has that may let it go, wait for it.
+/// `other`, which it waited for, is its own to resume meanwhile. So both stay.
+pub(crate) fn wait_for_its_own(tab: &mut Session, other: Option<String>) {
+    let own = tab.claude_session_id.take();
+    eprintln!(
+        "{CLI}: the tab {} waits for {}: another tab may still have that conversation",
+        tab.session_name.as_deref().unwrap_or(&tab.tab_id),
+        own.as_deref().unwrap_or_default(),
+    );
+    tab.waiting_claude_session_id = own;
+    tab.claude_session_id = other;
+    if tab.claude_session_id.is_none() {
+        tab.program = Program::Shell;
+        tab.status = Status::Idle;
+        tab.restored_status_pending = false;
+    }
+    tab.resume_pending = false;
+}
+
 /// Makes `tab`, which holds a conversation that another tab gets, a plain
 /// shell. Its name and pin stay.
 pub(crate) fn leave_the_conversation(tab: &mut Session) {

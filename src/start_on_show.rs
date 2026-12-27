@@ -166,6 +166,25 @@ impl Rusterm {
         &mut self.profiles[p].workspaces[w].sessions[t]
     }
 
+    /// Whether the tab that keeps the conversation of `loser` surely has it: it
+    /// is still to be started, or its Claude is seen in it (#125). A shell
+    /// without Claude lets an old id go at its next look, or when it ends.
+    fn is_surely_held(&self, loser: Place, losers: &[Place]) -> bool {
+        let id = &self.tab_at(loser).claude_session_id;
+        let desks = self.profiles.iter().enumerate();
+        desks
+            .flat_map(|(p, desk)| {
+                desk.workspaces.iter().enumerate().flat_map(move |(w, ws)| {
+                    ws.sessions.iter().enumerate().map(move |(t, tab)| ((p, w, t), tab))
+                })
+            })
+            .filter(|(place, tab)| !losers.contains(place) && &tab.claude_session_id == id)
+            .all(|(_, tab)| {
+                tab.live.is_none()
+                    || tab.exit.is_none() && tab.program == Program::Claude && !tab.resume_pending
+            })
+    }
+
     fn is_shown(&self, (p, w, t): Place) -> bool {
         p == self.profile_index && w == self.selected && t == self.workspaces[w].selected
     }
@@ -174,14 +193,25 @@ impl Rusterm {
     /// one conversation stays in one tab, the attached tabs say why theirs
     /// waits, and the pinned tabs are put in line. It starts nothing.
     pub(crate) fn sort_out_saved_tabs(&mut self, sessions: &Sessions) {
-        for place in self.also_holding() {
+        let losers = self.also_holding();
+        // Those whose conversation is kept by a tab that may let it go.
+        let unsure: Vec<bool> = losers
+            .iter()
+            .map(|&loser| !self.is_surely_held(loser, &losers))
+            .collect();
+        for (place, unsure) in losers.into_iter().zip(unsure) {
             let tab = self.tab_mut(place);
             if tab.live.is_none() {
                 // Another one that it waits for is still its own to resume.
                 let own = tab.claude_session_id.clone();
                 let other = tab.waiting_claude_session_id.take();
-                resume_once::leave_the_conversation(tab);
-                tab.waiting_claude_session_id = other.filter(|other| own.as_ref() != Some(other));
+                let other = other.filter(|other| own.as_ref() != Some(other));
+                if unsure {
+                    resume_once::wait_for_its_own(tab, other);
+                } else {
+                    resume_once::leave_the_conversation(tab);
+                    tab.waiting_claude_session_id = other;
+                }
             }
         }
         for place in self.waiting_for_another() {

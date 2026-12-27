@@ -568,8 +568,13 @@ const ID_FIELDS: [&str; 2] = ["claude_session_id", "waiting_claude_session_id"];
 /// Names every tab but one of those that still hold one id: only one of them
 /// will resume it.
 fn name_the_doubles(saved: &Value, missing: &mut Vec<String>) {
-    let desks = std::iter::once(saved).chain(saved["inactive"].as_array().into_iter().flatten());
+    // In the order of the profiles: the active one stands at its place.
+    let mut desks: Vec<&Value> = saved["inactive"].as_array().into_iter().flatten().collect();
+    let active = saved["profile_index"].as_u64().unwrap_or_default();
+    let active = usize::try_from(active).unwrap_or_default().min(desks.len());
+    desks.insert(active, saved);
     let mut tabs: Vec<&Value> = desks
+        .into_iter()
         .flat_map(|desk| desk["workspaces"].as_array().into_iter().flatten())
         .flat_map(|workspace| workspace["tabs"].as_array().into_iter().flatten())
         .collect();
