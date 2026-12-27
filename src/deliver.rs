@@ -295,7 +295,7 @@ impl Why {
                 "this ",
                 crate::names::daemon!(),
                 " cannot tell whether the report belongs to the running codex, \
-                 so nothing was typed; type anything in the tab once"
+                 so nothing was typed; press Enter in the tab once, with an empty box"
             ),
             Self::CommandLines => {
                 "a message that starts with / is a command of codex, and its other lines \

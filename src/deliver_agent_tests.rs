@@ -224,7 +224,7 @@ fn a_result_without_its_job_does_not_count() {
     assert!(tab.writes.is_empty(), "{:?}", tab.writes);
     let (reason, _) = answer.not_sent().expect("why");
     assert!(reason.contains("cannot tell"), "{reason}");
-    assert!(reason.contains("type anything in the tab"), "{reason}");
+    assert!(reason.contains("press Enter in the tab once"), "{reason}");
 }
 
 /// A tab with a `node` in front that has a `codex` below it, and `report`.
