@@ -83,14 +83,26 @@ A `claude` in a tab with a shell that is not Rush, with a task on its line, with
 ### The folder that `agy` gets
 
 `--add-dir` makes the folder part of the workspace of the agent, so the agent may
-be able to write there, and a changed hook would run at the next start. So the
-folder `agent-start/` holds only the hook, its script and the texts: no socket, no
-program, no state. It is compared and written again **at each tab that opens**, and
-a symlink in it is never written through. When it holds something that Rusterm did
-not write, the clean folder takes its place and the old one is kept beside it as
-`.agent-start-kept-<id>`. The plugin folder of Claude Code is
-written the same way. A tab gets `RUSTERM_START_HOOK` only when the hook in the
-plugin folder is what this build writes.
+be able to write there, and a changed hook would run at the next start. The added
+folder `agent-start/agy/` holds only `.agents/hooks.json`; the script and the texts
+are beside it.
+
+Both this folder and the plugin folder of Claude Code are compared and written
+again **at each tab that opens**, and nothing is written through a link.
+
+- A folder with something in it that Rusterm did not write, or with a part that
+  cannot be listed, gives way to a clean one. The old one is kept beside it as
+  `.<name>-kept-<id>`; nothing is deleted.
+- One exception for the plugin folder: a text file or `.DS_Store` of the user,
+  directly in it, stays, as long as the hooks are as written. The folder is then
+  not updated.
+- A folder is given to an agent only when every file in it that Rusterm writes is
+  as this build writes it, is a file itself, and nothing else stands there but such
+  a note. Otherwise the tab gets none and is not marked, and Rush adds the text as
+  before.
+
+A tab gets `RUSTERM_START_HOOK` only when the hook in the plugin folder is what
+Rusterm writes.
 
 ### The switch in Settings
 
@@ -105,8 +117,8 @@ folder could fail. Nothing was written to the settings of an agent.
   may weigh less than before.
 - A Claude Code older than 2.1.280 does not load the plugin folder. It got the text
   from Rush before and gets none now.
-- Hooks turned off by the settings of a project or of an organisation, or
-  `--bare`: no text.
+- Hooks turned off by the settings of an organisation, by those of a project that
+  is not read (below), or `--bare`: no text.
 - `agy` started by its full path or from another shell: no text.
 - `codex` with any hook on the line, for example only a `PreToolUse`: no text.
 - A second interactive Rush that is started inside a tab: a `claude` there gets the
@@ -116,6 +128,10 @@ folder could fail. Nothing was written to the settings of an agent.
 - With the shared server of `agy` or `codex`, the hook would decide by the
   environment of the server, not of the tab ([agy.md](agy.md)). Rusterm does not
   add its arguments to a line with `agy --server`.
+- `disableAllHooks` in the settings of a project is read only for the folder that
+  the tab opens in, not for a folder that the shell goes to later. Project settings
+  cannot set `CLAUDE_CODE_PLUGIN_DIRS`.
+- A `CLAUDE_CONFIG_DIR` that a shell startup file sets: its settings are not read.
 - A shell startup file that sets `CLAUDE_CODE_PLUGIN_DIRS` without keeping what is
   there: Claude Code does not load the plugin, and the tab has no text. This cannot
   be seen when the tab opens.

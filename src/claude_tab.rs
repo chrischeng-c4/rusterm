@@ -63,28 +63,53 @@ pub(crate) fn hook_in(dir: &Path) -> bool {
         && hooks.join("claude.json").is_file()
 }
 
-/// The plugin folder below `data`, when it is there.
+/// The plugin folder below `data`, when it may be given to Claude Code: what it
+/// runs or loads from there is what this build writes.
 pub(crate) fn plugin_in(data: &Path) -> Option<PathBuf> {
     let folder = data.join(FOLDER);
-    let manifest = folder.join(".claude-plugin/plugin.json");
-    (!folder.is_symlink() && manifest.is_file()).then_some(folder)
+    intact(&folder, &plugin_files()).then_some(folder)
+}
+
+/// Whether `folder` is a folder itself, holds every file as given, and nothing
+/// else that could make Claude Code run or load something.
+fn intact(folder: &Path, files: &[(&str, String)]) -> bool {
+    fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_dir())
+        && strangers(folder, files)
+            .iter()
+            .all(|path| is_note(folder, path))
+        && files
+            .iter()
+            .all(|(file, text)| holds(&folder.join(file), text))
+}
+
+/// A file of the user beside the plugin that Claude Code neither runs nor reads:
+/// a text file or what Finder leaves, directly in the folder.
+fn is_note(folder: &Path, path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let named = path.extension() == Some(OsStr::new("txt"))
+        || path.file_name() == Some(OsStr::new(".DS_Store"));
+    named
+        && path.parent() == Some(folder)
+        && fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 == 0)
 }
 
 /// Writes the plugin of this build below `data` and returns its folder.
 pub(crate) fn write_plugin(data: &Path) -> io::Result<PathBuf> {
-    write_folder(data, FOLDER, false, &plugin_files())
+    write_folder(data, FOLDER, is_note, &plugin_files())
 }
 
 /// Writes these files as the folder `name` below `data`. The folder is replaced
 /// in one step, so a session that loaded it always finds a whole one. Nothing is
 /// written through a link.
 ///
-/// A folder that holds something that Rusterm did not write is left as it is.
-/// With `set_aside` it is replaced all the same, and kept under another name.
+/// A folder with something in it that Rusterm did not write is replaced all the
+/// same, and kept under another name. Only when `may_stay` says so for all of it,
+/// and the hooks are as written, it is left as it is, with an error.
 pub(crate) fn write_folder(
     data: &Path,
     name: &str,
-    set_aside: bool,
+    may_stay: fn(&Path, &Path) -> bool,
     files: &[(&str, String)],
 ) -> io::Result<PathBuf> {
     let folder = data.join(name);
@@ -99,18 +124,24 @@ pub(crate) fn write_folder(
         Err(err) if err.kind() == io::ErrorKind::NotFound => false,
         Err(err) => return Err(err),
     };
-    let mut added = false;
-    if there {
-        if let Some(other) = foreign(&folder, &folder, files) {
-            added = true;
-            if !set_aside {
-                return Err(io::Error::other(format!(
-                "{} holds {}, which is not of {CLI}. It is left as it is, and is not updated. Move it away to update it.",
-                folder.display(),
-                other.strip_prefix(&folder).unwrap_or(&other).display()
-            )));
-            }
-        }
+    let strange = if there {
+        strangers(&folder, files)
+    } else {
+        Vec::new()
+    };
+    let added = !strange.is_empty();
+    let hooks_as_written = || {
+        files
+            .iter()
+            .filter(|(file, _)| file.starts_with("hooks/"))
+            .all(|(file, text)| holds(&folder.join(file), text))
+    };
+    if added && strange.iter().all(|path| may_stay(&folder, path)) && hooks_as_written() {
+        return Err(io::Error::other(format!(
+            "{} holds {}, which is not of {CLI}. It is left as it is, and is not updated. Move it away to update it.",
+            folder.display(),
+            strange[0].strip_prefix(&folder).unwrap_or(&strange[0]).display()
+        )));
     }
     let written = || {
         files
@@ -148,33 +179,38 @@ pub(crate) fn write_folder(
     }
     // Another tab that opened at the same time may have written it.
     match placed {
-        Err(err) if !written() => Err(err),
+        Err(err) if added || !written() => Err(err),
         _ => Ok(folder),
     }
 }
 
-/// The first thing below `dir` that Rusterm did not write.
-fn foreign(root: &Path, dir: &Path, files: &[(&str, String)]) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = path.strip_prefix(root).ok()?;
-        let ours_below = files
-            .iter()
-            .any(|(file, _)| Path::new(file).starts_with(name));
-        let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
-        if !ours_below {
-            return Some(path);
-        }
-        if is_dir {
-            if let Some(other) = foreign(root, &path, files) {
-                return Some(other);
+/// What stands in `folder` that Rusterm did not write. A folder that cannot be
+/// listed counts too, because nobody knows what it holds.
+fn strangers(folder: &Path, files: &[(&str, String)]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut open = vec![folder.to_path_buf()];
+    while let Some(dir) = open.pop() {
+        let Ok(entries) = fs::read_dir(&dir).and_then(Iterator::collect::<io::Result<Vec<_>>>)
+        else {
+            found.push(dir);
+            continue;
+        };
+        for entry in entries {
+            let path = entry.path();
+            let name = path.strip_prefix(folder).unwrap_or(&path);
+            let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+            let ours = files.iter().any(|(file, _)| match is_dir {
+                true => Path::new(file).starts_with(name),
+                false => Path::new(file) == name,
+            });
+            if !ours {
+                found.push(path);
+            } else if is_dir {
+                open.push(path);
             }
-        } else if !files.iter().any(|(file, _)| Path::new(file) == name) {
-            return Some(path);
         }
     }
-    None
+    found
 }
 
 fn swap(one: &Path, other: &Path) -> io::Result<()> {

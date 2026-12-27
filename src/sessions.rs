@@ -451,7 +451,13 @@ impl ClaudeSetup {
             let user = binding.config(&folders.home).join("settings.json");
             let managed =
                 Path::new("/Library/Application Support/ClaudeCode/managed-settings.json");
-            crate::start_hook::respect(options, &[&user, managed]);
+            // Of the project only the folder that the tab opens in is known.
+            let project = options.cwd.join(".claude");
+            let project = [
+                project.join("settings.json"),
+                project.join("settings.local.json"),
+            ];
+            crate::start_hook::respect(options, &[&user, managed, &project[0], &project[1]]);
             let exe = std::env::current_exe().ok()?;
             crate::context_usage::launch_settings(&exe, Some(&user))
         });
@@ -1306,11 +1312,11 @@ impl Sessions {
         binding: &crate::profiles::Binding,
     ) -> Result<Tab, String> {
         let mut launch = (self.launch)()?;
-        if let Some(claude) = self.claude_setup() {
-            claude.apply(&mut launch.options, tab_id, binding);
-        }
         if let Some(folder) = folder {
             launch.options.cwd = folder.to_path_buf();
+        }
+        if let Some(claude) = self.claude_setup() {
+            claude.apply(&mut launch.options, tab_id, binding);
         }
         // Unconditionally inject Rusterm session identity & control-plane socket
         // into every spawned PTY (including `$SHELL` fallback).

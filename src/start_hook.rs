@@ -83,7 +83,7 @@ pub(crate) fn agent_args(data: &Path) -> io::Result<String> {
     claude_tab::write_folder(
         data,
         FOLDER,
-        true,
+        |_, _| false,
         &[
             ("start", SCRIPT.to_owned()),
             ("agy.json", output("agy")),
