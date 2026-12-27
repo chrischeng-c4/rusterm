@@ -91,8 +91,19 @@ typed text, Enter on a text that starts with `/`, `!` or `@`, or ends with a
 backslash, a paste onto a question, a question that comes up while a message is
 queued, the text below the box with a status line of the user or in other modes.
 
-Not measured: ⌘V of a picture (#301) and of files (#305), skills in an `--add-dir`
-folder, whether `--conversation` keeps the model, what files a session with
+More on what reaches the agent, and on hooks:
+
+| Fact | Where it comes from |
+|---|---|
+| A permission question comes with `Yes` selected | measured |
+| A `SessionStart` hook, a `PreInvocation` hook with `injectSteps`, and a rule in `.agents/rules/` with `trigger: always_on`, all below an `--add-dir` folder, reach the agent | measured |
+| A skill in `.agents/skills/` of that folder loads | measured |
+| Injected text stays in the history of the conversation | documentation |
+| Hooks for every session are in `~/.gemini/config/hooks.json` and in `hooks.json` of a plugin below `~/.gemini/config/plugins/`; hooks in `settings.json` are not loaded | documentation |
+
+Rusterm's hook uses `SessionStart` only. It adds no `PreToolUse` hook.
+
+Not measured: ⌘V of a picture (#301) and of files (#305), whether `--conversation` keeps the model, what files a session with
 the agent view holds open.
 
 **Not measured: the shared server** (`agy` 1.6.0 and later). Every run above had
