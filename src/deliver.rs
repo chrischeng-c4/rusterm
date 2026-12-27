@@ -94,6 +94,10 @@ pub(crate) trait Tab {
     fn in_front(&mut self) -> Option<&'static Agent> {
         None
     }
+    /// The one of [`Self::in_front`] is below a wrapper such as `node`.
+    fn wrapped(&mut self) -> bool {
+        false
+    }
     /// The job in front, as a report names its sender.
     fn front_job(&mut self) -> Option<u32> {
         None
@@ -209,6 +213,11 @@ pub enum Why {
     MenuBehind,
     /// The agent runs, and nothing tells yet what it shows.
     NotReported(Program),
+    /// The report names the agent in front, and an older `rustermd` does not
+    /// say whether it is of this run.
+    UnknownJob,
+    /// A command of the agent with more lines, which it would lose.
+    CommandLines,
     OtherInput,
     /// The same behind the message, so an Enter there has sent it.
     TypedBehind,
@@ -241,6 +250,7 @@ impl Why {
                 | Self::HasDraft
                 | Self::DraftThere
                 | Self::NotReported(_)
+                | Self::UnknownJob
                 | Self::Slow
         )
     }
@@ -281,6 +291,8 @@ impl Why {
                 "a menu is open at the input box, so Enter was not pressed; \
                  the message can still be in the input box"
             }
+            Self::UnknownJob => "",
+            Self::CommandLines => "",
             Self::NotReported(Program::Codex) => {
                 "codex has not reported its state yet, so nothing was typed"
             }

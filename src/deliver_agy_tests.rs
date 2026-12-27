@@ -442,13 +442,20 @@ fn a_result_of_an_earlier_job_does_not_count() {
     held_back(&mut tab, Why::NotReported(crate::Program::Agy));
 }
 
+/// A worker that has just finished is the most common receiver, so with an
+/// older `rustermd` its result counts, as before. For `codex` it does not
+/// (`deliver_agent_tests.rs`).
 #[test]
-fn a_result_without_its_job_does_not_count() {
+fn a_result_without_its_job_counts() {
     let mut tab = AgyTab::new(FakeAgy::default());
-    tab.screen = Some(LEFT.into());
+    let screen = tab.agy.screen();
+    assert!(screen.contains("state=idle"), "{screen}");
+    tab.screen = Some(screen.replace("state=idle", "state=done"));
     tab.in_front = true;
     tab.old_rustermd = true;
-    held_back(&mut tab, Why::NotReported(crate::Program::Agy));
+    // The screen stands still here, so the text is not seen in the box.
+    assert_eq!(tab.send("hi"), not(Why::NotShown));
+    assert_eq!(tab.writes.len(), 1, "{:?}", tab.writes);
 }
 
 /// An older `rustermd` drops the other reports of a job that loses the

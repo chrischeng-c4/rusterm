@@ -877,6 +877,26 @@ fn stand_in_codex() {
     match setup.as_str() {
         // As one that was killed: its last report stays.
         "killed" => return show("\x1b]7501;app=codex:state=done\x07"),
+        // Another agent that is a `node`, with a `codex` below it that serves
+        // it: the message is for the agent.
+        "serves" => {
+            let program = std::env::var("BELOW").expect("the program");
+            let mut child = std::process::Command::new(program)
+                .args(["--exact", "stand_in_codex", "--ignored", "--nocapture"])
+                .env("CODEX", "child")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("the program");
+            show("\x1b]7501;app=other-agent:state=idle\x07\r\nOpenAI Codex serves\r\n");
+            let mut bytes = [0; 65536];
+            while let Ok(n @ 1..) = std::io::stdin().read(&mut bytes) {
+                show(&format!("GOT<{}>", bytes[..n].escape_ascii()));
+            }
+            let _ = child.kill();
+            return;
+        }
+        "child" => return std::thread::sleep(Duration::from_secs(120)),
         // The wrapper of npm: `node`, with the program below it.
         "wrapper" => {
             let program = std::env::var("BELOW").expect("the program");
@@ -999,6 +1019,16 @@ fn a_codex_that_has_not_reported_gets_nothing() {
             let tab = SpawnSessionRequest::from_options("w".into(), options, false);
             client.spawn_session(tab).expect("spawn");
         }
+        let serves = sh(&alone(&node))
+            .env("CODEX", "serves")
+            .env("BELOW", codex.as_str());
+        let tab = SpawnSessionRequest::from_options("w".into(), serves, false);
+        client.spawn_session(tab).expect("spawn");
+    });
+    until(&app, 6, "the node", |text| text.contains("serves"));
+    send(&mut app, 6, "for the node").expect("it is not codex");
+    until(&app, 6, "the message", |text| {
+        text.replace('\n', "").contains("for the node")
     });
     let refused = |app: &mut App, id: u64, why: &str| {
         let error = send(app, id, "the message").expect_err("nothing to type into");

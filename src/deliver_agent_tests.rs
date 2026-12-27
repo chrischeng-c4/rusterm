@@ -23,6 +23,10 @@ struct CodexTab {
     in_front: bool,
     /// Its `rustermd` does not say which job sent a report.
     old_rustermd: bool,
+    /// The agent in front is below a `node`.
+    wrapped: bool,
+    /// The job in front: 0 is the one that the stand-in reports from.
+    job: u32,
 }
 
 impl CodexTab {
@@ -37,6 +41,8 @@ impl CodexTab {
             screen: None,
             in_front: false,
             old_rustermd: false,
+            wrapped: false,
+            job: 0,
         }
     }
 
@@ -54,6 +60,14 @@ impl CodexTab {
 }
 
 impl Tab for CodexTab {
+    fn wrapped(&mut self) -> bool {
+        self.wrapped
+    }
+
+    fn front_job(&mut self) -> Option<u32> {
+        Some(self.job)
+    }
+
     fn look(&mut self) -> io::Result<Now> {
         let screen = self.screen.clone().unwrap_or_else(|| self.codex.screen());
         let columns = self.codex.columns as u16;
@@ -196,15 +210,75 @@ fn nothing_is_typed_when_another_agent_runs_than_the_report_names() {
     assert!(tab.writes.is_empty(), "{:?}", tab.writes);
 }
 
-/// A `rustermd` of an earlier version does not say which job sent a result.
+/// A `rustermd` of an earlier version does not say which job sent a result. For
+/// `codex` it does not count, and the sender hears what helps. For `agy` it
+/// does (`deliver_agy_tests.rs`).
 #[test]
 fn a_result_without_its_job_does_not_count() {
     let mut tab = CodexTab::new(FakeCodex::default());
     tab.screen = Some("\x1b[?2004h\x1b]7501;app=codex:state=done\x07Trust?".into());
     tab.in_front = true;
     tab.old_rustermd = true;
+    let answer = tab.send("hi");
+    assert_eq!(answer, not(Why::UnknownJob));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+    let (reason, _) = answer.not_sent().expect("why");
+    assert!(reason.contains("cannot tell"), "{reason}");
+    assert!(reason.contains("type anything in the tab"), "{reason}");
+}
+
+/// A tab with a `node` in front that has a `codex` below it, and `report`.
+fn below_node(report: &str) -> CodexTab {
+    let mut tab = CodexTab::new(FakeCodex::default());
+    tab.screen = Some(format!("\x1b[?2004h\x1b]7501;{report}\x07> "));
+    tab.in_front = true;
+    tab.wrapped = true;
+    tab
+}
+
+/// Claude Code from npm is a `node`, and can have `codex mcp-server` below it.
+#[test]
+fn a_node_that_reports_itself_is_not_the_codex_below_it() {
+    let mut tab = below_node("app=other-agent:state=idle");
+    assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+
+    // An older `rustermd` says no job, and the name of the report is all.
+    let mut tab = below_node("app=claude-code:state=idle");
+    tab.old_rustermd = true;
+    assert_eq!(tab.send("hi"), not(Why::NoBox));
+}
+
+#[test]
+fn a_report_of_an_earlier_job_does_not_name_the_node_in_front() {
+    let mut tab = below_node("app=other-agent:state=done");
+    tab.job = 7;
     assert_eq!(tab.send("hi"), not(Why::NotReported(Program::Codex)));
     assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+}
+
+/// The name of the program itself tells, whatever it reports.
+#[test]
+fn a_codex_in_front_is_codex_also_with_another_report() {
+    let mut tab = below_node("app=other-agent:state=idle");
+    tab.wrapped = false;
+    assert_eq!(tab.send("hi"), not(Why::NotReported(Program::Codex)));
+}
+
+#[test]
+fn a_command_with_more_lines_is_refused() {
+    for text in ["/status\nand more", "/zzz\r\nmore"] {
+        let mut tab = CodexTab::new(FakeCodex::default());
+        let answer = tab.send(text);
+        assert_eq!(answer, not(Why::CommandLines), "{text:?}");
+        assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+        let (reason, _) = answer.not_sent().expect("why");
+        assert!(reason.contains("lines"), "{reason}");
+    }
+    // A new line at the end is no other line, and behind a blank it is a text.
+    for text in ["/status\n", " /status\nand more"] {
+        let mut tab = CodexTab::new(FakeCodex::default());
+        assert_eq!(tab.send(text), Answer::Sent(Draft::None), "{text:?}");
+    }
 }
 
 fn not_entered(tab: &CodexTab) {
