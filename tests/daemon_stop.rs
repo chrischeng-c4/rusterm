@@ -69,6 +69,7 @@ impl Daemon {
         fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("pty.sock");
         let mut command = Command::new(env!("CARGO_BIN_EXE_rusterm"));
+        command.alone();
         // It inherits nothing: what started this test may have left descriptors
         // open, and the programs of the tabs would get them too.
         // SAFETY: `fcntl` may be called between `fork` and `exec`.
@@ -83,7 +84,6 @@ impl Daemon {
         let child = command
             .args(["daemon", "serve", "--socket"])
             .arg(&socket)
-            .alone()
             .env("HOME", &dir)
             .env("TMPDIR", &dir)
             .env("PATH", "/usr/bin:/bin")
