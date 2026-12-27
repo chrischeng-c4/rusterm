@@ -688,5 +688,9 @@ mod reuse_tests;
 mod used_tests;
 
 #[cfg(test)]
+#[path = "resume_waiting_tests.rs"]
+mod waiting_tests;
+
+#[cfg(test)]
 #[path = "resume_guard_tests.rs"]
 pub(crate) mod tests;

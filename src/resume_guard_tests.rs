@@ -893,7 +893,7 @@ pub(crate) fn after(mut shown: Rusterm, exit: bool, claude: Option<ClaudeSession
     shown
 }
 
-fn info(id: &str, resumed: Option<&str>) -> Option<ClaudeSessionInfo> {
+pub(crate) fn info(id: &str, resumed: Option<&str>) -> Option<ClaudeSessionInfo> {
     Some(ClaudeSessionInfo {
         id: id.to_owned(),
         name: None,
