@@ -1,7 +1,8 @@
 //! What one wake of the window costs, with 100 made-up tabs (#329).
 //!
-//! It prints numbers and checks nothing. Nothing here opens a window, and
-//! nothing uses the GPU. Run it in an optimized build and one test at a time:
+//! It prints numbers and checks nothing. Nothing here opens a window, and only
+//! `what_the_window_costs_*` (#432) uses the GPU, for at most 300 pictures in
+//! one test, drawn to a texture. Run it in an optimized build and one test at a time:
 //! the time of a thread is that of all threads with its name in the process.
 //!
 //! ```text
@@ -31,7 +32,7 @@ use rusterm::seen::{self, Seen};
 use support::slow_app::empty_home;
 use support::slow_daemon::SlowDaemon;
 use support::{sh, PATIENCE};
-use surface::CellGridFit;
+use surface::{CellGridFit, ExtendedDisplayList};
 use surface_app::{
     AnimationFrame, AnimationUpdate, Appearance, Application, CloseDecision, DisplayContrast,
     LayoutReport, Queue, Runtime, Shortcut, View,
@@ -134,8 +135,11 @@ impl Application for Timed {
     fn title(&self) -> &str {
         self.app.title()
     }
+    /// Counted with `wake`: it is what runs before the view.
     fn update(&mut self, action: Action) {
+        let start = thread_time();
         self.app.update(action);
+        self.wake.set(self.wake.get() + (thread_time() - start));
     }
     fn attach_queue(&mut self, queue: Queue<Action>) {
         self.app.attach_queue(queue);
@@ -150,7 +154,10 @@ impl Application for Timed {
         self.app.text_scale()
     }
     fn viewport_changed(&mut self, width: f32, height: f32) -> bool {
-        self.app.viewport_changed(width, height)
+        let start = thread_time();
+        let changed = self.app.viewport_changed(width, height);
+        self.wake.set(self.wake.get() + (thread_time() - start));
+        changed
     }
     fn cell_grid_fit_changed(&mut self, id: &str, fit: CellGridFit) -> bool {
         self.app.cell_grid_fit_changed(id, fit)
@@ -194,6 +201,8 @@ struct Window {
     wakes: mpsc::Receiver<()>,
     wake: Rc<Cell<Duration>>,
     view: Rc<Cell<Duration>>,
+    /// What the last layout made, for a picture of it.
+    list: ExtendedDisplayList,
 }
 
 impl Window {
@@ -232,6 +241,7 @@ impl Window {
             wakes,
             wake,
             view,
+            list: ExtendedDisplayList::new(Default::default(), Vec::new()),
         };
         window.draw();
         window
@@ -241,7 +251,8 @@ impl Window {
     fn draw(&mut self) -> usize {
         for frames in 1..=8 {
             let (width, height) = self.size;
-            self.runtime
+            self.list = self
+                .runtime
                 .render_extended(width, height, &mut self.fonts)
                 .expect("a frame");
             if !self.runtime.needs_frame() {
@@ -684,4 +695,447 @@ fn time_until_a_window_that_is_seen_again_is_current() {
             times[14]
         );
     }
+}
+
+// What a person does in a window with many tabs (#432).
+
+/// The tabs of each workspace.
+const MANY: [usize; 8] = [4, 4, 4, 4, 4, 4, 3, 3];
+/// The tabs that have a program which reports. The others are quiet shells.
+const PROGRAMS: usize = 16;
+/// How often each thing is done, and for how many of them a picture is drawn.
+const TIMES: usize = 100;
+const PICTURES: usize = 40;
+/// As `SCRIPT`, and after a file it echoes what is typed.
+const TYPED: &str = "stty -echo; printf ready; IFS= read -r x; cat \"${x#F}\"; stty echo; exec cat";
+
+/// The GPU, which draws to a texture that nobody shows.
+struct Picture {
+    renderer: surface_wgpu::Renderer,
+    target: wgpu::TextureView,
+    size: (u32, u32),
+    scale: f32,
+}
+
+impl Picture {
+    fn new(window: &mut Window, scale: f32) -> Self {
+        let instance = wgpu::Instance::default();
+        let adapter =
+            pollster::block_on(surface_wgpu::Renderer::request(&instance, None)).expect("a GPU");
+        let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let mut renderer =
+            pollster::block_on(surface_wgpu::Renderer::new(&adapter, format)).expect("a renderer");
+        for font in rusterm::fonts() {
+            renderer.text.add_font(font);
+        }
+        let size = (
+            (window.size.0 * scale) as u32,
+            (window.size.1 * scale) as u32,
+        );
+        let target = renderer
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let mut picture = Self {
+            renderer,
+            target,
+            size,
+            scale,
+        };
+        // The first one makes the pipelines and fills the caches.
+        picture.draw(window);
+        picture
+    }
+
+    /// The time of the thread, and on the clock until the GPU is done.
+    fn draw(&mut self, window: &Window) -> (Duration, Duration) {
+        let (clock, start) = (Instant::now(), thread_time());
+        self.renderer
+            .render_extended(
+                &window.list,
+                &self.target,
+                self.size.0,
+                self.size.1,
+                self.scale,
+            )
+            .expect("drawn");
+        self.renderer.device.poll(wgpu::Maintain::Wait);
+        (thread_time() - start, clock.elapsed())
+    }
+}
+
+/// One thing that was done: the time of the thread in each part of it, and the
+/// time on the clock until it was all done.
+#[derive(Clone, Copy, Default)]
+struct Parts {
+    before: Duration,
+    view: Duration,
+    diff: Duration,
+    layout: Duration,
+    picture: Option<(Duration, Duration)>,
+    clock: Duration,
+    wakes: usize,
+}
+
+impl Parts {
+    fn add(&mut self, cost: Cost) {
+        self.before += cost.wake;
+        self.view += cost.view;
+        self.diff += cost.build.saturating_sub(cost.view);
+        self.layout += cost.layout;
+        self.wakes += 1;
+    }
+
+    fn picture(&mut self, (thread, clock): (Duration, Duration)) {
+        let before = self.picture.unwrap_or_default();
+        self.picture = Some((before.0 + thread, before.1 + clock));
+    }
+}
+
+impl Window {
+    /// Does `act`, which builds the view itself, and lays out.
+    fn acted(&mut self, parts: &mut Parts, act: impl FnOnce(&mut Runtime<Timed>)) {
+        self.wake.take();
+        self.view.take();
+        let start = thread_time();
+        act(&mut self.runtime);
+        let built = thread_time();
+        let (wake, view) = (self.wake.get(), self.view.get());
+        let frames = self.draw();
+        parts.add(Cost {
+            wake,
+            view,
+            build: (built - start).saturating_sub(wake),
+            layout: thread_time() - built,
+            frames,
+        });
+    }
+
+    /// Takes wakes until the tab shows `text`, with a picture of the last one.
+    fn until_shown(&mut self, id: u64, text: &str, parts: &mut Parts, gpu: Option<&mut Picture>) {
+        let end = Instant::now() + PATIENCE;
+        while !self.shown_text(id).contains(text) {
+            assert!(Instant::now() < end, "the tab {id} does not show {text}");
+            if let Some(cost) = self.next(Duration::from_millis(100)) {
+                parts.add(cost);
+            }
+        }
+        if let Some(gpu) = gpu {
+            parts.picture(gpu.draw(self));
+        }
+    }
+}
+
+/// The median and the slowest 1 % of `times`, in ms.
+fn spread(mut times: Vec<Duration>) -> String {
+    if times.is_empty() {
+        return "-".to_owned();
+    }
+    times.sort_unstable();
+    let ms = |at: usize| times[at].as_secs_f64() * 1000.;
+    format!(
+        "{:.2}/{:.2}",
+        ms(times.len() / 2),
+        ms((times.len() * 99).div_ceil(100) - 1)
+    )
+}
+
+fn table(what: &str, load_before: f64, all: &[Parts]) {
+    let of = |part: fn(&Parts) -> Duration| spread(all.iter().map(part).collect());
+    let pictured = |part: fn((Duration, Duration)) -> Duration| {
+        spread(all.iter().filter_map(|p| p.picture).map(part).collect())
+    };
+    println!(
+        "| {what} | {:.0}-{:.0} | {} | {} | {} | {} | {} | {} | {} | {:.1} |",
+        load_before,
+        load(),
+        of(|p| p.before),
+        of(|p| p.view),
+        of(|p| p.diff),
+        of(|p| p.layout),
+        pictured(|p| p.0),
+        pictured(|p| p.1),
+        of(|p| p.clock),
+        all.iter().map(|p| p.wakes).sum::<usize>() as f64 / all.len() as f64,
+    );
+}
+
+fn head() {
+    println!(
+        "| what | load | before view | view | diff | layout | picture (thread) \
+         | picture (clock) | all (clock) | builds |\n|---|---|---|---|---|---|---|---|---|---|"
+    );
+}
+
+/// Shells in 8 workspaces. The first tab of the first one echoes.
+fn many_tabs(client: &DaemonClient) -> Vec<Vec<u64>> {
+    let mut all = Vec::new();
+    let mut n = 0;
+    for (workspace, count) in MANY.into_iter().enumerate() {
+        let mut ids = Vec::new();
+        for _ in 0..count {
+            let script = if n == 0 { TYPED } else { SCRIPT };
+            let mut options = sh(script)
+                .env("HOME", std::env::var_os("HOME").expect("a home"))
+                .env("HISTFILE", "/dev/null");
+            options.cwd = "/tmp".into();
+            let name = format!("work-{workspace:02}");
+            let request = SpawnSessionRequest::from_options(name, options, false);
+            ids.push(client.spawn_session(request).expect("a tab").id);
+            n += 1;
+        }
+        all.push(ids);
+    }
+    let end = Instant::now() + PATIENCE;
+    for (at, &id) in all.iter().flatten().enumerate() {
+        while client.tail_lines(id, 1).expect("tail").concat() != "ready" {
+            assert!(Instant::now() < end, "the tab {id} does not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if at > 0 && at <= PROGRAMS {
+            let line = format!("{}\r", report("working", at));
+            client.write_user(id, line.as_bytes()).expect("write");
+        }
+    }
+    all
+}
+
+fn what_the_window_costs(tag: &str, size: (f32, f32), scale: f32) {
+    empty_home();
+    let daemon = SlowDaemon::start(tag);
+    let client = DaemonClient::connect(&daemon.direct).expect("connect");
+    let tabs = many_tabs(&client);
+    let shown = tabs[0][0];
+    let mut window = Window::open(&daemon, size);
+    window.settle(Duration::from_millis(1500));
+    let send = |id: u64, text: &str| {
+        client
+            .write_user(id, format!("{text}\r").as_bytes())
+            .expect("write");
+    };
+    let printed = |id: u64, text: &str| {
+        let end = Instant::now() + PATIENCE;
+        while !client.snapshot(id).expect("a screen").text().contains(text) {
+            assert!(Instant::now() < end, "the tab {id} does not print {text}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // Every tab of the first two workspaces has a full screen.
+    let screen = client.snapshot(shown).expect("a screen").size;
+    let (columns, rows) = (screen.columns.into(), screen.rows.into());
+    let file = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
+    std::fs::write(&file, full_screen(columns, rows) + "\x1b[3;1H\x1b[2K").expect("a file");
+    let filled = format!("F{}", file.display());
+    for workspace in [1, 0] {
+        for at in (0..tabs[workspace].len()).rev() {
+            let id = tabs[workspace][at];
+            if workspace == 1 {
+                window.acted(&mut Parts::default(), |r| {
+                    r.activate("workspace-1").expect("a workspace");
+                });
+            }
+            window.acted(&mut Parts::default(), |r| {
+                r.activate(&format!("session-{at}")).expect("a tab");
+            });
+            window.settle(Duration::from_millis(300));
+            send(id, &filled);
+            window.until_shown(id, "a_longer_name", &mut Parts::default(), None);
+        }
+        window.acted(&mut Parts::default(), |r| {
+            r.activate("workspace-0").expect("a workspace");
+        });
+        window.settle(Duration::from_millis(300));
+    }
+    let _ = std::fs::remove_file(&file);
+    let mut gpu = Picture::new(&mut window, scale);
+    println!(
+        "\n30 tabs in 8 workspaces, window {}x{} at scale {scale}, screen {columns}x{rows}, \
+         ms median/slowest 1 % of {TIMES} ({PICTURES} pictures)\n",
+        size.0, size.1
+    );
+    head();
+
+    // To a tab and to a workspace that printed while it was not shown.
+    for (what, ids, targets) in [
+        (
+            "change of tab",
+            ["session-1", "session-0"],
+            [tabs[0][1], tabs[0][0]],
+        ),
+        (
+            "change of workspace",
+            ["workspace-1", "workspace-0"],
+            [tabs[1][0], tabs[0][0]],
+        ),
+    ] {
+        let (mut first, mut newest) = (Vec::new(), Vec::new());
+        let load_before = load();
+        for n in 0..TIMES {
+            let (id, target) = (ids[n % 2], targets[n % 2]);
+            let text = format!("new-{n:03}");
+            // The echoing tab prints what it is sent by itself.
+            send(target, &format!("\x1b[4;1H{text} "));
+            printed(target, &text);
+            window.settle(Duration::from_millis(40));
+            let clock = Instant::now();
+            let mut parts = Parts::default();
+            window.acted(&mut parts, |r| {
+                r.activate(id).expect("a change");
+            });
+            if n < PICTURES / 2 {
+                parts.picture(gpu.draw(&window));
+            }
+            parts.clock = clock.elapsed();
+            first.push(parts);
+            let gpu = (n < PICTURES / 2).then_some(&mut gpu);
+            window.until_shown(target, &text, &mut parts, gpu);
+            parts.clock = clock.elapsed();
+            newest.push(parts);
+            window.settle(Duration::from_millis(60));
+        }
+        table(&format!("{what}, first picture"), load_before, &first);
+        table(
+            &format!("{what}, until the new screen"),
+            load_before,
+            &newest,
+        );
+    }
+
+    // A key in the shown tab while 5 others print.
+    let printing: Vec<u64> = tabs.iter().flatten().copied().skip(1).take(5).collect();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for tick in 0_usize.. {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                for &id in &printing {
+                    send(id, &format!("\x1b7\x1b[5;1H* Working {tick}\x1b8"));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        window.settle(Duration::from_millis(40));
+        let (mut keys, mut typed) = (Vec::new(), String::new());
+        let load_before = load();
+        for n in 0..TIMES {
+            if n % 40 == 0 {
+                typed.clear();
+                send(shown, "\x1b[3;1H\x1b[2K\x1b[3;1H");
+                window.settle(Duration::from_millis(100));
+            }
+            let letter = char::from(b'a' + (n % 26) as u8).to_string();
+            typed.push_str(&letter);
+            let clock = Instant::now();
+            let mut parts = Parts::default();
+            window.acted(&mut parts, |r| {
+                r.dispatch(surface_app::Event::Text(letter)).expect("a key");
+            });
+            let gpu = (n < PICTURES).then_some(&mut gpu);
+            window.until_shown(shown, &typed, &mut parts, gpu);
+            parts.clock = clock.elapsed();
+            keys.push(parts);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        table("a key, 5 other tabs print", load_before, &keys);
+        stop.store(true, Ordering::Relaxed);
+    });
+    window.settle(Duration::from_millis(500));
+
+    // Steps of a resize, as a drag of the corner makes them.
+    let mut steps = Vec::new();
+    let load_before = load();
+    for n in 0..TIMES {
+        let out = (n % 20).min(20 - n % 20) as f32 * 12.;
+        let (width, height) = (size.0 - out, size.1 - out / 2.);
+        let clock = Instant::now();
+        let mut parts = Parts::default();
+        window.size = (width, height);
+        window.acted(&mut parts, |r| {
+            r.set_viewport(width, height).expect("a size");
+        });
+        // The wait for a wake that does not come is not part of the step.
+        let done = clock.elapsed();
+        // What the step before asked for comes in the same frame time.
+        while let Some(cost) = window.next(Duration::from_millis(16)) {
+            parts.add(cost);
+        }
+        parts.clock = done;
+        if n < PICTURES {
+            let picture = gpu.draw(&window);
+            parts.picture(picture);
+            parts.clock += picture.1;
+        }
+        steps.push(parts);
+    }
+    table("a step of a resize", load_before, &steps);
+    window.size = size;
+    window.acted(&mut Parts::default(), |r| {
+        r.set_viewport(size.0, size.1).expect("a size");
+    });
+    window.settle(Duration::from_millis(500));
+
+    // Wakes with no change, and with a change of a tab that is not shown.
+    for hidden in [false, true] {
+        let mut wakes = Vec::new();
+        let load_before = load();
+        for n in 0..TIMES {
+            let clock = Instant::now();
+            let mut parts = Parts::default();
+            if hidden {
+                let id = tabs[5][0];
+                send(id, &report(["working", "blocked"][n % 2], n));
+                let cost = window.next(Duration::from_secs(5));
+                parts.add(cost.unwrap_or_else(|| {
+                    let screen = client.snapshot(id).expect("a screen").text();
+                    panic!("no wake for change {n}: {screen:?}")
+                }));
+            } else {
+                parts.add(window.run());
+            }
+            if n < PICTURES / 2 {
+                parts.picture(gpu.draw(&window));
+            }
+            parts.clock = clock.elapsed();
+            wakes.push(parts);
+            if hidden {
+                window.settle(Duration::from_millis(40));
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let what = if hidden {
+            "a wake, only a hidden tab changed"
+        } else {
+            "a wake, nothing changed"
+        };
+        table(what, load_before, &wakes);
+    }
+    println!("\n{} nodes", window.runtime.dom().len());
+}
+
+#[test]
+#[ignore = "a measurement, run in an optimized build and alone"]
+fn what_the_window_costs_on_a_laptop() {
+    what_the_window_costs("costs-small", SIZES[0], 2.);
+}
+
+#[test]
+#[ignore = "a measurement, run in an optimized build and alone"]
+fn what_the_window_costs_on_a_large_display() {
+    what_the_window_costs("costs-large", SIZES[1], 1.);
 }
