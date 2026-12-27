@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Sender};
 use super::*;
 use crate::daemon::{DaemonServer, DaemonTabLayout, DaemonWorkspaceLayout};
 use crate::home::Alone;
-use crate::terminal::{Cursor, CursorShape, LinkRun, SpawnOptions};
+use crate::terminal::{Cursor, CursorShape, LinkRun, MouseMode, SpawnOptions};
 
 /// The allocator of the system, with a count for each thread. It serves all
 /// unit tests, so it does nothing else.
@@ -58,7 +58,11 @@ fn allocations<T>(work: impl FnOnce() -> T) -> (u64, T) {
 /// machine; nothing here comes near it.
 const PATIENCE: Duration = Duration::from_secs(30);
 
-const ASK: DaemonRequest = DaemonRequest::Snapshot { id: 7 };
+/// The question without the name of a form, as a window before #335 asks it.
+const ASK: DaemonRequest = DaemonRequest::Snapshot {
+    id: 7,
+    forms: Vec::new(),
+};
 
 fn screen(columns: u16, rows: u16, cell: impl Fn(usize) -> Cell) -> Snapshot {
     let count = usize::from(columns) * usize::from(rows);
@@ -737,7 +741,10 @@ fn tagged(line: &str) -> Snapshot {
 
 /// The whole question as it was before (#314), on a connection that stays.
 fn asked_as_the_enum(conn: &mut RpcConn, id: SessionId) -> Snapshot {
-    let mut question = serde_json::to_vec(&DaemonRequest::Snapshot { id }).unwrap();
+    let mut question = serde_json::to_vec(&DaemonRequest::Snapshot {
+        id,
+        forms: Vec::new(),
+    }).unwrap();
     question.push(b'\n');
     conn.writer.write_all(&question).unwrap();
     let mut line = String::new();

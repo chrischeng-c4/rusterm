@@ -11,6 +11,14 @@ use crate::daemon::DaemonState;
 /// The send buffer that macOS gives a Unix socket by itself.
 const SMALL: usize = 8 * 1024;
 
+/// The question for a screen without the name of a form: today's form.
+fn before_runs(id: SessionId) -> DaemonRequest {
+    DaemonRequest::Snapshot {
+        id,
+        forms: Vec::new(),
+    }
+}
+
 /// A `rustermd` in this process, with its files in a folder of its own.
 struct Real {
     folder: PathBuf,
@@ -65,7 +73,7 @@ impl Real {
     /// A connection that has asked for a screen and has read nothing.
     fn asked(&self, id: SessionId) -> RpcConn {
         let mut conn = RpcConn::connect(&self.socket).unwrap();
-        ask(&mut conn, &DaemonRequest::Snapshot { id });
+        ask(&mut conn, &before_runs(id));
         conn
     }
 }
@@ -154,7 +162,7 @@ fn a_screen_is_sent_whole_before_anything_of_it_is_read() {
         assert!(read_in_pieces(&mut conn.reader).1 == answer.as_bytes());
 
         // A connection that is used again sends the next one whole too.
-        ask(&mut conn, &DaemonRequest::Snapshot { id });
+        ask(&mut conn, &before_runs(id));
         let again = put(conn.reader.get_ref(), answer.len());
         assert_eq!(again, answer.len(), "{name}, second answer");
     }
@@ -326,7 +334,7 @@ fn measure_the_way_of_a_screen() {
                 let start = Instant::now();
                 conn.call(&DaemonRequest::ProgramStatus { id }).unwrap();
                 let state = Instant::now();
-                ask(&mut conn, &DaemonRequest::Snapshot { id });
+                ask(&mut conn, &before_runs(id));
                 conn.reader.fill_buf().unwrap();
                 let first = Instant::now();
                 let (reads, line) = read_in_pieces(&mut conn.reader);

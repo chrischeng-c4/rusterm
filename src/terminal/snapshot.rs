@@ -40,6 +40,11 @@ impl CellFlags {
     pub const fn bits(self) -> u8 {
         self.0
     }
+
+    /// The flags with these bits. Each of the eight has a meaning.
+    pub(crate) const fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
 }
 
 impl std::ops::BitOr for CellFlags {
