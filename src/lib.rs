@@ -1468,6 +1468,15 @@ impl Rusterm {
             .flatten()
     }
 
+    /// The folder of the changes line, only while the line can be seen.
+    fn counted_folder(&self) -> Option<PathBuf> {
+        let session = self.inspected()?;
+        // The Processes page of an agent tab has no changes line.
+        let shown = session.program == Program::Shell
+            || self.inspector_page == process_page::InspectorPage::Overview;
+        session.path.clone().filter(|_| shown)
+    }
+
     /// When the elapsed time that the window shows changes next.
     fn next_tick(&self) -> Option<Instant> {
         let session = self.inspected()?;
@@ -3391,6 +3400,8 @@ fn window(
         let (answered, answers) = cx.channel::<Answer>();
         let (telemetry_tx, telemetry_rx) = cx.channel::<TelemetrySnapshot>();
         let (sys_tx, sys_rx) = cx.channel::<SystemMetrics>();
+        // Before the sessions take it.
+        let seen = seen::of_the_next_window();
         // Before all else: without its threads this window shows no tabs.
         let due = woken.clone();
         let sessions = Sessions::new_with_daemon(
@@ -3640,6 +3651,7 @@ fn window(
         let counter = inspector::ChangesWorker::start(move |folder, changes| {
             counted.send((folder, changes));
         });
+        counter.watch(&seen);
         // The lookup reads the disk on a thread of its own, and wakes the window
         // when there is another line.
         let (woke, wakes) = cx.channel::<()>();
@@ -3672,10 +3684,7 @@ fn window(
         let asked_tick = std::cell::Cell::new(None);
         let asked_folder = RefCell::new(None::<PathBuf>);
         effect(move || {
-            let (tick, folder) = state.with(|h| {
-                let folder = h.inspected().and_then(|session| session.path.clone());
-                (h.next_tick(), folder)
-            });
+            let (tick, folder) = state.with(|h| (h.next_tick(), h.counted_folder()));
             if asked_tick.replace(tick) != tick {
                 ticker.at(tick);
             }

@@ -51,7 +51,19 @@ Now it sleeps until macOS says that somebody connects, or until it is told to st
 - **An error that stays**, such as no more open files, does not keep the thread busy: it waits 100 ms (`ACCEPT_PAUSE`) before it tries again. Each try without a free file costs one waiting connection, so about 10 in a second: macOS closes it, and the one that asked sees the end of the connection and can try again. The others stay in the queue of the socket meanwhile, and those that are left when files are free again are served.
 - **At the end `rustermd` removes the socket file only when it is still its own.** It remembers the file that it made. Before, it removed whatever was at the path, and a newer `rustermd` with its tabs could not be reached any more.
 - The start with the file of an earlier `rustermd` and the check of the user on the other end are as they were.
-- **Two threads still look at fixed times**, every 50 ms each: one for SIGTERM and SIGINT (`rustermd-signal`), one for the time limit of a stop (`rustermd-stop-limit`). They hold up no connection, but an idle `rustermd` still wakes about 40 times in a second for them.
+- A stop and its two threads are [below](#how-rustermd-waits-for-a-stop-372).
+
+This is in `rustermd` alone, so the user has it after the next start of `rustermd`.
+
+### How `rustermd` waits for a stop (#372)
+
+Two threads wait for a stop: `rustermd-signal` for SIGTERM and SIGINT, and `rustermd-stop-limit` for the start of any stop, from which it counts the time limit. Before, each looked every 50 ms, so an idle `rustermd` woke up to 40 times in a second for them.
+
+Now both sleep until there is something to do. An idle `rustermd` without a tab, or with quiet shells, woke 37 times in a second before and does not wake now (release build, 60 s). With a tab of `rush` it still wakes twice in a second to ask the daemon of Rush.
+
+- **The signal handler writes one byte** to a pair of sockets that is made before the handler is set. It does nothing else: a signal can come in the middle of any call, also of one that holds a lock. `rustermd-signal` sleeps in a read at the other end. A signal that comes during the start waits there until the thread reads it. The write does not block; when the buffer is full, a byte is there already, so no signal is lost. The handler puts back `errno`, which the interrupted call may be about to read.
+- **A program in a tab gets nothing of it.** Both ends close when a program starts, and a handler that is set is the default again there. `rustermd` changes no signal mask.
+- **The time limit sleeps on a condition** of the state. `DaemonState::shutdown` wakes it before it waits for anything, so it counts also when that stop hangs, whoever asked for it: the request `shutdown`, a signal or the end of the accept loop.
 
 This is in `rustermd` alone, so the user has it after the next start of `rustermd`.
 

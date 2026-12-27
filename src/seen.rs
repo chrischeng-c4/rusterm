@@ -65,6 +65,12 @@ pub fn tell_next_window(seen: &Seen) {
     NEXT.set(Some(seen.clone()));
 }
 
+/// What [`tell_next_window`] has left for this window, for one that looks
+/// before [`of_this_window`] takes it.
+pub(crate) fn of_the_next_window() -> Seen {
+    NEXT.with_borrow(Clone::clone).unwrap_or_default()
+}
+
 /// What [`tell_next_window`] has left for this window.
 pub(crate) fn of_this_window() -> Seen {
     NEXT.take().unwrap_or_default()

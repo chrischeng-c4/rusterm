@@ -20,7 +20,7 @@ The panel part of #63 is in the code (`src/inspector.rs`). Where the sections be
 - **Context row**: it keeps the path (its start is cut when there is no room), the branch and the button. The program, the session name, the number of active commands, the process totals, the OSC 7501 state, task, progress and sub-tasks, and the Auto-Ask pill are in the panel. "Back to Terminal" is at the top of the telemetry panel. The lifecycle words at the right end are gone: the tab icon and the notices of the terminal area show the same.
 - **Auto-Ask** is in the panel of shell tabs too, because it is the way to the tab settings.
 - **Not done**: the polite live region of the status line (6.4). Surface has no API for it.
-- **Changes line**: git runs on a thread of its own, only for the shown folder, at most once in 10 seconds, with a time limit of 10 seconds and without external helpers. It counts against `HEAD`. A folder without changes or without a repository has no line. A count that fails is no count (#245, section 2.1).
+- **Changes line**: git runs on a thread of its own, only for the shown folder and only while the line can be seen (section 2.2), at most once in 10 seconds, with a time limit of 10 seconds and without external helpers. It counts against `HEAD`. A folder without changes or without a repository has no line. A count that fails is no count (#245, section 2.1).
 - **Not in #63**, done later: "Start Claude" and "Resume recent session" (#75, section 4), the Processes page (#64, section 3.1.6) and the pull request line (#65, section 3.2).
 
 ## 1. What the Inspector shows
@@ -104,6 +104,35 @@ A count is several `git` calls, and a number is only right when all of them work
 - **What is kept.** The last good count of the same folder, in memory only. Each folder has its own, so another tab or another folder never shows it. It is dropped when the folder is no repository any more, and when a count fails and the folder at that path is another one than at the last good count (it was removed and made again).
 - **For how long.** Until the next good count, without an end. The count is tried again every 10 seconds while the folder is shown. When it keeps failing, the old number stays, and nothing on the screen says that it is old. A folder that never had a good count has no line.
 - **Why not remove the line.** A busy Mac makes a step late now and then. The line would go and come back, and that says "no changes" about a folder that has some.
+
+### 2.2 The `git` calls of one count (#449)
+
+A count starts `git` three times. Each call is `git -C <folder> --no-pager --no-optional-locks -c core.fsmonitor=false -c core.hooksPath=/dev/null` and then:
+
+| Order | Call | For |
+|---|---|---|
+| 1 | `config --includes --show-scope --name-only -z --get-regexp '^(filter\.\|core\.worktree$)'` | The filters to switch off, and whether call 2 can be trusted |
+| 2 | `ls-files --others --exclude-standard -z` | The new files, and whether there is a repository |
+| 3 | `diff --no-ext-diff --no-textconv --ignore-submodules=dirty -M --raw --numstat -z HEAD --` | The kind and the lines of each tracked file |
+
+These are plain forms, so that Rush can take them over (#447). `-c` options and the environment (no lock, pager, prompt or transport; filters set to nothing) are part of each call.
+
+- **Names are read with `-z`.** Without it git quotes a name that is not ASCII, and the file of that name is not found, so its lines were not counted. With `-z` a name is as it is, with spaces, tabs, quotes and line breaks.
+- **A renamed file is one file.** `--raw` and `--numstat` of the same call both give the old and the new name, and the new one counts. `-M` is given, so the answer does not depend on `diff.renames`. A file that was renamed and changed so much that git does not see a rename is one deleted and one added file. Two separate calls read the new name in two forms (`new.txt` and `{old => new}.txt`) and counted such a file twice.
+- **No repository.** Call 2 ends with an error where there is no repository or no working tree. Only then is `rev-parse --is-inside-work-tree` asked, and only its own word "no" or "not a git repository" counts as no repository; every other answer is a failure. So a failure of `ls-files` is never mistaken for a folder without a repository.
+- **A working tree somewhere else.** With `core.worktree` pointing outside the folder, call 2 succeeds and lists the files of that other tree. So when call 1 finds `core.worktree`, `rev-parse` is asked too. A submodule sets it, and costs one start more.
+- **Call 1 is made for each count.** It decides which filters are switched off. A change of the configuration between two counts (in the repository, in a file that it includes, or in a file of a worktree) cannot be seen without reading it, so no answer is kept.
+- **A repository without a commit** costs two calls more (`rev-parse --verify --quiet HEAD`, `symbolic-ref --quiet HEAD`), after call 3 has failed.
+
+### 2.3 No count while nobody can see it (#449)
+
+A count is made only when the line can be seen:
+
+- the Inspector is open and the window is wide enough,
+- its page shows the line: the Overview of an agent tab, or a shell tab,
+- macOS does not say that no part of a window of the app can be seen (`src/seen.rs`, as for [the screen of the tab in view](window-and-rustermd.md#a-window-that-nobody-sees-329)).
+
+When the line can be seen again, a count that is older than 10 seconds is made at once. **Limit:** a key in the terminal does not tell the count that the window is in use, so when macOS loses its "seen" message the old number stays until macOS says it again (it does when the app becomes active).
 
 ## 3. Data contract for the background parts
 
@@ -465,6 +494,9 @@ Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exis
 | #245 | 3. No repository, no line | `a_folder_that_is_no_repository_any_more_loses_its_count`, `the_changes_line_counts_a_repository_and_is_absent_elsewhere` | unit, integration |
 | #245 | 4. A repository without a commit counts its new files | `a_repository_without_a_commit_counts_its_new_files`, `a_branch_that_cannot_be_read_is_not_a_repository_without_a_commit` | unit |
 | #245 | A kept count does not outlive its folder | `a_failed_count_shows_no_number_of_another_folder`, `a_folder_that_was_made_again_does_not_keep_the_old_count` | unit (worker) |
+| #449 | A renamed file is one file; new files count their lines for every name | `a_renamed_file_is_one_file`, `a_renamed_and_changed_file_is_one_file_with_its_own_lines`, `the_lines_of_a_new_file_count_for_every_name`, `a_tracked_file_with_an_unusual_name_counts_its_lines` | unit |
+| #449 | Three starts of git, and "no repository" is still certain | `a_count_starts_git_three_times`, `a_working_tree_that_is_elsewhere_is_no_repository`, `a_working_tree_that_the_configuration_names_is_counted`, `a_folder_without_a_working_tree_is_no_repository`, `a_step_that_finds_no_repository_inside_one_is_a_failure` | unit |
+| #449 | No count while nobody can see the line | `a_folder_is_counted_only_while_its_line_can_be_seen`, `nothing_is_counted_without_a_folder`, `nothing_is_counted_while_nobody_sees_the_window` | unit |
 
 ## 8. Out of scope
 
