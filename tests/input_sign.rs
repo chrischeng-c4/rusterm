@@ -58,7 +58,9 @@ fn the_sign_is_off_as_a_registered_default_and_nothing_is_written() {
     unsafe { defaults.setVolatileDomain_forName(&argument_domain(true), argument) };
     turn_off_for_this_app();
     assert!(defaults.boolForKey(&key), "the argument domain wins");
-    defaults.removeVolatileDomainForName(argument);
+    let empty: Retained<NSDictionary<NSString, AnyObject>> =
+        NSDictionary::from_slices::<NSString>(&[], &[]);
+    unsafe { defaults.setVolatileDomain_forName(&empty, argument) };
     assert!(!defaults.boolForKey(&key), "back to the registered default");
     assert!(!in_persistent(&process));
 }
