@@ -171,6 +171,12 @@ Codex. `tab send --no-enter` types exactly what it is told, as before.
 
 ## Limits
 
+- `[Pasted text #1 N chars]` of `agy` was measured with ASCII only. Should `agy`
+  count bytes there, a long line of Chinese is not recognised: Enter is not
+  pressed, the text stays in the box, and the sender is told.
+- A shell in whose tab the report of an `agy` stays, and that does not mark its
+  prompt, gets no message: there is no box to read. `agy` takes its report back
+  when it ends with `/exit`.
 - Claude Code and `agy` can change how their box looks. Then the box cannot be read, nothing is typed, and the sender is told. The tests use a stand-in and do not notice such a change.
 - A question that appears between the last look and the Enter gets the Enter. That is some milliseconds. Keys of the user have the same risk.
 - With vim mode in normal mode a `!command` before a blank is text and not a command. So one of several lines, or one for a box with only blanks, is not sent there: it stays in the box, and the sender is told.
