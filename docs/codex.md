@@ -35,8 +35,7 @@ measurement, the second tab got the `RUSTERM_SESSION_ID` of the first one, so
 With `--no-daemon` a tab gets its own environment, also while the server runs.
 
 Decided by the owner on 2026-12-27: Rusterm starts `codex` with `--no-daemon`,
-and for a typed `codex` it adds it through a command of its own that only tabs
-see. Settings of the user do not change.
+also for a typed `codex` in a tab. Settings of the user do not change.
 
 ## Measured with `codex` 0.180.0 on macOS, 2026-12-27
 
@@ -63,28 +62,41 @@ no real model.
 
 ## Hooks
 
-A hook runs only after the user approves it in Codex. The approval is kept in
-`config.toml` of `CODEX_HOME`, and it covers the definition of the hook, not the
-contents of the script: a changed script keeps it, a changed command asks again.
-Text that a `SessionStart` hook returns as `additionalContext` reaches the model.
+Decided by the owner on 2026-12-27, for Claude Code, `agy` and Codex together:
+the start hook is brought in when the agent starts, and Rusterm writes to no
+settings of an agent ([#422](https://github.com/chrischeng-c4/rusterm/issues/422)).
+For Codex this is `--no-daemon` with `-c 'hooks.SessionStart=[…]'`. How the
+arguments are added is decided there, together with `rush`; Codex takes it over.
 
-There are two ways to bring a hook in. Both were measured, except `hooks.json`
-together with a change of the command.
+- Codex asks the user once to approve the hook and writes that to `config.toml`
+  of `CODEX_HOME`. The user presses it. Rusterm never skips it, neither with
+  `trusted_hash` nor with `--dangerously-bypass-hook-trust`.
+- The approval covers the definition of the hook, not the contents of the script.
+  So the command string does not change after it is released, and what changes
+  goes into the script.
+- Measured: the text of `additionalContext` reaches the model, no `hooks.json` is
+  made, hooks of the user run beside it, a changed command asks again.
+- A `codex` started by its full path or from another shell gets no start text,
+  and no `--no-daemon` either: on the shared server it can get the environment of
+  another tab.
 
-| | `hooks.json` in `CODEX_HOME` | `-c 'hooks.SessionStart=[…]'` at the start |
-|---|---|---|
-| Files that Rusterm writes | `hooks.json` | none |
-| Approval of the user | once | once, also written to `config.toml` |
-| Also in a `codex` outside Rusterm | yes (the script does nothing there) | no |
-| The user's own hooks | stay, if Rusterm merges into the file | run beside it |
+### Risk: `-c` is deprecated
 
-The help of 0.180.0 marks `-c` as deprecated. From the source, not measured: the
-approval of a hook that comes with `-c` is keyed on its place, not on the program
-that passed it, so two programs that both pass a `SessionStart` hook would replace
-each other's approval.
+The help of 0.180.0 marks `-c` as deprecated. If Codex removes it, `codex` in a
+tab may fail to start, or start without the hook.
 
-The owner chose `hooks.json` on 2026-12-27, before `-c` was measured. The choice
-between the two is open again.
+- How it is noticed (proposed, not built): at a new version of Codex, repeat the
+  two checks "it starts with these arguments" and "the start text reaches the
+  model". In use, a tab that reports a turn while the hook never ran is the sign.
+- The way back: start `codex` with `--no-daemon` only, without start text.
+  Writing `hooks.json` instead would change the decision above and needs the
+  owner.
+
+### Known limit (inferred from the source, not measured)
+
+The approval of a hook that comes with `-c` is keyed on its place, not on the
+program that passed it. Another program that also passes a `SessionStart` hook
+with `-c` uses the same key, so the two would replace each other's approval.
 
 ## Other facts
 
