@@ -158,6 +158,8 @@ pub(crate) struct Scanner {
     dir: Mutex<Option<PathBuf>>,
     shells: Shells,
     table: Table,
+    /// When the process with an id started.
+    starts: Starts,
     walks: AtomicUsize,
     #[cfg(test)]
     pass_threads: Mutex<Vec<std::thread::ThreadId>>,
@@ -175,6 +177,7 @@ impl Scanner {
             dir: Mutex::new(claude_session::default_sessions_dir()),
             shells,
             table,
+            starts: claude_session::starts(),
             walks: AtomicUsize::new(0),
             #[cfg(test)]
             pass_threads: Mutex::default(),
@@ -863,6 +866,14 @@ impl ScanLoop {
         self.limiter.request();
     }
 }
+
+#[cfg(test)]
+#[path = "claude_scan_walks_tests.rs"]
+mod walks_tests;
+
+#[cfg(test)]
+#[path = "claude_scan_cost_tests.rs"]
+mod cost_tests;
 
 #[cfg(test)]
 #[path = "claude_scan_ended_tests.rs"]

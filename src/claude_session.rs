@@ -1291,6 +1291,20 @@ fn pairs(answer: &[u8], asker: &Asker, answers: impl Fn(u32) -> bool) -> Option<
     asks.then_some(found)
 }
 
+/// A process of the table, with its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Listed {
+    pub(crate) pid: u32,
+    pub(crate) ppid: u32,
+    /// Unix microseconds, as `proc_bsdinfo` says it.
+    pub(crate) started_us: u64,
+}
+
+/// [`list_pid_ppid`] with the start of each process.
+pub(crate) fn list_processes() -> Vec<Listed> {
+    Vec::new()
+}
+
 /// Lists `(pid, ppid)` for the living processes of this user.
 pub(crate) fn list_pid_ppid() -> Vec<(u32, u32)> {
     #[cfg(test)]
@@ -2548,3 +2562,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "claude_session_list_tests.rs"]
+mod list_tests;

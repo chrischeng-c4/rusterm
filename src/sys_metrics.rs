@@ -653,6 +653,14 @@ fn mach_timebase_ratio() -> (u64, u64) {
 
 const PROC_ALL_PIDS: u32 = 1;
 
+/// How often this thread asked a process for its CPU time and memory.
+#[cfg(test)]
+pub(crate) mod counted {
+    thread_local! {
+        pub(crate) static TASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+}
+
 fn list_proc_samples(numer: u64, denom: u64) -> Vec<ProcSample> {
     // SAFETY: Standard macOS libproc `proc_listpids` + `proc_pidinfo` calls.
     unsafe {
@@ -689,6 +697,8 @@ fn list_proc_samples(numer: u64, denom: u64) -> Vec<ProcSample> {
             {
                 continue;
             }
+            #[cfg(test)]
+            counted::TASKS.set(counted::TASKS.get() + 1);
             let mut task: libc::proc_taskinfo = zeroed();
             let task_sz = size_of::<libc::proc_taskinfo>() as c_int;
             let (rss_bytes, cpu_time_ns) = if libc::proc_pidinfo(
@@ -1024,6 +1034,14 @@ impl Drop for SysMetricsSampler {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "sys_metrics_walk_tests.rs"]
+mod walk_tests;
+
+#[cfg(test)]
+#[path = "sys_metrics_cost_tests.rs"]
+mod cost_tests;
 
 #[cfg(test)]
 mod tests {
