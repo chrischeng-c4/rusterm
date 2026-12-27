@@ -158,7 +158,9 @@ fn the_window_and_its_menus_in_pictures() {
     shot.write(&folder, "profile-menu");
 
     let mut shot = Shot::open(SIZE, sample(1, 3));
-    shot.runtime.activate("tab-count").expect("the list of tabs");
+    shot.runtime
+        .activate("tab-count")
+        .expect("the list of tabs");
     shot.write(&folder, "tab-list");
 
     // A low window: the menu of a tab stays in view and its focus ring shows.

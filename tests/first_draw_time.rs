@@ -128,7 +128,10 @@ fn first_draw_of_a_new_screen() {
         let _ = text.add_font_file(path);
     }
     // The faces are loaded once, as they are after the first frame of a window.
-    let (_, warm) = cached_grid_rows(&mut text, &[grid((200, 60), screen((200, 60), 0, Words::Half))]);
+    let (_, warm) = cached_grid_rows(
+        &mut text,
+        &[grid((200, 60), screen((200, 60), 0, Words::Half))],
+    );
     drop(warm);
     println!("font {FONT_FAMILY}, {SAMPLES} samples per screen, pause {PAUSE:?}");
     for (size, words, label) in CASES {
