@@ -37,6 +37,24 @@ const NEXT_TRY: Duration = Duration::from_millis(250);
 const STAYS: Duration = Duration::from_secs(2);
 
 /// The tab, for the one who types into it.
+/// A write that was on its way when the tab was closed: nobody waits for its
+/// answer, and it can still arrive.
+#[derive(Debug)]
+struct OnItsWay;
+
+impl std::fmt::Display for OnItsWay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the tab was closed while the write was on its way")
+    }
+}
+
+impl std::error::Error for OnItsWay {}
+
+/// The error of such a write. A plain `Interrupted` is one that never left.
+pub(crate) fn on_its_way() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, OnItsWay)
+}
+
 pub(crate) trait Tab {
     fn look(&mut self) -> io::Result<Now>;
     /// One write of its own.
@@ -1231,6 +1249,9 @@ mod tests {
         closed_after: Option<usize>,
         /// The same, right when the Enter is to be written.
         closed_at_enter: bool,
+        /// The tab is closed while this write is on its way: it arrives, and
+        /// nobody hears that it did.
+        closed_during: Option<usize>,
         /// How often it was looked at, and in which look the program is at work
         /// for the first time. A question is answered by then.
         looks: usize,
@@ -1309,6 +1330,7 @@ mod tests {
                 leaves: None,
                 closed_after: None,
                 closed_at_enter: false,
+                closed_during: None,
                 looks: 0,
                 works_from: None,
                 worked_after: None,
@@ -1462,6 +1484,9 @@ mod tests {
             if self.lost_write == Some(self.writes.len()) {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
+            if self.closed_during == Some(self.writes.len()) {
+                return Err(on_its_way());
+            }
             Ok(())
         }
 
@@ -1547,6 +1572,43 @@ mod tests {
         assert_eq!(outcome, Outcome::NotDone, "{reason}");
         assert!(reason.contains("Enter was not pressed"), "{reason}");
         assert!(tab.claude.sent.is_empty());
+    }
+
+    /// What the sender reads when the tab is closed while the write of this
+    /// number is on its way, after all went well up to there.
+    fn closed_during(write: usize, claude: FakeClaude, whom: For) -> (String, Outcome, Model) {
+        let mut tab = Model::new(claude);
+        tab.closed_during = Some(write);
+        let answer = held(&mut tab, "hi", whom);
+        assert_eq!(tab.writes.len(), write);
+        let (reason, outcome) = answer.not_sent().expect("not sent");
+        (reason, outcome, tab)
+    }
+
+    /// The Enter arrives: "not sent" would make the sender send it twice.
+    #[test]
+    fn an_enter_that_is_on_its_way_may_have_been_sent() {
+        for (write, claude, whom) in [
+            (2, FakeClaude::default(), For::Anyone),
+            (3, FakeClaude::with_draft("mine"), For::Anyone),
+            (2, FakeClaude::default(), KEYS),
+        ] {
+            let (reason, outcome, tab) = closed_during(write, claude, whom);
+            assert_eq!(tab.claude.sent, ["hi"]);
+            assert_eq!(outcome, Outcome::Unknown, "{reason}");
+            assert!(reason.contains("may have been sent"), "{reason}");
+            assert!(!reason.contains("Enter was not pressed"), "{reason}");
+        }
+    }
+
+    /// No Enter follows it, so that much is certain.
+    #[test]
+    fn a_paste_that_is_on_its_way_can_stand_in_the_box() {
+        let (reason, outcome, tab) = closed_during(1, FakeClaude::default(), For::Anyone);
+        assert_eq!(tab.claude.text, "hi");
+        assert_eq!(outcome, Outcome::NotDone, "{reason}");
+        assert!(reason.contains("Enter was not pressed"), "{reason}");
+        assert!(reason.contains("still be in the input box"), "{reason}");
     }
 
     /// Several lines get a blank and two Backspaces first.

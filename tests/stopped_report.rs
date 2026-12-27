@@ -286,12 +286,19 @@ fn a_status_request_after_fg_is_answered() {
     std::thread::spawn(move || loop {
         let back = asks.status().map(|status| {
             status.sessions.iter().any(|session| {
-                let app = session.status.as_ref().and_then(|status| status.app.as_ref());
+                let app = session
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.app.as_ref());
                 app.is_some()
             })
         });
         let done = !matches!(back, Ok(false));
-        if answered.send(back.map_err(|error| error.to_string())).is_err() || done {
+        if answered
+            .send(back.map_err(|error| error.to_string()))
+            .is_err()
+            || done
+        {
             return;
         }
         std::thread::sleep(Duration::from_millis(10));
