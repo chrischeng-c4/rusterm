@@ -11,6 +11,12 @@ plain terminal there.
 
 ## Order of work
 
+Decided by the owner on 2026-12-27: the messages of part 3 (#414) are built now,
+so that agents of different kinds can write to each other through
+`rusterm msg send`. Part 1 (#412) changes the same files as the fixes of
+[#376](https://github.com/chrischeng-c4/rusterm/issues/376), [#125](https://github.com/chrischeng-c4/rusterm/issues/125), [#289](https://github.com/chrischeng-c4/rusterm/issues/289), [#281](https://github.com/chrischeng-c4/rusterm/issues/281), so its code starts when they are merged.
+Parts 4 and 5 follow.
+
 | Part | What the user gets | Visible |
 |---|---|---|
 | 1. Resume | An `agy` tab comes back to its conversation after a restart or a closed tab | yes |
