@@ -185,8 +185,9 @@ Codex. `tab send --no-enter` types exactly what it is told, as before.
   default) are typed before the first report too, and can meet the question
   about trusting the folder.
 - Before its first report an `agy` is known by the name of the program in front
-  only. Under another name (a wrapper that stays in front, a link with a name of
-  its own) the message is typed as into a shell.
+  only. A link counts as the file it leads to: macOS names the process after that
+  file, not after the link. Under another name (a wrapper that stays in front, a
+  copy or a binary with a name of its own) the message is typed as into a shell.
 - Not measured with `agy`: a paste onto a question, a question that comes up
   while a message is queued, and the text below the box with a status line of the
   user or in other modes. A text there that Rusterm does not know is refused.
