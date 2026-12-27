@@ -754,14 +754,16 @@ pub(crate) enum Button {
     Dismiss,
 }
 
-/// The approved bar. `BannerView` gives its box, but its text never gives up
-/// width: a long command would push the buttons out of the window. So what is in
-/// the box is laid out here.
+/// The bar of a notice alone, as its tests draw it.
+#[cfg(test)]
 pub(crate) fn bar(notice: &Notice, off: Option<&str>, on: &dyn Fn(Button) -> Action) -> V {
     bar_naming(notice, off, None, on)
 }
 
-/// [`bar`], with the tab that has the conversation, when one does.
+/// The approved bar, with the tab that has the conversation, when one does.
+/// `BannerView` gives its box, but its text never gives up width: a long command
+/// would push the buttons out of the window. So what is in the box is laid out
+/// here.
 fn bar_naming(
     notice: &Notice,
     off: Option<&str>,
