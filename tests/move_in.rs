@@ -1717,6 +1717,55 @@ fn move_back_restores_the_old_file_and_keeps_rusterms() {
     );
 }
 
+/// What went on under another id is named by its end, and one of which that
+/// cannot be told is said to be so (#281).
+#[test]
+fn move_back_names_the_end_of_each_conversation() {
+    let sim = Sim::new();
+    sim.transcript(7);
+    write(
+        &sim.session_file(claude(1)),
+        json!({ "pid": claude(1), "sessionId": conversation(7) }).to_string(),
+    );
+    moved(&drive(&mut sim.mover()));
+    let config = sim.home().join(".claude");
+    let moved_to =
+        |to: &str| json!({ "type": "continued-in", "continuedInSessionId": to }).to_string();
+    write(
+        &sim.transcript_path(&config, &conversation(7)),
+        format!("{}\n", moved_to(&conversation(8))),
+    );
+    sim.transcript(8);
+    let (code, out, err) = say_move_back(&mut sim.mover());
+    assert_eq!(code, 0, "{err}");
+    let end = format!("claude --resume {}", conversation(8));
+    assert!(out.contains(&end), "{out}");
+    assert!(
+        !out.contains(&format!("--resume {}", conversation(7))),
+        "{out}"
+    );
+}
+
+#[test]
+fn move_back_says_when_the_end_is_not_known() {
+    let sim = Sim::new();
+    sim.transcript(7);
+    write(
+        &sim.session_file(claude(1)),
+        json!({ "pid": claude(1), "sessionId": conversation(7) }).to_string(),
+    );
+    moved(&drive(&mut sim.mover()));
+    let config = sim.home().join(".claude");
+    write(
+        &sim.transcript_path(&config, &conversation(7)),
+        "{\"type\":\"continued-in\"}\n",
+    );
+    let (code, out, err) = say_move_back(&mut sim.mover());
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("is not known"), "{out}");
+    assert!(out.contains(&conversation(7)), "{out}");
+}
+
 #[test]
 fn move_back_refuses_while_a_conversation_is_held() {
     let sim = Sim::new();

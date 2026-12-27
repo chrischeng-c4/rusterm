@@ -18,6 +18,9 @@ use crate::claude_session::{
 };
 use crate::profiles::{Binding, DEFAULT};
 
+#[path = "resume_used.rs"]
+mod used;
+
 /// A transcript that was written less than this ago is watched before the
 /// conversation is resumed.
 pub(crate) const RECENT: Duration = Duration::from_secs(60);
@@ -333,13 +336,8 @@ impl Guard {
     /// The guard of the tabs of the profile `profile`. A custom profile has a
     /// folder of each name, as far as they are there.
     pub(crate) fn of(places: &Places, profile: &str) -> Self {
-        let home = places.home.as_deref().filter(|_| profile != DEFAULT);
-        let binding = Binding {
-            profile_id: profile.to_owned(),
-            ..Binding::default()
-        };
         Self {
-            own: home.map(|home| binding.config(home)),
+            own: Self::own_folder(places, profile),
             ..Self::new(
                 Self::configs(places, profile),
                 Arc::clone(&places.processes),
@@ -350,23 +348,33 @@ impl Guard {
     /// One that follows conversations only, and asks about no process: it
     /// answers [`Self::went_on`].
     pub(crate) fn transcripts_of(places: &Places, profile: &str) -> Self {
-        Self::empty(
-            Self::configs(places, profile),
-            Arc::clone(&places.processes),
-        )
+        Self {
+            own: Self::own_folder(places, profile),
+            ..Self::empty(
+                Self::configs(places, profile),
+                Arc::clone(&places.processes),
+            )
+        }
+    }
+
+    fn own_folder(places: &Places, profile: &str) -> Option<PathBuf> {
+        let home = places.home.as_deref().filter(|_| profile != DEFAULT)?;
+        let binding = Binding {
+            profile_id: profile.to_owned(),
+            ..Binding::default()
+        };
+        Some(binding.config(home))
     }
 
     fn configs(places: &Places, profile: &str) -> Vec<PathBuf> {
         let default = places.sessions.as_deref().and_then(Path::parent);
         let mut configs: Vec<PathBuf> = default.into_iter().map(Path::to_path_buf).collect();
         if let Some(home) = places.home.as_deref().filter(|_| profile != DEFAULT) {
-            use crate::names::{CLI, NEW, OLD};
-            for name in [CLI, OLD.cli, NEW.cli] {
-                let config = home.join(format!(".{name}/profiles/{profile}/claude"));
-                if !configs.contains(&config) {
-                    configs.push(config);
-                }
-            }
+            let binding = Binding {
+                profile_id: profile.to_owned(),
+                ..Binding::default()
+            };
+            configs.extend(binding.folders(home));
         }
         configs
     }
@@ -625,11 +633,30 @@ impl Guard {
         }
     }
 
-    /// When the last session of the chain of `id` was written.
-    pub(crate) fn last_write(&mut self, id: &str) -> Option<SystemTime> {
+    /// When the conversation `id` was used last (#376): the time of its last
+    /// prompt or answer, from the end of its chain on. Without one, when the
+    /// end of the chain was written.
+    pub(crate) fn last_used(&mut self, id: &str) -> Option<SystemTime> {
         let chain = self.chain(id, false)?;
+        let mut budget = used::Budget::new();
+        for part in chain.iter().rev() {
+            let Some(path) = self.lookup.all(part).ok().and_then(|all| all.first()) else {
+                continue;
+            };
+            if let Some(at) = used::last_said(path, &mut budget) {
+                return Some(at);
+            }
+        }
         let path = self.lookup.all(chain.last()?).ok()?.first()?;
         fs::metadata(path).ok()?.modified().ok()
+    }
+
+    /// The session in which the conversation `id` is now. `None` when that
+    /// cannot be told.
+    pub(crate) fn end_of(&mut self, id: &str) -> Option<String> {
+        is_valid_session_id(id)
+            .then(|| self.chain(id, true))??
+            .pop()
     }
 
     /// The sessions in which the conversation `id` went on, itself first. Only
@@ -668,6 +695,14 @@ impl Guard {
 #[cfg(test)]
 #[path = "resume_guard_reuse_tests.rs"]
 mod reuse_tests;
+
+#[cfg(test)]
+#[path = "resume_used_tests.rs"]
+mod used_tests;
+
+#[cfg(test)]
+#[path = "resume_waiting_tests.rs"]
+mod waiting_tests;
 
 #[cfg(test)]
 #[path = "resume_guard_tests.rs"]

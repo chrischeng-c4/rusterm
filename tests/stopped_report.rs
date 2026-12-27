@@ -570,3 +570,45 @@ fn a_process_of_root_beside_the_program_does_not_lose_the_report() {
     shell.line("");
     std::fs::remove_file(path).expect("remove");
 }
+
+/// A job whose leader cannot be read is not followed, though a process beside
+/// it can be: its report is not kept over a stop.
+#[test]
+fn a_report_is_not_kept_when_the_leader_cannot_be_read() {
+    let shell = Shell::new(false);
+    // The helper reports only when the leader is `top` already. It ignores ^C,
+    // so it is ended by its id.
+    let path = script(
+        &shell,
+        "leader",
+        "(sleep 1; printf '\\033]7501;state=working:app=lead\\007'; exec sleep 30) &
+         echo HELPER=$!.
+         TERM=xterm exec /usr/bin/top -l 0 -s 1 -n 0",
+    );
+    shell.line("/bin/sh $SCRIPT");
+    shell.reports(working("lead"));
+    let screen = shell.terminal.tail_lines(500).join("\n");
+    let helper: u32 = screen
+        .split("HELPER=")
+        .filter_map(|after| after.split_once('.')?.0.parse().ok())
+        .next()
+        .expect("the id of the helper");
+    let samples = || {
+        let screen = shell.terminal.tail_lines(500).join("\n");
+        screen.matches("Processes:").count()
+    };
+    shell.stop();
+    shell.line("fg");
+    let count = samples();
+    let deadline = Instant::now() + PATIENCE;
+    while samples() < count + 2 {
+        assert!(Instant::now() < deadline, "no top after fg");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(shell.report(), None);
+    shell.keys(b"\x03");
+    shell.in_front();
+    shell.line(&format!("kill {helper}"));
+    shell.in_front();
+    std::fs::remove_file(path).expect("remove");
+}

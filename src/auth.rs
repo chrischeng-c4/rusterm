@@ -325,6 +325,20 @@ impl Binding {
         Ok(())
     }
 
+    /// The configuration folder of this custom profile under each name that
+    /// it has had, as far as `home` goes.
+    pub(crate) fn folders(&self, home: &Path) -> Vec<PathBuf> {
+        use crate::names::{CLI, NEW, OLD};
+        let mut folders = Vec::new();
+        for name in [CLI, OLD.cli, NEW.cli] {
+            let folder = home.join(format!(".{name}/profiles/{}/claude", self.profile_id));
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+        folders
+    }
+
     /// Use only a reference to the key. Never persist the helper in the
     /// shared settings file, where it would also take precedence over OAuth.
     pub(crate) fn configure(&self, cmd: &mut Command) -> Result<(), String> {
@@ -609,8 +623,29 @@ fn launch() -> Result<(), String> {
             &std::env::current_dir().map_err(|e| e.to_string())?,
         )?;
         binding.configure_with(&mut cmd, status_line)?;
+        let given = std::env::var_os("CLAUDE_CONFIG_DIR");
+        let home = std::env::var_os("HOME").unwrap_or_default();
+        if let Some(folder) = attach_folder(&binding, &args, given, Path::new(&home)) {
+            cmd.env("CLAUDE_CONFIG_DIR", folder);
+        }
     }
     Err(cmd.args(args).exec().to_string())
+}
+
+/// The configuration folder that `claude attach` keeps, when the line of a
+/// notice gave one (#281).
+/// Only a folder that the profile has had is kept, as a job can still run in
+/// an older one. Any other command gets the folder of the profile.
+fn attach_folder(
+    binding: &Binding,
+    args: &[OsString],
+    given: Option<OsString>,
+    home: &Path,
+) -> Option<PathBuf> {
+    args.first().filter(|first| *first == "attach")?;
+    let given = PathBuf::from(given?);
+    let known = binding.folders(home);
+    known.contains(&given).then_some(given)
 }
 
 /// Takes the first `--settings` out of `args` when Rusterm made it: a status
@@ -1168,5 +1203,44 @@ mod link_tests {
         assert_eq!(fs::symlink_metadata(&link).unwrap().ino(), first);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A job that runs in an older folder of the profile can be attached; no
+    /// other folder is taken, and no other command keeps one.
+    #[test]
+    fn attach_keeps_a_known_folder_of_its_profile() {
+        let binding = Binding {
+            profile_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            auth_source: AuthSource::OAuth,
+        };
+        let home = Path::new("/h");
+        let of = |name: &str, profile: &str| {
+            OsString::from(format!("/h/.{name}/profiles/{profile}/claude"))
+        };
+        let folder = |args: &[&str], given: OsString| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            attach_folder(&binding, &args, Some(given), home)
+        };
+        let attach = ["attach", "j1"];
+        for name in [
+            crate::names::CLI,
+            crate::names::OLD.cli,
+            crate::names::NEW.cli,
+        ] {
+            let given = of(name, &binding.profile_id);
+            assert_eq!(folder(&attach, given.clone()), Some(given.into()), "{name}");
+        }
+        let other = "ffffffffffffffffffffffffffffffff";
+        for given in [
+            of(crate::names::OLD.cli, other),
+            OsString::from("/h/.claude"),
+            OsString::from("/elsewhere"),
+            OsString::from(""),
+        ] {
+            assert_eq!(folder(&attach, given.clone()), None, "{given:?}");
+        }
+        let old = of(crate::names::OLD.cli, &binding.profile_id);
+        assert_eq!(folder(&["--resume", "x"], old.clone()), None);
+        assert_eq!(folder(&[], old), None);
     }
 }

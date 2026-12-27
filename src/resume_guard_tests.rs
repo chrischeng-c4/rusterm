@@ -526,7 +526,7 @@ pub(crate) fn open(
 }
 
 /// What the tabs hold after the resume of a launch.
-fn launched(tabs: Vec<Session>) -> Rusterm {
+pub(crate) fn launched(tabs: Vec<Session>) -> Rusterm {
     // A shell that knows no `claude`.
     let (_harness, _, sessions) = open(rusterm(Vec::new()), Some("/var/empty".into()));
     let mut shown = rusterm(tabs);
@@ -893,7 +893,7 @@ pub(crate) fn after(mut shown: Rusterm, exit: bool, claude: Option<ClaudeSession
     shown
 }
 
-fn info(id: &str, resumed: Option<&str>) -> Option<ClaudeSessionInfo> {
+pub(crate) fn info(id: &str, resumed: Option<&str>) -> Option<ClaudeSessionInfo> {
     Some(ClaudeSessionInfo {
         id: id.to_owned(),
         name: None,
@@ -1230,7 +1230,7 @@ fn tab_list_shows_the_waiting_id() {
     assert_eq!(listed["claude_session_id"], serde_json::Value::Null);
 }
 
-fn listed(tab_id: Option<String>) -> DaemonStatus {
+pub(crate) fn listed(tab_id: Option<String>) -> DaemonStatus {
     DaemonStatus {
         protocol_version: 2,
         daemon_pid: 1,
@@ -1252,7 +1252,7 @@ fn listed(tab_id: Option<String>) -> DaemonStatus {
     }
 }
 
-fn kept(tab: &str) -> Saved {
+pub(crate) fn kept(tab: &str) -> Saved {
     let text = format!(
         r#"{{"version":1,"selected":0,"workspaces":[
             {{"name":"a","folder":null,"selected":0,"tabs":[{tab}]}}]}}"#

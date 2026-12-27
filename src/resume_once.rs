@@ -42,6 +42,8 @@ pub(crate) enum Look {
         /// The tab's own conversation, when `saved` is one that it waits for:
         /// it is asked about when `saved` is not free any more.
         own: Option<String>,
+        /// Those that wait behind, asked when neither is free.
+        further: Vec<String>,
         held: HashSet<String>,
         /// As in [`Look::First`]; its prompt is looked at again.
         left: Option<Arc<dyn SessionTransport>>,
@@ -134,11 +136,13 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
                     Ok((saved, free)) => {
                         let waiting = tab.waiting_claude_session_id.clone();
                         let own = wait.seen.clone().filter(|own| *own != saved);
+                        let further = behind(tab, &saved, own.as_ref());
                         wait.look = Look::Again {
                             saved,
                             free,
                             waiting,
                             own: own.filter(|own| is_valid_session_id(own)),
+                            further,
                             held: std::mem::take(held),
                             left: left.take(),
                         };
@@ -177,6 +181,7 @@ fn look_again(again: Vec<Pending>, ready: &mut Vec<(Pending, Found)>) -> Vec<Pen
             free,
             waiting,
             own,
+            further,
             held,
             left,
         } = &mut wait.look
@@ -200,10 +205,13 @@ fn look_again(again: Vec<Pending>, ready: &mut Vec<(Pending, Found)>) -> Vec<Pen
                 // The notice is about this one, also when the own one is not
                 // free either.
                 let state = guard.state(&answer);
-                let own = own.take().and_then(|own| match guard.ask(&own) {
-                    Answer::Free(free) if !held.contains(&free.end) => Some((own, free)),
+                let mut then: Vec<String> = own.take().into_iter().collect();
+                then.append(further);
+                let own = (0..then.len()).find_map(|at| match guard.ask(&then[at]) {
+                    Answer::Free(free) if !held.contains(&free.end) => Some((at, free)),
                     _ => None,
                 });
+                let own = own.map(|(at, free)| (then.remove(at), free));
                 match own {
                     Some((own, free)) if bring(guard, &wait.places, &wait.binding, &free) => {
                         let other = std::mem::replace(saved, own);
@@ -214,7 +222,8 @@ fn look_again(again: Vec<Pending>, ready: &mut Vec<(Pending, Found)>) -> Vec<Pen
                                 free,
                                 waiting: waiting.take(),
                                 own: None,
-                                held: HashSet::new(),
+                                further: then,
+                                held: std::mem::take(held),
                                 left: left.take(),
                             };
                             later.push(wait);
@@ -316,10 +325,11 @@ pub(crate) fn keep(tab: &mut Session, id: &str) {
     match ids(tab) {
         // As a resume that was asked and not done: a plain shell clears
         // nothing then.
-        (Some(claude), Some(waiting)) if claude != waiting => tab.resume_pending = true,
+        (Some(claude), Some(waiting)) if claude != waiting => {
+            (tab.resume_pending, tab.own_waits) = (true, true);
+        }
         _ => {
-            tab.claude_session_id = None;
-            tab.waiting_claude_session_id = Some(id.to_owned());
+            tab.hold_conversations(None, Some(id.to_owned()), &[]);
             tab.resume_pending = false;
         }
     }
@@ -328,7 +338,8 @@ pub(crate) fn keep(tab: &mut Session, id: &str) {
     tab.restored_status_pending = false;
 }
 
-/// Asks the guard for the conversation of `tab`, of two the newer one. When it
+/// Asks the guard for the conversation of `tab`, of two the one that was used
+/// last. When it
 /// is free, its end is the tab's saved id; else the tab is a plain shell that
 /// keeps the id, and the reason is returned. `taken` says that another tab gets
 /// the end. When the newer one is one that the tab waits for, and it is not free
@@ -343,7 +354,7 @@ pub(crate) fn decide(
     let had_waiting = waiting.is_some();
     let (first, other) = match (claude, waiting) {
         (Some(claude), Some(waiting)) if claude != waiting => {
-            if guard.last_write(&waiting) > guard.last_write(&claude) {
+            if guard.last_used(&waiting) > guard.last_used(&claude) {
                 (waiting, Some(claude))
             } else {
                 (claude, Some(waiting))
@@ -357,12 +368,14 @@ pub(crate) fn decide(
         Answer::Free(free) if !taken(&free.end) => {
             tab.claude_session_id = Some(free.end.clone());
             tab.waiting_claude_session_id = other.or_else(|| had_waiting.then(|| free.end.clone()));
+            tab.tidy_waiting();
             tab.program = Program::Claude;
             return Ok((first, free));
         }
         Answer::Free(_) if shown.as_ref() == Some(&first) => {
             leave_the_conversation(tab);
             tab.waiting_claude_session_id = other;
+            tab.tidy_waiting();
             return Err(None);
         }
         Answer::Free(_) | Answer::Held => Why::Held,
@@ -382,8 +395,40 @@ pub(crate) fn decide(
         }
         (guard.job, guard.by_hand) = (job, by_hand);
     }
+    let (job, by_hand) = (guard.job.take(), guard.by_hand.take());
+    for further in behind(tab, &first, shown.as_ref()) {
+        if let Answer::Free(free) = guard.ask(&further) {
+            if !taken(&free.end) {
+                resume_further(tab, &free, &further, &first);
+                return Ok((further, free));
+            }
+        }
+    }
+    (guard.job, guard.by_hand) = (job, by_hand);
     keep(tab, &first);
     Err(Some((first, why)))
+}
+
+/// Those that are asked after the first one and the tab's own, when the tab
+/// has more than two: the waiting one, if it was not asked, and the further
+/// ones. A tab with two is asked about as before.
+fn behind(tab: &Session, first: &str, own: Option<&String>) -> Vec<String> {
+    if tab.further_waiting_session_ids.is_empty() {
+        return Vec::new();
+    }
+    let asked = |id: &String| *id == first || own == Some(id);
+    tab.all_waiting()
+        .filter(|id| !asked(id) && is_valid_session_id(id))
+        .cloned()
+        .collect()
+}
+
+/// The tab resumes `further`, one that it waits for behind the others. All that
+/// it had waits on, `first` as the one that the notice is about.
+fn resume_further(tab: &mut Session, free: &Free, further: &str, first: &str) {
+    let end = Some(free.end.clone());
+    tab.hold_conversations(end, Some(first.to_owned()), &[further, &free.end]);
+    tab.program = Program::Claude;
 }
 
 /// Copies what an older folder of a custom profile has more of. `false` when
@@ -440,16 +485,22 @@ impl Rusterm {
     /// window does not know the name of the conversation before it resumed.
     pub(crate) fn also_holding(&self) -> Vec<Place> {
         self.losers(false)
+            .into_iter()
+            .map(|(place, _)| place)
+            .collect()
     }
 
     /// The tabs that wait for a conversation for which another tab waits
-    /// before them. One that another tab shows can be waited for.
-    pub(crate) fn waiting_for_another(&self) -> Vec<Place> {
+    /// before them, with that conversation. One that another tab shows can be
+    /// waited for.
+    pub(crate) fn waiting_for_another(&self) -> Vec<(Place, String)> {
         self.losers(true)
     }
 
-    fn losers(&self, waiting: bool) -> Vec<Place> {
-        type Rank = (bool, bool, bool, Place);
+    fn losers(&self, waiting: bool) -> Vec<(Place, String)> {
+        // What the tab does with it: shows it, waits for it, or has it
+        // further behind.
+        type Rank = (u8, bool, bool, Place);
         let mut holders: HashMap<&str, Vec<Rank>> = HashMap::new();
         for (p, profile) in self.profiles.iter().enumerate() {
             for (w, workspace) in profile.workspaces.iter().enumerate() {
@@ -457,29 +508,31 @@ impl Rusterm {
                     let stopped = tab.live.is_none() || tab.exit.is_some();
                     let shows = tab.claude_session_id.as_deref();
                     if let Some(id) = shows {
-                        let rank = (false, stopped, tab.resume_pending, (p, w, t));
+                        let rank = (0, stopped, tab.resume_pending, (p, w, t));
                         holders.entry(id).or_default().push(rank);
                     }
-                    if let Some(id) = tab.waiting_claude_session_id.as_deref() {
+                    for (at, id) in tab.all_waiting().map(String::as_str).enumerate() {
                         if shows != Some(id) {
-                            let rank = (true, stopped, false, (p, w, t));
+                            let kind = if at == 0 { 1 } else { 2 };
+                            let rank = (kind, stopped, false, (p, w, t));
                             holders.entry(id).or_default().push(rank);
                         }
                     }
                 }
             }
         }
-        let mut others: Vec<Place> = holders
-            .into_values()
-            .flat_map(|mut ranks| {
+        let mut others: Vec<(Place, String)> = holders
+            .into_iter()
+            .flat_map(|(id, mut ranks)| {
                 ranks.sort_unstable();
                 // While one tab shows it, the others can wait: it can close.
-                let shown = ranks.first().is_some_and(|first| !first.0);
+                let shown = ranks.first().is_some_and(|first| first.0 == 0);
                 let ranks = ranks.into_iter().skip(1);
-                ranks.filter(move |rank| !(shown && rank.0))
+                ranks
+                    .filter(move |rank| !(shown && rank.0 > 0))
+                    .filter(move |rank| (rank.0 > 0) == waiting)
+                    .map(move |rank| (rank.3, id.to_owned()))
             })
-            .filter(|rank| rank.0 == waiting)
-            .map(|rank| rank.3)
             .collect();
         others.sort_unstable();
         others
@@ -571,8 +624,13 @@ impl Rusterm {
             // one waits.
             if tab.claude_session_id != wait.seen && !seen {
                 tab.starting = None;
-                if tab.waiting_claude_session_id.is_none() {
-                    tab.waiting_claude_session_id.clone_from(&wait.seen);
+                if let Some(seen) = wait.seen.clone() {
+                    if tab.waiting_claude_session_id.is_none() {
+                        tab.waiting_claude_session_id = Some(seen);
+                        tab.tidy_waiting();
+                    } else if tab.conversations().all(|id| *id != seen) {
+                        tab.also_waits_for(seen);
+                    }
                 }
                 continue;
             }
@@ -664,8 +722,8 @@ impl Rusterm {
                         .is_some_and(|info| took_up(&info, &saved, &end));
                     if typed {
                         tab.resumes_one_of_two(&end, waiting.as_ref(), signed_in);
-                        tab.waiting_claude_session_id = waiting;
-                        tab.claude_session_id = Some(end);
+                        tab.hold_conversations(Some(end.clone()), waiting, &[&saved, &end]);
+                        tab.own_waits = false;
                         tab.program = Program::Claude;
                         tab.resume_pending = !running;
                         self.notices.remove(&wait.tab_id);
@@ -686,6 +744,7 @@ impl Rusterm {
                 Found::Left(waiting) => {
                     leave_the_conversation(tab);
                     tab.waiting_claude_session_id = waiting;
+                    tab.tidy_waiting();
                     self.refuse_texts(&wait.tab_id, wait.live, TAKEN, wait.input_seq);
                 }
             }
@@ -709,6 +768,25 @@ impl Rusterm {
             .flat_map(|workspace| &workspace.sessions)
             .any(|tab| crate::resume_look::has_by_now(tab, id))
     }
+}
+
+/// Makes `tab`, whose conversation a tab has that may let it go, wait for it.
+/// `other`, which it waited for, is its own to resume meanwhile. So both stay.
+pub(crate) fn wait_for_its_own(tab: &mut Session, other: Option<String>) {
+    let own = tab.claude_session_id.take();
+    eprintln!(
+        "{CLI}: the tab {} waits for {}: another tab may still have that conversation",
+        tab.session_name.as_deref().unwrap_or(&tab.tab_id),
+        own.as_deref().unwrap_or_default(),
+    );
+    tab.waiting_claude_session_id = own;
+    tab.claude_session_id = other;
+    if tab.claude_session_id.is_none() {
+        tab.program = Program::Shell;
+        tab.status = Status::Idle;
+        tab.restored_status_pending = false;
+    }
+    tab.resume_pending = false;
 }
 
 /// Makes `tab`, which holds a conversation that another tab gets, a plain

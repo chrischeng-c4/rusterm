@@ -711,7 +711,11 @@ fn stand_in_agy() {
     };
     let mut agy = FakeAgy::default();
     // It has not reported yet, and writes down what reaches it.
-    if setup == "silent" {
+    // `stale`: the report of another program is still there.
+    if matches!(setup.as_str(), "silent" | "stale") {
+        if setup == "stale" {
+            print!("\x1b]7501;app=codex:state=done\x07");
+        }
         print!("Antigravity CLI starts\r\n");
         let mut bytes = [0; 65536];
         loop {
@@ -811,17 +815,27 @@ fn an_agy_that_has_not_reported_gets_nothing() {
     });
     let mut app = App::with("agy-starts", Clipboard::memory(), |client| {
         let [first, second] = programs.each_ref().map(|p| sh(p).env("AGY", "silent"));
-        for options in [sh(ECHO), first, second] {
+        let stale = sh(&programs[0]).env("AGY", "stale");
+        for options in [sh(ECHO), first, second, stale] {
             let tab = SpawnSessionRequest::from_options("w".into(), options, false);
             client.spawn_session(tab).expect("spawn");
         }
     });
-    for id in 1..=2 {
+    // Without a report the window writes by itself, and with the report of
+    // another program it hands the message over at once. Both look who runs.
+    for id in 1..=3 {
         until(&app, id, "agy", |text| {
             text.contains("Antigravity CLI starts")
         });
         let error = send(&mut app, id, "the message").expect_err("no report yet");
         assert!(error.contains("has not reported"), "{error}");
+        let asked = ask(
+            &app,
+            "msg.send",
+            json!({"to": id.to_string(), "message": "the message"}),
+        );
+        let sent = answer(&mut app, &asked).expect("an answer");
+        assert_eq!(sent["deliveries"][0]["status"], "failed", "{sent}");
         assert!(!screen(&app, id).contains("GOT<"), "{}", screen(&app, id));
     }
     std::fs::remove_dir_all(&folder).expect("removed");
