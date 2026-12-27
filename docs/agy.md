@@ -161,7 +161,11 @@ stopped or in the background. It is forgotten when no `agy` has been on the
 terminal for 2 seconds, so that a stop, which ends `agy` a moment before its
 shell, forgets nothing; and when another `agy` comes to the front that has no
 conversation yet. The end of the shell forgets nothing. A tab that got a new
-shell keeps its id until an `agy` is seen there (`waits` in the field).
+shell keeps its id until an `agy` is seen there (`waits` in the field). An
+`agy` without a conversation that reports there was started by the person: the
+id of the tab goes then, so that nothing resumes it later. A stopped `agy` that
+a second one had replaced has its id again when that one has ended. A shape of
+the field that a later version writes is left out, and the file loads.
 
 A limit: which process an id was read from is known only to the window that read
 it. After a restart of the window, another `agy` without a conversation that was

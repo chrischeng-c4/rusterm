@@ -112,7 +112,7 @@ fn only_a_lock_with_a_well_formed_id_below_the_data_folder_counts() {
         PathBuf::from(DATA).join(format!("conversations/{A}.lock")),
     ];
     let mut seen = Seen::default();
-    assert_eq!(see(&mut seen, &Fake::agy(&files)), Look::Unknown);
+    assert_eq!(see(&mut seen, &Fake::agy(&files)), Look::Running);
 }
 
 #[test]

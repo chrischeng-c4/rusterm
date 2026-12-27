@@ -128,7 +128,8 @@ struct Stamp {
 struct AgyTabs {
     data: Option<PathBuf>,
     tabs: Vec<(SessionId, agy_scan::Slot)>,
-    /// The shell of each, as the daemon told it once: it does not change.
+    /// The shell of each, as the daemon told it once: it does not change. It
+    /// goes with its tab, and all of them with a daemon that cannot be asked.
     /// `None` for one that had ended. A pid whose shell has ended since answers
     /// nothing.
     shells: HashMap<SessionId, Option<u32>>,
@@ -250,14 +251,25 @@ impl Scanner {
             let mut agy = self.agy();
             // Only the scanner holds the slot of a tab whose window view is gone.
             agy.tabs.retain(|(_, slot)| Arc::strong_count(slot) > 1);
+            let AgyTabs { tabs, shells, .. } = &mut *agy;
+            shells.retain(|id, _| tabs.iter().any(|(tab, _)| tab == id));
+            // A new daemon gives the ids again.
+            if self.unreachable() {
+                shells.clear();
+            }
             agy.tabs.iter().any(|(id, _)| !agy.shells.contains_key(id))
         };
         // Asked with nothing held: the window registers a tab meanwhile.
-        let told = new.then(|| (self.shells)()).flatten();
+        let told = (new && !self.unreachable())
+            .then(|| (self.shells)())
+            .flatten();
         let (data, tabs) = {
             let mut agy = self.agy();
+            let AgyTabs { tabs, shells, .. } = &mut *agy;
             for (id, shell) in told.into_iter().flatten() {
-                agy.shells.insert(id, (!shell.ended).then_some(shell.pid));
+                if tabs.iter().any(|(tab, _)| *tab == id) {
+                    shells.insert(id, (!shell.ended).then_some(shell.pid));
+                }
             }
             let shell = |(id, slot): &(SessionId, agy_scan::Slot)| {
                 Some((*id, (*agy.shells.get(id)?)?, Arc::clone(slot)))

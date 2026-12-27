@@ -584,6 +584,18 @@ impl Session {
             agy_scan::Look::Conversation(id) if Program::from_app(app) == Program::Agy => {
                 self.other_agent = Some(other_agent::AgentSession::agy(id));
             }
+            agy_scan::Look::Stopped(id) if ours => {
+                self.other_agent = Some(other_agent::AgentSession::agy(id));
+            }
+            // Used by the person in the new shell, and not on the one that the
+            // tab came back with.
+            agy_scan::Look::Running
+                if ours
+                    && Program::from_app(app) == Program::Agy
+                    && held.is_some_and(|held| held.waits) =>
+            {
+                self.other_agent = None;
+            }
             agy_scan::Look::Fresh if ours => self.other_agent = None,
             agy_scan::Look::Gone if ours && !held.is_some_and(|held| held.waits) => {
                 self.other_agent = None;
@@ -5755,9 +5767,14 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
             if let Some(session) = rusterm.live_session(id) {
                 let pinned = session.pinned;
                 let features = session.features;
+                let agent = session.other_agent.take();
                 *session = next;
                 session.pinned = pinned;
                 session.features = features;
+                session.other_agent = agent.map(|agent| other_agent::AgentSession {
+                    waits: true,
+                    ..agent
+                });
             }
         });
     })

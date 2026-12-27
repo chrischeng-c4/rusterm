@@ -2934,6 +2934,7 @@ fn displaced_tab(proto: &SavedTab, id: &str) -> SavedTab {
     tab.claude_session_id = None;
     tab.waiting_claude_session_id = Some(id.to_owned());
     tab.further_waiting_session_ids = Vec::new();
+    tab.other_agent = None;
     tab
 }
 
@@ -3019,6 +3020,7 @@ fn blank_like(proto: &SavedTab) -> SavedTab {
     tab.claude_session_id = None;
     tab.waiting_claude_session_id = None;
     tab.further_waiting_session_ids = Vec::new();
+    tab.other_agent = None;
     tab.session_name = None;
     tab.former_name = None;
     tab.last_status = None;

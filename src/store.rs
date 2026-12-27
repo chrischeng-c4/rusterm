@@ -224,7 +224,11 @@ pub(crate) struct SavedTab {
     pub further_waiting_session_ids: Vec<String>,
     /// The conversation of another agent than Claude Code (#412). An older
     /// version ignores it and leaves it out at its next save.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::other_agent::lenient"
+    )]
     pub other_agent: Option<crate::other_agent::AgentSession>,
     /// `--resume` was asked for the conversation and no Claude has been seen
     /// since: a window that attaches meanwhile must not take its absence for an

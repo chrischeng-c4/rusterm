@@ -2,7 +2,7 @@
 //! (#412). Claude's has fields of its own, which older versions type into
 //! `claude --resume`; this one they ignore.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// The `kind` of Antigravity CLI.
 pub(crate) const AGY: &str = "agy";
@@ -39,6 +39,19 @@ impl AgentSession {
             _ => crate::claude_session::is_valid_session_id(&self.session_id),
         }
     }
+}
+
+/// Reads the field of a saved tab. A shape that this version does not know,
+/// as a later one may write, is no agent: it must not make the file unreadable.
+pub(crate) fn lenient<'de, D: Deserializer<'de>>(
+    from: D,
+) -> Result<Option<AgentSession>, D::Error> {
+    let value = serde_json::Value::deserialize(from)?;
+    // Serde would also take a list for the fields.
+    let agent = value
+        .is_object()
+        .then(|| serde_json::from_value(value).ok());
+    Ok(agent.flatten())
 }
 
 /// Whether `id` has the form of the ids of `agy`: 8-4-4-4-12 hex digits.

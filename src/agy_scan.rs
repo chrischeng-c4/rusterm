@@ -121,7 +121,7 @@ impl Seen {
             .iter()
             .filter(|p| p.group == terminal.front && !below(p));
         let (Some(top), None) = (front.next(), front.next()) else {
-            return None;
+            return self.stopped(&agys);
         };
         let (holder, mut ids) = locks(top, &agys, system, data)?;
         let same = |process: &Process| {
@@ -133,6 +133,9 @@ impl Seen {
             self.from = Some((holder.pid, holder.born, id.clone()));
             return Some(Look::Conversation(id));
         }
+        if ids.is_empty() && self.from.is_none() {
+            return Some(Look::Running);
+        }
         // No single id. Of the process that had it, or of one that may hold
         // the same, it is kept.
         let other = self.from.is_some() && !same(holder) && !same(top);
@@ -141,6 +144,16 @@ impl Seen {
             .as_ref()
             .is_some_and(|(_, _, id)| ids.contains(id));
         (other && !held).then_some(Look::Fresh)
+    }
+
+    /// With no `agy` in front: one that another one replaced, and that is
+    /// still there, has its conversation again.
+    fn stopped(&self, agys: &[&Process]) -> Option<Look> {
+        let replaced = matches!(self.look, Look::Fresh | Look::Stopped(_));
+        let (pid, born, id) = self.from.as_ref().filter(|_| replaced)?;
+        agys.iter()
+            .any(|a| (a.pid, a.born) == (*pid, *born))
+            .then(|| Look::Stopped(id.clone()))
     }
 }
 
