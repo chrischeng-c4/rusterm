@@ -165,13 +165,9 @@ const ABOUT_THE_OLD_APP: [&str; 20] = [
 
 /// What other files may say: a file and the words in it.
 const ALLOWED: &[(&str, &str)] = &[
-    // The certificate keeps its name: it also signs rush.
-    ("scripts/bundle-app.sh", SIGNING_IDENTITY),
-    ("scripts/create-signing-identity.sh", SIGNING_IDENTITY),
+    // The former name of the certificate (#458), which a keychain can still have.
     ("scripts/names.sh", SIGNING_IDENTITY),
-    ("tests/bundle_names.rs", SIGNING_IDENTITY),
     ("tests/bundle_signing.rs", SIGNING_IDENTITY),
-    ("tests/signing_setup.rs", SIGNING_IDENTITY),
     // The history: a design system, a session, and a mistake of old versions.
     ("src/dialog.rs", "Hangar Material: Quit"),
     ("src/look.rs", "design system \"Hangar"),
@@ -205,9 +201,6 @@ const ALLOWED: &[(&str, &str)] = &[
     ("tests/beside_old_app.rs", "alias h=hangar"),
     ("tests/beside_old_app.rs", "[mcp_servers.hangar]"),
     ("tests/beside_old_app.rs", "contains(\"hangar\")"),
-    // The certificate keeps its name, also in the documents.
-    ("AGENTS.md", SIGNING_IDENTITY),
-    ("README.md", SIGNING_IDENTITY),
     // README: the Stitch project of that time, data of a version before the rename, and
     // tabs and a background program of the old app.
     ("README.md", "Stitch 專案「Hangar Design」"),

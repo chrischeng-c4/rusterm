@@ -11,7 +11,7 @@ source "$(cd "$(dirname "$0")" && pwd)/names.sh"
 #   create-signing-identity.sh          Create the identity (run once, by hand)
 #
 # Environment:
-#   RUSTERM_SIGN_IDENTITY  Identity name (default: "Hangar Local Signing"); must match bundle-app.sh.
+#   RUSTERM_SIGN_IDENTITY  Identity name (default: "Rusterm Local Signing"); must match bundle-app.sh.
 #   RUSTERM_OPENSSL        openssl to use (default: the first openssl on PATH).
 #
 # Safe to run again:
