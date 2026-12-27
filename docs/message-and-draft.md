@@ -29,7 +29,8 @@ So before a report goes, `rustermd` keeps a copy when the job is **stopped**. Fr
 
 A report comes back only when it is certain that it is not an old one. In doubt it is dropped, and the tab is as it was before #375.
 
-- **The same processes.** At the first look after a report, `rustermd` notes the processes of the job that have the terminal as their input or output, each by its id and its start time (all of the job when none has). Each of them has to be there at the stop and at `fg`. So the report of a program that has ended does not come back, also under a wrapper that lives on, and a process id that another program has got by then counts for nothing. A helper without the terminal, such as `caffeinate` under Claude Code, may come and go.
+- **The same processes.** At the first look after a report, `rustermd` notes the processes of the job that have the terminal as their input or output, each by its id and its start time (all of the job when none has). Each of them has to be there at the stop and at `fg`. So the report of a program that had the terminal and has ended does not come back, also under a wrapper that lives on, and a process id that another program has got by then counts for nothing. A helper without the terminal, such as `caffeinate` under Claude Code, may come and go.
+- **Another user.** Nothing can be read about a process of another user, as `top` or `sudo`. The report of such a job stays while the job is in front, and is not kept over a stop.
 - **Nothing newer.** A newer report of the same job takes the place of the kept one, also a `clear` or a `done`. So does a report that arrives while the shell has the terminal, whoever sent it, when it names the same record: it can be one of a job in the background.
 - **Not in the background.** When the job is seen to run again without having the terminal (`bg`), the copy is dropped.
 - Each job has its own copy. A second Claude Code that was started while the first one is stopped never gets the report of the first.
@@ -37,7 +38,7 @@ A report comes back only when it is certain that it is not an old one. In doubt 
 
 What this costs after each piece of output: while the job in front has sent every report, one `tcgetpgrp`. While a stopped job is kept, one list of each such job's processes, with two calls for each process. The calls for the open files of a process are made once after a report.
 
-What it cannot see: a program that reported and ended before `rustermd` looked at its processes, a few milliseconds. Its report comes back when the rest of its job was stopped with it. And a shell that reports with OSC 7501 by itself makes every stopped program in its tab lose the reports that it names.
+What it cannot see: a program that reported and ended before `rustermd` looked at its processes, a few milliseconds. Its report comes back when the rest of its job was stopped with it. A program whose stdin, stdout and stderr are all redirected, that writes its report to `/dev/tty` and ends under a wrapper before `Ctrl+Z`, has its report back after `fg`: it cannot be told apart from a hook that ends early and whose report has to stay. And a shell that reports with OSC 7501 by itself makes every stopped program in its tab lose the reports that it names.
 
 ## How the box is read
 
@@ -127,8 +128,8 @@ A tab whose program reports nothing gets its text as before, and the answer come
 | Something else typed into the tab behind the message; it may have been sent with that | no |
 | The message is still in the input box after Enter | no |
 | The program has ended, or the tab was closed | no |
-| The program has ended, or the tab was closed, after the text was typed: Enter was not pressed, and the message can still be in the input box. A tab that was closed with ⌘W can be brought back | no |
-| The program has ended, or the tab was closed, while the Enter, or keys that can submit, were on their way: the reason is that of a lost connection, it may have been sent | no |
+| The program has ended, or the tab was closed, after the text was typed, or while the paste of a message was on its way: Enter was not pressed, and the message can still be in the input box. A tab that was closed with ⌘W can be brought back | no |
+| The program has ended, or the tab was closed, while the Enter, or a write that can submit (keys, or a text for a shell), was on its way: the reason is that of a lost connection, it may have been sent | no |
 | The program has ended, or the tab was closed, after only a blank or a Backspace was typed: the message was not typed, and a blank may be in the input box | no |
 | `rustermd` did not answer; the message was not typed, and a blank may be in the box when the answer says so | no |
 | The connection was lost while the message was typed; it may have been sent. No part of a message is typed a second time | no |
