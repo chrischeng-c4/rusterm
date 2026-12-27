@@ -453,17 +453,23 @@ mod tests {
         assert_eq!(aside(&data), 0);
         for file in [".claude-plugin/plugin.json", "skills/new-wt/SKILL.md"] {
             fs::write(folder.join(file), "old").unwrap();
-            fs::write(folder.join("notes.txt"), "mine").unwrap();
+            fs::write(folder.join("notes.txt"), file).unwrap();
             write_plugin(&data).unwrap();
             assert_eq!(plugin_in(&data), Some(folder.clone()), "{file}");
             assert!(!folder.join("notes.txt").exists(), "{file}");
         }
-        let kept: Vec<_> = fs::read_dir(&data)
+        let mut kept: Vec<_> = fs::read_dir(&data)
             .unwrap()
-            .map(|e| e.unwrap().path().join("notes.txt"))
-            .filter(|note| note.is_file())
+            .map(|e| e.unwrap().path())
+            .filter(|path| *path != folder)
+            .filter_map(|path| fs::read_to_string(path.join("notes.txt")).ok())
             .collect();
-        assert_eq!(kept.len(), 2, "no note is deleted");
+        kept.sort();
+        assert_eq!(
+            kept,
+            [".claude-plugin/plugin.json", "skills/new-wt/SKILL.md"],
+            "each note is kept as it was"
+        );
         fs::remove_dir_all(data).unwrap();
     }
 
