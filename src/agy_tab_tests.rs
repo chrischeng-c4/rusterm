@@ -70,7 +70,8 @@ fn the_id_round_trips_and_an_older_file_loads() {
         None
     );
     let mut app = Rusterm::default();
-    app.workspaces = vec![Workspace::new("w", vec![tab])];
+    app.workspaces.clear();
+    app.workspaces.push(Workspace::new("w", vec![tab]));
     let written = serde_json::to_value(app.saved()).unwrap();
     let written = &written["workspaces"][0]["tabs"][0];
     assert_eq!(written["other_agent"]["session_id"], A);
@@ -119,4 +120,36 @@ fn the_end_of_the_shell_is_not_the_end_of_the_conversation() {
     let mut tab = holding();
     tab.see_agent(Some(ExitStatus::Code(0)), None, &Look::Gone);
     assert!(tab.other_agent.is_some());
+}
+
+#[test]
+fn the_id_stays_with_a_tab_that_attaches_again_and_one_that_is_reopened() {
+    use crate::resume_guard::tests::{kept, listed, open, rusterm, Home};
+    let _home = Home::new();
+    let tab_id = "00000000-0000-4000-8000-000000000001";
+    let file = kept(&format!(
+        r#"{{"tab_id":"{tab_id}","folder":"/",
+            "other_agent":{{"kind":"agy","session_id":"{A}"}}}}"#
+    ));
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), None);
+    let status = listed(Some(tab_id.to_owned()));
+    let shown = Rusterm::reattach_from_daemon(&status, &sessions, Some(&file));
+    let attached = &shown.workspaces[0].sessions[0];
+    assert_eq!(attached.other_agent, Some(AgentSession::agy(A)));
+
+    let mut shown = rusterm(vec![Session::new("/x", None, Program::Shell, Status::Idle)]);
+    shown.closed_tabs.push(crate::ClosedTab {
+        workspace_name: "home".to_owned(),
+        workspace_folder: None,
+        tab_index: 1,
+        session: holding(),
+        closed_at: std::time::Instant::now(),
+    });
+    let (_harness, state, sessions) = open(shown, Some("/var/empty".into()));
+    crate::reopen_closed_tab_now(state, &Some(sessions)).unwrap();
+    let back = state.0.with(|h| {
+        let ws = &h.workspaces[0];
+        ws.sessions[ws.selected].other_agent.clone()
+    });
+    assert_eq!(back, Some(AgentSession::agy(A)));
 }

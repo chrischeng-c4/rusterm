@@ -557,6 +557,8 @@ fn saved_tab_session(saved: &SavedTab, folder: String) -> Session {
         .further_waiting_session_ids
         .clone_from(&saved.further_waiting_session_ids);
     session.tidy_waiting();
+    let agent = saved.other_agent.clone();
+    session.other_agent = agent.filter(other_agent::AgentSession::is_well_formed);
     session.restored_status_pending = session.status != Status::Idle
         || session.task_summary.is_some()
         || session.claude_session_id.is_some();
@@ -565,13 +567,26 @@ fn saved_tab_session(saved: &SavedTab, folder: String) -> Session {
 
 impl Session {
     /// Takes what a look at the processes of the tab said of its `agy`.
-    #[allow(dead_code)]
     pub(crate) fn see_agent(
         &mut self,
-        _exit: Option<ExitStatus>,
-        _report: Option<&ProgramStatus>,
-        _look: &agy_scan::Look,
+        exit: Option<ExitStatus>,
+        report: Option<&ProgramStatus>,
+        look: &agy_scan::Look,
     ) {
+        // The end of the shell is no end of what ran in it.
+        if exit.is_some() {
+            return;
+        }
+        let held = self.other_agent.as_ref();
+        let ours = held.is_none_or(|held| held.kind == other_agent::AGY);
+        let app = report.and_then(|report| report.app.as_deref());
+        match look {
+            agy_scan::Look::Conversation(id) if Program::from_app(app) == Program::Agy => {
+                self.other_agent = Some(other_agent::AgentSession::agy(id));
+            }
+            agy_scan::Look::Gone | agy_scan::Look::Fresh if ours => self.other_agent = None,
+            _ => {}
+        }
     }
 }
 
@@ -2184,6 +2199,7 @@ impl Rusterm {
                 attached.waiting_claude_session_id = tab.waiting_claude_session_id.take();
                 attached.further_waiting_session_ids =
                     std::mem::take(&mut tab.further_waiting_session_ids);
+                attached.other_agent = tab.other_agent.take();
                 attached.resume_pending = tab.resume_pending;
                 attached.own_waits = tab.own_waits;
                 attached.efforts = std::mem::take(&mut tab.efforts);
@@ -2420,7 +2436,7 @@ impl Rusterm {
             claude_session_id: session.claude_session_id.clone(),
             waiting_claude_session_id: session.waiting_claude_session_id.clone(),
             further_waiting_session_ids: session.further_waiting_session_ids.clone(),
-            other_agent: None,
+            other_agent: session.other_agent.clone(),
             resume_pending: session.resume_pending,
             own_waits: session.own_waits,
             session_name: session.session_name.clone(),
@@ -2774,6 +2790,19 @@ impl Rusterm {
             } else if name_changed && ws.tab_sort != SortOrder::Manual {
                 ws.apply_tab_sort();
             }
+        }
+    }
+
+    /// What the scan says of the `agy` of the tab `id`.
+    fn agy_seen(
+        &mut self,
+        id: SessionId,
+        exit: Option<ExitStatus>,
+        report: Option<&ProgramStatus>,
+        look: &agy_scan::Look,
+    ) {
+        if let Some((workspace, tab)) = find_session_location(self, id) {
+            self.workspaces[workspace].sessions[tab].see_agent(exit, report, look);
         }
     }
 
@@ -4241,12 +4270,15 @@ pub(crate) fn apply_claude((state, set_state): Shared, sessions: &Rc<Sessions>, 
     };
     let (exit, report) = live.program_status();
     let claude = live.claude_session();
-    let keep = sessions.daemon_unreachable()
-        || state.with(|h| h.quit_confirmed)
-        || sessions.claude_unknown(id);
+    let agy = live.agy_look();
+    let lost = sessions.daemon_unreachable() || state.with(|h| h.quit_confirmed);
+    let keep = lost || sessions.claude_unknown(id);
     set_state.update(|rusterm| {
         rusterm.in_owner(id, |h| {
             h.session_changed(id, exit, report.as_ref(), claude.as_ref(), keep);
+            if !lost {
+                h.agy_seen(id, exit, report.as_ref(), &agy);
+            }
         });
     });
 }
@@ -5161,6 +5193,7 @@ pub(crate) fn restore_closed_tab(
             s.waiting_claude_session_id = kept.waiting_claude_session_id;
             s.further_waiting_session_ids = kept.further_waiting_session_ids;
             s.resume_pending = kept.resume_pending;
+            s.other_agent = kept.other_agent;
             s.own_waits = kept.own_waits;
             s.efforts = kept.efforts;
             let held_id = [&s.claude_session_id, &s.waiting_claude_session_id]

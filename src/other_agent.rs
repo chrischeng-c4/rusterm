@@ -27,11 +27,24 @@ impl AgentSession {
 
     /// Whether it may be kept, and later typed into a shell.
     pub(crate) fn is_well_formed(&self) -> bool {
-        false
+        match self.kind.as_str() {
+            AGY => is_agy_id(&self.session_id),
+            "" => false,
+            // A later version's: kept, not typed by this one.
+            _ => crate::claude_session::is_valid_session_id(&self.session_id),
+        }
     }
 }
 
 /// Whether `id` has the form of the ids of `agy`: 8-4-4-4-12 hex digits.
-pub(crate) fn is_agy_id(_id: &str) -> bool {
-    false
+pub(crate) fn is_agy_id(id: &str) -> bool {
+    let hyphen = |at| matches!(at, 8 | 13 | 18 | 23);
+    id.len() == 36
+        && id.bytes().enumerate().all(|(at, b)| {
+            if hyphen(at) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
 }

@@ -1429,6 +1429,7 @@ impl Sessions {
                 .flatten()
                 .map(|dir| dir.join("sessions"));
             scan.scanner().register_in(id, live.claude_slot(), dir);
+            scan.scanner().watch_agy(id, live.agy_slot());
             scan.request();
         }
     }

@@ -145,6 +145,22 @@ This rests on an internal layout of `agy`, which a later version can change. The
 id is kept while `agy` runs and cannot be read; it is forgotten when `agy` ends, as
 for Claude Code. A closed tab keeps it, to be reopened.
 
+**Where the id is saved** ([#412](https://github.com/chrischeng-c4/rusterm/issues/412)):
+in a field of the tab of its own, `other_agent: {kind, session_id}`, never in the
+fields of Claude Code, which an older version types into `claude --resume`. An
+older version ignores the field and drops it at its next save, so only this id is
+lost. `kind` is a text, so that another agent fits.
+
+**When it is read and forgotten.** The scan looks at the processes on the terminal
+of each tab that `rustermd` runs, at its own interval and off the drawing thread.
+The `agy` in the foreground counts, and the lock that it holds, or that the
+program that it started itself holds. An `agy` that the agent runs comes through a
+shell and does not count. The id is taken only while the tab reports
+`antigravity`. It is kept while no single id can be read, and while `agy` is
+stopped or in the background. It is forgotten when no `agy` is left on the
+terminal, and when another `agy` comes to the front that has no conversation yet.
+The end of the shell forgets nothing.
+
 **Rusterm itself will refuse to open one conversation twice**, because `agy` does
 not.
 

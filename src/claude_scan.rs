@@ -27,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
+use crate::agy_scan;
 use crate::claude_session::{
     self, Children, ClaudeSessionInfo, Detection, Files, Folder, Starts, Transcripts,
 };
@@ -45,9 +46,9 @@ const PERIOD: Duration = Duration::from_secs(5);
 /// The shell of a daemon session.
 #[derive(Clone, Copy)]
 pub(crate) struct Shell {
-    pid: u32,
+    pub(crate) pid: u32,
     /// The daemon still lists it, and another process can have its pid now.
-    ended: bool,
+    pub(crate) ended: bool,
 }
 
 /// The shell of each daemon session, or `None` when the daemon cannot be
@@ -123,6 +124,16 @@ struct Stamp {
     files: Vec<(PathBuf, u64, Option<SystemTime>)>,
 }
 
+/// The tabs that are looked at for an `agy` (#412).
+struct AgyTabs {
+    data: Option<PathBuf>,
+    tabs: Vec<(SessionId, agy_scan::Slot)>,
+    /// The shell of each, as the daemon told it once: it does not change.
+    /// `None` for one that had ended. A pid whose shell has ended since answers
+    /// nothing.
+    shells: HashMap<SessionId, Option<u32>>,
+}
+
 /// What is kept from one pass to the next.
 #[derive(Default)]
 struct State {
@@ -156,6 +167,7 @@ pub(crate) enum ScanOutcome {
 pub(crate) struct Scanner {
     targets: Mutex<Vec<Target>>,
     dir: Mutex<Option<PathBuf>>,
+    agy: Mutex<AgyTabs>,
     shells: Shells,
     table: Table,
     walks: AtomicUsize,
@@ -173,6 +185,11 @@ impl Scanner {
         Self {
             targets: Mutex::default(),
             dir: Mutex::new(claude_session::default_sessions_dir()),
+            agy: Mutex::new(AgyTabs {
+                data: agy_scan::default_data_dir(),
+                tabs: Vec::new(),
+                shells: HashMap::new(),
+            }),
             shells,
             table,
             walks: AtomicUsize::new(0),
@@ -208,6 +225,60 @@ impl Scanner {
                 dir,
                 known: Arc::default(),
             });
+    }
+
+    fn agy(&self) -> MutexGuard<'_, AgyTabs> {
+        self.agy.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Looks for an `agy` in this tab too, until the slot has no other holder.
+    pub(crate) fn watch_agy(&self, session: SessionId, slot: agy_scan::Slot) {
+        self.agy().tabs.push((session, slot));
+    }
+
+    /// Reads the data of `agy` in this folder instead of the default one.
+    #[cfg(test)]
+    pub(crate) fn set_agy_dir(&self, dir: PathBuf) {
+        self.agy().data = Some(dir);
+    }
+
+    /// Looks at the terminal of each tab for its `agy`. Returns the tabs of
+    /// which something else is known now. It is apart from the pass for Claude
+    /// Code, which walks only when a file of Claude Code changed.
+    fn agy_pass(&self) -> Vec<SessionId> {
+        let (data, tabs) = {
+            let mut agy = self.agy();
+            // Only the scanner holds the slot of a tab whose window view is gone.
+            agy.tabs.retain(|(_, slot)| Arc::strong_count(slot) > 1);
+            let new = agy.tabs.iter().any(|(id, _)| !agy.shells.contains_key(id));
+            if new {
+                for (id, shell) in (self.shells)().into_iter().flatten() {
+                    agy.shells.insert(id, (!shell.ended).then_some(shell.pid));
+                }
+            }
+            let shell = |(id, slot): &(SessionId, agy_scan::Slot)| {
+                Some((*id, (*agy.shells.get(id)?)?, Arc::clone(slot)))
+            };
+            let tabs: Vec<_> = agy.tabs.iter().filter_map(shell).collect();
+            (agy.data.clone(), tabs)
+        };
+        let Some(data) = data else {
+            return Vec::new();
+        };
+        // The system names open files by their real path.
+        let data = std::fs::canonicalize(&data).unwrap_or(data);
+        let mut changed = Vec::new();
+        for (session, pid, slot) in tabs {
+            let lock = || slot.lock().unwrap_or_else(PoisonError::into_inner);
+            // Not held while the system is asked: the window reads it.
+            let mut seen = lock().clone();
+            let differs = seen.see(pid, &agy_scan::Mac, &data);
+            *lock() = seen;
+            if differs {
+                changed.push(session);
+            }
+        }
+        changed
     }
 
     /// The tabs that still have a view.
@@ -903,7 +974,10 @@ impl ScanLoop {
                     } else {
                         scanner.periodic()
                     };
-                    for session in changed {
+                    let agys = scanner.agy_pass();
+                    let also = agys.into_iter().filter(|id| !changed.contains(id));
+                    let also: Vec<_> = also.collect();
+                    for session in changed.into_iter().chain(also) {
                         on_change(session);
                     }
                 }

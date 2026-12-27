@@ -288,3 +288,26 @@ fn the_conversation_of_a_real_process_on_a_terminal_is_read() {
     }
     assert_eq!(seen.look, is(A));
 }
+
+#[test]
+fn the_thread_of_the_scan_tells_the_window_of_a_new_conversation() {
+    use crate::claude_scan::{ScanLoop, Shell, Shells};
+    let tab = Tab::start("thread", A);
+    let pid = tab.shell.id();
+    let shells: Shells =
+        std::sync::Arc::new(move || Some(HashMap::from([(7, Shell { pid, ended: false })])));
+    let (changed, told) = std::sync::mpsc::channel();
+    let scan = ScanLoop::start(shells, move |id| {
+        let _ = changed.send(id);
+    })
+    .unwrap();
+    scan.scanner().set_agy_dir(tab.dir.clone());
+    let slot = Slot::default();
+    scan.scanner().watch_agy(7, std::sync::Arc::clone(&slot));
+    let end = Instant::now() + Duration::from_secs(20);
+    while slot.lock().unwrap().look != is(A) && Instant::now() < end {
+        scan.request();
+        let _ = told.recv_timeout(Duration::from_millis(200));
+    }
+    assert_eq!(slot.lock().unwrap().look, is(A));
+}
