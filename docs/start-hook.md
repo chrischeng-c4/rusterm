@@ -62,6 +62,19 @@ after the user answers the trust dialog, and the text is in the first request.
 is a message of the conversation (role `system`). The documentation does not say
 how much that matters for a hook.
 
+### Counted with Rush v0.9.1 and v0.9.2
+
+With both releases built from their tags, and a stand-in `claude` that counts the
+text on its line and from the hook of its plugin:
+
+| Tab | Copies |
+|---|---|
+| new: `claude`, `claude --continue`, `claude "a task"` | 1, by the hook; `--settings` is passed |
+| old `rustermd`, or a tab from before the update | 1, by Rush |
+| the same, `claude "a task"` | 0, as before |
+| switch off, or `RUSTERM_AGENT_CONTEXT=0` typed | 0 |
+| a shell that is not Rush (zsh), new / old | 1 / 0 |
+
 ### Who gets the text now and did not before
 
 A `claude` in a tab with a shell that is not Rush, with a task on its line, with
@@ -94,6 +107,13 @@ folder could fail. Nothing was written to the settings of an agent.
   `--bare`: no text.
 - `agy` started by its full path or from another shell: no text.
 - `codex` with any hook on the line, for example only a `PreToolUse`: no text.
+- A second interactive Rush that is started inside a tab: a `claude` there gets the
+  text twice, until Rush takes `RUSTERM_START_HOOK` into account
+  ([rush#366](https://github.com/chrischeng-c4/rush/issues/366)). Seen with Rush
+  v0.9.1 and v0.9.2.
+- With the shared server of `agy` or `codex`, the hook would decide by the
+  environment of the server, not of the tab ([agy.md](agy.md)). Rusterm does not
+  add its arguments to a line with `agy --server`.
 - `agy`: whether it asks to trust the added folder is not measured, and not whether
   the text comes again after a resume or `/clear`.
 

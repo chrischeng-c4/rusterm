@@ -449,7 +449,8 @@ impl ClaudeSetup {
             // nothing would replace it.
             crate::context_usage::remove_record_before(&folders.data, tab_id, self.since);
             let user = binding.config(&folders.home).join("settings.json");
-            let managed = Path::new("/Library/Application Support/ClaudeCode/managed-settings.json");
+            let managed =
+                Path::new("/Library/Application Support/ClaudeCode/managed-settings.json");
             crate::start_hook::respect(options, &[&user, managed]);
             let exe = std::env::current_exe().ok()?;
             crate::context_usage::launch_settings(&exe, Some(&user))
@@ -1977,7 +1978,10 @@ mod tests {
         std::fs::write(&hook, "changed by an agent").unwrap();
         std::fs::write(&settings, r#"{"disableAllHooks":true}"#).unwrap();
         let blocked = apply(true);
-        assert_ne!(std::fs::read_to_string(&hook).unwrap(), "changed by an agent");
+        assert_ne!(
+            std::fs::read_to_string(&hook).unwrap(),
+            "changed by an agent"
+        );
         assert!(has(&blocked, crate::start_hook::MARK));
 
         let off = apply(false);
