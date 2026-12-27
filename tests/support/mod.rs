@@ -541,6 +541,8 @@ fn painted(op: &ExtendedPaintOp) -> Option<&surface::PaintOp> {
     match op {
         ExtendedPaintOp::Legacy(op) => Some(op),
         ExtendedPaintOp::AlignedText(aligned) => Some(aligned.run()),
+        // Static text that wraps at words (v0.24.0). No label of Rusterm wraps.
+        ExtendedPaintOp::WrappedText(_) => None,
         _ => None,
     }
 }
