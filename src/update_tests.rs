@@ -855,18 +855,23 @@ fn what_is_left_to_do_for_a_rustermd_that_runs() {
     for (protocol, requirement, next) in cases {
         let world = World::new();
         write(&world.server().join("running-requirement"), requirement);
-        let mut person = Person::default();
-        person.running = Running {
+        let running = Running {
             window: true,
             rustermd: Some(Rustermd {
                 pid: 4242,
                 protocol,
             }),
             agy_tabs: Some(vec!["review".into()]),
+            rush_daemon: Some(OLD_RUSH.into()),
+        };
+        let mut person = Person {
+            running,
+            ..Person::default()
         };
         let report = updated(world.run(Options::default(), &mut person));
         assert_eq!(report.next, next, "{protocol:?} {requirement}");
         assert_eq!(report.agy_tabs, Some(vec!["review".into()]));
+        assert!(report.old_rush_daemon);
     }
 }
 
@@ -920,4 +925,21 @@ fn one_update_at_a_time() {
     let held = fs::File::create(&lock).unwrap();
     held.try_lock().unwrap();
     world.refuses(Options::default(), &mut Person::default(), Stop::Busy);
+}
+
+/// A kill after the new rush was renamed into place and before `rush.sha`.
+#[test]
+fn the_earlier_rush_stays_when_the_update_of_rush_was_cut() {
+    let world = World::new();
+    updated(world.update());
+    let bin = world.home().join(".local/bin");
+    write(&bin.join("rush.sha"), &format!("{OLD_RUSH}\n"));
+    assert!(matches!(world.update(), Ok(Done::Repaired { .. })));
+    assert!(fs::read_to_string(bin.join("rush.previous"))
+        .unwrap()
+        .contains("old-rush"));
+    assert_eq!(
+        fs::read_to_string(bin.join("rush.sha")).unwrap().trim(),
+        NEW_RUSH
+    );
 }

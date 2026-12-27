@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::names::repository;
+
 /// The programs that the update starts.
 #[derive(Clone, Debug)]
 pub(crate) struct Tools {
@@ -63,7 +65,7 @@ pub(crate) struct Setup {
 
 /// The arguments of the command.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Options {
+pub struct Options {
     pub check: bool,
     pub yes: bool,
     pub version: Option<String>,
@@ -103,6 +105,8 @@ pub(crate) struct Running {
     pub rustermd: Option<Rustermd>,
     /// The tabs whose conversation is not resumed. `None`: nobody to ask.
     pub agy_tabs: Option<Vec<String>>,
+    /// The commit of the Rush daemon that answers.
+    pub rush_daemon: Option<String>,
 }
 
 /// The points at which a test stops an update as a kill would.
@@ -128,6 +132,8 @@ pub(crate) trait Host {
     fn opens(&self, bundle_id: &str) -> Option<PathBuf>;
     fn running(&self) -> Running;
     fn reached(&mut self, _step: Step) {}
+    /// The installed build and the version that is about to be installed.
+    fn found(&mut self, _installed: &str, _version: &str) {}
 }
 
 /// What is left to do after an update.
@@ -167,6 +173,8 @@ pub(crate) struct Report {
     pub agy_tabs: Option<Vec<String>>,
     pub link: Linked,
     pub rush: Rushed,
+    /// A Rush daemon of another commit still answers.
+    pub old_rush_daemon: bool,
     /// macOS would open this old copy for the bundle id.
     pub opens_old: Option<PathBuf>,
 }
@@ -212,9 +220,13 @@ pub(crate) enum Stop {
 
 /// The addresses are fixed. Nothing that a server says becomes a part of one,
 /// except a tag that was read as a version.
-const LATEST: &str = "https://api.github.com/repos/chrischeng-c4/rusterm/releases/latest";
-const DOWNLOADS: &str = "https://github.com/chrischeng-c4/rusterm/releases/download";
-const FILES: &str = "https://raw.githubusercontent.com/chrischeng-c4/rusterm";
+const LATEST: &str = concat!(
+    "https://api.github.com/repos/",
+    repository!(),
+    "/releases/latest"
+);
+const DOWNLOADS: &str = concat!("https://github.com/", repository!(), "/releases/download");
+const FILES: &str = concat!("https://raw.githubusercontent.com/", repository!());
 
 const RUSH_IDENTIFIER: &str = "com.faberline.rush";
 /// The first release with rush inside the app.
@@ -529,7 +541,11 @@ fn switch_rush(folders: &Folders) -> Result<(), Stop> {
     let put = |name: &str| fs::rename(folders.rush_file(name), folders.bin.join(name));
     let commit = |file: &Path| fs::read_to_string(file).unwrap_or_default();
     // The same commit again is no earlier version.
-    if commit(&folders.bin.join("rush.sha")) != commit(&folders.rush_file("rush.sha")) {
+    // Nor is the new program, which a cut update can have left in place.
+    let bytes = |file: &Path| fs::read(file).ok();
+    if commit(&folders.bin.join("rush.sha")) != commit(&folders.rush_file("rush.sha"))
+        && bytes(&folders.bin.join("rush")) != bytes(&folders.rush_file("rush"))
+    {
         put("rush.previous").map_err(fail)?;
     }
     put("rush").map_err(fail)?;
@@ -757,7 +773,7 @@ fn unpack(
 }
 
 /// The designated requirement of an app, a program or a process (`+<pid>`).
-fn requirement(setup: &Setup, of: &std::ffi::OsStr) -> Option<String> {
+pub(crate) fn requirement(setup: &Setup, of: &std::ffi::OsStr) -> Option<String> {
     let mut command = tool(setup, &setup.tools.codesign);
     let out = output(command.args(["-d", "-r-"]).arg(of)).filter(|out| out.status.success())?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -956,6 +972,7 @@ pub(crate) fn run(setup: &Setup, options: &Options, host: &mut dyn Host) -> Resu
     if agent && !options.yes {
         return Err(Stop::Agent);
     }
+    host.found(&old.build, &version);
     let identity = has_identity(setup);
     if !identity {
         // `--yes` never answers this: without a signature macOS asks for the
@@ -1034,7 +1051,8 @@ fn install(
         return Err(failed("cannot exchange the app", e));
     }
     host.reached(Step::Swapped);
-    fs::rename(&folders.staged, &kept).map_err(|e| failed("cannot keep the old app", e))?;
+    fs::rename(&folders.staged, &kept)
+        .map_err(|e| failed("the new app is installed; cannot keep the old one", e))?;
     host.reached(Step::Kept);
 
     let commands = match rush {
@@ -1046,7 +1064,8 @@ fn install(
         let _ = fs::remove_dir_all(&keep);
         return Err(stop);
     }
-    let link = link(setup, folders)?;
+    let link = link(setup, folders)
+        .map_err(|e| failed("the new app is installed, but", format!("{e:?}")))?;
 
     // Launch Services follows a folder that moved: the old app is taken out
     // before the new one is made known.
@@ -1063,6 +1082,7 @@ fn install(
         signed: identity,
         next: next(setup, &running, protocol),
         agy_tabs: running.agy_tabs,
+        old_rush_daemon: running.rush_daemon.is_some_and(|sha| sha != commit),
         link,
         rush,
         opens_old: host

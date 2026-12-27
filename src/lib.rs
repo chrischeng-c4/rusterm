@@ -145,7 +145,8 @@ mod threads;
 pub mod transport;
 mod tty;
 mod typed_ahead;
-mod update;
+pub mod update;
+mod update_cli;
 #[cfg(test)]
 mod update_tests;
 mod view;

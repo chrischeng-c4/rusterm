@@ -106,6 +106,7 @@ pub enum HelpTopic {
     Agent,
     Tty,
     Restart,
+    Update,
     Worktree,
     Workspace,
     Tab,
@@ -130,6 +131,8 @@ pub enum Command {
         json: bool,
     },
     Restart,
+    /// `rusterm update` (docs/update.md).
+    Update(crate::update::Options),
     /// Whether the caller runs in a tab.
     Inside {
         json: bool,
@@ -230,6 +233,7 @@ fn execute_parsed<W: Write, E: Write>(
             0
         }
         Ok(Command::Restart) => restart_from_cli(socket, stdout, stderr),
+        Ok(Command::Update(options)) => crate::update_cli::run(&options, stdout, stderr),
         Ok(Command::Inside { json }) => say_inside(json, stdout),
         Ok(Command::Tty(argv)) => match crate::tty::run(socket, argv) {
             Ok((status, code)) => {
@@ -593,6 +597,7 @@ pub fn parse_command(
             [yes] if yes == "--yes" => Ok(Command::MoveIn { yes: true }),
             _ => Err(format!("Usage: {CLI} move-in [--yes]")),
         }),
+        "update" | "upgrade" => Some(parse_update(rest)),
         "move-back" => Some(match rest {
             [] => Ok(Command::MoveBack),
             _ => Err(format!("Usage: {CLI} move-back")),
@@ -660,6 +665,15 @@ fn parse_version(args: &[String]) -> Result<Command, String> {
     Ok(Command::Version { json })
 }
 
+fn parse_update(args: &[String]) -> Result<Command, String> {
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(Command::Help(HelpTopic::Update));
+    }
+    crate::update::parse(args)
+        .map(Command::Update)
+        .map_err(|why| format!("{why}. {}", help_text(HelpTopic::Update).trim_end()))
+}
+
 fn parse_help(args: &[String]) -> Result<Command, String> {
     match args.first().map(String::as_str) {
         None => Ok(Command::Help(HelpTopic::Main)),
@@ -669,6 +683,7 @@ fn parse_help(args: &[String]) -> Result<Command, String> {
         Some("ws" | "workspace") if args.len() == 1 => Ok(Command::Help(HelpTopic::Workspace)),
         Some("tab") if args.len() == 1 => Ok(Command::Help(HelpTopic::Tab)),
         Some("mcp") if args.len() == 1 => Ok(Command::Help(HelpTopic::Mcp)),
+        Some("update") if args.len() == 1 => Ok(Command::Help(HelpTopic::Update)),
         Some(crate::new_work::GROUP) if args.len() == 1 => Ok(Command::Help(HelpTopic::Worktree)),
         Some(other) => Err(format!(
             "unknown help topic '{other}'. Run '{CLI} --help' for usage."
@@ -2984,6 +2999,14 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("Hive pipelines are off in this ", crate::names::app!(), ". Use scripts/hive-preview to try them.\n")
         }
         HelpTopic::Pipeline => crate::hive::cli::HELP,
+        HelpTopic::Update => concat!(
+            "Usage: ", crate::names::cli!(), " update [--check] [--yes] [--version X.Y.Z]\n\n",
+            "Installs the newest published release over the app that runs this command. ",
+            "No tab is stopped and nothing is restarted.\n",
+            "  --check      only show the installed and the newest version\n",
+            "  --yes        do not ask whether to install the version\n",
+            "  --version    install this version, from 0.8.0 on\n",
+        ),
         HelpTopic::Restart => concat!(
             "Usage: ", crate::names::cli!(), " restart\n\n",
             "Restarts the ", crate::names::app!(), " window and waits until its tabs are back. ",
@@ -2999,6 +3022,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " ", crate::new_work::group!(), " ", crate::new_work::verb!(), " <name>            New worktree, tab and agent (help ", crate::new_work::group!(), ")\n"),
             concat!("  ", crate::names::cli!(), " tty -- <program> [args]  Wait for an interactive command in a temporary tab\n"),
             concat!("  ", crate::names::cli!(), " restart                  Restart the window; the tabs keep running\n"),
+            concat!("  ", crate::names::cli!(), " update [--check]         Install the newest release (help update)\n"),
             concat!("  ", crate::names::cli!(), " inside [--json]          Ends with 0 in a tab, else with 1\n"),
             concat!("  ", crate::names::cli!(), " mcp                      Run MCP JSON-RPC 2.0 server over stdio\n"),
             concat!("  ", crate::names::cli!(), " help agent               Coordinate workspaces, tabs, and agents\n"),

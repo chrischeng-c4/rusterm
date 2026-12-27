@@ -27,13 +27,19 @@ macro_rules! var_prefix {
         "RUSTERM_"
     };
 }
+/// Where the releases are, as `owner/name` on GitHub.
+macro_rules! repository {
+    () => {
+        concat!("chrischeng-c4/", $crate::names::cli!())
+    };
+}
 /// An environment variable of this program: `var!("SOCKET")`.
 macro_rules! var {
     ($name:literal) => {
         concat!($crate::names::var_prefix!(), $name)
     };
 }
-pub(crate) use {app, cli, daemon, var, var_prefix};
+pub(crate) use {app, cli, daemon, repository, var, var_prefix};
 
 pub const APP: &str = app!();
 pub const APP_PREVIEW: &str = concat!(app!(), " Preview");

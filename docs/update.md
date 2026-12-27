@@ -2,8 +2,6 @@
 
 手動安裝時漏掉簽章，macOS 之後就不停詢問資料夾權限（#458、#459）。這個指令讓每次安裝都走同樣的步驟。
 
-本文是寫程式前的設計。
-
 ## 指令
 
     rusterm update [--check] [--yes] [--version X.Y.Z]
@@ -59,7 +57,7 @@
 
 ### 3. 下載與核對
 
-- 需要的空間不足時先停。
+- 資料夾所在的磁碟剩不到 500 MB 時先停。
 - 用 `/usr/bin/curl`：`-q`（不讀使用者的 `~/.curlrc`）、`--proto =https`、`--proto-redir =https`、有大小與時間上限；環境只留代理伺服器與憑證的變數。
 - 下載 `Rusterm-X.Y.Z-arm64.dmg` 與 `.sha256` 到 `<本通道資料夾>/update.noindex/`。
 - `.sha256` 的檔名與 SHA-256 都要相符，之後才掛載。
@@ -104,7 +102,7 @@
 
 執行中的視窗與 `rustermd` 繼續使用原來的檔案。**舊版不能在還有程序從它執行時刪除**，否則 macOS 無法核對它的簽章。
 
-保留位置是 `<本通道資料夾>/previous.noindex/<build>/Rusterm.app`，名稱以 `.noindex` 結尾，Spotlight 不索引（要在實作時驗證）。保留上一版一份；更舊的只有在沒有程序從它執行時（`proc_pidpath`）才刪。這裡保留資料夾而不是 ZIP，因為還在執行的舊 `rustermd` 與視窗要從原樣的 bundle 讀檔與通過簽章核對。
+保留位置是 `<本通道資料夾>/previous.noindex/<build>/Rusterm.app`，名稱以 `.noindex` 結尾，Spotlight 不索引（macOS 的慣例，沒有另外驗證）。保留上一版一份；更舊的只有在沒有程序從它執行時（`proc_pidpath`）才刪。這裡保留資料夾而不是 ZIP，因為還在執行的舊 `rustermd` 與視窗要從原樣的 bundle 讀檔與通過簽章核對。
 
 交換後讓 Launch Services 認得新版：對暫存與保留位置的舊版執行 `lsregister -u`，再對安裝位置執行 `lsregister -f`（與 `bundle-app.sh` 同一個程式）。核對方式：向 `NSWorkspace` 查本通道 bundle id 會開啟哪一個路徑（`open -b` 用的就是它）。結果在更新用的資料夾裡時，回報警告並說明路徑；是另一份安裝（例如 `~/Applications`）時只說明。
 
@@ -149,17 +147,19 @@
     Installed: Rusterm 0.9.1+1a2b3c4  (/Applications/Rusterm.app)
     Newest:    Rusterm 0.9.2
     Notes:     https://github.com/chrischeng-c4/rusterm/releases/tag/v0.9.2
-    Signing:   Rusterm Local Signing
     Update now? [y/N] y
-    Downloading Rusterm-0.9.2-arm64.dmg … checksum OK
-    Checking the app … version 0.9.2, rush v0.9.2
-    Signing … OK, the requirement holds no cdhash
+    Downloaded, checksum OK.
+    The app in the image is the one of the release.
+    Signature OK.
     Installed Rusterm 0.9.2. The old app is kept at
-      ~/Library/Application Support/rusterm/previous.noindex/0.9.1+1a2b3c4/Rusterm.app
+      /Users/me/Library/Application Support/rusterm/previous.noindex/0.9.1+1a2b3c4/Rusterm.app
+    Updated ~/.local/bin/rush.
 
     Next: quit with ⌘Q and choose "全部停止並離開" once, then open Rusterm.
-    Why: rustermd that runs now has another signature than the new app.
+    Why: the rustermd that runs now has another signature or protocol than the new app.
     These tabs do not resume their conversation: review (agy)
+
+`--version` 時第三行的開頭是 `Asked:`。
 
 沒有簽章身分時：
 
@@ -180,11 +180,17 @@
     Nothing new: Rusterm 0.9.2+1a2b3c4 is installed.
     To install the published 0.9.2 again: rusterm update --version 0.9.2
     Nothing was changed: the checksum of the download does not match.
-    Nothing was changed: cannot reach github.com.
+    Nothing was changed: cannot get an answer from GitHub.
 
 ## 測試
 
-指令的流程寫在函式庫裡，`curl`、`hdiutil`、`codesign`、`security` 的路徑、家目錄與安裝資料夾由呼叫者傳入。執行檔傳固定值；測試傳替身與自己的家目錄。**發行的程式沒有任何環境變數可以改網址或這些工具。**
+流程在 `src/update.rs`，`curl`、`hdiutil`、`codesign`、`security`、`lsregister` 的路徑、家目錄與安裝的 app 由呼叫者傳入，詢問人與查系統也由呼叫者做（`src/update_cli.rs`）。執行檔傳固定值；測試傳替身與自己的家目錄。**發行的程式沒有任何環境變數可以改網址或這些工具。**
+
+另有一個預設略過的測試，對已發佈的 release 做一次完整的更新，只寫入暫存資料夾，不碰鑰匙圈與 Launch Services：
+
+    cargo test --lib published_release -- --ignored
+
+沒有測到的部分：用真實的身分簽章（要用鑰匙圈）、`lsregister` 與 `NSWorkspace` 的實際結果、Spotlight 是否索引 `.noindex` 資料夾、問視窗與 `rustermd` 的那一段。
 
 ## 不做的事
 
