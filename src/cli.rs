@@ -2848,9 +2848,17 @@ fn format_tab_closed<W: Write>(result: &Value, out: &mut W) {
             .and_then(Value::as_str)
             .map(|id| format!("  (waiting claude:{id})"))
             .unwrap_or_default();
+        let further_tag: String = entry
+            .get("further_waiting_session_ids")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|id| format!("  (waiting claude:{id})"))
+            .collect();
         let _ = writeln!(
             out,
-            "[{index}]  [{workspace}]  {state}  {secs}s ago{name_tag}  {folder}{claude_tag}{waiting_tag}"
+            "[{index}]  [{workspace}]  {state}  {secs}s ago{name_tag}  {folder}{claude_tag}{waiting_tag}{further_tag}"
         );
     }
 }

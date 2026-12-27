@@ -642,8 +642,8 @@ impl Rusterm {
             .find(|other| *other != id)
             .cloned();
         tab.resumes_one_of_two(&end, other.as_ref(), signed_in);
-        tab.waiting_claude_session_id = Some(other.unwrap_or_else(|| end.clone()));
-        tab.claude_session_id = Some(end);
+        let waiting = Some(other.unwrap_or_else(|| end.clone()));
+        tab.hold_conversations(Some(end.clone()), waiting, &[id, &end]);
         tab.program = Program::Claude;
         tab.resume_pending = true;
     }

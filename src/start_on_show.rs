@@ -175,7 +175,10 @@ impl Rusterm {
         desks
             .flat_map(|(p, desk)| {
                 desk.workspaces.iter().enumerate().flat_map(move |(w, ws)| {
-                    ws.sessions.iter().enumerate().map(move |(t, tab)| ((p, w, t), tab))
+                    ws.sessions
+                        .iter()
+                        .enumerate()
+                        .map(move |(t, tab)| ((p, w, t), tab))
                 })
             })
             .filter(|(place, tab)| !losers.contains(place) && &tab.claude_session_id == id)
@@ -212,10 +215,11 @@ impl Rusterm {
                     resume_once::leave_the_conversation(tab);
                     tab.waiting_claude_session_id = other;
                 }
+                tab.tidy_waiting();
             }
         }
-        for place in self.waiting_for_another() {
-            self.tab_mut(place).waiting_claude_session_id = None;
+        for (place, id) in self.waiting_for_another() {
+            self.tab_mut(place).stop_waiting_for(&id);
         }
         self.say_why_attached_tabs_wait(sessions);
         self.resume_left_shells(sessions);

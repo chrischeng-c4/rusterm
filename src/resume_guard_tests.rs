@@ -1230,7 +1230,7 @@ fn tab_list_shows_the_waiting_id() {
     assert_eq!(listed["claude_session_id"], serde_json::Value::Null);
 }
 
-fn listed(tab_id: Option<String>) -> DaemonStatus {
+pub(crate) fn listed(tab_id: Option<String>) -> DaemonStatus {
     DaemonStatus {
         protocol_version: 2,
         daemon_pid: 1,
@@ -1252,7 +1252,7 @@ fn listed(tab_id: Option<String>) -> DaemonStatus {
     }
 }
 
-fn kept(tab: &str) -> Saved {
+pub(crate) fn kept(tab: &str) -> Saved {
     let text = format!(
         r#"{{"version":1,"selected":0,"workspaces":[
             {{"name":"a","folder":null,"selected":0,"tabs":[{tab}]}}]}}"#

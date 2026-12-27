@@ -2900,16 +2900,13 @@ fn ids_of(bytes: &[u8]) -> Vec<Conversation> {
         .flat_map(|desk| {
             desk.workspaces.iter().flat_map(move |w| {
                 w.tabs.iter().flat_map(move |tab| {
-                    [&tab.claude_session_id, &tab.waiting_claude_session_id]
-                        .into_iter()
-                        .flatten()
-                        .map(move |id| Conversation {
-                            tab_id: tab.tab_id.clone(),
-                            name: tab_name(tab),
-                            profile: desk.profile.id.clone(),
-                            id: id.clone(),
-                            answer: Resume::Unknown,
-                        })
+                    ids_in(tab).map(move |id| Conversation {
+                        tab_id: tab.tab_id.clone(),
+                        name: tab_name(tab),
+                        profile: desk.profile.id.clone(),
+                        id: id.clone(),
+                        answer: Resume::Unknown,
+                    })
                 })
             })
         })
@@ -2929,6 +2926,7 @@ fn displaced_tab(proto: &SavedTab, id: &str) -> SavedTab {
     tab.resume_pending = false;
     tab.claude_session_id = None;
     tab.waiting_claude_session_id = Some(id.to_owned());
+    tab.further_waiting_session_ids = Vec::new();
     tab
 }
 
@@ -3013,6 +3011,7 @@ fn blank_like(proto: &SavedTab) -> SavedTab {
     tab.resume_pending = false;
     tab.claude_session_id = None;
     tab.waiting_claude_session_id = None;
+    tab.further_waiting_session_ids = Vec::new();
     tab.session_name = None;
     tab.former_name = None;
     tab.last_status = None;
@@ -3025,6 +3024,7 @@ fn ids_in(tab: &SavedTab) -> impl Iterator<Item = &String> {
     [&tab.claude_session_id, &tab.waiting_claude_session_id]
         .into_iter()
         .flatten()
+        .chain(&tab.further_waiting_session_ids)
 }
 
 fn says_something(tab: &SavedTab) -> bool {
@@ -3341,11 +3341,14 @@ fn merge_tab(mine: &mut SavedTab, theirs: &SavedTab, newer: bool) -> Vec<String>
         .or(theirs.claude_session_id.clone());
     let mut gone: Vec<String> = ids_in(mine)
         .filter(|id| Some(*id) != first.as_ref() && Some(*id) != second.as_ref())
+        .filter(|id| !theirs.further_waiting_session_ids.contains(id))
         .cloned()
         .collect();
     gone.dedup();
     mine.claude_session_id = first;
     mine.waiting_claude_session_id = second;
+    mine.further_waiting_session_ids
+        .clone_from(&theirs.further_waiting_session_ids);
     gone
 }
 
@@ -3438,6 +3441,7 @@ fn add_tab(
         pinned: false,
         claude_session_id: None,
         waiting_claude_session_id: None,
+        further_waiting_session_ids: Vec::new(),
         resume_pending: false,
         session_name: None,
         former_name: None,

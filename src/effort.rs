@@ -30,8 +30,8 @@ pub(crate) fn with(line: String, level: Option<&str>) -> String {
 
 /// Only the listed levels of `efforts`, and only of the conversations in `ids`
 /// when given.
-pub(crate) fn listed(efforts: &Efforts, ids: Option<&[&Option<String>]>) -> Efforts {
-    let held = |id: &str| ids.is_none_or(|ids| ids.iter().any(|held| held.as_deref() == Some(id)));
+pub(crate) fn listed(efforts: &Efforts, ids: Option<&[&String]>) -> Efforts {
+    let held = |id: &str| ids.is_none_or(|ids| ids.iter().any(|held| *held == id));
     efforts
         .iter()
         .filter(|(id, word)| held(id) && level(word).is_some())

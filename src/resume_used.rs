@@ -170,7 +170,8 @@ mod tests {
 
     #[test]
     fn reads_the_time_as_claude_code_writes_it() {
-        let at = |seconds, millis| Some(UNIX_EPOCH + Duration::new(seconds, millis * 1_000_000));
+        let at =
+            |seconds, millis: u32| Some(UNIX_EPOCH + Duration::new(seconds, millis * 1_000_000));
         assert_eq!(time("1970-01-01T00:00:00Z"), at(0, 0));
         assert_eq!(time("2000-03-01T00:00:00.000Z"), at(951_868_800, 0));
         assert_eq!(time("2024-02-29T23:59:59.5Z"), at(1_709_251_199, 500));

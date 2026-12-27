@@ -564,6 +564,34 @@ fn saved_name(tab: &Value) -> String {
 
 /// The fields of a saved tab that hold a conversation.
 const ID_FIELDS: [&str; 2] = ["claude_session_id", "waiting_claude_session_id"];
+/// The list of those that wait behind (#289).
+const FURTHER: &str = "further_waiting_session_ids";
+
+/// Every conversation of a saved tab.
+fn ids_of(tab: &Value) -> impl Iterator<Item = &str> {
+    let fields = ID_FIELDS.iter().filter_map(|key| tab[key].as_str());
+    let further = tab[FURTHER].as_array().into_iter().flatten();
+    fields.chain(further.filter_map(Value::as_str))
+}
+
+/// A tab that was not resumed, with a second conversation that waits, does not
+/// lose its own one when another is written into its place (#289).
+fn keep_the_replaced(tab: &mut Value, claude: &ClaudeSessionInfo) {
+    let text = |key: &str| tab[key].as_str().map(str::to_owned);
+    let (Some(own), Some(waiting)) = (text(ID_FIELDS[0]), text(ID_FIELDS[1])) else {
+        return;
+    };
+    let resumed = claude.resumed.as_deref();
+    let went_on = resumed.is_some_and(|from| claude_session::names(from, &own));
+    if tab["resume_pending"] != true || own == waiting || waiting == claude.id || went_on {
+        return;
+    }
+    let mut further = vec![Value::from(own.as_str())];
+    let before = tab[FURTHER].as_array().into_iter().flatten();
+    further.extend(before.filter(|id| **id != own.as_str()).cloned());
+    further.truncate(crate::waiting_ids::MOST_FURTHER);
+    tab[FURTHER] = further.into();
+}
 
 /// Names every tab but one of those that still hold one id: only one of them
 /// will resume it.
@@ -588,10 +616,8 @@ fn name_the_doubles(saved: &Value, missing: &mut Vec<String>) {
     });
     let mut held = HashSet::new();
     for tab in tabs {
-        let mut ids: Vec<&str> = ID_FIELDS
-            .iter()
-            .filter_map(|key| tab[key].as_str())
-            .collect();
+        let mut ids: Vec<&str> = ids_of(tab).collect();
+        ids.sort_unstable();
         ids.dedup();
         let mut double = false;
         for id in ids {
@@ -728,12 +754,8 @@ pub(crate) fn save_ids_at(
         for (w, workspace) in list(&desk["workspaces"]).iter().enumerate() {
             for (t, tab) in list(&workspace["tabs"]).iter().enumerate() {
                 let place = (d, w, t);
-                let elsewhere = ID_FIELDS.iter().any(|key| {
-                    tab[key]
-                        .as_str()
-                        .and_then(|id| shown.get(id))
-                        .is_some_and(|&shown| shown != place)
-                });
+                let elsewhere =
+                    ids_of(tab).any(|id| shown.get(id).is_some_and(|&shown| shown != place));
                 if elsewhere && !writes.iter().any(|(p, _)| *p == place) {
                     writes.push((place, None));
                     // Nothing says that its own conversation is another one.
@@ -764,10 +786,19 @@ pub(crate) fn save_ids_at(
                         changed |= tab.remove(key).is_some();
                     }
                 }
+                if let Some(further) = tab.get_mut(FURTHER).and_then(Value::as_array_mut) {
+                    let before = further.len();
+                    further.retain(|id| {
+                        let shown = id.as_str().and_then(|id| shown.get(id));
+                        shown.is_none_or(|&shown| shown == (d, w, t))
+                    });
+                    changed |= further.len() != before;
+                }
             }
             continue;
         };
         if tab["claude_session_id"] != claude.id.as_str() {
+            keep_the_replaced(tab, claude);
             tab["claude_session_id"] = claude.id.clone().into();
             if let Some(name) = &claude.name {
                 tab["session_name"] = name.clone().into();
@@ -891,6 +922,18 @@ mod tests {
         let mut missing = Vec::new();
         name_the_doubles(&saved, &mut missing);
         assert_eq!(missing, ["waits", "also-waits"]);
+    }
+
+    #[test]
+    fn further_ids_are_doubles_too() {
+        let saved = serde_json::json!({ "workspaces": [{ "tabs": [
+            { "folder": "/waits", "waiting_claude_session_id": "x",
+              "further_waiting_session_ids": ["y"] },
+            { "folder": "/shows", "claude_session_id": "y" },
+        ] }] });
+        let mut missing = Vec::new();
+        name_the_doubles(&saved, &mut missing);
+        assert_eq!(missing, ["waits"]);
     }
 
     /// As `also_holding` orders them: by the profiles, not the active one

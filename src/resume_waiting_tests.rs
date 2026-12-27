@@ -1,7 +1,10 @@
 //! A tab keeps every conversation that was not resumed in it (#289), also the
 //! third one. The further ones are in `further_waiting_session_ids`.
 
-use super::tests::{after, age, both, first, ids, info, launched, open, rusterm, tab, Home};
+use super::tests::{
+    after, age, both, first, ids, info, kept, launched, listed, open, rusterm, tab, Home, PROFILE,
+};
+use crate::Session;
 use crate::{Rusterm, Saved};
 use serde_json::{json, Value};
 
@@ -22,10 +25,11 @@ fn held(shown: &Rusterm) -> (Value, Value, Value) {
 }
 
 /// The tabs of a window that starts with the file that `tab` is in.
-fn from_file(tab: Value) -> Rusterm {
+fn from_file(mut tab: Value) -> Rusterm {
+    tab["folder"] = Value::Null;
     let file = json!({
         "version": 2, "selected": 0,
-        "workspaces": [{ "name": "home", "tabs": [tab] }],
+        "workspaces": [{ "name": "home", "folder": null, "selected": 0, "tabs": [tab] }],
     });
     let saved: Saved = serde_json::from_value(file).unwrap();
     Rusterm::restored(&saved, |path| path.display().to_string())
@@ -64,8 +68,13 @@ fn a_report_before_the_process_is_seen_forgets_nothing() {
     let mut shown = launched(vec![tab(Some("a"), Some("x"))]);
     shown.workspaces[0].sessions[0].live = Some(1);
     let report = crate::terminal::ProgramStatus {
+        state: crate::terminal::State::Working,
         app: Some("claude-code".to_owned()),
-        ..Default::default()
+        kind: None,
+        title: None,
+        message: None,
+        progress: None,
+        subtasks: 0,
     };
     shown.session_changed(1, None, Some(&report), None, false);
     let shown = after(shown, false, info("c", None));
@@ -96,17 +105,29 @@ fn a_further_one_is_resumed_when_the_first_two_cannot_be() {
     assert_eq!(held(&shown), (json!("f"), json!("a"), json!(["x", "g"])));
 }
 
-/// Also when the first one was watched, and somebody still writes it.
+/// Also when the first one was watched, and somebody writes it.
 #[test]
 fn a_further_one_is_resumed_when_the_watched_one_is_written() {
     let home = Home::new();
-    home.said("f");
-    home.held("a");
+    home.unknown("x");
+    age(&home.said("f"), 600);
+    let watched = home.said("a");
+    age(&watched, 1);
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(watched)
+            .unwrap();
+        std::io::Write::write_all(&mut file, b"{}\n").unwrap();
+    });
     let shown = from_file(json!({
-        "claude_session_id": "a", "further_waiting_session_ids": ["f"],
+        "claude_session_id": "a", "waiting_claude_session_id": "x",
+        "further_waiting_session_ids": ["f"],
     }));
     let shown = start(shown);
-    assert_eq!(held(&shown), (json!("f"), json!("a"), Value::Null));
+    writer.join().unwrap();
+    assert_eq!(held(&shown), (json!("f"), json!("a"), json!(["x"])));
 }
 
 #[test]
@@ -122,7 +143,9 @@ fn a_further_one_leaves_the_list_when_it_is_taken_up() {
     let shown = after(shown, false, info("f", None));
     let (claude, waiting, further) = held(&shown);
     assert_eq!(claude, "f");
-    assert_eq!((waiting, further), (json!("x"), json!(["a"])));
+    // The notice stays about the one that it was about, and the tab's own one,
+    // which was not resumed, waits on.
+    assert_eq!((waiting, further), (json!("x"), json!(["c", "a"])));
 }
 
 /// It went on in the conversation that the tab has.
@@ -204,4 +227,76 @@ fn a_further_one_counts_as_open_elsewhere() {
     }));
     let open = crate::start_claude::open_elsewhere(&shown, "another tab");
     assert!(open.contains(&"f".to_owned()), "{open:?}");
+}
+
+/// A tab without a shell that waits for `x` and, behind it, for `further`.
+fn waiting(further: &[&str]) -> Session {
+    let mut session = tab(None, Some("x"));
+    session.further_waiting_session_ids = further.iter().map(|id| (*id).to_owned()).collect();
+    session
+}
+
+#[test]
+fn further_ids_survive_a_reattach() {
+    let _home = Home::new();
+    let tab_id = "00000000-0000-4000-8000-000000000001";
+    let saved = kept(&format!(
+        r#"{{"tab_id":"{tab_id}","folder":"/","waiting_claude_session_id":"x",
+            "further_waiting_session_ids":["f"]}}"#
+    ));
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), None);
+    let status = listed(Some(tab_id.to_owned()));
+    let shown = Rusterm::reattach_from_daemon(&status, &sessions, Some(&saved));
+    assert_eq!(first(&shown).further_waiting_session_ids, ["f"]);
+}
+
+#[test]
+fn further_ids_come_back_with_a_reopened_tab() {
+    let home = Home::new();
+    home.unknown("x");
+    home.unknown("f");
+    let mut shown = rusterm(vec![tab(None, None)]);
+    shown.closed_tabs.push(crate::ClosedTab {
+        workspace_name: "home".to_owned(),
+        workspace_folder: None,
+        tab_index: 1,
+        session: waiting(&["f"]),
+        closed_at: std::time::Instant::now(),
+    });
+    let (_harness, state, sessions) = open(shown, Some("/var/empty".into()));
+    crate::reopen_closed_tab_now(state, &Some(sessions)).unwrap();
+    let back = state.0.with(|h| {
+        let ws = &h.workspaces[0];
+        ws.sessions[ws.selected].further_waiting_session_ids.clone()
+    });
+    assert_eq!(back, ["f"]);
+}
+
+#[test]
+fn a_copied_tab_has_no_further_ids() {
+    let mut shown = rusterm(vec![waiting(&["f"])]);
+    let mut other = crate::ProfileState::default();
+    other.profile.id = PROFILE.to_owned();
+    shown.profiles.push(other);
+    shown.profile_index = 1;
+    shown.workspaces.clear();
+    assert_eq!(shown.copy_workspaces(0, &[0]), 1);
+    assert!(first(&shown).further_waiting_session_ids.is_empty());
+}
+
+#[test]
+fn a_further_one_stays_when_the_tab_leaves_its_own() {
+    let mut left = waiting(&["f"]);
+    left.claude_session_id = Some("x".to_owned());
+    crate::resume_once::leave_the_conversation(&mut left);
+    left.tidy_waiting();
+    assert_eq!(ids(&left), both(None, Some("f")));
+}
+
+#[test]
+fn tab_list_shows_the_further_ids() {
+    let shown = rusterm(vec![waiting(&["f"])]);
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), None);
+    let listed = crate::tab_info_json(&shown, &sessions, 0, 0).unwrap();
+    assert_eq!(listed["further_waiting_session_ids"], json!(["f"]));
 }
