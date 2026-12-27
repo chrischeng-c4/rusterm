@@ -645,6 +645,9 @@ pub struct DaemonState {
     rush: Mutex<Option<RushBridge>>,
     latest_telemetry: Mutex<Option<TelemetrySnapshot>>,
     shutting_down: AtomicBool,
+    /// Who waits for a stop to begin sleeps here. See
+    /// [`DaemonState::wait_until_stopping`].
+    stop_began: (Mutex<()>, Condvar),
     /// How often somebody who waits for a stop to begin has looked.
     #[cfg(test)]
     stop_looks: AtomicU64,
@@ -684,6 +687,7 @@ impl DaemonState {
             rush: Mutex::new(None),
             latest_telemetry: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
+            stop_began: (Mutex::new(()), Condvar::new()),
             #[cfg(test)]
             stop_looks: AtomicU64::new(0),
             accepting: Mutex::new(Vec::new()),
@@ -715,13 +719,15 @@ impl DaemonState {
 
     /// Returns when a stop has begun, also one that began before this call.
     fn wait_until_stopping(&self) {
+        let (lock, began) = &self.stop_began;
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             #[cfg(test)]
             self.stop_looks.fetch_add(1, Ordering::Relaxed);
             if self.is_shutting_down() {
                 return;
             }
-            thread::sleep(Duration::from_millis(50));
+            guard = began.wait(guard).unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -1230,6 +1236,12 @@ impl DaemonState {
     /// the process ends when the accept loop returns.
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
+        {
+            // Under the lock, so that nobody falls asleep after this wake.
+            let (lock, began) = &self.stop_began;
+            let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            began.notify_all();
+        }
         for end in std::mem::take(&mut *self.accept_loops()) {
             // It fails only when that loop is gone.
             let _ = (&end).write_all(&[1]);
