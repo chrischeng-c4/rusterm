@@ -98,7 +98,7 @@ So while macOS says that no part of a window of the app is seen, **the screen of
 - A screen that was never read, and that of a tab that was just shown, do not wait.
 - **A shell that starts** can have an empty first screen. Its tab then shows "Starting this tab…" for up to a second longer. Keys, `tab send` and the resume line do not wait for the end of that: they go by the shell and by what Claude reports. Only the next group of pinned tabs starts up to a second later, and so does the answer to a held text that its conversation was not resumed.
 - `tab read` and `tab send` ask `rustermd` themselves and never see an old screen.
-- **A key or the wheel in the terminal**, or a click in a program that takes the mouse, shows that the window is in use. The tab is then read at full speed, whatever macOS says. What happens when a message of macOS is wrong or lost is in [app-nap](app-nap.md#when-macos-is-wrong-about-a-hidden-window).
+- **A key or the wheel in the terminal**, or a click in a program that takes the mouse, shows that the window is in use. The tab is then read at full speed, whatever macOS says, and whatever else goes by `src/seen.rs` hears it too. What happens when a message of macOS is wrong or lost is in [app-nap](app-nap.md#when-macos-is-wrong-about-a-hidden-window).
 - Until macOS says something, the window counts as seen. A window without `rustermd` reads its screens as before.
 
 Measured with an agent at work in the tab in view, window and `rustermd` together, one run of 15 s each, in milliseconds of processor time in one second (10 = 1 % of a core):

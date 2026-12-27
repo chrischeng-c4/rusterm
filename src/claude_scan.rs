@@ -10,9 +10,10 @@
 //! the list of tabs, what the end of a transcript says, or a process that had
 //! a session file at the last walk and has ended or gave its id to another. A
 //! transcript that only grew is no change: an agent at work would make every
-//! wake walk. A wake walks too when nothing changed and the last walk is
-//! [`PERIOD`] old: `claude attach` writes no file. A wake that is skipped for
-//! that is tried once more when the walk is that old.
+//! wake walk. `claude attach` writes no file, neither when it starts nor when
+//! it ends. So a wake walks too when nothing changed and the last walk is
+//! [`PERIOD`] old, and so does the timer while a transcript grows. A wake that
+//! is skipped for that is tried once more when the walk is that old.
 //!
 //! A pass only changes a tab's value when the walk says something new. A value
 //! that cannot be read is kept, and so is every value while the daemon cannot
@@ -276,10 +277,15 @@ impl Scanner {
     }
 
     /// A pass that the timer asks for, with no event behind it. It does nothing
-    /// while the tabs and the files are as at the last complete pass.
+    /// while the tabs and the files are as at the last complete pass, unless an
+    /// agent is at work and the last walk is [`PERIOD`] old: what writes no
+    /// file, as the start or the end of a `claude attach`, is found by a walk
+    /// only, and no wake may follow it.
     pub(crate) fn periodic(&self) -> Vec<SessionId> {
         let mut state = self.state();
-        if self.unchanged(&mut state) {
+        let old = state.walked.is_none_or(|at| at.elapsed() >= self.rewalk);
+        // Asked first: it finds out whether a transcript grew.
+        if self.unchanged(&mut state) && !(old && state.transcripts.grew()) {
             return Vec::new();
         }
         self.pass(state, None)

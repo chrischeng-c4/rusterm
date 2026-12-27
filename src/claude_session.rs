@@ -781,19 +781,27 @@ pub(crate) struct Transcripts {
     projects: HashMap<PathBuf, Vec<PathBuf>>,
     /// Which of `tails` this pass read, and as the file was then.
     read: Vec<((PathBuf, bool), Version)>,
+    /// One of them grew since the pass, and says the same.
+    grew: bool,
 }
 
 impl Transcripts {
     pub(crate) fn start_pass(&mut self) {
         self.projects.clear();
         self.read.clear();
+        self.grew = false;
+    }
+
+    /// Whether [`Self::unchanged`] has seen one grow since the last pass.
+    pub(crate) fn grew(&self) -> bool {
+        self.grew
     }
 
     /// Whether what the last pass read still says the same. A file that only
     /// grew, as one of an agent at work does all the time, is read again and
     /// compared by what its end says.
     pub(crate) fn unchanged(&mut self) -> bool {
-        let tails = &mut self.tails;
+        let (tails, grew) = (&mut self.tails, &mut self.grew);
         self.read.iter_mut().all(|(key, was)| {
             let now = version(&key.0);
             if now == *was {
@@ -809,6 +817,7 @@ impl Transcripts {
             });
             if same {
                 *was = now;
+                *grew = true;
             }
             same
         })

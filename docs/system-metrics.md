@@ -39,7 +39,7 @@ In `surface` + `weave-desktop`, every signal update rebuilds the `MicroDom` tree
 ### Cadence & Deadband Coalescing
 
 - The background sampler polls every **2.0 seconds**.
-- While nobody sees the window (`src/seen.rs`) it polls every **10 seconds**, and at once when the window can be seen again. Its numbers are only drawn. It does not stop: a process is listed as having left a tab only when a sample saw it in the tab's tree before, so one that lives less than 10 s while the window is covered can be missed. CPU % of the first sample after that is the average since the last one (#453). `claude scan` and `context usage` keep their times: what they find is saved and decides what a restart resumes.
+- While nobody sees the window (`src/seen.rs`) it takes the numbers (CPU, memory, totals) only every **10 seconds**, and at once when the window can be seen again or a key shows that it is in use. They are only drawn. Every 2 seconds it still reads the list of processes and follows the tree of each tab: a process is listed as having left a tab only when such a look saw it in the tab's tree before, also one that left while the window was covered. CPU % of the first sample after that is the average since the last one (#453). `claude scan` and `context usage` keep their times: what they find is saved and decides what a restart resumes.
 - When the Telemetry Panel is **closed**, the sampler only wakes Weave if a quantized Top Bar value or alert state actually changed:
   - `|ΔCPU| >= 2%`
   - `|ΔGPU| >= 2%` (only when GPU segment is shown, i.e., `gpu_pct >= 20`, or crossing the 20% visibility threshold)

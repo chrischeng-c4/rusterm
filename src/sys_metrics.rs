@@ -736,6 +736,20 @@ impl SamplerState {
         }
     }
 
+    /// A tick without numbers: only who belongs to which tab, so that one that
+    /// leaves a tree is not missed.
+    fn follow(&mut self, process: &ProcessRequest) {
+        if !process.roots.is_empty() {
+            self.tracker.follow(&list_proc_samples(), &process.roots);
+        }
+    }
+
+    /// Whether the numbers are old enough for a window that nobody sees.
+    fn is_due_unseen(&self) -> bool {
+        self.prev_at
+            .is_none_or(|at| at.elapsed() >= UNSEEN_INTERVAL)
+    }
+
     /// The rows of each tab at the last tick.
     pub(crate) fn processes(&self) -> &[TabProcesses] {
         &self.tabs
@@ -894,32 +908,38 @@ impl SysMetricsSampler {
                 let mut state = SamplerState::new();
                 let mut last_sent: Option<SystemMetrics> = None;
                 let mut last_poke = 0u64;
+                // Whether this tick takes the numbers, or only follows the trees.
+                let mut full = true;
                 loop {
-                    let snapshot_roots = t_roots
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .clone();
                     let snapshot_processes = t_request
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .clone();
-                    let detail_on = snapshot_processes.detail_tab.is_some();
-                    let next = state.sample(&snapshot_roots, &snapshot_processes);
-                    *t_latest.lock().unwrap_or_else(PoisonError::into_inner) =
-                        state.processes().to_vec();
-                    let open = t_open.load(Ordering::SeqCst);
-                    let shown = match t_shown.load(Ordering::SeqCst) {
-                        NO_SESSION => None,
-                        id => Some(id),
-                    };
-                    let should_send = match &last_sent {
-                        None => true,
-                        Some(_) if open || detail_on => true,
-                        Some(prev) => should_wake_closed(prev, &next, shown),
-                    };
-                    if should_send {
-                        last_sent = Some(next.clone());
-                        on_update(next);
+                    if full {
+                        let snapshot_roots = t_roots
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone();
+                        let detail_on = snapshot_processes.detail_tab.is_some();
+                        let next = state.sample(&snapshot_roots, &snapshot_processes);
+                        *t_latest.lock().unwrap_or_else(PoisonError::into_inner) =
+                            state.processes().to_vec();
+                        let open = t_open.load(Ordering::SeqCst);
+                        let shown = match t_shown.load(Ordering::SeqCst) {
+                            NO_SESSION => None,
+                            id => Some(id),
+                        };
+                        let should_send = match &last_sent {
+                            None => true,
+                            Some(_) if open || detail_on => true,
+                            Some(prev) => should_wake_closed(prev, &next, shown),
+                        };
+                        if should_send {
+                            last_sent = Some(next.clone());
+                            on_update(next);
+                        }
+                    } else {
+                        state.follow(&snapshot_processes);
                     }
 
                     let (lock, cv) = &*t_sig;
@@ -929,23 +949,19 @@ impl SysMetricsSampler {
                     }
                     if guard.poke != last_poke {
                         last_poke = guard.poke;
+                        full = true;
                         continue;
                     }
                     let (next_guard, _) = cv
-                        .wait_timeout(
-                            guard,
-                            if t_seen.load(Ordering::SeqCst) {
-                                SAMPLE_INTERVAL
-                            } else {
-                                UNSEEN_INTERVAL
-                            },
-                        )
+                        .wait_timeout(guard, SAMPLE_INTERVAL)
                         .unwrap_or_else(PoisonError::into_inner);
                     guard = next_guard;
                     if guard.stop {
                         return;
                     }
+                    let poked = guard.poke != last_poke;
                     last_poke = guard.poke;
+                    full = poked || t_seen.load(Ordering::SeqCst) || state.is_due_unseen();
                 }
             })?;
 
@@ -1008,7 +1024,7 @@ impl SysMetricsSampler {
         self.panel_open.load(Ordering::SeqCst)
     }
 
-    /// Samples seldom while `seen` says that nobody sees the window.
+    /// Takes the numbers seldom while `seen` says that nobody sees the window.
     pub(crate) fn watch(&self, seen: &crate::seen::Seen) {
         let was = Arc::clone(&self.seen);
         let signal = Arc::clone(&self.signal);
