@@ -196,6 +196,12 @@ When `tab.open` receives `worktree`:
 
 git has 60 s for all its calls in one command, with its hooks and with the wait for another worktree of the same repository. The caller hears after 15 s that git still works; that is the case "not known". A worktree that git has not finished is refused, see [new-work.md](new-work.md#a-worktree-that-is-not-complete).
 
+### Whether this runs in a tab (`inside`)
+
+`rusterm inside [--json]` (#423) ends with 0 in a tab and names it, and with 1 elsewhere; `--json` gives `{"inside": true, "session_id": n}` or `{"inside": false}`. In a tab means that `RUSTERM_SESSION_ID` is a number and `RUSTERM_SOCKET` is set. The app is not asked. So a program that was started in a tab and lives on elsewhere, for example a `tmux` server, is taken for inside.
+
+In a script: `rusterm inside >/dev/null 2>&1 && …`. Where Rusterm is not installed the command is not found, which also counts as no.
+
 ### New work (`wt new`)
 
 `rusterm wt new` and the MCP tool `rusterm_new_worktree` are not RPC methods. They run git in their own process and use `workspace.list`, `tab.list`, `tab.open` and `tab.status`. See [new-work.md](new-work.md).
