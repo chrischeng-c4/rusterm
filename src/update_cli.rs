@@ -73,14 +73,11 @@ pub(crate) fn run<W: Write, E: Write>(options: &Options, stdout: &mut W, stderr:
 
 fn say<W: Write>(done: Done, setup: &Setup, out: &mut W) -> i32 {
     let _ = match &done {
-        Done::Nothing { installed, .. } => {
-            let published = installed.split('+').next().unwrap_or(installed);
-            writeln!(
-                out,
-                "Nothing new: {APP} {installed} is installed.\n\
-                 To install the published {published} again: {CLI} update --version {published}"
-            )
-        }
+        Done::Nothing {
+            installed,
+            adhoc,
+            rush_differs,
+        } => nothing_new(installed, *adhoc, *rush_differs, out),
         Done::Checked { installed, newest } => writeln!(
             out,
             "Installed: {APP} {installed}  ({})\nNewest:    {APP} {newest}\nNotes:     {NOTES}/v{newest}",
@@ -95,6 +92,33 @@ fn say<W: Write>(done: Done, setup: &Setup, out: &mut W) -> i32 {
     }
 }
 
+fn nothing_new<W: Write>(
+    installed: &str,
+    adhoc: bool,
+    rush_differs: bool,
+    out: &mut W,
+) -> std::io::Result<()> {
+    let published = installed.split('+').next().unwrap_or(installed);
+    writeln!(out, "Nothing new: {APP} {installed} is installed.")?;
+    if adhoc {
+        writeln!(
+            out,
+            "It is signed ad hoc, so macOS asks for the permissions again after each change. \
+             To sign it:"
+        )?;
+    } else {
+        writeln!(out, "To install the published {published} again:")?;
+    }
+    writeln!(out, "  {CLI} update --version {published}")?;
+    if rush_differs {
+        writeln!(
+            out,
+            "~/.local/bin/rush differs from the one of this app; it was left as it is."
+        )?;
+    }
+    Ok(())
+}
+
 fn report_lines<W: Write>(report: &Report, out: &mut W) -> std::io::Result<()> {
     writeln!(
         out,
@@ -105,13 +129,16 @@ fn report_lines<W: Write>(report: &Report, out: &mut W) -> std::io::Result<()> {
     if !report.signed {
         writeln!(out, "The app is signed ad hoc.")?;
     }
-    match report.link {
+    match &report.link {
         Linked::Made => writeln!(out, "Made ~/.local/bin/{CLI}.")?,
         Linked::Foreign => writeln!(
             out,
             "~/.local/bin/{CLI} is not a link to this app; it was left as it is."
         )?,
-        Linked::Failed(_) => {}
+        Linked::Failed(why) => writeln!(
+            out,
+            "Warning: cannot make the command ~/.local/bin/{CLI}: {why}."
+        )?,
         Linked::Kept => {}
     }
     match report.rush {
@@ -120,7 +147,14 @@ fn report_lines<W: Write>(report: &Report, out: &mut W) -> std::io::Result<()> {
             out,
             "~/.local/bin/rush was not installed by {APP}; it was left as it is."
         )?,
-        Rushed::Current | Rushed::Absent | Rushed::KeptSigned => {}
+        Rushed::KeptSigned => writeln!(
+            out,
+            "~/.local/bin/rush has a fixed signature and the new one has none; it was left as it is."
+        )?,
+        Rushed::Current | Rushed::Absent => {}
+    }
+    if let Some(previous) = &report.rush_previous {
+        writeln!(out, "The earlier rush is at {}.", previous.display())?;
     }
     if let Some(old) = &report.opens_old {
         writeln!(
@@ -130,6 +164,12 @@ fn report_lines<W: Write>(report: &Report, out: &mut W) -> std::io::Result<()> {
         )?;
     }
     writeln!(out)?;
+    if report.asks_again {
+        writeln!(
+            out,
+            "macOS will ask for the permissions once more: the signature is not the one of the old app."
+        )?;
+    }
     match report.next {
         Next::Open => writeln!(out, "Next: open {APP}.")?,
         Next::Restart => writeln!(
@@ -158,6 +198,12 @@ fn report_lines<W: Write>(report: &Report, out: &mut W) -> std::io::Result<()> {
                     "The tabs could not be listed. Tabs that run agy do not resume their conversation."
                 )?,
             }
+            if let Some(profile) = &report.agy_profile {
+                writeln!(
+                    out,
+                    "Only the tabs of profile {profile} were looked at; a full stop ends the tabs of all profiles."
+                )?;
+            }
         }
     }
     if report.old_rush_daemon {
@@ -184,13 +230,15 @@ fn why(stop: &Stop, setup: &Setup, options: &Options) -> String {
                 .unwrap_or_default();
             return format!(
                 "{nothing}this was run by an agent or without a terminal.\n\
+                 If you are an agent, ask the user to type this; do not run it yourself.\n\
                  In Claude Code, type:  ! {CLI} update --yes{version}\n\
                  In a terminal, type:   {CLI} update{version}"
             );
         }
         Stop::NoIdentity => format!(
             "there is no identity \"{}\" in the keychain, and only a person at a terminal can \
-             install without it (--yes does not answer this). Type this in a terminal:\n  {CLI} update",
+             install without it (--yes does not answer this). Ask the user to type this in a terminal; \
+             do not run it yourself:\n  {CLI} update",
             setup.identity
         ),
         Stop::Busy => "another update is running.".to_owned(),
@@ -386,9 +434,18 @@ impl<W: Write> Host for Mac<'_, W> {
             window: tabs.is_some(),
             rustermd,
             agy_tabs,
-            agy_profile: None,
+            agy_profile: control("profile.current", json!({}))
+                .and_then(|profile| profile["name"].as_str().map(str::to_owned)),
             rush_daemon,
         }
+    }
+
+    fn kept_unsure(&mut self, at: &Path) {
+        let _ = writeln!(
+            self.out,
+            "An app that an earlier update left was kept, and no update removes it:\n  {}",
+            at.display()
+        );
     }
 
     fn reached(&mut self, step: Step) {

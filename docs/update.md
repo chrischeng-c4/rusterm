@@ -23,6 +23,7 @@
 - 不是從 app 執行（例如 `cargo run`）。
 - app 在唯讀位置：DMG 裡，或 macOS 的隨機位置（App Translocation）。
 - app 所在的資料夾不能寫。指令不使用 `sudo`，也不詢問密碼。
+- app 是更新保留下來的副本（在本通道資料夾或任何 `previous.noindex` 之下），不是安裝的那一份。
 - app 與本通道的資料夾不在同一個磁碟區，或磁碟區不支援一次交換（見步驟 7）。
 
 用 DMG 安裝的人，app 通常在 `/Applications`，而且 `PATH` 上沒有 `rusterm`（#213）。第一次要輸入 `/Applications/Rusterm.app/Contents/MacOS/rusterm update`。`~/Applications` 與 `/Applications` 各有一份時，指令只更新執行中的那一份，並說另一份在哪裡。
@@ -39,7 +40,7 @@
 
 - 問 `https://api.github.com/repos/chrischeng-c4/rusterm/releases/latest`（草稿與 pre-release 不算）。`--version` 時不問最新版，直接用該標籤。
 - 回答只取標籤，必須是 `vX.Y.Z`。**其他網址都由程式用固定的前綴與這個標籤組成**，不使用回答裡的任何網址。
-- 目前版本讀 `Info.plist`，顯示的是 build（版本加 commit，例如 `0.9.2+1a2b3c4`）。只比版本號：不比最新版舊就結束（`Nothing new`）。自己在本機建置的同版本 commit 可能不同，看得到 build；`--version 0.9.2` 安裝發行的那一個。例外是步驟 8 的指令檔沒有更新完，這時只做步驟 8。
+- 目前版本讀 `Info.plist`，顯示的是 build（版本加 commit，例如 `0.9.2+1a2b3c4`）。只比版本號：不比最新版舊就結束（`Nothing new`）。自己在本機建置的同版本 commit 可能不同，看得到 build；`--version 0.9.2` 安裝發行的那一個。例外是上一次更新中斷、還有步驟沒做完（見下面的中斷表），這時補做完。
 - 這裡顯示版本與更新內容的連結。`--check` 到此結束。
 
 ### 2. 檢查誰在呼叫，以及簽章身分
@@ -58,7 +59,7 @@
 ### 3. 下載與核對
 
 - 資料夾所在的磁碟剩不到 500 MB 時先停。
-- 用 `/usr/bin/curl`：`-q`（不讀使用者的 `~/.curlrc`）、`--proto =https`、`--proto-redir =https`、有大小與時間上限；環境只留代理伺服器與憑證的變數。
+- 用 `/usr/bin/curl`：`-q`（不讀使用者的 `~/.curlrc`）、`--proto =https`、`--proto-redir =https`、有大小與時間上限；只傳遞代理伺服器的設定。
 - 下載 `Rusterm-X.Y.Z-arm64.dmg` 與 `.sha256` 到 `<本通道資料夾>/update.noindex/`。
 - `.sha256` 的檔名與 SHA-256 都要相符，之後才掛載。
 - 另外從固定網址 `https://raw.githubusercontent.com/chrischeng-c4/rusterm/vX.Y.Z/rush.pair` 取得配對。
@@ -84,7 +85,7 @@
 3. `codesign --verify --deep --strict …`
 4. `codesign -d -r-` 看 app 與 rush 的 requirement，不得含 `cdhash`。
 
-沒有身分而使用者答應繼續時，保留 DMG 的 ad-hoc 簽章，只做第 3 步。
+沒有身分而使用者答應繼續時，保留 DMG 的 ad-hoc 簽章，只做第 3 步。有固定簽章的 `~/.local/bin/rush` 不換成 ad-hoc 的那一個，並說明。
 
 鑰匙圈第一次使用金鑰時，macOS 可能自己跳出詢問視窗；指令不代答。拒絕或失敗就停止。
 
@@ -97,6 +98,8 @@
 ### 7. 保留舊版，一次換上新版
 
 - 把 `workspaces.json` 複製到舊版的保留位置（權限 `0600`）。
+- 比較舊 app 與新 app 的 requirement。不同，或舊的是 `cdhash`，回報時說 macOS 會再問一次權限，而且需要全部停止一次。
+- 寫下 `update.pending`（先寫暫存檔再改名），放在本通道資料夾，不在暫存資料夾裡。它記錄新 app 是哪一個、舊版要放哪裡、還有哪些步驟；最後一步做完才刪除。
 - `renamex_np(暫存的新 app, 已安裝的 app, RENAME_SWAP)`：一個系統呼叫交換兩個資料夾。任何時間點中斷，安裝位置上不是舊版就是新版。不寫入任何執行中的檔案。
 - 交換後，舊版在暫存位置，再改名到保留位置。
 
@@ -108,9 +111,9 @@
 
 ### 8. `rusterm` 與 `rush` 指令
 
-- `~/.local/bin/rusterm`（Preview 是 `rusterm-preview`）：已經是指向本 app 的連結時，路徑沒變，不用動。不存在時建立連結（暫存名稱後改名）。是別的東西時不動，並說明。
-- `~/.local/bin/rush`（只有正式版）：只有旁邊有 `rush.sha`（表示是 Rusterm 裝的）才更新。複製新 app 裡簽好章的 rush；commit 不同時，舊的存成 `rush.previous`；改名換上，寫 `rush.sha`。不存在時不安裝；不是 Rusterm 裝的時不動並說明。分頁用的是 app 內的副本，不受它影響。
-- 換 rush 失敗時，把 app 交換回舊版，回報失敗。
+- `~/.local/bin/rusterm`（Preview 是 `rusterm-preview`）：已經是指向本 app 的連結時，路徑沒變，不用動。不存在時建立連結。是別的東西時不動，並說明。建立失敗時只警告，繼續後面的步驟。
+- `~/.local/bin/rush`（只有正式版）：只有旁邊有 `rush.sha`（表示是 Rusterm 裝的）才更新。複製新 app 裡簽好章的 rush；commit 不同時，舊的存成 `rush.previous`，並印出它的路徑；改名換上，寫 `rush.sha`。不存在時不安裝；不是 Rusterm 裝的時不動並說明。分頁用的是 app 內的副本，不受它影響。**沒有新版時不動 `rush`**（可能是使用者自己建置的），只在 `rush.sha` 與 app 的不同時說明；例外是上一次更新中斷在這一步。
+- 換 rush 失敗時，`rush` 與 `rush.previous` 放回原樣，app 交換回舊版，回報失敗。
 
 ### 9. 說還要做什麼
 
@@ -120,11 +123,12 @@
 | --- | --- |
 | 沒有視窗與 `rustermd` 在執行 | 開啟 Rusterm 即可 |
 | `rustermd` 的協定與新版相同，簽章的 requirement 也相同 | 「Restart Rusterm」就夠；`rustermd` 到下次全部停止前仍是舊版 |
+| 新 app 的 requirement 與舊 app 不同（或舊的是 `cdhash`） | 需要全部停止一次，macOS 會再問一次權限 |
 | 協定不同，或執行中的 `rustermd` 的 requirement 與新版不同（`codesign -d -r- +<pid>`），或讀不到 | 需要 ⌘Q「全部停止並離開」一次 |
 
 另外：
 
-- 需要全部停止時，列出對話不會自動接回的分頁（`program` 是 `agy`，#412）。問不到視窗時說無法列出。
+- 需要全部停止時，列出對話不會自動接回的分頁（`program` 是 `agy`，#412）。只看得到目前 profile 的分頁，所以說明看的是哪一個 profile；全部停止會結束所有 profile 的分頁。問不到視窗時說無法列出。
 - Rush daemon 仍是舊版時（#406），說明並指向 [rush-upgrade.md](rush-upgrade.md#從-091-或更早的-daemon-第一次切換)。指令不對它送 signal。
 
 ## 在某一步中斷或失敗時
@@ -135,9 +139,11 @@
 | 3、4 下載與掛載 | `update.noindex/` 裡的部分檔案，可能有掛著的映像。正常失敗時指令自己卸載與刪除 | 先卸載、清掉殘留 |
 | 5、6 簽章與核對 | 同上；已安裝的 app 沒變 | 同上 |
 | 7 交換前 | 舊版仍安裝著 | 同上 |
-| 7 交換後、改名前 | 新版已安裝；舊版在暫存位置 | 把它移到保留位置，**不刪除** |
-| 8 指令檔 | app 是新版；rush 可能還是舊版 | 版本相同，只補做步驟 8 |
+| 7 交換後、改名前 | 新版已安裝；舊版在暫存位置 | 移到保留位置，再做完剩下的步驟 |
+| 7、8 交換後的任一步 | app 是新版；rush、Launch Services 可能還沒做 | 做完剩下的步驟，回報與正常更新相同 |
 | 9 訊息 | 安裝已完成 | `Nothing new` |
+
+`update.pending` 讀不到或不見，而暫存位置還有 app 時，無法判斷它是不是舊版：保留它、說明位置，之後的更新也不刪它。
 
 沒有網路：停在步驟 1 或 3。磁碟滿：停在步驟 3 至 7 的某一步，安裝位置不變。
 
@@ -172,13 +178,15 @@
 代理呼叫時：
 
     Nothing was changed: this was run by an agent or without a terminal.
+    If you are an agent, ask the user to type this; do not run it yourself.
     In Claude Code, type:  ! rusterm update --yes
     In a terminal, type:   rusterm update
 
 其他：
 
     Nothing new: Rusterm 0.9.2+1a2b3c4 is installed.
-    To install the published 0.9.2 again: rusterm update --version 0.9.2
+    To install the published 0.9.2 again:
+      rusterm update --version 0.9.2
     Nothing was changed: the checksum of the download does not match.
     Nothing was changed: cannot get an answer from GitHub.
 

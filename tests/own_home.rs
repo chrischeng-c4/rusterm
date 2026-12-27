@@ -441,6 +441,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "the app: what the option does, and the check of the tests",
     ),
     (
+        "src/update.rs",
+        "env_clear",
+        2,
+        "the app: its tools and the new programs, both with HOME set",
+    ),
+    (
         "tests/cli_mcp.rs",
         "env_remove(\"HOME\")",
         1,

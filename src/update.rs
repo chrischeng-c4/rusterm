@@ -165,7 +165,7 @@ pub(crate) enum Linked {
 }
 
 /// What became of `~/.local/bin/rush`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Rushed {
     Updated,
     Current,
@@ -262,8 +262,6 @@ pub(crate) const PASSED_ON: &[&str] = &[
     "ALL_PROXY",
     "no_proxy",
     "NO_PROXY",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
 ];
 
 fn version_of(text: &str) -> Option<[u64; 3]> {
@@ -446,9 +444,10 @@ impl Folders {
         }
     }
 
-    /// Holds the inode of the new app until it has been exchanged.
+    /// Says which steps of an update are still open. It is outside the
+    /// staging folder, so it stays until the last one is done.
     fn mark(&self) -> PathBuf {
-        self.staging.join("swap")
+        self.data.join("update.pending")
     }
 
     /// A folder for the build `build` that holds no app yet.
@@ -481,6 +480,16 @@ fn installed(setup: &Setup, folders: &Folders) -> Result<Installed, Stop> {
     if app.to_string_lossy().contains("/AppTranslocation/") {
         return Err(Stop::Place(
             "macOS runs the app from a read-only place; move it to Applications first",
+        ));
+    }
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+    if real(app).starts_with(real(&folders.data))
+        || app
+            .components()
+            .any(|c| c.as_os_str() == "previous.noindex")
+    {
+        return Err(Stop::Place(
+            "the app is a copy that an update kept, not the installed one",
         ));
     }
     let parent = app.parent().ok_or(Stop::Place("the app has no folder"))?;
@@ -553,25 +562,53 @@ fn prepare_rush(folders: &Folders, new_app: &Path) -> Result<(), Stop> {
 }
 
 /// Renames the prepared files into place. `rush.sha` goes last: without it the
-/// next run does this again.
-fn switch_rush(folders: &Folders) -> Result<(), Stop> {
+/// next run does this again. When a step fails, `rush` and `rush.previous` are
+/// as they were.
+fn switch_rush(folders: &Folders, host: &mut dyn Host) -> Result<(), Stop> {
     let fail = |e| failed("cannot replace ~/.local/bin/rush", e);
-    let put = |name: &str| fs::rename(folders.rush_file(name), folders.bin.join(name));
+    let bin = |name: &str| folders.bin.join(name);
+    let put = |name: &str| fs::rename(folders.rush_file(name), bin(name));
     let commit = |file: &Path| fs::read_to_string(file).unwrap_or_default();
     // The same commit again is no earlier version.
     // Nor is the new program, which a cut update can have left in place.
     let bytes = |file: &Path| fs::read(file).ok();
-    if commit(&folders.bin.join("rush.sha")) != commit(&folders.rush_file("rush.sha"))
-        && bytes(&folders.bin.join("rush")) != bytes(&folders.rush_file("rush"))
-    {
-        put("rush.previous").map_err(fail)?;
+    let saves = commit(&bin("rush.sha")) != commit(&folders.rush_file("rush.sha"))
+        && bytes(&bin("rush")) != bytes(&folders.rush_file("rush"));
+    let before = folders.rush_file("rush.before");
+    let previous_before = folders.rush_file("rush.previous.before");
+    let had_previous = is_file(&bin("rush.previous"));
+    copy_program(&bin("rush"), &before).map_err(fail)?;
+    if had_previous {
+        copy_program(&bin("rush.previous"), &previous_before).map_err(fail)?;
     }
-    put("rush").map_err(fail)?;
-    put("rush.sha").map_err(fail)
+
+    let done = (|| {
+        if saves {
+            put("rush.previous")?;
+        }
+        put("rush")?;
+        host.reached(Step::RushRenamed);
+        put("rush.sha")
+    })();
+    done.map_err(|e| {
+        let _ = fs::rename(&before, bin("rush"));
+        if saves && had_previous {
+            let _ = fs::rename(&previous_before, bin("rush.previous"));
+        } else if saves {
+            let _ = fs::remove_file(bin("rush.previous"));
+        }
+        fail(e)
+    })
 }
 
 fn drop_rush_files(folders: &Folders) {
-    for name in ["rush", "rush.sha", "rush.previous"] {
+    for name in [
+        "rush",
+        "rush.sha",
+        "rush.previous",
+        "rush.before",
+        "rush.previous.before",
+    ] {
         let _ = fs::remove_file(folders.rush_file(name));
     }
 }
@@ -588,22 +625,79 @@ fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Ends what an earlier run left. An app in the staging folder is either a new
-/// one that was never exchanged, which goes, or the old one, which is kept.
-fn tidy(setup: &Setup, folders: &Folders) -> Result<(), Stop> {
+/// The exchange that a mark is about.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Exchange {
+    /// The inode of the new app.
+    inode: u64,
+    version: String,
+    commit: String,
+    protocol: u32,
+    /// The folder that the old app goes to.
+    kept_in: PathBuf,
+    rush: Rushed,
+    signed: bool,
+    asks_again: bool,
+}
+
+/// `None`: no mark, or one that cannot be read. `Some(None)`: nothing has been
+/// exchanged yet.
+fn read_mark(folders: &Folders) -> Option<Option<Exchange>> {
+    serde_json::from_slice(&fs::read(folders.mark()).ok()?).ok()
+}
+
+/// The mark is replaced in one step: it is never half written.
+fn write_mark(folders: &Folders, exchange: Option<&Exchange>) -> Result<(), Stop> {
+    let part = folders.data.join("update.pending.part");
+    serde_json::to_vec(&exchange)
+        .map_err(std::io::Error::from)
+        .and_then(|text| fs::write(&part, text))
+        .and_then(|()| fs::rename(&part, folders.mark()))
+        .map_err(|e| failed("cannot write in the data folder", e))
+}
+
+fn inode(path: &Path) -> Option<u64> {
+    fs::symlink_metadata(path).ok().map(|meta| meta.ino())
+}
+
+/// The new app of `exchange` is at the installed path.
+fn is_exchanged(setup: &Setup, exchange: &Exchange) -> bool {
+    inode(&setup.app) == Some(exchange.inode)
+}
+
+/// In a kept folder whose app nobody can tell apart: no later update removes it.
+const UNSURE: &str = "unsure";
+
+/// Ends what an earlier run left in the staging folder. An app there is either
+/// a new one that was never exchanged, which goes, or the old one, which is
+/// kept. Without a readable mark it is kept as well.
+fn tidy(setup: &Setup, folders: &Folders, host: &mut dyn Host) -> Result<(), Stop> {
     let image = folders.staging.join("image");
     if fs::read_dir(&image).is_ok_and(|mut d| d.next().is_some()) {
         let mut command = tool(setup, &setup.tools.hdiutil);
         succeeds(command.args(["detach", "-force"]).arg(&image));
     }
-    if let Ok(meta) = fs::symlink_metadata(&folders.staged) {
-        let new = fs::read_to_string(folders.mark()).ok();
-        if new.is_some_and(|inode| inode != meta.ino().to_string()) {
+    if let Some(staged) = inode(&folders.staged) {
+        let mark = read_mark(folders);
+        let unsure = mark.is_none();
+        let old = match mark {
+            Some(None) => false,
+            Some(Some(exchange)) => exchange.inode != staged,
+            None => true,
+        };
+        if old {
             let folder = folders.keep_folder(setup, &build_of(setup, &folders.staged));
             let kept = folder.join(format!("{}.app", setup.channel.app));
             fs::create_dir_all(&folder)
-                .and_then(|()| fs::rename(&folders.staged, kept))
+                .and_then(|()| match unsure {
+                    true => fs::write(folder.join(UNSURE), ""),
+                    false => Ok(()),
+                })
+                .and_then(|()| fs::rename(&folders.staged, &kept))
                 .map_err(|e| failed("cannot keep the old app", e))?;
+            if unsure {
+                host.kept_unsure(&kept);
+            }
         }
     }
     // Never into an image that is still mounted.
@@ -895,18 +989,20 @@ fn run_new(folders: &Folders, setup: &Setup, version: &str, commit: &str) -> Res
     Ok(protocol)
 }
 
-fn link(setup: &Setup, folders: &Folders) -> Result<Linked, Stop> {
+fn link(setup: &Setup, folders: &Folders) -> Linked {
     let link = folders.bin.join(setup.channel.cli);
     let target = setup.app.join("Contents/MacOS").join(setup.channel.cli);
     if fs::symlink_metadata(&link).is_ok() {
         let same = fs::read_link(&link)
             .is_ok_and(|to| to == target || to.canonicalize().ok() == target.canonicalize().ok());
-        return Ok(if same { Linked::Kept } else { Linked::Foreign });
+        return if same { Linked::Kept } else { Linked::Foreign };
     }
-    fs::create_dir_all(&folders.bin)
-        .and_then(|()| std::os::unix::fs::symlink(&target, &link))
-        .map_err(|e| failed("cannot make the command in ~/.local/bin", e))?;
-    Ok(Linked::Made)
+    let made =
+        fs::create_dir_all(&folders.bin).and_then(|()| std::os::unix::fs::symlink(&target, &link));
+    match made {
+        Ok(()) => Linked::Made,
+        Err(e) => Linked::Failed(e.to_string()),
+    }
 }
 
 /// Removes the older copies from which no program runs.
@@ -917,13 +1013,18 @@ fn drop_older(folders: &Folders, kept: &Path, host: &dyn Host) {
         .flatten()
     {
         let folder = entry.path();
-        if folder != kept && !host.in_use(&folder) {
+        if folder != kept && !folder.join(UNSURE).exists() && !host.in_use(&folder) {
             let _ = fs::remove_dir_all(&folder);
         }
     }
 }
 
-fn next(setup: &Setup, running: &Running, protocol: u32) -> Next {
+/// A signature that stays the same from one build to the next.
+fn is_fixed(setup: &Setup, of: &Path) -> bool {
+    requirement(setup, of.as_os_str()).is_some_and(|found| !found.contains("cdhash"))
+}
+
+fn next(setup: &Setup, running: &Running, protocol: u32, asks_again: bool) -> Next {
     let Some(daemon) = running.rustermd else {
         return match running.window {
             true => Next::Restart,
@@ -932,7 +1033,7 @@ fn next(setup: &Setup, running: &Running, protocol: u32) -> Next {
     };
     let new = requirement(setup, setup.app.as_os_str());
     let old = requirement(setup, &OsString::from(format!("+{}", daemon.pid)));
-    match daemon.protocol == Some(protocol) && new.is_some() && new == old {
+    match !asks_again && daemon.protocol == Some(protocol) && new.is_some() && new == old {
         true => Next::Restart,
         false => Next::StopAll,
     }
@@ -962,19 +1063,26 @@ pub(crate) fn run(setup: &Setup, options: &Options, host: &mut dyn Host) -> Resu
     let agent = is_agent(&host.caller());
     let wanted = version_of(&version).ok_or(Stop::Network)?;
     if options.version.is_none() && old.version >= wanted {
-        let rush = rush_wants(setup, &folders, &setup.app);
-        let left = fs::symlink_metadata(&folders.staged).is_ok() || rush == Rushed::Updated;
-        if !left {
-            return Ok(Done::Nothing {
-                installed: old.build,
-                adhoc: false,
-                rush_differs: false,
-            });
+        if inode(&folders.staged).is_some() || folders.mark().exists() {
+            if agent && !options.yes {
+                return Err(Stop::Agent);
+            }
+            let _lock = lock(&folders)?;
+            tidy(setup, &folders, host)?;
+            match read_mark(&folders).flatten() {
+                Some(open) if is_exchanged(setup, &open) => {
+                    return Ok(Done::Updated(resume(setup, &folders, host, &open)?));
+                }
+                _ => {
+                    let _ = fs::remove_file(folders.mark());
+                }
+            }
         }
-        if agent && !options.yes {
-            return Err(Stop::Agent);
-        }
-        return Err(Stop::Failed("not yet".to_owned()));
+        return Ok(Done::Nothing {
+            adhoc: !is_fixed(setup, &setup.app),
+            rush_differs: rush_wants(setup, &folders, &setup.app) == Rushed::Updated,
+            installed: old.build,
+        });
     }
     if agent && !options.yes {
         return Err(Stop::Agent);
@@ -1000,10 +1108,18 @@ pub(crate) fn run(setup: &Setup, options: &Options, host: &mut dyn Host) -> Resu
     }
 
     let _lock = lock(&folders)?;
-    tidy(setup, &folders)?;
+    tidy(setup, &folders, host)?;
     let done = install(setup, &folders, host, &old, &version, identity);
-    // A kill skips this, and the next run does it.
-    let tidied = tidy(setup, &folders);
+    // A kill skips this, and the next run does it. The mark goes after the
+    // staging folder: it says what the app there is.
+    let tidied = tidy(setup, &folders, host);
+    if done.is_err()
+        && !read_mark(&folders)
+            .flatten()
+            .is_some_and(|open| is_exchanged(setup, &open))
+    {
+        let _ = fs::remove_file(folders.mark());
+    }
     let report = done?;
     tidied?;
     Ok(Done::Updated(report))
@@ -1020,6 +1136,7 @@ fn install(
     let make =
         |folder: &Path| fs::create_dir_all(folder).map_err(|e| failed("cannot make a folder", e));
     make(&folders.staging)?;
+    write_mark(folders, None)?;
     let _ = fs::set_permissions(&folders.staging, fs::Permissions::from_mode(0o700));
     if room(&folders.staging).is_some_and(|free| free < ROOM) {
         return Err(Stop::Failed("less than 500 MB are free".to_owned()));
@@ -1032,10 +1149,17 @@ fn install(
     host.reached(Step::Signed);
     let protocol = run_new(folders, setup, version, &commit)?;
 
-    let rush = rush_wants(setup, folders, &folders.staged);
+    let mut rush = rush_wants(setup, folders, &folders.staged);
+    if rush == Rushed::Updated && !identity && is_fixed(setup, &folders.bin.join("rush")) {
+        rush = Rushed::KeptSigned;
+    }
     if rush == Rushed::Updated {
         prepare_rush(folders, &folders.staged)?;
     }
+    // macOS knows an app by its requirement: with another one it asks again.
+    let asks_again = !is_fixed(setup, &setup.app)
+        || requirement(setup, setup.app.as_os_str())
+            != requirement(setup, folders.staged.as_os_str());
     let keep = folders.keep_folder(setup, &old.build);
     let kept = keep.join(format!("{}.app", setup.channel.app));
     make(&keep)?;
@@ -1046,11 +1170,18 @@ fn install(
             .and_then(|_| fs::set_permissions(&copy, fs::Permissions::from_mode(0o600)))
             .map_err(|e| failed("cannot keep a copy of the tabs", e))?;
     }
-    let inode = fs::metadata(&folders.staged)
-        .map_err(|e| failed("cannot read the new app", e))?
-        .ino();
-    fs::write(folders.mark(), inode.to_string())
-        .map_err(|e| failed("cannot write in the data folder", e))?;
+    let open = Exchange {
+        inode: inode(&folders.staged)
+            .ok_or_else(|| Stop::Failed("cannot read the new app".to_owned()))?,
+        version: version.to_owned(),
+        commit,
+        protocol,
+        kept_in: keep.clone(),
+        rush,
+        signed: identity,
+        asks_again,
+    };
+    write_mark(folders, Some(&open))?;
     host.reached(Step::Prepared);
 
     if let Err(e) = exchange(&folders.staged, &setup.app) {
@@ -1062,17 +1193,38 @@ fn install(
         .map_err(|e| failed("the new app is installed; cannot keep the old one", e))?;
     host.reached(Step::Kept);
 
-    let commands = match rush {
-        Rushed::Updated => switch_rush(folders),
-        _ => Ok(()),
-    };
-    if let Err(stop) = commands {
-        exchange(&kept, &setup.app).map_err(|e| failed("cannot bring the old app back", e))?;
-        let _ = fs::remove_dir_all(&keep);
-        return Err(stop);
+    if open.rush == Rushed::Updated {
+        if let Err(stop) = switch_rush(folders, host) {
+            exchange(&kept, &setup.app).map_err(|e| failed("cannot bring the old app back", e))?;
+            let _ = fs::remove_dir_all(&keep);
+            return Err(stop);
+        }
     }
-    let link = link(setup, folders)
-        .map_err(|e| failed("the new app is installed, but", format!("{e:?}")))?;
+    Ok(finish(setup, folders, host, &open))
+}
+
+/// Ends an update that was cut after the app had been exchanged.
+fn resume(
+    setup: &Setup,
+    folders: &Folders,
+    host: &mut dyn Host,
+    open: &Exchange,
+) -> Result<Report, Stop> {
+    if open.rush == Rushed::Updated && rush_wants(setup, folders, &setup.app) == Rushed::Updated {
+        prepare_rush(folders, &setup.app)?;
+        let done = switch_rush(folders, host);
+        drop_rush_files(folders);
+        done?;
+    }
+    Ok(finish(setup, folders, host, open))
+}
+
+/// The steps after the app and rush are in place. Each can be done twice, and
+/// none of them takes the update back.
+fn finish(setup: &Setup, folders: &Folders, host: &mut dyn Host, open: &Exchange) -> Report {
+    host.reached(Step::Switched);
+    let link = link(setup, folders);
+    let kept = open.kept_in.join(format!("{}.app", setup.channel.app));
 
     // Launch Services follows a folder that moved: the old app is taken out
     // before the new one is made known.
@@ -1081,23 +1233,26 @@ fn install(
         succeeds(lsregister().arg("-u").arg(gone));
     }
     succeeds(lsregister().arg("-f").arg(&setup.app));
-    drop_older(folders, &keep, host);
+    drop_older(folders, &open.kept_in, host);
 
     let running = host.running();
-    Ok(Report {
-        version: version.to_owned(),
-        signed: identity,
-        next: next(setup, &running, protocol),
+    let previous = folders.bin.join("rush.previous");
+    let report = Report {
+        version: open.version.clone(),
+        signed: open.signed,
+        next: next(setup, &running, open.protocol, open.asks_again),
         agy_tabs: running.agy_tabs,
         agy_profile: running.agy_profile,
-        rush_previous: None,
-        asks_again: false,
-        old_rush_daemon: running.rush_daemon.is_some_and(|sha| sha != commit),
+        rush_previous: (open.rush == Rushed::Updated && is_file(&previous)).then_some(previous),
+        asks_again: open.asks_again,
+        old_rush_daemon: running.rush_daemon.is_some_and(|sha| sha != open.commit),
         link,
-        rush,
+        rush: open.rush,
         opens_old: host
             .opens(setup.channel.bundle_id)
             .filter(|app| app.starts_with(&folders.data)),
         kept,
-    })
+    };
+    let _ = fs::remove_file(folders.mark());
+    report
 }
