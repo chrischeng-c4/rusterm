@@ -1353,7 +1353,7 @@ fn the_tool_and_the_command_take_agy() {
         serde_json::from_value(json!({"name": "fix", "agent": "agy"})).unwrap();
     let taken = new_work::request_from_tool(&args).unwrap();
     assert_eq!(taken.agent.as_deref(), Some("agy"));
-    assert_eq!(new_work::AGENTS, ["claude", "agy"]);
+    assert_eq!(&new_work::AGENTS[..], ["claude", "agy"]);
     let mut out = Vec::new();
     let mut err = Vec::new();
     let line = words(&["rusterm", "help", "wt"]);
