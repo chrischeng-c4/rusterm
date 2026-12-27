@@ -801,7 +801,8 @@ fn an_agy_that_has_not_reported_gets_nothing() {
     let folder = std::env::temp_dir().join(format!("rusterm-agy-{}", std::process::id()));
     std::fs::create_dir_all(&folder).expect("a folder");
     let named = folder.join("antigravity");
-    std::os::unix::fs::symlink(std::env::current_exe().expect("this test"), &named).expect("link");
+    // A link would run under the name of its target.
+    std::fs::copy(std::env::current_exe().expect("this test"), &named).expect("a copy");
     let program = format!(
         "stty raw -echo; exec '{}' --exact stand_in_agy --ignored --nocapture",
         named.display()

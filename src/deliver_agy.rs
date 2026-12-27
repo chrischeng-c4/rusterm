@@ -8,7 +8,33 @@ use super::{
 use crate::input;
 use crate::input_box::{self, Content};
 use crate::transport::Now;
+use std::ffi::{c_char, c_int};
 use std::io;
+
+/// Whether `agy` is what runs in front of the terminal of this shell. It tells
+/// before the first report, where a question of `agy` can be on the screen.
+pub(crate) fn in_front(shell: Option<u32>) -> bool {
+    let front = shell.and_then(process).map(|shell| shell.e_tpgid);
+    let Some(front) = front.and_then(process) else {
+        return false;
+    };
+    let letters = front.pbi_name.iter().take_while(|&&c| c != 0);
+    let name: Vec<u8> = letters.map(|&c: &c_char| c as u8).collect();
+    // The second is what the `agy` of Homebrew starts.
+    matches!(name.as_slice(), b"agy" | b"antigravity")
+}
+
+fn process(pid: u32) -> Option<libc::proc_bsdinfo> {
+    let pid = c_int::try_from(pid).ok()?;
+    let size = size_of::<libc::proc_bsdinfo>() as c_int;
+    // SAFETY: an all-zero `proc_bsdinfo` is valid, and its size is passed.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let at = (&raw mut info).cast();
+        let read = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, at, size);
+        (read == size).then_some(info)
+    }
+}
 
 /// What is in the box. `None` when nobody can tell, also without bracketed
 /// paste: the message is never typed as letters.
@@ -59,6 +85,10 @@ pub(super) fn attempt(
         return Ok(Err(Why::Gone));
     }
     course.typed = true;
+    // As for Claude Code: an Enter right behind a backslash can only make a new
+    // line. Not measured with `agy`.
+    let end = if text.ends_with('\\') { " " } else { "" };
+    let text = &format!("{text}{end}");
     let pasted = tab.write(&input::paste(text, true));
     course.written = pasted.as_ref().map_or_else(may_arrive, |()| true);
     pasted?;
@@ -78,7 +108,7 @@ pub(super) fn attempt(
         return Ok(Err(Why::TypedBehind));
     }
     if asks(&now) {
-        return Ok(Err(Why::QuestionCame));
+        return Ok(Err(Why::QuestionBehind));
     }
     if !shown(&now) {
         let unread = !takes_paste(&now) || tab.at_prompt();

@@ -750,6 +750,11 @@ impl Tab for InTurn<'_> {
         let id = self.shared.id;
         let _ = self.shared.ask_again(&DaemonRequest::ScrollToBottom { id });
     }
+
+    fn agy_in_front(&mut self) -> bool {
+        let report = self.shared.client.program_status(self.shared.id);
+        crate::deliver::agy::in_front(report.ok().and_then(|report| report.pid))
+    }
 }
 
 #[cfg(test)]

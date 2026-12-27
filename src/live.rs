@@ -1003,8 +1003,11 @@ impl Live {
             return Ok((0, fate));
         }
         let (text, call, told) = (text.to_owned(), call.clone(), tell.clone());
+        let shell = Arc::clone(&self.transport);
         let make: MakeSteps = Box::new(move |now| {
             let reports = now.status.as_ref().is_some_and(|s| s.app.is_some());
+            // `agy` has a box before it says so.
+            let unreported_agy = || crate::deliver::agy::in_front(shell.pid());
             let mut steps = typed(&text, now);
             let handed_back = || {
                 let met = Met::default();
@@ -1013,6 +1016,7 @@ impl Live {
             };
             let fate = match () {
                 () if enter && !text.is_empty() && reports => handed_back(),
+                () if enter && !text.trim().is_empty() && unreported_agy() => handed_back(),
                 () if !enter && needs_sign(&text, &steps, now) => handed_back(),
                 () if call.begin() => Fate::Typing,
                 () => return Steps::new(),

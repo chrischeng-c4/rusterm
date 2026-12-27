@@ -586,6 +586,11 @@ fn attempt(
     if now.exit.is_some() {
         return Ok(Err(Why::Ended));
     }
+    // Before its report `agy` can ask to trust a folder, and an Enter allows.
+    // Keys alone go in as told.
+    if !is_agy(&now) && !text.trim().is_empty() && tab.agy_in_front() {
+        return Ok(Err(Why::NotReported));
+    }
     if now
         .status
         .as_ref()
@@ -1176,6 +1181,10 @@ impl Tab for Direct<'_> {
     fn to_bottom(&mut self) {
         self.to.scroll_to_bottom();
     }
+
+    fn agy_in_front(&mut self) -> bool {
+        agy::in_front(self.to.pid())
+    }
 }
 
 /// A tab that is only looked at, each time in its turn of the queue. The screen
@@ -1241,10 +1250,14 @@ impl Tab for Watched<'_> {
     fn to_bottom(&mut self) {
         self.to.scroll_to_bottom();
     }
+
+    fn agy_in_front(&mut self) -> bool {
+        agy::in_front(self.to.pid())
+    }
 }
 
 #[path = "deliver_agy.rs"]
-mod agy;
+pub(crate) mod agy;
 
 #[cfg(test)]
 #[path = "deliver_agy_tests.rs"]
