@@ -11,7 +11,7 @@ use std::process::Command;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rusterm::daemon::SpawnSessionRequest;
+use rusterm::daemon::{DaemonLayout, DaemonTabLayout, DaemonWorkspaceLayout, SpawnSessionRequest};
 use rusterm::daemon_client::DaemonClient;
 use support::sh;
 use support::slow_daemon::{Cut, SlowDaemon};
@@ -169,4 +169,84 @@ fn a_connection_that_is_lost_twice_says_so() {
         .to_string();
     assert!(error.contains("rustermd"), "{error}");
     assert_eq!(direct.status().unwrap().sessions.len(), 1);
+}
+
+/// What a `rustermd` from before the mark of a request does not know.
+const NEWER: &[&str] = &["asked", "marks_asked"];
+
+/// The layout of a window of which one tab shows the terminal `live`.
+fn showing(live: u64) -> DaemonLayout {
+    let tab = DaemonTabLayout {
+        tab_id: Some(TAB.to_owned()),
+        folder: None,
+        live: Some(live),
+    };
+    let workspace = DaemonWorkspaceLayout {
+        name: "w".to_owned(),
+        folder: None,
+        selected: 0,
+        tabs: vec![tab],
+    };
+    DaemonLayout {
+        snapshot: None,
+        selected: 0,
+        workspaces: vec![workspace],
+    }
+}
+
+/// Another terminal that was started with the id of this tab is there (#291).
+#[test]
+fn a_shell_that_never_arrived_is_not_taken_from_another_terminal() {
+    let daemon = SlowDaemon::start("spawn-other");
+    let (window, direct) = clients(&daemon);
+    let other = direct.spawn_session(request()).expect("the other one");
+    daemon.cut("spawn_session", Cut::Before);
+    let info = window.spawn_session(request()).expect("the shell");
+    assert_ne!(info.id, other.id);
+    assert_eq!(direct.status().unwrap().sessions.len(), 2);
+}
+
+/// Also when the other one is the newer of the two.
+#[test]
+fn a_lost_answer_finds_its_own_shell_among_those_of_the_tab_id() {
+    let daemon = SlowDaemon::start("spawn-mine");
+    let (window, direct) = clients(&daemon);
+    daemon.hold(&["status"], Duration::from_secs(60));
+    daemon.cut("spawn_session", Cut::After);
+    let (info, other) = thread::scope(|scope| {
+        let start = scope.spawn(|| window.spawn_session(request()).expect("the shell"));
+        // The list is asked for; before it is read, the other one starts.
+        while daemon.asked("status", None) == 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let other = direct.spawn_session(request()).expect("the other one");
+        daemon.release();
+        (start.join().expect("the window"), other)
+    });
+    assert_ne!(info.id, other.id);
+    assert_eq!(direct.status().unwrap().sessions.len(), 2);
+}
+
+#[test]
+fn an_older_rustermd_gives_no_terminal_that_a_tab_shows() {
+    let daemon = SlowDaemon::start("spawn-older");
+    daemon.without(NEWER);
+    let (window, direct) = clients(&daemon);
+    let other = direct.spawn_session(request()).expect("the other one");
+    direct.save_layout(showing(other.id)).expect("a layout");
+    daemon.cut("spawn_session", Cut::Before);
+    let info = window.spawn_session(request()).expect("the shell");
+    assert_ne!(info.id, other.id);
+    assert_eq!(direct.status().unwrap().sessions.len(), 2);
+}
+
+#[test]
+fn an_older_rustermd_still_has_the_shell_of_a_lost_answer_found() {
+    let daemon = SlowDaemon::start("spawn-older-lost");
+    daemon.without(NEWER);
+    let (window, direct) = clients(&daemon);
+    daemon.cut("spawn_session", Cut::After);
+    let info = window.spawn_session(request()).expect("the shell");
+    let all = direct.status().unwrap().sessions;
+    assert_eq!((all.len(), all[0].id), (1, info.id), "{all:?}");
 }
