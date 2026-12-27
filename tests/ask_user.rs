@@ -420,6 +420,32 @@ fn an_own_answer_takes_the_place_of_one_choice_and_joins_several() {
     );
 }
 
+/// An input method: what it composes is not the answer until it is committed.
+#[test]
+fn an_input_method_writes_the_own_answer() {
+    use surface_app::{Event, ImeEvent};
+
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &login());
+    window.press("ask-own");
+    let mut ime = |event| {
+        window
+            .harness
+            .runtime_mut()
+            .dispatch(Event::Ime(event))
+            .expect("the input method is heard");
+        window.harness.draw();
+    };
+    ime(ImeEvent::Preedit {
+        text: "ㄇㄚ".to_owned(),
+        selection: None,
+    });
+    ime(ImeEvent::Commit("用郵件".to_owned()));
+    window.press("ask-send");
+    assert_eq!(window.answer_of(asked)["answers"][0]["own"], "用郵件");
+}
+
 #[test]
 fn a_closed_question_is_not_answered() {
     let mut window = Window::open();

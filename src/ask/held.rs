@@ -29,6 +29,8 @@ pub(crate) fn hold(
     dispatch: &(dyn Fn(ControlEnvelope) + Send + Sync),
     shutdown: &AtomicBool,
     window_limit: Duration,
+    // The place among the clients that are served at the same time.
+    slot: impl Drop,
 ) {
     let token = crate::tab_id::new();
     let Some(params) = request.params.as_object_mut() else {
@@ -87,6 +89,9 @@ pub(crate) fn hold(
     if !waits {
         return;
     }
+    // A question can wait for hours. The window has a limit of its own for
+    // them, so from here on it takes no place of the other commands.
+    drop(slot);
     let _ = stream.set_read_timeout(None);
     let Ok(out) = stream.try_clone() else {
         return left(id);

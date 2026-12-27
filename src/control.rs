@@ -663,11 +663,16 @@ fn handle_client(
         }
 
         if request.method == crate::ask::METHOD {
-            // A question can wait for hours. The window has a limit of its own
-            // for them, so it takes no place of the other commands.
-            drop(slot);
             let window = read_limits(limits).window;
-            crate::ask::held::hold(&stream, &mut reader, request, &**dispatch, shutdown, window);
+            crate::ask::held::hold(
+                &stream,
+                &mut reader,
+                request,
+                &**dispatch,
+                shutdown,
+                window,
+                slot,
+            );
             return;
         }
 

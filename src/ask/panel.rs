@@ -13,11 +13,11 @@ use super::window::{act, Act, Waiting};
 use crate::live::SessionId;
 use crate::look::{
     focusable, DIALOG, DONE, ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE,
-    PRIMARY, SECONDARY_CONTAINER, SURFACE_HIGH, SURFACE_LOWEST, UI_FONT_FAMILY, WAITING,
+    PRIMARY, PRIMARY_CONTAINER, SECONDARY_CONTAINER, SURFACE_HIGH, SURFACE_LOWEST, UI_FONT_FAMILY,
+    WAITING,
 };
-use crate::resume_notice::button;
 use crate::sessions::Sessions;
-use crate::view::{control, gap, group, icon_button, medium, pad, symbol, type_style, V};
+use crate::view::{control, gap, group, icon_button, pad, symbol, type_style, V};
 use crate::{Rusterm, Session, Shared, Ui};
 
 /// Below this room for the panel the choices stand below each other.
@@ -99,6 +99,37 @@ fn wrapped(content: &str, style: Style) -> V {
     )
 }
 
+/// One line. A text node with `text` alone loses the foot of its letters at
+/// these sizes, so this has spans.
+fn label(content: &str, size: f32, color: Color, weight: u16) -> V {
+    let style = type_style(size, color, UI_FONT_FAMILY).font_weight(weight);
+    View::new(
+        Node::new(Role::Text, content)
+            .text_spans(vec![TextSpan::new(content)])
+            .styled(style),
+    )
+}
+
+fn medium(content: &str, size: f32, color: Color) -> V {
+    label(content, size, color, 500)
+}
+
+/// A text button. `resume_notice::button` draws its word with `text`.
+fn word(id: &str, name: &str, press: Action) -> V {
+    let style = Style::row()
+        .height(Length::Px(32.))
+        .radius(16.)
+        .align(Align::Center)
+        .state_layer(PRIMARY);
+    control(
+        id,
+        name,
+        style,
+        [pad(10.), medium(name, 13., PRIMARY), pad(10.)],
+    )
+    .on_press(press)
+}
+
 fn plain(content: &str, size: f32, color: Color) -> V {
     wrapped(content, type_style(size, color, UI_FONT_FAMILY))
 }
@@ -177,7 +208,7 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
 
 /// A line that does not wrap.
 fn plain_line(content: &str) -> V {
-    crate::view::text(content, 12., ON_SURFACE_VARIANT)
+    label(content, 12., ON_SURFACE_VARIANT, 400)
 }
 
 /// The name of the question `n` at the top.
@@ -289,7 +320,7 @@ fn question(app: &Rusterm, one: &Waiting, of: &Of) -> Vec<V> {
 
     let mut bottom = Vec::new();
     if at > 0 {
-        let back = button("ask-back", "Back", PRIMARY, Some(of.goes(Act::Back)));
+        let back = word("ask-back", "Back", of.goes(Act::Back));
         bottom.push(back.on_key(escape(of)));
     }
     bottom.push(own_field(one, of, options));
@@ -388,7 +419,7 @@ fn choice(one: &Waiting, n: usize, of: &Of, narrow: bool) -> V {
         )],
     )];
     if choice.recommended {
-        label.push(medium("Recommended", 11., ON_SECONDARY_CONTAINER));
+        label.push(chip("Recommended"));
     }
     let mut lines = vec![row(8., label)];
     if let Some(description) = &choice.description {
@@ -434,6 +465,19 @@ fn choice(one: &Waiting, n: usize, of: &Of, narrow: bool) -> V {
         .cursor(CursorStyle::Pointer)
         .on_press(of.does(Act::Pick(n)))
         .on_key(choosing(of, n, question.options.len()))
+}
+
+fn chip(text: &str) -> V {
+    let style = Style::row()
+        .height(Length::Px(20.))
+        .radius(10.)
+        .align(Align::Center)
+        .background(PRIMARY_CONTAINER);
+    group(
+        "",
+        style,
+        [pad(8.), medium(text, 11., ON_SECONDARY_CONTAINER), pad(8.)],
+    )
 }
 
 /// The box of a question with several choices.
@@ -501,7 +545,7 @@ fn list(one: &Waiting, of: &Of) -> Vec<V> {
             .on_press(of.goes(Act::At(n)))
             .on_key(escape(of))
     });
-    let back = button("ask-back", "Back", PRIMARY, Some(of.goes(Act::Back))).on_key(escape(of));
+    let back = word("ask-back", "Back", of.goes(Act::Back)).on_key(escape(of));
     let ready = (0..count).all(|n| one.is_answered(n));
     vec![
         medium(&title, 16., ON_SURFACE),
@@ -520,12 +564,11 @@ fn list(one: &Waiting, of: &Of) -> Vec<V> {
 /// The panel as one line. The question still waits.
 fn folded(one: &Waiting, of: &Of) -> V {
     let at = one.draft.at.min(one.questions.len() - 1);
-    let text = column(
-        0.,
-        [crate::view::text(&one.questions[at].text, 13., ON_SURFACE)],
-    );
+    let style = type_style(13., ON_SURFACE, UI_FONT_FAMILY).height(Length::Px(20.));
+    let question = &one.questions[at].text;
+    let text = View::new(Node::new(Role::Text, question).text(question).styled(style));
     let text = group("", Style::row().grow(1.).clip(true), [text]);
-    let open = button("ask-open", "Open", PRIMARY, Some(of.goes(Act::Fold(false))));
+    let open = word("ask-open", "Open", of.goes(Act::Fold(false)));
     let line = row(
         10.,
         [
@@ -567,7 +610,7 @@ fn left(copy: String, of: &Of) -> V {
     );
     let sessions = Rc::clone(&of.sessions);
     let copy = action(move || sessions.copy_text(&copy));
-    let copy = button("ask-notice-copy", "Copy the question", PRIMARY, Some(copy));
+    let copy = word("ask-notice-copy", "Copy the question", copy);
     let (of_now, id) = (of.clone(), of.id);
     let dismiss = action(move || {
         of_now.shared.1.update(|app| {

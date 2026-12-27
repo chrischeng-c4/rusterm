@@ -154,7 +154,11 @@ pub(crate) fn state_of(
         Some(ExitStatus::Signal(signal)) => (error, ERROR, format!("Exited by signal {signal}")),
         None => {
             let (icon, color) = status_look(session.status);
-            (icon, color, session.status.label().to_owned())
+            let label = match session.asking {
+                true => "Waiting for your answer",
+                false => session.status.label(),
+            };
+            (icon, color, label.to_owned())
         }
     }
 }
@@ -2084,6 +2088,13 @@ fn shortcut_bar(app: &Rusterm, ui: &Ui) -> V {
     } else {
         ROOM_FOR_PROFILES
     };
+    if !app.asks.is_empty() {
+        for hint in &mut hint_pairs {
+            if hint.0 == "⌘J" {
+                hint.1 = "Next waiting, and its question";
+            }
+        }
+    }
     if app.profiles().len() > 1 && app.window.0 >= room {
         hint_pairs.insert(4, ("⌃⌘1-9", "Profile"));
     }
