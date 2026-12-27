@@ -21,7 +21,9 @@ NAMES_RUSH_SHA_FILE="rush.sha"
 NAMES_RUSH_PREVIOUS_FILE="rush.previous"
 
 # The code-signing identity that the scripts use when the keychain has it.
-NAMES_SIGN_IDENTITY="Hangar Local Signing"
+NAMES_SIGN_IDENTITY="Rusterm Local Signing"
+# The name until 0.9.1 (#458). It is never used by itself; a warning names it.
+NAMES_FORMER_SIGN_IDENTITY="Hangar Local Signing"
 
 # The install folders. Both channels use the same two.
 NAMES_APPS_DIR="$HOME/Applications"

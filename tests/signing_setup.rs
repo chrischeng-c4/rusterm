@@ -96,7 +96,7 @@ case "$1" in
     add-trusted-cert)
         [ -f "${@: -1}" ] || exit 1
         if [ "$STUB_TRUST" = "ok" ]; then
-            echo '  1) 0123456789ABCDEF "Hangar Local Signing"' >> "$STUB_IDENTITIES"
+            echo '  1) 0123456789ABCDEF "Rusterm Local Signing"' >> "$STUB_IDENTITIES"
             exit 0
         fi
         exit 1 ;;
@@ -127,7 +127,7 @@ exit 0
         if valid {
             fs::write(
                 &self.identities,
-                "  1) 0123456789ABCDEF \"Hangar Local Signing\"\n",
+                "  1) 0123456789ABCDEF \"Rusterm Local Signing\"\n",
             )
             .expect("write identities");
         }
