@@ -227,6 +227,10 @@ pub(crate) struct SavedTab {
     /// end of the conversation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resume_pending: bool,
+    /// Its own conversation was not resumed while another one waits too, and
+    /// the tab did not see it since (#289).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_waits: bool,
     /// Optional Claude Code / user session name (e.g. from `/rename`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
@@ -560,6 +564,7 @@ mod tests {
                         waiting_claude_session_id: None,
                         further_waiting_session_ids: Vec::new(),
                         resume_pending: false,
+                        own_waits: false,
                         session_name: None,
                         former_name: None,
                         last_status: None,

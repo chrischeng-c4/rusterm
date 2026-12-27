@@ -171,6 +171,11 @@ impl Rusterm {
     /// without Claude lets an old id go at its next look, or when it ends.
     fn is_surely_held(&self, loser: Place, losers: &[Place]) -> bool {
         let id = &self.tab_at(loser).claude_session_id;
+        self.holds_for_good(id.as_deref(), losers)
+    }
+
+    /// Whether no tab that has `id`, but those in `but`, may let it go.
+    pub(crate) fn holds_for_good(&self, id: Option<&str>, but: &[Place]) -> bool {
         let desks = self.profiles.iter().enumerate();
         desks
             .flat_map(|(p, desk)| {
@@ -181,7 +186,7 @@ impl Rusterm {
                         .map(move |(t, tab)| ((p, w, t), tab))
                 })
             })
-            .filter(|(place, tab)| !losers.contains(place) && &tab.claude_session_id == id)
+            .filter(|(place, tab)| !but.contains(place) && tab.claude_session_id.as_deref() == id)
             .all(|(_, tab)| {
                 tab.live.is_none()
                     || tab.exit.is_none() && tab.program == Program::Claude && !tab.resume_pending

@@ -498,7 +498,9 @@ impl Rusterm {
     }
 
     fn losers(&self, waiting: bool) -> Vec<(Place, String)> {
-        type Rank = (bool, bool, bool, Place);
+        // What the tab does with it: shows it, waits for it, or has it
+        // further behind.
+        type Rank = (u8, bool, bool, Place);
         let mut holders: HashMap<&str, Vec<Rank>> = HashMap::new();
         for (p, profile) in self.profiles.iter().enumerate() {
             for (w, workspace) in profile.workspaces.iter().enumerate() {
@@ -506,12 +508,13 @@ impl Rusterm {
                     let stopped = tab.live.is_none() || tab.exit.is_some();
                     let shows = tab.claude_session_id.as_deref();
                     if let Some(id) = shows {
-                        let rank = (false, stopped, tab.resume_pending, (p, w, t));
+                        let rank = (0, stopped, tab.resume_pending, (p, w, t));
                         holders.entry(id).or_default().push(rank);
                     }
-                    for id in tab.all_waiting().map(String::as_str) {
+                    for (at, id) in tab.all_waiting().map(String::as_str).enumerate() {
                         if shows != Some(id) {
-                            let rank = (true, stopped, false, (p, w, t));
+                            let kind = if at == 0 { 1 } else { 2 };
+                            let rank = (kind, stopped, false, (p, w, t));
                             holders.entry(id).or_default().push(rank);
                         }
                     }
@@ -523,11 +526,11 @@ impl Rusterm {
             .flat_map(|(id, mut ranks)| {
                 ranks.sort_unstable();
                 // While one tab shows it, the others can wait: it can close.
-                let shown = ranks.first().is_some_and(|first| !first.0);
+                let shown = ranks.first().is_some_and(|first| first.0 == 0);
                 let ranks = ranks.into_iter().skip(1);
                 ranks
-                    .filter(move |rank| !(shown && rank.0))
-                    .filter(move |rank| rank.0 == waiting)
+                    .filter(move |rank| !(shown && rank.0 > 0))
+                    .filter(move |rank| (rank.0 > 0) == waiting)
                     .map(move |rank| (rank.3, id.to_owned()))
             })
             .collect();

@@ -566,6 +566,8 @@ fn saved_name(tab: &Value) -> String {
 const ID_FIELDS: [&str; 2] = ["claude_session_id", "waiting_claude_session_id"];
 /// The list of those that wait behind (#289).
 const FURTHER: &str = "further_waiting_session_ids";
+/// Set while the own conversation of a tab with two was not resumed.
+const OWN_WAITS: &str = "own_waits";
 
 /// Every conversation of a saved tab.
 fn ids_of(tab: &Value) -> impl Iterator<Item = &str> {
@@ -574,23 +576,47 @@ fn ids_of(tab: &Value) -> impl Iterator<Item = &str> {
     fields.chain(further.filter_map(Value::as_str))
 }
 
-/// A tab that was not resumed, with a second conversation that waits, does not
-/// lose its own one when another is written into its place (#289).
+/// What a tab keeps when `claude`, which runs in it, is written as its own
+/// conversation (#289), as the window decides it: of two that change places
+/// both stay, and one that was not resumed waits on.
 fn keep_the_replaced(tab: &mut Value, claude: &ClaudeSessionInfo) {
     let text = |key: &str| tab[key].as_str().map(str::to_owned);
+    // Only a tab with a second one that waits.
     let (Some(own), Some(waiting)) = (text(ID_FIELDS[0]), text(ID_FIELDS[1])) else {
         return;
     };
-    let resumed = claude.resumed.as_deref();
-    let went_on = resumed.is_some_and(|from| claude_session::names(from, &own));
-    if tab["resume_pending"] != true || own == waiting || waiting == claude.id || went_on {
+    if own == claude.id {
         return;
     }
-    let mut further = vec![Value::from(own.as_str())];
-    let before = tab[FURTHER].as_array().into_iter().flatten();
-    further.extend(before.filter(|id| **id != own.as_str()).cloned());
-    further.truncate(crate::waiting_ids::MOST_FURTHER);
-    tab[FURTHER] = further.into();
+    let not_resumed = tab["resume_pending"] == true || tab[OWN_WAITS] == true;
+    if let Some(fields) = tab.as_object_mut() {
+        fields.remove(OWN_WAITS);
+    }
+    let before = tab[FURTHER].as_array().cloned().unwrap_or_default();
+    let taken_up = before.iter().any(|id| *id == claude.id.as_str());
+    let mut further: Vec<Value> = before
+        .into_iter()
+        .filter(|id| *id != claude.id.as_str())
+        .collect();
+    let resumed = claude.resumed.as_deref();
+    // One that went on in what runs is not another conversation.
+    let went_on = resumed.is_some_and(|from| claude_session::names(from, &own));
+    if own != waiting && !went_on {
+        if waiting == claude.id {
+            tab[ID_FIELDS[1]] = own.into();
+        } else if not_resumed || taken_up {
+            further.retain(|id| *id != own.as_str());
+            further.insert(0, own.into());
+            further.truncate(crate::waiting_ids::MOST_FURTHER);
+        }
+    }
+    if let Some(fields) = tab.as_object_mut() {
+        if further.is_empty() {
+            fields.remove(FURTHER);
+        } else {
+            fields.insert(FURTHER.to_owned(), further.into());
+        }
+    }
 }
 
 /// Names every tab but one of those that still hold one id: only one of them

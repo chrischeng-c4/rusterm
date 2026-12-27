@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 
 use crate::claude_session::is_valid_session_id;
+use crate::names::CLI;
 use crate::Session;
 
 /// How many further waiting conversations a tab keeps.
@@ -39,7 +40,15 @@ impl Session {
             let first = self.further_waiting_session_ids.remove(0);
             self.waiting_claude_session_id = Some(first);
         }
-        self.further_waiting_session_ids.truncate(MOST_FURTHER);
+        if let Some(dropped) = self.further_waiting_session_ids.get(MOST_FURTHER..) {
+            for id in dropped {
+                eprintln!(
+                    "{CLI}: the tab {} no longer waits for {id}: too many",
+                    self.tab_id
+                );
+            }
+            self.further_waiting_session_ids.truncate(MOST_FURTHER);
+        }
     }
 
     /// The tab still waits for `id`, which its two fields no longer name.

@@ -540,6 +540,7 @@ fn saved_tab_session(saved: &SavedTab, folder: String) -> Session {
     apply_saved_tab_settings(&mut session, saved);
     session.task_summary.clone_from(&saved.task_summary);
     session.resume_pending = saved.resume_pending && claude_session_id.is_some();
+    session.own_waits = saved.own_waits && claude_session_id.is_some();
     session.claude_session_id = claude_session_id;
     session.waiting_claude_session_id = waiting_claude_session_id;
     session
@@ -2150,6 +2151,7 @@ impl Rusterm {
                 attached.further_waiting_session_ids =
                     std::mem::take(&mut tab.further_waiting_session_ids);
                 attached.resume_pending = tab.resume_pending;
+                attached.own_waits = tab.own_waits;
                 attached.efforts = std::mem::take(&mut tab.efforts);
                 attached.session_name = tab.session_name.take();
                 attached.former_name = tab.former_name.take();
@@ -2385,6 +2387,7 @@ impl Rusterm {
             waiting_claude_session_id: session.waiting_claude_session_id.clone(),
             further_waiting_session_ids: session.further_waiting_session_ids.clone(),
             resume_pending: session.resume_pending,
+            own_waits: session.own_waits,
             session_name: session.session_name.clone(),
             // Only when it says more than the name does.
             former_name: session
@@ -2482,6 +2485,7 @@ impl Rusterm {
                     waiting_claude_session_id: None,
                     further_waiting_session_ids: Vec::new(),
                     resume_pending: false,
+                    own_waits: false,
                     session_name: None,
                     former_name: None,
                     last_status: None,
@@ -5086,24 +5090,22 @@ pub(crate) fn restore_closed_tab(
         binding.auth_source = entry.session.auth_source;
         // What the new tab holds: the closed one, without what an open tab has.
         let mut kept = entry.session.clone();
-        for id in [
-            &mut kept.claude_session_id,
-            &mut kept.waiting_claude_session_id,
-        ] {
-            let open = id
-                .as_deref()
-                .is_some_and(|id| state.with(|h| h.shows_in_a_tab(id)));
-            if open {
+        // What it waits for, it can go on waiting for beside a tab that shows
+        // it. Its own it gives up only to one that surely has it (#125).
+        if let Some(id) = kept.claude_session_id.clone() {
+            if state.with(|h| h.shows_in_a_tab(&id)) {
                 taken = true;
-                let id = id.take().unwrap_or_default();
-                eprintln!("{CLI}: not resuming {id}: an open tab has that conversation");
+                let other = kept.waiting_claude_session_id.take();
+                let other = other.filter(|other| *other != id);
+                if state.with(|h| h.holds_for_good(Some(&id), &[])) {
+                    eprintln!("{CLI}: not resuming {id}: an open tab has that conversation");
+                    kept.claude_session_id = None;
+                    kept.waiting_claude_session_id = other;
+                } else {
+                    resume_once::wait_for_its_own(&mut kept, other);
+                }
             }
         }
-        kept.further_waiting_session_ids.retain(|id| {
-            let open = state.with(|h| h.shows_in_a_tab(id));
-            taken |= open;
-            !open
-        });
         kept.tidy_waiting();
         let saved_name = entry
             .session
@@ -5119,6 +5121,7 @@ pub(crate) fn restore_closed_tab(
             s.waiting_claude_session_id = kept.waiting_claude_session_id;
             s.further_waiting_session_ids = kept.further_waiting_session_ids;
             s.resume_pending = kept.resume_pending;
+            s.own_waits = kept.own_waits;
             s.efforts = kept.efforts;
             let held_id = [&s.claude_session_id, &s.waiting_claude_session_id]
                 .iter()
@@ -8416,6 +8419,7 @@ mod tests {
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
                             resume_pending: false,
+                            own_waits: false,
                             session_name: None,
                             former_name: None,
                             last_status: None,
@@ -8432,6 +8436,7 @@ mod tests {
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
                             resume_pending: false,
+                            own_waits: false,
                             session_name: None,
                             former_name: None,
                             last_status: None,
@@ -9232,6 +9237,7 @@ mod tests {
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
                             resume_pending: false,
+                            own_waits: false,
                             session_name: None,
                             former_name: None,
                             last_status: None,
@@ -9248,6 +9254,7 @@ mod tests {
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
                             resume_pending: false,
+                            own_waits: false,
                             session_name: None,
                             former_name: None,
                             last_status: None,
@@ -9264,6 +9271,7 @@ mod tests {
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
                             resume_pending: false,
+                            own_waits: false,
                             session_name: None,
                             former_name: None,
                             last_status: None,
@@ -9315,6 +9323,7 @@ mod tests {
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
                             resume_pending: false,
+                            own_waits: false,
                             session_name: Some("  qa:console  ".to_owned()),
                             former_name: None,
                             last_status: Some("waiting".to_owned()),
@@ -9331,6 +9340,7 @@ mod tests {
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
                             resume_pending: false,
+                            own_waits: false,
                             session_name: Some("   ".to_owned()),
                             former_name: None,
                             last_status: Some("done".to_owned()),

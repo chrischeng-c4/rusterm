@@ -84,6 +84,14 @@ fn typed(content: &Value) -> bool {
             "<command-message>",
             "<local-command-",
             "[Request interrupted by user",
+            "<task-notification>",
+            "<system-reminder>",
+            "<cross-session-message",
+            "Another Claude session sent a message:",
+            "[SYSTEM NOTIFICATION",
+            "<teammate-message",
+            "<bash-stdout>",
+            "<bash-stderr>",
         ]
         .iter()
         .any(|start| text.starts_with(start))

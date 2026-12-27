@@ -3450,6 +3450,7 @@ fn add_tab(
         waiting_claude_session_id: None,
         further_waiting_session_ids: Vec::new(),
         resume_pending: false,
+        own_waits: false,
         session_name: None,
         former_name: None,
         last_status: None,
