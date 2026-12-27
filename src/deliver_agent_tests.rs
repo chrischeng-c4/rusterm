@@ -21,6 +21,8 @@ struct CodexTab {
     screen: Option<String>,
     /// The program in front of the terminal is `codex`.
     in_front: bool,
+    /// Its `rustermd` does not say which job sent a report.
+    old_rustermd: bool,
 }
 
 impl CodexTab {
@@ -34,6 +36,7 @@ impl CodexTab {
             writes: Vec::new(),
             screen: None,
             in_front: false,
+            old_rustermd: false,
         }
     }
 
@@ -54,10 +57,14 @@ impl Tab for CodexTab {
     fn look(&mut self) -> io::Result<Now> {
         let screen = self.screen.clone().unwrap_or_else(|| self.codex.screen());
         let columns = self.codex.columns as u16;
+        let mut status = program_status_from_vt(screen.as_bytes());
+        if let Some(status) = status.as_mut().filter(|_| self.old_rustermd) {
+            status.job = None;
+        }
         Ok(Now {
             screen: Arc::new(snapshot_from_vt(columns, 40, screen.as_bytes())),
             exit: None,
-            status: program_status_from_vt(screen.as_bytes()),
+            status,
             typed: self.typed,
         })
     }
@@ -185,6 +192,17 @@ fn nothing_is_typed_when_another_agent_runs_than_the_report_names() {
     let mut tab = CodexTab::new(FakeCodex::default());
     tab.screen = Some("\x1b[?2004h\x1b]7501;app=antigravity:state=done\x07Trust?".into());
     tab.in_front = true;
+    assert_eq!(tab.send("hi"), not(Why::NotReported(Program::Codex)));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+}
+
+/// A `rustermd` of an earlier version does not say which job sent a result.
+#[test]
+fn a_result_without_its_job_does_not_count() {
+    let mut tab = CodexTab::new(FakeCodex::default());
+    tab.screen = Some("\x1b[?2004h\x1b]7501;app=codex:state=done\x07Trust?".into());
+    tab.in_front = true;
+    tab.old_rustermd = true;
     assert_eq!(tab.send("hi"), not(Why::NotReported(Program::Codex)));
     assert!(tab.writes.is_empty(), "{:?}", tab.writes);
 }

@@ -711,13 +711,21 @@ fn stand_in_agy() {
         return;
     };
     let mut agy = FakeAgy::default();
+    // It reports the end of a turn and goes, as when it is killed.
+    if setup == "killed" {
+        print!("\x1b]7501;app=antigravity:state=done\x07");
+        let _ = std::io::stdout().flush();
+        std::thread::sleep(Duration::from_millis(500));
+        return;
+    }
     // It has not reported yet, and writes down what reaches it.
     // `stale`: the report of another program is still there.
     if matches!(setup.as_str(), "silent" | "stale") {
         if setup == "stale" {
             print!("\x1b]7501;app=codex:state=done\x07");
         }
-        print!("Antigravity CLI starts\r\n");
+        // On a line of its own, also behind what a run before it left.
+        print!("\r\nAntigravity CLI starts\r\n");
         let mut bytes = [0; 65536];
         loop {
             let _ = std::io::stdout().flush();
@@ -818,17 +826,25 @@ fn an_agy_that_has_not_reported_gets_nothing() {
             named.display()
         )
     });
+    // Each run is a job of its own, as in a shell of the user.
+    let (first, args) = (
+        folder.join("agy").display().to_string(),
+        "--exact stand_in_agy --ignored --nocapture",
+    );
+    let again = format!(
+        "stty raw -echo; set -m; AGY=killed '{first}' {args}; AGY=silent '{first}' {args}; :"
+    );
     let mut app = App::with("agy-starts", Clipboard::memory(), |client| {
         let [first, second] = programs.each_ref().map(|p| sh(p).env("AGY", "silent"));
         let stale = sh(&programs[0]).env("AGY", "stale");
-        for options in [sh(ECHO), first, second, stale] {
+        for options in [sh(ECHO), first, second, stale, sh(&again)] {
             let tab = SpawnSessionRequest::from_options("w".into(), options, false);
             client.spawn_session(tab).expect("spawn");
         }
     });
     // Without a report the window writes by itself, and with the report of
     // another program it hands the message over at once. Both look who runs.
-    for id in 1..=3 {
+    for id in 1..=4 {
         until(&app, id, "agy", |text| {
             text.contains("Antigravity CLI starts")
         });

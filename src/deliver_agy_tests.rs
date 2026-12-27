@@ -28,6 +28,10 @@ struct AgyTab {
     pauses: usize,
     /// The program in front of the terminal is `agy`.
     in_front: bool,
+    /// The job in front: 0 is the one that the stand-in reports from.
+    job: u32,
+    /// Its `rustermd` does not say which job sent a report.
+    old_rustermd: bool,
     /// When each write was made.
     at: Vec<Duration>,
     start: Instant,
@@ -57,6 +61,8 @@ impl AgyTab {
             during: None,
             pauses: 0,
             in_front: false,
+            job: 0,
+            old_rustermd: false,
             at: Vec::new(),
             start: time,
             lost_write: None,
@@ -99,10 +105,14 @@ impl Tab for AgyTab {
             screen.push_str("\x1b[?2004l");
         }
         let columns = self.agy.columns as u16;
+        let mut status = program_status_from_vt(screen.as_bytes());
+        if let Some(status) = status.as_mut().filter(|_| self.old_rustermd) {
+            status.job = None;
+        }
         Ok(Now {
             screen: Arc::new(snapshot_from_vt(columns, 60, screen.as_bytes())),
             exit: None,
-            status: program_status_from_vt(screen.as_bytes()),
+            status,
             typed: self.typed,
         })
     }
@@ -152,6 +162,10 @@ impl Tab for AgyTab {
 
     fn in_front(&mut self) -> Option<&'static super::agent::Agent> {
         self.in_front.then_some(&super::agy::AGY)
+    }
+
+    fn front_job(&mut self) -> Option<u32> {
+        Some(self.job)
     }
 }
 
@@ -413,6 +427,37 @@ fn nothing_is_typed_before_agy_has_reported() {
 fn after_its_report_an_agy_in_front_gets_the_message() {
     let mut tab = AgyTab::new(FakeAgy::default());
     tab.in_front = true;
+    assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+}
+
+/// What an `agy` that was killed leaves: its result, and no program.
+const LEFT: &str = "\x1b[?2004h\x1b]7501;app=antigravity:state=done\x07Trust?";
+
+#[test]
+fn a_result_of_an_earlier_job_does_not_count() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.screen = Some(LEFT.into());
+    tab.in_front = true;
+    tab.job = 7;
+    held_back(&mut tab, Why::NotReported(crate::Program::Agy));
+}
+
+#[test]
+fn a_result_without_its_job_does_not_count() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.screen = Some(LEFT.into());
+    tab.in_front = true;
+    tab.old_rustermd = true;
+    held_back(&mut tab, Why::NotReported(crate::Program::Agy));
+}
+
+/// An older `rustermd` drops the other reports of a job that loses the
+/// terminal, so such a report is of the job in front.
+#[test]
+fn an_unfinished_report_without_its_job_counts() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.in_front = true;
+    tab.old_rustermd = true;
     assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
 }
 
