@@ -18,6 +18,9 @@ use crate::claude_session::{
 };
 use crate::profiles::{Binding, DEFAULT};
 
+#[path = "resume_used.rs"]
+mod used;
+
 /// A transcript that was written less than this ago is watched before the
 /// conversation is resumed.
 pub(crate) const RECENT: Duration = Duration::from_secs(60);
@@ -625,9 +628,20 @@ impl Guard {
         }
     }
 
-    /// When the last session of the chain of `id` was written.
-    pub(crate) fn last_write(&mut self, id: &str) -> Option<SystemTime> {
+    /// When the conversation `id` was used last (#376): the time of its last
+    /// prompt or answer, from the end of its chain on. Without one, when the
+    /// end of the chain was written.
+    pub(crate) fn last_used(&mut self, id: &str) -> Option<SystemTime> {
         let chain = self.chain(id, false)?;
+        let mut budget = used::Budget::new();
+        for part in chain.iter().rev() {
+            let Some(path) = self.lookup.all(part).ok().and_then(|all| all.first()) else {
+                continue;
+            };
+            if let Some(at) = used::last_said(path, &mut budget) {
+                return Some(at);
+            }
+        }
         let path = self.lookup.all(chain.last()?).ok()?.first()?;
         fs::metadata(path).ok()?.modified().ok()
     }

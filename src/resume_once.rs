@@ -328,7 +328,8 @@ pub(crate) fn keep(tab: &mut Session, id: &str) {
     tab.restored_status_pending = false;
 }
 
-/// Asks the guard for the conversation of `tab`, of two the newer one. When it
+/// Asks the guard for the conversation of `tab`, of two the one that was used
+/// last. When it
 /// is free, its end is the tab's saved id; else the tab is a plain shell that
 /// keeps the id, and the reason is returned. `taken` says that another tab gets
 /// the end. When the newer one is one that the tab waits for, and it is not free
@@ -343,7 +344,7 @@ pub(crate) fn decide(
     let had_waiting = waiting.is_some();
     let (first, other) = match (claude, waiting) {
         (Some(claude), Some(waiting)) if claude != waiting => {
-            if guard.last_write(&waiting) > guard.last_write(&claude) {
+            if guard.last_used(&waiting) > guard.last_used(&claude) {
                 (waiting, Some(claude))
             } else {
                 (claude, Some(waiting))

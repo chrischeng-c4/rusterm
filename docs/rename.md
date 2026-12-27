@@ -555,7 +555,7 @@ Rusterm never ends a background process. Its work belongs to the user. The same 
 | `saved_tab_session` (`lib.rs`) | Read; an id that is not safe is dropped, as today | `unsafe_waiting_id_is_dropped` |
 | `attach_listed` (`lib.rs`) | Goes to the attached tab | `waiting_id_survives_a_reattach` |
 | `attach_unlisted` (`lib.rs`) | A tab with a waiting id is not free for a match by folder | `a_waiting_tab_is_not_taken_by_folder` |
-| `resume_saved_claude_tabs` (`lib.rs`) | Without a `claude_session_id`, the waiting id is asked. With both, the newer one is resumed and the other waits on. When the newer one is the one it waits for and it is not free (another tab has it, held or unknown), its own is resumed | one for each case |
+| `resume_saved_claude_tabs` (`lib.rs`) | Without a `claude_session_id`, the waiting id is asked. With both, the one that was used last is resumed and the other waits on (see below). When that one is the one it waits for and it is not free (another tab has it, held or unknown), its own is resumed | one for each case |
 | `reopen_closed_tab_now` and the list of closed tabs (`lib.rs`) | Closing a tab keeps it in the closed entry; reopening brings it back. It ends with the entry. A reopened tab leaves an id only to a tab that **shows** that conversation, not to one that waits for it too (`shows_in_a_tab`) | `waiting_id_comes_back_with_a_reopened_tab`, `a_reopened_tab_gets_its_conversation_when_another_one_only_waits` |
 | The copy of a tab at `lib.rs` (`claude_session_id: None` for a new tab) | A new or copied tab gets none | `a_copied_tab_has_no_waiting_id` |
 | `also_holding` (`resume_once.rs`) | Counts as held. A tab that shows the conversation comes before one that waits for it | `one_conversation_one_tab_with_a_waiting_one` |
@@ -576,6 +576,8 @@ Rusterm never ends a background process. Its work belongs to the user. The same 
 
 - A `claude` that needs long to end after its terminal is gone, was not started with `--resume`, has removed its session file and writes nothing for 2 s. [#175](https://github.com/chrischeng-c4/hangar/issues/175) closes this: no tab is opened while the old hangard is still stopping.
 - A conversation that was opened inside a running `claude` with `/resume` has no record in the process arguments. It is seen only through the session file of that `claude`, which names it once Claude Code has written the change.
+
+**Which of two was used last** (#376). The time of the last prompt or answer that the transcript records, from the end of the conversation on: its last part first, then the parts before it. Not the last write: Claude Code also writes when it ends, so of two that end together the order of their ends would decide. A `user` or `assistant` entry counts; not one of a subagent (`isSidechain`), not `isMeta`, not a summary of a compaction, not the result of a tool, not a command of Claude Code itself or the note of a turn that was cut off, and not a message that Claude Code made up (`<synthetic>`, an API error). The end of the file is read, at most about 5 MB and for 250 ms for each conversation, on the thread that asks the guard. Only the time is taken: nothing of the content is kept or logged. A conversation without such a time counts with the time of its last write. At the same time, or when neither is known, the tab's own one is resumed. Tests: `resume_used_tests.rs`.
 
 **When a conversation was taken up.** The waiting id X of a tab is cleared when one of these is seen in that tab:
 
