@@ -54,6 +54,17 @@ folder, with `--no-server`.
 | A turn with one subagent | the process held one presence lock all along (one run, sampled every second) |
 | Shell command of the agent | not seen among the descendants of the `agy` process. To be checked again before #106 relies on it |
 
+### Not measured for the resume (#412)
+
+Left out on 2026-12-28, with `agy` 1.6.4. The resume (part 2 of #412) is designed
+so that none of these has to be known:
+
+| Not measured | What the code does because of that |
+|---|---|
+| Which process holds the lock and the conversation file with a shared server | When it is not clear who holds a lock, nothing is resumed and the tab says so |
+| Whether the agent view makes one process hold two locks | With two locks on one process no single id can be read: the id that the tab had is kept. When it cannot be told whether a conversation is open, nothing is resumed and the tab says so |
+| How long after `--conversation <id>` the lock is held | When no lock of the id appears after the typed command, nothing is typed again and the id stays |
+
 ## Messages: the input box and the state, measured 2026-12-27
 
 `agy` 1.6.4 in a terminal without a window, 100 columns, `--no-server`, an empty
