@@ -1006,6 +1006,8 @@ impl DaemonState {
             }
         }
 
+        crate::start_hook::mark(&mut options, id);
+
         let fallback = req.fallback.then(|| options.program.clone());
         req.binding.prepare_shell(&mut options)?;
         let start_dir = fs::canonicalize(&options.cwd).unwrap_or_else(|_| options.cwd.clone());

@@ -1,25 +1,165 @@
 //! The start hook that gives an agent the text of Rusterm (`docs/start-hook.md`).
 
+use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::io;
 use std::path::Path;
 
+use serde_json::{json, Value};
+
+use crate::claude_tab::{self, PLUGIN_DIRS};
+use crate::cli::AGENT_BRIEF;
 use crate::names::var;
 use crate::terminal::SpawnOptions;
 
+/// The id of the tab, when the hook gives the text in it.
 pub(crate) const MARK: &str = var!("START_HOOK");
+/// The arguments that rush and `wt exec` add to an agent.
+pub(crate) const ARGS: &str = var!("AGENT_ARGS");
+/// The folder of the hook of the other agents, below the data folder.
 pub(crate) const FOLDER: &str = "agent-start";
+/// The script, as it is in both folders.
 pub(crate) const SCRIPT: &str = include_str!("../plugin/hooks/start");
+/// The hooks of the plugin for Claude Code.
 pub(crate) const HOOKS: &str = include_str!("../plugin/hooks/hooks.json");
+/// The value of [`MARK`] with which a tab is never marked.
+const NEVER: &str = "off";
 
-pub(crate) fn agent_args(_data: &Path) -> io::Result<String> {
-    Err(io::Error::other("not written yet"))
+/// The options of `agy` 1.6.4 with which a line still starts a session in the tab.
+const AGY_FLAGS: [&str; 7] = [
+    "-c",
+    "--continue",
+    "--dangerously-skip-permissions",
+    "--new-project",
+    "--no-server",
+    "--remote-control",
+    "--sandbox",
+];
+const AGY_VALUES: [&str; 13] = [
+    "--add-dir",
+    "--agent",
+    "--conversation",
+    "-r",
+    "--resume",
+    "--effort",
+    "--log-file",
+    "--mode",
+    "--model",
+    "--project",
+    "-i",
+    "--prompt-interactive",
+    "--settings",
+];
+
+/// What the script prints for `agent`.
+pub(crate) fn output(agent: &str) -> String {
+    match agent {
+        "agy" => json!({"injectSteps": [{"systemMessage": {"systemMessage": AGENT_BRIEF}}]}),
+        _ => json!({"hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": AGENT_BRIEF,
+        }}),
+    }
+    .to_string()
 }
-pub(crate) fn mark(_options: &mut SpawnOptions, _session: u64) {}
-pub(crate) fn turned_off(_settings: &str) -> bool {
-    false
+
+/// Writes the folder of the hook below `data` and returns the value of [`ARGS`].
+///
+/// `agy` gets `agy/` as a folder of its workspace, so the agent may be able to
+/// write there. It holds nothing but the hook, which is written again at each
+/// tab that opens.
+pub(crate) fn agent_args(data: &Path) -> io::Result<String> {
+    let utf8 = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other("the data folder is not UTF-8"))
+    };
+    let folder = data.join(FOLDER);
+    let script = utf8(&folder.join("start"))?.replace('\'', r"'\''");
+    let hooks = json!({"rusterm": {"SessionStart": [
+        {"type": "command", "command": format!("sh '{script}' agy")},
+    ]}});
+    claude_tab::write_folder(
+        data,
+        FOLDER,
+        &[
+            ("start", SCRIPT.to_owned()),
+            ("agy.json", output("agy")),
+            ("codex.json", output("codex")),
+            ("agy/.agents/hooks.json", hooks.to_string()),
+        ],
+    )?;
+    let added = utf8(&folder.join("agy"))?;
+    Ok(json!({"agy": {
+        "args": ["--add-dir", added],
+        "flags": AGY_FLAGS,
+        "values": AGY_VALUES,
+        "task": false,
+    }})
+    .to_string())
 }
-pub(crate) fn args_for(_value: &str, _program: &str) -> Vec<String> {
-    Vec::new()
+
+/// Puts [`ARGS`] in a new tab, or keeps what this process inherited away.
+pub(crate) fn offer(options: &mut SpawnOptions, args: Option<String>) {
+    match args {
+        Some(args) => options.env.push((ARGS.into(), args.into())),
+        None => options.env_remove.push(ARGS.into()),
+    }
+}
+
+/// Keeps a tab from being marked, when a settings file of Claude Code that it
+/// uses turns the hook off.
+pub(crate) fn respect(options: &mut SpawnOptions, settings: &[&Path]) {
+    let off = settings
+        .iter()
+        .any(|file| fs::read_to_string(file).is_ok_and(|text| turned_off(&text)));
+    if off {
+        options.env.push((MARK.into(), NEVER.into()));
+    }
+}
+
+/// Tells a new tab whether the hook gives the text in it. rush then gets an
+/// empty text: a missing one would make it add its own.
+pub(crate) fn mark(options: &mut SpawnOptions, session: u64) {
+    let last = |name: &str| {
+        let mut all = options.env.iter().rev();
+        all.find(|(k, _)| k == name).map(|(_, v)| v.as_os_str())
+    };
+    let hook = last(MARK) != Some(OsStr::new(NEVER))
+        && last(var!("AGENT_CONTEXT")) != Some(OsStr::new("0"))
+        && last(PLUGIN_DIRS)
+            .is_some_and(|dirs| std::env::split_paths(dirs).any(|dir| claude_tab::hook_in(&dir)));
+    let brief = var!("AGENT_BRIEF");
+    let taken = |name: &OsString| name == MARK || (hook && name == brief);
+    options.env.retain(|(name, _)| !taken(name));
+    options.env_remove.retain(|name| !taken(name));
+    if hook {
+        let id = session.to_string();
+        options.env.push((MARK.into(), id.into()));
+        options.env.push((brief.into(), OsString::new()));
+    } else {
+        options.env_remove.push(MARK.into());
+    }
+}
+
+/// Whether these settings of Claude Code keep the hook from running.
+pub(crate) fn turned_off(settings: &str) -> bool {
+    let Ok(settings) = serde_json::from_str::<Value>(settings) else {
+        return false;
+    };
+    settings["disableAllHooks"] == true
+        || settings["allowManagedHooksOnly"] == true
+        || settings["env"].get(PLUGIN_DIRS).is_some()
+}
+
+/// The arguments for `program` in the value of [`ARGS`].
+pub(crate) fn args_for(value: &str, program: &str) -> Vec<String> {
+    let all: Value = serde_json::from_str(value).unwrap_or_default();
+    let args = all[program]["args"].as_array().into_iter().flatten();
+    args.map(|arg| arg.as_str().filter(|arg| !arg.contains('\0')))
+        .map(|arg| arg.map(str::to_owned))
+        .collect::<Option<_>>()
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

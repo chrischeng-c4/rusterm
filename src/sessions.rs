@@ -430,6 +430,15 @@ impl ClaudeSetup {
         tab_id: &str,
         binding: &crate::profiles::Binding,
     ) {
+        // What an agent wrote into the folder of a hook does not stay.
+        let args = self.on.then(|| {
+            if let Err(err) = claude_tab::write_plugin(&self.data) {
+                eprintln!("{CLI}: cannot write the plugin for Claude Code: {err}");
+            }
+            crate::start_hook::agent_args(&self.data)
+                .inspect_err(|err| eprintln!("{CLI}: cannot write the start hook: {err}"))
+        });
+        crate::start_hook::offer(options, args.and_then(Result::ok));
         // Not one that could not be written.
         let plugin = claude_tab::plugin_in(&self.data);
         claude_tab::apply(options, plugin.as_deref(), self.on, |name| {
@@ -440,6 +449,8 @@ impl ClaudeSetup {
             // nothing would replace it.
             crate::context_usage::remove_record_before(&folders.data, tab_id, self.since);
             let user = binding.config(&folders.home).join("settings.json");
+            let managed = Path::new("/Library/Application Support/ClaudeCode/managed-settings.json");
+            crate::start_hook::respect(options, &[&user, managed]);
             let exe = std::env::current_exe().ok()?;
             crate::context_usage::launch_settings(&exe, Some(&user))
         });
@@ -1347,6 +1358,7 @@ impl Sessions {
                 }
             }
         }
+        crate::start_hook::mark(&mut launch.options, id);
         binding.prepare_shell(&mut launch.options)?;
         let fallback = launch.fallback.then(|| launch.options.program.clone());
         let live = self.start_local(id, launch.options, visible)?;

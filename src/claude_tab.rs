@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::names::{app, cli, var, CLI, CLI_PREVIEW};
+use crate::start_hook;
 use crate::terminal::SpawnOptions;
 
 /// The words of the card in App settings, as the owner approved them.
@@ -29,29 +30,60 @@ pub(crate) const PLUGIN_DIRS: &str = "CLAUDE_CODE_PLUGIN_DIRS";
 const FOLDER: &str = "claude-plugin";
 
 /// The files of the plugin, as this build carries them.
-const FILES: [(&str, &str); 2] = [
-    (
-        ".claude-plugin/plugin.json",
-        include_str!("../plugin/.claude-plugin/plugin.json"),
-    ),
-    (
-        "skills/new-wt/SKILL.md",
-        include_str!("../plugin/skills/new-wt/SKILL.md"),
-    ),
-];
+fn plugin_files() -> [(&'static str, String); 5] {
+    [
+        (
+            ".claude-plugin/plugin.json",
+            include_str!("../plugin/.claude-plugin/plugin.json").to_owned(),
+        ),
+        ("hooks/claude.json", start_hook::output("claude")),
+        ("hooks/hooks.json", start_hook::HOOKS.to_owned()),
+        ("hooks/start", start_hook::SCRIPT.to_owned()),
+        (
+            "skills/new-wt/SKILL.md",
+            include_str!("../plugin/skills/new-wt/SKILL.md").to_owned(),
+        ),
+    ]
+}
+
+/// A file that is there itself, not through a link.
+fn holds(file: &Path, text: &str) -> bool {
+    fs::symlink_metadata(file).is_ok_and(|meta| meta.is_file())
+        && fs::read(file).is_ok_and(|old| old == text.as_bytes())
+}
+
+/// Whether `dir` is a plugin folder of Rusterm whose hook gives the start text.
+/// The text itself may be of another build.
+pub(crate) fn hook_in(dir: &Path) -> bool {
+    let hooks = dir.join("hooks");
+    is_ours(dir)
+        && fs::symlink_metadata(&hooks).is_ok_and(|meta| meta.is_dir())
+        && holds(&hooks.join("hooks.json"), start_hook::HOOKS)
+        && holds(&hooks.join("start"), start_hook::SCRIPT)
+        && hooks.join("claude.json").is_file()
+}
 
 /// The plugin folder below `data`, when it is there.
 pub(crate) fn plugin_in(data: &Path) -> Option<PathBuf> {
     let folder = data.join(FOLDER);
-    let manifest = folder.join(FILES[0].0);
+    let manifest = folder.join(".claude-plugin/plugin.json");
     (!folder.is_symlink() && manifest.is_file()).then_some(folder)
 }
 
-/// Writes the plugin of this build below `data` and returns its folder. The
-/// folder is replaced in one step, so a session that loaded it always finds a
-/// whole plugin.
+/// Writes the plugin of this build below `data` and returns its folder.
 pub(crate) fn write_plugin(data: &Path) -> io::Result<PathBuf> {
-    let folder = data.join(FOLDER);
+    write_folder(data, FOLDER, &plugin_files())
+}
+
+/// Writes these files as the folder `name` below `data`. The folder is replaced
+/// in one step, so a session that loaded it always finds a whole one. Nothing is
+/// written through a link.
+pub(crate) fn write_folder(
+    data: &Path,
+    name: &str,
+    files: &[(&str, String)],
+) -> io::Result<PathBuf> {
+    let folder = data.join(name);
     let there = match fs::symlink_metadata(&folder) {
         Ok(meta) if !meta.is_dir() => {
             return Err(io::Error::other(format!(
@@ -63,25 +95,27 @@ pub(crate) fn write_plugin(data: &Path) -> io::Result<PathBuf> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => false,
         Err(err) => return Err(err),
     };
-    if FILES
-        .iter()
-        .all(|(name, text)| fs::read(folder.join(name)).is_ok_and(|old| old == text.as_bytes()))
-    {
-        return Ok(folder);
-    }
     if there {
-        if let Some(other) = foreign(&folder, &folder) {
+        if let Some(other) = foreign(&folder, &folder, files) {
             return Err(io::Error::other(format!(
-                "{} holds {}, which is not of {CLI}. It is left as it is, and the plugin is not updated. Move it away to update the plugin.",
+                "{} holds {}, which is not of {CLI}. It is left as it is, and is not updated. Move it away to update it.",
                 folder.display(),
                 other.strip_prefix(&folder).unwrap_or(&other).display()
             )));
         }
     }
+    let written = || {
+        files
+            .iter()
+            .all(|(file, text)| holds(&folder.join(file), text))
+    };
+    if written() {
+        return Ok(folder);
+    }
     fs::create_dir_all(data)?;
-    let fresh = data.join(format!(".{FOLDER}-{}", crate::tab_id::new()));
-    let made = FILES.iter().try_for_each(|(name, text)| {
-        let file = fresh.join(name);
+    let fresh = data.join(format!(".{name}-{}", crate::tab_id::new()));
+    let made = files.iter().try_for_each(|(file, text)| {
+        let file = fresh.join(file);
         fs::create_dir_all(file.parent().unwrap_or(&fresh))?;
         fs::write(file, text)
     });
@@ -92,18 +126,22 @@ pub(crate) fn write_plugin(data: &Path) -> io::Result<PathBuf> {
             fs::rename(&fresh, &folder)
         }
     });
-    // Holds the old plugin now, or a new one that was not placed.
-    remove_ours(&fresh);
-    placed.map(|()| folder)
+    // Holds the old folder now, or a new one that was not placed.
+    remove_ours(&fresh, files);
+    // Another tab that opened at the same time may have written it.
+    match placed {
+        Err(err) if !written() => Err(err),
+        _ => Ok(folder),
+    }
 }
 
 /// The first thing below `dir` that Rusterm did not write.
-fn foreign(root: &Path, dir: &Path) -> Option<PathBuf> {
+fn foreign(root: &Path, dir: &Path, files: &[(&str, String)]) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
         let name = path.strip_prefix(root).ok()?;
-        let ours_below = FILES
+        let ours_below = files
             .iter()
             .any(|(file, _)| Path::new(file).starts_with(name));
         let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
@@ -111,10 +149,10 @@ fn foreign(root: &Path, dir: &Path) -> Option<PathBuf> {
             return Some(path);
         }
         if is_dir {
-            if let Some(other) = foreign(root, &path) {
+            if let Some(other) = foreign(root, &path, files) {
                 return Some(other);
             }
-        } else if !FILES.iter().any(|(file, _)| Path::new(file) == name) {
+        } else if !files.iter().any(|(file, _)| Path::new(file) == name) {
             return Some(path);
         }
     }
@@ -132,8 +170,8 @@ fn swap(one: &Path, other: &Path) -> io::Result<()> {
 }
 
 /// Removes the files that Rusterm writes, and the folders that are then empty.
-fn remove_ours(folder: &Path) {
-    for (name, _) in FILES {
+fn remove_ours(folder: &Path, files: &[(&str, String)]) {
+    for (name, _) in files {
         let file = folder.join(name);
         let _ = fs::remove_file(&file);
         for dir in file.ancestors().skip(1) {
