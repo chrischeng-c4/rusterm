@@ -11,6 +11,14 @@ use crate::daemon::DaemonState;
 /// The send buffer that macOS gives a Unix socket by itself.
 const SMALL: usize = 8 * 1024;
 
+/// The question for a screen without the name of a form: today's form.
+fn before_runs(id: SessionId) -> DaemonRequest {
+    DaemonRequest::Snapshot {
+        id,
+        forms: Vec::new(),
+    }
+}
+
 /// A `rustermd` in this process, with its files in a folder of its own.
 struct Real {
     folder: PathBuf,
@@ -65,7 +73,7 @@ impl Real {
     /// A connection that has asked for a screen and has read nothing.
     fn asked(&self, id: SessionId) -> RpcConn {
         let mut conn = RpcConn::connect(&self.socket).unwrap();
-        ask(&mut conn, &DaemonRequest::Snapshot { id });
+        ask(&mut conn, &before_runs(id));
         conn
     }
 }
@@ -154,7 +162,7 @@ fn a_screen_is_sent_whole_before_anything_of_it_is_read() {
         assert!(read_in_pieces(&mut conn.reader).1 == answer.as_bytes());
 
         // A connection that is used again sends the next one whole too.
-        ask(&mut conn, &DaemonRequest::Snapshot { id });
+        ask(&mut conn, &before_runs(id));
         let again = put(conn.reader.get_ref(), answer.len());
         assert_eq!(again, answer.len(), "{name}, second answer");
     }
@@ -291,10 +299,10 @@ fn a_subscriber_that_does_not_read_is_still_dropped() {
 
 /// Where the time of a reader of the window goes, for each screen: the question
 /// for the state, the wait for the first byte of the screen (`rustermd` makes it
-/// and begins to write it), the way through the socket, reading the JSON, and comparing it
-/// with the last screen. "Changed" types a letter first, so that `rustermd` has
-/// to make the screen anew. To compare two versions, run their test programs in
-/// turns; the load is printed beside the numbers.
+/// and begins to write it), the way through the socket, reading the answer, and
+/// comparing it with the last screen. "Changed" types a letter before each
+/// question, so that `rustermd` has to make the screen anew. Today's form and
+/// runs (#335) take turns; the load is printed beside the numbers.
 ///
 /// cargo test --release --lib measure_the_way -- --ignored --nocapture
 #[test]
@@ -308,63 +316,72 @@ fn measure_the_way_of_a_screen() {
     ] {
         let id = real.tab(&made_up);
         let mut conn = RpcConn::connect(&real.socket).unwrap();
+        let mut typed = 0;
         for changed in [false, true] {
             let load_before = load();
             let mut last = real.client.snapshot(id).unwrap();
-            let mut times: [Times; 6] = Default::default();
-            let mut pieces = Vec::new();
-            let mut equal = 0;
+            let mut times: [[Times; 6]; 2] = Default::default();
+            let mut sizes = [0; 2];
             for round in 0..ROUNDS {
-                if changed {
-                    // A new line before the terminal takes no more letters.
-                    let key: &[u8] = if round % 100 == 99 { b"\r" } else { b"x" };
-                    real.client.write_user(id, key).unwrap();
-                }
-                // The letter is shown, and both threads sleep, as between two keys.
-                thread::sleep(Duration::from_millis(5));
+                // Neither of the two always goes first.
+                for form in [round % 2, 1 - round % 2] {
+                    if changed {
+                        // A new line before the terminal takes no more letters.
+                        typed += 1;
+                        let key: &[u8] = if typed % 100 == 0 { b"\r" } else { b"x" };
+                        real.client.write_user(id, key).unwrap();
+                    }
+                    // The letter is shown, and both threads sleep, as between
+                    // two keys.
+                    thread::sleep(Duration::from_millis(5));
+                    let question = match form {
+                        0 => before_runs(id),
+                        _ => DaemonRequest::screen_of(id),
+                    };
 
-                let start = Instant::now();
-                conn.call(&DaemonRequest::ProgramStatus { id }).unwrap();
-                let state = Instant::now();
-                ask(&mut conn, &DaemonRequest::Snapshot { id });
-                conn.reader.fill_buf().unwrap();
-                let first = Instant::now();
-                let (reads, line) = read_in_pieces(&mut conn.reader);
-                let through = Instant::now();
-                let screen = straight(std::str::from_utf8(&line).unwrap().trim());
-                let read = Instant::now();
-                equal += usize::from(black_box(screen == last));
-                let compared = Instant::now();
+                    let start = Instant::now();
+                    conn.call(&DaemonRequest::ProgramStatus { id }).unwrap();
+                    let state = Instant::now();
+                    ask(&mut conn, &question);
+                    conn.reader.fill_buf().unwrap();
+                    let first = Instant::now();
+                    let (_, line) = read_in_pieces(&mut conn.reader);
+                    let through = Instant::now();
+                    let screen = straight(std::str::from_utf8(&line).unwrap().trim());
+                    let read = Instant::now();
+                    black_box(screen == last);
+                    let compared = Instant::now();
 
-                pieces.push(reads);
-                last = screen;
-                for (times, (from, to)) in times.iter_mut().zip([
-                    (start, state),
-                    (state, first),
-                    (first, through),
-                    (through, read),
-                    (read, compared),
-                    (start, compared),
-                ]) {
-                    times.0.push(to - from);
+                    sizes[form] = line.len();
+                    last = screen;
+                    for (times, (from, to)) in times[form].iter_mut().zip([
+                        (start, state),
+                        (state, first),
+                        (first, through),
+                        (through, read),
+                        (read, compared),
+                        (start, compared),
+                    ]) {
+                        times.0.push(to - from);
+                    }
                 }
             }
-            pieces.sort_unstable();
             println!(
-                "{name}, {}: {equal} of {ROUNDS} equal, {} bytes, {} reads (median), load {load_before:.0} to {:.0}",
+                "{name}, {}: load {load_before:.0} to {:.0}",
                 if changed { "changed" } else { "the same" },
-                screen_line(last).len(),
-                pieces[ROUNDS / 2],
                 load()
             );
-            let names = ["state", "first byte", "socket", "JSON", "compare", "all"];
-            for (name, times) in names.iter().zip(&times) {
-                println!(
-                    "  {name:>10}: {:7.2} ms, 90 %: {:7.2}, 99 %: {:7.2}",
-                    times.at(50),
-                    times.at(90),
-                    times.at(99)
-                );
+            let names = ["state", "first byte", "socket", "read", "compare", "all"];
+            for ((form, times), size) in ["today", "runs"].iter().zip(&times).zip(sizes) {
+                println!("  {form}, {size} bytes");
+                for (name, times) in names.iter().zip(times) {
+                    println!(
+                        "    {name:>10}: {:7.2} ms, 90 %: {:7.2}, 99 %: {:7.2}",
+                        times.at(50),
+                        times.at(90),
+                        times.at(99)
+                    );
+                }
             }
         }
         real.client.close_session(id).unwrap();

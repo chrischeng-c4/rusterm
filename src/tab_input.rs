@@ -329,6 +329,8 @@ struct Course {
     left: usize,
     /// A write needs a new look before it is repeated, so it is not.
     once: bool,
+    /// The shell of the tab, as the last look heard it.
+    shell: Option<u32>,
 }
 
 impl Shared {
@@ -553,7 +555,7 @@ impl Shared {
         let odd = || io::Error::from(io::ErrorKind::InvalidData);
         let id = self.id;
         let DaemonResponse::Snapshot { snapshot } =
-            self.answer(&DaemonRequest::Snapshot { id }, course)?
+            self.answer(&DaemonRequest::screen_of(id), course)?
         else {
             return Err(odd());
         };
@@ -563,6 +565,7 @@ impl Shared {
             return Err(odd());
         };
         course.counted = Some(state.user_input_seq);
+        course.shell = state.pid;
         Ok(Now {
             screen: Arc::new(snapshot),
             exit: state.exit,
@@ -750,6 +753,12 @@ impl Tab for InTurn<'_> {
         let id = self.shared.id;
         let _ = self.shared.ask_again(&DaemonRequest::ScrollToBottom { id });
     }
+
+    fn agy_in_front(&mut self) -> bool {
+        // Asked for by the look before: no request of its own, and one that
+        // fails or is given up ends the message there.
+        crate::deliver::agy::in_front(self.course.shell)
+    }
 }
 
 #[cfg(test)]
@@ -845,6 +854,85 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// A `rustermd` that notes each question for a screen.
+    fn noting(real: &std::path::Path, path: &std::path::Path) -> Arc<Mutex<Vec<String>>> {
+        let listener = UnixListener::bind(path).unwrap();
+        let real = real.to_owned();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let noted = Arc::clone(&asked);
+        thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let Ok(server) = UnixStream::connect(&real) else {
+                    return;
+                };
+                let noted = Arc::clone(&noted);
+                thread::spawn(move || {
+                    let mut requests = BufReader::new(client.try_clone().unwrap());
+                    let mut answers = BufReader::new(server.try_clone().unwrap());
+                    let (mut client, mut server) = (client, server);
+                    let (mut request, mut answer) = (String::new(), String::new());
+                    while requests.read_line(&mut request).is_ok_and(|n| n > 0) {
+                        if request.contains(r#""op":"snapshot""#) {
+                            lock(&noted).push(request.trim().to_owned());
+                        }
+                        server.write_all(request.as_bytes()).unwrap();
+                        if answers.read_line(&mut answer).unwrap() == 0
+                            || client.write_all(answer.as_bytes()).is_err()
+                        {
+                            return;
+                        }
+                        request.clear();
+                        answer.clear();
+                    }
+                });
+            }
+        });
+        asked
+    }
+
+    #[test]
+    fn the_queue_of_a_tab_asks_for_the_screen_in_runs() {
+        let socket = |end: &str| {
+            std::path::PathBuf::from(format!("/tmp/rt-in-{}-runs{end}.sock", std::process::id()))
+        };
+        let (real, path) = (socket("-real"), socket(""));
+        let server = DaemonServer::start(&real).unwrap();
+        let asked = noting(&real, &path);
+        let client = Arc::new(DaemonClient::connect(&path).unwrap());
+        let request = SpawnSessionRequest::from_options(
+            "w".into(),
+            SpawnOptions::new("/bin/cat", "/"),
+            false,
+        );
+        let id = client.spawn_session(request).unwrap().id;
+        let queue = Queue::new(&client, id, Arc::<Told>::default() as Arc<dyn Heard>);
+        let (reply, _answer) = sync_channel(1);
+        let message = Message {
+            text: "hi".to_owned(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now(),
+            whom: Default::default(),
+            met: Default::default(),
+        };
+        queue.put(Change::Message { message, reply }).unwrap();
+        let deadline = end();
+        let first = loop {
+            if let Some(line) = lock(&asked).first() {
+                break line.clone();
+            }
+            assert!(Instant::now() < deadline, "no screen is asked for");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            first,
+            format!(r#"{{"op":"snapshot","id":{id},"forms":["runs"]}}"#)
+        );
+        queue.close();
+        server.shutdown();
+        let _ = std::fs::remove_file(&path);
     }
 
     /// The answer to a message for a shell whose tab is closed while the write

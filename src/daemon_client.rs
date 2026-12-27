@@ -1017,7 +1017,7 @@ impl DaemonClient {
     }
 
     pub fn snapshot(&self, id: SessionId) -> io::Result<Snapshot> {
-        match self.request(DaemonRequest::Snapshot { id })? {
+        match self.request(DaemonRequest::screen_of(id))? {
             DaemonResponse::Snapshot { snapshot } => Ok(snapshot),
             DaemonResponse::Error { message } => Err(io::Error::other(message)),
             other => Err(io::Error::new(

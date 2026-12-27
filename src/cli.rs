@@ -130,6 +130,10 @@ pub enum Command {
         json: bool,
     },
     Restart,
+    /// Whether the caller runs in a tab.
+    Inside {
+        json: bool,
+    },
     Mcp,
     /// A new worktree, tab and agent (`docs/new-work.md`).
     NewWork {
@@ -226,6 +230,7 @@ fn execute_parsed<W: Write, E: Write>(
             0
         }
         Ok(Command::Restart) => restart_from_cli(socket, stdout, stderr),
+        Ok(Command::Inside { json }) => say_inside(json, stdout),
         Ok(Command::Tty(argv)) => match crate::tty::run(socket, argv) {
             Ok((status, code)) => {
                 let _ = writeln!(stdout, "{CLI} tty {status} (exit {code})");
@@ -261,6 +266,29 @@ fn execute_parsed<W: Write, E: Write>(
             2
         }
     }
+}
+
+/// The number of the tab, when these two variables of a tab are both there.
+/// The app is not asked, so a program that outlives its tab keeps the answer.
+fn tab_of(session: Option<&str>, socket: Option<&str>) -> Option<u64> {
+    socket.filter(|path| !path.is_empty())?;
+    session?.parse().ok()
+}
+
+fn say_inside<W: Write>(json: bool, stdout: &mut W) -> i32 {
+    use crate::names::var;
+    let read = |name| std::env::var(name).ok();
+    let tab = tab_of(
+        read(var!("SESSION_ID")).as_deref(),
+        read(var!("SOCKET")).as_deref(),
+    );
+    let _ = match tab {
+        Some(id) if json => writeln!(stdout, "{}", json!({"inside": true, "session_id": id})),
+        None if json => writeln!(stdout, "{}", json!({"inside": false})),
+        Some(id) => writeln!(stdout, "in {APP}: tab #{id}"),
+        None => writeln!(stdout, "not in {APP}"),
+    };
+    i32::from(tab.is_none())
 }
 
 fn new_work<W: Write, E: Write>(
@@ -554,6 +582,11 @@ pub fn parse_command(
                 Ok(Command::Help(HelpTopic::Restart))
             }
             _ => Err(help_text(HelpTopic::Restart).trim_end().to_owned()),
+        }),
+        "inside" => Some(match rest {
+            [] => Ok(Command::Inside { json: false }),
+            [json] if json == "--json" => Ok(Command::Inside { json: true }),
+            _ => Err(format!("Usage: {CLI} inside [--json]")),
         }),
         "move-in" => Some(match rest {
             [] => Ok(Command::MoveIn { yes: false }),
@@ -2966,6 +2999,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " ", crate::new_work::group!(), " ", crate::new_work::verb!(), " <name>            New worktree, tab and agent (help ", crate::new_work::group!(), ")\n"),
             concat!("  ", crate::names::cli!(), " tty -- <program> [args]  Wait for an interactive command in a temporary tab\n"),
             concat!("  ", crate::names::cli!(), " restart                  Restart the window; the tabs keep running\n"),
+            concat!("  ", crate::names::cli!(), " inside [--json]          Ends with 0 in a tab, else with 1\n"),
             concat!("  ", crate::names::cli!(), " mcp                      Run MCP JSON-RPC 2.0 server over stdio\n"),
             concat!("  ", crate::names::cli!(), " help agent               Coordinate workspaces, tabs, and agents\n"),
             concat!("  ", crate::names::cli!(), " help [ws|tab|mcp]        Show help\n\n"),
