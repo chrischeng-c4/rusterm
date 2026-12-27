@@ -894,6 +894,7 @@ fn stand_in_codex() {
                 show(&format!("GOT<{}>", bytes[..n].escape_ascii()));
             }
             let _ = child.kill();
+            let _ = child.wait();
             return;
         }
         "child" => return std::thread::sleep(Duration::from_secs(120)),

@@ -291,10 +291,12 @@ impl Why {
                 "a menu is open at the input box, so Enter was not pressed; \
                  the message can still be in the input box"
             }
-            Self::UnknownJob => {
-                "this rustermd cannot tell whether the report belongs to the running codex, \
+            Self::UnknownJob => concat!(
+                "this ",
+                crate::names::daemon!(),
+                " cannot tell whether the report belongs to the running codex, \
                  so nothing was typed; type anything in the tab once"
-            }
+            ),
             Self::CommandLines => {
                 "a message that starts with / is a command of codex, and its other lines \
                  would be lost, so nothing was typed"
