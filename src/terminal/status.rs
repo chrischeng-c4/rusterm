@@ -1037,6 +1037,14 @@ mod tests {
         assert_eq!(shown(&all), None);
     }
 
+    /// The shell has not taken the terminal back yet.
+    #[test]
+    fn a_job_that_ended_with_the_terminal_loses_its_report() {
+        let mut all = job_reports("state=working:app=a", &[runs(7, 100)]);
+        job_in_front(&mut all, 7, &[]);
+        assert_eq!(shown(&all), None);
+    }
+
     /// Whoever sent it: a report of no job in front is newer than what is
     /// kept, and a job that was seen to go on in the background has said what
     /// it had to say since.
