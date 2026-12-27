@@ -678,6 +678,7 @@ fn parse_help(args: &[String]) -> Result<Command, String> {
     match args.first().map(String::as_str) {
         None => Ok(Command::Help(HelpTopic::Main)),
         Some("agent") if args.len() == 1 => Ok(Command::Help(HelpTopic::Agent)),
+        Some("ask") if args.len() == 1 => Ok(Command::Help(HelpTopic::Ask)),
         Some("pipeline") if args.len() == 1 => Ok(Command::Help(HelpTopic::Pipeline)),
         Some("tty") if args.len() == 1 => Ok(Command::Help(HelpTopic::Tty)),
         Some("ws" | "workspace") if args.len() == 1 => Ok(Command::Help(HelpTopic::Workspace)),
@@ -3037,6 +3038,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " tab <subcommand>         Manage terminal tabs\n"),
             concat!("  ", crate::names::cli!(), " ", crate::new_work::group!(), " ", crate::new_work::verb!(), " <name>            New worktree, tab and agent (help ", crate::new_work::group!(), ")\n"),
             concat!("  ", crate::names::cli!(), " tty -- <program> [args]  Wait for an interactive command in a temporary tab\n"),
+            concat!("  ", crate::names::cli!(), " ask                      Show the user choices and wait for the answer\n"),
             concat!("  ", crate::names::cli!(), " restart                  Restart the window; the tabs keep running\n"),
             concat!("  ", crate::names::cli!(), " inside [--json]          Ends with 0 in a tab, else with 1\n"),
             concat!("  ", crate::names::cli!(), " mcp                      Run MCP JSON-RPC 2.0 server over stdio\n"),
