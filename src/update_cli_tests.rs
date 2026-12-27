@@ -56,7 +56,7 @@ fn update_and_upgrade_are_one_command_and_the_help_names_update() {
 
 #[test]
 fn an_agent_reads_what_works_in_claude_code_and_in_a_terminal() {
-    let text = why(&Stop::Agent, &setup(), &Options::default());
+    let text = why(&Stop::Agent, &setup(), &Options::default(), false);
     assert!(text.starts_with("Nothing was changed: "), "{text}");
     assert!(text.contains("do not run it yourself"), "{text}");
     assert!(text.contains("! rusterm update --yes\n"), "{text}");
@@ -65,7 +65,7 @@ fn an_agent_reads_what_works_in_claude_code_and_in_a_terminal() {
         version: Some("0.9.2".into()),
         ..Options::default()
     };
-    let text = why(&Stop::Agent, &setup(), &named);
+    let text = why(&Stop::Agent, &setup(), &named, false);
     assert!(
         text.contains("! rusterm update --yes --version 0.9.2\n"),
         "{text}"
@@ -80,7 +80,7 @@ fn nothing_new_shows_the_build_and_how_to_install_the_published_one() {
         adhoc: false,
         rush_differs: false,
     };
-    assert_eq!(say(done, &setup(), &mut out), 0);
+    assert_eq!(say(done, &setup(), false, &mut out), 0);
     let text = String::from_utf8(out).unwrap();
     assert!(
         text.contains("Rusterm 0.9.2+abcdef1 is installed"),
@@ -243,7 +243,7 @@ fn ad_hoc_and_another_rush_are_said_when_nothing_is_new() {
         adhoc: true,
         rush_differs: true,
     };
-    say(done, &setup(), &mut out);
+    say(done, &setup(), false, &mut out);
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("signed ad hoc"), "{text}");
     assert!(text.contains("~/.local/bin/rush differs"), "{text}");
@@ -254,4 +254,14 @@ fn only_the_proxy_settings_are_passed_on() {
     for name in crate::update::PASSED_ON {
         assert!(name.to_ascii_lowercase().ends_with("_proxy"), "{name}");
     }
+}
+
+#[test]
+fn after_a_cut_update_was_finished_something_was_changed() {
+    let mut out = Vec::new();
+    say(Done::Declined, &setup(), true, &mut out);
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(text, "No new version was installed.\n");
+    let text = why(&Stop::Network, &setup(), &Options::default(), true);
+    assert!(text.starts_with("No new version was installed: "), "{text}");
 }

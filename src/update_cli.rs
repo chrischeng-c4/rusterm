@@ -63,15 +63,15 @@ pub(crate) fn run<W: Write, E: Write>(options: &Options, stdout: &mut W, stderr:
     let done = update::run(&setup, options, &mut host);
     let out = host.out;
     match done {
-        Ok(done) => say(done, &setup, out),
+        Ok(done) => say(done, &setup, false, out),
         Err(stop) => {
-            let _ = writeln!(stderr, "{}", why(&stop, &setup, options));
+            let _ = writeln!(stderr, "{}", why(&stop, &setup, options, false));
             1
         }
     }
 }
 
-fn say<W: Write>(done: Done, setup: &Setup, out: &mut W) -> i32 {
+fn say<W: Write>(done: Done, setup: &Setup, _resumed: bool, out: &mut W) -> i32 {
     let _ = match &done {
         Done::Nothing {
             installed,
@@ -219,7 +219,7 @@ fn report_lines<W: Write>(report: &Report, out: &mut W) -> std::io::Result<()> {
     Ok(())
 }
 
-fn why(stop: &Stop, setup: &Setup, options: &Options) -> String {
+fn why(stop: &Stop, setup: &Setup, options: &Options, _resumed: bool) -> String {
     let nothing = "Nothing was changed: ";
     let text = match stop {
         Stop::NoRelease => {

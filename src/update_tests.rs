@@ -1288,3 +1288,33 @@ fn an_update_that_another_run_made_meanwhile_is_not_made_again() {
     let done = world.run(Options::default(), &mut person);
     assert!(matches!(done, Ok(Done::Nothing { .. })), "{done:?}");
 }
+
+#[test]
+fn a_rush_that_cannot_be_replaced_does_not_stop_the_finishing() {
+    let world = World::new();
+    kill(&world, Step::Kept);
+    let sha = world.home().join(".local/bin/rush.sha");
+    let before = world.log().len();
+    chflags("uchg", &sha);
+    let done = world.update();
+    chflags("nouchg", &sha);
+    let report = updated(done);
+    assert_ne!(report.rush, Rushed::Updated);
+    let warning = report.warning.expect("a warning");
+    assert!(warning.contains(".local/bin/rush"), "{warning}");
+    assert!(world.log()[before..].contains("lsregister -f"));
+    assert!(matches!(world.update(), Ok(Done::Nothing { .. })));
+}
+
+#[test]
+fn a_rebuild_of_the_same_version_is_not_the_cut_update() {
+    let world = World::new();
+    kill(&world, Step::Swapped);
+    let plist = world.setup.app.join("Contents/Info.plist");
+    let text = fs::read_to_string(&plist).unwrap();
+    write(&plist, &text.replace("+abcdef1", "+fffffff"));
+    let mut person = Person::default();
+    let done = world.run(Options::default(), &mut person);
+    assert!(matches!(done, Ok(Done::Nothing { .. })), "{done:?}");
+    assert!(!world.data().join("update.pending").exists());
+}
