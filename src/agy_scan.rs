@@ -7,6 +7,7 @@ use std::mem::{size_of, size_of_val};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::other_agent::is_agy_id;
 
@@ -65,6 +66,17 @@ impl Seen {
     /// Looks at the terminal of `shell`. What cannot be told changes nothing.
     /// Returns whether [`Self::look`] changed.
     pub(crate) fn see(&mut self, shell: u32, system: &dyn Processes, data: &Path) -> bool {
+        self.see_at(Instant::now(), shell, system, data)
+    }
+
+    /// As [`Self::see`], at the time `now`.
+    pub(crate) fn see_at(
+        &mut self,
+        _now: Instant,
+        shell: u32,
+        system: &dyn Processes,
+        data: &Path,
+    ) -> bool {
         let Some(next) = self.next(shell, system, data) else {
             return false;
         };

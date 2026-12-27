@@ -111,6 +111,7 @@ fn an_agy_that_ended_is_forgotten_and_nothing_else_is() {
     later.other_agent = Some(AgentSession {
         kind: "later".to_owned(),
         session_id: "abc-1".to_owned(),
+        waits: false,
     });
     assert!(seen(later, None, &Look::Gone).is_some());
 }
@@ -151,5 +152,41 @@ fn the_id_stays_with_a_tab_that_attaches_again_and_one_that_is_reopened() {
         let ws = &h.workspaces[0];
         ws.sessions[ws.selected].other_agent.clone()
     });
-    assert_eq!(back, Some(AgentSession::agy(A)));
+    let waits = AgentSession {
+        waits: true,
+        ..AgentSession::agy(A)
+    };
+    assert_eq!(back, Some(waits));
+}
+
+#[test]
+fn a_new_shell_does_not_end_the_conversation_that_the_tab_came_back_with() {
+    let mut tab = holding();
+    let mut started = Session::new("/x", None, Program::Shell, Status::Idle);
+    started.live = Some(8);
+    super::apply_started_session(&mut tab, started);
+    tab.see_agent(None, None, &Look::Gone);
+    assert_eq!(
+        tab.other_agent.as_ref().map(|a| a.session_id.as_str()),
+        Some(A)
+    );
+    // An `agy` was seen there, so its end counts again.
+    let read = Look::Conversation(A.to_owned());
+    tab.see_agent(None, Some(&report("antigravity")), &read);
+    tab.see_agent(None, None, &Look::Gone);
+    assert_eq!(tab.other_agent, None);
+}
+
+#[test]
+fn a_tab_of_an_old_daemon_taken_by_its_folder_keeps_the_id() {
+    use crate::resume_guard::tests::{kept, listed, open, rusterm, Home};
+    let _home = Home::new();
+    let file = kept(&format!(
+        r#"{{"folder":"/","other_agent":{{"kind":"agy","session_id":"{A}"}}}}"#
+    ));
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), None);
+    let shown = Rusterm::reattach_from_daemon(&listed(None), &sessions, Some(&file));
+    let tabs = &shown.workspaces[0].sessions;
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].other_agent, Some(AgentSession::agy(A)));
 }

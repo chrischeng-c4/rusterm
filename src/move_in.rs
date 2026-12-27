@@ -3711,6 +3711,26 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_keeps_the_conversation_of_another_agent() {
+        let tab = |id: Option<&str>| -> SavedTab {
+            let agent = id.map(|id| format!(r#"{{"kind":"agy","session_id":"{id}"}}"#));
+            let agent = agent.unwrap_or_else(|| "null".to_owned());
+            serde_json::from_str(&format!(r#"{{"folder":null,"other_agent":{agent}}}"#)).unwrap()
+        };
+        let id = |tab: &SavedTab| tab.other_agent.as_ref().map(|a| a.session_id.clone());
+        for (ours, theirs, newer, kept) in [
+            (None, Some("b"), false, "b"),
+            (Some("a"), Some("b"), false, "a"),
+            (Some("a"), Some("b"), true, "b"),
+            (Some("a"), None, true, "a"),
+        ] {
+            let mut mine = tab(ours);
+            merge_tab(&mut mine, &tab(theirs), newer);
+            assert_eq!(id(&mine).as_deref(), Some(kept), "{ours:?} {theirs:?}");
+        }
+    }
+
+    #[test]
     fn a_merge_takes_the_effort_of_the_newer_tab() {
         let tab = |efforts: &str| -> SavedTab {
             let text =

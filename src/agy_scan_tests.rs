@@ -118,8 +118,46 @@ fn only_a_lock_with_a_well_formed_id_below_the_data_folder_counts() {
 #[test]
 fn without_an_agy_on_the_terminal_the_conversation_has_ended() {
     let mut seen = Seen::default();
-    see(&mut seen, &Fake::agy(&[lock(A)]));
-    assert_eq!(see(&mut seen, &Fake::with(SHELL, Vec::new())), Look::Gone);
+    let none = Fake::with(SHELL, Vec::new());
+    let start = Instant::now();
+    let mut at = |secs, system: &Fake| {
+        let now = start + Duration::from_secs(secs);
+        seen.see_at(now, SHELL, system, Path::new(DATA));
+        seen.look.clone()
+    };
+    at(0, &Fake::agy(&[lock(A)]));
+    // A stop ends `agy` a moment before its shell: once is not enough.
+    assert_eq!(at(1, &none), is(A));
+    assert_eq!(at(2, &none), is(A));
+    assert_eq!(at(4, &none), Look::Gone);
+    // And an `agy` in between starts the wait again.
+    at(5, &Fake::agy(&[lock(B)]));
+    assert_eq!(at(9, &none), is(B));
+}
+
+#[test]
+fn the_window_does_not_wait_for_a_daemon_that_is_slow_to_answer() {
+    use crate::claude_scan::{ScanLoop, Shells};
+    let (asked, was_asked) = std::sync::mpsc::channel();
+    let (answer, answered) = std::sync::mpsc::channel::<()>();
+    let answered = Mutex::new(answered);
+    let shells: Shells = Arc::new(move || {
+        let _ = asked.send(());
+        let _ = answered
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+        None
+    });
+    let scan = ScanLoop::start(shells, |_| {}).unwrap();
+    let slot = Slot::default();
+    scan.scanner().watch_agy(7, Arc::clone(&slot));
+    scan.request();
+    was_asked.recv_timeout(Duration::from_secs(10)).unwrap();
+    let start = Instant::now();
+    scan.scanner().watch_agy(8, Slot::default());
+    assert!(start.elapsed() < Duration::from_secs(2));
+    drop(answer);
 }
 
 #[test]

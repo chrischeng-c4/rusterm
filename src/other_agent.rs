@@ -15,6 +15,10 @@ pub struct AgentSession {
     pub kind: String,
     #[serde(default)]
     pub session_id: String,
+    /// The tab got a new shell and no `agy` was seen in it since: that none is
+    /// there ends nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits: bool,
 }
 
 impl AgentSession {
@@ -22,6 +26,7 @@ impl AgentSession {
         Self {
             kind: AGY.to_owned(),
             session_id: id.to_owned(),
+            waits: false,
         }
     }
 
