@@ -237,6 +237,10 @@ Limits:
 - When the view is in the history and the cursor is not in it, the text is at the top left of the terminal.
 - A cursor on the second half of a wide character counts as one on the character, so the text starts one cell further left than its echo. A mark without a width at the very start gets a cell of its own here; the program puts it on the letter before the cursor. Neither is expected with a real input method.
 
+### The sign beside the cursor (#405)
+
+Rusterm turns off, for its own window only, the small sign that macOS draws beside the text cursor: the sign of the input source, and the Caps Lock sign. Since macOS 14 the window of an app asks the window server for that sign each time the input source changes, and the first key press after the change can wait 0.3 to 0.5 s for the answer. A stack sample of the window's thread (`hideCursorAccessory`, `NSWindow close`, then the window server) showed this during Zhuyin typing, while the terminal itself had nothing to do. When the window starts, `src/input_sign.rs` registers `TSMLanguageIndicatorEnabled` = `false` with `NSUserDefaults registerDefaults:`, which is the lowest-ranked place a default can have. Nothing is written to disk, and any value that the user has set for the app or for the whole Mac still wins over it. What a user still sees is the input source in the menu bar, and the input method itself is the same. To get the sign back in Rusterm, run `defaults write com.faberline.rusterm TSMLanguageIndicatorEnabled -bool true` (the preview uses `com.faberline.rusterm.preview`) and start Rusterm again; `defaults delete` with the same arguments removes the value. No test shows whether the waits are gone in daily use: that is measured by the owner over a few hours of typing, and the numbers belong on #405.
+
 ### Claude Code `! <long shell>` Smart Paste (`paste_for_app` / `unwrap_bang_command`)
 
 When pasting text (`⌘V`) or `⌘+Click`-ing a `! <cmd>` block:

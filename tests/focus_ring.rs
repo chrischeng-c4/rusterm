@@ -81,6 +81,8 @@ fn outlines(ops: &[ExtendedPaintOp]) -> Vec<Outline> {
         .iter()
         .map(|op| match op {
             ExtendedPaintOp::Legacy(op) => Some(op),
+            // Static text that wraps at words (v0.24.0). No screen of Rusterm has one: the settings, the inspector and the tabs were looked at (#410).
+            ExtendedPaintOp::WrappedText(_) => None,
             _ => None,
         })
         .collect();
@@ -197,6 +199,7 @@ fn color_at(ops: &[ExtendedPaintOp], end: usize, x: f32, y: f32) -> Color {
             ) if inside(*rect, x, y) && inside(*clip, x, y) => {
                 color = over(*fill, color, *opacity.last().unwrap());
             }
+            ExtendedPaintOp::WrappedText(_) => {}
             _ => {}
         }
     }

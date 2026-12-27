@@ -104,6 +104,8 @@ struct AppState {
     tab_env: Vec<(String, String)>,
     /// What `tab.status` names as the program.
     program: String,
+    /// What it names as the state, one answer for each call; the last stays.
+    states: Vec<&'static str>,
     /// Whether the typed line is run.
     run_line: bool,
     /// `tab.open` loses its connection before the answer.
@@ -134,6 +136,7 @@ impl App {
         let out = dir.join("out");
         fs::create_dir_all(&out).unwrap();
         script(&bin.join("claude"), STAYS);
+        script(&bin.join("agy"), STAYS);
         let home = dir.join("home");
         fs::create_dir_all(&home).unwrap();
         let thread = thread::spawn(move || {
@@ -193,7 +196,14 @@ impl App {
                         }
                         json!({ "session_id": 7, "workspace": "ws" })
                     }
-                    "tab.status" => json!({ "session_id": 7, "program": state.program }),
+                    "tab.status" => {
+                        let now = if state.states.len() > 1 {
+                            state.states.remove(0)
+                        } else {
+                            state.states.first().copied().unwrap_or("idle")
+                        };
+                        json!({ "session_id": 7, "program": state.program, "status": now })
+                    }
                     other => panic!("unexpected method {other}"),
                 };
                 let reply = json!({"id": request["id"], "ok": true, "result": result});
@@ -1215,4 +1225,265 @@ fn workspaces_of_one_name_are_told_to_the_app_by_their_number() {
     world.app.set(|s| s.workspaces = vec![first, second]);
     world.run(&request("fix")).expect("started");
     assert_eq!(world.app.opened().unwrap()["workspace"], 0);
+}
+
+/// A request for an `agy` (#413).
+fn agy(name: &str) -> Request {
+    Request {
+        agent: Some("agy".into()),
+        ..request(name)
+    }
+}
+
+#[test]
+fn agy_gets_its_model_effort_and_task_as_one_word_each() {
+    let world = World::new();
+    let mut asked = agy("fix");
+    asked.model = Some("some-model".into());
+    asked.effort = Some("xhigh".into());
+    let task = "-n \"two\" 'words'\n$HOME `x`";
+    asked.prompt = Some(task.into());
+    let made = world.run(&asked).expect("started");
+    assert_eq!(
+        world.args(),
+        [
+            // What was measured: no shared server, so the tab's own environment.
+            "--no-server".to_owned(),
+            "--model=some-model".to_owned(),
+            "--effort=xhigh".to_owned(),
+            format!("--prompt-interactive={task}"),
+        ]
+    );
+    let program = fs::read_to_string(world.dir.join("out/program")).unwrap();
+    assert!(program.ends_with("/agy"), "{program}");
+    assert_eq!(made.agent, "agy");
+}
+
+#[test]
+fn agy_without_a_task_gets_no_argument_and_no_brief_of_claude() {
+    let world = World::new();
+    world
+        .app
+        .set(|s| s.tab_env = vec![("RUSTERM_CLAUDE_SETTINGS".into(), "{}".into())]);
+    world.run(&agy("fix")).expect("started");
+    assert_eq!(world.args(), ["--no-server"]);
+}
+
+#[test]
+fn a_task_of_one_word_is_a_task_for_agy() {
+    let world = World::new();
+    let mut asked = agy("fix");
+    asked.prompt = Some("mcp".into());
+    world.run(&asked).expect("started");
+    assert_eq!(world.args(), ["--no-server", "--prompt-interactive=mcp"]);
+}
+
+#[test]
+fn an_agy_tab_has_no_session_name() {
+    let world = World::new();
+    let made = world.run(&agy("fix")).expect("started");
+    assert_eq!(made.session_name, "");
+    assert!(!made.text().contains("session"), "{}", made.text());
+    assert_eq!(made.json().get("session_name"), None);
+}
+
+#[test]
+fn what_agy_does_not_have_makes_nothing() {
+    let world = World::new();
+    let mut named = agy("fix");
+    named.session_name = Some("n".into());
+    let error = world.run(&named).unwrap_err();
+    assert!(error.contains("session name"), "{error}");
+
+    let mut effort = agy("fix");
+    effort.effort = Some("huge".into());
+    let error = world.run(&effort).unwrap_err();
+    assert!(error.contains("low, medium"), "{error}");
+    world.nothing_made();
+}
+
+#[test]
+fn both_agents_take_the_same_levels_and_not_none() {
+    let world = World::new();
+    for mut asked in [request("fix"), agy("fix")] {
+        asked.effort = Some("none".into());
+        assert!(world.run(&asked).unwrap_err().contains("effort"));
+    }
+    world.nothing_made();
+}
+
+#[test]
+fn an_agy_that_waits_at_a_question_is_said_to_wait() {
+    let world = World::new();
+    // Its first report is about the sign-in, also when it is signed in.
+    world.app.set(|s| {
+        s.program = "agy".into();
+        s.states = vec!["waiting", "idle", "waiting"];
+    });
+    let mut env = world.env();
+    env.settle = Duration::from_millis(600);
+    let made = new_work::run(&agy("fix"), &env).expect("started");
+    assert!(made.text().contains("waits for you"), "{}", made.text());
+    assert_eq!(made.json()["waits_for_user"], true);
+}
+
+#[test]
+fn an_agy_that_works_ends_the_wait_at_once() {
+    let world = World::new();
+    world.app.set(|s| {
+        s.program = "agy".into();
+        s.states = vec!["waiting", "running"];
+    });
+    let mut env = world.env();
+    env.settle = Duration::from_secs(60);
+    let began = Instant::now();
+    let made = new_work::run(&agy("fix"), &env).expect("started");
+    assert!(began.elapsed() < Duration::from_secs(15));
+    assert_eq!(made.json().get("waits_for_user"), None);
+}
+
+#[test]
+fn an_agy_that_is_not_installed_is_named() {
+    let world = World::new();
+    fs::remove_file(world.dir.join("bin/agy")).unwrap();
+    let error = new_work::run(&agy("fix"), &world.env()).unwrap_err();
+    assert!(error.contains("agy is not installed"), "{error}");
+}
+
+#[test]
+fn the_tool_and_the_command_take_agy() {
+    let args: Map<String, Value> =
+        serde_json::from_value(json!({"name": "fix", "agent": "agy"})).unwrap();
+    let taken = new_work::request_from_tool(&args).unwrap();
+    assert_eq!(taken.agent.as_deref(), Some("agy"));
+    assert_eq!(&new_work::AGENTS[..], ["claude", "agy"]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let line = words(&["rusterm", "help", "wt"]);
+    rusterm::cli::run_with_io(&line, Path::new("/nonexistent"), None, &mut out, &mut err);
+    let usage = String::from_utf8(out).unwrap();
+    assert!(usage.contains("[--agent claude|agy]"), "{usage}");
+}
+
+/// A `rusterm mcp` that runs since before #413 writes only the arguments, and
+/// the tab starts the new program.
+#[test]
+fn a_launch_folder_without_an_agent_starts_claude() {
+    let world = World::new();
+    let launch = world.dir.join("launch");
+    fs::create_dir_all(&launch).unwrap();
+    fs::write(launch.join("launch.json"), r#"["--name=ws:fix"]"#).unwrap();
+    let bin = world.dir.join("bin");
+    let status = program(&world, &["wt", "exec", launch.to_str().unwrap()])
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("OUT", world.dir.join("out"))
+        .env("RUSTERM_AGENT_CONTEXT", "0")
+        .status()
+        .expect("runs");
+    assert!(status.success(), "{status}");
+    assert_eq!(world.args(), ["--name=ws:fix"]);
+}
+
+#[test]
+fn a_launch_folder_with_an_unknown_agent_starts_nothing() {
+    let world = World::new();
+    let launch = world.dir.join("launch");
+    fs::create_dir_all(&launch).unwrap();
+    fs::write(launch.join("launch.json"), "[]").unwrap();
+    fs::write(launch.join("agent"), "other").unwrap();
+    let status = program(&world, &["wt", "exec", launch.to_str().unwrap()])
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", world.dir.join("bin").display()),
+        )
+        .status()
+        .expect("runs");
+    assert_eq!(status.code(), Some(1));
+    assert!(!world.dir.join("out/args").exists());
+    // The caller is told at once, and what was written.
+    let told = fs::read_to_string(launch.join("status")).expect("a status");
+    assert!(
+        told.starts_with("error ") && told.contains("\"other\""),
+        "{told}"
+    );
+}
+
+fn agy_app(world: &World, states: Vec<&'static str>) {
+    world.app.set(|s| {
+        s.program = "agy".into();
+        s.states = states;
+    });
+}
+
+#[test]
+fn an_agy_is_waited_for_longer_than_the_settle_time() {
+    let world = World::new();
+    // About 2.5 s of questions: past one settle time, before three.
+    let mut states = vec!["waiting"; 25];
+    states.push("running");
+    agy_app(&world, states);
+    let mut env = world.env();
+    env.settle = Duration::from_secs(2);
+    let made = new_work::run(&agy("fix"), &env).expect("started");
+    assert_eq!(made.json().get("waits_for_user"), None, "{}", made.text());
+}
+
+#[test]
+fn an_agy_that_is_done_ends_the_wait_at_once() {
+    let world = World::new();
+    agy_app(&world, vec!["waiting", "done"]);
+    let mut env = world.env();
+    env.settle = Duration::from_secs(60);
+    let began = Instant::now();
+    let made = new_work::run(&agy("fix"), &env).expect("started");
+    assert!(began.elapsed() < Duration::from_secs(15));
+    assert_eq!(made.json().get("waits_for_user"), None);
+}
+
+#[test]
+fn an_agy_that_still_waits_at_the_time_limit_is_said_to_wait() {
+    let world = World::new();
+    agy_app(&world, vec!["waiting"]);
+    let mut env = world.env();
+    env.settle = Duration::from_secs(60);
+    env.launch_limit = Duration::from_secs(3);
+    let made = new_work::run(&agy("fix"), &env).expect("started");
+    assert_eq!(made.json()["waits_for_user"], true);
+}
+
+#[test]
+fn an_agy_that_reports_a_failure_is_said_to_have_failed() {
+    let world = World::new();
+    agy_app(&world, vec!["failed"]);
+    let mut env = world.env();
+    env.settle = Duration::from_secs(60);
+    let began = Instant::now();
+    let error = new_work::run(&agy("fix"), &env).expect_err("failed");
+    assert!(began.elapsed() < Duration::from_secs(15));
+    assert!(error.contains("agy reported a failure"), "{error}");
+    let still = "It may still run in the tab; read the tab before you start the work again.";
+    assert!(error.contains(still), "{error}");
+    assert!(
+        error.contains("#7") && error.contains("branch fix"),
+        "{error}"
+    );
+    assert!(world.dir.join("repo/main-wt/fix").is_dir());
+}
+
+/// The sign-in source of a tab names a launcher for `claude`, never for `agy`.
+#[test]
+fn a_tab_with_its_own_sign_in_still_starts_agy() {
+    let world = World::new();
+    let launcher = world.dir.join("launcher");
+    script(&launcher, STAYS);
+    world.app.set(|s| {
+        s.tab_env = vec![
+            ("RUSTERM_AUTH_SOURCE".into(), "other".into()),
+            ("RUSTERM_CLAUDE".into(), launcher.display().to_string()),
+        ]
+    });
+    world.run(&agy("fix")).expect("started");
+    world.args();
+    let program = fs::read_to_string(world.dir.join("out/program")).unwrap();
+    assert!(program.ends_with("/agy"), "{program}");
 }
