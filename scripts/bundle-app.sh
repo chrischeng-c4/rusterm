@@ -20,7 +20,7 @@ set -euo pipefail
 #   bundle-app.sh --prepare-rush     Fetch and check the Rush source of rush.pair, print its folder, then exit (no build)
 #
 # Signing: Rusterm.app and rush are signed with a stable code-signing identity, so macOS keeps the
-# privacy grants (TCC) across rebuilds. The default identity is "Hangar Local Signing". Create it once
+# privacy grants (TCC) across rebuilds. The default identity is "Rusterm Local Signing". Create it once
 # with scripts/create-signing-identity.sh. If it is not in the keychain, the script signs ad hoc and
 # prints a warning. The install never creates the identity.
 #
@@ -43,7 +43,7 @@ set -euo pipefail
 #   RUSH_TARGET_DIR   Cargo target dir for rush (default: per rusterm checkout, see above)
 #   CARGO_BUILD_JOBS  Parallel rustc jobs (default: 2)
 #   CARGO_OFFLINE     Pass --offline to cargo build when 1 (default: 1)
-#   RUSTERM_SIGN_IDENTITY Code-signing identity name (default: "Hangar Local Signing")
+#   RUSTERM_SIGN_IDENTITY Code-signing identity name (default: "Rusterm Local Signing")
 
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
@@ -195,7 +195,11 @@ resolve_sign_identity() {
         return
     fi
     SIGN_IDENTITY="-"
-    echo "warning: code-signing identity \"$SIGN_IDENTITY_NAME\" is not in the keychain, so signing ad hoc: macOS asks for folder and notification permissions again after every rebuild. Create the identity once with scripts/create-signing-identity.sh (see README.md), or set RUSTERM_SIGN_IDENTITY." >&2
+    local renamed=""
+    if [[ "$SIGN_IDENTITY_NAME" == "$NAMES_SIGN_IDENTITY" && "$listing" == *"\"$NAMES_FORMER_SIGN_IDENTITY\""* ]]; then
+        renamed=" The identity has a new name: the keychain has only \"$NAMES_FORMER_SIGN_IDENTITY\". Create the new one, or set RUSTERM_SIGN_IDENTITY to the old name to keep it."
+    fi
+    echo "warning: code-signing identity \"$SIGN_IDENTITY_NAME\" is not in the keychain, so signing ad hoc: macOS asks for folder and notification permissions again after every rebuild. Create the identity once with scripts/create-signing-identity.sh (see README.md), or set RUSTERM_SIGN_IDENTITY.$renamed" >&2
 }
 
 # Signs $1 (an app bundle or binary) with SIGN_IDENTITY, deep, replacing any existing signature.

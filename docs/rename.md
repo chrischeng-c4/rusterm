@@ -157,7 +157,7 @@ The app writes **no** setting, hook or shell file of Claude Code, Codex, agy or 
 | Comparisons with a literal channel name (`instance_name() == "hangar-preview"` in `auth.rs`, `build_info.rs`, `lib.rs`, `restart_window.rs`) | from the names module | A missed one would silently treat Preview as stable |
 | Types and modules: `Hangar`, `hangard` in names, comments and test names | `Rusterm`, `rustermd` | About 2000 lines in `src` and 1000 in `tests`. Thread names (`hangar-store`, `hangard-*`) are strings, so 9 changes them |
 | `scripts/*.sh`, `scripts/hive-preview`, `scripts/rush-migrate.py`, CI job, `rush.pair` | new names | `rush.pair` must be v0.7.1 |
-| Signing identity `Hangar Local Signing` | **proposal: keep** | It also signs rush. A new certificate would change the signature of rush and lose its grants too. Nobody sees the name except in the keychain |
+| Signing identity `Hangar Local Signing` | `Rusterm Local Signing` since 2026-12-27 (#458) | Kept at the rename, as a new certificate makes macOS ask for the permissions once more. Changed by the owner when they are asked again anyway: the DMG is signed ad hoc, and 0.9.1 was installed from it without a local signature. The scripts never use or remove the old certificate by themselves |
 | `README.md`, `AGENTS.md`, `docs/`, `skills/hangar/` | new names, `skills/rusterm/` | The history stays: closed issues, tags, commit messages |
 | `design/*.html`, canvas "Hangar Design" | canvas title "Rusterm Design" | The link stays. In 10, the Current and Next artboards show Rusterm where they name this app, so that the snapshot `design/v0.7.1/` shows 0.7.1 (`docs/design-versions.md`). Archive artboards, the snapshots and the Stitch exports in `design/*.html` and `design/*.png` are history and are not rewritten. The title was set early, on 2026-12-21 (#189); the documents still change in 10 |
 | Repository address | `chrischeng-c4/rusterm` | By the user at the release. GitHub redirects the old address as long as no new repository takes the name |
@@ -1037,7 +1037,7 @@ By the user, 2026-12-20:
 
 No release has custom profiles. Only who used a build from `main` after 0.6.2 is affected. 0.6.2 does not write a version 2 file, so it does not lose the profiles in one; it also does not show them.
 
-By this document, easy to change: the certificate `Hangar Local Signing` stays (2.7), API keys are entered again (3), Hive starts empty (2.3), and the MCP tools get the new name, because there is no alias (2.2).
+By this document, easy to change: the certificate `Hangar Local Signing` stays (2.7; renamed later, #458), API keys are entered again (3), Hive starts empty (2.3), and the MCP tools get the new name, because there is no alias (2.2).
 
 ## 10. Biggest risks
 

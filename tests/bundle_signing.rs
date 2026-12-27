@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const DEFAULT_IDENTITY: &str = "Hangar Local Signing";
+const DEFAULT_IDENTITY: &str = "Rusterm Local Signing";
+/// The default until 0.9.1 (#458). It can still be in a keychain.
+const FORMER_IDENTITY: &str = "Hangar Local Signing";
 const IDENTITY_KEY: &str = "RUSTERM_SIGN_IDENTITY";
 
 fn repo_root() -> &'static Path {
@@ -264,6 +266,48 @@ fn without_the_identity_it_prints_adhoc_and_one_warning() {
         warning.matches("warning:").count(),
         1,
         "expected one warning line:\n{warning}"
+    );
+}
+
+/// The old certificate is never used by itself: the warning says that the name
+/// has changed, how to create the new identity and how to keep the old one.
+#[test]
+fn with_only_the_former_identity_it_signs_adhoc_and_says_that_the_name_changed() {
+    let root = Scratch::new("former");
+    let stubs = Stubs::new(&root.0);
+    stubs.set_identities(&[FORMER_IDENTITY]);
+    let target = make_target(&root.0);
+    let target_arg = target.to_str().expect("utf-8 path");
+
+    assert_eq!(print_identity(&stubs, &[]), "adhoc");
+    let output = run_script(&stubs, &["--sign-only", target_arg], &[]);
+    assert!(output.status.success(), "{}", stderr_text(&output));
+
+    let warning = stderr_text(&output);
+    for words in [
+        DEFAULT_IDENTITY,
+        FORMER_IDENTITY,
+        "has a new name",
+        "create-signing-identity.sh",
+        IDENTITY_KEY,
+    ] {
+        assert!(warning.contains(words), "no {words:?} in:\n{warning}");
+    }
+    assert_eq!(warning.matches("warning:").count(), 1, "{warning}");
+    let calls = stubs.codesign_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0][3], "-", "not ad hoc: {calls:?}");
+}
+
+#[test]
+fn the_former_identity_is_used_when_it_is_named() {
+    let root = Scratch::new("former-named");
+    let stubs = Stubs::new(&root.0);
+    stubs.set_identities(&[FORMER_IDENTITY]);
+
+    assert_eq!(
+        print_identity(&stubs, &[(IDENTITY_KEY, FORMER_IDENTITY)]),
+        FORMER_IDENTITY
     );
 }
 
