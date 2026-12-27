@@ -22,7 +22,7 @@ pub(crate) const TOKEN: &str = "_ask";
 /// question.
 const LOOK: Duration = Duration::from_millis(250);
 
-pub(crate) fn hold(
+pub(crate) fn hold<S>(
     stream: &UnixStream,
     reader: &mut impl BufRead,
     mut request: ControlRequest,
@@ -30,7 +30,7 @@ pub(crate) fn hold(
     shutdown: &AtomicBool,
     window_limit: Duration,
     // The place among the clients that are served at the same time.
-    slot: impl Drop,
+    slot: S,
 ) {
     let token = crate::tab_id::new();
     let Some(params) = request.params.as_object_mut() else {
