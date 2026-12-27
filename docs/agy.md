@@ -82,7 +82,8 @@ with no.
 | `rusterm msg send` run by the agent | asks for permission |
 | `blocked`, `kind=auth` at the start of a signed-in session | seen in one of four starts, for 0.9 s |
 
-An agent in `agy` gets no start text of Rusterm, and its `rusterm msg send`
+An agent in `agy` gets the start text of Rusterm by a [hook](start-hook.md) (a typed
+`agy` needs a Rush that adds it), and its `rusterm msg send`
 asks for a permission: to answer a message, the user has to allow it once or set
 that in `agy`.
 
