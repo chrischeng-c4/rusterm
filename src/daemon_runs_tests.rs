@@ -6,6 +6,8 @@
 //! characters of all runs are one text. A run of blanks has no text, and a wide
 //! character stands for its two cells.
 
+use serde::{Deserialize, Serialize};
+
 use super::*;
 
 /// The run is blanks, which are not in the text.
