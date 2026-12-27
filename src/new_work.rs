@@ -38,8 +38,11 @@ pub const VERB: &str = verb!();
 pub const EXEC: &str = "exec";
 /// The MCP tool that does the same.
 pub const TOOL: &str = "rusterm_new_worktree";
+const CLAUDE: &str = "claude";
+/// Antigravity CLI (#413).
+const AGY: &str = "agy";
 /// The agents that can be started.
-pub const AGENTS: [&str; 1] = ["claude"];
+pub const AGENTS: [&str; 2] = [CLAUDE, AGY];
 /// The most bytes of the first task.
 pub const PROMPT_LIMIT: usize = 256 * 1024;
 
@@ -53,7 +56,7 @@ macro_rules! usage {
             " ",
             $crate::new_work::verb!(),
             " <name> [--ws <ws>] [--branch <br>] [--base <ref>]\n",
-            "              [--agent claude] [--model <model>] [--effort <level>]\n",
+            "              [--agent claude|agy] [--model <model>] [--effort <level>]\n",
             "              [--session-name <name>]\n",
             "              [--prompt <text> | --prompt-file <file>] [--bg] [--json]"
         )
@@ -124,13 +127,16 @@ pub struct Started {
     pub session_id: u64,
     pub session_name: String,
     pub agent: String,
+    /// The agent stands at a question of its own, for example whether to
+    /// trust the folder. Only `agy` says so.
+    pub waits: bool,
 }
 
 impl Started {
     pub fn text(&self) -> String {
         let short = self.base_commit.get(..7).unwrap_or(&self.base_commit);
-        format!(
-            "Started {} in a new worktree.\n  repository  {}\n  worktree    {}\n  branch      {}\n  base        {} ({short})\n  tab         #{} in '{}'\n  session     {}\n",
+        let mut text = format!(
+            "Started {} in a new worktree.\n  repository  {}\n  worktree    {}\n  branch      {}\n  base        {} ({short})\n  tab         #{} in '{}'\n",
             self.agent,
             self.repository.display(),
             self.worktree.display(),
@@ -138,12 +144,21 @@ impl Started {
             self.base,
             self.session_id,
             self.workspace,
-            self.session_name,
-        )
+        );
+        if !self.session_name.is_empty() {
+            text.push_str(&format!("  session     {}\n", self.session_name));
+        }
+        if self.waits {
+            text.push_str(&format!(
+                "The tab waits for you: {} asks something before it goes on.\n",
+                self.agent
+            ));
+        }
+        text
     }
 
     pub fn json(&self) -> Value {
-        json!({
+        let mut made = json!({
             "repository": self.repository,
             "worktree": self.worktree,
             "branch": self.branch,
@@ -151,9 +166,15 @@ impl Started {
             "base_commit": self.base_commit,
             "workspace": self.workspace,
             "session_id": self.session_id,
-            "session_name": self.session_name,
             "agent": self.agent,
-        })
+        });
+        if !self.session_name.is_empty() {
+            made["session_name"] = json!(self.session_name);
+        }
+        if self.waits {
+            made["waits_for_user"] = json!(true);
+        }
+        made
     }
 }
 
@@ -200,6 +221,11 @@ fn check(request: &Request) -> Result<Checked, String> {
         }
     }
     if let Some(name) = &request.session_name {
+        if agent == AGY {
+            return Err(format!(
+                "{AGY} has no session name; leave out --session-name."
+            ));
+        }
         if name.trim().is_empty() || start_claude::clean(name) != *name {
             return Err(format!("{name:?} is not a valid session name."));
         }
@@ -211,7 +237,7 @@ fn check(request: &Request) -> Result<Checked, String> {
         (None, None) => None,
     };
     if let Some(prompt) = &prompt {
-        check_prompt(prompt)?;
+        check_prompt(agent, prompt)?;
     }
     Ok(Checked {
         agent,
@@ -240,7 +266,7 @@ fn too_long() -> String {
     format!("the task is longer than {} KiB.", PROMPT_LIMIT / 1024)
 }
 
-fn check_prompt(prompt: &str) -> Result<(), String> {
+fn check_prompt(agent: &str, prompt: &str) -> Result<(), String> {
     if prompt.trim().is_empty() {
         return Err("the task is empty.".into());
     }
@@ -250,8 +276,9 @@ fn check_prompt(prompt: &str) -> Result<(), String> {
     if prompt.len() > PROMPT_LIMIT {
         return Err(too_long());
     }
-    // `claude -- mcp` still runs its command `mcp`.
-    if prompt.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+    // `claude -- mcp` still runs its command `mcp`. `agy` gets the task as the
+    // value of a flag, so it is never read as a command.
+    if agent == CLAUDE && prompt.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
         return Err(format!(
             "the task is the one word {prompt:?}, which claude would read as a command. Write a sentence."
         ));
@@ -459,9 +486,11 @@ struct Launch(PathBuf);
 
 const ARGUMENTS: &str = "launch.json";
 const STATUS: &str = "status";
+/// Which of [`AGENTS`] the arguments are for.
+const AGENT: &str = "agent";
 
 impl Launch {
-    fn new(temp: &Path, args: &[String]) -> Result<Self, String> {
+    fn new(temp: &Path, agent: &str, args: &[String]) -> Result<Self, String> {
         let dir = temp.join(format!("{CLI}-wt-{}", crate::tab_id::new()));
         let failed = |e: std::io::Error| format!("cannot write {}: {e}", dir.display());
         fs::DirBuilder::new()
@@ -476,6 +505,7 @@ impl Launch {
             .open(dir.join(ARGUMENTS))
             .and_then(|mut file| file.write_all(json!(args).to_string().as_bytes()))
             .map_err(failed)?;
+        fs::write(dir.join(AGENT), agent).map_err(failed)?;
         Ok(launch)
     }
 }
@@ -491,10 +521,15 @@ fn alive(pid: libc::pid_t) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-/// Returns when the agent runs in the tab.
-fn wait_for_agent(env: &Env, launch: &Launch, session: u64, agent: &str) -> Result<(), String> {
+/// Returns when the agent runs in the tab, and whether it waits for the user.
+///
+/// `agy` says `waiting` at its start also when it is signed in, and asks
+/// whether to trust a folder only after that. So its first report says little:
+/// the wait ends when it works, and else after three times `settle`.
+fn wait_for_agent(env: &Env, launch: &Launch, session: u64, agent: &str) -> Result<bool, String> {
     let deadline = Instant::now() + env.launch_limit;
     let mut started: Option<(libc::pid_t, Instant)> = None;
+    let mut waits = false;
     loop {
         if let Ok(status) = fs::read_to_string(launch.0.join(STATUS)) {
             if let Some(why) = status.strip_prefix("error ") {
@@ -511,13 +546,27 @@ fn wait_for_agent(env: &Env, launch: &Launch, session: u64, agent: &str) -> Resu
             let left = deadline.saturating_duration_since(Instant::now());
             let params = json!({"session_id": session});
             let shown = ask(&env.socket, "tab.status", params, &mut Patience::of(left));
-            if shown.is_ok_and(|tab| tab["program"] == agent) || since.elapsed() >= env.settle {
-                return Ok(());
+            let shown = shown.ok().filter(|tab| tab["program"] == agent);
+            let mut settle = env.settle;
+            if let Some(tab) = &shown {
+                if agent != AGY || tab["status"] == "running" || tab["status"] == "done" {
+                    return Ok(false);
+                }
+                if tab["status"] == "failed" {
+                    return Err(format!(
+                        "{agent} reported a failure. It may still run in the tab; read the tab before you start the work again."
+                    ));
+                }
+                waits = tab["status"] == "waiting";
+                settle = settle.saturating_mul(3);
+            }
+            if since.elapsed() >= settle {
+                return Ok(waits);
             }
         }
         if Instant::now() >= deadline {
             return match started {
-                Some(_) => Ok(()),
+                Some(_) => Ok(waits),
                 None => Err(format!(
                     "{agent} did not start in the tab within {} seconds.",
                     env.launch_limit.as_secs()
@@ -560,8 +609,15 @@ pub(crate) fn start(
     }
     let tabs = ask(&env.socket, "tab.list", json!({}), patience);
     let tabs = tabs.map_err(|failed| failed.explained(in_repo))?;
-    let session_name = session_name(&tabs, &workspace.name, request);
-    let mut args = vec![format!("--name={session_name}")];
+    // `agy` has no name for a session, and gets every value in one word with
+    // its flag, so none is read as another argument.
+    let (session_name, mut args) = if checked.agent == AGY {
+        (String::new(), vec!["--no-server".to_owned()])
+    } else {
+        let name = session_name(&tabs, &workspace.name, request);
+        let args = vec![format!("--name={name}")];
+        (name, args)
+    };
     if let Some(model) = &request.model {
         args.push(format!("--model={model}"));
     }
@@ -569,9 +625,13 @@ pub(crate) fn start(
         args.push(format!("--effort={effort}"));
     }
     if let Some(prompt) = checked.prompt {
-        args.extend(["--".to_owned(), prompt]);
+        if checked.agent == AGY {
+            args.push(format!("--prompt-interactive={prompt}"));
+        } else {
+            args.extend(["--".to_owned(), prompt]);
+        }
     }
-    let launch = Launch::new(&env.temp, &args).map_err(in_repo)?;
+    let launch = Launch::new(&env.temp, checked.agent, &args).map_err(in_repo)?;
     let line = format!(
         "{} {GROUP} {EXEC} {}",
         quoted(&env.exe)?,
@@ -592,10 +652,10 @@ pub(crate) fn start(
             .as_u64()
             .ok_or("the app opened no tab")?;
         tab = Some(session_id);
-        wait_for_agent(env, &launch, session_id, checked.agent)?;
-        Ok::<_, Failed>((worktree, session_id))
+        let waits = wait_for_agent(env, &launch, session_id, checked.agent)?;
+        Ok::<_, Failed>((worktree, session_id, waits))
     })();
-    let (worktree, session_id) = started.map_err(|failed| {
+    let (worktree, session_id, waits) = started.map_err(|failed| {
         let tab = match (tab, failed.outcome) {
             (Some(id), _) => format!("tab #{id}"),
             (None, Outcome::NotDone) => "no tab".to_owned(),
@@ -622,18 +682,21 @@ pub(crate) fn start(
         session_id,
         session_name,
         agent: checked.agent.to_owned(),
+        waits,
     })
 }
 
-/// The program that the tab starts for `claude`: that of its own sign-in
-/// source, else the one in its `PATH`.
-fn claude_program() -> Option<PathBuf> {
+/// The program that the tab starts for `agent`: for `claude` that of its own
+/// sign-in source, else the one in its `PATH`.
+fn program_of(agent: &str) -> Option<PathBuf> {
     let own = std::env::var(var!("AUTH_SOURCE")).is_ok_and(|source| source != "native");
-    if let Some(program) = std::env::var_os(var!("CLAUDE")).filter(|p| own && !p.is_empty()) {
+    let named =
+        std::env::var_os(var!("CLAUDE")).filter(|p| agent == CLAUDE && own && !p.is_empty());
+    if let Some(program) = named {
         return Some(program.into());
     }
     std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join("claude"))
+        .map(|dir| dir.join(agent))
         .find(|path| {
             fs::metadata(path)
                 .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
@@ -659,15 +722,28 @@ pub fn exec(dir: &Path) -> i32 {
         eprintln!("{CLI} {GROUP}: nothing to start; the command gave up.");
         return 1;
     };
-    let Some(program) = claude_program() else {
-        let why = "claude is not installed: it is not in the PATH of the tab.";
+    // A `rusterm mcp` that runs since before #413 writes no agent: it means
+    // `claude`.
+    let agent = match fs::read_to_string(dir.join(AGENT)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => CLAUDE.to_owned(),
+        read => read.unwrap_or_default(),
+    };
+    let Some(agent) = AGENTS.into_iter().find(|known| *known == agent) else {
+        let why = format!("{agent:?} is not an agent that this {CLI} starts.");
+        report(dir, &format!("error {why}"));
+        eprintln!("{CLI} {GROUP}: {why}");
+        return 1;
+    };
+    let Some(program) = program_of(agent) else {
+        let why = format!("{agent} is not installed: it is not in the PATH of the tab.");
         report(dir, &format!("error {why}"));
         eprintln!("{CLI} {GROUP}: {why}");
         return 127;
     };
     // Rush adds these to a `claude` that it runs. It does not run this one, and
     // these arguments have no settings of their own.
-    if std::env::var_os(var!("AGENT_CONTEXT")).as_deref() != Some(OsStr::from_bytes(b"0")) {
+    let brief = std::env::var_os(var!("AGENT_CONTEXT")).as_deref() != Some(OsStr::from_bytes(b"0"));
+    if agent == CLAUDE && brief {
         let mut more = vec!["--append-system-prompt".to_owned(), AGENT_BRIEF.to_owned()];
         let settings = std::env::var(var!("CLAUDE_SETTINGS")).ok();
         if let Some(settings) = settings.filter(|text| !text.trim().is_empty()) {
