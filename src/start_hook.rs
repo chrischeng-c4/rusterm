@@ -181,6 +181,7 @@ mod tests {
 
     use super::*;
     use crate::claude_tab::{write_plugin, PLUGIN_DIRS};
+    use crate::home::Alone;
 
     const BRIEF: &str = var!("AGENT_BRIEF");
     const CONTEXT: &str = var!("AGENT_CONTEXT");
@@ -199,7 +200,7 @@ mod tests {
         let mut child = Command::new("/bin/sh")
             .arg(folder.join("start"))
             .arg(agent)
-            .env_clear()
+            .alone()
             .env("PATH", "/usr/bin:/bin")
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
@@ -478,7 +479,7 @@ mod tests {
         // agy runs it with sh, and the folder has a space in its path.
         let out = Command::new("/bin/sh")
             .args(["-c", command])
-            .env_clear()
+            .alone()
             .env("PATH", "/usr/bin:/bin")
             .envs(TAB)
             .stdin(Stdio::null())
