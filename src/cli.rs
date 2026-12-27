@@ -541,7 +541,16 @@ pub fn move_back_with<W: Write, E: Write>(
                             one.profile
                         )
                     };
-                    let _ = writeln!(stdout, "  {}: {home}claude --resume {}", one.name, one.id);
+                    let _ = match &one.answer {
+                        crate::move_in::Resume::Free { end } => {
+                            writeln!(stdout, "  {}: {home}claude --resume {end}", one.name)
+                        }
+                        _ => writeln!(
+                            stdout,
+                            "  {}: where the conversation {} went on is not known",
+                            one.name, one.id
+                        ),
+                    };
                 }
             }
             0
@@ -2881,9 +2890,17 @@ fn format_tab_closed<W: Write>(result: &Value, out: &mut W) {
             .and_then(Value::as_str)
             .map(|id| format!("  (waiting claude:{id})"))
             .unwrap_or_default();
+        let further_tag: String = entry
+            .get("further_waiting_session_ids")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|id| format!("  (waiting claude:{id})"))
+            .collect();
         let _ = writeln!(
             out,
-            "[{index}]  [{workspace}]  {state}  {secs}s ago{name_tag}  {folder}{claude_tag}{waiting_tag}"
+            "[{index}]  [{workspace}]  {state}  {secs}s ago{name_tag}  {folder}{claude_tag}{waiting_tag}{further_tag}"
         );
     }
 }

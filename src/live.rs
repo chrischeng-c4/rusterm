@@ -28,6 +28,7 @@ use crate::claude_session::ClaudeSessionInfo;
 use crate::composed::Composed;
 use crate::control::Call;
 use crate::copies::{self, Copied, Copies};
+use crate::deliver::agent::{self, AGENTS};
 use crate::deliver::{meet, needs_sign, steps, Met};
 use crate::link_files::FileCheck;
 use crate::slow_record::{part, Times};
@@ -1006,12 +1007,11 @@ impl Live {
         let shell = Arc::clone(&self.transport);
         let make: MakeSteps = Box::new(move |now| {
             let reports = now.status.as_ref().is_some_and(|s| s.app.is_some());
-            // `agy` has a box before it says so. Without an answer about the
+            // An agent has a box before it says so. Without an answer about the
             // shell, nothing is typed here, and `deliver` asks again.
-            let unreported_agy = || {
-                shell
-                    .pid()
-                    .is_none_or(|p| crate::deliver::agy::in_front(Some(p)))
+            let unreported = || {
+                let front = |p| agent::in_front(AGENTS, Some(p)).is_some();
+                shell.pid().is_none_or(front)
             };
             let mut steps = typed(&text, now);
             let handed_back = || {
@@ -1021,7 +1021,7 @@ impl Live {
             };
             let fate = match () {
                 () if enter && !text.is_empty() && reports => handed_back(),
-                () if enter && !text.trim().is_empty() && unreported_agy() => handed_back(),
+                () if enter && !text.trim().is_empty() && unreported() => handed_back(),
                 () if !enter && needs_sign(&text, &steps, now) => handed_back(),
                 () if call.begin() => Fate::Typing,
                 () => return Steps::new(),

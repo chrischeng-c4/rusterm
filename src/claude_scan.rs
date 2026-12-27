@@ -564,12 +564,71 @@ fn saved_name(tab: &Value) -> String {
 
 /// The fields of a saved tab that hold a conversation.
 const ID_FIELDS: [&str; 2] = ["claude_session_id", "waiting_claude_session_id"];
+/// The list of those that wait behind (#289).
+const FURTHER: &str = "further_waiting_session_ids";
+/// Set while the own conversation of a tab with two was not resumed.
+const OWN_WAITS: &str = "own_waits";
+
+/// Every conversation of a saved tab.
+fn ids_of(tab: &Value) -> impl Iterator<Item = &str> {
+    let fields = ID_FIELDS.iter().filter_map(|key| tab[key].as_str());
+    let further = tab[FURTHER].as_array().into_iter().flatten();
+    fields.chain(further.filter_map(Value::as_str))
+}
+
+/// What a tab keeps when `claude`, which runs in it, is written as its own
+/// conversation (#289), as the window decides it: of two that change places
+/// both stay, and one that was not resumed waits on.
+fn keep_the_replaced(tab: &mut Value, claude: &ClaudeSessionInfo) {
+    let text = |key: &str| tab[key].as_str().map(str::to_owned);
+    // Only a tab with a second one that waits.
+    let (Some(own), Some(waiting)) = (text(ID_FIELDS[0]), text(ID_FIELDS[1])) else {
+        return;
+    };
+    if own == claude.id {
+        return;
+    }
+    let not_resumed = tab["resume_pending"] == true || tab[OWN_WAITS] == true;
+    if let Some(fields) = tab.as_object_mut() {
+        fields.remove(OWN_WAITS);
+    }
+    let before = tab[FURTHER].as_array().cloned().unwrap_or_default();
+    let taken_up = before.iter().any(|id| *id == claude.id.as_str());
+    let mut further: Vec<Value> = before
+        .into_iter()
+        .filter(|id| *id != claude.id.as_str())
+        .collect();
+    let resumed = claude.resumed.as_deref();
+    // One that went on in what runs is not another conversation.
+    let went_on = resumed.is_some_and(|from| claude_session::names(from, &own));
+    if own != waiting && !went_on {
+        if waiting == claude.id {
+            tab[ID_FIELDS[1]] = own.into();
+        } else if not_resumed || taken_up {
+            further.retain(|id| *id != own.as_str());
+            further.insert(0, own.into());
+            further.truncate(crate::waiting_ids::MOST_FURTHER);
+        }
+    }
+    if let Some(fields) = tab.as_object_mut() {
+        if further.is_empty() {
+            fields.remove(FURTHER);
+        } else {
+            fields.insert(FURTHER.to_owned(), further.into());
+        }
+    }
+}
 
 /// Names every tab but one of those that still hold one id: only one of them
 /// will resume it.
 fn name_the_doubles(saved: &Value, missing: &mut Vec<String>) {
-    let desks = std::iter::once(saved).chain(saved["inactive"].as_array().into_iter().flatten());
+    // In the order of the profiles: the active one stands at its place.
+    let mut desks: Vec<&Value> = saved["inactive"].as_array().into_iter().flatten().collect();
+    let active = saved["profile_index"].as_u64().unwrap_or_default();
+    let active = usize::try_from(active).unwrap_or_default().min(desks.len());
+    desks.insert(active, saved);
     let mut tabs: Vec<&Value> = desks
+        .into_iter()
         .flat_map(|desk| desk["workspaces"].as_array().into_iter().flatten())
         .flat_map(|workspace| workspace["tabs"].as_array().into_iter().flatten())
         .collect();
@@ -583,10 +642,8 @@ fn name_the_doubles(saved: &Value, missing: &mut Vec<String>) {
     });
     let mut held = HashSet::new();
     for tab in tabs {
-        let mut ids: Vec<&str> = ID_FIELDS
-            .iter()
-            .filter_map(|key| tab[key].as_str())
-            .collect();
+        let mut ids: Vec<&str> = ids_of(tab).collect();
+        ids.sort_unstable();
         ids.dedup();
         let mut double = false;
         for id in ids {
@@ -723,12 +780,8 @@ pub(crate) fn save_ids_at(
         for (w, workspace) in list(&desk["workspaces"]).iter().enumerate() {
             for (t, tab) in list(&workspace["tabs"]).iter().enumerate() {
                 let place = (d, w, t);
-                let elsewhere = ID_FIELDS.iter().any(|key| {
-                    tab[key]
-                        .as_str()
-                        .and_then(|id| shown.get(id))
-                        .is_some_and(|&shown| shown != place)
-                });
+                let elsewhere =
+                    ids_of(tab).any(|id| shown.get(id).is_some_and(|&shown| shown != place));
                 if elsewhere && !writes.iter().any(|(p, _)| *p == place) {
                     writes.push((place, None));
                     // Nothing says that its own conversation is another one.
@@ -759,10 +812,19 @@ pub(crate) fn save_ids_at(
                         changed |= tab.remove(key).is_some();
                     }
                 }
+                if let Some(further) = tab.get_mut(FURTHER).and_then(Value::as_array_mut) {
+                    let before = further.len();
+                    further.retain(|id| {
+                        let shown = id.as_str().and_then(|id| shown.get(id));
+                        shown.is_none_or(|&shown| shown == (d, w, t))
+                    });
+                    changed |= further.len() != before;
+                }
             }
             continue;
         };
         if tab["claude_session_id"] != claude.id.as_str() {
+            keep_the_replaced(tab, claude);
             tab["claude_session_id"] = claude.id.clone().into();
             if let Some(name) = &claude.name {
                 tab["session_name"] = name.clone().into();
@@ -886,6 +948,35 @@ mod tests {
         let mut missing = Vec::new();
         name_the_doubles(&saved, &mut missing);
         assert_eq!(missing, ["waits", "also-waits"]);
+    }
+
+    #[test]
+    fn further_ids_are_doubles_too() {
+        let saved = serde_json::json!({ "workspaces": [{ "tabs": [
+            { "folder": "/waits", "waiting_claude_session_id": "x",
+              "further_waiting_session_ids": ["y"] },
+            { "folder": "/shows", "claude_session_id": "y" },
+        ] }] });
+        let mut missing = Vec::new();
+        name_the_doubles(&saved, &mut missing);
+        assert_eq!(missing, ["waits"]);
+    }
+
+    /// As `also_holding` orders them: by the profiles, not the active one
+    /// first. The tab that is named is the one that loses the id.
+    #[test]
+    fn doubles_are_named_in_the_order_of_the_profiles() {
+        let desk = |name: &str| {
+            serde_json::json!({ "workspaces": [{ "tabs": [
+                { "folder": name, "claude_session_id": "x" },
+            ] }] })
+        };
+        let mut saved = desk("/second");
+        saved["profile_index"] = 1.into();
+        saved["inactive"] = serde_json::json!([desk("/first")]);
+        let mut missing = Vec::new();
+        name_the_doubles(&saved, &mut missing);
+        assert_eq!(missing, ["second"]);
     }
 
     pub(super) fn scratch(label: &str) -> PathBuf {
@@ -1634,6 +1725,57 @@ mod tests {
             assert_eq!(missing, ["a"]);
             assert!(tabs(&file)[1]["claude_session_id"].is_null());
             fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// The ids of the one saved tab after a stop that saw `running` in it.
+        fn stopped_with(name: &str, mut tab: Value, running: &str) -> Value {
+            let dir = scratch(name);
+            claude(&dir, 101, running);
+            tab["folder"] = "/p".into();
+            let file = write(&dir, json!([tab]));
+            let status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            assert_eq!(
+                save_ids(&status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            let tab = tabs(&file)[0].clone();
+            fs::remove_dir_all(&dir).unwrap();
+            json!([
+                tab["claude_session_id"],
+                tab["waiting_claude_session_id"],
+                tab["further_waiting_session_ids"]
+            ])
+        }
+
+        /// A stop writes what runs into the tab, and keeps what the tab had and
+        /// did not resume (#289).
+        #[test]
+        fn a_stop_loses_no_conversation_of_a_tab_with_two() {
+            let two = |more: Value| {
+                let mut tab = json!({ "claude_session_id": "a",
+                                      "waiting_claude_session_id": "w" });
+                for (key, value) in more.as_object().unwrap() {
+                    tab[key] = value.clone();
+                }
+                tab
+            };
+            // The one that waits runs: the two change places.
+            for more in [json!({ "resume_pending": true }), json!({})] {
+                let got = stopped_with("save-swap", two(more), "w");
+                assert_eq!(got, json!(["w", "a", null]));
+            }
+            // A third one runs, and the own one was not resumed.
+            for more in [
+                json!({ "resume_pending": true }),
+                json!({ "own_waits": true }),
+            ] {
+                let got = stopped_with("save-third", two(more), "c");
+                assert_eq!(got, json!(["c", "w", ["a"]]));
+            }
+            // A further one runs: it is taken up.
+            let tab = two(json!({ "further_waiting_session_ids": ["f"] }));
+            let got = stopped_with("save-further", tab, "f");
+            assert_eq!(got, json!(["f", "w", ["a"]]));
         }
 
         #[test]

@@ -458,6 +458,28 @@ fn decide(
     elsewhere: &dyn Fn(&str) -> bool,
 ) -> Outcome {
     let claude = sight.claude.as_ref();
+    // A further one that is shown is taken up. Without a sign-in it takes the
+    // waiting place, and is taken up from there as that one is.
+    let mut took_further = false;
+    // The waiting one that is shown is in the tab, whatever else its process
+    // names.
+    let waits_is_shown = claude
+        .is_some_and(|claude| tab.waiting_claude_session_id.as_deref() == Some(claude.id.as_str()));
+    if !sight.keep && !waits_is_shown {
+        let further = tab.further_waiting_session_ids.iter();
+        let shown = further
+            .enumerate()
+            .find(|(_, id)| links.shows(tab, id, claude));
+        if let Some(at) = shown.map(|(at, _)| at) {
+            let next = tab.further_waiting_session_ids.remove(at);
+            if sight.signed_in {
+                took_further = true;
+            } else {
+                let was = tab.waiting_claude_session_id.replace(next);
+                tab.further_waiting_session_ids.splice(at..at, was);
+            }
+        }
+    }
     // The ids of a profile that is not signed in stay, and the conversation is
     // in the tab all the same.
     let wants_sign_in = !sight.signed_in
@@ -474,7 +496,19 @@ fn decide(
     let other = links.other_of_two(tab, claude);
     let early = tab.waiting_claude_session_id.clone();
     let early = early.filter(|_| shows_waiting && !sight.signed_in);
+    // Its own conversation, when it was not resumed while another one waits
+    // too, and the tab did not see it since (#289).
+    let own = tab.claude_session_id.clone();
+    let two = own.is_some() && tab.all_waiting().any(|id| Some(id) != own.as_ref());
+    let own = own.filter(|_| two && (tab.resume_pending || tab.own_waits || took_further));
+    let seen_own = own
+        .as_deref()
+        .is_some_and(|own| links.shows(tab, own, claude));
     let next = resolved_claude(tab, sight.ended, sight.reports, claude);
+    let went_on = own.as_deref().is_some_and(|own| {
+        let next = next.id.as_deref().filter(|next| *next != own);
+        next.is_some_and(|next| links.leads_to(own, next, None))
+    });
     if taken_up {
         tab.waiting_claude_session_id = None;
     }
@@ -497,6 +531,21 @@ fn decide(
             tab.resume_pending = tab.claude_session_id.is_some();
         }
     }
+    if seen_own {
+        tab.own_waits = false;
+    }
+    if let Some(own) = own.filter(|_| !seen_own && !went_on) {
+        if tab.conversations().all(|id| *id != own) {
+            tab.also_waits_for(own);
+            tab.own_waits = false;
+        } else {
+            // A report can end the pending resume before the process is
+            // seen; the next one seen must still find that it waits. Another
+            // conversation in its place is one that the tab has seen.
+            tab.own_waits = tab.claude_session_id.as_ref() == Some(&own);
+        }
+    }
+    tab.tidy_waiting();
     if next.name.is_some() {
         tab.former_name.clone_from(&next.name);
     }
@@ -514,6 +563,7 @@ fn signed_in(tab: &mut Session) {
     if *waiting == tab.claude_session_id || early.is_some() && *waiting == early {
         *waiting = None;
     }
+    tab.tidy_waiting();
 }
 
 /// Which changes are decided without the disk.
@@ -577,6 +627,8 @@ fn copy_conversation(from: Session, to: &mut Session) {
     to.efforts.extend(from.efforts);
     to.claude_session_id = from.claude_session_id;
     to.waiting_claude_session_id = from.waiting_claude_session_id;
+    to.further_waiting_session_ids = from.further_waiting_session_ids;
+    to.own_waits = from.own_waits;
     to.taken_up_early = from.taken_up_early;
     to.counted_resume = from.counted_resume;
     to.session_name = from.session_name;
@@ -640,6 +692,7 @@ impl Rusterm {
             )
             || tab.counted_resume.as_ref() != claude.and_then(|info| info.resumed.as_ref())
             || self.is_signed_in(&self.profile.id) && links.shows_waiting(tab, claude)
+            || (tab.further_waiting_session_ids.iter()).any(|id| links.shows(tab, id, claude))
             || own.is_some_and(|own| links.shows(tab, own, claude))
     }
 
@@ -777,6 +830,7 @@ impl Rusterm {
         ]
         .into_iter()
         .flatten()
+        .chain(&tab.further_waiting_session_ids)
         .chain(notice.into_iter().flatten().flatten())
         .chain(seen)
         .cloned()

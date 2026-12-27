@@ -23,6 +23,17 @@ Each part is useful alone. Code starts after
 
 Nothing here has a new screen. If a part gets one, it goes to Claude Design first.
 
+Messages (#442) use the shared way of typing of
+[#438](https://github.com/chrischeng-c4/rusterm/issues/438)
+([message-and-draft.md](message-and-draft.md)). What it still needs for Codex:
+
+- an entry in the table of `src/deliver_agent.rs`, with `app=codex` and no blank
+  behind a backslash;
+- how the box of `codex` is read, and how it shows a long paste. Neither was
+  measured;
+- the name of the process in front, to know `codex` before its first report. Not
+  measured. An install from npm may run it below `node` (not checked).
+
 ## The shared server
 
 `codex` starts a server in the background (`app-server`, one for each

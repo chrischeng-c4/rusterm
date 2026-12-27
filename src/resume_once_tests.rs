@@ -208,3 +208,98 @@ fn a_conversation_that_the_user_resumed_by_hand_is_in_the_tab() {
     assert!(super::took_up(&info("new", Some("y")), "x", "y"));
     assert!(!super::took_up(&info("other", Some("z")), "x", "y"));
 }
+
+/// A tab whose shell runs, with no Claude in it, and the old id `id`.
+fn shell_with(name: &str, id: &str) -> Session {
+    let mut session = tab(name, id);
+    session.live = Some(1);
+    session.program = Program::Shell;
+    session
+}
+
+/// The saved id and the waiting id of each tab.
+fn ids_of(rusterm: &Rusterm) -> Vec<(Option<&str>, Option<&str>)> {
+    rusterm.workspaces[0]
+        .sessions
+        .iter()
+        .map(|s| {
+            (
+                s.claude_session_id.as_deref(),
+                s.waiting_claude_session_id.as_deref(),
+            )
+        })
+        .collect()
+}
+
+/// The ways in which a running shell keeps an id without a Claude: its resume
+/// did not work and the user went on, or its Claude ended while the window was
+/// closed. Its next look, or the end of its shell, drops the id. The tab that
+/// is still to be started must not have lost it by then.
+#[test]
+fn a_shell_without_claude_does_not_take_the_conversation_from_a_saved_tab() {
+    for resume_pending in [true, false] {
+        let mut holder = shell_with("a", "x");
+        holder.resume_pending = resume_pending;
+        let shown = launched(vec![holder, tab("b", "x")]);
+        assert_eq!(
+            ids_of(&shown),
+            [(Some("x"), None), (None, Some("x"))],
+            "resume_pending: {resume_pending}"
+        );
+    }
+}
+
+/// The same for a tab with two conversations: it keeps both.
+#[test]
+fn a_tab_with_two_keeps_both_beside_a_shell_without_claude() {
+    let mut second = tab("b", "x");
+    second.waiting_claude_session_id = Some("y".to_owned());
+    let shown = launched(vec![shell_with("a", "x"), second]);
+    assert_eq!(ids_of(&shown)[1], (Some("y"), Some("x")));
+}
+
+/// The tab that the holder kept it from gets it, once the holder has let go.
+#[test]
+fn it_is_resumed_after_the_holder_has_let_go() {
+    let (_harness, _, sessions) = open(rusterm(Vec::new()));
+    let mut shown = rusterm(vec![shell_with("a", "x"), tab("b", "x")]);
+    shown.sort_out_saved_tabs(&sessions);
+    let holder = &mut shown.workspaces[0].sessions[0];
+    // As after its look: the shell is plain, and keeps nothing.
+    (holder.claude_session_id, holder.resume_pending) = (None, false);
+    shown.resume_every_tab(&sessions);
+    assert_eq!(ids_of(&shown), [(None, None), (Some("x"), Some("x"))]);
+}
+
+#[test]
+fn a_holder_whose_shell_has_ended_does_not_take_it_either() {
+    let mut holder = shell_with("a", "x");
+    holder.program = Program::Claude;
+    holder.exit = Some(crate::terminal::ExitStatus::Signal(1));
+    let mut shown = rusterm(vec![holder, tab("b", "x")]);
+    let (_harness, _, sessions) = open(rusterm(Vec::new()));
+    shown.sort_out_saved_tabs(&sessions);
+    assert_eq!(ids_of(&shown)[1], (None, Some("x")));
+}
+
+/// A reopened tab waits, as a saved one does at a start, when the open tab may
+/// let the conversation go (#125).
+#[test]
+fn a_reopened_tab_waits_for_what_a_shell_without_claude_holds() {
+    let mut shown = rusterm(vec![shell_with("a", "x")]);
+    shown.closed_tabs.push(ClosedTab {
+        workspace_name: "home".to_owned(),
+        workspace_folder: None,
+        tab_index: 1,
+        session: tab("closed", "x"),
+        closed_at: Instant::now(),
+    });
+    let (_harness, state, sessions) = open(shown);
+    reopen_closed_tab_now(state, &Some(sessions)).unwrap();
+    let back = state.0.with(|h| {
+        let tab = &h.workspaces[0].sessions[1];
+        let claude = tab.claude_session_id.clone();
+        (claude, tab.waiting_claude_session_id.clone())
+    });
+    assert_eq!(back, (None, Some("x".to_owned())));
+}

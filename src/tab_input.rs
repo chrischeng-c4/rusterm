@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::daemon::{DaemonRequest, DaemonResponse};
 use crate::daemon_client::{DaemonClient, CLIENT_IO_TIMEOUT};
+use crate::deliver::agent::{self, Agent};
 use crate::deliver::{self, asks, half_written_after, try_now, Answer, Message, Tab};
 use crate::last_keys::LastKeys;
 use crate::live::SessionId;
@@ -754,10 +755,10 @@ impl Tab for InTurn<'_> {
         let _ = self.shared.ask_again(&DaemonRequest::ScrollToBottom { id });
     }
 
-    fn agy_in_front(&mut self) -> bool {
+    fn in_front(&mut self) -> Option<&'static Agent> {
         // Asked for by the look before: no request of its own, and one that
         // fails or is given up ends the message there.
-        crate::deliver::agy::in_front(self.course.shell)
+        agent::in_front(self.agents(), self.course.shell)
     }
 }
 
