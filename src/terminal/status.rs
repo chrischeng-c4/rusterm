@@ -496,6 +496,15 @@ fn decode_text(value: &[u8], (encoded, decoded): (usize, usize)) -> Option<Optio
     Some(Some(text))
 }
 
+/// A process of a job, as it is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Member {
+    pub pid: i32,
+    /// When it started, in microseconds. With the id it names one process.
+    pub born: u64,
+    pub stopped: bool,
+}
+
 struct Record {
     id: String,
     state: State,
@@ -594,6 +603,17 @@ impl Records {
             .retain(|record| record.state.is_a_result() || !record.sender.is_some_and(&gone));
     }
 
+    /// Follows the jobs of the terminal. `front` is the one that has it,
+    /// `None` for the shell, `there` whether a job still has a process.
+    pub fn jobs(
+        &mut self,
+        front: Option<i32>,
+        there: impl Fn(i32) -> bool,
+        _members: impl Fn(i32) -> Vec<Member>,
+    ) {
+        self.drop_jobs(|job| front.is_none() || !there(job));
+    }
+
     pub fn shown(&self) -> Option<ProgramStatus> {
         let record = self
             .list
@@ -670,6 +690,124 @@ mod tests {
 
     fn shown(records: &Records) -> Option<(State, Option<String>)> {
         records.shown().map(|status| (status.state, status.app))
+    }
+
+    fn stopped(pid: i32, born: u64) -> Member {
+        Member {
+            pid,
+            born,
+            stopped: true,
+        }
+    }
+
+    fn runs(pid: i32, born: u64) -> Member {
+        Member {
+            pid,
+            born,
+            stopped: false,
+        }
+    }
+
+    /// The records after job 7 has reported, with `processes` then.
+    fn job_reports(body: &str, processes: &[Member]) -> Records {
+        let mut all = Records::default();
+        all.apply(parsed(body).expect(body), Some(7));
+        all.jobs(Some(7), |_| true, |_| processes.to_vec());
+        all
+    }
+
+    /// The shell has the terminal, and job 7 has these processes.
+    fn shell_in_front(all: &mut Records, processes: &[Member]) {
+        let processes = processes.to_vec();
+        all.jobs(None, |_| !processes.is_empty(), |_| processes.clone());
+    }
+
+    fn job_in_front(all: &mut Records, job: i32, processes: &[Member]) {
+        all.jobs(Some(job), |_| true, |_| processes.to_vec());
+    }
+
+    #[test]
+    fn the_report_of_a_stopped_job_is_back_when_it_is_in_front() {
+        let working = Some((State::Working, Some("a".into())));
+        let mut all = job_reports("state=working:app=a", &[runs(7, 100)]);
+        shell_in_front(&mut all, &[stopped(7, 100)]);
+        assert_eq!(shown(&all), None);
+        assert!(all.has_jobs(), "it is waited for");
+        shell_in_front(&mut all, &[stopped(7, 100)]);
+        job_in_front(&mut all, 7, &[runs(7, 100)]);
+        assert_eq!(shown(&all), working);
+        // The prompt mark comes before the look at the jobs.
+        all.end_of_work();
+        shell_in_front(&mut all, &[stopped(7, 100)]);
+        assert_eq!(shown(&all), None);
+        job_in_front(&mut all, 7, &[runs(7, 100)]);
+        assert_eq!(shown(&all), working);
+    }
+
+    #[test]
+    fn a_job_that_is_not_stopped_at_a_prompt_loses_its_report() {
+        let mut all = job_reports("state=working:app=a", &[runs(7, 100)]);
+        all.end_of_work();
+        job_in_front(&mut all, 7, &[runs(7, 100)]);
+        assert_eq!(shown(&all), None);
+        let mut all = job_reports("state=working:app=a", &[runs(7, 100)]);
+        shell_in_front(&mut all, &[runs(7, 100)]);
+        job_in_front(&mut all, 7, &[runs(7, 100)]);
+        assert_eq!(shown(&all), None, "it ran in the background");
+    }
+
+    #[test]
+    fn a_process_id_that_another_program_has_got_gets_no_report() {
+        for later in [&[stopped(7, 101)][..], &[]] {
+            let mut all = job_reports("state=working:app=a", &[runs(7, 100)]);
+            shell_in_front(&mut all, &[stopped(7, 100)]);
+            shell_in_front(&mut all, later);
+            job_in_front(&mut all, 7, &[runs(7, 101)]);
+            assert_eq!(shown(&all), None, "{later:?}");
+        }
+        // Also when nobody looked in between.
+        let mut all = job_reports("state=working:app=a", &[runs(7, 100)]);
+        shell_in_front(&mut all, &[stopped(7, 100)]);
+        job_in_front(&mut all, 7, &[runs(7, 101)]);
+        assert_eq!(shown(&all), None);
+    }
+
+    /// A wrapper and its program: both were there for the report and for the
+    /// stop. A helper that was there for only one of them does not count.
+    #[test]
+    fn each_process_that_was_there_both_times_has_to_be_there_again() {
+        let reported = [runs(7, 100), runs(8, 100), runs(9, 100)];
+        let at_stop = [stopped(7, 100), stopped(8, 100), stopped(10, 100)];
+        let mut all = job_reports("state=working:app=a", &reported);
+        shell_in_front(&mut all, &at_stop);
+        job_in_front(&mut all, 7, &[runs(7, 100), runs(8, 100)]);
+        assert_eq!(shown(&all), Some((State::Working, Some("a".into()))));
+
+        let mut all = job_reports("state=working:app=a", &reported);
+        shell_in_front(&mut all, &at_stop);
+        job_in_front(&mut all, 7, &[runs(7, 100), runs(10, 100)]);
+        assert_eq!(shown(&all), None, "the program has ended");
+    }
+
+    #[test]
+    fn a_result_that_was_seen_stays_seen_when_it_comes_back() {
+        let mut all = job_reports("state=done:app=a", &[runs(7, 100)]);
+        shell_in_front(&mut all, &[stopped(7, 100)]);
+        assert_eq!(shown(&all), Some((State::Done, Some("a".into()))));
+        all.seen();
+        all.apply(parsed("state=working:app=b").unwrap(), Some(9));
+        job_in_front(&mut all, 7, &[runs(7, 100)]);
+        assert_eq!(shown(&all), Some((State::Idle, Some("a".into()))));
+    }
+
+    #[test]
+    fn a_report_that_comes_back_replaces_the_kept_one() {
+        let mut all = job_reports("state=working:app=a", &[runs(7, 100)]);
+        shell_in_front(&mut all, &[stopped(7, 100)]);
+        // Before the look at the jobs, in one read with the `fg`.
+        all.apply(parsed("state=clear").unwrap(), Some(7));
+        job_in_front(&mut all, 7, &[runs(7, 100)]);
+        assert_eq!(shown(&all), None);
     }
 
     #[test]
