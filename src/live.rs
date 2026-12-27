@@ -1006,8 +1006,13 @@ impl Live {
         let shell = Arc::clone(&self.transport);
         let make: MakeSteps = Box::new(move |now| {
             let reports = now.status.as_ref().is_some_and(|s| s.app.is_some());
-            // `agy` has a box before it says so.
-            let unreported_agy = || crate::deliver::agy::in_front(shell.pid());
+            // `agy` has a box before it says so. Without an answer about the
+            // shell, nothing is typed here, and `deliver` asks again.
+            let unreported_agy = || {
+                shell
+                    .pid()
+                    .is_none_or(|p| crate::deliver::agy::in_front(Some(p)))
+            };
             let mut steps = typed(&text, now);
             let handed_back = || {
                 let met = Met::default();

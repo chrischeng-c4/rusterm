@@ -177,6 +177,13 @@ Codex. `tab send --no-enter` types exactly what it is told, as before.
 
 - A busy `agy` can have opened a question that it has not drawn or reported
   yet. An Enter in that moment allows it.
+- A message that is typed into a shell before it has started `agy` is read by
+  `agy` when it starts.
+- An `agy` that never reports (an older version, or a subcommand) gets no text
+  with Enter for as long as it runs. `tab send --no-enter` still types it.
+- Keys alone (`tab send ""`, or Escape or Ctrl+C with the Enter that is the
+  default) are typed before the first report too, and can meet the question
+  about trusting the folder.
 - Before its first report an `agy` is known by the name of the program in front
   only. Under another name (a wrapper that stays in front, a link with a name of
   its own) the message is typed as into a shell.

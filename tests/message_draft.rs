@@ -797,28 +797,32 @@ fn agy_gets_a_message_once_and_a_draft_or_a_question_is_left_alone() {
 #[test]
 fn an_agy_that_has_not_reported_gets_nothing() {
     empty_home();
-    // The name of the program is what tells.
+    // The name of the program is what tells: `agy`, or what Homebrew starts.
     let folder = std::env::temp_dir().join(format!("rusterm-agy-{}", std::process::id()));
     std::fs::create_dir_all(&folder).expect("a folder");
-    let named = folder.join("antigravity");
-    // A link would run under the name of its target.
-    std::fs::copy(std::env::current_exe().expect("this test"), &named).expect("a copy");
-    let program = format!(
-        "stty raw -echo; exec '{}' --exact stand_in_agy --ignored --nocapture",
-        named.display()
-    );
+    let programs = ["agy", "antigravity"].map(|name| {
+        let named = folder.join(name);
+        // A link would run under the name of its target.
+        std::fs::copy(std::env::current_exe().expect("this test"), &named).expect("a copy");
+        format!(
+            "stty raw -echo; exec '{}' --exact stand_in_agy --ignored --nocapture",
+            named.display()
+        )
+    });
     let mut app = App::with("agy-starts", Clipboard::memory(), |client| {
-        let options = sh(&program).env("AGY", "silent");
-        for options in [sh(ECHO), options] {
+        let [first, second] = programs.each_ref().map(|p| sh(p).env("AGY", "silent"));
+        for options in [sh(ECHO), first, second] {
             let tab = SpawnSessionRequest::from_options("w".into(), options, false);
             client.spawn_session(tab).expect("spawn");
         }
     });
-    until(&app, 1, "agy", |text| {
-        text.contains("Antigravity CLI starts")
-    });
-    let error = send(&mut app, 1, "the message").expect_err("no report yet");
-    assert!(error.contains("has not reported"), "{error}");
-    assert!(!screen(&app, 1).contains("GOT<"), "{}", screen(&app, 1));
+    for id in 1..=2 {
+        until(&app, id, "agy", |text| {
+            text.contains("Antigravity CLI starts")
+        });
+        let error = send(&mut app, id, "the message").expect_err("no report yet");
+        assert!(error.contains("has not reported"), "{error}");
+        assert!(!screen(&app, id).contains("GOT<"), "{}", screen(&app, id));
+    }
     std::fs::remove_dir_all(&folder).expect("removed");
 }
