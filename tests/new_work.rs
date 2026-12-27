@@ -91,6 +91,7 @@ fn script(path: &Path, text: &str) {
 /// What `claude` does: notes its arguments and stays.
 const STAYS: &str = r#"printf '%s\0' "$@" > "$OUT/args.tmp"
 printf '%s' "$0" > "$OUT/program"
+printf '%s' "${RUSTERM_START_HOOK-unset}" > "$OUT/mark"
 pwd -P > "$OUT/cwd"
 /bin/mv "$OUT/args.tmp" "$OUT/args"
 exec /bin/sleep 8"#;
@@ -1257,6 +1258,41 @@ fn agy_gets_its_model_effort_and_task_as_one_word_each() {
     let program = fs::read_to_string(world.dir.join("out/program")).unwrap();
     assert!(program.ends_with("/agy"), "{program}");
     assert_eq!(made.agent, "agy");
+}
+
+/// (#422) The text is in the system prompt here, so the hook must not give it
+/// a second time. `agy` gets it by the hook, which `wt exec` brings in.
+#[test]
+fn each_agent_of_new_work_gets_the_text_once() {
+    let marked = ("RUSTERM_START_HOOK".to_owned(), "7".to_owned());
+    let hook = (
+        "RUSTERM_AGENT_ARGS".to_owned(),
+        r#"{"agy":{"args":["--add-dir","/a b"]}}"#.to_owned(),
+    );
+    let claude = World::new();
+    claude
+        .app
+        .set(|s| s.tab_env = vec![marked.clone(), hook.clone()]);
+    claude.run(&request("fix")).expect("started");
+    let args = claude.args();
+    assert_eq!(args[1], "--append-system-prompt");
+    assert_eq!(args.len(), 3, "{args:?}");
+    let mark = fs::read_to_string(claude.dir.join("out/mark")).unwrap();
+    assert_eq!(mark, "unset");
+
+    let other = World::new();
+    other
+        .app
+        .set(|s| s.tab_env = vec![marked.clone(), hook.clone()]);
+    other.run(&agy("fix")).expect("started");
+    assert_eq!(other.args(), ["--add-dir", "/a b", "--no-server"]);
+
+    let off = World::new();
+    off.app.set(|s| {
+        s.tab_env = vec![hook.clone(), ("RUSTERM_AGENT_CONTEXT".into(), "0".into())];
+    });
+    off.run(&agy("fix")).expect("started");
+    assert_eq!(off.args(), ["--no-server"]);
 }
 
 #[test]

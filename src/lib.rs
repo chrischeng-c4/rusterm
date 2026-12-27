@@ -129,6 +129,7 @@ pub mod start_claude;
 #[cfg(test)]
 mod start_claude_tests;
 mod start_claude_view;
+mod start_hook;
 #[doc(hidden)]
 pub mod start_on_show;
 mod start_window;
