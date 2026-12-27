@@ -12,7 +12,8 @@ Issue [#238](https://github.com/chrischeng-c4/rusterm/issues/238). `msg send` an
 | Claude Code, a question that waits (permission, choice, trust of a folder), a menu, `Ctrl+R` | Does not type |
 | Claude Code, a draft with an open menu | Does not type: the menu hides whether another draft is stashed |
 | Claude Code, shell mode with nothing after the `!` | Does not type: the message would run as a command |
-| Another program that reports its state (Codex, Antigravity) | Types as before when it does not wait for an answer, and the last key that went through this window was Enter or there was none. Otherwise it does not type |
+| Antigravity (`agy`) | See [below](#antigravity-agy) |
+| Another program that reports its state (Codex) | Types as before when it does not wait for an answer, and the last key that went through this window was Enter or there was none. Otherwise it does not type |
 | A program that reports nothing, such as a shell | Types as before. A half written command line is not protected |
 
 The report of a program can stay after the program has ended. So when there is no box, or for another agent, Rusterm asks `rustermd` whether the shell shows an empty prompt. If it does, the tab is a shell.
@@ -134,11 +135,68 @@ A tab whose program reports nothing gets its text as before, and the answer come
 | `rustermd` did not answer; the message was not typed, and a blank may be in the box when the answer says so | no |
 | The connection was lost while the message was typed; it may have been sent. No part of a message is typed a second time | no |
 
-**A half written line** in Codex or Antigravity: letters and pastes make one, Enter and Ctrl+C end it. An empty paste (⌘V without a text, #301) changes nothing. The keys Up, Down, Ctrl+P and Ctrl+N make one too, because they can bring back an older prompt; it stays one when Down leads back to an empty line. Escape, other arrows, page keys, other control keys and the mouse change nothing, and neither do keys that answer a question.
+**A half written line** in Codex or Antigravity (for `agy` the box is read as well): letters and pastes make one, Enter and Ctrl+C end it. An empty paste (⌘V without a text, #301) changes nothing. The keys Up, Down, Ctrl+P and Ctrl+N make one too, because they can bring back an older prompt; it stays one when Down leads back to an empty line. Escape, other arrows, page keys, other control keys and the mouse change nothing, and neither do keys that answer a question.
+
+## Antigravity (`agy`)
+
+Issue [#414](https://github.com/chrischeng-c4/rusterm/issues/414). `msg send`,
+`tab send` with a text and Enter, and the MCP tools of both. The measurements
+are in [agy.md](agy.md). There is no stash: a draft is never put aside, and a
+message waits or is refused.
+
+| What the tab shows | What Rusterm does |
+|---|---|
+| Empty box: `>`, the cursor in the third column, and `? for shortcuts` below (`esc to cancel` or `Press up to edit queued messages` while it works) | Pastes the message, sees that the box holds exactly it, and presses Enter |
+| A text in the box | Does not type |
+| Shell mode | Does not type |
+| `agy` runs in front and has not reported yet (it can ask to trust the folder) | Does not type a text with Enter. The name of the program in front tells: `agy`, or `antigravity`, which the Homebrew command starts |
+| A question (`blocked`) | Does not type |
+| A line that may be half written in this window | Does not type |
+| `agy` works | The same as above: `agy` queues the message and handles it once after the turn |
+| No box that can be read, also without bracketed paste | Does not type, and says so |
+
+Each of these is tried again for 5 s, and then the sender hears the reason. The
+message is pasted, never typed as letters. The two looks before the paste are
+150 ms apart, and the box, the keys of others and the state must not change in
+between. After the paste, 200 ms later, the same is looked at again, so a
+question that came up gets no Enter. The message is sent when the box is empty
+after Enter. When that does not show, the answer says that the message may still
+be in the box. A message that `agy` shows as `[Pasted text #1 +N lines]` counts
+when N is its number of lines, and `[Pasted text #1 N chars]` when N is its
+number of letters.
+
+Ctrl+C does not empty the box of `agy`, so a text that is left there after it
+stops a message, because the box is read. When a question comes up after the
+paste, the sender hears that the message can still be in the input box. A text
+that ends with `\` gets a blank behind it, as for Claude Code; what `agy` does
+with an Enter behind a backslash was not measured. A report of `agy` that stays after it
+has ended is told from a running one by the empty prompt of the shell, as for
+Codex. `tab send --no-enter` types exactly what it is told, as before.
 
 ## Limits
 
-- Claude Code can change how its box looks. Then the box cannot be read, nothing is typed, and the sender is told. The tests use a stand-in and do not notice such a change.
+- A busy `agy` can have opened a question that it has not drawn or reported
+  yet. An Enter in that moment allows it.
+- A message that is typed into a shell before it has started `agy` is read by
+  `agy` when it starts.
+- An `agy` that never reports (an older version, or a subcommand) gets no text
+  with Enter for as long as it runs. `tab send --no-enter` still types it.
+- Keys alone (`tab send ""`, or Escape or Ctrl+C with the Enter that is the
+  default) are typed before the first report too, and can meet the question
+  about trusting the folder.
+- Before its first report an `agy` is known by the name of the program in front
+  only. Under another name (a wrapper that stays in front, a link with a name of
+  its own) the message is typed as into a shell.
+- Not measured with `agy`: a paste onto a question, a question that comes up
+  while a message is queued, and the text below the box with a status line of the
+  user or in other modes. A text there that Rusterm does not know is refused.
+- `[Pasted text #1 N chars]` of `agy` was measured with ASCII only. Should `agy`
+  count bytes there, a long line of Chinese is not recognised: Enter is not
+  pressed, the text stays in the box, and the sender is told.
+- A shell in whose tab the report of an `agy` stays, and that does not mark its
+  prompt, gets no message: there is no box to read. `agy` takes its report back
+  when it ends with `/exit`.
+- Claude Code and `agy` can change how their box looks. Then the box cannot be read, nothing is typed, and the sender is told. The tests use a stand-in and do not notice such a change.
 - A question that appears between the last look and the Enter gets the Enter. That is some milliseconds. Keys of the user have the same risk.
 - With vim mode in normal mode a `!command` before a blank is text and not a command. So one of several lines, or one for a box with only blanks, is not sent there: it stays in the box, and the sender is told.
 - A report is lost at `Ctrl+Z` all the same when the program cleared it itself before it stopped, or when a process of the job that had the terminal has ended since the report, also a helper with the terminal. A program that writes nothing after `fg` has its report again when `rustermd` is next asked for it, so the window can show it late.
