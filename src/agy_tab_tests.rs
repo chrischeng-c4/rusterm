@@ -220,7 +220,7 @@ fn a_shape_of_a_later_version_is_dropped_and_the_file_still_loads() {
         serde_json::json!(7),
     ] {
         let tab = serde_json::json!({ "folder": "/x", "other_agent": other });
-        let tab: SavedTab = serde_json::from_value(tab).expect(&other.to_string());
+        let tab: SavedTab = serde_json::from_value(tab).unwrap();
         assert_eq!(tab.other_agent, None, "{other}");
     }
 }
