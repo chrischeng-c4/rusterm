@@ -109,6 +109,8 @@ A tab whose program reports nothing gets its text as before, and the answer come
 | Something else typed into the tab behind the message; it may have been sent with that | no |
 | The message is still in the input box after Enter | no |
 | The program has ended, or the tab was closed | no |
+| The program has ended, or the tab was closed, after the text was typed: Enter was not pressed, and the message can still be in the input box. A tab that was closed with ⌘W can be brought back | no |
+| The program has ended, or the tab was closed, after only a blank or a Backspace was typed: the message was not typed, and a blank may be in the input box | no |
 | `rustermd` did not answer; the message was not typed, and a blank may be in the box when the answer says so | no |
 | The connection was lost while the message was typed; it may have been sent. No part of a message is typed a second time | no |
 

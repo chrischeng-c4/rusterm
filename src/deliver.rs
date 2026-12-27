@@ -161,6 +161,10 @@ pub enum Why {
     TypedBehind,
     StillThere,
     Ended,
+    /// The same, after the text was typed and before its Enter.
+    EndedTyped,
+    /// The same, when only a blank was typed or blanks were removed.
+    EndedBlank,
     Gone,
     NoAnswer,
     /// The connection was lost after something was typed.
@@ -252,6 +256,14 @@ impl Why {
             }
             Self::StillThere => "the message is still in the input box after Enter",
             Self::Ended => "the program has ended, or the tab was closed",
+            Self::EndedTyped => {
+                "the program has ended, or the tab was closed, so Enter was not pressed; \
+                 the message can still be in the input box"
+            }
+            Self::EndedBlank => {
+                "the program has ended, or the tab was closed, so the message was not typed; \
+                 a blank may be in the input box"
+            }
             Self::Gone => "the sender did not wait",
             Self::NoAnswer => concat!(
                 crate::names::daemon!(),
@@ -464,6 +476,8 @@ struct Course {
     /// Blanks were typed or removed, and nobody has seen the box empty since.
     blanks: bool,
     typed: bool,
+    /// A write of the text has gone through.
+    written: bool,
     entered: bool,
 }
 
@@ -474,6 +488,8 @@ pub(crate) fn try_now(tab: &mut dyn Tab, message: &Message) -> Answer {
         // The tab was closed, or there was no answer.
         Err(match (error.kind(), course.typed, course.entered) {
             (_, _, true) => Why::Unknown,
+            (io::ErrorKind::Interrupted, _, false) if course.written => Why::EndedTyped,
+            (io::ErrorKind::Interrupted, _, false) if course.blanks => Why::EndedBlank,
             (io::ErrorKind::Interrupted, _, false) => Why::Ended,
             (_, true, false) => Why::Unknown,
             (_, false, false) if course.blanks => Why::LostFirst,
@@ -601,6 +617,7 @@ fn attempt(
     // An Enter right behind a backslash only makes a new line.
     let end = if text.ends_with('\\') { " " } else { "" };
     tab.write(&input::paste(&format!("{text}{end}"), true))?;
+    course.written = true;
     writes += 1;
     let shown = |found: Option<&InputBox>| found.is_some_and(|b| holds(b, &text));
     let end = tab.now() + SHOWS;
@@ -631,8 +648,12 @@ fn attempt(
         return Ok(Err(Why::NotReady));
     }
     note_work(message, &now);
+    // A write that a closed tab refuses has not reached it.
+    if let Err(error) = tab.write(ENTER) {
+        course.entered = error.kind() != io::ErrorKind::Interrupted;
+        return Err(error);
+    }
     course.entered = true;
-    tab.write(ENTER)?;
     // Another text is not enough: it can be a new line or a suggestion.
     let stash = found.stashed || course.stashed;
     let left = |now: Option<&InputBox>| match now {
@@ -1015,6 +1036,7 @@ fn keys(
     for (pause, bytes) in writes {
         tab.pause(pause)?;
         tab.write(&bytes)?;
+        course.written = true;
     }
     Ok(Ok(Draft::None))
 }
@@ -1043,6 +1065,7 @@ fn as_before(
     for (pause, bytes) in steps(&message.text, message.paste, true, now) {
         tab.pause(pause)?;
         tab.write(&bytes)?;
+        course.written = true;
     }
     if now.screen.scroll_offset > 0 {
         tab.to_bottom();
