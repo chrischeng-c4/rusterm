@@ -419,7 +419,7 @@ fn turn_begins() {
     });
 }
 
-fn turn_ends() {
+pub(crate) fn turn_ends() {
     in_turn(|turn| {
         let shared = &turn.record.0;
         shared.turns.open.store(false, Ordering::SeqCst);
@@ -461,8 +461,46 @@ pub(crate) fn watch(record: &Record) {
         done: Vec::new(),
     };
     let first = TURN.with_borrow_mut(|now| now.replace(turn).is_none());
+    if let Some(began) = OPENING.get() {
+        in_turn(|turn| {
+            turn.began = Some(began);
+            turn.number += 1;
+            turn.record.turn_begins();
+        });
+    }
     if first {
         macos::observe_this_thread();
+    }
+}
+
+thread_local! {
+    /// When the making of the window began, and how long the thread had run.
+    static OPENING: Cell<Option<(Instant, Duration)>> = const { Cell::new(None) };
+}
+
+/// The window is being made, and with it the record: the first turn that
+/// [`watch`] measures began here, and is named `open window`.
+#[must_use]
+pub(crate) struct Opening;
+
+pub(crate) fn opening() -> Opening {
+    OPENING.set(Some((Instant::now(), thread_ran())));
+    Opening
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        let Some((began, _)) = OPENING.take() else {
+            return;
+        };
+        in_turn(|turn| {
+            if turn.began.is_some_and(|(of_turn, _)| of_turn == began) {
+                // Without the parts inside it.
+                let inside: Duration = turn.done.iter().map(|(_, time)| *time).sum();
+                let own = began.elapsed().saturating_sub(inside);
+                turn.done.push(("open window", own));
+            }
+        });
     }
 }
 

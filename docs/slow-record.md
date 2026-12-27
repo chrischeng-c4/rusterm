@@ -25,6 +25,7 @@ tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
 | --- | --- |
 | `control <method>` | A command over the control socket. A method that Rusterm does not know is `control other`. |
 | `tab news` | Output, a report or another state of a tab. |
+| `open window` | The making of the window once `rustermd` has answered at a start: the tabs are attached and the pinned ones started. The record begins inside, so the turn is measured from before (#435). The view and the first drawing that follow in the same turn are apart from it. |
 | `answer`, `start of a tab`, `back from a thread` | Results of work that ran on another thread. |
 | `metrics`, `telemetry`, `hive`, `pull request` | News of these parts of the window. |
 | `save`, `layout for rustermd` | The look whether something has to be kept. The writing is on other threads. |
