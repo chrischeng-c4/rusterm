@@ -76,6 +76,35 @@ fn a_window_that_nobody_sees_is_sampled_seldom() {
     assert!(again.is_ok(), "no sample when the window can be seen again");
 }
 
+/// Only a sample that sees it below the shell makes it part of the tab, so the
+/// processes are looked at also while their numbers are not wanted.
+#[test]
+fn a_process_that_left_the_tree_of_a_covered_window_is_listed() {
+    let sampler = SysMetricsSampler::start(|_| {}).unwrap();
+    let seen = crate::seen::Seen::default();
+    sampler.watch(&seen);
+    seen.set(false);
+    // The wait that had begun ends, and the long one begins.
+    thread::sleep(SAMPLE_INTERVAL + Duration::from_millis(500));
+    // The inner shell lives longer than two waits, and far less than one
+    // sample of a covered window.
+    let tab = shell("/bin/sh -c 'sleep 15 & sleep 4'; sleep 15");
+    sampler.set_process_roots(request(tab.0.id()).roots);
+    thread::sleep(Duration::from_secs(5));
+    seen.set(true);
+    let left = || {
+        let tabs = sampler.processes();
+        let rows = tabs.iter().flat_map(|tab| &tab.rows);
+        rows.filter(|row| row.origin == processes::RowOrigin::Detached)
+            .count()
+    };
+    let began = Instant::now();
+    while left() == 0 && began.elapsed() < SAMPLE_INTERVAL / 2 {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(left(), 1, "{:?}", sampler.processes());
+}
+
 /// What left the tree still has its numbers.
 #[test]
 fn a_process_that_left_the_tree_is_still_asked() {

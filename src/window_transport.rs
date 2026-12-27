@@ -1395,6 +1395,19 @@ mod tests {
         server.shutdown();
     }
 
+    /// Such as the sampler, which would else go on as if nobody looks (#453).
+    #[test]
+    fn a_key_tells_everybody_that_the_window_is_in_use() {
+        let (server, _client, tab, seen) = covered("in-use-told");
+        let last = Arc::new(AtomicBool::new(true));
+        let heard = Arc::clone(&last);
+        seen.tell(move |seen| heard.store(seen, Ordering::SeqCst));
+        assert!(!last.load(Ordering::SeqCst));
+        tab.write_user(b"a").unwrap();
+        assert!(last.load(Ordering::SeqCst), "only the readers heard it");
+        server.shutdown();
+    }
+
     /// No reader has or gets a question for the tab.
     fn is_quiet(readers: &Readers, id: SessionId) -> bool {
         let work = lock(&readers.shared.work);

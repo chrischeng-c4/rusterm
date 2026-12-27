@@ -156,3 +156,49 @@ fn a_new_process_is_seen_after_the_period_while_others_work() {
     assert!(rounds > 3, "seen too early to say anything: {rounds}");
     assert_eq!(world.scanner.walks(), 2);
 }
+
+/// Asks as the timer does, with no wake, while the agent of `a` goes on, until
+/// `done`. That has to be after the period and not before.
+fn seen_by_the_timer(world: &World, period: Duration, done: impl Fn() -> bool) {
+    let began = Instant::now();
+    let mut rounds = 0;
+    while !done() {
+        assert!(began.elapsed() < period * 10, "only a wake would see it");
+        world.say("a", r#"{"type":"assistant"}"#);
+        world.scanner.periodic();
+        rounds += 1;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(rounds > 3, "seen too early to say anything: {rounds}");
+}
+
+/// The wake of the tab came before the process was there, and none comes
+/// after: a tab that is not shown wakes the window once.
+#[test]
+fn a_new_process_is_seen_by_the_timer_while_others_work() {
+    let mut world = World::new("walks-timer-start");
+    let period = Duration::from_millis(400);
+    world.scanner.rewalk = period;
+    world.file(201, "b");
+    world.scanner.scan();
+    assert_eq!(value(&world.b), None);
+    world.running.lock().unwrap().push((201, 200));
+    seen_by_the_timer(&world, period, || value(&world.b).is_some());
+    assert_eq!(world.scanner.walks(), 2);
+}
+
+/// As the end of a `claude attach`: what left the tree runs on and no file
+/// changes, so the tab would resume the conversation that it no longer has.
+#[test]
+fn a_process_that_left_a_tree_is_seen_by_the_timer_while_others_work() {
+    let mut world = World::new("walks-timer-end");
+    let period = Duration::from_millis(400);
+    world.scanner.rewalk = period;
+    world.file(201, "b");
+    world.running.lock().unwrap().push((201, 200));
+    world.scanner.scan();
+    assert_eq!(value(&world.b), Some(info("b", None)));
+    world.running.lock().unwrap().retain(|&(pid, _)| pid != 201);
+    seen_by_the_timer(&world, period, || value(&world.b).is_none());
+    assert_eq!(world.scanner.walks(), 2);
+}
