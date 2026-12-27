@@ -4,12 +4,12 @@
 
 Rusterm 與 Rush 的配對記錄在根目錄的 `rush.pair`，只有兩行：
 
-    tag=v0.9.0
-    commit=772ff68361555caef093ef8e889656f336ae50da
+    tag=v0.9.1
+    commit=b016bafd92edff9b28058533229d668282356d2b
 
 - `tag` 是 Rush 的發行標籤，`commit` 是該標籤指向的完整 commit id。比對的是標籤指向的 commit，不是標籤物件，所以輕量標籤與附註標籤都能用（`git rev-parse <tag>^{commit}` 的結果）。
 - 改配對是一般的 pull request。升版的 PR 必須同時更新 `rush.pair`，而且 Rush 自己的 Cargo 版本也要是同一個號碼。
-- **從 0.7.0 起，兩者使用同一個版本號。** Rusterm `0.X.Y` 對應 Rush `v0.X.Y`，`tag` 必須等於 `v` 加上 Rusterm 的版本，腳本不符時拒絕安裝。在 0.7.0 之前，`tag` 直接寫出 Rush 標籤。目前的配對是 `v0.9.0`。
+- **從 0.7.0 起，兩者使用同一個版本號。** Rusterm `0.X.Y` 對應 Rush `v0.X.Y`，`tag` 必須等於 `v` 加上 Rusterm 的版本，腳本不符時拒絕安裝。在 0.7.0 之前，`tag` 直接寫出 Rush 標籤。目前的配對是 `v0.9.1`。
 - 兩個 repo 都以同一個號發行，即使其中一方沒有其他改動。順序是先為 Rush 打標籤（在 Rush 的 `main` CI 通過後），再在 Rusterm 記錄 commit 並發行。
 - 已發布的標籤不移動。Rush 需要修正時，兩邊一起發下一個版本號。
 - 通訊協定版本（`protocol_version`）獨立於版本號，只在通訊協定改變時增加。
