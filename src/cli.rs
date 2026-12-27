@@ -513,7 +513,16 @@ pub fn move_back_with<W: Write, E: Write>(
                             one.profile
                         )
                     };
-                    let _ = writeln!(stdout, "  {}: {home}claude --resume {}", one.name, one.id);
+                    let _ = match &one.answer {
+                        crate::move_in::Resume::Free { end } => {
+                            writeln!(stdout, "  {}: {home}claude --resume {end}", one.name)
+                        }
+                        _ => writeln!(
+                            stdout,
+                            "  {}: where the conversation {} went on is not known",
+                            one.name, one.id
+                        ),
+                    };
                 }
             }
             0

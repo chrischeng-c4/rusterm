@@ -334,6 +334,7 @@ pub enum Refusal {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Returned {
     /// Ids that are newer than those of the old file, to resume by hand.
+    /// `answer` is `Free` with the session in which it is now, or `Unknown`.
     pub newer: Vec<Conversation>,
     /// A file that could not be merged. It is kept under this name.
     pub unmerged: Option<PathBuf>,
@@ -1104,6 +1105,12 @@ impl Mover {
                     newer.push(one);
                 }
             }
+        }
+        // Each is named by the session in which it is now (#281).
+        let places = self.places();
+        for one in &mut newer {
+            let end = Guard::transcripts_of(&places, &one.profile).end_of(&one.id);
+            one.answer = end.map_or(Resume::Unknown, |end| Resume::Free { end });
         }
         let failed = |e: io::Error| Refusal::Failed(e.to_string());
         let before = match state.step {

@@ -244,6 +244,8 @@ pub(crate) enum Kind {
     Resume,
     /// "Resume" of the Inspector.
     Listed,
+    /// "Copy command" of a command that names a conversation.
+    Copy,
 }
 
 pub(crate) enum Outcome {
@@ -468,6 +470,62 @@ impl Rusterm {
         self.ask(Kind::First, tab_id, id, sessions);
     }
 
+    /// Copies the command of the notice. One that names a conversation is made
+    /// again first, off this thread: it can have gone on under another id
+    /// since (#281).
+    pub(crate) fn copy_command(&mut self, tab_id: &str, sessions: &Sessions) {
+        let Some(notice) = self.notice(tab_id) else {
+            return;
+        };
+        let Some(shown) = notice.command.clone() else {
+            return;
+        };
+        let id = notice.id.clone();
+        let names_one = matches!(notice.state, State::Unknown { .. });
+        let Some((desk, tab)) = self.tab(tab_id).filter(|_| names_one) else {
+            sessions.copy_text(&shown);
+            return;
+        };
+        let mut binding = desk.profile.binding();
+        binding.auth_source = tab.auth_source;
+        let (live, places) = (tab.live, Places::current());
+        let tab_id = tab_id.to_owned();
+        let (copying, clipboard) = sessions.copy_on_its_way();
+        self.off_this_thread(move || {
+            let mut guard = Guard::transcripts_of(&places, &binding.profile_id);
+            let end = guard.by_hand(&id);
+            let state = State::Unknown { end };
+            // Empty when there is none: the clipboard stays as it is.
+            let line = command(&state, &binding, places.home.as_deref());
+            copying.finish(&clipboard, Some(line.unwrap_or_default()));
+            Told {
+                kind: Kind::Copy,
+                tab_id,
+                id,
+                live,
+                outcome: Outcome::Refused(state),
+            }
+        });
+    }
+
+    /// The notice shows the command that was copied.
+    fn follow_command(&mut self, told: Told) {
+        let Some((desk, tab)) = self.tab(&told.tab_id) else {
+            return;
+        };
+        let mut binding = desk.profile.binding();
+        binding.auth_source = tab.auth_source;
+        let home = Places::current().home;
+        let notice = self.notices.get_mut(&told.tab_id);
+        let notice = notice.filter(|notice| notice.id == told.id);
+        if let (Some(notice), Outcome::Refused(state)) = (notice, told.outcome) {
+            if matches!(notice.state, State::Unknown { .. }) {
+                notice.command = command(&state, &binding, home.as_deref());
+                notice.state = state;
+            }
+        }
+    }
+
     /// "Resume" of the Inspector.
     pub(crate) fn resume_listed(&mut self, tab_id: &str, id: &str, sessions: &Sessions) {
         match crate::start_claude::resume_now(self, tab_id, id) {
@@ -523,6 +581,10 @@ impl Rusterm {
 
     /// The same, for a tab whose ids are decided.
     pub(crate) fn is_told(&mut self, told: Told) {
+        if told.kind == Kind::Copy {
+            self.follow_command(told);
+            return;
+        }
         // Also for a tab that was closed: it can come back.
         if let Some(notice) = self.notices.get_mut(&told.tab_id) {
             notice.checking = false;
@@ -813,14 +875,11 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
     let on = |button: Button| {
         let (sessions, tab_id) = (Rc::clone(sessions), session.tab_id.clone());
         let live = session.live;
-        let command = notice.command.clone();
         action(move || {
             match button {
-                Button::Copy => {
-                    if let Some(command) = &command {
-                        sessions.copy_text(command);
-                    }
-                }
+                Button::Copy => state.1.update(|h| {
+                    h.copy_command(&tab_id, &sessions);
+                }),
                 Button::Check => state.1.update(|h| {
                     h.check_again(&tab_id, &sessions);
                 }),

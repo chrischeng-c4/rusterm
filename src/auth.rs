@@ -325,6 +325,20 @@ impl Binding {
         Ok(())
     }
 
+    /// The configuration folder of this custom profile under each name that
+    /// it has had, as far as `home` goes.
+    pub(crate) fn folders(&self, home: &Path) -> Vec<PathBuf> {
+        use crate::names::{CLI, NEW, OLD};
+        let mut folders = Vec::new();
+        for name in [CLI, OLD.cli, NEW.cli] {
+            let folder = home.join(format!(".{name}/profiles/{}/claude", self.profile_id));
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+        folders
+    }
+
     /// Use only a reference to the key. Never persist the helper in the
     /// shared settings file, where it would also take precedence over OAuth.
     pub(crate) fn configure(&self, cmd: &mut Command) -> Result<(), String> {
@@ -609,19 +623,29 @@ fn launch() -> Result<(), String> {
             &std::env::current_dir().map_err(|e| e.to_string())?,
         )?;
         binding.configure_with(&mut cmd, status_line)?;
+        let given = std::env::var_os("CLAUDE_CONFIG_DIR");
+        let home = std::env::var_os("HOME").unwrap_or_default();
+        if let Some(folder) = attach_folder(&binding, &args, given, Path::new(&home)) {
+            cmd.env("CLAUDE_CONFIG_DIR", folder);
+        }
     }
     Err(cmd.args(args).exec().to_string())
 }
 
 /// The configuration folder that `claude attach` keeps, when the line of a
 /// notice gave one (#281).
+/// Only a folder that the profile has had is kept, as a job can still run in
+/// an older one. Any other command gets the folder of the profile.
 fn attach_folder(
-    _binding: &Binding,
-    _args: &[OsString],
-    _given: Option<OsString>,
-    _home: &Path,
+    binding: &Binding,
+    args: &[OsString],
+    given: Option<OsString>,
+    home: &Path,
 ) -> Option<PathBuf> {
-    None
+    args.first().filter(|first| *first == "attach")?;
+    let given = PathBuf::from(given?);
+    let known = binding.folders(home);
+    known.contains(&given).then_some(given)
 }
 
 /// Takes the first `--settings` out of `args` when Rusterm made it: a status

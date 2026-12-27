@@ -336,13 +336,8 @@ impl Guard {
     /// The guard of the tabs of the profile `profile`. A custom profile has a
     /// folder of each name, as far as they are there.
     pub(crate) fn of(places: &Places, profile: &str) -> Self {
-        let home = places.home.as_deref().filter(|_| profile != DEFAULT);
-        let binding = Binding {
-            profile_id: profile.to_owned(),
-            ..Binding::default()
-        };
         Self {
-            own: home.map(|home| binding.config(home)),
+            own: Self::own_folder(places, profile),
             ..Self::new(
                 Self::configs(places, profile),
                 Arc::clone(&places.processes),
@@ -353,23 +348,33 @@ impl Guard {
     /// One that follows conversations only, and asks about no process: it
     /// answers [`Self::went_on`].
     pub(crate) fn transcripts_of(places: &Places, profile: &str) -> Self {
-        Self::empty(
-            Self::configs(places, profile),
-            Arc::clone(&places.processes),
-        )
+        Self {
+            own: Self::own_folder(places, profile),
+            ..Self::empty(
+                Self::configs(places, profile),
+                Arc::clone(&places.processes),
+            )
+        }
+    }
+
+    fn own_folder(places: &Places, profile: &str) -> Option<PathBuf> {
+        let home = places.home.as_deref().filter(|_| profile != DEFAULT)?;
+        let binding = Binding {
+            profile_id: profile.to_owned(),
+            ..Binding::default()
+        };
+        Some(binding.config(home))
     }
 
     fn configs(places: &Places, profile: &str) -> Vec<PathBuf> {
         let default = places.sessions.as_deref().and_then(Path::parent);
         let mut configs: Vec<PathBuf> = default.into_iter().map(Path::to_path_buf).collect();
         if let Some(home) = places.home.as_deref().filter(|_| profile != DEFAULT) {
-            use crate::names::{CLI, NEW, OLD};
-            for name in [CLI, OLD.cli, NEW.cli] {
-                let config = home.join(format!(".{name}/profiles/{profile}/claude"));
-                if !configs.contains(&config) {
-                    configs.push(config);
-                }
-            }
+            let binding = Binding {
+                profile_id: profile.to_owned(),
+                ..Binding::default()
+            };
+            configs.extend(binding.folders(home));
         }
         configs
     }
@@ -644,6 +649,14 @@ impl Guard {
         }
         let path = self.lookup.all(chain.last()?).ok()?.first()?;
         fs::metadata(path).ok()?.modified().ok()
+    }
+
+    /// The session in which the conversation `id` is now. `None` when that
+    /// cannot be told.
+    pub(crate) fn end_of(&mut self, id: &str) -> Option<String> {
+        is_valid_session_id(id)
+            .then(|| self.chain(id, true))??
+            .pop()
     }
 
     /// The sessions in which the conversation `id` went on, itself first. Only
