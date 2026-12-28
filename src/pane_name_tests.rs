@@ -1,0 +1,170 @@
+use serde_json::json;
+
+use super::{apply_saved, checked};
+use crate::claude_session::ClaudeSessionInfo;
+use crate::{locate, Program, Rusterm, Session, Status, Workspace};
+
+#[path = "../tests/support/home.rs"]
+mod home;
+
+fn claude(id: &str, name: Option<&str>) -> ClaudeSessionInfo {
+    ClaudeSessionInfo {
+        id: id.to_owned(),
+        name: name.map(str::to_owned),
+        resumed: None,
+    }
+}
+
+fn pane(id: u64, folder: &str) -> Session {
+    let mut pane = Session::new(folder, None, Program::Claude, Status::Running);
+    pane.live = Some(id);
+    pane
+}
+
+fn window(panes: Vec<Session>) -> Rusterm {
+    Rusterm::new(vec![Workspace::new("ws", panes)])
+}
+
+fn seen(shown: &mut Rusterm, id: &str, name: Option<&str>) {
+    let info = claude(id, name);
+    shown.session_changed(1, None, None, Some(&info), false);
+}
+
+fn name(shown: &Rusterm) -> Option<&str> {
+    shown.workspaces[0].sessions[0].session_name.as_deref()
+}
+
+#[test]
+fn the_latest_change_counts() {
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    seen(&mut shown, "one", Some("from-claude"));
+    assert_eq!(name(&shown), Some("from-claude"));
+    shown.name_pane(1, "mine").unwrap();
+    assert_eq!(name(&shown), Some("mine"));
+    // Claude still has its own name: nothing changed there.
+    seen(&mut shown, "one", Some("from-claude"));
+    seen(&mut shown, "one", None);
+    seen(&mut shown, "one", Some("from-claude"));
+    assert_eq!(name(&shown), Some("mine"));
+    // A `/rename`.
+    seen(&mut shown, "one", Some("renamed"));
+    assert_eq!(name(&shown), Some("renamed"));
+    shown.name_pane(1, "mine again").unwrap();
+    seen(&mut shown, "one", Some("renamed"));
+    assert_eq!(name(&shown), Some("mine again"));
+}
+
+#[test]
+fn a_named_pane_keeps_its_name_in_another_conversation_and_after_claude() {
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    shown.name_pane(1, "mine").unwrap();
+    seen(&mut shown, "one", Some("old"));
+    assert_eq!(name(&shown), Some("mine"));
+    seen(&mut shown, "two", Some("other"));
+    assert_eq!(name(&shown), Some("mine"));
+    shown.session_changed(1, None, None, None, false);
+    assert_eq!(name(&shown), Some("mine"));
+    // A `/rename` in the new conversation still counts.
+    seen(&mut shown, "two", Some("other, renamed"));
+    assert_eq!(name(&shown), Some("other, renamed"));
+}
+
+#[test]
+fn a_pane_that_was_never_named_follows_claude_as_before() {
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    seen(&mut shown, "one", Some("a"));
+    seen(&mut shown, "two", Some("b"));
+    assert_eq!(name(&shown), Some("b"));
+    shown.session_changed(1, None, None, None, false);
+    assert_eq!(name(&shown), None);
+}
+
+#[test]
+fn a_shell_takes_a_name_and_keeps_it() {
+    let mut shell = Session::new("/x/a", None, Program::Shell, Status::Idle);
+    shell.live = Some(1);
+    let mut shown = window(vec![shell]);
+    shown.name_pane(1, "-build").unwrap();
+    shown.session_changed(1, None, None, None, false);
+    assert_eq!(name(&shown), Some("-build"));
+}
+
+#[test]
+fn the_name_is_kept_by_the_file() {
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    seen(&mut shown, "one", Some("from-claude"));
+    shown.name_pane(1, "mine").unwrap();
+    let saved = serde_json::to_value(shown.saved()).unwrap();
+    assert_eq!(saved["workspaces"][0]["tabs"][0]["session_name"], "mine");
+    let saved = serde_json::from_value(saved).unwrap();
+    let mut again = Rusterm::restored(&saved, |path| path.display().to_string());
+    again.workspaces[0].sessions[0].live = Some(1);
+    seen(&mut again, "one", Some("from-claude"));
+    assert_eq!(name(&again), Some("mine"));
+    again.session_changed(1, None, None, None, false);
+    assert_eq!(name(&again), Some("mine"));
+}
+
+#[test]
+fn what_a_name_may_not_be() {
+    let long = "x".repeat(129);
+    let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    for bad in [
+        "",
+        "  ",
+        "a\nb",
+        "a\u{1b}[2J",
+        "a\u{202e}b",
+        " a",
+        "a ",
+        "12",
+        "1.5",
+        "@all",
+        id,
+        long.as_str(),
+    ] {
+        assert!(checked(bad).is_err(), "{bad:?}");
+    }
+    for good in ["-x", "--help", "ws:a", "a b", "it's $HOME `x`", "名稱"] {
+        assert_eq!(checked(good).as_deref(), Ok(good));
+    }
+}
+
+#[test]
+fn the_scan_keeps_a_pane_name_too() {
+    let mut tab = json!({"session_name": "mine", "named_in_rusterm": true,
+        "claude_name": {"conversation": "one", "name": "old"}});
+    apply_saved(&mut tab, &claude("two", Some("other")));
+    assert_eq!(tab["session_name"], "mine");
+    apply_saved(&mut tab, &claude("two", Some("renamed")));
+    assert_eq!(tab["session_name"], "renamed");
+
+    let mut plain = json!({"session_name": "a"});
+    apply_saved(&mut plain, &claude("two", Some("b")));
+    assert_eq!(plain["session_name"], "b");
+}
+
+#[test]
+fn a_name_that_two_panes_have_picks_none() {
+    let mut first = pane(1, "/x/a");
+    first.session_name = Some("ws:dev".to_owned());
+    let mut second = pane(2, "/x/b");
+    second.session_name = Some("ws:dev".to_owned());
+    let shown = window(vec![first, second, pane(3, "/x/c")]);
+    let error = locate(&shown, &json!({"target": "ws:dev"})).unwrap_err();
+    assert!(error.contains("#1") && error.contains("#2"), "{error}");
+}
+
+#[test]
+fn a_whole_name_finds_its_pane_in_any_workspace() {
+    let mut named = pane(2, "/y/main");
+    named.session_name = Some("other:console".to_owned());
+    let shown = Rusterm::new(vec![
+        Workspace::new("ws", vec![pane(1, "/x/a")]),
+        Workspace::new("other", vec![named]),
+    ]);
+    for target in ["other:console", "other:main"] {
+        let found = locate(&shown, &json!({"target": target, "caller_workspace": "ws"}));
+        assert_eq!(found, Ok((1, 0, Some(2))), "{target}");
+    }
+}

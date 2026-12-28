@@ -95,6 +95,7 @@ pub mod old_rush;
 pub mod open_files;
 mod opening;
 mod other_agent;
+mod pane_name;
 pub mod peer;
 mod picker;
 mod profile_view;

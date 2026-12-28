@@ -76,7 +76,7 @@ Limits, checked before anything is made:
 - **Brief.** `wt exec` adds the [start text](agent-context.md) to the system prompt of this `claude`, once, and takes `RUSTERM_START_HOOK` away from it, so that the [start hook](start-hook.md) does not give it a second time. `RUSTERM_AGENT_CONTEXT=0` turns both off.
 - **Profiles.** A tab with an own sign-in source starts `$RUSTERM_CLAUDE`, as the app does for its other lines.
 - **Program.** `claude` is looked up in the `PATH` of the tab. A shell alias or function called `claude` is not used.
-- **Session name.** `<workspace>:<name>` (#75), or `--session-name`. When an open tab has the name, a number is added.
+- **Name.** `<workspace>:<name>` (#75), or `--session-name`, for every agent. When an open tab has the name, a number is added. The name is that of the pane ([pane-names.md](pane-names.md)); only `claude` also gets it as `--name`.
 
 ### `agy`
 
