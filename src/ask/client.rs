@@ -13,6 +13,9 @@ use serde_json::{json, Value};
 
 use crate::names::{APP, CLI};
 
+/// The line of a caller whose question goes back to the agent.
+pub(super) const BACK: &[u8] = b"back\n";
+
 /// Ends a call from another thread.
 #[derive(Clone, Default)]
 pub(crate) struct Cancel(Arc<Mutex<(bool, Option<UnixStream>)>>);
@@ -38,6 +41,16 @@ impl Cancel {
     }
 }
 
+/// Who asks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asker {
+    /// `rusterm ask` or the MCP tool.
+    Command,
+    /// The hook of an agent's own tool. Its texts may be longer, and it tells
+    /// the window when the question goes back to the agent.
+    Hook,
+}
+
 /// Asks the window at `socket`. `patience` is for the window to take the
 /// question, `take` for all of it. `None` when `cancel` ended the call.
 pub(crate) fn ask(
@@ -46,11 +59,20 @@ pub(crate) fn ask(
     patience: Duration,
     take: Option<Duration>,
     cancel: &Cancel,
+    asker: Asker,
 ) -> Result<Option<Value>, String> {
     let start = Instant::now();
     // The window checks it again.
-    super::parse(input)?;
-    let mut params = json!({ "questions": input["questions"] });
+    let request = json!({ "questions": input["questions"] });
+    let mut params = request.clone();
+    match asker {
+        // Only here may the request have no other field.
+        Asker::Command => super::parse(input)?,
+        Asker::Hook => {
+            params[super::HOOK] = true.into();
+            super::parse_hook(&request)?
+        }
+    };
     crate::cli::add_caller(socket, &mut params)?;
     if params.get("_caller").is_none() {
         return Err(format!(
@@ -86,7 +108,12 @@ pub(crate) fn ask(
         };
         match read(&mut reader, start, limit) {
             _ if cancel.is_cancelled() => return Ok(None),
-            Read::Late if waits => return Ok(Some(super::not_answered("timeout"))),
+            Read::Late if waits => {
+                if asker == Asker::Hook {
+                    let _ = (&stream).write_all(BACK);
+                }
+                return Ok(Some(super::not_answered("timeout")));
+            }
             Read::Late => {
                 return Err(format!(
                     "{APP} did not take the question in {} s; ask the user in your own way",

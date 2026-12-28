@@ -6,6 +6,7 @@
 
 pub(crate) mod client;
 pub(crate) mod held;
+pub(crate) mod hook;
 pub(crate) mod mcp;
 mod once;
 pub(crate) mod panel;
@@ -32,10 +33,16 @@ const NAME: usize = 20;
 const QUESTION: usize = 300;
 const LABEL: usize = 60;
 const DESCRIPTION: usize = 200;
+/// Claude Code writes longer ones for its own tool than an agent is told to
+/// write for ours (#469).
+const HOOK_QUESTION: usize = 600;
+const HOOK_DESCRIPTION: usize = 300;
+/// The field of a request that says the hook asks.
+pub(crate) const HOOK: &str = "hook";
 pub(crate) const OWN: usize = 2000;
 const NO_WIDTH: usize = 8;
 /// The most that a command reads from its input.
-const INPUT: u64 = 64 * 1024;
+pub(crate) const INPUT: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Question {
@@ -54,6 +61,15 @@ pub(crate) struct Choice {
 
 /// The questions of a request, or which field breaks which rule.
 pub(crate) fn parse(input: &Value) -> Result<Vec<Question>, String> {
+    parse_within(input, QUESTION, DESCRIPTION)
+}
+
+/// The same for a request of the hook of an agent's own tool.
+pub(crate) fn parse_hook(input: &Value) -> Result<Vec<Question>, String> {
+    parse_within(input, HOOK_QUESTION, HOOK_DESCRIPTION)
+}
+
+fn parse_within(input: &Value, asks: usize, about: usize) -> Result<Vec<Question>, String> {
     let input = object(input, "the request", &["questions"])?;
     let questions = array(input, "questions", "questions", QUESTIONS)?;
     let mut all: Vec<Question> = Vec::new();
@@ -65,7 +81,7 @@ pub(crate) fn parse(input: &Value) -> Result<Vec<Question>, String> {
         if all.iter().any(|other| other.name == name) {
             return Err(format!("{here}.name is the name of an earlier question"));
         }
-        let question = text(one, "question", &here, QUESTION, true)?;
+        let question = text(one, "question", &here, asks, true)?;
         let multiple = flag(one, "multiple", &here)?;
         let mut options: Vec<Choice> = Vec::new();
         for (at, value) in array(one, "options", &format!("{here}.options"), OPTIONS)?
@@ -81,7 +97,7 @@ pub(crate) fn parse(input: &Value) -> Result<Vec<Question>, String> {
             }
             let description = match choice.get("description") {
                 None | Some(Value::Null) => None,
-                Some(_) => Some(text(choice, "description", &here, DESCRIPTION, true)?),
+                Some(_) => Some(text(choice, "description", &here, about, true)?),
             };
             let recommended = flag(choice, "recommended", &here)?;
             if recommended && options.iter().any(|other| other.recommended) {
@@ -277,7 +293,15 @@ pub(crate) fn run_cli(
         let input: Value = serde_json::from_str(&input)
             .map_err(|error| format!("the request is not JSON: {error}"))?;
         let patience = crate::control::limits().caller;
-        client::ask(socket, &input, patience, take, &client::Cancel::default())
+        let cancel = client::Cancel::default();
+        client::ask(
+            socket,
+            &input,
+            patience,
+            take,
+            &cancel,
+            client::Asker::Command,
+        )
     })();
     match answer {
         Ok(Some(answer)) => match writeln!(stdout, "{answer}") {
@@ -290,5 +314,22 @@ pub(crate) fn run_cli(
             let _ = writeln!(stderr, "{CLI} ask: {why}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    /// The start text sends an agent to this example (`rusterm help agent`).
+    #[test]
+    fn the_example_of_the_agent_help_is_a_question_that_is_taken() {
+        let guide = include_str!("../docs/agent-guide.md");
+        let (_, after) = guide
+            .split_once("rusterm ask <<'JSON'\n")
+            .expect("an example");
+        let (example, _) = after.split_once("\nJSON").expect("its end");
+        let example: Value = serde_json::from_str(example).expect("JSON");
+        super::parse(&example).expect("a question");
     }
 }

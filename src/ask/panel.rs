@@ -9,7 +9,7 @@ use surface_app::{CursorStyle, Key, KeyPress, Modifiers, View};
 use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action};
 
-use super::once::once;
+use super::once::{once, whole};
 use super::window::{act, Act, Waiting};
 use crate::live::SessionId;
 use crate::look::{
@@ -37,6 +37,8 @@ const NOTICE: f32 = 62.;
 /// The lowest height that the panel is held to: its header, its buttons and a
 /// little between them.
 const LOW: f32 = 150.;
+/// The width of the thumb of a scroll bar.
+const SCROLL_BAR: f32 = 10.;
 /// The notice. It takes the keyboard when the question that had it goes.
 const HOLD: &str = "ask-notice";
 
@@ -120,7 +122,8 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
     let mut shown = Vec::new();
     // What became of an earlier question stays above the next one.
     if let Some(copy) = app.asks.notices.get(&id) {
-        shown.push(left(copy.join("\n\n"), &of));
+        let back = app.asks.went_back.contains(&id);
+        shown.push(left(copy.join("\n\n"), back, &of));
     }
     match waiting {
         Some(one) => {
@@ -178,12 +181,14 @@ fn wrapped(content: &str, style: Style) -> V {
 /// One line. A text node with `text` alone loses the foot of its letters at
 /// these sizes, so this has spans.
 fn label(content: &str, size: f32, color: Color, weight: u16) -> V {
+    once(line_of(content, size, color, weight))
+}
+
+fn line_of(content: &str, size: f32, color: Color, weight: u16) -> Node {
     let style = type_style(size, color, UI_FONT_FAMILY).font_weight(weight);
-    once(
-        Node::new(Role::Text, content)
-            .text_spans(vec![TextSpan::new(content)])
-            .styled(style),
-    )
+    Node::new(Role::Text, content)
+        .text_spans(vec![TextSpan::new(content)])
+        .styled(style)
 }
 
 /// One line that takes the room of its row, and is cut with "…".
@@ -256,8 +261,13 @@ fn body(one: &Waiting, parts: Vec<V>) -> V {
         .styled(Style::column().clip(true))
         .shrink_to_fit_width()
         .shrink_to_fit_height();
+    // The thumb of the scroll bar lies over what is at the right edge.
+    let beside = Node::new(Role::Group, "")
+        .styled(Style::row().shrink(0.))
+        .shrink_to_fit_width();
+    let inside = View::new(beside).children([column(10., parts), pad(SCROLL_BAR)]);
     View::new(node)
-        .children([stack(10., parts)])
+        .children([inside])
         .on_scroll_input(|_| None)
         .vertical_touch_scroll()
         .accessibility_scroll_pages()
@@ -324,8 +334,16 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
     // own.
     let inline = count > 1 && !narrow(app);
     let mut about = vec![
-        medium(&title, 13., ON_SURFACE),
-        plain_line(&format!("{}, {}", one.program.label(), ago(one))),
+        whole(line_of(&title, 13., ON_SURFACE, 500).id("ask-title")),
+        whole(
+            line_of(
+                &format!("{}, {}", one.program.label(), ago(one)),
+                12.,
+                ON_SURFACE_VARIANT,
+                400,
+            )
+            .id("ask-by"),
+        ),
         group("", Style::default().grow(1.), []),
     ];
     if inline {
@@ -404,9 +422,11 @@ fn name_of(one: &Waiting, n: usize, of: &Of, shares: bool) -> V {
     if chosen {
         style = style.background(SECONDARY_CONTAINER);
     }
-    if shares {
-        style = style.grow(1.).width(Length::Px(0.));
-    }
+    // In the line of the header it gives way, and its name ends in "…".
+    style = match shares {
+        true => style.grow(1.).width(Length::Px(0.)),
+        false => style.shrink(1.),
+    };
     let name = format!("Question {}: {}", n + 1, question.name);
     let node = focusable(Role::Tab, name, style)
         .id(format!("ask-tab-{n}"))
@@ -414,7 +434,10 @@ fn name_of(one: &Waiting, n: usize, of: &Of, shares: bool) -> V {
         .shrink_to_fit_width();
     let mark = match done {
         true => symbol(&format!("ask-tab-{n}-done"), MaterialSymbol::Check, DONE),
-        false => medium(&(n + 1).to_string(), 12., color),
+        // It keeps its width whatever the names need.
+        false => {
+            whole(line_of(&(n + 1).to_string(), 12., color, 500).id(format!("ask-tab-{n}-number")))
+        }
     };
     View::new(node)
         .children([
@@ -424,7 +447,19 @@ fn name_of(one: &Waiting, n: usize, of: &Of, shares: bool) -> V {
                 true => View::new(
                     one_line(&question.name, 12., color, 500).id(format!("ask-tab-{n}-name")),
                 ),
-                false => medium(&question.name, 12., color),
+                // As wide as its text, and cut when the row has less.
+                false => View::new(
+                    Node::new(Role::Text, question.name.as_str())
+                        .id(format!("ask-tab-{n}-name"))
+                        .text(question.name.as_str())
+                        .text_wrap(TextWrap::words().max_lines(1))
+                        .styled(
+                            type_style(12., color, UI_FONT_FAMILY)
+                                .font_weight(500)
+                                .height(Length::Px(18.))
+                                .shrink(1.),
+                        ),
+                ),
             },
             pad(6.),
         ])
@@ -811,17 +846,22 @@ fn answered(said: &str) -> V {
 }
 
 /// The caller left before the answer.
-fn left(copy: String, of: &Of) -> V {
-    const TITLE: &str = "The agent no longer waits for an answer";
+fn left(copy: String, back: bool, of: &Of) -> V {
+    let (title, about) = match back {
+        true => (
+            "The question went back to the agent",
+            "Nothing was sent. Answer it in the terminal.",
+        ),
+        false => (
+            "The agent no longer waits for an answer",
+            "Nothing was sent. You can write to it in the terminal.",
+        ),
+    };
     let lines = column(
         0.,
         [
-            medium(TITLE, 14., ON_SURFACE),
-            plain(
-                "Nothing was sent. You can write to it in the terminal.",
-                13.,
-                ON_SURFACE_VARIANT,
-            ),
+            medium(title, 14., ON_SURFACE),
+            plain(about, 13., ON_SURFACE_VARIANT),
         ],
     );
     let sessions = Rc::clone(&of.sessions);
@@ -864,7 +904,7 @@ fn left(copy: String, of: &Of) -> V {
     // says where Tab goes from it.
     let keys = of.clone();
     let style = frame_style(8.).shrink(0.);
-    let node = focusable(Role::Status, TITLE, style)
+    let node = focusable(Role::Status, title, style)
         .id(HOLD)
         .tab_index(-1)
         .shrink_to_fit_width();

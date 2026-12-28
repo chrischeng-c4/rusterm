@@ -37,11 +37,11 @@ With `RUSTERM_AGENT_CONTEXT=0`, which a tab gets when the integration is switche
 |---|---|
 | `questions` | 1 to 4 |
 | `name` | 1 to 20 characters, no two equal. It names the question at the top of the panel and in the answer |
-| `question` | 1 to 300 characters |
+| `question` | 1 to 300 characters; 600 from [the hook](#the-question-tool-of-claude-code) |
 | `multiple` | optional, `false`: one choice. `true`: one or several |
 | `options` | 2 to 4 |
 | `label` | 1 to 60 characters, no two equal in one question |
-| `description` | optional, up to 200 characters |
+| `description` | optional, up to 200 characters; 300 from the hook |
 | `recommended` | optional, `true` for at most one option of a question |
 
 An own answer is always offered. It takes the place of a single choice and is added to several ones. It has up to 2000 characters.
@@ -101,13 +101,48 @@ The design is the page "Next: Questions of agents (#466)" of the canvas [Rusterm
 - One place only: below the terminal of the tab that asked. The Inspector shows only the state of its own tab, never a list.
 - Several calls of one tab are shown one after the other, the oldest first.
 - While a tab has a question, it counts as waiting: in the sidebar, on the tab, in the count at the top, in `tab list` and `tab status`, and for ⌘J. Afterwards it shows again what its program reports.
-- A tab that is not shown, or a window that is not in front, gets the notification "needs an answer" when the tab starts to wait because of a question. A tab that waited before it was asked, or that was notified a short time before, gets no second one. In a sort by status or by use the tab moves as with any other change of its status.
+- A tab that is not shown, or a window that is not in front, gets the notification "needs an answer" when the tab starts to wait because of a question. A tab that waited before it was asked gets no second one. A question comes through also when the tab was notified a short time before; between two questions of a tab there are at least 5 seconds. In a sort by status or by use the tab moves as with any other change of its status.
 - What the user does belongs to the question that was drawn: an action of one that is gone is ignored. A question can go without the user: its caller left. If the keyboard was on the question then, it stays in the area of the panel, at the notice, on no choice and no button, so that a key meant for that question reaches neither the next one nor the terminal, where it could accept something. There Esc goes back to the terminal, Tab moves on and ⌘J goes to the next question. When the notice is closed, the keyboard goes back to the terminal. A keyboard that was in the terminal stays there. A question that took the place of another one takes no click for half a second.
 - A question never takes the keyboard by itself. A click in it does, and ⌘J does: it goes to the next tab that waits and puts the keyboard on its question. Esc gives the keyboard back to the terminal.
 - With the keyboard on the question: 1 to 4 picks and puts the keyboard on that choice (with several choices, turns on and off), Tab and the arrow keys move, Enter goes on or sends (the word "Enter" stands beside the button). A click picks, and nothing is sent before the button.
 - The panel can be folded to one line. An answered question shows "Answered: …" for 3 seconds.
 - With the panel the terminal is shorter: its size changes once when the panel appears and once when it goes.
 - A question that waits costs no turn of the window and no timer.
+
+## The question tool of Claude Code
+
+Issue [#469](https://github.com/chrischeng-c4/rusterm/issues/469). When Claude Code calls its own `AskUserQuestion`, the question is shown in the window as one of `rusterm ask`, and the answer goes back to Claude Code through its hook. Claude Code then shows no screen of its own.
+
+The plugin of Rusterm ([start-hook.md](start-hook.md)) has a `PreToolUse` hook with the matcher `AskUserQuestion`. Its script, `hooks/ask`, runs `ask-hook claude` of the program that `RUSTERM_ASK_HOOK` names, only in a tab of Rusterm with the integration on. A tab has that variable from the window that opened it, so a tab that was opened before the update has to be opened again. No setting of the user is written, and the user's own hooks run beside it.
+
+The hook allows one tool, and looks at the name of the tool itself. For anything else it prints nothing and ends with 0, whatever goes wrong. Claude Code then does what it does without the hook, so it shows its own screen:
+
+| The hook says nothing when |
+|---|
+| the tool is not `AskUserQuestion`, or its input cannot be read |
+| the input has a field that the window does not show (`preview`, or one that is new), or breaks a rule of [the question](#the-question), or has two questions of the same text |
+| no window of Rusterm takes the question: it is closed, older, or refuses it |
+| a window is there and says nothing: after 60 seconds |
+| the user closes the question, or the tab is closed |
+| 590 seconds are over. The hook has 600, and the panel then says that the question went back to the agent |
+
+The answer is `updatedInput` with the input as it came and `answers`: the text of each question, as Claude Code wrote it, with the chosen labels as Claude Code wrote them. Several are joined with commas. An own answer stands alone, or behind the choices of a question with several.
+
+`header` is the name of the question; two equal names get a number. `metadata` is not shown and goes back as it came.
+
+Claude Code writes longer texts for its own tool than an agent is told to write for `rusterm ask`, so the hook may have a question of 600 characters and descriptions of 300. A very long question fills the panel, and the choices are reached by scrolling.
+
+The program ends when the script of the hook is gone, also when the script was killed and could not say so: it looks twice a second, and one that has no script at its start asks nothing. The panel then says that the agent no longer waits.
+
+A notice can stand for several questions. It says that they went back to the agent only when all of them did. A tab whose notice says so is no tab with a panel for `rustermd`: the agent asks on its own screen, and Auto-Ask treats it as any other ([auto-nudge.md](auto-nudge.md)).
+
+Limits:
+
+- While the hook waits, Claude Code shows no question, so the answer is given in the window.
+- A hook of the user that denies `AskUserQuestion` runs beside this one. Rusterm still shows the question, and Claude Code then gets the denial, whatever was answered.
+- The 590 seconds do not count while the Mac sleeps.
+- When Claude Code itself is killed or crashes and the script of the hook lives on, the question stays until the user closes it or the 590 seconds are over. An answer given there reaches nobody.
+- A question near 600 characters in a small window has to be scrolled to reach the choices.
 
 ## Time limits of the agents
 

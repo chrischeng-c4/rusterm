@@ -50,13 +50,13 @@ pub(crate) fn hold<S>(
         tty_client: None,
         call: call.clone(),
     });
-    let left = |id| {
+    let left = |id, back: bool| {
         let (reply, _) = mpsc::sync_channel(1);
         dispatch(ControlEnvelope {
             request: ControlRequest {
                 id,
                 method: super::LEFT.into(),
-                params: json!({ TOKEN: token }),
+                params: json!({ TOKEN: token, "back": back }),
             },
             reply,
             tty_client: None,
@@ -75,7 +75,7 @@ pub(crate) fn hold<S>(
             call.gone.store(true, Ordering::SeqCst);
             let why = format!("timed out waiting for {APP} UI; the question is not shown");
             let _ = write(stream, &ControlResponse::err(id.clone(), why));
-            return left(id);
+            return left(id, false);
         }
     };
     let waits = first.ok
@@ -84,7 +84,7 @@ pub(crate) fn hold<S>(
             .as_ref()
             .is_some_and(|r| r["state"] == "waiting");
     if write(stream, &first).is_err() {
-        return left(id);
+        return left(id, false);
     }
     if !waits {
         return;
@@ -94,7 +94,7 @@ pub(crate) fn hold<S>(
     drop(slot);
     let _ = stream.set_read_timeout(None);
     let Ok(out) = stream.try_clone() else {
-        return left(id);
+        return left(id, false);
     };
     let writer = std::thread::Builder::new()
         .name("rusterm-ask".into())
@@ -106,12 +106,17 @@ pub(crate) fn hold<S>(
             let _ = out.shutdown(Shutdown::Both);
         });
     if writer.is_err() {
-        return left(id);
+        return left(id, false);
     }
-    // Whatever the caller sends now is not read. The end is its leaving.
-    let mut unread = [0; 64];
-    while matches!(reader.read(&mut unread), Ok(more) if more > 0) {}
-    left(id);
+    // The end of what the caller sends is its leaving. The only thing that it
+    // says before that is that its question went back to the agent.
+    let mut said = Vec::new();
+    let mut more = [0; 64];
+    while let Ok(read @ 1..) = reader.read(&mut more) {
+        let keep = read.min(super::client::BACK.len().saturating_sub(said.len()));
+        said.extend_from_slice(&more[..keep]);
+    }
+    left(id, said == super::client::BACK);
 }
 
 fn write(mut stream: &UnixStream, response: &ControlResponse) -> std::io::Result<()> {

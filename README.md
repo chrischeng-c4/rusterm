@@ -212,7 +212,7 @@ rusterm tab open --worktree wt-probe --branch feat/probe --base main
 
 ## Agent 的提問
 
-Agent 需要您做選擇時，可用 MCP 工具 `rusterm_ask_user` 或指令 `rusterm ask`，在該分頁的終端機下方顯示 1 到 4 個選擇題。分頁會標示為等待中，⌘J 可跳到問題；回答只送回發問的程式，不會打進終端機。這只用來做選擇，不是授權。詳見[提問規格](docs/ask-user.md)。
+Agent 需要您做選擇時，可用 MCP 工具 `rusterm_ask_user` 或指令 `rusterm ask`，在該分頁的終端機下方顯示 1 到 4 個選擇題。分頁會標示為等待中，⌘J 可跳到問題；回答只送回發問的程式，不會打進終端機。Claude Code 自己的提問工具（`AskUserQuestion`）也會顯示在同一處。這只用來做選擇，不是授權。詳見[提問規格](docs/ask-user.md)。
 
 ## 從 Claude Code 執行互動指令
 
