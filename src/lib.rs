@@ -9215,6 +9215,7 @@ mod tests {
             message: None,
             progress: None,
             subtasks: 0,
+            job: None,
         };
 
         for (app, expected) in [
@@ -9556,6 +9557,7 @@ mod tests {
             message: None,
             progress: None,
             subtasks: 0,
+            job: None,
         };
         assert!(rusterm.is_outdated(7, None, Some(&working), Some(&renamed_info)));
         rusterm.session_changed(7, None, Some(&working), Some(&renamed_info), false);
