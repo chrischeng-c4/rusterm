@@ -1661,7 +1661,10 @@ fn codex_refuses_effort_before_making_anything() {
     let mut asked = codex("fix");
     asked.effort = Some("medium".into());
     let error = world.run(&asked).expect_err("codex has no --effort");
-    assert!(error.contains("codex") && error.contains("effort"), "{error}");
+    assert!(
+        error.contains("codex") && error.contains("effort"),
+        "{error}"
+    );
     assert!(world.app.methods().is_empty(), "{:?}", world.app.methods());
     world.nothing_made();
 }
@@ -1742,7 +1745,10 @@ fn a_codex_that_is_not_installed_or_exits_at_once_is_an_error() {
     fs::remove_file(world.dir.join("bin/codex")).unwrap();
     let error = new_work::run(&codex("fix"), &world.env()).unwrap_err();
     assert!(error.contains("codex is not installed"), "{error}");
-    assert!(error.contains("#7") && error.contains("branch fix"), "{error}");
+    assert!(
+        error.contains("#7") && error.contains("branch fix"),
+        "{error}"
+    );
 
     let exits = World::new();
     script(&exits.dir.join("bin/codex"), "exit 2");
@@ -1750,7 +1756,10 @@ fn a_codex_that_is_not_installed_or_exits_at_once_is_an_error() {
     env.settle = Duration::from_secs(3);
     let error = new_work::run(&codex("fix"), &env).unwrap_err();
     assert!(error.contains("codex ended"), "{error}");
-    assert!(error.contains("#7") && error.contains("branch fix"), "{error}");
+    assert!(
+        error.contains("#7") && error.contains("branch fix"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1801,7 +1810,11 @@ fn wt_exec_starts_codex_once_and_never_falls_back_to_claude_after_cleanup() {
     let launch = world.dir.join("launch");
     fs::create_dir_all(&launch).unwrap();
     fs::write(launch.join("agent"), "codex").unwrap();
-    fs::write(launch.join("launch.json"), r#"["--no-daemon","--","resume"]"#).unwrap();
+    fs::write(
+        launch.join("launch.json"),
+        r#"["--no-daemon","--","resume"]"#,
+    )
+    .unwrap();
     let bin = world.dir.join("bin");
     let status = program(&world, &["wt", "exec", launch.to_str().unwrap()])
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))

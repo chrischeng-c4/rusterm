@@ -1,13 +1,13 @@
 ---
 name: new-wt
-description: Start a separate piece of work in a new git worktree, a new Rusterm tab and a new Claude Code session. Use when the user asks to do something "in a new worktree", "in a new tab" or "in parallel", or to hand off a task to another session.
+description: Start a separate piece of work in a new git worktree, a new Rusterm tab and a new interactive agent session (claude, agy or codex). Use when the user asks to do something "in a new worktree", "in a new tab" or "in parallel", or to hand off a task to another session.
 argument-hint: "[task]"
 ---
 
 Use this for a task that stands on its own and may run beside this session. For a quick question or a small edit, do it here or with a subagent.
 
 1. Choose a short name, for example `fix-login`. It becomes the worktree and the branch, and both must be new.
-2. Choose a model and an effort for the task. For example: Haiku 5.5 `medium` for most work, Sonnet 5.6 `medium` for work that needs judgment, Opus 5.6 `low` for the few hard tasks. The levels are `low`, `medium`, `high`, `xhigh`, `max`.
+2. Choose an agent (`--agent claude|agy|codex`, default `claude`), a model and an effort for the task. For example: Haiku 5.5 `medium` for most work, Sonnet 5.6 `medium` for work that needs judgment, Opus 5.6 `low` for the few hard tasks. The levels are `low`, `medium`, `high`, `xhigh`, `max` (for `claude` and `agy`; omit `--effort` for `codex`).
 3. Write the first task into a file. The new session sees nothing of this conversation, so give the goal, the files to read, the limits, and what "done" means.
 4. Start it:
 

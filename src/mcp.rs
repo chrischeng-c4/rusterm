@@ -548,7 +548,7 @@ pub fn tool_definitions() -> Value {
         {"name":"rusterm_list_profiles","description":concat!("List ", crate::names::app!(), " profiles visible to the caller."),"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {
             "name": crate::new_work::TOOL,
-            "description": concat!("Start a separate piece of work: a new git worktree on a new branch from the latest origin/main, a new ", crate::names::app!(), " tab in it and Claude Code, or Antigravity CLI with agent agy, with a first task. Never reuses a folder or a branch. It returns when the agent runs."),
+            "description": concat!("Start a separate piece of work: a new git worktree on a new branch from the latest origin/main, a new ", crate::names::app!(), " tab in it and Claude Code, Antigravity CLI (agent agy), or Codex CLI (agent codex), with a first task. Never reuses a folder or a branch. It returns when the agent runs."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -558,7 +558,7 @@ pub fn tool_definitions() -> Value {
                     "base": {"type": "string", "description": "Start here instead; nothing is fetched."},
                     "agent": {"type": "string", "enum": crate::new_work::AGENTS},
                     "model": {"type": "string"},
-                    "effort": {"type": "string", "enum": crate::effort::LEVELS, "description": "How much the agent thinks."},
+                    "effort": {"type": "string", "enum": crate::effort::LEVELS, "description": "How much the agent thinks (claude and agy; refused for codex)."},
                     "session_name": {"type": "string", "description": "Name of the new tab; claude gets it too."},
                     "prompt": {"type": "string", "description": "The first task: goal, files, what done means."},
                     "prompt_file": {"type": "string", "description": "Absolute path of a file with the first task, instead of 'prompt'."},
