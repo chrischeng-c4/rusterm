@@ -1869,3 +1869,123 @@ fn wt_exec_starts_codex_once_and_never_falls_back_to_claude_after_cleanup() {
     assert_eq!(second.code(), Some(1));
     assert!(!world.dir.join("out/program").exists());
 }
+
+/// (#441, #444, #422) `wt exec` deduplicates isolation flags listed in
+/// `once_flags`, injects start hooks once when integration is on, keeps
+/// isolation without hooks when integration is off, and never mistakes a task
+/// after `--` for an isolation flag.
+#[test]
+fn wt_new_agy_and_codex_deduplicate_isolation_and_inject_hook_once() {
+    let agent_args = json!({
+        "agy": {
+            "args": ["--no-server", "--add-dir", "/a b"],
+            "once_flags": ["--no-server"],
+            "flags": ["--no-server"],
+            "values": [],
+            "task": false
+        },
+        "codex": {
+            "args": ["--no-daemon"],
+            "once_flags": ["--no-daemon"],
+            "more": {
+                "args": ["-c", "hooks.SessionStart=[{hooks=[{type=\"command\",command=\"sh '/a b/start' codex\"}]}]"],
+                "unless": ["hooks"]
+            },
+            "flags": ["--no-daemon"],
+            "values": ["-c"],
+            "task": true
+        }
+    })
+    .to_string();
+
+    // agy: integration ON -> `--add-dir` once, `--no-server` once (not duplicated).
+    let agy_on = World::new();
+    agy_on.app.set(|s| {
+        s.tab_env = vec![("RUSTERM_AGENT_ARGS".into(), agent_args.clone())];
+    });
+    let mut agy_req = agy("fix");
+    agy_req.prompt = Some("--no-server".into());
+    agy_on.run(&agy_req).expect("started");
+    assert_eq!(
+        agy_on.args(),
+        [
+            "--add-dir",
+            "/a b",
+            "--no-server",
+            "--prompt-interactive=--no-server",
+        ]
+    );
+
+    // agy: integration OFF -> keeps `--no-server`, no `--add-dir`.
+    let agy_off = World::new();
+    agy_off.app.set(|s| {
+        s.tab_env = vec![
+            ("RUSTERM_AGENT_ARGS".into(), agent_args.clone()),
+            ("RUSTERM_AGENT_CONTEXT".into(), "0".into()),
+        ];
+    });
+    agy_off.run(&agy("fix")).expect("started");
+    assert_eq!(agy_off.args(), ["--no-server"]);
+
+    // codex: integration ON -> `-c hooks.SessionStart=...` once, `--no-daemon` once,
+    // task `--no-daemon` after `--` preserved intact.
+    let codex_on = World::new();
+    codex_on.app.set(|s| {
+        s.tab_env = vec![("RUSTERM_AGENT_ARGS".into(), agent_args.clone())];
+    });
+    let mut codex_req = codex("fix");
+    codex_req.model = Some("gpt-5".into());
+    codex_req.prompt = Some("--no-daemon".into());
+    codex_on.run(&codex_req).expect("started");
+    assert_eq!(
+        codex_on.args(),
+        [
+            "-c",
+            "hooks.SessionStart=[{hooks=[{type=\"command\",command=\"sh '/a b/start' codex\"}]}]",
+            "--no-daemon",
+            "--model=gpt-5",
+            "--",
+            "--no-daemon",
+        ]
+    );
+
+    // codex: integration OFF -> keeps `--no-daemon`, no `-c` hook.
+    let codex_off = World::new();
+    codex_off.app.set(|s| {
+        s.tab_env = vec![
+            ("RUSTERM_AGENT_ARGS".into(), agent_args.clone()),
+            ("RUSTERM_AGENT_CONTEXT".into(), "0".into()),
+        ];
+    });
+    codex_off.run(&codex_req).expect("started");
+    assert_eq!(
+        codex_off.args(),
+        ["--no-daemon", "--model=gpt-5", "--", "--no-daemon"]
+    );
+
+    // wt exec directly with task `--no-daemon` only after `--`: must NOT treat
+    // the task after `--` as an existing `--no-daemon` flag.
+    let world = World::new();
+    let launch = world.dir.join("launch-task");
+    fs::create_dir_all(&launch).unwrap();
+    fs::write(launch.join("agent"), "codex").unwrap();
+    fs::write(launch.join("launch.json"), r#"["--","--no-daemon"]"#).unwrap();
+    let bin = world.dir.join("bin");
+    let status = program(&world, &["wt", "exec", launch.to_str().unwrap()])
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("OUT", world.dir.join("out"))
+        .env("RUSTERM_AGENT_ARGS", &agent_args)
+        .status()
+        .expect("runs");
+    assert!(status.success(), "{status}");
+    assert_eq!(
+        world.args(),
+        [
+            "--no-daemon",
+            "-c",
+            "hooks.SessionStart=[{hooks=[{type=\"command\",command=\"sh '/a b/start' codex\"}]}]",
+            "--",
+            "--no-daemon",
+        ]
+    );
+}
