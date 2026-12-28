@@ -157,14 +157,18 @@ Only a message in which the rules see a sign of a question causes a call.
    `wait for your`, `say the word`). Without one, nothing happens and no call is made.
 3. The judge sorts the message into **you are needed**, **the agent can decide it
    alone** or **no question**.
-4. The rules outside the model **win over each of its answers**. A message that names
-   one of these always counts as *you are needed*, also when the model says "decide
-   alone" or "no question": removing or replacing, merging, releasing or publishing,
-   sending to somebody outside, money in any currency, access, rights and secrets,
-   switching a service off or restarting it, and rewriting history; in English and in
-   Chinese of both scripts. The word lists are in `src/judge.rs`. They look at the
-   whole message, not only at the part that the model got, and they err on the side
-   of the user. A list never ends, so the line to the agent says the same itself.
+4. The rules outside the model **win over its answers**, with two lists, as the two
+   mistakes cost differently. Both are in `src/judge.rs`, look at the whole message
+   and not only at the part that the model got, and read English and Chinese of both
+   scripts.
+   - Against **"decide alone"** stands a wide list: removing or replacing, merging,
+     releasing or publishing, sending to somebody outside, money in any currency,
+     access, rights and secrets, switching a service off or restarting it, and
+     rewriting history. A wrong hit only shows the question to the user. A list
+     never ends, so the line to the agent says the same itself.
+   - Against **"no question"** stands a narrow list: merge, delete, release, a
+     payment of an amount, permission and force push. Here a wrong hit would turn a
+     report into a nudge.
 
 | Result | What Rusterm does |
 |---|---|
@@ -187,7 +191,8 @@ box, not after a key of the user, and at most one line between two inputs of the
 user. A key, a new turn, a question of the agent, the switch turned off or another
 judge chosen while the model thinks: the answer is dropped, and the running call is
 ended with its whole process group. The same when the tab is closed or `rustermd`
-ends. The same message is never judged twice.
+ends. A `rustermd` that is killed hard cannot do that: the call it leaves running
+ends by itself. The same message is never judged twice.
 
 ### When the judge does not answer
 
@@ -215,6 +220,8 @@ When two calls already run on the Mac, the rules decide at once, without a notic
     older version with another value is not judged.
   What cannot be read or parsed counts as a gateway, and so does a process whose
   variables macOS does not show. Only names are read; no value is kept or printed.
+  The files are read when the judge is asked, not when Claude Code started: a
+  gateway that is taken out of a file under a running session is not seen there.
   The rules decide, without a notice. The page of Auto-Ask says "Your Claude
   settings use a gateway; the rules decide" when the files of the profile or the
   managed ones say so; it does not look at single tabs or at `rustermd`. Settings of

@@ -710,8 +710,12 @@ impl AutoNudgeEngine {
         let mut judged = Judged::default();
         match answer {
             Ok(Verdict::Needed) => judged.line = needed(Notice::Nudged.reason()),
-            // The rules outside the model win over each of its answers.
-            Ok(_) if judge::must_ask(&ticket.text) => {
+            // The rules outside the model win over its answers: the wide list
+            // over "decide alone", the narrow one over "no question".
+            Ok(Verdict::Alone) if judge::must_ask(&ticket.text) => {
+                judged.line = needed(Notice::Nudged.reason());
+            }
+            Ok(Verdict::NoQuestion) if judge::must_show(&ticket.text) => {
                 judged.line = needed(Notice::Nudged.reason());
             }
             Ok(Verdict::Alone) if self.judge.alone == WhenAlone::Decide => {
@@ -1011,6 +1015,9 @@ fn attach(
             locked(&listener_engine).set_judge(settings);
         }
         DaemonEvent::ShuttingDown => {
+            // Here and in the drop of the handle: a stop that takes too long
+            // ends the process before that drop, and a handle can be dropped
+            // while the daemon goes on.
             locked(&listener_engine).drop_questions();
             listener_stop.store(true, Ordering::Relaxed);
             listener_wake.notify_all();

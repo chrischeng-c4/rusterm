@@ -916,6 +916,17 @@ pub(crate) fn feature_flag_row_2(
     value: bool,
     on_select: impl Fn(bool) -> weave_desktop::Action,
 ) -> V {
+    let segments = on_off_segments(id_prefix, title, value, on_select);
+    feature_flag_card(title, subtitle, segments)
+}
+
+/// The Off and On of [`feature_flag_row_2`].
+pub(crate) fn on_off_segments(
+    id_prefix: &str,
+    title: &str,
+    value: bool,
+    on_select: impl Fn(bool) -> weave_desktop::Action,
+) -> V {
     let segments_id = format!("{id_prefix}-segments");
     let off_id = format!("{id_prefix}-off");
     let on_id = format!("{id_prefix}-on");
@@ -933,7 +944,7 @@ pub(crate) fn feature_flag_row_2(
         ])
         .single(theme(), selected_id)
         .unwrap_or_else(|| group("", Style::row(), []));
-    feature_flag_card(title, subtitle, segments)
+    segments
 }
 
 pub(crate) fn feature_flag_row_3(

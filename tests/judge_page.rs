@@ -39,12 +39,21 @@ fn bounds(ui: &Runtime<WeaveApp>, id: &str) -> Rect {
 fn rounded_stroke(ops: &[ExtendedPaintOp], of: Rect, width: f32) -> bool {
     let near = |a: f32, b: f32| (a - b).abs() <= 2.;
     ops.iter().any(|op| {
-        matches!(op, ExtendedPaintOp::Legacy(PaintOp::ShapeStroke { rect, width: w, .. })
-            if *w == width
-                && near(rect.x, of.x)
-                && near(rect.y, of.y)
-                && near(rect.width, of.width)
-                && near(rect.height, of.height))
+        let (rect, w) = match op {
+            ExtendedPaintOp::Legacy(PaintOp::Stroke {
+                rect,
+                radius,
+                width,
+                ..
+            }) if *radius > 0. => (rect, width),
+            ExtendedPaintOp::Legacy(PaintOp::ShapeStroke { rect, width, .. }) => (rect, width),
+            _ => return false,
+        };
+        *w == width
+            && near(rect.x, of.x)
+            && near(rect.y, of.y)
+            && near(rect.width, of.width)
+            && near(rect.height, of.height)
     })
 }
 

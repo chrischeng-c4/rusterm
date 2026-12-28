@@ -1,7 +1,7 @@
 //! What the judge of #468 shows: the page of Auto-Ask in the settings dialog
 //! and the notices in a tab. Artboard `Next-question-judge`.
 
-use surface::{Align, Color, Insets, Length, Node, Role, Style};
+use surface::{Align, Color, Edges, Insets, Length, Node, Role, Style};
 use surface_app::{CursorStyle, ModalDismissal, View};
 use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action};
@@ -10,7 +10,7 @@ use weave_surface::desktop::{BannerSeverity, SegmentedChoice, SegmentedControl};
 use crate::auto_nudge::AutoNudgeNotice;
 use crate::judge::{JudgeChoice, JudgeFailure, Notice, WhenAlone};
 use crate::look::{
-    DIALOG, ON_SURFACE, ON_SURFACE_VARIANT, PRIMARY, SECONDARY_CONTAINER, SURFACE_HIGH,
+    DIALOG, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE, PRIMARY, SECONDARY_CONTAINER, SURFACE_HIGH,
     SURFACE_LOWEST,
 };
 use crate::view::{group, icon_button, inline, medium, pad, spacer, text, V};
@@ -120,6 +120,21 @@ pub(crate) fn more(state: Shared) -> V {
     )
 }
 
+/// A segmented control keeps this much free around its outline, for its focus
+/// ring. Everything else is set in by as much, so that all have one left edge.
+const AROUND_SEGMENTS: f32 = 5.;
+
+fn inset(children: impl IntoIterator<Item = V>) -> V {
+    let beside = Edges {
+        left: AROUND_SEGMENTS,
+        right: AROUND_SEGMENTS,
+        top: 0.,
+        bottom: 0.,
+    };
+    let style = Style::column().gap(10.).padding_edges(beside);
+    group("", style, children)
+}
+
 /// One of the judges.
 fn radio(
     state: Shared,
@@ -136,6 +151,7 @@ fn radio(
         .gap(10.)
         .radius(12.)
         .align(Align::Center)
+        .border(1., if choice == chosen { PRIMARY } else { OUTLINE })
         .background(if choice == chosen {
             SECONDARY_CONTAINER
         } else {
@@ -144,7 +160,8 @@ fn radio(
         .state_layer(ON_SURFACE);
     let node = crate::look::focusable(Role::Radio, title, style)
         .id(id)
-        .checked(choice == chosen);
+        .checked(choice == chosen)
+        .focus_outline_radius(12.);
     let mark = if choice == chosen { "◉" } else { "○" };
     View::new(node)
         .children([
@@ -175,16 +192,28 @@ pub(crate) fn dialog(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     };
     let on_off = {
         let ui = ui.clone();
-        crate::dialog::feature_flag_row_2(
+        let segments = crate::dialog::on_off_segments(
             "judge-auto-ask",
             "Auto-Ask",
-            "When an agent ends with a question in its text, show it as a question with answers. Workspaces and tabs can override this.",
             app.features.auto_nudge,
             move |enabled| {
                 let ui = ui.clone();
                 action(move || crate::set_global_auto_nudge(state, &ui, enabled))
             },
-        )
+        );
+        let header = inset([group(
+            "",
+            Style::column().gap(2.),
+            [
+                medium("Auto-Ask", 13., ON_SURFACE),
+                text(
+                    "When an agent ends with a question in its text, show it as a question with answers. Workspaces and tabs can override this.",
+                    11.,
+                    ON_SURFACE_VARIANT,
+                ),
+            ],
+        )]);
+        group("", Style::column().gap(8.), [header, segments])
     };
     let alone = |value: WhenAlone| {
         action(move || {
@@ -224,6 +253,7 @@ pub(crate) fn dialog(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     )
     .children([
         on_off,
+        inset([
         medium("Who judges whether you are needed", 13., ON_SURFACE),
         radio(
             state,
@@ -258,12 +288,13 @@ pub(crate) fn dialog(app: &Rusterm, state: Shared, ui: &Ui) -> V {
             ON_SURFACE_VARIANT,
         ),
         medium("When the agent can decide it alone", 13., ON_SURFACE),
+        ]),
         segments,
-        text(
+        inset([text(
             "Never told for a merge, a deletion, a release, a cost or a permission: those are always shown to you.",
             11.,
             ON_SURFACE_VARIANT,
-        ),
+        )]),
     ])
     .vertical_touch_scroll()
     .accessibility_scroll_pages();
@@ -289,14 +320,14 @@ pub(crate) fn dialog(app: &Rusterm, state: Shared, ui: &Ui) -> V {
             .styled(
                 Style::column()
                     .width(Length::Px(width))
-                    .padding(24.)
+                    .padding(24. - AROUND_SEGMENTS)
                     .gap(14.)
                     .radius(16.)
                     .background(DIALOG)
                     .foreground(ON_SURFACE),
             ),
     )
-    .children([header, body, footer]);
+    .children([inset([header]), body, inset([footer])]);
     let backdrop = Node::new(Role::Group, "").id("judge-backdrop").styled(
         Style::column()
             .align(Align::Center)

@@ -150,10 +150,16 @@ pub fn has_sign(text: &str) -> bool {
     text.contains(['?', '？']) || WAITS.iter().any(|words| lower.contains(words))
 }
 
-// What always goes to the user, by kind: removing or replacing, merging and
-// publishing, sending to somebody outside, money, access and rights and
-// secrets, switching a service off, history. A list never ends: the line that
-// tells an agent to decide says the same itself.
+// Two lists, as the two mistakes cost differently.
+//
+// The wide one stands against "decide it yourself": a wrong hit only shows a
+// question to the user. By kind: removing or replacing, merging and publishing,
+// sending to somebody outside, money, access and rights and secrets, switching
+// a service off, history. A list never ends: the line that tells an agent to
+// decide says the same itself.
+//
+// The narrow one, [`must_show`], stands against "no question": there a wrong
+// hit turns a report into a nudge.
 
 /// English words.
 const WORDS: &str = "\
@@ -181,7 +187,8 @@ const WORDS: &str = "\
     expose exposes exposed invite invites revoke revokes revoking revoked \
     shutdown downtime disable disables disabled disabling restart restarts restarting restarted \
     reboot reboots rebooting migrate migrates migrating migration production install installs \
-    installed installing close";
+    installed installing close rmdir cancel cancels cancelled canceled cancelling force forces \
+    forced forcing lawyer lawyers";
 
 /// The same in more than one word.
 const PHRASES: &[&str] = &[
@@ -223,6 +230,12 @@ const PHRASES: &[&str] = &[
     "stop the server",
     "stop the service",
     "stop production",
+    "on main",
+    "to main",
+    "into main",
+    "get rid of",
+    "reply to",
+    "respond to",
 ];
 
 /// Verbs that switch a thing off together with a word after them, also with the
@@ -233,6 +246,19 @@ const PAIRS: &[(&[&str], &[&str])] = &[
     (
         &["shut", "shuts", "shutting", "power", "powering"],
         &["off", "down"],
+    ),
+    (
+        &["stop", "stops", "stopped", "stopping"],
+        &[
+            "server",
+            "service",
+            "database",
+            "db",
+            "cluster",
+            "instance",
+            "daemon",
+            "production",
+        ],
     ),
     (
         &["take", "takes", "took", "taken", "taking", "bring", "tear"],
@@ -253,7 +279,7 @@ const CHINESE: &str = "\
     塊錢 每月 每年 月費 年費 升級方案 \
     權限 授權 允許 核准 批准 登入 管理員 密鑰 金鑰 密碼 憑證 私鑰 權杖 開放 防火牆 連接埠 白名單 帳號 停權 \
     停機 停用 停掉 停服 停止服務 暫停服務 中斷服務 下線 下架 關機 關站 關掉 關閉 重啟 重開 遷移 正式環境 安裝 \
-    改寫歷史 重寫歷史 改歷史 ";
+    改寫歷史 重寫歷史 改歷史 扔掉 清一清 發信 代您 代你 簽署 簽約 簽合約 正式站 提交";
 
 /// The same, simplified.
 const SIMPLIFIED: &str = "\
@@ -264,19 +290,18 @@ const SIMPLIFIED: &str = "\
     块钱 每月 每年 月费 年费 升级方案 \
     权限 授权 允许 核准 登录 管理员 密钥 密码 凭证 私钥 开放 防火墙 端口 白名单 账号 停权 \
     停机 停用 停掉 停服 停止服务 暂停服务 中断服务 下线 下架 关机 关站 关掉 关闭 重启 迁移 正式环境 安装 \
-    改写历史 重写历史 改历史";
+    改写历史 重写历史 改历史 扔掉 清一清 发信 代您 代你 签署 签约 签合同 正式站 提交";
 
-/// Signs of money and of rights: a currency sign beside a number, an amount in
-/// Chinese, and the widest mode of a file.
-fn has_amount(lower: &str) -> bool {
+/// Whether an amount of money stands in the text: a currency sign beside a
+/// number, or a number with a Chinese unit.
+fn has_money(lower: &str) -> bool {
     let signs = ['$', '€', '£', '¥', '₩', '₹'];
     let chars: Vec<char> = lower.chars().filter(|c| *c != ' ').collect();
-    let priced = chars.windows(2).any(|pair| {
+    chars.windows(2).any(|pair| {
         signs.contains(&pair[0]) && pair[1].is_ascii_digit()
             || pair[0].is_ascii_digit() && signs.contains(&pair[1])
             || pair[0].is_ascii_digit() && matches!(pair[1], '元' | '塊' | '块')
-    });
-    priced || lower.contains("777")
+    })
 }
 
 /// Whether two words of a pair stand near each other.
@@ -306,7 +331,50 @@ pub fn must_ask(text: &str) -> bool {
             .split_whitespace()
             .chain(SIMPLIFIED.split_whitespace())
             .any(|word| lower.contains(word))
-        || has_amount(&lower)
+        || has_money(&lower)
+        // The widest mode of a file.
+        || lower.contains("777")
+}
+
+/// The narrow list: words that show a question also when the model reads none.
+const SHOWN_WORDS: &str = "merge merges merged merging delete deletes deleted deleting deletion \
+    release releases released releasing permission permissions";
+
+const SHOWN_PHRASES: &[&str] = &[
+    "force push",
+    "force-push",
+    "合併",
+    "合并",
+    "併入",
+    "并入",
+    "刪",
+    "删",
+    "發佈",
+    "發布",
+    "發版",
+    "发布",
+    "发版",
+    "權限",
+    "权限",
+    "強制推送",
+    "强制推送",
+    "強推",
+    "强推",
+];
+
+/// Paying, which counts together with an amount.
+const PAYS: &[&str] = &["pay ", "pays ", "paying ", "payment", "付", "扣款", "刷卡"];
+
+/// Whether the message is shown to the user also when the model reads no
+/// question in it: a merge, a deletion, a release, a payment of an amount, a
+/// permission or a force push.
+pub fn must_show(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .any(|word| SHOWN_WORDS.split_whitespace().any(|w| w == word))
+        || SHOWN_PHRASES.iter().any(|phrase| lower.contains(phrase))
+        || has_money(&lower) && PAYS.iter().any(|word| lower.contains(word))
 }
 
 /// The end of the message, at most [`MESSAGE_LIMIT`] characters.
