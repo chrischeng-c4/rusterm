@@ -78,6 +78,10 @@ jobs:
           toolchain: 1.99.1
           components: clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          # A cache of a pull request has the key of the one of main, and all of
+          # them together may have 10 GB (#487).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The devtools feature changes what is built, so check that form too.
       - run: cargo clippy --workspace --all-targets --features devtools --locked -- -D warnings
@@ -105,6 +109,10 @@ jobs:
       # compile every dependency on each run. The two parts share one cache: it
       # holds only the dependencies, and both need the same.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          # A cache of a pull request has the key of the one of main, and all of
+          # them together may have 10 GB (#487).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: ./scripts/test-part.sh ${{ matrix.part }}
 
   # GitHub counts a skipped check as passed, so this job always runs. Its name is
