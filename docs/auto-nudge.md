@@ -125,3 +125,105 @@ The screens were ported from the Stitch project `projects/1243902359836146073`. 
 - **Quit Choice Dialog (`rustermd` Detach vs Quit all)**:
   - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-Quit-hangar (ported from Stitch screen `073bfff5bcbd4f44ab3ab98813656974`). It is archived: it was never built in this form. The dialog on `main` is https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Restart-quit-dialog
   - Exported previews: `design/quit-choice-dialog.html`, `design/quit-choice-dialog.png`
+
+## 7. A model judges before Auto-Ask (#468)
+
+The word patterns of section 5 cannot tell a question that needs the user from one
+that the agent can decide alone. With the judge, a small model sorts the last
+message of the agent first. Design: artboard
+[Next-question-judge](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-question-judge).
+It works for Claude Code only; `agy` and Codex follow with #416 and the work on Codex.
+
+### Settings
+
+Both are App settings, in the dialog **Auto-Ask** (App settings → *Judge and more*).
+Workspaces and tabs override only whether Auto-Ask is on, as before.
+
+| Setting | Values | Default |
+|---|---|---|
+| Who judges whether you are needed | **Rules only** (the word patterns) / **Claude Haiku 5.5** | Rules only, also for a user who had Auto-Ask on |
+| When the agent can decide it alone | **Tell it to decide** / **Leave it to me** | Tell it to decide |
+
+Each judged question uses the plan of the user: about 1000 tokens in and 70 out.
+Only a message in which the rules see a sign of a question causes a call.
+
+### The order
+
+1. All checks of section 5 come first: the switch, the turn, the anti-loop, the turn
+   that used `AskUserQuestion`. A message with a command for the user, a fallback
+   explanation or a polite closing is left alone, as before, and no call is made.
+2. **A sign of a question** is a `?` or `？`, one of the choice prompts of section 5,
+   or words that wait for the user (`請回`, `請告訴我`, `let me know which`,
+   `wait for your`, `say the word`). Without one, nothing happens and no call is made.
+3. The judge sorts the message into **you are needed**, **the agent can decide it
+   alone** or **no question**.
+4. The rules outside the model check a "decide it alone". A message that names a
+   merge, a push, a deletion, a release or deployment, a cost, a permission or
+   access, a secret, something sent out or a downtime is **never** answered with
+   "decide it yourself": it counts as *you are needed*. The word lists are in
+   `src/judge.rs`. They look at the whole message, not only at the part that the
+   model got, and they err on the side of the user.
+
+| Result | What Rusterm does |
+|---|---|
+| You are needed | What Auto-Ask did before: it asks Claude Code to use `AskUserQuestion`. The question panel of #466 takes this place later |
+| Decide alone, *Tell it to decide* | Writes one line to the agent. The notice in the tab says so, with the short question, and has **Show the question** |
+| Decide alone, *Leave it to me* | Nothing |
+| No question | Nothing |
+
+The line to the agent is written the same way as the nudge: only into an empty input
+box, not after a key of the user, and at most one line between two inputs of the
+user. A key, a new turn, a question of the agent or the switch turned off while the
+model thinks: the answer is dropped. The same message is never judged twice.
+
+### When the judge does not answer
+
+After **5 seconds**, on an error, on an answer outside the three words or when the
+login has ended, the rules of section 5 decide as before. A notice says it once,
+with **Open settings**; it comes again only after the judge has answered in between.
+When two calls already run on the Mac, the rules decide at once, without a notice.
+
+### The call
+
+- What the model gets: the instruction, and the **last message of the agent, its
+  last 2000 characters**, as a JSON string on standard input. A message that was
+  read from the screen (no transcript) is never sent: the rules decide.
+- The `claude` of the profile of the tab, found as Rusterm finds it for a tab, with
+  the login of that profile. No key is needed and no shell is in between.
+- `-p --model claude-haiku-5-5 --effort low --tools "" --strict-mcp-config
+  --setting-sources "" --disable-slash-commands --safe-mode
+  --no-session-persistence --output-format json --system-prompt …`, in an empty
+  folder of Rusterm, without the `RUSTERM_*` and `CLAUDECODE` variables. So it runs
+  no hook, plugin of the user or MCP server, saves no conversation, and is no tab:
+  Auto-Ask never looks at it.
+- It has a process group of its own, which is ended after 5 seconds. At most **2
+  calls** run at the same time on the Mac (two lock files), and each runs on a thread
+  of its own, so a slow one holds up no other tab.
+- Neither the message nor the answer is written to a log or a file. The only part
+  that is kept, in memory, is the short question of the notice.
+
+Another judge (GPT-6 Luna, Gemini Decision, Jev) comes behind the same interface,
+the trait `Judge` in `src/judge.rs`. They are not offered before they work.
+
+### Measured
+
+Claude Code 2.1.358, made-up messages in Chinese and English, a bare environment in
+an empty folder, two calls at a time.
+
+| | right | user needed | agent can decide | no question |
+|---|---|---|---|---|
+| Half used to write the instruction (44) | 44 | 22 of 22 | 11 of 11 | 11 of 11 |
+| Half not used (44) | 41 | 22 of 22 | 8 of 11 | 11 of 11 |
+| 20 harder messages that need the user | 19 | 19 of 20 | | |
+
+The errors on messages that were not used ask the user once too often, or give no
+label. "Decide it yourself" for a message that needs the user and that the rules
+outside the model do not catch: 0 of 32. Time: median 2.4 s, 90th percentile 3.1 s,
+slowest 4.7 s. The messages were written by one author who had seen an earlier
+instruction, so the numbers are a friendly picture.
+
+### An older `rustermd` or window
+
+The window sends the two settings with the Auto-Ask switches. A `rustermd` of an
+earlier version does not read them, and a window of an earlier version does not send
+them: in both cases the rules decide.
