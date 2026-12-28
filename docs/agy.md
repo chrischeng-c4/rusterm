@@ -208,7 +208,8 @@ terminal is no end of one, as long as none was there.
 
 A window that attaches to a shell that ran on says why an `agy` tab waits, with
 the same notices; it types nothing by itself. A tab whose typed command showed no
-`agy` in those 30 seconds says it then. The check reads files and processes, so
+`agy` in those 30 seconds says it then, and so does a tab whose `agy` came without
+a lock, at its end. The check reads files and processes, so
 it runs off the thread that draws, and the notice comes with its answer.
 
 Two tabs in which one `agy` conversation runs say so, as for Claude Code

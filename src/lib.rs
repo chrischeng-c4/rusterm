@@ -1357,6 +1357,9 @@ pub struct Rusterm {
     /// The conversations that a tab resumes just now.
     pub(crate) typed: resume_notice::Typed,
     pub(crate) notice_tx: Option<resume_notice::Answers>,
+    /// The tabs with a conversation of Claude Code and one of `agy` that take
+    /// the one of `agy`, as the last question of "Stop all" asked.
+    pub(crate) agy_taken: std::collections::HashSet<String>,
     /// The tabs whose conversation is asked about.
     pub(crate) looks: resume_look::Looks,
     /// The custom profiles that were seen signed in.
@@ -1493,6 +1496,7 @@ impl Rusterm {
             two_tabs_hidden: Default::default(),
             typed: Default::default(),
             notice_tx: None,
+            agy_taken: Default::default(),
             looks: Default::default(),
             signed_in: Default::default(),
             resume_tx: None,

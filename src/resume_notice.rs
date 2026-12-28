@@ -273,6 +273,8 @@ pub(crate) enum Kind {
     First,
     /// The same for a conversation of `agy`.
     FirstAgy,
+    /// Which of the two conversations of a tab is resumed.
+    WhoResumes,
     /// Types nothing.
     Check,
     /// "Resume" of the notice.
@@ -319,7 +321,33 @@ pub(crate) struct Told {
     outcome: Outcome,
 }
 
+/// The answer about a conversation of `agy` of which nothing was noted.
+fn agy_checked(tab_id: String, id: String, live: Option<SessionId>, state: State) -> Told {
+    let outcome = match state {
+        State::Free => Outcome::Free,
+        state => Outcome::Refused(state),
+    };
+    Told {
+        kind: Kind::FirstAgy,
+        tab_id,
+        id,
+        live,
+        outcome,
+    }
+}
+
 impl Told {
+    /// Nothing to say about the tab.
+    fn nothing(tab_id: String) -> Self {
+        Self {
+            kind: Kind::WhoResumes,
+            tab_id,
+            id: String::new(),
+            live: None,
+            outcome: Outcome::NotTyped,
+        }
+    }
+
     pub(crate) fn tab_id(&self) -> &str {
         &self.tab_id
     }
@@ -537,18 +565,94 @@ impl Rusterm {
         let live = self.tab(tab_id).and_then(|(_, tab)| tab.live);
         let (home, tab_id, id) = (Places::current().home, tab_id.to_owned(), id.to_owned());
         self.off_this_thread(move || {
-            let outcome = match crate::agy_resume::check(home.as_deref(), &id) {
-                State::Free => Outcome::Free,
-                state => Outcome::Refused(state),
+            let state = crate::agy_resume::check(home.as_deref(), &id);
+            agy_checked(tab_id, id, live, state)
+        });
+    }
+
+    /// A tab with a conversation of each: the transcripts say which one it
+    /// waits for, and they can be long. So all of it is asked off this thread.
+    pub(crate) fn check_both_first(&mut self, tab: Session, places: Places, binding: Binding) {
+        let gone = self.holders_gone;
+        let waits = tab.waiting_claude_session_id.clone();
+        let waits = waits.filter(|id| Some(id) != tab.claude_session_id.as_ref());
+        let claude = waits.and_then(|id| {
+            let click = self.click(&tab.tab_id, &id)?;
+            Some((id, Press::new(Kind::First, click, tab.live, None)))
+        });
+        self.off_this_thread(move || {
+            let mut guards = Default::default();
+            let of = (&places, &binding);
+            if crate::resume_once::agy_first(&tab, of, gone, &mut guards) {
+                let id = tab.waiting_agy().unwrap_or_default().to_owned();
+                let state = crate::agy_resume::check(places.home.as_deref(), &id);
+                return agy_checked(tab.tab_id.clone(), id, tab.live, state);
+            }
+            let Some((id, press)) = claude else {
+                return Told::nothing(tab.tab_id.clone());
             };
-            Told {
-                kind: Kind::FirstAgy,
-                tab_id,
-                id,
-                live,
-                outcome,
+            let guard = Guard::of(&places, &binding.profile_id);
+            let mut guard = match gone {
+                Some(at) => guard.holders_gone(at),
+                None => guard,
+            };
+            match guard.ask(&id) {
+                // It has to be watched first.
+                Answer::Free(free) if free.written.is_some() => press.run(),
+                answer => Told {
+                    kind: Kind::First,
+                    tab_id: tab.tab_id.clone(),
+                    id,
+                    live: tab.live,
+                    outcome: Outcome::Refused(guard.state(&answer)),
+                },
             }
         });
+    }
+
+    /// Asks for each tab with a conversation of both which one is resumed.
+    pub(crate) fn ask_who_resumes(&mut self) {
+        self.agy_taken.clear();
+        let places = Places::current();
+        let mut both = Vec::new();
+        for desk in &self.profiles {
+            let profile = desk.profile.binding().profile_id;
+            for tab in desk.workspaces.iter().flat_map(|w| &w.sessions) {
+                let claude = [&tab.claude_session_id, &tab.waiting_claude_session_id];
+                let claude: Vec<_> = claude
+                    .into_iter()
+                    .flatten()
+                    .filter(|id| crate::claude_session::is_valid_session_id(id))
+                    .cloned()
+                    .collect();
+                let agy = tab.other_agent.as_ref();
+                let agy = agy.filter(|a| a.kind == crate::other_agent::AGY && a.is_well_formed());
+                if let Some(agy) = agy.filter(|_| !claude.is_empty()) {
+                    let agy = agy.session_id.clone();
+                    both.push((tab.tab_id.clone(), agy, claude, profile.clone()));
+                }
+            }
+        }
+        for (tab_id, id, claude, profile) in both {
+            let places = places.clone();
+            self.off_this_thread(move || {
+                let claude: Vec<_> = claude.iter().map(String::as_str).collect();
+                let of = (&places, profile.as_str());
+                let mut guards = Default::default();
+                let agy = crate::resume_once::agy_used_last(&id, &claude, of, None, &mut guards);
+                Told {
+                    kind: Kind::WhoResumes,
+                    tab_id,
+                    id,
+                    live: None,
+                    outcome: if agy {
+                        Outcome::Free
+                    } else {
+                        Outcome::NotTyped
+                    },
+                }
+            });
+        }
     }
 
     /// The answer of [`Self::check_agy_first`].
@@ -556,8 +660,8 @@ impl Rusterm {
         let waits = self.tab(tab_id).is_some_and(|(_, tab)| {
             tab.waiting_agy() == Some(id) && !tab.asked_agy() && !tab.runs_its_own()
         });
-        let noted = self.notices.get(tab_id);
-        if !waits || noted.is_some_and(|notice| notice.agy && notice.id == id) {
+        // A notice that is there stays, also one of Claude Code.
+        if !waits || self.notice(tab_id).is_some() {
             return;
         }
         // Another tab may have been given it while it was asked about.
@@ -776,6 +880,12 @@ impl Rusterm {
 
     /// The same, for a tab whose ids are decided.
     pub(crate) fn is_told(&mut self, told: Told) {
+        if told.kind == Kind::WhoResumes {
+            if matches!(told.outcome, Outcome::Free) {
+                self.agy_taken.insert(told.tab_id);
+            }
+            return;
+        }
         if told.kind == Kind::Copy {
             self.follow_command(told);
             return;

@@ -17,11 +17,9 @@ use crate::live::SessionId;
 use crate::look::{ON_SURFACE_VARIANT, WAITING};
 use crate::restart_claude::WouldEnd;
 use crate::restart_window::{Flush, Flushed};
-use crate::resume_guard::Places;
 use crate::sessions::Sessions;
 use crate::store::Saved;
 use crate::{Program, Rusterm, Session, Shared};
-use std::collections::HashMap;
 
 /// How long a look for the Claude sessions may take.
 pub(crate) const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -199,38 +197,21 @@ impl Rusterm {
         missing
     }
 
-    /// Asks for each tab with a conversation of both which one is resumed.
-    pub(crate) fn ask_who_resumes(&mut self) {}
-
     /// How many saved tabs resume a conversation, and how many do not. A tab
     /// with one of Claude Code and one of `agy` counts as the one that the
     /// resume takes.
     pub(crate) fn saved_counts(&self) -> crate::daemon_upgrade::Saved {
-        let places = Places::current();
-        let mut guards = HashMap::new();
         let mut saved = crate::daemon_upgrade::Saved::default();
         for desk in &self.profiles {
-            let binding = desk.profile.binding();
             for tab in desk.workspaces.iter().flat_map(|w| &w.sessions) {
                 let claude = [&tab.claude_session_id, &tab.waiting_claude_session_id];
                 let claude: Vec<_> = claude.into_iter().flatten().map(String::as_str).collect();
                 let agy = tab.other_agent.as_ref();
                 let agy = agy.filter(|a| a.kind == crate::other_agent::AGY && a.is_well_formed());
-                let takes_agy = agy.is_some_and(|agy| {
-                    let claude: Vec<_> = claude
-                        .iter()
-                        .copied()
-                        .filter(|id| is_valid_session_id(id))
-                        .collect();
-                    let of = (&places, binding.profile_id.as_str());
-                    crate::resume_once::agy_used_last(
-                        &agy.session_id,
-                        &claude,
-                        of,
-                        None,
-                        &mut guards,
-                    )
-                });
+                // With one of each, `ask_who_resumes` has read the transcripts.
+                let takes_agy = agy.is_some()
+                    && (!claude.iter().any(|id| is_valid_session_id(id))
+                        || self.agy_taken.contains(&tab.tab_id));
                 saved.agy += usize::from(takes_agy);
                 match claude.is_empty() && agy.is_none() {
                     true => saved.others += 1,
@@ -405,6 +386,9 @@ fn put(state: Shared, stop: Stop) -> bool {
     state.1.update(|h| {
         h.quit_dialog = None;
         h.restart_ask = Some(Ask::new(stop));
+        if matches!(stop, Stop::Update { .. }) {
+            h.ask_who_resumes();
+        }
     });
     true
 }
