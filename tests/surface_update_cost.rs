@@ -7,6 +7,7 @@
 
 mod support;
 
+use std::collections::HashMap;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -29,15 +30,23 @@ const SIZE: (f32, f32) = (1440., 900.);
 struct Counting {
     renderer: Renderer,
     measures: usize,
+    by_text: HashMap<String, usize>,
+}
+
+impl Counting {
+    fn count(&mut self, text: &str) {
+        self.measures += 1;
+        *self.by_text.entry(text.to_owned()).or_default() += 1;
+    }
 }
 
 impl TextMeasurer for Counting {
     fn measure(&mut self, text: &str, size: f32, width: Option<f32>) -> (f32, f32) {
-        self.measures += 1;
+        self.count(text);
         self.renderer.text.measure(text, size, width)
     }
     fn measure_text(&mut self, text: &str, style: &TextStyle, width: Option<f32>) -> (f32, f32) {
-        self.measures += 1;
+        self.count(text);
         self.renderer.text.measure_text(text, style, width)
     }
     fn measure_spans(
@@ -46,7 +55,12 @@ impl TextMeasurer for Counting {
         style: &TextStyle,
         width: Option<f32>,
     ) -> (f32, f32) {
-        self.measures += 1;
+        self.count(
+            &spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>(),
+        );
         self.renderer.text.measure_spans(spans, style, width)
     }
     fn measure_wrapped(
@@ -56,14 +70,14 @@ impl TextMeasurer for Counting {
         wrap: TextWrap,
         width: Option<f32>,
     ) -> WrappedMeasure {
-        self.measures += 1;
+        self.count(text);
         self.renderer.text.measure_wrapped(text, style, wrap, width)
     }
     fn cell_metrics(&mut self, style: &TextStyle) -> CellMetrics {
         self.renderer.text.cell_metrics(style)
     }
     fn text_layout(&mut self, text: &str, size: f32, width: Option<f32>) -> TextLayout {
-        self.measures += 1;
+        self.count(text);
         self.renderer.text.text_layout(text, size, width)
     }
     fn text_layout_styled(
@@ -72,7 +86,7 @@ impl TextMeasurer for Counting {
         style: &TextStyle,
         width: Option<f32>,
     ) -> TextLayout {
-        self.measures += 1;
+        self.count(text);
         self.renderer.text.text_layout_styled(text, style, width)
     }
     fn text_layout_aligned_styled(
@@ -82,7 +96,7 @@ impl TextMeasurer for Counting {
         width: f32,
         alignment: TextAlignment,
     ) -> TextLayout {
-        self.measures += 1;
+        self.count(text);
         self.renderer
             .text
             .text_layout_aligned_styled(text, style, width, alignment)
@@ -104,6 +118,7 @@ fn measurer() -> Counting {
     Counting {
         renderer,
         measures: 0,
+        by_text: HashMap::new(),
     }
 }
 
@@ -162,17 +177,21 @@ fn view_and_layout(measure: &mut Counting) {
         drop(made);
     }
     let (mut layout, mut counts) = (Vec::new(), Vec::new());
+    let mut last = None;
     for _ in 0..SAMPLES {
         // A new runtime has no layout from before.
         let mut runtime = Runtime::new(rusterm::app(|| {}, thirty_tabs())).expect("a window");
         measure.measures = 0;
+        measure.by_text.clear();
         let start = Instant::now();
         runtime
             .render_extended(SIZE.0, SIZE.1, measure)
             .expect("a frame");
         layout.push(ms(start));
         counts.push(measure.measures);
+        last = Some(runtime);
     }
+    most_measured(measure, &last.expect("a window"));
     let (low, mid) = median(view);
     println!("view of {TABS} tabs: lowest {low:.3} median {mid:.3} ms, text measures 0");
     let (low, mid) = median(layout);
@@ -182,6 +201,32 @@ fn view_and_layout(measure: &mut Counting) {
          text measures median {}",
         counts[counts.len() / 2]
     );
+}
+
+/// The ten texts of the window that one layout measured most, each with the
+/// depth of the first node in the tree that has it.
+fn most_measured(measure: &Counting, runtime: &Runtime<WeaveApp>) {
+    let dom = runtime.dom();
+    let mut depths: HashMap<String, usize> = HashMap::new();
+    let mut left = vec![(dom.by_id("window").expect("the window"), 0)];
+    while let Some((id, depth)) = left.pop() {
+        if let Some(text) = dom.get(id).expect("a node").text_value() {
+            depths.entry(text.to_owned()).or_insert(depth);
+        }
+        let children: Vec<_> = dom.children(id).collect();
+        left.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
+    }
+    let mut most: Vec<_> = measure.by_text.iter().collect();
+    most.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+    println!(
+        "measured in the last layout: {} different texts",
+        most.len()
+    );
+    for (text, times) in most.iter().take(10) {
+        let depth = depths.get(*text).map_or("-".to_owned(), usize::to_string);
+        let short: String = text.chars().take(40).collect();
+        println!("  {times:>3} times, depth {depth:>2}: {short:?}");
+    }
 }
 
 /// From a key to the picture that shows it: through the program in the tab,
