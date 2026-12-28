@@ -773,6 +773,7 @@ mod tests {
             id: "y".to_owned(),
             name: None,
             resumed: None,
+            derived: false,
         };
         shown.session_changed(77, None, None, Some(&seen), false);
         let first = &shown.workspaces[0].sessions[0].claude_session_id;

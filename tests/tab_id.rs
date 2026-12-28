@@ -505,6 +505,10 @@ fn the_mcp_tools_accept_the_uuid() {
         ("rusterm_pin_tab", by_id(json!({ "pinned": false }))),
         ("rusterm_wait_session", by_id(json!({}))),
         (
+            "rusterm_rename_tab",
+            by_id(json!({ "session_name": "by-id" })),
+        ),
+        (
             "rusterm_set_tab_auto_nudge",
             by_id(json!({ "mode": "off" })),
         ),

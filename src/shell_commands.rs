@@ -87,6 +87,8 @@ struct Open {
     focus: bool,
     reuse: bool,
     cmd: Option<String>,
+    /// `--session-name`, which was checked.
+    name: Option<String>,
 }
 
 /// What the thread of `tab open` found.
@@ -141,6 +143,10 @@ pub(crate) fn tab_open(
         focus: flag("focus", true),
         reuse: flag("reuse_existing", false),
         cmd: text("cmd"),
+        // Checked before a worktree or a tab is made.
+        name: text("session_name")
+            .map(|name| crate::pane_name::checked(&name))
+            .transpose()?,
     };
     // The folders of the tabs that could be used again. To resolve them asks
     // the disk, so the thread does it.
@@ -364,7 +370,7 @@ fn add_tab_here(
         sessions.show(shown);
     }
 
-    let answer = json!({
+    let mut answer = json!({
         "session_id": number,
         "workspace": ws_name,
         "profile_id": open.binding.profile_id,
@@ -375,6 +381,7 @@ fn add_tab_here(
         "branch": branch,
         "reused": false,
     });
+    name_tab(shared, &open, &open.tab_id, &mut answer);
     type_then_answer(sessions, open.cmd, Some(number), answer, call)
 }
 
@@ -501,6 +508,24 @@ fn use_again(
     answer_again(shared, sessions, open, existing, want, call)
 }
 
+/// Names the pane of the tab `tab_id` as `tab open` was asked, and says so in
+/// its answer.
+fn name_tab((state, set_state): Shared, open: &Open, tab_id: &str, answer: &mut Value) {
+    let Some(name) = &open.name else {
+        return;
+    };
+    let place = state.with(|h| {
+        h.workspaces.iter().enumerate().find_map(|(w, ws)| {
+            let t = ws.sessions.iter().position(|s| s.tab_id == tab_id)?;
+            Some((w, t))
+        })
+    });
+    if let Some((ws_idx, tab_idx)) = place {
+        set_state.update(|h| h.name_pane_at(ws_idx, tab_idx, name));
+        answer["session_name"] = json!(name);
+    }
+}
+
 /// Shows the tab that is used again, if wanted, and answers with it.
 fn answer_again(
     (state, set_state): Shared,
@@ -557,7 +582,7 @@ fn answer_again(
             git_head::branch_for(&want),
         ),
     };
-    let answer = json!({
+    let mut answer = json!({
         "session_id": number,
         "tab_id": existing.tab_id,
         "name": existing.name,
@@ -570,6 +595,7 @@ fn answer_again(
         "branch": branch,
         "reused": true,
     });
+    name_tab((state, set_state), &open, &existing.tab_id, &mut answer);
     type_then_answer(sessions, open.cmd, number, answer, call)
 }
 

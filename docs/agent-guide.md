@@ -13,6 +13,8 @@ rusterm tab status 12 --json
 
 Discovery lists repositories or worktrees and their open_session_ids. A tab's session_id is a Rusterm number (including 0), distinct from its index, display name and claude_session_id. Skip null IDs. If a name is ambiguous, resolve the workspace, path and branch first.
 
+A tab can have a name (`session_name`): `rusterm tab rename 12 api-check` sets it, `tab open --session-name` gives it at the start, and `msg send` and `tab send` take it as `<tab>`. Renaming types nothing into the agent. See [pane-names.md](pane-names.md).
+
 ## Open a workspace, shell or worker
 
 Creating a workspace also opens its first shell. Use an existing directory. Use `--bg` to preserve focus. The following are alternatives.

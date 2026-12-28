@@ -111,6 +111,8 @@ struct AppState {
     run_line: bool,
     /// `tab.open` loses its connection before the answer.
     lost: bool,
+    /// The window does not know `session_name`.
+    older: bool,
     children: Vec<Arc<Mutex<Child>>>,
 }
 
@@ -195,7 +197,8 @@ impl App {
                                 thread::sleep(Duration::from_millis(10));
                             });
                         }
-                        json!({ "session_id": 7, "workspace": "ws" })
+                        let name = (!state.older).then(|| params["session_name"].clone());
+                        json!({ "session_id": 7, "workspace": "ws", "session_name": name })
                     }
                     "tab.status" => {
                         let now = if state.states.len() > 1 {
@@ -1314,23 +1317,42 @@ fn a_task_of_one_word_is_a_task_for_agy() {
     assert_eq!(world.args(), ["--no-server", "--prompt-interactive=mcp"]);
 }
 
+/// (#471) A name belongs to the pane, whatever runs in it.
 #[test]
-fn an_agy_tab_has_no_session_name() {
+fn an_agy_tab_is_named_as_a_claude_tab_is() {
     let world = World::new();
     let made = world.run(&agy("fix")).expect("started");
-    assert_eq!(made.session_name, "");
-    assert!(!made.text().contains("session"), "{}", made.text());
-    assert_eq!(made.json().get("session_name"), None);
+    assert_eq!(made.session_name, "ws:fix");
+    assert_eq!(world.app.opened().unwrap()["session_name"], "ws:fix");
+    assert_eq!(made.json()["session_name"], "ws:fix");
+    // `agy` itself has no name for a session.
+    assert_eq!(world.args(), ["--no-server"]);
+
+    let other = World::new();
+    let mut named = agy("fix");
+    named.session_name = Some("-x".into());
+    assert_eq!(other.run(&named).expect("started").session_name, "-x");
+    assert_eq!(other.app.opened().unwrap()["session_name"], "-x");
+}
+
+#[test]
+fn an_older_window_leaves_an_agy_tab_without_a_name() {
+    let world = World::new();
+    world.app.set(|s| s.older = true);
+    assert_eq!(world.run(&agy("fix")).expect("started").session_name, "");
+}
+
+#[test]
+fn the_tab_of_a_claude_gets_the_name_that_claude_gets() {
+    let world = World::new();
+    world.run(&request("fix")).expect("started");
+    assert_eq!(world.app.opened().unwrap()["session_name"], "ws:fix");
+    assert_eq!(world.args()[0], "--name=ws:fix");
 }
 
 #[test]
 fn what_agy_does_not_have_makes_nothing() {
     let world = World::new();
-    let mut named = agy("fix");
-    named.session_name = Some("n".into());
-    let error = world.run(&named).unwrap_err();
-    assert!(error.contains("session name"), "{error}");
-
     let mut effort = agy("fix");
     effort.effort = Some("huge".into());
     let error = world.run(&effort).unwrap_err();

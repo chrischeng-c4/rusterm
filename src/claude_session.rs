@@ -56,6 +56,9 @@ const MOVE: &str = "continued-in";
 pub struct ClaudeSessionInfo {
     pub id: String,
     pub name: Option<String>,
+    /// Nobody gave `name`: Claude Code made it from the folder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derived: bool,
     /// What the terminal's process was told to resume, when it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed: Option<String>,
@@ -684,6 +687,9 @@ fn session_file(
         info: ClaudeSessionInfo {
             id: id.to_owned(),
             name: text("name").map(str::to_owned),
+            // Without the field, or with a value that is not known, the name
+            // counts as given: else its `/rename` would not reach the pane.
+            derived: text("nameSource") == Some("derived"),
             resumed: None,
         },
         started_at: json.get("startedAt").and_then(Value::as_u64).unwrap_or(0),
@@ -1040,6 +1046,7 @@ fn end_of(folder: &Folder, chain: &[String]) -> ClaudeSessionInfo {
             id: id.clone(),
             name: None,
             resumed: None,
+            derived: false,
         },
         |job| job.info.clone(),
     )
@@ -1726,6 +1733,7 @@ mod tests {
             id: id.to_owned(),
             name: name.map(str::to_owned),
             resumed: None,
+            derived: false,
         }
     }
 
@@ -1749,6 +1757,25 @@ mod tests {
             Some(info("550e8400-e29b-41d4-a716-446655440000", None))
         );
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_name_that_claude_made_up_is_marked_as_derived() {
+        let dir = scratch("name-source");
+        for (source, derived) in [
+            (r#","nameSource":"derived""#, true),
+            (r#","nameSource":"user""#, false),
+            (r#","nameSource":"later""#, false),
+            (r#","nameSource":7"#, false),
+            ("", false),
+        ] {
+            let file = format!(r#"{{"sessionId":"one","name":"main-1a"{source}}}"#);
+            fs::write(dir.join("101.json"), file).unwrap();
+            let read = read_session_in(&dir, &[101]).expect(source);
+            let said = serde_json::to_value(read).unwrap();
+            assert_eq!(said["derived"] == true, derived, "{source}");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
