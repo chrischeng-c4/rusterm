@@ -25,17 +25,27 @@ const PATIENCE: Duration = Duration::from_secs(60);
 const CLAUDE: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 
 /// Run as `agy`: it holds the lock of its conversation when it has one, and
-/// reports as `agy` does.
+/// reports as `agy` does. Each of the two can wait for a file.
 #[test]
 #[ignore = "the stand-in for agy"]
 fn stand_in() {
-    let _held = std::env::var_os("LOCK").map(|path| std::fs::File::create(path).unwrap());
-    print!("\x1b]7501;state=idle:app=antigravity\x1b\\");
-    std::io::Write::flush(&mut std::io::stdout()).unwrap();
     let file = |name| std::env::var_os(name).map(PathBuf::from);
+    let (lock, lock_when) = (file("LOCK"), file("LOCK_WHEN"));
+    let report_when = file("REPORT_WHEN");
+    let due = |when: &Option<PathBuf>| when.as_ref().is_none_or(|when| when.exists());
+    let mut held = None;
+    let mut reported = false;
     let (mut stop, end) = (file("STOP"), file("END"));
     let until = Instant::now() + Duration::from_secs(180);
     while Instant::now() < until && !end.as_ref().is_some_and(|end| end.exists()) {
+        if let Some(lock) = lock.as_ref().filter(|_| held.is_none() && due(&lock_when)) {
+            held = Some(std::fs::File::create(lock).unwrap());
+        }
+        if !reported && due(&report_when) {
+            reported = true;
+            print!("\x1b]7501;state=idle:app=antigravity\x1b\\");
+            std::io::Write::flush(&mut std::io::stdout()).unwrap();
+        }
         if stop.as_ref().is_some_and(|stop| stop.exists()) {
             stop = None;
             // As Ctrl+Z does.
@@ -128,7 +138,7 @@ impl Desk {
 
     fn start(&self, n: usize, options: SpawnOptions) {
         let client = DaemonClient::connect(&self.socket).expect("connect");
-        let options = options.env("RUSTERM_TAB_ID", &self.tab(n));
+        let options = options.env("RUSTERM_TAB_ID", self.tab(n));
         let request = SpawnSessionRequest::from_options("home".into(), options, false);
         client.spawn_session(request).expect("a tab");
     }
@@ -206,25 +216,27 @@ impl Desk {
 
     /// What `tab list` says of each tab, in the order of the tabs.
     fn comes_back(&mut self) -> Vec<Option<bool>> {
-        let (send, answer) = mpsc::channel();
-        let control = self.control();
-        std::thread::spawn(move || {
-            let _ = send.send(rusterm::control::send_request(
-                &control,
-                "tab.list",
-                json!({}),
-            ));
-        });
-        let until = Instant::now() + PATIENCE;
-        let list = loop {
-            self.window().take_wake(Duration::from_millis(5));
-            if let Ok(answer) = answer.try_recv() {
-                break answer.expect("tab.list");
-            }
-            assert!(Instant::now() < until, "no answer");
-        };
+        let list = self.call("tab.list", json!({}));
         let tabs = list["tabs"].as_array().unwrap().iter();
         tabs.map(|tab| tab["agy_comes_back"].as_bool()).collect()
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let (send, answer) = mpsc::channel();
+        let control = self.control();
+        let method = method.to_owned();
+        std::thread::spawn(move || {
+            let answer = rusterm::control::send_request(&control, &method, params);
+            let _ = send.send(answer);
+        });
+        let until = Instant::now() + PATIENCE;
+        loop {
+            self.window().take_wake(Duration::from_millis(5));
+            if let Ok(answer) = answer.try_recv() {
+                break answer.expect("an answer");
+            }
+            assert!(Instant::now() < until, "no answer");
+        }
     }
 
     /// The text of the question before a stop.
@@ -354,4 +366,43 @@ fn an_agy_in_a_tab_that_had_claude_code_is_saved_beside_it() {
     let id = desk.id(0);
     desk.wait("the id", |d| d.saved() == [Some(id.clone())]);
     assert_eq!(desk.comes_back(), [Some(true)]);
+}
+
+/// The lock is there first, and the program says only later what it is.
+#[test]
+fn a_report_that_comes_after_the_lock_saves_the_id() {
+    let mut desk = Desk::new();
+    let go = desk.base.join("go");
+    let late = format!("REPORT_WHEN='{}'", go.display());
+    desk.shell(0, &format!("{}; read x", desk.agy(Some(0), &late)));
+    desk.save(vec![desk.saved_tab(0)]);
+    desk.open("read x");
+    // Longer than the scan takes to look again.
+    desk.pump(Duration::from_secs(8));
+    assert_eq!(desk.saved(), [None]);
+    std::fs::write(&go, "").unwrap();
+    let id = desk.id(0);
+    desk.wait("the id", |d| d.saved() == [Some(id.clone())]);
+}
+
+/// The scan reads the id while the tab is closed, and `agy` prints no more.
+#[test]
+fn a_tab_that_comes_back_has_the_id_that_was_read_while_it_was_closed() {
+    let mut desk = Desk::new();
+    let go = desk.base.join("go");
+    let late = format!("LOCK_WHEN='{}'", go.display());
+    desk.shell(0, &format!("{}; read x", desk.agy(Some(0), &late)));
+    desk.shell(1, "read x");
+    desk.save(vec![desk.saved_tab(0), desk.saved_tab(1)]);
+    desk.open("read x");
+    desk.pump(Duration::from_secs(3));
+    let list = desk.call("tab.list", json!({}));
+    let session = list["tabs"][0]["session_id"].clone();
+    desk.call("tab.close", json!({ "session_id": session, "force": true }));
+    std::fs::write(&go, "").unwrap();
+    desk.pump(Duration::from_secs(8));
+    assert_eq!(desk.saved(), [None]);
+    desk.call("tab.reopen", json!({}));
+    let id = desk.id(0);
+    desk.wait("the id", |d| d.saved() == [Some(id.clone()), None]);
 }
