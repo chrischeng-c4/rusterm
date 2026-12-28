@@ -27,7 +27,7 @@ A draft cannot be merged, and a push to it brings no check with the name `gate`.
 - `lint`: clippy. `test`: all tests, in two parts (`scripts/test-part.sh`, see below). Both start when `linux` and `files` are done; the tests do not wait for clippy (#487). A red `linux` job starts neither.
 - The last job decides (`scripts/ci-gate.sh`).
 
-A full run takes about 14 minutes and uses about 24 minutes of macOS, `dmg` about 8 more. The Linux jobs take less than a minute.
+A full run takes about 11 to 13 minutes and uses about 25 minutes of macOS, `dmg` about 8 more. The Linux jobs take less than a minute. Before the change of #487 it took 18 to 22 minutes and about 34 minutes of macOS (three runs on `main`, 2026-12-28). The first full run after it took 12 and a half minutes, with no build cache yet; a part builds about 80 seconds faster once `main` has saved one.
 
 When a draft becomes ready while its run goes on, the new run replaces it. A run by hand and the run of a pull request do not cancel each other.
 
