@@ -709,6 +709,325 @@ fn every_document_that_the_code_reads_counts_as_code() {
     }
 }
 
+// ---- a run on main whose content a pull request has tested ----
+
+/// A `gh` that answers `gh api <path>` from a file of the test, and fails for a
+/// path that has none, as for an error of GitHub.
+const FAKE_GH: &str = r##"#!/bin/bash
+[[ $# == 2 && "$1" == api ]] || exit 2
+name="${2//[^A-Za-z0-9]/_}"
+echo "$2" >> "$FAKE_GH/asked"
+cat "$FAKE_GH/$name" 2>/dev/null
+"##;
+
+const PR_HEAD: &str = "1111111111111111111111111111111111111111";
+const HERE: &str = "o/r";
+
+/// A push to `main` with one commit, and what GitHub says about it.
+struct Pushed {
+    repo: Repo,
+    gh: Scratch,
+    before: String,
+    sha: String,
+}
+
+/// What the script reads, as GitHub would say it when all is well.
+struct Said {
+    pulls: serde_json::Value,
+    artifacts: serde_json::Value,
+    run: serde_json::Value,
+    jobs: serde_json::Value,
+}
+
+impl Pushed {
+    fn new(changed: &str) -> Self {
+        let repo = Repo::new();
+        git(repo.path(), &["switch", "-q", "main"]);
+        let before = repo.head();
+        repo.write(changed, "new\n");
+        let sha = repo.commit("the merge");
+        let gh = Scratch::new("gh");
+        let tool = gh.0.join("gh");
+        fs::write(&tool, FAKE_GH).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        Self {
+            repo,
+            gh,
+            before,
+            sha,
+        }
+    }
+
+    fn good(&self) -> Said {
+        let job = |name: &str| serde_json::json!({"name": name, "conclusion": "success"});
+        Said {
+            pulls: serde_json::json!([{
+                "merged_at": "2026-12-28T00:00:00Z",
+                "merge_commit_sha": self.sha,
+                "base": {"ref": "main"},
+                "head": {"sha": PR_HEAD, "repo": {"full_name": HERE}},
+            }]),
+            artifacts: serde_json::json!({"artifacts": [{
+                "expired": false,
+                "workflow_run": {"id": 77, "head_sha": PR_HEAD},
+            }]}),
+            run: serde_json::json!({
+                "path": ".github/workflows/ci.yml",
+                "event": "pull_request",
+                "head_sha": PR_HEAD,
+                "head_repository": {"full_name": HERE},
+            }),
+            jobs: serde_json::json!({"jobs": [
+                job("lint: clippy"),
+                job("test: workspace (1 of 2)"),
+                job("test: workspace (2 of 2)"),
+                job("gate"),
+            ]}),
+        }
+    }
+
+    /// The run that `main` relies on, or nothing: then everything runs.
+    fn answer(&self, said: &Said, changed: &[(&str, &str)]) -> String {
+        let tree = git(self.repo.path(), &["rev-parse", "HEAD^{tree}"]);
+        for (path, value) in [
+            (
+                format!("repos/{HERE}/commits/{}/pulls", self.sha),
+                &said.pulls,
+            ),
+            (
+                format!("repos/{HERE}/actions/artifacts?name=tested-tree-{tree}&per_page=100"),
+                &said.artifacts,
+            ),
+            (format!("repos/{HERE}/actions/runs/77"), &said.run),
+            (
+                format!("repos/{HERE}/actions/runs/77/jobs?per_page=100"),
+                &said.jobs,
+            ),
+        ] {
+            let name: String = path
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            let file = self.gh.0.join(name);
+            if value.is_null() {
+                let _ = fs::remove_file(file);
+            } else {
+                fs::write(file, value.to_string()).unwrap();
+            }
+        }
+        let path = format!(
+            "{}:{}",
+            self.gh.0.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let output = Command::new("/bin/bash")
+            .arg(root().join("scripts/ci-tested.sh"))
+            .current_dir(self.repo.path())
+            .env("PATH", path)
+            .env("FAKE_GH", &self.gh.0)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("EVENT", "push")
+            .env("REPO", HERE)
+            .env("SHA", &self.sha)
+            .env("BEFORE", &self.before)
+            .envs(changed.iter().copied())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+        let out = String::from_utf8(output.stdout).unwrap();
+        let why = String::from_utf8_lossy(&output.stderr);
+        let run = out
+            .strip_prefix("tested=")
+            .and_then(|rest| rest.strip_suffix('\n'))
+            .unwrap_or_else(|| panic!("not an answer: {out:?}"));
+        assert!(!why.trim().is_empty(), "the log has no reason");
+        run.to_owned()
+    }
+}
+
+#[test]
+fn main_relies_on_the_run_that_tested_the_same_content() {
+    let pushed = Pushed::new("src/lib.rs");
+    assert_eq!(pushed.answer(&pushed.good(), &[]), "77");
+}
+
+#[test]
+fn any_doubt_about_the_pull_request_or_its_run_runs_everything() {
+    let pushed = Pushed::new("src/lib.rs");
+    type Change = fn(&mut Said);
+    let changes: [(&str, Change); 20] = [
+        ("GitHub does not answer: pulls", |s| {
+            s.pulls = serde_json::Value::Null
+        }),
+        ("no pull request", |s| s.pulls = serde_json::json!([])),
+        ("not merged", |s| {
+            s.pulls[0]["merged_at"] = serde_json::Value::Null
+        }),
+        ("another merge", |s| {
+            s.pulls[0]["merge_commit_sha"] = "2".repeat(40).into()
+        }),
+        ("not into main", |s| {
+            s.pulls[0]["base"]["ref"] = "other".into()
+        }),
+        ("a fork", |s| {
+            s.pulls[0]["head"]["repo"]["full_name"] = "f/r".into()
+        }),
+        ("no answer: artifacts", |s| {
+            s.artifacts = serde_json::Value::Null
+        }),
+        ("no run with this tree", |s| {
+            s.artifacts["artifacts"] = serde_json::json!([])
+        }),
+        ("an old record", |s| {
+            s.artifacts["artifacts"][0]["expired"] = true.into()
+        }),
+        ("a run of another head", |s| {
+            s.artifacts["artifacts"][0]["workflow_run"]["head_sha"] = "3".repeat(40).into()
+        }),
+        ("no answer: run", |s| s.run = serde_json::Value::Null),
+        ("another workflow", |s| {
+            s.run["path"] = ".github/workflows/x.yml".into()
+        }),
+        ("a run by hand", |s| {
+            s.run["event"] = "workflow_dispatch".into()
+        }),
+        ("a run of a fork", |s| {
+            s.run["head_repository"]["full_name"] = "f/r".into()
+        }),
+        ("no answer: jobs", |s| s.jobs = serde_json::Value::Null),
+        ("clippy skipped", |s| {
+            s.jobs["jobs"][0]["conclusion"] = "skipped".into()
+        }),
+        ("a part failed", |s| {
+            s.jobs["jobs"][1]["conclusion"] = "failure".into()
+        }),
+        ("a part is missing", |s| {
+            s.jobs["jobs"].as_array_mut().unwrap().remove(2);
+        }),
+        ("the run of a draft", |s| {
+            s.jobs["jobs"][3]["name"] = "gate (draft)".into()
+        }),
+        ("gate not done", |s| {
+            s.jobs["jobs"][3]["conclusion"] = serde_json::Value::Null
+        }),
+    ];
+    for (what, change) in changes {
+        let mut said = pushed.good();
+        change(&mut said);
+        assert_eq!(pushed.answer(&said, &[]), "", "{what}");
+    }
+}
+
+#[test]
+fn only_a_push_that_leaves_the_build_cache_as_it_is_may_be_skipped() {
+    let pushed = Pushed::new("src/lib.rs");
+    let good = pushed.good();
+    let unknown = "4".repeat(40);
+    for (name, value) in [
+        ("EVENT", "pull_request"),
+        ("EVENT", "workflow_dispatch"),
+        ("REPO", ""),
+        ("SHA", unknown.as_str()),
+        ("BEFORE", ""),
+        ("BEFORE", unknown.as_str()),
+        ("BEFORE", "0000000000000000000000000000000000000000"),
+    ] {
+        assert_eq!(pushed.answer(&good, &[(name, value)]), "", "{name}={value}");
+    }
+    for file in [
+        "Cargo.lock",
+        "Cargo.toml",
+        "rust-toolchain.toml",
+        ".cargo/config.toml",
+        ".github/workflows/ci.yml",
+    ] {
+        let pushed = Pushed::new(file);
+        assert_eq!(pushed.answer(&pushed.good(), &[]), "", "{file}");
+    }
+}
+
+/// The record is made where the run checks out, and the skip needs both the
+/// record and the jobs of that run.
+#[test]
+fn the_workflow_records_the_tested_tree_and_asks_for_it_on_main() {
+    let all = workflow("ci.yml");
+    let files = job(&all, "files");
+    for line in [
+        "      tested: ${{ steps.tested.outputs.tested }}\n",
+        "    permissions:\n      contents: read\n      actions: read\n      pull-requests: read\n",
+        "        if: github.event_name == 'pull_request' && !github.event.pull_request.draft\n",
+        "          name: tested-tree-${{ steps.tree.outputs.tree }}\n",
+        "          overwrite: true\n",
+        "        id: tested\n",
+        "          BEFORE: ${{ github.event.before }}\n",
+        "        run: ./scripts/ci-tested.sh >> \"$GITHUB_OUTPUT\"\n",
+    ] {
+        assert!(files.contains(line), "{line}");
+    }
+    let gate = job(&all, "gate");
+    assert!(gate.contains("          TESTED: ${{ needs.files.outputs.tested }}\n"));
+    // The names that the script looks for are the names of the jobs.
+    let script = fs::read_to_string(root().join("scripts/ci-tested.sh")).unwrap();
+    assert!(job(&all, "lint").contains("    name: \"lint: clippy\"\n"));
+    assert!(job(&all, "test-workspace")
+        .contains("    name: \"test: workspace (${{ matrix.part }} of 2)\"\n"));
+    for name in [
+        "lint: clippy",
+        "test: workspace (1 of 2)",
+        "test: workspace (2 of 2)",
+    ] {
+        assert!(script.contains(name), "{name}");
+    }
+}
+
+/// `dmg` starts for the scripts that it uses, and not for those of CI.
+#[test]
+fn every_script_of_the_dmg_starts_its_workflow() {
+    let all = workflow("dmg.yml");
+    let paths: BTreeSet<&str> = all
+        .lines()
+        .filter_map(|line| line.strip_prefix("      - scripts/"))
+        .collect();
+    assert!(!paths.iter().any(|path| path.contains('*')), "{paths:?}");
+    // Each script that the workflow calls, and each that those call or read.
+    let scripts: Vec<String> = fs::read_dir(root().join("scripts"))
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect();
+    let named = |text: &str| -> Vec<String> {
+        let code = text.lines().filter(|line| {
+            let line = line.trim_start();
+            !line.starts_with('#') && !line.starts_with("echo")
+        });
+        code.flat_map(|line| {
+            scripts.iter().filter(move |name| {
+                [
+                    "./scripts/",
+                    "$SCRIPT_DIR/",
+                    "$root/scripts/",
+                    "$(dirname \"$0\")/",
+                ]
+                .iter()
+                .any(|from| line.contains(&format!("{from}{name}")))
+            })
+        })
+        .cloned()
+        .collect()
+    };
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    let mut next = named(&all);
+    while let Some(name) = next.pop() {
+        if used.insert(name.clone()) {
+            let path = root().join("scripts").join(&name);
+            next.extend(named(&fs::read_to_string(path).unwrap_or_default()));
+        }
+    }
+    assert!(used.len() >= 9, "{used:?}");
+    let used: BTreeSet<&str> = used.iter().map(String::as_str).collect();
+    assert_eq!(paths, used);
+}
+
 // ---- the gate ----
 
 const EVENTS: [&str; 4] = ["pull_request", "push", "workflow_dispatch", ""];
@@ -717,14 +1036,15 @@ const ANSWERS: [&str; 4] = ["yes", "no", "", "Yes"];
 const RESULTS: [&str; 5] = ["success", "failure", "cancelled", "skipped", ""];
 
 /// The rule of docs/ci.md, written a second time on purpose.
-fn should_pass(facts: [&str; 7]) -> bool {
-    let [event, draft, documents, linux, files, lint, tests] = facts;
+fn should_pass(facts: [&str; 8]) -> bool {
+    let [event, draft, documents, linux, files, lint, tests, tested] = facts;
     if linux != "success" || files != "success" {
         return false;
     }
     let ran = lint == "success" && tests == "success";
     let good = |result: &str| result == "success" || result == "skipped";
-    let may_skip = event == "pull_request" && (draft == "true" || documents == "yes");
+    let may_skip = event == "pull_request" && (draft == "true" || documents == "yes")
+        || event == "push" && !tested.is_empty();
     ran || (may_skip && good(lint) && good(tests))
 }
 
@@ -740,10 +1060,10 @@ fn the_gate_is_right_for_every_combination() {
         "source \"$1\" || exit 9
         for EVENT in {}; do for DRAFT in {}; do for DOCUMENTS in {}; do
         for LINUX in {results}; do for FILES in {results}; do
-        for LINT in {results}; do for TESTS in {results}; do
+        for LINT in {results}; do for TESTS in {results}; do for TESTED in '' 77; do
             if gate_passes; then word=pass; else word=fail; fi
-            echo \"$EVENT,$DRAFT,$DOCUMENTS,$LINUX,$FILES,$LINT,$TESTS,$word\"
-        done; done; done; done; done; done; done",
+            echo \"$EVENT,$DRAFT,$DOCUMENTS,$LINUX,$FILES,$LINT,$TESTS,$TESTED,$word\"
+        done; done; done; done; done; done; done; done",
         quoted(&EVENTS),
         quoted(&DRAFTS),
         quoted(&ANSWERS),
@@ -758,16 +1078,18 @@ fn the_gate_is_right_for_every_combination() {
     let mut passed = 0;
     for line in String::from_utf8(output.stdout).unwrap().lines() {
         let parts: Vec<&str> = line.split(',').collect();
-        let facts: [&str; 7] = parts[..7].try_into().unwrap();
+        let facts: [&str; 8] = parts[..8].try_into().unwrap();
         let wanted = if should_pass(facts) { "pass" } else { "fail" };
-        assert_eq!(parts[7], wanted, "{facts:?}");
+        assert_eq!(parts[8], wanted, "{facts:?}");
         seen += 1;
         passed += u32::from(wanted == "pass");
     }
-    assert_eq!(seen, 4 * 3 * 4 * 5 * 5 * 5 * 5);
+    assert_eq!(seen, 4 * 3 * 4 * 5 * 5 * 5 * 5 * 2);
     // Everything succeeded: 4 * 3 * 4. A draft with each answer: 3 more ways of
     // skipping. No draft (`false` or no value) and "yes": the same 3.
-    assert_eq!(passed, 48 + 4 * 3 + 2 * 3);
+    // All of that for both values of TESTED, and a push that relies on a run:
+    // 3 * 4 ways of the other facts, with the same 3 more ways of skipping.
+    assert_eq!(passed, 2 * (48 + 4 * 3 + 2 * 3) + 3 * 4 * 3);
 }
 
 /// The script as the workflow starts it.
@@ -781,6 +1103,7 @@ fn gate(facts: &[(&str, &str)]) -> Output {
         "FILES",
         "LINT",
         "TESTS",
+        "TESTED",
     ] {
         command.env_remove(name);
     }
@@ -957,7 +1280,7 @@ fn the_macos_jobs_run_only_when_they_are_needed() {
     let lint = concat!(
         "    if: ${{ !cancelled() && needs.linux.result == 'success' && ",
         "!(github.event_name == 'pull_request' && github.event.pull_request.draft) && ",
-        "needs.files.outputs.documents != 'yes' }}\n"
+        "needs.files.outputs.documents != 'yes' && needs.files.outputs.tested == '' }}\n"
     );
     assert!(job(&all, "lint").contains(lint));
     assert!(job(&all, "lint").contains("    needs: [linux, files]\n"));
@@ -1029,7 +1352,8 @@ fn the_tests_are_built_with_line_tables_only() {
 fn ci_only_reads_and_no_value_goes_into_a_shell_line() {
     let all = workflow("ci.yml");
     assert!(all.contains("\npermissions:\n  contents: read\n"));
-    assert_eq!(all.matches("permissions:").count(), 1);
+    // The job `files` also reads runs and pull requests.
+    assert_eq!(all.matches("permissions:").count(), 2);
     assert!(!all.contains("write-all") && !all.contains(": write"));
     assert!(!all.contains("secrets."));
     let mut uses = 0;
@@ -1054,6 +1378,7 @@ fn ci_only_reads_and_no_value_goes_into_a_shell_line() {
                 "if",
                 "documents",
                 "save-if",
+                "tested",
             ]
             .contains(&key)
                 || key.bytes().all(|b| b.is_ascii_uppercase() || b == b'_');
