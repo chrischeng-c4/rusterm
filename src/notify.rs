@@ -217,6 +217,8 @@ mod macos {
 
 struct SessionState {
     last_status: Status,
+    /// Whether a question of the tab waited then.
+    asked: bool,
     last_exit: Option<ExitStatus>,
     last_notified_at: Option<Instant>,
     sign_in: SignIn,
@@ -268,6 +270,12 @@ impl NotificationTracker {
         of.is_some_and(|of| matches!(of.sign_in, SignIn::Due(at) if now >= at))
     }
 
+    /// Whether a question of the tab came or went since the last check. The
+    /// tab shows another status then, and no report of its program says so.
+    pub(crate) fn is_news(&self, id: SessionId, asking: bool) -> bool {
+        self.sessions.get(&id).is_some_and(|of| of.asked) != asking
+    }
+
     pub fn set_window_focused(&mut self, focused: bool) {
         self.window_focused = focused;
     }
@@ -288,15 +296,17 @@ impl NotificationTracker {
     ) -> Option<Notification> {
         let entry = self.sessions.entry(id).or_insert(SessionState {
             last_status: Status::Idle,
+            asked: false,
             last_exit: None,
             last_notified_at: None,
             sign_in: SignIn::None,
         });
         let mut previous = entry.last_status;
         let previous_exit = entry.last_exit;
-        let current = session.status;
+        let current = session.shown_status();
         let current_exit = session.exit;
         entry.last_status = current;
+        entry.asked = session.asking;
         entry.last_exit = current_exit;
 
         let signs_in = session.program == Program::Agy
@@ -368,6 +378,7 @@ impl NotificationTracker {
         }
 
         let reason = match (current, session.block_kind) {
+            (Status::Waiting, _) if session.asking => "needs an answer",
             (Status::Waiting, Some(kind)) => kind.label(),
             (Status::Waiting, None) => "Waiting",
             (Status::Failed, _) => "Failed",
@@ -379,11 +390,17 @@ impl NotificationTracker {
             sanitize(session.name()),
             session.program.label()
         );
-        let body = session
-            .task_summary
-            .as_deref()
-            .map(sanitize)
-            .filter(|s| !s.is_empty())
+        // The text of a question stays in the window: a notification is kept.
+        let asked = (current == Status::Waiting && session.asking)
+            .then(|| "A question is waiting in the window".to_owned());
+        let body = asked
+            .or_else(|| {
+                session
+                    .task_summary
+                    .as_deref()
+                    .map(sanitize)
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_else(|| match current {
                 Status::Waiting => "Waiting for reply".to_owned(),
                 Status::Failed => "Agent reported error".to_owned(),
@@ -447,6 +464,22 @@ mod tests {
             .check(2, false, &waiting, t0 + MIN_NOTIFY_INTERVAL)
             .expect("notifies after cooldown");
         assert_eq!(n2.title, "auth-service (agy) · Permission");
+    }
+
+    #[test]
+    fn a_question_is_notified_without_its_text() {
+        let mut tracker = NotificationTracker::default();
+        let mut asking = session(
+            Status::Waiting,
+            Some(BlockKind::Permission),
+            Some("Which sign-in?"),
+        );
+        asking.asking = true;
+        let n = tracker
+            .check(2, false, &asking, Instant::now())
+            .expect("a hidden tab with a question notifies");
+        assert_eq!(n.title, "auth-service (agy) · needs an answer");
+        assert_eq!(n.body, "A question is waiting in the window");
     }
 
     #[test]

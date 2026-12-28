@@ -180,7 +180,7 @@ impl ProfileState {
         self.workspaces
             .iter()
             .flat_map(|w| &w.sessions)
-            .filter(|t| t.status.needs_attention())
+            .filter(|t| t.shown_status().needs_attention())
             .count()
     }
 }
@@ -273,7 +273,7 @@ impl Rusterm {
                     ws.sessions
                         .iter()
                         .enumerate()
-                        .map(move |(t, s)| ((p, w, t), s.status.needs_attention()))
+                        .map(move |(t, s)| ((p, w, t), s.shown_status().needs_attention()))
                 })
             })
             .collect();
