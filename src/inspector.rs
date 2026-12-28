@@ -521,7 +521,7 @@ fn status_words(session: &Session) -> (String, Status, Color) {
             };
             return (words, status, fill_of(status));
         }
-        None => session.status,
+        None => session.shown_status(),
     };
     let words = match (status, session.block_kind) {
         _ if session.asking => "Waiting for your answer",

@@ -153,10 +153,10 @@ pub(crate) fn state_of(
         Some(ExitStatus::Code(code)) => (error, ERROR, format!("Exited with code {code}")),
         Some(ExitStatus::Signal(signal)) => (error, ERROR, format!("Exited by signal {signal}")),
         None => {
-            let (icon, color) = status_look(session.status);
+            let (icon, color) = status_look(session.shown_status());
             let label = match session.asking {
                 true => "Waiting for your answer",
-                false => session.status.label(),
+                false => session.shown_status().label(),
             };
             (icon, color, label.to_owned())
         }
@@ -1186,7 +1186,7 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
                     .build(dialog_theme());
                 parts.extend(banner_inset(banner));
             }
-            if session.status == Status::Failed && session.exit.is_none() {
+            if session.shown_status() == Status::Failed && session.exit.is_none() {
                 let banner = BannerView::new(
                     "agent-error",
                     "Agent reported error via OSC 7501 · Included in ⌘J attention cycle",
@@ -1895,7 +1895,7 @@ fn tab(
             medium(&title(display), 12.5, name_ink(session, ON_SURFACE)),
         ]
     };
-    if session.status == Status::Failed {
+    if session.shown_status() == Status::Failed {
         let badge = View::new(
             Node::new(Role::Group, "Failed")
                 .id(format!("session-{index}-failed"))
@@ -1932,7 +1932,7 @@ fn tab(
     }
     parts.push(pad(if session.pinned { 6. } else { 8. }));
     if selected {
-        let indicator_color = if session.status == Status::Failed {
+        let indicator_color = if session.shown_status() == Status::Failed {
             ERROR
         } else {
             PRIMARY

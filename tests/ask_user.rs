@@ -1182,13 +1182,16 @@ fn measured(window: &mut Window, size: (f32, f32)) -> impl Fn(&Window, &str) -> 
     for font in rusterm::fonts() {
         fonts.add_font(font);
     }
-    window.harness.resize(size.0, size.1);
-    for _ in 0..4 {
-        window
-            .harness
-            .runtime_mut()
-            .render_extended(size.0, size.1, &mut fonts)
-            .expect("a frame");
+    // Not `resize`, which lays out with the cells of the harness. Another width
+    // first, so that nothing that the cells have measured is kept.
+    for width in [size.0 - 200., size.0] {
+        let runtime = window.harness.runtime_mut();
+        runtime.set_viewport(width, size.1).expect("a size");
+        for _ in 0..4 {
+            runtime
+                .render_extended(width, size.1, &mut fonts)
+                .expect("a frame");
+        }
     }
     |window: &Window, id: &str| {
         let runtime = window.harness.runtime();
@@ -1263,6 +1266,124 @@ fn long_texts_wrap_and_every_control_stays_in_the_window() {
     }
     let row = bounds(&window, "ask-row-0");
     assert!(row.x + row.width <= panel.x + panel.width, "{row:?}");
+    // Two lines of the question and one of the answer, one below the other.
+    assert!(row.height > 55., "{row:?}");
     window.press("ask-close");
     window.answer_of(asked);
+}
+
+use std::sync::Arc;
+use surface::ExtendedDisplayList;
+use surface_wgpu::Renderer;
+fn gpu_renderer() -> Renderer {
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(Renderer::request(&instance, None)).expect("a GPU");
+    let mut renderer = pollster::block_on(Renderer::new(&adapter, wgpu::TextureFormat::Rgba8Unorm))
+        .expect("a renderer");
+    for font in rusterm::fonts() {
+        renderer.text.add_shared_font(Arc::new(font));
+    }
+    for path in rusterm::system_fallback_font_paths() {
+        let _ = renderer.text.add_font_file(path);
+    }
+    renderer
+}
+fn save(
+    renderer: &mut Renderer,
+    folder: &Path,
+    name: &str,
+    list: &ExtendedDisplayList,
+    size: (u32, u32),
+) {
+    let wrapped = list
+        .ops()
+        .iter()
+        .filter(|op| format!("{op:?}").starts_with("WrappedText"))
+        .count();
+    println!("{name}: {wrapped} WrappedText operations");
+    let shot = renderer
+        .capture_extended(list, size.0, size.1, 2.)
+        .expect("a picture");
+    // A bitmap needs no library: the size, then the rows from the bottom.
+    let mut file = b"BM".to_vec();
+    let length = 54 + shot.rgba.len() as u32;
+    for word in [length, 0, 54, 40, shot.width, shot.height] {
+        file.extend(word.to_le_bytes());
+    }
+    file.extend([1, 0, 32, 0]);
+    file.extend([0; 24]);
+    for row in shot.rgba.chunks(shot.width as usize * 4).rev() {
+        for pixel in row.chunks(4) {
+            file.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+    }
+    std::fs::write(folder.join(format!("{name}.bmp")), file).unwrap();
+}
+
+fn snap(window: &mut Window, size: (f32, f32), name: &str) {
+    let mut renderer = gpu_renderer();
+    for font in rusterm::fonts() {
+        renderer.text.add_font(font);
+    }
+    let mut list = None;
+    for width in [size.0 - 200., size.0] {
+        let runtime = window.harness.runtime_mut();
+        runtime.set_viewport(width, size.1).unwrap();
+        for _ in 0..4 {
+            list = Some(
+                runtime
+                    .render_extended(width, size.1, &mut renderer.text)
+                    .unwrap(),
+            );
+        }
+    }
+    let folder = PathBuf::from(std::env::var_os("RUSTERM_TEST_PICTURES").unwrap());
+    save(
+        &mut renderer,
+        &folder,
+        name,
+        &list.unwrap(),
+        (size.0 as u32 * 2, size.1 as u32 * 2),
+    );
+}
+
+#[test]
+#[ignore = "pictures"]
+fn zz_pictures() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &login());
+    window.shows("ask-panel");
+    snap(&mut window, (1200., 800.), "modest");
+    snap(&mut window, (900., 600.), "modest-small");
+    window.press("ask-close");
+    window.answer_of(asked);
+    let text = "Which of these ways should the sign-in of the new web page take, given that the old one is still used by some people who have not moved yet, and that the page has to be ready before the end of the month?";
+    let one = |n: usize| {
+        let options: Vec<_> = (1..=4).map(|o| json!({"label": format!("Way number {o} with the longer name of it"), "description": "It keeps the accounts that exist and needs a second screen for people who sign in for the first time, which takes a few days more to build and test.", "recommended": o == 1})).collect();
+        json!({"name": format!("Sign-in part {n}"), "question": text, "options": options})
+    };
+    let asked = caller.ask(&[], &call(&[one(1), one(2), one(3), one(4)]));
+    window.shows("ask-panel");
+    snap(&mut window, (900., 600.), "long-small");
+    snap(&mut window, (1200., 800.), "long");
+    window.harness.resize(900., 600.);
+    for _ in 0..4 {
+        window.press("ask-option-0");
+        window.press("ask-send");
+    }
+    window.shows("ask-row-3");
+    snap(&mut window, (900., 600.), "list-small");
+    snap(&mut window, (1200., 800.), "list");
+    window.press("ask-close");
+    window.answer_of(asked);
+    let (mut first, second) = two_calls(&mut window, &caller);
+    first.kill().unwrap();
+    first.wait().unwrap();
+    window.shows("ask-notice");
+    let_pass(&mut window, Duration::from_millis(600));
+    snap(&mut window, (900., 600.), "notice-small");
+    snap(&mut window, (1200., 800.), "notice");
+    window.press("ask-close");
+    window.answer_of(second);
 }

@@ -46,7 +46,7 @@ With `RUSTERM_AGENT_CONTEXT=0`, which a tab gets when the integration is switche
 
 An own answer is always offered. It takes the place of a single choice and is added to several ones. It has up to 2000 characters.
 
-A question is data that somebody else wrote, so a request that breaks a rule is refused as a whole. The error says which field and why, so that the agent can correct it. In `question` and `description` a line break, a tab, U+2028 and U+2029 become a blank, because agents write them often. Refused are: a text of blanks only, any other control character (in `name` and `label` also a line break and a tab), a character that turns the direction of the text (U+202A to U+202E, U+2066 to U+2069), more than 8 characters of no width in a row, and a field that is not in the table. Labels and names are compared without blanks at their ends. The panel wraps long and wide texts and never draws outside its frame.
+A question is data that somebody else wrote, so a request that breaks a rule is refused as a whole. The error says which field and why, so that the agent can correct it. In `question` and `description` a line break, a tab, U+2028 and U+2029 become a blank, because agents write them often. Refused are: a text of blanks only, any other control character (in `name` and `label` also a line break and a tab), a character that turns the direction of the text (U+202A to U+202E, U+2066 to U+2069), more than 8 characters of no width in a row, and a field that is not in the table. Labels and names are compared without blanks at their ends. The panel wraps long and wide texts and never draws outside its frame. It is at most about half as high as the terminal area (and at least 200 px): the question and its choices scroll, the header with Close and the line with the button stay.
 
 No text of a question or of an answer is written to a log or a file. That is also why the notification does not quote the question.
 
@@ -90,7 +90,7 @@ With an error, `rusterm ask` ends with 1, the text is on stderr, and the MCP too
 
 The window keeps a question only while its caller is connected. It goes away when the caller ends or closes the connection, when the MCP client cancels the call (`notifications/cancelled`) or closes the server's input, when `--timeout` is over, when the tab is closed and when the program of the tab ends. An agent that starts anew ends its MCP server or its command with it, so this covers it too.
 
-When the caller left, the tab says "The agent no longer waits for an answer. Nothing was sent.", with "Copy the question", until the user closes the notice.
+When the caller left, the tab says "The agent no longer waits for an answer. Nothing was sent.", with "Copy the question", until the user closes the notice. A next question, and the answer to it, are shown below the notice.
 
 Restarting Rusterm replaces the window, so a question that waits is lost there, and its caller gets an error at once. Questions are not saved.
 
@@ -102,15 +102,16 @@ The design is the page "Next: Questions of agents (#466)" of the canvas [Rusterm
 - Several calls of one tab are shown one after the other, the oldest first.
 - While a tab has a question, it counts as waiting: in the sidebar, on the tab, in the count at the top, in `tab list` and `tab status`, and for ⌘J. Afterwards it shows again what its program reports.
 - A tab that is not shown, or a window that is not in front, gets one notification, "needs an answer".
+- What the user does belongs to the question that was drawn: an action of one that is gone is ignored. When another question takes its place, the keyboard goes back to the terminal if it was on the question, and the new one takes no click and no key for half a second.
 - A question never takes the keyboard by itself. A click in it does, and ⌘J does: it goes to the next tab that waits and puts the keyboard on its question. Esc gives the keyboard back to the terminal.
-- With the keyboard on the question: 1 to 4 picks (with several choices, turns on and off), Tab and the arrow keys move, Enter goes on or sends. A click picks, and nothing is sent before the button.
+- With the keyboard on the question: 1 to 4 picks (with several choices, turns on and off), Tab and the arrow keys move, Enter goes on or sends (the word "Enter" stands beside the button). A click picks, and nothing is sent before the button.
 - The panel can be folded to one line. An answered question shows "Answered: …" for 3 seconds.
 - With the panel the terminal is shorter: its size changes once when the panel appears and once when it goes.
 - A question that waits costs no turn of the window and no timer.
 
 ## Time limits of the agents
 
-What the documentation and the source say, read on 2026-12-28. No agent was run, so nothing here is measured.
+What the documentation and the source say, read on 2026-12-28. No agent was run, so nothing in the table is measured.
 
 | Agent | How long it waits for an MCP tool | When the time is over | Environment of the MCP server |
 |---|---|---|---|
@@ -123,4 +124,5 @@ So:
 - **Claude Code** can go on, and finish its turn, while its question still waits in the background. The question stays, and the answer reaches the agent when the call ends. The text of the tool says that the agent must not decide the question by itself in the meantime.
 - **The MCP server sends a progress message** every 5 minutes while a question waits, when the client asked for progress, so that the idle limit of Claude Code does not end it.
 - **Codex** asks with `rusterm ask` in its shell, not with the MCP tool: by its source its MCP server does not get `RUSTERM_*`, so the tool cannot tell the tab, and its error says to use the command. This is documented, not measured. Rusterm changes no setting of Codex.
+- **A sandbox of an agent** has to let the command or the MCP server reach the control socket. Measured: a sandbox that keeps `~/Library/Application Support` from being read still lets a program connect to the socket there. Whether the sandbox of `agy` lets a Unix socket through is not measured.
 - **A client that gives up without saying so** leaves the question in the window. An answer then goes to the MCP server, which the client ignores. Which of the three does this is not measured.

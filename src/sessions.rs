@@ -1602,8 +1602,8 @@ impl Sessions {
         let _ = self.answered_lines.set(to);
     }
 
-    /// Says after `time` that the line "Answered: …" of `id` is old.
-    pub(crate) fn forget_answer(&self, id: SessionId, line: u64, time: std::time::Duration) {
+    /// Says after `time` that the time of `line` of `id` is over.
+    pub(crate) fn after(&self, id: SessionId, line: u64, time: std::time::Duration) {
         let Some(to) = self.answered_lines.get().cloned() else {
             return;
         };

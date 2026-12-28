@@ -294,7 +294,7 @@ impl NotificationTracker {
         });
         let mut previous = entry.last_status;
         let previous_exit = entry.last_exit;
-        let current = session.status;
+        let current = session.shown_status();
         let current_exit = session.exit;
         entry.last_status = current;
         entry.last_exit = current_exit;

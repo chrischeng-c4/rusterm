@@ -21,6 +21,9 @@ const OF_A_TAB: usize = 4;
 const OF_THE_WINDOW: usize = 64;
 /// How long "Answered: …" is shown.
 const ANSWERED: Duration = Duration::from_secs(3);
+/// How long a question that took the place of another one takes nothing: a
+/// click or a key was still meant for the other.
+const FRESH: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub(crate) struct Asks {
@@ -36,7 +39,10 @@ pub(crate) struct Asks {
 }
 
 pub(crate) struct Waiting {
-    token: String,
+    /// Names this question. Whatever the panel does carries it.
+    pub token: String,
+    /// Set for a moment after it took the place of another one.
+    pub fresh: Option<u64>,
     pub session: SessionId,
     pub questions: Rc<[Question]>,
     pub draft: Draft,
@@ -116,6 +122,21 @@ impl Asks {
         self.waiting.iter_mut().find(|one| one.session == session)
     }
 
+    /// The question `token`, when the terminal still shows it and it takes
+    /// what the user does.
+    fn shown_mut(&mut self, session: SessionId, token: &str) -> Option<&mut Waiting> {
+        let one = self.of_mut(session)?;
+        Some(one).filter(|one| one.token == token && one.fresh.is_none())
+    }
+
+    /// Another question of `session` came to the front.
+    fn freshen(&mut self, session: SessionId) -> Option<u64> {
+        let line = self.count + 1;
+        self.of_mut(session)?.fresh = Some(line);
+        self.count = line;
+        Some(line)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.waiting.is_empty()
     }
@@ -189,10 +210,10 @@ pub(crate) fn take(shared: Shared, sessions: &Rc<Sessions>, envelope: ControlEnv
                 return;
             }
             shared.1.update(|h| {
-                h.asks.notices.remove(&session);
                 h.asks.answered.remove(&session);
                 h.asks.waiting.push(Waiting {
                     token,
+                    fresh: None,
                     session,
                     questions: questions.into(),
                     draft: Draft {
@@ -254,7 +275,7 @@ fn check(shared: Shared, sessions: &Rc<Sessions>, params: &Value) -> Result<Chec
 }
 
 /// The caller of a question left.
-pub(crate) fn left(shared: Shared, params: &Value) {
+pub(crate) fn left(shared: Shared, sessions: &Rc<Sessions>, params: &Value) {
     let token = params[TOKEN].as_str().unwrap_or_default().to_owned();
     if !shared
         .0
@@ -262,14 +283,25 @@ pub(crate) fn left(shared: Shared, params: &Value) {
     {
         return;
     }
+    let mut next = None;
     shared.1.update(|h| {
         let Some(at) = h.asks.waiting.iter().position(|one| one.token == token) else {
             return;
         };
+        let shown = h
+            .asks
+            .of(h.asks.waiting[at].session)
+            .is_some_and(|one| one.token == token);
         let one = h.asks.waiting.remove(at);
         h.asks.notices.insert(one.session, one.copy());
+        if shown {
+            next = h.asks.freshen(one.session).map(|line| (one.session, line));
+        }
         mark(h, one.session);
     });
+    if let Some((id, line)) = next {
+        sessions.after(id, line, FRESH);
+    }
 }
 
 /// What the user does with the question of a terminal.
@@ -287,10 +319,13 @@ pub(crate) enum Act {
     Dismiss,
 }
 
-pub(crate) fn act(shared: Shared, sessions: &Rc<Sessions>, id: SessionId, act: Act) {
+/// Does what the panel of the question `token` says. A question that is gone,
+/// or that has just come to the front, takes nothing.
+pub(crate) fn act(shared: Shared, sessions: &Rc<Sessions>, id: SessionId, token: &str, act: Act) {
     let mut sent = None;
+    let mut next = None;
     shared.1.update(|h| {
-        let Some(one) = h.asks.of_mut(id) else {
+        let Some(one) = h.asks.shown_mut(id, token) else {
             return;
         };
         let count = one.questions.len();
@@ -354,6 +389,9 @@ pub(crate) fn act(shared: Shared, sessions: &Rc<Sessions>, id: SessionId, act: A
                 }
             }
         }
+        if sent.is_some() {
+            next = h.asks.freshen(id);
+        }
     });
     let Some(answered) = sent else {
         return;
@@ -363,7 +401,10 @@ pub(crate) fn act(shared: Shared, sessions: &Rc<Sessions>, id: SessionId, act: A
     }
     sessions.focus(Some(id));
     if let Some(seq) = answered {
-        sessions.forget_answer(id, seq, ANSWERED);
+        sessions.after(id, seq, ANSWERED);
+    }
+    if let Some(line) = next {
+        sessions.after(id, line, FRESH);
     }
 }
 
@@ -386,12 +427,18 @@ fn finish(app: &mut Rusterm, id: SessionId) -> Option<u64> {
     Some(seq)
 }
 
-/// The time of the line "Answered: …" is over.
-pub(crate) fn forget_answered(shared: Shared, (id, seq): (SessionId, u64)) {
-    let is_it = |h: &Rusterm| h.asks.answered.get(&id).is_some_and(|said| said.0 == seq);
-    if shared.0.with(is_it) {
+/// The time of the line "Answered: …", or of a fresh question, is over.
+pub(crate) fn time_is_over(shared: Shared, (id, line): (SessionId, u64)) {
+    let said = |h: &Rusterm| h.asks.answered.get(&id).is_some_and(|said| said.0 == line);
+    let fresh = |h: &Rusterm| h.asks.of(id).is_some_and(|one| one.fresh == Some(line));
+    if shared.0.with(|h| said(h) || fresh(h)) {
         shared.1.update(|h| {
-            h.asks.answered.remove(&id);
+            if said(h) {
+                h.asks.answered.remove(&id);
+            }
+            if let Some(one) = h.asks.of_mut(id).filter(|one| one.fresh == Some(line)) {
+                one.fresh = None;
+            }
         });
     }
 }
@@ -408,4 +455,40 @@ pub(crate) fn first_node(app: &Rusterm) -> Option<&'static str> {
     } else {
         "ask-option-0"
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the panel of a question does comes late, after another question
+    /// took its place (review of #474).
+    #[test]
+    fn only_the_question_that_is_shown_takes_what_its_panel_does() {
+        let (reply, _answers) = std::sync::mpsc::sync_channel(1);
+        let waiting = |token: &str| Waiting {
+            token: token.to_owned(),
+            fresh: None,
+            session: 7,
+            questions: Vec::new().into(),
+            draft: Draft::default(),
+            since: Instant::now(),
+            program: Program::Claude,
+            reply: reply.clone(),
+            request: Value::Null,
+        };
+        let mut asks = Asks {
+            waiting: vec![waiting("a"), waiting("b")],
+            ..Asks::default()
+        };
+        assert!(asks.shown_mut(7, "a").is_some());
+        assert!(asks.shown_mut(7, "b").is_none());
+        asks.waiting.remove(0);
+        let line = asks.freshen(7);
+        assert!(asks.shown_mut(7, "a").is_none(), "it is gone");
+        assert!(asks.shown_mut(7, "b").is_none(), "it has just come");
+        assert_eq!(asks.waiting[0].fresh, line);
+        asks.waiting[0].fresh = None;
+        assert!(asks.shown_mut(7, "b").is_some());
+    }
 }

@@ -24,6 +24,11 @@ use crate::{Rusterm, Session, Shared, Ui};
 const NARROW: f32 = 640.;
 /// What the sidebar and the Inspector take from the window.
 const SIDEBAR: f32 = 264.;
+/// What the window shows above and below the terminal area.
+const CHROME: f32 = 140.;
+/// The lowest height that the panel is held to. Its header and its buttons
+/// need about half of it.
+const LOW: f32 = 200.;
 
 /// What the controls of one panel need.
 #[derive(Clone)]
@@ -31,20 +36,27 @@ struct Of {
     shared: Shared,
     sessions: Rc<Sessions>,
     id: SessionId,
+    /// The question that the panel was drawn for.
+    token: Rc<str>,
 }
 
 impl Of {
     fn does(&self, what: Act) -> Action {
         let of = self.clone();
-        action(move || act(of.shared, &of.sessions, of.id, what.clone()))
+        action(move || act(of.shared, &of.sessions, of.id, &of.token, what.clone()))
     }
 
     /// The same, and the keyboard goes to the question that is shown then.
     fn goes(&self, what: Act) -> Action {
         let of = self.clone();
         action(move || {
-            act(of.shared, &of.sessions, of.id, what.clone());
-            if let Some(node) = of.shared.0.with(super::window::first_node) {
+            act(of.shared, &of.sessions, of.id, &of.token, what.clone());
+            // Another question in its place does not get the keyboard.
+            let node = of.shared.0.with(|h| {
+                let same = h.asks.of(of.id).is_some_and(|one| *one.token == *of.token);
+                super::window::first_node(h).filter(|_| same)
+            });
+            if let Some(node) = node {
                 of.sessions.focus_node(node);
             }
         })
@@ -64,25 +76,51 @@ impl Of {
 /// The panel of the shown tab, or what it says of its last question.
 pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> Option<Vec<V>> {
     let id = session.live?;
+    let sessions = Rc::clone(ui.as_ref()?);
+    let waiting = app.asks.of(id);
+    let token = waiting.map_or("", |one| &one.token);
     let of = Of {
         shared: state,
-        sessions: Rc::clone(ui.as_ref()?),
+        sessions,
         id,
+        token: token.into(),
     };
-    let shown = match app.asks.of(id) {
-        Some(one) if one.draft.folded => folded(one, &of),
-        Some(one) => open(app, session, one, &of),
-        None => match app.asks.notices.get(&id) {
-            Some(copy) => left(copy.clone(), &of),
-            None => answered(&app.asks.answered.get(&id)?.1),
-        },
-    };
+    let terminal = crate::live::input_node(id);
+    let mut shown = Vec::new();
+    // What became of an earlier question stays above the next one.
+    if let Some(copy) = app.asks.notices.get(&id) {
+        shown.push(left(copy.clone(), &of));
+    }
+    match waiting {
+        Some(one) => {
+            let panel = match one.draft.folded {
+                true => folded(one, &of),
+                false => open(app, session, one, &of),
+            };
+            shown.push(match one.fresh {
+                // It has just taken the place of another one. A click or a key
+                // was still meant for that: the keyboard goes back to the
+                // terminal, and nothing here takes a click.
+                Some(_) => panel.without_interaction(Some(&terminal)),
+                None => panel,
+            });
+        }
+        None => {
+            if let Some(said) = app.asks.answered.get(&id) {
+                shown.push(answered(&said.1));
+            }
+        }
+    }
+    if shown.is_empty() {
+        return None;
+    }
     let wrap = View::new(
         Node::new(Role::Group, "")
-            .styled(Style::column().grow(1.))
+            .styled(Style::column().grow(1.).gap(4.))
             .shrink_to_fit_width(),
     )
-    .children([shown]);
+    .children(shown)
+    .restore_focus_in_subtree_on_removal(terminal);
     Some(vec![
         group("", Style::row(), [pad(8.), wrap, pad(8.)]),
         gap(4.),
@@ -134,29 +172,75 @@ fn plain(content: &str, size: f32, color: Color) -> V {
     wrapped(content, type_style(size, color, UI_FONT_FAMILY))
 }
 
-/// A column that takes the room of its row, so that its text wraps.
+/// A column that takes the room of its row, whatever its text would like to
+/// have, so that the text wraps. Only for a child of a row.
 fn column(spacing: f32, children: impl IntoIterator<Item = V>) -> V {
+    let style = Style::column().grow(1.).width(Length::Px(0.)).gap(spacing);
     View::new(
         Node::new(Role::Group, "")
-            .styled(Style::column().grow(1.).gap(spacing))
+            .styled(style)
             .shrink_to_fit_width(),
     )
     .children(children)
+}
+
+/// A column that takes the width of the column it is in.
+fn stack(spacing: f32, children: impl IntoIterator<Item = V>) -> V {
+    View::new(
+        Node::new(Role::Group, "")
+            .styled(Style::column().gap(spacing).shrink(0.))
+            .shrink_to_fit_width(),
+    )
+    .children(children)
+}
+
+/// What the panel has between its header and its buttons. It scrolls when the
+/// panel has not the height for all of it.
+fn body(one: &Waiting, parts: Vec<V>) -> V {
+    // Each question has a scroll area of its own, so that none starts where
+    // another one was left.
+    let node = Node::new(Role::Group, "The question and its answers")
+        .id(format!("ask-scroll-{}-{}", one.token, one.draft.at))
+        .persistent_scrollbar()
+        .styled(Style::column().clip(true))
+        .shrink_to_fit_width()
+        .shrink_to_fit_height();
+    View::new(node)
+        .children([stack(10., parts)])
+        .on_scroll_input(|_| None)
+        .vertical_touch_scroll()
+        .accessibility_scroll_pages()
+}
+
+/// The panel, at most about half of the terminal area.
+fn panel(app: &Rusterm, name: String, parts: Vec<V>) -> V {
+    let mut style = frame_style(14.);
+    style.max_height = Length::Px(((app.window.1 - CHROME) / 2.).max(LOW));
+    let node = Node::new(Role::Group, name)
+        .id("ask-panel")
+        .styled(style)
+        .shrink_to_fit_width()
+        .shrink_to_fit_height();
+    View::new(node).children(parts)
 }
 
 fn row(spacing: f32, children: impl IntoIterator<Item = V>) -> V {
     group("", Style::row().align(Align::Center).gap(spacing), children)
 }
 
-/// The frame of everything that the panel can be.
-fn frame(node: Node, id: &str, padding: f32, children: Vec<V>) -> V {
-    let style = Style::column()
+fn frame_style(padding: f32) -> Style {
+    Style::column()
         .background(DIALOG)
         .border(1., OUTLINE)
         .radius(14.)
         .padding(padding)
         .gap(10.)
-        .clip(true);
+        .clip(true)
+}
+
+/// The frame of the lines that stand for the panel.
+fn frame(node: Node, id: &str, padding: f32, children: Vec<V>) -> V {
+    let style = frame_style(padding).shrink(0.);
     View::new(node.id(id).styled(style).shrink_to_fit_width()).children(children)
 }
 
@@ -171,16 +255,30 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
     let count = one.questions.len();
     let at = one.draft.at;
     let title = format!("{} asks", session.display_name());
-    let mut head = vec![
-        symbol("ask-symbol", MaterialSymbol::Help, WAITING),
+    // With little room the names of several questions have a line of their
+    // own.
+    let inline = count > 1 && !narrow(app);
+    let mut about = vec![
         medium(&title, 13., ON_SURFACE),
         plain_line(&format!("{}, {}", one.program.label(), ago(one))),
         group("", Style::default().grow(1.), []),
     ];
-    if count > 1 {
-        head.extend((0..count).map(|n| name_of(one, n, of)));
+    if inline {
+        about.extend((0..count).map(|n| name_of(one, n, of)));
     }
-    head.push(
+    let about = group(
+        "",
+        Style::row()
+            .grow(1.)
+            .width(Length::Px(0.))
+            .align(Align::Center)
+            .gap(8.)
+            .clip(true),
+        about,
+    );
+    let head = [
+        symbol("ask-symbol", MaterialSymbol::Help, WAITING),
+        about,
         icon_button(
             "ask-fold",
             "Fold the question",
@@ -189,21 +287,31 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
         )
         .on_press(of.does(Act::Fold(true)))
         .on_key(escape(of)),
-    );
-    head.push(
         icon_button("ask-close", "Do not answer", 32., MaterialSymbol::Close)
             .on_press(of.does(Act::Dismiss))
             .on_key(escape(of)),
-    );
-    let mut all = vec![row(8., head)];
-    if at == count {
-        all.extend(list(one, of));
-    } else {
-        all.extend(question(app, one, of));
+    ];
+    let mut all = vec![group(
+        "",
+        Style::row()
+            .height(Length::Px(32.))
+            .align(Align::Center)
+            .gap(8.)
+            .shrink(0.),
+        head,
+    )];
+    if count > 1 && !inline {
+        let names = (0..count).map(|n| name_of(one, n, of));
+        let style = Style::row().height(Length::Px(32.)).gap(4.).shrink(0.);
+        all.push(group("", style, names));
     }
+    let (parts, buttons) = match at == count {
+        true => list(one, of),
+        false => question(app, one, of),
+    };
+    all.extend([body(one, parts), buttons]);
     let name = format!("Question of the agent in {}", session.display_name());
-    let node = Node::new(Role::Group, name);
-    frame(node, "ask-panel", 14., all)
+    panel(app, name, all)
 }
 
 /// A line that does not wrap.
@@ -225,6 +333,7 @@ fn name_of(one: &Waiting, n: usize, of: &Of) -> V {
         .radius(16.)
         .align(Align::Center)
         .gap(6.)
+        .clip(true)
         .state_layer(ON_SURFACE);
     if chosen {
         style = style.background(SECONDARY_CONTAINER);
@@ -232,7 +341,8 @@ fn name_of(one: &Waiting, n: usize, of: &Of) -> V {
     let name = format!("Question {}: {}", n + 1, question.name);
     let node = focusable(Role::Tab, name, style)
         .id(format!("ask-tab-{n}"))
-        .selected(chosen);
+        .selected(chosen)
+        .shrink_to_fit_width();
     let mark = match done {
         true => symbol(&format!("ask-tab-{n}-done"), MaterialSymbol::Check, DONE),
         false => medium(&(n + 1).to_string(), 12., color),
@@ -288,23 +398,31 @@ fn choosing(
     }
 }
 
-fn question(app: &Rusterm, one: &Waiting, of: &Of) -> Vec<V> {
-    let at = one.draft.at;
-    let count = one.questions.len();
-    let question = &one.questions[at];
-    let options = question.options.len();
-    let mut head = vec![wrapped(
-        &question.text,
-        type_style(16., ON_SURFACE, UI_FONT_FAMILY).font_weight(500),
-    )];
-    if question.multiple {
-        head.push(plain("Choose one or more.", 12., ON_SURFACE_VARIANT));
-    }
+/// Whether there is little room beside the sidebar and the Inspector.
+fn narrow(app: &Rusterm) -> bool {
     let inspector = match app.inspector_shown() {
         true => crate::inspector::WIDTH,
         false => 0.,
     };
-    let narrow = app.window.0 - SIDEBAR - inspector < NARROW;
+    app.window.0 - SIDEBAR - inspector < NARROW
+}
+
+/// The shown question with its choices, and the line of buttons.
+fn question(app: &Rusterm, one: &Waiting, of: &Of) -> (Vec<V>, V) {
+    let at = one.draft.at;
+    let count = one.questions.len();
+    let question = &one.questions[at];
+    let options = question.options.len();
+    let asks = Node::new(Role::Text, question.text.as_str())
+        .id("ask-question")
+        .text_spans(vec![TextSpan::new(question.text.as_str())])
+        .styled(type_style(16., ON_SURFACE, UI_FONT_FAMILY).font_weight(500))
+        .shrink_to_fit_width();
+    let mut head = vec![View::new(asks)];
+    if question.multiple {
+        head.push(plain("Choose one or more.", 12., ON_SURFACE_VARIANT));
+    }
+    let narrow = narrow(app);
     let choices = (0..options).map(|n| choice(one, n, of, narrow));
     let style = match narrow {
         true => Style::column(),
@@ -332,8 +450,18 @@ fn question(app: &Rusterm, one: &Waiting, of: &Of) -> Vec<V> {
         1 => "Answer",
         _ => "Next",
     };
+    bottom.push(plain_line("Enter"));
     bottom.push(send(one.is_answered(at), label, of, options));
-    vec![column(2., head), choices, row(8., bottom)]
+    (vec![stack(2., head), choices], buttons(bottom))
+}
+
+/// The line below what scrolls. It is always there in full.
+fn buttons(parts: Vec<V>) -> V {
+    group(
+        "",
+        Style::row().align(Align::Center).gap(8.).shrink(0.),
+        parts,
+    )
 }
 
 /// The filled button. It is off until there is an answer.
@@ -365,7 +493,8 @@ fn own_field(one: &Waiting, of: &Of, options: usize) -> V {
     let text = one.draft.own[one.draft.at].as_str();
     let style = type_style(13., ON_SURFACE, UI_FONT_FAMILY)
         .height(Length::Px(24.))
-        .grow(1.);
+        .grow(1.)
+        .width(Length::Px(0.));
     let node = focusable(Role::TextInput, "Own answer", style)
         .id("ask-own")
         .text(text);
@@ -389,6 +518,7 @@ fn own_field(one: &Waiting, of: &Of, options: usize) -> V {
         .center_single_line_text();
     let style = Style::row()
         .grow(1.)
+        .width(Length::Px(0.))
         .height(Length::Px(36.))
         .radius(18.)
         .border(1., OUTLINE)
@@ -457,7 +587,7 @@ fn choice(one: &Waiting, n: usize, of: &Of, narrow: bool) -> V {
         .checked(picked);
     let inside = group(
         "",
-        Style::column().grow(1.),
+        Style::column().grow(1.).width(Length::Px(0.)),
         [gap(10.), group("", Style::row(), parts), gap(10.)],
     );
     View::new(node)
@@ -494,7 +624,7 @@ fn tick(n: usize, picked: bool) -> V {
 }
 
 /// All answers once more, before they are sent.
-fn list(one: &Waiting, of: &Of) -> Vec<V> {
+fn list(one: &Waiting, of: &Of) -> (Vec<V>, V) {
     let count = one.questions.len();
     let title = format!("Send these {count} answers?");
     let rows = (0..count).map(|n| {
@@ -502,11 +632,12 @@ fn list(one: &Waiting, of: &Of) -> Vec<V> {
         let text = &one.questions[n].text;
         let style = Style::row()
             .radius(12.)
-            .align(Align::Center)
             .background(SURFACE_HIGH)
             .state_layer(ON_SURFACE);
         let name = format!("Change the answer to {text}: {said}");
-        let node = focusable(Role::Button, name, style).id(format!("ask-row-{n}"));
+        let node = focusable(Role::Button, name, style)
+            .id(format!("ask-row-{n}"))
+            .shrink_to_fit_width();
         let lines = column(
             2.,
             [
@@ -519,12 +650,12 @@ fn list(one: &Waiting, of: &Of) -> Vec<V> {
         );
         let inside = group(
             "",
-            Style::column().grow(1.),
+            Style::column().grow(1.).width(Length::Px(0.)),
             [
                 gap(8.),
                 group(
                     "",
-                    Style::row().align(Align::Center),
+                    Style::row(),
                     [
                         pad(12.),
                         lines,
@@ -547,18 +678,14 @@ fn list(one: &Waiting, of: &Of) -> Vec<V> {
     });
     let back = word("ask-back", "Back", of.goes(Act::Back)).on_key(escape(of));
     let ready = (0..count).all(|n| one.is_answered(n));
-    vec![
-        medium(&title, 16., ON_SURFACE),
-        column(6., rows),
-        row(
-            8.,
-            [
-                back,
-                group("", Style::default().grow(1.), []),
-                send(ready, "Send answers", of, 0),
-            ],
-        ),
-    ]
+    let bottom = vec![
+        back,
+        group("", Style::default().grow(1.), []),
+        plain_line("Enter"),
+        send(ready, "Send answers", of, 0),
+    ];
+    let parts = vec![medium(&title, 16., ON_SURFACE), stack(6., rows)];
+    (parts, buttons(bottom))
 }
 
 /// The panel as one line. The question still waits.
