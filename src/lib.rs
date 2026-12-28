@@ -1435,6 +1435,9 @@ pub struct Rusterm {
     pub tab_settings_open: bool,
     /// The name field that is open (`name_edit.rs`).
     name_edit: Option<name_edit::NameEdit>,
+    /// The tab of Tab settings, by its `tab_id`.
+    tab_settings_for: Option<String>,
+    presses: std::rc::Rc<name_edit::Presses>,
     /// The Material 3 Quit Choice Dialog, while it is open.
     pub(crate) quit_dialog: Option<QuitDialog>,
     /// The installed build the update notice offers, while it is open.
@@ -1567,6 +1570,8 @@ impl Rusterm {
             sign_in_asked: Default::default(),
             tab_settings_open: false,
             name_edit: None,
+            tab_settings_for: None,
+            presses: Default::default(),
             quit_dialog: None,
             update_build: None,
             update_needs_stop: false,
@@ -5635,6 +5640,8 @@ pub(crate) fn open_tab_settings(state: Shared, ui: &Ui) -> Action {
             rusterm.picker = None;
             rusterm.app_settings_open = false;
             rusterm.tab_settings_open = true;
+            let shown = rusterm.current().and_then(|w| w.current());
+            rusterm.tab_settings_for = shown.map(|tab| tab.tab_id().to_owned());
         });
         name_edit::begin(state, &ui, true);
     })

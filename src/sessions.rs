@@ -1738,10 +1738,15 @@ impl Sessions {
         }
     }
 
-    /// Selects the first `bytes` of the text of node `id`.
+    /// Selects the first `bytes` of the text of node `id`, with the caret at
+    /// the start, which the field then shows.
     pub(crate) fn select_text(&self, id: &str, bytes: usize) {
+        self.set_selection(id, bytes, 0);
+    }
+
+    pub(crate) fn set_selection(&self, id: &str, anchor: usize, cursor: usize) {
         if let Some(queue) = &*self.queue.borrow() {
-            queue.set_text_selection(id, 0, bytes);
+            queue.set_text_selection(id, anchor, cursor);
         }
     }
 

@@ -3,8 +3,11 @@
 //! One field at a time: in the tab strip, in the place of the name, or in Tab
 //! settings. What is typed is kept here until it is taken.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
 use surface::{Align, Edges, Length, Node, Role, Style};
-use surface_app::{Key, KeyPress, ModalDismissal, PointerButton, PointerInput, PointerPhase, View};
+use surface_app::{Key, KeyPress, PointerButton, PointerInput, PointerPhase, View};
 use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action};
 
@@ -30,15 +33,54 @@ pub(crate) struct NameEdit {
     settings: bool,
 }
 
+/// What the first press of a click was on. The second press of a double click
+/// belongs to it, wherever the strip stands by then.
+#[derive(Default)]
+pub(crate) struct Presses {
+    first: RefCell<First>,
+    /// Said by an x, the field or a tab to the handlers around it, which get
+    /// the same press after it.
+    on_x: Cell<bool>,
+    on_field: Cell<bool>,
+    in_tab: Cell<bool>,
+}
+
+#[derive(Clone, Default)]
+enum First {
+    #[default]
+    Elsewhere,
+    Tab(String),
+    Close,
+}
+
 impl Rusterm {
+    /// The tab that Tab settings was opened for, which stays when another is
+    /// shown meanwhile.
+    pub(crate) fn settings_tab(&self) -> Option<(usize, usize)> {
+        let tab_id = self.tab_settings_for.as_deref();
+        let found = self.workspaces.iter().enumerate().find_map(|(w, ws)| {
+            let t = ws
+                .sessions
+                .iter()
+                .position(|pane| Some(pane.tab_id()) == tab_id)?;
+            Some((w, t))
+        });
+        match tab_id {
+            Some(_) => found,
+            None => Some((self.selected, self.current()?.selected)),
+        }
+    }
+
     /// The edit, while the tab that it is for is the one in view.
     pub(crate) fn name_edit_in(&self, settings: bool) -> Option<&NameEdit> {
-        let shown = self.current()?.current()?;
         let edit = self.name_edit.as_ref()?;
-        (edit.settings == settings
-            && edit.tab_id == shown.tab_id
-            && (!settings || self.tab_settings_open))
-            .then_some(edit)
+        let shown = if settings {
+            let (w, t) = self.settings_tab().filter(|_| self.tab_settings_open)?;
+            self.workspaces.get(w)?.sessions.get(t)?
+        } else {
+            self.current()?.current()?
+        };
+        (edit.settings == settings && edit.tab_id == shown.tab_id).then_some(edit)
     }
 
     /// Starts to edit the name of the shown tab. Returns what the field holds.
@@ -59,17 +101,19 @@ impl Rusterm {
             before: shown.clone(),
             settings,
         });
+        // The field makes the tab wider: the strip scrolls to all of it.
+        self.moves += 1;
         Some(shown)
     }
 
     fn type_name(&mut self, typed: &str) {
         if let Some(edit) = &mut self.name_edit {
-            edit.text = crate::start_claude::clean(typed);
+            typed.clone_into(&mut edit.text);
         }
     }
 
     /// Takes what the field holds as the name. A name that is not allowed is
-    /// not taken.
+    /// not taken, and the field of the strip stays open with it.
     pub(crate) fn keep_name(&mut self) {
         let Some(mut edit) = self.name_edit.take() else {
             return;
@@ -82,10 +126,23 @@ impl Rusterm {
                 self.rename_named(&edit.tab_id, &name);
             }
         }
-        // The dialog stays open with its field.
+        // The dialog stays open with its field, and the strip with a name
+        // that is not allowed.
+        let name = edit.text.trim();
+        let refused = !name.is_empty() && crate::pane_name::checked(name).is_err();
         if edit.settings && self.tab_settings_open {
             edit.before.clone_from(&edit.text);
             self.name_edit = Some(edit);
+        } else if !edit.settings && refused && edit.text != edit.before {
+            self.name_edit = Some(edit);
+        }
+    }
+
+    /// Ends the edit of the strip when something else is pressed or shown.
+    pub(crate) fn leave_name_edit(&mut self) {
+        if self.name_edit.as_ref().is_some_and(|edit| !edit.settings) {
+            self.keep_name();
+            self.name_edit = None;
         }
     }
 
@@ -94,11 +151,16 @@ impl Rusterm {
     }
 
     /// Ends an edit whose tab is not in view any more, so that it does not
-    /// come back with the tab.
+    /// come back with the tab. What the strip held is kept.
     pub(crate) fn end_lost_name_edit(&mut self) {
         let settings = self.name_edit.as_ref().map(|edit| edit.settings);
         if settings.is_some_and(|settings| self.name_edit_in(settings).is_none()) {
+            self.leave_name_edit();
             self.name_edit = None;
+        }
+        // The tab of the dialog was closed.
+        if self.tab_settings_open && self.settings_tab().is_none() {
+            self.tab_settings_open = false;
         }
     }
 
@@ -108,11 +170,13 @@ impl Rusterm {
         let panes = self.workspaces.iter().flat_map(|w| &w.sessions);
         panes
             .filter(|pane| pane.tab_id() != edit.tab_id)
-            .any(|pane| pane.session_name.as_deref() == Some(name))
+            // A tab without a name answers to that of its folder.
+            .any(|pane| !name.is_empty() && pane.display_name() == name)
     }
 }
 
-/// Ends the edit and gives the keyboard back to the terminal.
+/// Ends the edit and gives the keyboard back to the terminal. A name that is
+/// not allowed leaves the field of the strip as it is.
 fn end(state: Shared, ui: &Ui, keep: bool) -> Action {
     let ui = ui.clone();
     action(move || {
@@ -123,7 +187,10 @@ fn end(state: Shared, ui: &Ui, keep: bool) -> Action {
                 rusterm.drop_name_edit();
             }
         });
-        if let Some(sessions) = &ui {
+        let open = state
+            .0
+            .with(|rusterm| rusterm.name_edit_in(false).is_some());
+        if let Some(sessions) = ui.as_ref().filter(|_| !open) {
             sessions.focus(state.0.with(Rusterm::shown_live));
         }
     })
@@ -139,32 +206,163 @@ pub(crate) fn begin(state: Shared, ui: &Ui, settings: bool) {
         let field = if settings { SETTING } else { FIELD };
         sessions.start_has_keyboard.set(false);
         sessions.focus_node(field);
+        // The caret is at the start, so that a long name shows from there.
         sessions.select_text(field, shown.len());
     }
 }
 
-/// The handler that starts the edit at a double click on the name of the
-/// shown tab. A single click goes on to the tab.
-pub(crate) fn on_double_click(name: V, state: Shared, ui: &Ui, index: usize) -> V {
-    let ui = ui.clone();
-    name.on_pointer_input(move |input: PointerInput| {
-        let second = input.phase == PointerPhase::Down
-            && input.button == Some(PointerButton::Primary)
-            && input.click_count == 2;
-        if !second {
+fn primary_down(input: &PointerInput) -> bool {
+    input.phase == PointerPhase::Down && input.button == Some(PointerButton::Primary)
+}
+
+/// Tells the handler of the tab that the press is on its x.
+pub(crate) fn on_close_press(close: V, presses: &Rc<Presses>) -> V {
+    let presses = Rc::clone(presses);
+    close.on_pointer_input(move |input: PointerInput| {
+        if primary_down(&input) {
+            presses.on_x.set(true);
+        }
+        None
+    })
+}
+
+/// Shows the tab `tab_id` and edits its name in the strip.
+fn edit_tab(state: Shared, ui: &Ui, tab_id: &str) -> Action {
+    let (ui, tab_id) = (ui.clone(), tab_id.to_owned());
+    action(move || {
+        if let Some(index) = place_of(state, &tab_id) {
+            crate::select(state.1, &ui, move |rusterm| rusterm.select_session(index))();
+            begin(state, &ui, false);
+        }
+    })
+}
+
+/// Where the tab is in the shown workspace.
+fn place_of(state: Shared, tab_id: &str) -> Option<usize> {
+    state.0.with(|rusterm| {
+        let ws = rusterm.current()?;
+        ws.sessions.iter().position(|pane| pane.tab_id() == tab_id)
+    })
+}
+
+/// The presses on a tab. A first press is noted and goes on to the tab or its
+/// x. A second one opens the name of the tab that the first was on, and never
+/// closes one. While a name is edited, one press keeps it and does its work.
+pub(crate) fn on_tab_press(
+    tab: V,
+    presses: &Rc<Presses>,
+    state: Shared,
+    ui: &Ui,
+    tab_id: &str,
+) -> V {
+    let (presses, ui, tab_id) = (Rc::clone(presses), ui.clone(), tab_id.to_owned());
+    tab.on_pointer_input(move |input: PointerInput| {
+        if !primary_down(&input) {
             return None;
         }
-        let ui = ui.clone();
+        let on_x = presses.on_x.take();
+        presses.in_tab.set(true);
+        if presses.on_field.take() {
+            *presses.first.borrow_mut() = First::Elsewhere;
+            return None;
+        }
+        let edited = state.0.with(|rusterm| {
+            let edit = rusterm.name_edit_in(false);
+            edit.map(|edit| edit.tab_id.clone())
+        });
+        if input.click_count >= 2 {
+            let first = presses.first.borrow().clone();
+            return match first {
+                First::Tab(first) if input.click_count == 2 && edited.as_ref() != Some(&first) => {
+                    Some(edit_tab(state, &ui, &first))
+                }
+                First::Tab(_) => Some(action(|| {})),
+                First::Close if on_x => Some(action(|| {})),
+                _ => None,
+            };
+        }
+        *presses.first.borrow_mut() = if on_x {
+            First::Close
+        } else {
+            First::Tab(tab_id.clone())
+        };
+        edited.as_ref()?;
+        // The strip moves when the field goes, so the release would miss.
+        let (ui, tab_id) = (ui.clone(), tab_id.clone());
         Some(action(move || {
-            // The first click showed the tab, unless a scroll moved it.
-            if state
-                .0
-                .with(|h| h.current().is_some_and(|w| w.selected == index))
-            {
-                begin(state, &ui, false);
+            state.1.update(Rusterm::leave_name_edit);
+            let Some(index) = place_of(state, &tab_id) else {
+                return;
+            };
+            if on_x {
+                crate::close_tab(state, &ui, Some(index))();
+            } else {
+                crate::select(state.1, &ui, move |rusterm| rusterm.select_session(index))();
+                if let Some(sessions) = &ui {
+                    sessions.focus(state.0.with(Rusterm::shown_live));
+                }
             }
         }))
     })
+}
+
+/// The presses that no tab took: in the strip, where the second press of a
+/// double click can be beside its tab, and in the rest of the window.
+pub(crate) fn on_window_press(view: V, presses: &Rc<Presses>, state: Shared, ui: &Ui) -> V {
+    let (presses, ui) = (Rc::clone(presses), ui.clone());
+    view.on_pointer_input(move |input: PointerInput| {
+        if !primary_down(&input) {
+            return None;
+        }
+        let in_tab = presses.in_tab.take();
+        presses.on_x.set(false);
+        if presses.on_field.take() || in_tab {
+            return None;
+        }
+        if input.click_count >= 2 {
+            let first = presses.first.borrow().clone();
+            return match first {
+                First::Tab(first) if input.click_count == 2 => Some(edit_tab(state, &ui, &first)),
+                _ => None,
+            };
+        }
+        *presses.first.borrow_mut() = First::Elsewhere;
+        // Nothing moves where this press is, so it goes on to do its work.
+        if state
+            .0
+            .with(|rusterm| rusterm.name_edit_in(false).is_some())
+        {
+            state.1.update(Rusterm::leave_name_edit);
+        }
+        None
+    })
+}
+
+/// The place of the caret that Command and an arrow ask for, or `None` for
+/// another key.
+fn caret_for(press: &KeyPress, len: usize) -> Option<(usize, usize)> {
+    if !press.modifiers.meta {
+        return None;
+    }
+    let (at, other) = match press.key {
+        Key::ArrowLeft | Key::ArrowUp => (0, len),
+        Key::ArrowRight | Key::ArrowDown => (len, 0),
+        _ => return None,
+    };
+    let anchor = if press.modifiers.shift { other } else { at };
+    Some((anchor, at))
+}
+
+/// Command and an arrow move in the field: the shortcuts of the app would
+/// show another tab and lose what is typed.
+fn move_caret(press: &KeyPress, field: &'static str, len: usize, ui: &Ui) -> Option<Action> {
+    let (anchor, at) = caret_for(press, len)?;
+    let ui = ui.clone();
+    Some(action(move || {
+        if let Some(sessions) = &ui {
+            sessions.set_selection(field, anchor, at);
+        }
+    }))
 }
 
 /// The text field itself, in the looks of `node`.
@@ -197,49 +395,70 @@ fn sides(width: f32) -> Edges {
 
 /// The field in the place of the name in the tab strip. A press outside of it
 /// keeps the name, Escape keeps the old one.
-pub(crate) fn strip_field(edit: &NameEdit, window: f32, state: Shared, ui: &Ui) -> V {
-    let keep = end(state, ui, true);
+pub(crate) fn strip_field(
+    edit: &NameEdit,
+    window: f32,
+    presses: &Rc<Presses>,
+    state: Shared,
+    ui: &Ui,
+) -> V {
     let key_ui = ui.clone();
+    let len = edit.text.len();
     let style = type_style(12.5, ON_SURFACE, UI_FONT_FAMILY)
         .height(Length::Px(22.))
         .grow(1.);
     let node = crate::look::focusable(Role::TextInput, "Tab name", style);
     let field = input(state, FIELD, &edit.text, node).on_key(move |press: &KeyPress| {
-        (press.key == Key::Enter && press.modifiers.is_empty()).then(|| end(state, &key_ui, true))
+        let done = matches!(press.key, Key::Enter | Key::Tab) && press.modifiers.is_empty();
+        move_caret(press, FIELD, len, &key_ui).or_else(|| done.then(|| end(state, &key_ui, true)))
     });
     // A narrow window has no room for all of it beside the icons of the tab.
     let width = if window < 800. { 120. } else { 168. };
-    // A modal needs an id. A press outside of it keeps the name.
     let style = Style::row()
         .width(Length::Px(width))
         .height(Length::Px(26.))
         .radius(8.);
-    boxed("tab-name-edit", style, (2., PRIMARY), field)
-        .modal_overlay(keep)
-        .modal_dismissal(ModalDismissal::EscapeOrOutside)
-        .modal_escape_with(end(state, ui, false))
-        .modal_initial_focus(FIELD)
+    let name = edit.text.trim();
+    let refused = !name.is_empty() && crate::pane_name::checked(name).is_err();
+    let border = if refused { WAITING } else { PRIMARY };
+    let presses = Rc::clone(presses);
+    boxed("tab-name-edit", style, (2., border), field)
+        .on_pointer_input(move |input: PointerInput| {
+            if primary_down(&input) {
+                presses.on_field.set(true);
+            }
+            None
+        })
+        .on_cancel_within(end(state, ui, false))
 }
 
 /// The part **Name** of Tab settings.
-pub(crate) fn settings_part(app: &Rusterm, session: &Session, state: Shared) -> Vec<V> {
+pub(crate) fn settings_part(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> Vec<V> {
     let Some(edit) = app.name_edit_in(true) else {
         return Vec::new();
     };
     let taken = app.name_is_taken(edit);
     let name = edit.text.trim();
-    let refused = !name.is_empty() && crate::pane_name::checked(name).is_err();
+    let refused = (!name.is_empty())
+        .then(|| crate::pane_name::checked(name).err())
+        .flatten();
     // The accent color is that of a focus ring, which a press does not show.
-    let border = if taken || refused { WAITING } else { OUTLINE };
+    let border = if taken || refused.is_some() {
+        WAITING
+    } else {
+        OUTLINE
+    };
     let style = type_style(13., ON_SURFACE, UI_FONT_FAMILY)
         .height(Length::Px(22.))
         .grow(1.);
     let node = crate::look::focusable(Role::TextInput, "Tab name", style);
+    let (key_ui, len) = (ui.clone(), edit.text.len());
     let field = input(state, SETTING, &edit.text, node)
         .text_input_placeholder(session.name(), ON_SURFACE_VARIANT)
         .on_key(move |press: &KeyPress| {
-            (press.key == Key::Enter && press.modifiers.is_empty())
-                .then(|| crate::change(state.1, Rusterm::keep_name))
+            let done = press.key == Key::Enter && press.modifiers.is_empty();
+            move_caret(press, SETTING, len, &key_ui)
+                .or_else(|| done.then(|| crate::change(state.1, Rusterm::keep_name)))
         });
     let style = Style::row().height(Length::Px(36.)).radius(12.);
     let field = boxed("tab-settings-name-box", style, (1., border), field);
@@ -256,8 +475,10 @@ pub(crate) fn settings_part(app: &Rusterm, session: &Session, state: Shared) -> 
             ],
         )
     };
-    let note = if refused {
-        warning("A tab cannot have this name.")
+    let note = if let Some(why) = refused {
+        // The reason, without the name, which the field shows.
+        let why = why.rsplit_once(": ").map_or(why.as_str(), |(_, why)| why);
+        warning(&format!("A tab cannot have this name: {why}"))
     } else if taken {
         warning("Another tab has this name. Messages by name will ask which one.")
     } else if name.is_empty() {

@@ -1243,10 +1243,8 @@ pub(crate) fn tab_settings_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Opti
     if !app.tab_settings_open {
         return None;
     }
-    let ws_idx = app.selected;
-    let ws = app.workspaces.get(ws_idx)?;
-    let tab_idx = ws.selected;
-    let session = ws.sessions.get(tab_idx)?;
+    let (ws_idx, tab_idx) = app.settings_tab()?;
+    let session = app.workspaces.get(ws_idx)?.sessions.get(tab_idx)?;
 
     let close = || {
         let ui = ui.clone();
@@ -1260,7 +1258,7 @@ pub(crate) fn tab_settings_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Opti
             crate::close_tab_settings(state, &ui);
         })
     };
-    let named = crate::name_edit::settings_part(app, session, state);
+    let named = crate::name_edit::settings_part(app, session, state, ui);
     let initial = if named.is_empty() {
         "tab-settings-close"
     } else {

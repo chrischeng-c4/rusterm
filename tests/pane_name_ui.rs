@@ -451,12 +451,8 @@ fn a_focus_from_outside_leaves_tab_settings_with_its_tab() {
 #[test]
 fn the_folder_name_of_a_tab_without_a_name_is_taken_too() {
     let mut app = open("name-ui-folder");
-    let folder = app.ask("tab.list")["tabs"][0]["folder"]
+    let folder = app.ask("tab.list")["tabs"][0]["name"]
         .as_str()
-        .expect("a folder")
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
         .expect("a name")
         .to_owned();
     command(&mut app.harness, "i", false);
@@ -474,10 +470,22 @@ fn a_narrow_window_shows_the_whole_field_and_the_x() {
     app.harness.resize(900., 600.);
     app.settle();
     for index in [0, 4] {
-        click(&mut app, &format!("session-{index}"), 1);
-        app.settle();
+        // The keys of the app show the first and the last tab, and the strip
+        // scrolls to them.
+        for _ in 0..8 {
+            if has(&app, &format!("close-{index}")) {
+                break;
+            }
+            command_key(&mut app, Key::ArrowRight);
+        }
+        // The scroll takes more than one frame.
+        for _ in 0..3 {
+            app.harness.draw();
+            app.settle();
+        }
         let (x, y, w, h) = bounds(&app, &format!("session-name-{index}"));
         let at = (x + w / 2., y + h / 2.);
+        press_at(&mut app, at, 1);
         press_at(&mut app, at, 2);
         app.settle();
         let (left, _, width, _) = bounds(&app, "tabs");

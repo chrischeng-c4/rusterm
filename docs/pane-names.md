@@ -64,12 +64,18 @@ A tab in `workspaces.json` keeps `session_name` and two fields that an older ver
 
 ## In the window
 
-A double click on the name in the tab strip makes it a text field in its place, with the whole name selected. Enter or a click elsewhere keeps the new name, Esc the old one, and the keyboard goes back to the terminal. A single click selects the tab as before. While the field is open nothing reaches the terminal.
+A double click on the name in the tab strip makes it a text field in its place, with the whole name selected and its start in view. A single click selects the tab as before. While the field is open nothing reaches the terminal.
 
-Tab settings has a field **Name** above the feature flags. The name is kept on Enter and on Close; Esc closes and keeps the old one.
+- Enter or Tab keeps the new name, Esc the old one, and the keyboard goes back to the terminal.
+- A press elsewhere keeps the name and does its own work too: one click selects another tab.
+- Command with an arrow moves in the field, and shows no other tab or workspace.
+
+The second click of a double click belongs to the tab that the first one was on, although the strip moves in between: it opens that tab's name and closes no tab. A double click on an x closes one tab.
+
+Tab settings has a field **Name** above the feature flags. The name is kept on Enter and on Close; Esc closes and keeps the old one. The dialog stays with the tab that it was opened for, also when `tab focus` shows another.
 
 - Left empty, the tab shows its folder again. A later `/rename` in Claude Code gives it a name again.
 - A field that was not changed changes nothing, so a name that arrived while it was open stays.
-- A name that another tab has is allowed. Tab settings says so: commands by name will not pick one of the two.
-- A name that is not allowed (see above) is not taken; the old one stays.
-- The edit ends when its tab is closed or another tab is shown.
+- A name that another tab answers to, also by its folder, is allowed. Tab settings says so: a message by that name asks which one.
+- A name that is not allowed (see above) is not taken, and is not cut short. The field in the strip stays open with an amber frame until Enter takes a name or Esc leaves; Tab settings says why.
+- The edit ends when its tab is closed or another tab is shown; the strip keeps what was typed, when the tab is still there.
