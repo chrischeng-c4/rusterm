@@ -211,8 +211,22 @@ fn a_derived_name_only_fills_an_empty_name() {
     let mut shown = window(vec![pane(1, "/x/a")]);
     seen(&mut shown, "one", Some("by-rename"));
     made_up(&mut shown, "one", "main-1a");
-    made_up(&mut shown, "two", "main-2b");
     assert_eq!(name(&shown), Some("by-rename"));
+    // Another conversation: the name goes with the one that had it.
+    made_up(&mut shown, "two", "main-2b");
+    assert_eq!(name(&shown), Some("main-2b"));
+    made_up(&mut shown, "three", "main-3c");
+    assert_eq!(name(&shown), Some("main-3c"));
+}
+
+#[test]
+fn a_typed_name_stays_over_a_derived_one_after_a_start_of_the_window() {
+    let mut tab = pane(1, "/x/a");
+    tab.claude_session_id = Some("one".to_owned());
+    tab.session_name = Some("typed".to_owned());
+    let mut shown = window(vec![tab]);
+    made_up(&mut shown, "one", "main-1a");
+    assert_eq!(name(&shown), Some("typed"));
 }
 
 #[test]
@@ -233,6 +247,12 @@ fn a_name_that_looks_like_another_is_refused() {
     for hidden in ['\u{200b}', '\u{200c}', '\u{2060}', '\u{feff}', '\u{ad}'] {
         assert!(checked(&format!("de{hidden}v")).is_err(), "{hidden:?}");
     }
+    for hidden in ['\u{3164}', '\u{e0001}', '\u{e0020}', '\u{e007f}'] {
+        assert!(checked(&format!("de{hidden}v")).is_err(), "{hidden:?}");
+    }
+    // Persian writes it between two letters.
+    assert!(checked("\u{645}\u{6cc}\u{200c}\u{631}\u{648}\u{645}").is_ok());
+    assert!(checked("\u{645}\u{200c}").is_err());
     assert!(checked("de\u{200d}v").is_err());
     assert!(checked("dev\u{200d}").is_err());
     // It holds the signs of one picture together.
@@ -310,24 +330,23 @@ fn a_conversation_that_moved_does_not_take_the_name() {
         tab.named_here = here;
         tab
     };
-    let made_up: ClaudeSessionInfo =
-        serde_json::from_value(json!({"id": "y", "name": "main-1a", "derived": true})).unwrap();
+    let made_up = |live: u64| -> ClaudeSessionInfo {
+        let name = format!("main-{live}");
+        serde_json::from_value(json!({"id": "y", "name": name, "derived": true})).unwrap()
+    };
     let mut shown = window(vec![
         tab(1, None, false),
         tab(2, Some("mine"), true),
-        tab(3, Some("by-rename"), false),
+        tab(3, Some("alpha"), false),
         tab(4, None, false),
     ]);
     shown.claim_claude(1, "x", &|live| {
-        Seen::Runs((live > 2).then(|| made_up.clone()))
+        Seen::Runs((live > 2).then(|| made_up(live)))
     });
     let names: Vec<_> = shown.workspaces[0]
         .sessions
         .iter()
         .map(|tab| tab.session_name.as_deref())
         .collect();
-    assert_eq!(
-        names,
-        [None, Some("mine"), Some("by-rename"), Some("main-1a")]
-    );
+    assert_eq!(names, [None, Some("mine"), Some("main-3"), Some("main-4")]);
 }

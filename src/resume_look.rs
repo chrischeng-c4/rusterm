@@ -1232,3 +1232,29 @@ pub(crate) fn last_answers(shared: Shared, sessions: &Rc<Sessions>, end: Instant
 #[cfg(test)]
 #[path = "resume_look_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod name_source_tests {
+    use super::*;
+
+    #[test]
+    fn a_name_that_is_seen_later_brings_where_it_is_from() {
+        let sight = |name: &str, derived| Sight {
+            claude: Some(ClaudeSessionInfo {
+                id: "one".to_owned(),
+                name: Some(name.to_owned()),
+                derived,
+                resumed: None,
+            }),
+            ended: false,
+            reports: None,
+            keep: false,
+            signed_in: true,
+        };
+        let mut changes = Changes::default();
+        changes.see(sight("main-1a", true));
+        changes.see(sight("typed", false));
+        let last = changes.list.back().map(|last| &last.event);
+        assert_eq!(last, Some(&Event::Seen(sight("typed", false))));
+    }
+}
