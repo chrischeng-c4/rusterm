@@ -1111,9 +1111,7 @@ fn attach(
                     .zip(claude_sid.as_deref())
                     .and_then(|((pid, dir), id)| claude_session::pid_of_session(pid, dir, id));
                 let not_to_send = own.is_none()
-                    || claude.is_none_or(|pid| {
-                        judge_route::process_goes_elsewhere(pid, &info.folder, &info.binding)
-                    });
+                    || judge_route::tab_goes_elsewhere(claude, &info.folder, &info.binding);
                 let turn =
                     own.or_else(|| claude_session::from_tail_lines(&transport.tail_lines(40)));
 

@@ -136,6 +136,12 @@ pub fn process_goes_elsewhere(pid: u32, folder: &Path, binding: &Binding) -> boo
             .any(|file| file_names_it(&folder.join(".claude").join(file)))
 }
 
+/// [`process_goes_elsewhere`] for the `claude` of a tab, which may not be
+/// found: then nothing is known about it.
+pub fn tab_goes_elsewhere(claude: Option<u32>, folder: &Path, binding: &Binding) -> bool {
+    claude.is_none_or(|pid| process_goes_elsewhere(pid, folder, binding))
+}
+
 /// Whether the settings of the login of `binding` keep the judge out.
 pub(crate) fn keeps_the_rules(binding: &Binding) -> bool {
     login_goes_elsewhere(binding, Path::new(MANAGED))

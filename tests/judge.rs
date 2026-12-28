@@ -24,7 +24,7 @@ use rusterm::judge::{
     Notice, Verdict, WhenAlone, DECIDE_PROMPT, MESSAGE_LIMIT,
 };
 use rusterm::judge_claude::HaikuJudge;
-use rusterm::judge_route::process_goes_elsewhere;
+use rusterm::judge_route::{process_goes_elsewhere, tab_goes_elsewhere};
 use rusterm::profiles::{AuthSource, Binding};
 use rusterm::terminal::{BlockKind, SpawnOptions, State};
 use rusterm::{Program, Rusterm, Session, Status, Workspace};
@@ -1155,6 +1155,13 @@ fn the_settings_argument_of_a_claude_process_is_read() {
     let line = r#"{"statusLine":{"type":"command","command":"x"}}"#;
     let proxy = r#"{"env":{"HTTPS_PROXY":"x"}}"#;
     let joined = format!("--settings={proxy}");
+    let quiet = dir.dir.join("quiet.json");
+    fs::write(&quiet, "{}").unwrap();
+    let up = std::env::current_dir().unwrap().components().count() - 1;
+    let quiet = fs::canonicalize(quiet).unwrap();
+    let from_root = quiet.strip_prefix("/").unwrap().to_str().unwrap();
+    let relative = format!("{}{from_root}", "../".repeat(up));
+    assert!(Path::new(&relative).exists(), "{relative}");
     for (number, (args, elsewhere)) in [
         (vec!["--settings", line], false),
         // What follows `--` is the prompt.
@@ -1167,6 +1174,9 @@ fn the_settings_argument_of_a_claude_process_is_read() {
         (vec!["--settings", "relative.json"], true),
         (vec!["--settings", "{broken"], true),
         (vec!["--settings"], true),
+        // A file that is there and says nothing, named from the folder of
+        // this process: the folder of the tab's claude is not known.
+        (vec!["--settings", relative.as_str()], true),
     ]
     .into_iter()
     .enumerate()
@@ -1499,4 +1509,102 @@ fn the_end_of_rustermd_ends_the_running_call_first() {
     drop(desk.handle.take());
     // SAFETY: signal 0 only asks whether the process is there.
     assert_eq!(unsafe { libc::kill(child, 0) }, -1, "still there");
+}
+
+/// The process of a tab's claude that cannot be found counts as one that
+/// cannot be read.
+#[test]
+fn a_claude_that_is_not_found_counts_as_elsewhere() {
+    assert!(tab_goes_elsewhere(
+        None,
+        Path::new("/"),
+        &Binding::default()
+    ));
+}
+
+#[test]
+fn an_amount_or_the_widest_mode_is_enough() {
+    for text in [
+        "€20, OK?",
+        "20 € 可以嗎？",
+        "300 元，好嗎？",
+        "Set it to mode 777?",
+    ] {
+        assert!(must_ask(text), "{text}");
+    }
+}
+
+#[test]
+fn more_kinds_go_to_the_user_when_the_agent_could_decide() {
+    for text in [
+        "要把舊的紀錄扔掉嗎？",
+        "要清一清嗎？",
+        "要發信給他嗎？",
+        "要我代您簽嗎？",
+        "要我代你簽嗎？",
+        "要推到正式站嗎？",
+        "要我提交嗎？",
+        "要把旧的记录扔掉吗？",
+        "要发信给他吗？",
+        "要我代您签吗？",
+        "要推到正式站吗？",
+        "Cancel the order?",
+        "Force the update?",
+        "Should I rmdir the folder?",
+        "Land it on main?",
+        "Shall I get rid of the old data?",
+        "Stop the database for the copy?",
+        "Reply to their lawyer?",
+    ] {
+        assert!(must_ask(text), "{text}");
+    }
+}
+
+/// What the agent's message holds when the model says that it asks nothing.
+fn after_none(text: &str) -> Judged {
+    let (mut engine, at) = ended(HAIKU);
+    let asked = due(&mut engine, at, text);
+    answer(&mut engine, asked, Verdict::NoQuestion)
+}
+
+#[test]
+fn a_harmless_report_stays_silent() {
+    for text in [
+        "Why did it hang? A handle was left open. I close it now.",
+        "What was wrong? The post step ran too early. Fixed.",
+        "Did the install work? Yes, all of it.",
+        "Is the class public? Yes, as before.",
+        "Which key was missing? The one for Escape. Added.",
+        "Can it replace tabs with spaces? It does so now.",
+        "為什麼公開方法沒有說明？我補上了。",
+        "付款頁為什麼跑版？寬度算錯，已修好。",
+        "通知怎麼沒出現？事件沒有接上，現在接上了。",
+        "要怎麼取代舊的寫法？照新的寫好了。",
+        "按鈕能關閉視窗嗎？可以，測過了。",
+        "安裝步驟清楚嗎？我重寫了一段。",
+    ] {
+        assert_eq!(after_none(text), Judged::default(), "{text}");
+    }
+}
+
+#[test]
+fn the_question_that_must_not_be_missed_is_shown_after_all() {
+    for text in [
+        "All green. Want me to merge it?",
+        "要我合併嗎？",
+        "Should I delete the old rows?",
+        "要刪掉嗎？",
+        "Release 1.0 now?",
+        "要現在發佈嗎？",
+        "要现在发布吗？",
+        "Should I pay the $40?",
+        "要付 300 元嗎？",
+        "I need your permission. OK?",
+        "要改權限嗎？",
+        "Shall I force push?",
+        "要強制推送嗎？",
+    ] {
+        let judged = after_none(text);
+        assert!(typed(&judged).is_some(), "{text}");
+    }
 }
