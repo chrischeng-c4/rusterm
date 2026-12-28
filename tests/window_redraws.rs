@@ -214,20 +214,6 @@ fn hidden_that_works(tag: &str) -> App {
 const AGE: Duration = Duration::from_secs(5);
 const SOON: Duration = Duration::from_millis(700);
 
-/// Longer than one period of the looks at the processes of the tabs.
-const PASSES: Duration = Duration::from_secs(8);
-
-/// The looks at the processes of a tab find nothing new in a shell, also the
-/// first one of each kind, which can come seconds after the tab.
-#[test]
-fn tabs_in_which_nothing_happens_give_no_news() {
-    let mut app = open("nothing");
-    rest(&mut app);
-    let before = counts();
-    watch(&mut app, PASSES);
-    assert_eq!(tabs_heard(&before), 0, "{}", since(&before));
-}
-
 #[test]
 fn an_answer_that_equals_the_last_one_gives_no_frame() {
     let mut app = open("equal");

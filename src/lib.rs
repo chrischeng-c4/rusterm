@@ -2153,6 +2153,13 @@ impl Rusterm {
         for tab in rusterm.all_tabs_mut() {
             if let Some(id) = tab.live {
                 sessions.name_terminal(id, &tab.tab_id);
+                let agent = tab.other_agent.as_ref();
+                if let (Some(live), true) = (sessions.live(id), agent.is_some_and(|a| !a.waits)) {
+                    let slot = live.agy_slot();
+                    slot.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .held = true;
+                }
             }
         }
         rusterm.daemon_connected = true;
