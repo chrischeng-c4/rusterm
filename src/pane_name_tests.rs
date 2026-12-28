@@ -367,3 +367,26 @@ fn a_conversation_that_moved_does_not_take_the_name() {
         .collect();
     assert_eq!(names, [None, Some("mine"), Some("main-3"), Some("main-4")]);
 }
+
+#[test]
+fn the_name_field_is_for_tabs_that_are_not_private_and_counts_as_a_dialog() {
+    let tab = |temporary: bool| {
+        let mut tab = crate::Session::new("~/a", None, crate::Program::Shell, crate::Status::Idle);
+        tab.tty_parent = temporary.then_some(1);
+        tab
+    };
+    let mut app = crate::Rusterm::new(vec![crate::Workspace::new("home", vec![tab(true)])]);
+    assert_eq!(app.begin_name_edit(false), None);
+    assert!(!app.has_dialog_open());
+
+    let mut app = crate::Rusterm::new(vec![crate::Workspace::new("home", vec![tab(false)])]);
+    assert_eq!(app.begin_name_edit(false).as_deref(), Some("a"));
+    assert!(app.has_dialog_open());
+    // The tab leaves the view, so the edit ends and does not come back.
+    app.workspaces
+        .push(crate::Workspace::new("other", vec![tab(false)]));
+    app.selected = 1;
+    app.end_lost_name_edit();
+    app.selected = 0;
+    assert!(!app.has_dialog_open());
+}

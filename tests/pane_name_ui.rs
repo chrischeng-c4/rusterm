@@ -79,6 +79,7 @@ fn name_of(app: &mut App, index: usize) -> Value {
 }
 
 fn edit(app: &mut App) {
+    click(app, "session-name-1", 1);
     click(app, "session-name-1", 2);
     wait(&mut app.harness, "the field", |h| {
         h.runtime().focused() == Some(FIELD)
@@ -228,6 +229,271 @@ fn composed_text_is_typed_and_its_enter_does_not_end_the_edit() {
     assert_eq!(name_of(&mut app, 1), "工作");
 }
 
+/// The bounds of the node `id`: left, top, width, height.
+fn bounds(app: &App, id: &str) -> (f32, f32, f32, f32) {
+    let runtime = app.harness.runtime();
+    let node = runtime.dom().by_id(id).expect(id);
+    let at = runtime.computed().expect("a layout").nodes[node.index()].bounds;
+    (at.x, at.y, at.width, at.height)
+}
+
+/// A primary press and release at `position`.
+fn press_at(app: &mut App, position: (f32, f32), count: u8) {
+    for (phase, click_count) in [(PointerPhase::Down, count), (PointerPhase::Up, 0)] {
+        let input = PointerInput {
+            phase,
+            button: Some(PointerButton::Primary),
+            position,
+            bounds: Default::default(),
+            modifiers: Modifiers::default(),
+            click_count,
+        };
+        app.harness
+            .runtime_mut()
+            .dispatch_pointer_input(input)
+            .expect("a pointer");
+        app.harness.draw();
+    }
+    app.settle();
+}
+
+/// A chord as the host routes it: the field, then the shortcuts of the app.
+fn command_key(app: &mut App, key: Key) {
+    let mods = Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    };
+    let press = KeyPress::new(key, mods);
+    let runtime = app.harness.runtime_mut();
+    if !runtime.key(&press).expect("a key") {
+        runtime.shortcut(&press).expect("a shortcut");
+    }
+    app.harness.draw();
+    app.settle();
+}
+
+fn open_tabs(tag: &str, names: &[&str]) -> App {
+    let mut app = open(tag);
+    for name in names {
+        app.call("tab.open", serde_json::json!({"session_name": name}));
+        app.settle();
+    }
+    for (index, name) in ["first-pane", "second-pane"].iter().enumerate() {
+        app.call(
+            "tab.rename",
+            serde_json::json!({"session_id": index, "session_name": name}),
+        );
+    }
+    app.settle();
+    app
+}
+
+fn count(app: &mut App) -> usize {
+    app.ask("tab.list")["tabs"].as_array().expect("tabs").len()
+}
+
+fn double_click_edits_only_that_tab(app: &mut App, target: usize, other: usize) {
+    for part in [0.1, 0.5, 0.85, 0.97] {
+        click(app, &format!("session-{other}"), 1);
+        app.settle();
+        let tabs = count(app);
+        let (x, y, w, h) = bounds(app, &format!("session-name-{target}"));
+        let at = (x + w * part, y + h / 2.);
+        press_at(app, at, 1);
+        press_at(app, at, 2);
+        assert_eq!(count(app), tabs, "tab {target} at {part} closed a tab");
+        assert!(has(app, FIELD), "tab {target} at {part} has no field");
+        type_text(app, &format!("n{target}-{}x", (part * 100.) as u32));
+        key(app, Key::Enter);
+        app.settle();
+        let name = format!("n{target}-{}x", (part * 100.) as u32);
+        assert_eq!(name_of(app, target), name.as_str(), "at {part}");
+    }
+}
+
+#[test]
+fn the_second_click_of_a_double_click_belongs_to_the_first_and_closes_nothing() {
+    let mut app = open_tabs("name-ui-double", &["third-pane", "fourth-pane"]);
+    // The tab on the left of the target loses its x, so the target moves.
+    for (target, other) in [(0, 1), (1, 0), (2, 1), (3, 2), (3, 0)] {
+        double_click_edits_only_that_tab(&mut app, target, other);
+    }
+    app.call("tab.pin", serde_json::json!({"target": "0"}));
+    app.settle();
+    for (target, other) in [(0, 2), (1, 0)] {
+        double_click_edits_only_that_tab(&mut app, target, other);
+    }
+}
+
+#[test]
+fn a_double_click_on_an_x_closes_one_tab() {
+    let mut app = open_tabs("name-ui-x", &["third-pane", "fourth-pane"]);
+    click(&mut app, "session-1", 1);
+    app.settle();
+    let tabs = count(&mut app);
+    let (x, y, w, h) = bounds(&app, "close-1");
+    let at = (x + w / 2., y + h / 2.);
+    press_at(&mut app, at, 1);
+    press_at(&mut app, at, 2);
+    press_at(&mut app, at, 3);
+    assert_eq!(count(&mut app), tabs - 1);
+}
+
+#[test]
+fn a_press_elsewhere_keeps_the_name_and_does_its_own_work() {
+    let mut app = open_tabs("name-ui-elsewhere", &["third-pane"]);
+    click(&mut app, "session-1", 1);
+    edit(&mut app);
+    type_text(&mut app, "kept");
+    click(&mut app, "session-2", 1);
+    app.settle();
+    assert!(!has(&app, FIELD));
+    assert!(has(&app, "close-2"), "one click selects the other tab");
+    assert_eq!(name_of(&mut app, 1), "kept");
+
+    click(&mut app, "session-1", 1);
+    edit(&mut app);
+    type_text(&mut app, "  padded ");
+    press_at(&mut app, (700., 400.), 1);
+    assert!(!has(&app, FIELD), "a press on the terminal");
+    assert_eq!(name_of(&mut app, 1), "padded");
+    terminal_has_keys(&mut app);
+}
+
+#[test]
+fn a_field_shows_the_start_of_its_name_also_after_a_long_one() {
+    let mut app = open("name-ui-scroll");
+    let long = "一個很長很長很長很長很長很長很長很長的名字";
+    for name in [long, "abc"] {
+        app.call(
+            "tab.rename",
+            serde_json::json!({"session_id": 1, "session_name": name}),
+        );
+        app.settle();
+        edit(&mut app);
+        let (x, _, _, _) = bounds(&app, FIELD);
+        let snapshot = app.harness.runtime().input_snapshot().expect("a field");
+        let caret = snapshot.caret.expect("a caret");
+        assert!(
+            caret.x >= x - 1. && caret.x < x + 10.,
+            "{name}: the caret is at {} in a field at {x}",
+            caret.x
+        );
+        key(&mut app, Key::Escape);
+        app.settle();
+    }
+}
+
+#[test]
+fn command_arrows_stay_in_a_name_field() {
+    let mut app = open("name-ui-arrows");
+    edit(&mut app);
+    type_text(&mut app, "abc");
+    for arrow in [Key::ArrowLeft, Key::ArrowUp] {
+        command_key(&mut app, arrow);
+        assert!(has(&app, FIELD), "the tab changed");
+    }
+    type_text(&mut app, "x");
+    command_key(&mut app, Key::ArrowRight);
+    command_key(&mut app, Key::ArrowDown);
+    type_text(&mut app, "y");
+    key(&mut app, Key::Enter);
+    assert_eq!(name_of(&mut app, 1), "xabcy");
+
+    command(&mut app.harness, "i", false);
+    click(&mut app, "info-auto-nudge", 1);
+    wait(&mut app.harness, "the dialog", |h| {
+        h.runtime().focused() == Some(SETTING)
+    });
+    type_text(&mut app, "abc");
+    command_key(&mut app, Key::ArrowLeft);
+    type_text(&mut app, "x");
+    command_key(&mut app, Key::ArrowRight);
+    type_text(&mut app, "y");
+    click(&mut app, "tab-settings-close", 1);
+    assert_eq!(name_of(&mut app, 1), "xabcy");
+}
+
+#[test]
+fn a_refused_name_keeps_the_field_of_the_strip_open() {
+    let mut app = open("name-ui-refused");
+    for refused in ["3".to_owned(), "@all".to_owned(), "a".repeat(129)] {
+        edit(&mut app);
+        type_text(&mut app, &refused);
+        key(&mut app, Key::Enter);
+        app.settle();
+        assert!(has(&app, FIELD), "{refused}");
+        assert_eq!(name_of(&mut app, 1), Value::Null, "{refused}");
+        key(&mut app, Key::Escape);
+        app.settle();
+        assert!(!has(&app, FIELD));
+    }
+}
+
+#[test]
+fn a_focus_from_outside_leaves_tab_settings_with_its_tab() {
+    let mut app = open("name-ui-focus");
+    command(&mut app.harness, "i", false);
+    click(&mut app, "info-auto-nudge", 1);
+    wait(&mut app.harness, "the dialog", |h| {
+        h.runtime().focused() == Some(SETTING)
+    });
+    type_text(&mut app, "typed");
+    let asked = app.begin("tab.focus", serde_json::json!({"target": "0"}));
+    app.end(&asked).expect("focused");
+    app.settle();
+    assert!(has(&app, "tab-settings-dialog"));
+    click(&mut app, "tab-settings-close", 1);
+    assert_eq!(name_of(&mut app, 1), "typed");
+    assert_eq!(name_of(&mut app, 0), Value::Null);
+}
+
+#[test]
+fn the_folder_name_of_a_tab_without_a_name_is_taken_too() {
+    let mut app = open("name-ui-folder");
+    let folder = app.ask("tab.list")["tabs"][0]["folder"]
+        .as_str()
+        .expect("a folder")
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .expect("a name")
+        .to_owned();
+    command(&mut app.harness, "i", false);
+    click(&mut app, "info-auto-nudge", 1);
+    wait(&mut app.harness, "the dialog", |h| {
+        h.runtime().focused() == Some(SETTING)
+    });
+    type_text(&mut app, &folder);
+    assert!(has(&app, "tab-settings-name-warning"));
+}
+
+#[test]
+fn a_narrow_window_shows_the_whole_field_and_the_x() {
+    let mut app = open_tabs("name-ui-room", &["third-pane", "fourth-pane", "fifth-pane"]);
+    app.harness.resize(900., 600.);
+    app.settle();
+    for index in [0, 4] {
+        click(&mut app, &format!("session-{index}"), 1);
+        app.settle();
+        let (x, y, w, h) = bounds(&app, &format!("session-name-{index}"));
+        let at = (x + w / 2., y + h / 2.);
+        press_at(&mut app, at, 2);
+        app.settle();
+        let (left, _, width, _) = bounds(&app, "tabs");
+        for id in ["tab-name-edit", "close-0"] {
+            let id = id.replace("close-0", &format!("close-{index}"));
+            let (x, _, w, _) = bounds(&app, &id);
+            assert!(
+                x >= left - 1. && x + w <= left + width + 1.,
+                "{id} at {x}+{w} in {left}+{width}"
+            );
+        }
+        key(&mut app, Key::Escape);
+        app.settle();
+    }
+}
+
 /// The states of the design as pictures, drawn on the GPU with no window.
 /// `RUSTERM_TEST_PICTURES` is the folder for them.
 #[test]
@@ -285,6 +551,7 @@ fn the_states_in_pictures() {
     };
 
     layout(&mut host, wide);
+    press(&mut host, "session-name-2", 1);
     press(&mut host, "session-name-2", 2);
     picture(&mut host, wide, "1-field.bmp");
     picture(&mut host, (640., 600.), "1-field-narrow.bmp");
