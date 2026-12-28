@@ -17,9 +17,11 @@ if [[ "${1:-}" == "--one" ]]; then
     target="$3"
     file="$logs/${target// /_}"
     status=0
+    SECONDS=0
     # shellcheck disable=SC2086 # "--test NAME" is two arguments.
     cargo test --workspace --locked --no-fail-fast $target >"$file.log" 2>&1 || status=$?
     echo "$status" >"$file.status"
+    echo "$SECONDS" >"$file.seconds"
     until mkdir "$logs/printing" 2>/dev/null; do sleep 0.1; done
     cat "$file.log"
     rmdir "$logs/printing"
@@ -78,9 +80,11 @@ for target in "${targets[@]}"; do
     fi
 done
 
+SECONDS=0
 # One build for all, so that the runs below only wait for tests.
 # shellcheck disable=SC2068 # "--test NAME" is two arguments.
 cargo test --workspace --locked --no-run ${targets[@]}
+build=$SECONDS
 
 logs="$(mktemp -d "${TMPDIR:-/tmp}/test-part.XXXXXX")"
 trap 'rm -rf "$logs"' EXIT
@@ -108,4 +112,13 @@ if [[ "$part" == 1 ]]; then
     cargo test --workspace --locked --no-fail-fast --doc || doc_status=$?
     [[ "$status" != 0 ]] || status=$doc_status
 fi
+
+# For the next split of the parts: no need to read the whole log.
+for target in "${targets[@]}"; do
+    echo "$(cat "$logs/${target// /_}.seconds" 2>/dev/null || echo 0) $target"
+done | sort -rn >"$logs/times"
+printf '== times of part %s ==\n%5ss  build\n%5ss  the whole part\n' "$part" "$build" "$SECONDS"
+head -n 10 "$logs/times" | while read -r seconds target; do
+    printf '%5ss  %s\n' "$seconds" "$target"
+done
 exit "$status"
