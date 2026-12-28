@@ -49,6 +49,7 @@ struct Caller {
 struct Window {
     harness: Harness,
     socket: PathBuf,
+    clipboard: Clipboard,
 }
 
 impl Window {
@@ -62,6 +63,8 @@ impl Window {
         let for_app = socket.clone();
         // No `rustermd` listens here, so the shells run in this process.
         let daemon = socket_path("no-daemon");
+        let clipboard = Clipboard::memory();
+        let held = clipboard.clone();
         let harness = Harness::open(1200., 800., move |wake| {
             rusterm::live_app_with_daemon_and_control(
                 move || wake.wake(),
@@ -75,14 +78,18 @@ impl Window {
                         fallback: false,
                     })
                 },
-                Clipboard::memory(),
+                held.clone(),
                 None,
                 Arc::clone(&notifier),
                 daemon.clone(),
                 Some(for_app.clone()),
             )
         });
-        Self { harness, socket }
+        Self {
+            harness,
+            socket,
+            clipboard,
+        }
     }
 
     fn rpc(&mut self, method: &str, params: Value) -> Value {
@@ -1560,7 +1567,11 @@ fn a_question_in_a_hidden_tab_sends_a_notification() {
     });
     {
         let told = spy.0.lock().expect("the list");
-        assert!(told[0].title.ends_with("needs an answer"), "{}", told[0].title);
+        assert!(
+            told[0].title.ends_with("needs an answer"),
+            "{}",
+            told[0].title
+        );
         assert_eq!(told[0].body, "A question is waiting in the window");
     }
     let mut asked = asked;
@@ -1585,4 +1596,66 @@ fn the_tab_that_asks_comes_first_in_a_sort_by_status() {
     }
     asked.kill().expect("the caller ends");
     asked.wait().expect("the caller ends");
+}
+
+#[test]
+fn a_long_answer_is_one_line_and_the_line_of_answers_stays_small() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let one = |n: usize| question(&format!("Part {n}"), "Why?", &["One", "Two"]);
+    let asked = caller.ask(&[], &call(&[one(1), one(2), one(3), one(4)]));
+    window.shows("ask-panel");
+    let long = "because of many things that take long to say ".repeat(40);
+    for _ in 0..4 {
+        window.press("ask-own");
+        types(&mut window, &long);
+        window.press("ask-send");
+    }
+    window.press("ask-send");
+    window.shows("ask-answered");
+    let bounds = measured(&mut window, (900., 600.));
+    let line = bounds(&window, "ask-answered");
+    // Four lines of 20 px and the frame.
+    assert!(line.height <= 112., "{line:?}");
+    assert!(line.y + line.height <= 600., "{line:?}");
+    window.answer_of(asked);
+}
+
+#[test]
+fn a_long_name_of_a_question_is_one_line() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let one = |n: usize| question(&format!("Sign-in of the web {n}"), "Why?", &["One", "Two"]);
+    let asked = caller.ask(&[], &call(&[one(1), one(2), one(3), one(4)]));
+    window.shows("ask-panel");
+    let size = measured(&mut window, (900., 600.));
+    for n in 0..4 {
+        let tab = size(&window, &format!("ask-tab-{n}"));
+        let name = size(&window, &format!("ask-tab-{n}-name")).height;
+        assert!(tab.height <= 32.5, "{tab:?}");
+        assert!(name <= 20., "the name of question {n} takes {name} px");
+    }
+    window.press("ask-close");
+    window.answer_of(asked);
+}
+
+#[test]
+fn a_second_notice_keeps_the_text_of_the_first() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    for text in ["Keep the first?", "Keep the second?"] {
+        let mut asked = caller.ask(&[], &call(&[question("A", text, &["Yes", "No"])]));
+        window.shows("ask-panel");
+        asked.kill().expect("the caller ends");
+        asked.wait().expect("the caller ends");
+        window.until("the question", |w| !w.has("ask-panel"));
+    }
+    window.press("ask-notice-copy");
+    let copied = window
+        .clipboard
+        .get_text()
+        .expect("a clipboard")
+        .expect("a text");
+    assert!(copied.contains("Keep the first?"), "{copied}");
+    assert!(copied.contains("Keep the second?"), "{copied}");
 }
