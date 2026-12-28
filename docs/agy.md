@@ -208,7 +208,8 @@ terminal is no end of one, as long as none was there.
 
 A window that attaches to a shell that ran on says why an `agy` tab waits, with
 the same notices; it types nothing by itself. A tab whose typed command showed no
-`agy` in those 30 seconds says it then. The check reads files and processes, so
+`agy` in those 30 seconds says it then, and so does a tab whose `agy` came without
+a lock, at its end. The check reads files and processes, so
 it runs off the thread that draws, and the notice comes with its answer.
 
 Two tabs in which one `agy` conversation runs say so, as for Claude Code
@@ -223,6 +224,26 @@ if that `agy` ends before the lock. Two installations
 `agy` holds its lock can both type the command. When the conversation of `agy`
 was used last and cannot be resumed, the conversation of Claude Code is not
 resumed in its place.
+
+**Before a stop** ([#412](https://github.com/chrischeng-c4/rusterm/issues/412)).
+The question of "Stop all", of a restart that ends tabs and of "Stop all and
+update" names the running `agy` tabs whose conversation will not come back, and
+`rusterm update` lists the same ones. An `agy` with no conversation yet has
+nothing to lose and is not named: that is known only when it holds no lock and was
+started with `--no-server`, so one that was typed without it is named also when
+nothing was sent. The count of the tabs that resume says how many are `agy`; a tab
+with a conversation of both counts as the one that the resume takes. The window of
+a new build that meets an older `rustermd` looks at each terminal once and reads
+the ids from the saved file.
+
+An `agy` that is stopped or in the background, in a tab that shows a shell, is
+named too when the tab keeps no id of it. A conversation that two tabs have is
+counted once.
+
+Limits: a first prompt that is sent just before the stop is confirmed, and a typed
+`agy --no-server -c` before its lock shows, can be taken for an `agy` with no
+conversation. An id whose `conversations/<id>.db` is gone is still counted as saved. As
+for Claude Code, the question of a restart names also the tabs that do not end.
 
 **Rusterm itself will refuse to open one conversation twice**, because `agy` does
 not.

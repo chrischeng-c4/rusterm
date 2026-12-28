@@ -201,7 +201,7 @@ fn report_lines<W: Write>(report: &Report, out: &mut W) -> std::io::Result<()> {
                 Some(_) => {}
                 None => writeln!(
                     out,
-                    "The tabs could not be listed. Tabs that run agy do not resume their conversation."
+                    "The tabs could not be listed. Tabs that run agy may not resume their conversation."
                 )?,
             }
             if let Some(profile) = &report.agy_profile {
@@ -350,6 +350,21 @@ fn runs_from(folder: &Path) -> bool {
     })
 }
 
+/// The tabs of `tab.list` whose `agy` conversation is not resumed.
+fn agy_tabs(list: &Value) -> Option<Vec<String>> {
+    let tabs = list["tabs"].as_array()?;
+    Some(
+        tabs.iter()
+            // A window of an older version does not say whether it comes back.
+            .filter(|tab| match tab["agy_comes_back"].as_bool() {
+                Some(comes_back) => !comes_back,
+                None => tab["program"] == "agy",
+            })
+            .filter_map(|tab| tab["name"].as_str().map(str::to_owned))
+            .collect(),
+    )
+}
+
 fn control(method: &str, params: Value) -> Option<Value> {
     crate::cli::send_request(&crate::cli::socket_path(), method, params).ok()
 }
@@ -415,15 +430,7 @@ impl<W: Write> Host for Mac<'_, W> {
 
     fn running(&self) -> Running {
         let tabs = control("tab.list", json!({}));
-        let agy_tabs = tabs.as_ref().and_then(|list| {
-            let tabs = list["tabs"].as_array()?;
-            Some(
-                tabs.iter()
-                    .filter(|tab| tab["program"] == "agy")
-                    .filter_map(|tab| tab["name"].as_str().map(str::to_owned))
-                    .collect(),
-            )
-        });
+        let agy_tabs = tabs.as_ref().and_then(agy_tabs);
         let socket = crate::daemon::default_pty_socket_path();
         // One that cannot say what it is counts as another.
         let rustermd = crate::daemon_client::DaemonClient::connect_any_version(socket)

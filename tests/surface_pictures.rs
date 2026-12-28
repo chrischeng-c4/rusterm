@@ -354,3 +354,17 @@ fn a_terminal_with_chinese_and_emoji_in_pictures() {
         (1800, 520),
     );
 }
+
+#[test]
+#[ignore = "draws on a GPU and writes pictures"]
+fn the_page_of_auto_ask_in_pictures() {
+    let folder = picture_folder();
+    for (name, size) in [("judge", SIZE), ("judge-narrow", NARROW)] {
+        let mut shot = Shot::open(size, sample(1, 1));
+        shot.act("app-settings-button");
+        shot.act("app-auto-judge-more");
+        shot.write(&folder, name);
+        shot.act("judge-haiku");
+        shot.write(&folder, &format!("{name}-haiku"));
+    }
+}
