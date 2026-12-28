@@ -186,7 +186,7 @@ fn base(sessions: &Sessions) -> Rusterm {
     Rusterm::new(vec![
         main,
         Workspace::new("文件與設計稿的工作區", vec![idle_tab(1)]),
-        Workspace::new("docs", vec![idle_tab(2)]),
+        Workspace::new("handbook", vec![idle_tab(2)]),
     ])
 }
 
@@ -647,130 +647,6 @@ fn daemon_pages() -> Vec<Scene> {
     ]
 }
 
-/// The answers behind one screen of the move.
-struct Still {
-    screen: mi::Screen,
-    seen: mv::Seen,
-    due: bool,
-    /// `check` waits here, for the screen that is shown meanwhile.
-    hold: Option<mpsc::Receiver<()>>,
-}
-
-impl mv::Work for Still {
-    fn start(&mut self, _: &mut dyn FnMut(mi::Progress)) -> mi::Screen {
-        self.screen.clone()
-    }
-    fn check(&mut self, _: &mut dyn FnMut(mi::Progress)) -> mi::Screen {
-        if let Some(hold) = self.hold.take() {
-            let _ = hold.recv_timeout(Duration::from_secs(10));
-        }
-        self.screen.clone()
-    }
-    fn confirm(&mut self, _: &mut dyn FnMut(mi::Progress)) -> mi::Screen {
-        self.screen.clone()
-    }
-    fn cancel(&mut self) -> mi::Screen {
-        self.screen.clone()
-    }
-    fn seen(&mut self, _: &mv::Page) -> mv::Seen {
-        self.seen.clone()
-    }
-    fn stops(&self) -> usize {
-        0
-    }
-    fn service_is_due(&self) -> bool {
-        self.due
-    }
-    fn service(&mut self) -> Result<(), String> {
-        Err("no".to_owned())
-    }
-    fn leave(&mut self) -> bool {
-        true
-    }
-    fn open_old(&mut self) -> Option<mv::Page> {
-        None
-    }
-    fn start_without(&mut self) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-/// The answers for one artboard, as `move_view_tests.rs` has them.
-fn still(name: &str) -> Still {
-    let confirmation = || mi::Confirmation {
-        tabs: 9,
-        resumable: 4,
-        others: 5,
-        unsure: vec!["api-gateway".into()],
-        ..mi::Confirmation::default()
-    };
-    let found = |window| mi::Screen::Found { tabs: 9, window };
-    let held = |profile: Option<(&str, &str)>| {
-        mv::Back::Held(vec![mv::Held {
-            name: "api-gateway".into(),
-            profile: profile.map(|(name, folder)| (name.into(), folder.into())),
-        }])
-    };
-    let mut around = mi::Around {
-        running: Some(9),
-        resumable: 4,
-        others: 5,
-        unanswered: None,
-    };
-    let mut back = mv::Back::Refused;
-    let screen = match name {
-        "Rename-found" | "Rename-checking" => found(mi::Window::Closed),
-        "Rename-found-hangar-open" => found(mi::Window::Open),
-        "Rename-found-no-tabs" => mi::Screen::FoundNoTabs { window_open: false },
-        "Rename-confirm" => mi::Screen::Confirm(mi::Confirmation {
-            background: vec!["shell".into()],
-            ..confirmation()
-        }),
-        "Rename-confirm-changed" => mi::Screen::Confirm(mi::Confirmation {
-            changed: true,
-            ..confirmation()
-        }),
-        "Rename-failed-before" => mi::Screen::FailedBefore {
-            reason: "there is not enough space on the disk".into(),
-        },
-        "Rename-cannot-reach" => {
-            around.unanswered = Some(10);
-            mi::Screen::CannotReach
-        }
-        "Rename-file-unreadable" => mi::Screen::FileUnreadable,
-        "Rename-file-missing" => mi::Screen::FileMissing,
-        "Rename-still-stopping" => mi::Screen::StillStopping,
-        "Rename-hangar-opened" => mi::Screen::HangarOpened { tabs: 2 },
-        "Rename-own-file-appeared" => {
-            (around.running, back) = (Some(0), mv::Back::Free);
-            mi::Screen::OwnFileAppeared
-        }
-        "Rename-failed-after" => {
-            (around.running, back) = (Some(0), mv::Back::Free);
-            mi::Screen::Normal
-        }
-        "Rename-failed-after-background" => {
-            (around.running, back) = (Some(0), held(None));
-            mi::Screen::Normal
-        }
-        "Rename-failed-after-profile" => {
-            let profile = ("Work", "~/.hangar/profiles/3f2a…/claude");
-            (around.running, back) = (Some(0), held(Some(profile)));
-            mi::Screen::Normal
-        }
-        other => panic!("no state for the artboard {other}"),
-    };
-    let (keep, hold) = mpsc::channel();
-    // `check` waits for it until the test ends.
-    std::mem::forget(keep);
-    Still {
-        screen,
-        seen: mv::Seen { around, back },
-        due: name.starts_with("Rename-failed-after"),
-        hold: Some(hold),
-    }
-}
-
 fn move_screens() -> Vec<Scene> {
     #[derive(serde::Deserialize)]
     struct Artboards {
@@ -783,40 +659,16 @@ fn move_screens() -> Vec<Scene> {
         .into_iter()
         .map(|(name, texts)| {
             let artboard = name.clone();
-            let make: Make = Rc::new(
-                move |wake: Wake, size: (f32, f32)| match artboard.as_str() {
-                    "Rename-progress" => WeaveApp::new(wake, move |_| {
+            // The answers behind each artboard are those of `move_view_tests.rs`.
+            let make: Make = Rc::new(move |wake: Wake, size: (f32, f32)| {
+                if artboard == "Rename-progress" {
+                    return WeaveApp::new(wake, move |_| {
                         let doing = mv::Doing::Step(mi::Step::StopWait);
                         move || mv::progress_view(&crate::names::NEW, doing, 9, size)
-                    }),
-                    "Rename-done" | "Rename-done-not-resumed" => {
-                        let arrived = if artboard == "Rename-done" {
-                            mv::Arrived {
-                                tabs: 9,
-                                resumed: 4,
-                                held: 1,
-                                statistics_lost: true,
-                                ..mv::Arrived::default()
-                            }
-                        } else {
-                            mv::Arrived {
-                                tabs: 9,
-                                resumed: 3,
-                                unknown: vec!["api-gateway".into()],
-                                sign_in_again: true,
-                                ..mv::Arrived::default()
-                            }
-                        };
-                        WeaveApp::new(wake, move |_| {
-                            move || {
-                                let new = &crate::names::NEW;
-                                mv::arrived_view(new, &arrived, size, action(|| {}), [])
-                            }
-                        })
-                    }
-                    name => mv::app_with(wake, &crate::names::NEW, still(name)),
-                },
-            );
+                    });
+                }
+                crate::move_view_tests::app_for(&artboard, size, wake)
+            });
             let press = (name == "Rename-checking").then_some("move-stop");
             // The progress is drawn with other numbers than its artboard.
             let marks = if name == "Rename-progress" {

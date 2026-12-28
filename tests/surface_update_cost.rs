@@ -246,7 +246,7 @@ fn key_to_picture(measure: &mut Counting) {
         Clipboard::memory(),
     );
     let mut runtime = Runtime::new(app).expect("a window");
-    let mut frame = |runtime: &mut Runtime<WeaveApp>, measure: &mut Counting| {
+    let frame = |runtime: &mut Runtime<WeaveApp>, measure: &mut Counting| {
         runtime
             .render_extended(SIZE.0, SIZE.1, measure)
             .expect("a frame")
@@ -259,7 +259,7 @@ fn key_to_picture(measure: &mut Counting) {
             .map(|grid| grid.text())
             .unwrap_or_default()
     };
-    let mut until = |runtime: &mut Runtime<WeaveApp>, measure: &mut Counting, want: &str| {
+    let until = |runtime: &mut Runtime<WeaveApp>, measure: &mut Counting, want: &str| {
         let end = Instant::now() + PATIENCE;
         while !shown(runtime).contains(want) {
             assert!(Instant::now() < end, "no {want:?} on the screen");
