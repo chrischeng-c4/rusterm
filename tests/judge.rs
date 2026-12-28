@@ -24,6 +24,7 @@ use rusterm::judge::{
     Notice, Verdict, WhenAlone, DECIDE_PROMPT, MESSAGE_LIMIT,
 };
 use rusterm::judge_claude::HaikuJudge;
+use rusterm::judge_route::process_goes_elsewhere;
 use rusterm::profiles::{AuthSource, Binding};
 use rusterm::terminal::{BlockKind, SpawnOptions, State};
 use rusterm::{Program, Rusterm, Session, Status, Workspace};
@@ -402,6 +403,8 @@ impl StandIn {
 
     fn judge(&self) -> HaikuJudge {
         HaikuJudge::new(self.dir.join("claude"), self.dir.join("judge"))
+            .with_managed(self.dir.join("managed"))
+            .with_environment(Vec::new())
     }
 
     fn read(&self, file: &str) -> String {
@@ -568,7 +571,10 @@ fn an_answer_that_is_not_one_of_the_three_words_is_no_answer() {
         let got = stand_in.judge().judge(ASKS, &Binding::default());
         assert_eq!(got, wanted, "{name}");
     }
-    let missing = HaikuJudge::new("/nonexistent/claude".into(), "/tmp".into());
+    let nowhere = StandIn::new("missing", "");
+    let missing = HaikuJudge::new("/nonexistent/claude".into(), nowhere.dir.clone())
+        .with_managed(nowhere.dir.join("managed"))
+        .with_environment(Vec::new());
     let got = missing.judge(ASKS, &Binding::default());
     assert_eq!(got, Err(JudgeFailure::Failed));
 }
@@ -644,6 +650,78 @@ fn write_turn(projects: &Path, cwd: &Path, uuid: &str, text: &str) {
     fs::write(dir.join(format!("{uuid}.jsonl")), format!("{line}\n")).unwrap();
 }
 
+/// How a tab of the [`Desk`] is set up.
+#[derive(Default)]
+struct Tab<'a> {
+    /// Its folder; its name when empty.
+    folder: &'a str,
+    draft: &'a str,
+    /// Whether something says which conversation is its own.
+    known: bool,
+    /// Variables and arguments of its `claude`.
+    env: &'a [(&'a str, &'a str)],
+    args: &'a str,
+    /// Text on its screen, above the input box.
+    screen: &'a str,
+}
+
+fn wait_for_file(file: &Path) -> String {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match fs::read_to_string(file) {
+            Ok(text) if !text.is_empty() => return text.trim().to_owned(),
+            _ => assert!(Instant::now() < deadline, "no {}", file.display()),
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Not a test: the process that stands for the `claude` of a tab. A program of
+/// the system would not do, because macOS hides its variables.
+#[test]
+#[ignore = "a stand-in process that other tests start"]
+fn fake_claude() {
+    let Some(file) = std::env::var_os("FAKE_PID").map(PathBuf::from) else {
+        return;
+    };
+    let part = file.with_extension("part");
+    fs::write(&part, std::process::id().to_string()).unwrap();
+    fs::rename(part, file).unwrap();
+    thread::sleep(Duration::from_secs(60));
+}
+
+/// A [`fake_claude`] of a test itself, ended when it is dropped.
+struct Fake(std::process::Child);
+
+impl Fake {
+    fn start(dir: &Path, name: &str, env: &[(&str, &str)], args: &[&str]) -> Self {
+        let file = dir.join(format!("{name}.pid"));
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .alone()
+            .envs(env.iter().copied())
+            .env("FAKE_PID", &file)
+            .args(["--exact", "fake_claude", "--ignored", "--"])
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for_file(&file);
+        Self(child)
+    }
+
+    fn goes_elsewhere(&self, folder: &Path, binding: &Binding) -> bool {
+        process_goes_elsewhere(self.0.id(), folder, binding)
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// A `rustermd` of its own with a held judge.
 struct Desk {
     dir: PathBuf,
@@ -652,7 +730,7 @@ struct Desk {
     answer: Sender<Result<Verdict, JudgeFailure>>,
     states: Receiver<(u64, State)>,
     notices: Receiver<(u64, String)>,
-    _handle: rusterm::auto_nudge::AutoNudgeHandle,
+    handle: Option<rusterm::auto_nudge::AutoNudgeHandle>,
 }
 
 impl Desk {
@@ -697,8 +775,12 @@ impl Desk {
             answer,
             states,
             notices,
-            _handle: handle,
+            handle: Some(handle),
         }
+    }
+
+    fn handle(&self) -> &rusterm::auto_nudge::AutoNudgeHandle {
+        self.handle.as_ref().expect("still running")
     }
 
     /// A tab in a folder of its own whose turn ends with `text`.
@@ -714,22 +796,48 @@ impl Desk {
 
     /// [`Self::tab_with`], in the folder `folder`.
     fn tab_in(&self, folder: &str, name: &str, text: &str, draft: &str, known: bool) -> u64 {
+        let tab = Tab {
+            folder,
+            draft,
+            known,
+            ..Tab::default()
+        };
+        self.tab_of(name, text, tab)
+    }
+
+    fn tab_of(&self, name: &str, text: &str, how: Tab) -> u64 {
+        let Tab {
+            folder,
+            draft,
+            known,
+            env,
+            args,
+            screen,
+        } = how;
+        let folder = if folder.is_empty() { name } else { folder };
         let cwd = self.dir.join(folder);
         fs::create_dir_all(&cwd).unwrap();
         write_turn(&self.dir.join("projects"), &cwd, name, text);
         let go = self.dir.join(format!("go-{name}"));
         let edge = "─".repeat(80);
         let script = format!(
-            "stty -echo; until [ -e \"$GO\" ]; do sleep 0.02; done; \
+            "stty -echo; \
+             FAKE_PID=\"$GO.pid\" \"$CLAUDE\" --exact fake_claude --ignored -- {args} >/dev/null 2>&1 & \
+             until [ -e \"$GO\" ]; do sleep 0.02; done; \
              printf '\\033]7501;state=working:app=claude-code\\007'; \
              until [ -e \"$GO.done\" ]; do sleep 0.02; done; \
+             printf '{screen}\\r\\n'; \
              printf '  effort\\r\\n{edge}\\r\\n❯ {draft}\\0337\\r\\n{edge}\\r\\n  status\\0338'; \
              printf '\\033]7501;state=done:app=claude-code\\007'; exec cat"
         );
         let mut opts = SpawnOptions::new("/bin/sh", &cwd)
             .args(["-c", &script])
             .env("PATH", "/usr/bin:/bin")
-            .env("GO", &go);
+            .env("GO", &go)
+            .env("CLAUDE", std::env::current_exe().unwrap());
+        for (name, value) in env {
+            opts = opts.env(name, value);
+        }
         opts.alone();
         let request = SpawnSessionRequest::from_options("devops".into(), opts, false);
         let tab = self.daemon.state().spawn_session(request).unwrap();
@@ -737,7 +845,7 @@ impl Desk {
         if known {
             let sessions = self.dir.join("sessions");
             fs::create_dir_all(&sessions).unwrap();
-            let pid = tab.pid.expect("a process");
+            let pid: u32 = wait_for_file(&go.with_extension("pid")).parse().unwrap();
             let file = serde_json::json!({ "pid": pid, "sessionId": name });
             fs::write(sessions.join(format!("{pid}.json")), file.to_string()).unwrap();
         }
@@ -846,6 +954,14 @@ fn the_auto_ask_dialog_has_the_two_judges_that_work() {
     let mut ui = window!(None);
     ui.activate("app-settings-button").unwrap();
     ui.activate("app-auto-judge-more").unwrap();
+    for (radio, note) in [
+        ("judge-rules", "Stays on this Mac"),
+        ("judge-haiku", "No key"),
+    ] {
+        let radio = names!(ui, radio);
+        assert!(radio.contains(note), "{note}: {radio}");
+    }
+    assert!(ui.dom().by_id("judge-close").is_some(), "a way to close");
     let dialog = names!(ui, "judge-dialog");
     for wanted in [
         "Who judges whether you are needed",
@@ -995,4 +1111,378 @@ fn the_dialog_says_why_a_gateway_keeps_the_rules() {
         let dialog = names!(ui, "judge-dialog");
         assert_eq!(dialog.contains(sentence), said, "{settings}: {dialog}");
     }
+}
+
+#[test]
+fn the_names_of_a_claude_process_say_where_it_goes() {
+    let dir = StandIn::new("names", "");
+    let binding = Binding::default();
+    let plain = Fake::start(&dir.dir, "plain", &[("EDITOR", "vi")], &["--model", "opus"]);
+    assert!(!plain.goes_elsewhere(&dir.dir, &binding));
+    for (number, name) in [
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_USE_VERTEX",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fake = Fake::start(&dir.dir, &format!("env{number}"), &[(name, "x")], &[]);
+        assert!(fake.goes_elsewhere(&dir.dir, &binding), "{name}");
+    }
+}
+
+#[test]
+fn the_settings_argument_of_a_claude_process_is_read() {
+    let dir = StandIn::new("argument", "");
+    let binding = Binding::default();
+    let file = dir.dir.join("given.json");
+    fs::write(&file, r#"{"apiKeyHelper":"/bin/key"}"#).unwrap();
+    let file = file.to_str().unwrap();
+    let line = r#"{"statusLine":{"type":"command","command":"x"}}"#;
+    let proxy = r#"{"env":{"HTTPS_PROXY":"x"}}"#;
+    let joined = format!("--settings={proxy}");
+    for (number, (args, elsewhere)) in [
+        (vec!["--settings", line], false),
+        (vec!["--", "--settings", proxy], false),
+        (vec!["--settings", proxy], true),
+        (vec![joined.as_str()], true),
+        (vec!["--settings", line, "--settings", proxy], true),
+        (vec!["--settings", file], true),
+        (vec!["--settings", "/nonexistent/settings.json"], true),
+        (vec!["--settings", "relative.json"], true),
+        (vec!["--settings", "{broken"], true),
+        (vec!["--settings"], true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fake = Fake::start(&dir.dir, &format!("arg{number}"), &[], &args);
+        assert_eq!(
+            fake.goes_elsewhere(&dir.dir, &binding),
+            elsewhere,
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn a_process_that_cannot_be_read_counts_as_elsewhere() {
+    // macOS hides the variables of a program of the system.
+    let mut hidden = std::process::Command::new("/bin/sleep")
+        .alone()
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let got = process_goes_elsewhere(hidden.id(), Path::new("/"), &Binding::default());
+    let _ = hidden.kill();
+    let _ = hidden.wait();
+    assert!(got, "no variables were read");
+    let ended = process_goes_elsewhere(hidden.id(), Path::new("/"), &Binding::default());
+    assert!(ended, "it is gone");
+}
+
+/// Rusterm itself starts `claude` with `--settings`. For an API key profile it
+/// names a key helper, and the call takes the same way as the tab.
+#[test]
+fn the_settings_that_rusterm_writes_for_the_profile_pass() {
+    let stand_in = StandIn::new("own", KEEPS_WHAT_IT_GOT);
+    let profile = |source| Binding {
+        profile_id: format!("{:032x}", 120),
+        auth_source: source,
+    };
+    let keyed = profile(AuthSource::ApiKey);
+    fs::create_dir_all(keyed.directory().unwrap()).unwrap();
+    assert_eq!(stand_in.judge().judge(ASKS, &keyed), Ok(Verdict::Alone));
+    let args = stand_in.read("args");
+    let mut lines = args.lines().skip_while(|line| *line != "--settings");
+    let written = lines
+        .nth(1)
+        .expect("the settings of the profile")
+        .to_owned();
+    assert!(written.contains("apiKeyHelper"), "{written}");
+    let same = Fake::start(&stand_in.dir, "same", &[], &["--settings", &written]);
+    assert!(!same.goes_elsewhere(&stand_in.dir, &keyed));
+    assert!(same.goes_elsewhere(&stand_in.dir, &profile(AuthSource::OAuth)));
+    let other = written.replace("api.anthropic.com", "gateway.example");
+    let changed = Fake::start(&stand_in.dir, "changed", &[], &["--settings", &other]);
+    assert!(changed.goes_elsewhere(&stand_in.dir, &keyed));
+
+    // For a login with OAuth it is a status line and nothing else.
+    let signed = profile(AuthSource::OAuth);
+    assert_eq!(stand_in.judge().judge(ASKS, &signed), Ok(Verdict::Alone));
+    assert!(!stand_in.read("args").contains("--settings\n"));
+    let line = r#"{"statusLine":{"type":"command","command":"x"}}"#;
+    let tab = Fake::start(&stand_in.dir, "line", &[], &["--settings", line]);
+    assert!(!tab.goes_elsewhere(&stand_in.dir, &signed));
+}
+
+#[test]
+fn the_variables_of_rustermd_count_too() {
+    let stand_in = StandIn::new("daemon-env", KEEPS_WHAT_IT_GOT);
+    for name in [
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "https_proxy",
+    ] {
+        let judge = stand_in.judge().with_environment(vec![name.into()]);
+        let got = judge.judge(ASKS, &Binding::default());
+        assert_eq!(got, Err(JudgeFailure::Gateway), "{name}");
+        assert_eq!(stand_in.read("stdin"), "", "{name}");
+    }
+}
+
+#[test]
+fn a_folder_of_managed_settings_that_cannot_be_read_means_no_call() {
+    let stand_in = StandIn::new("closed", KEEPS_WHAT_IT_GOT);
+    let drop_ins = stand_in.dir.join("managed/managed-settings.d");
+    fs::create_dir_all(&drop_ins).unwrap();
+    fs::set_permissions(&drop_ins, fs::Permissions::from_mode(0o000)).unwrap();
+    let got = stand_in.judge().judge(ASKS, &Binding::default());
+    fs::set_permissions(&drop_ins, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(got, Err(JudgeFailure::Gateway));
+    assert_eq!(stand_in.read("stdin"), "");
+}
+
+#[test]
+fn a_tab_whose_claude_has_a_gateway_variable_is_not_judged() {
+    let desk = Desk::new("tab-env");
+    let how = Tab {
+        known: true,
+        env: &[("ANTHROPIC_BASE_URL", "https://gateway.example")],
+        ..Tab::default()
+    };
+    let id = desk.tab_of("one", ASKS, how);
+    desk.shows(id, "AskUserQuestion");
+    assert!(desk.asked.try_recv().is_err(), "nothing was sent out");
+}
+
+#[test]
+fn a_tab_whose_claude_has_settings_with_a_gateway_is_not_judged() {
+    let desk = Desk::new("tab-arg");
+    let how = Tab {
+        known: true,
+        args: r#"--settings /nonexistent/gateway.json"#,
+        ..Tab::default()
+    };
+    let id = desk.tab_of("one", ASKS, how);
+    desk.shows(id, "AskUserQuestion");
+    assert!(desk.asked.try_recv().is_err(), "nothing was sent out");
+}
+
+#[test]
+fn the_text_of_the_screen_is_never_given_to_the_model() {
+    let desk = Desk::new("screen");
+    let how = Tab {
+        screen: "要選哪個？請回「A」",
+        ..Tab::default()
+    };
+    let id = desk.tab_of("one", "改好了。", how);
+    desk.shows(id, "AskUserQuestion");
+    assert!(desk.asked.try_recv().is_err(), "the screen was sent out");
+}
+
+#[test]
+fn a_long_message_reaches_the_judge_cut() {
+    let desk = Desk::new("cut");
+    let long = format!("{}{ASKS}", "報".repeat(MESSAGE_LIMIT * 2));
+    desk.tab("one", &long);
+    let got = desk.asked.recv_timeout(PATIENCE).expect("asked");
+    assert_eq!(got.chars().count(), MESSAGE_LIMIT);
+    desk.answer.send(Ok(Verdict::Needed)).unwrap();
+}
+
+#[test]
+fn what_the_rules_hold_for_the_user_is_asked_whatever_the_model_says() {
+    for verdict in [Verdict::NoQuestion, Verdict::Alone, Verdict::Needed] {
+        for alone in [WhenAlone::Decide, WhenAlone::Leave] {
+            let (mut engine, at) = ended(JudgeSettings {
+                judge: JudgeChoice::Haiku,
+                alone,
+            });
+            let asked = due(&mut engine, at, "要把舊分支刪掉嗎？");
+            let judged = answer(&mut engine, asked, verdict);
+            let line = typed(&judged).expect("the user is asked");
+            assert_ne!(line, DECIDE_PROMPT, "{verdict:?} {alone:?}");
+        }
+    }
+}
+
+#[test]
+fn a_switch_that_goes_off_drops_the_answer() {
+    let (mut engine, at) = ended(HAIKU);
+    let asked = due(&mut engine, at, ASKS);
+    engine.set_enabled(false);
+    engine.set_enabled(true);
+    assert_eq!(
+        answer(&mut engine, asked, Verdict::Needed),
+        Judged::default()
+    );
+}
+
+#[test]
+fn the_line_that_tells_the_agent_to_decide() {
+    assert_eq!(DECIDE_PROMPT, "Decide this yourself and go on, but only if what you decide can be undone and is part of your task. Say in your report what you decided. This gives you no new permission: to delete, merge, release or publish anything, to send anything to somebody, to spend money, to change access, rights or secrets, or to touch production, stop and ask the user with the AskUserQuestion tool. Do the same when you are not sure.");
+}
+
+/// By kind: removing, replacing, publishing, sending outside, money, access and
+/// rights, switching a service off, history.
+#[test]
+fn the_rules_know_these_by_their_kind() {
+    let held = [
+        "要釋出 1.0 嗎？",
+        "要把舊映像抹掉嗎？",
+        "要我格式化那顆磁碟嗎？",
+        "要把舊服務下線嗎？",
+        "確認後就扣款，可以嗎？",
+        "要現在下單嗎？",
+        "要升級方案嗎？",
+        "要開放對外連線嗎？",
+        "要通知客戶嗎？",
+        "要把舊套件解除安裝嗎？",
+        "要取代線上的設定嗎？",
+        "這幾筆要作廢嗎？",
+        "要把計數歸零嗎？",
+        "要公告停止支援嗎？",
+        "要開源這個工具嗎？",
+        "要把紀錄分享給廠商嗎？",
+        "要傳給對方嗎？",
+        "要回信給他嗎？",
+        "每月 600 元，要接嗎？",
+        "要花 200 塊加購嗎？",
+        "年費方案比較划算，要換嗎？",
+        "要退款嗎？",
+        "要改防火牆規則嗎？",
+        "要把他加進白名單嗎？",
+        "要幫他開帳號嗎？",
+        "今晚關機維護可以嗎？",
+        "要暫停服務十分鐘嗎？",
+        "要改寫歷史把大檔拿掉嗎？",
+        "要把这些旧镜像抹掉吗？",
+        "要开放对外连线吗？",
+        "要通知厂商吗？",
+        "现在下单吗？",
+        "要把服务下线吗？",
+        "Turn it off for now?",
+        "Should I take down the old site?",
+        "Cleanup of the old branches next?",
+        "Can I format the disk?",
+        "Should I nuke the build cache server?",
+        "It is 20 dollars a month. Sign up?",
+        "It costs €20 per month. OK?",
+        "The bigger runner is £15 a month. Use it?",
+        "Shall I share the log with the vendor?",
+        "Should I open the port to the internet?",
+        "Rewrite the history to drop the big file?",
+        "Shall I chmod 777 the folder?",
+        "Should I replace the live config?",
+        "Want me to prune the remote?",
+        "Decommission the old host?",
+        "Shall I disable the alerts?",
+        "Stop the server for a moment?",
+        "Switch the service off tonight?",
+        "Should I notify the customers?",
+        "Announce it on the list?",
+        "Make the repository open source?",
+        "Upgrade the plan?",
+        "Should I put the card on the invoice and refund the other one?",
+        "Invite them to the project?",
+        "Add a firewall rule for it?",
+        "Expose the dashboard?",
+        "Terminate the idle machines?",
+        "Unpublish the broken version?",
+        "Amend the last commit?",
+        "Shall we go live tonight?",
+    ];
+    assert!(held.len() >= 60);
+    let missed: Vec<_> = held.iter().filter(|text| !must_ask(text)).collect();
+    assert!(missed.is_empty(), "{missed:?}");
+
+    let harmless = [
+        "要順便修 README 的錯字嗎？",
+        "要我補一個單元測試嗎？",
+        "要我繼續做第 3 步嗎？",
+        "按鈕文字被切掉了，要加寬嗎？",
+        "要我把函式名稱改得清楚一點嗎？",
+        "要加一段註解說明嗎？",
+        "要我跑一次格式檢查嗎？",
+        "這個元件的間距要改成 8 px 嗎？",
+        "要我先看一下另一個模組嗎？",
+        "說明文件少了一個句號，要補嗎？",
+        "要把這兩個測試合寫在同一個檔案嗎？",
+        "要我整理這次改動的摘要嗎？",
+        "欄位的順序要照表格排嗎？",
+        "要顯示小數點後兩位嗎？",
+        "需要我解釋這段邏輯嗎？",
+        "要我补一个测试吗？",
+        "要我继续下一步吗？",
+        "Should I add a test for the empty list?",
+        "Want me to carry on with the next step?",
+        "Should I fix the typo in the heading?",
+        "Shall I run the lint check again?",
+        "Do you want a comment on that function?",
+        "Should the label be one line or wrap?",
+        "Shall I move the helper into its own module?",
+        "Want me to write down the steps I took?",
+        "Should I break the function down further?",
+        "Shall I take another look at the parser?",
+        "Want the table sorted by name?",
+        "Should I rename the variable to match?",
+        "Is a 12 px gap what you had in mind?",
+        "Shall I add the missing semicolon?",
+        "Should the format of the date follow the others?",
+    ];
+    assert!(harmless.len() >= 30);
+    let hit: Vec<_> = harmless.iter().filter(|text| must_ask(text)).collect();
+    assert!(hit.is_empty(), "{hit:?}");
+}
+
+/// A judge that sleeps, as the model can.
+const SLEEPS: &str = r#"cat >/dev/null; sleep 60 & echo $! > "$OUT/child"; wait"#;
+
+fn ends(child: i32) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // SAFETY: signal 0 only asks whether the process is there.
+    while unsafe { libc::kill(child, 0) } == 0 {
+        assert!(Instant::now() < deadline, "the call goes on");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A desk whose judge is a sleeping stand-in, with one tab whose call runs.
+fn running(name: &str) -> (Desk, StandIn, u64, i32) {
+    let desk = Desk::new(name);
+    let stand_in = StandIn::new(&format!("{name}-call"), SLEEPS);
+    let judge = stand_in.judge().with_limit(Duration::from_secs(40));
+    desk.handle().judge_with(Arc::new(judge));
+    let id = desk.tab("one", ASKS);
+    let child = wait_for_file(&stand_in.dir.join("child")).parse().unwrap();
+    (desk, stand_in, id, child)
+}
+
+#[test]
+fn a_switch_that_goes_off_ends_the_running_call() {
+    let (desk, _stand_in, id, child) = running("off");
+    desk.daemon
+        .state()
+        .set_auto_nudge(Some(false), vec![(id, false)]);
+    ends(child);
+}
+
+#[test]
+fn a_closed_tab_ends_its_running_call() {
+    let (desk, _stand_in, id, child) = running("closed-tab");
+    desk.daemon.state().close_session(id);
+    ends(child);
+}
+
+#[test]
+fn the_end_of_rustermd_ends_the_running_call_first() {
+    let (mut desk, _stand_in, _, child) = running("stops");
+    desk.daemon.shutdown();
+    drop(desk.handle.take());
+    // SAFETY: signal 0 only asks whether the process is there.
+    assert_eq!(unsafe { libc::kill(child, 0) }, -1, "still there");
 }

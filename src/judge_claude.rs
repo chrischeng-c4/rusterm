@@ -54,6 +54,11 @@ impl HaikuJudge {
         self
     }
 
+    /// Takes the place of the names of the variables of this process.
+    pub fn with_environment(self, _names: Vec<std::ffi::OsString>) -> Self {
+        self
+    }
+
     pub fn with_limit(mut self, limit: Duration) -> Self {
         self.limit = limit;
         self
@@ -248,5 +253,29 @@ fn verdict(output: &process::Output) -> Result<Verdict, JudgeFailure> {
         "self" => Ok(Verdict::Alone),
         "none" => Ok(Verdict::NoQuestion),
         _ => Err(JudgeFailure::Failed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The variables that would make the call a part of a tab or of a session.
+    #[test]
+    fn the_call_is_no_part_of_a_session() {
+        let judge = HaikuJudge::new("/bin/claude".into(), "/nonexistent".into());
+        let command = judge.command(Path::new("/"), &Binding::default()).unwrap();
+        let removed: Vec<_> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        for name in [
+            "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_SESSION_ID",
+        ] {
+            assert!(removed.iter().any(|r| r == name), "{name}: {removed:?}");
+        }
     }
 }

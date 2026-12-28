@@ -76,6 +76,7 @@ mod inspector;
 mod inspector_tests;
 pub mod judge;
 pub mod judge_claude;
+pub mod judge_route;
 mod judge_view;
 mod link_box;
 mod link_files;
