@@ -220,8 +220,11 @@ All of this:
    - Anything else adds nothing: an unknown option, `--`, a word that is not in
      `commands` and is not a task.
 
-An option that the user can also give, and that the agent refuses a second time,
-is left out of the lists by Rusterm, so the line of the user wins.
+Except for flags listed in `once_flags` (such as `--no-server` and
+`--no-daemon`, which Rusterm keeps in both `args` and `flags` so Rush omits the
+duplicate flag when already present and still adds the rest of `args` and
+`more`), an option that the user can also give and that the agent refuses a
+second time is left out of the lists by Rusterm, so the line of the user wins.
 
 ### Where they go
 
