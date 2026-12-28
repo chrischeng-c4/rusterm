@@ -54,6 +54,12 @@ pub(crate) fn run(
 
 /// What the hook says, when the user answered in the window.
 fn answer(socket: &Path, take: Duration, input: &str) -> Option<Value> {
+    // A script that was killed before the program could look left it to the
+    // first process of the system: nobody would get the answer.
+    let parent = std::os::unix::process::parent_id();
+    if parent == 1 {
+        return None;
+    }
     let input: Value = serde_json::from_str(input).ok()?;
     if input["tool_name"] != TOOL {
         return None;
@@ -62,7 +68,7 @@ fn answer(socket: &Path, take: Duration, input: &str) -> Option<Value> {
     let request = request(tool)?;
     let patience = crate::control::limits().caller;
     let cancel = client::Cancel::default();
-    end_with_the_parent(cancel.clone());
+    end_with_the_parent(parent, cancel.clone());
     let answer = client::ask(
         socket,
         &request,
@@ -87,8 +93,7 @@ const PARENT: Duration = Duration::from_millis(500);
 
 /// Ends the call when the script that waits for the answer is gone: nobody
 /// would get it. A signal of Claude Code reaches the script alone, at times.
-fn end_with_the_parent(cancel: client::Cancel) {
-    let parent = std::os::unix::process::parent_id();
+fn end_with_the_parent(parent: u32, cancel: client::Cancel) {
     // Without a thread the question stays until the hook's time is over.
     let _ = std::thread::Builder::new()
         .name("rusterm-ask-hook".into())

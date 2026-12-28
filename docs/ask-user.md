@@ -132,7 +132,7 @@ The answer is `updatedInput` with the input as it came and `answers`: the text o
 
 Claude Code writes longer texts for its own tool than an agent is told to write for `rusterm ask`, so the hook may have a question of 600 characters and descriptions of 300. A very long question fills the panel, and the choices are reached by scrolling.
 
-The program ends when the script of the hook is gone, also when the script was killed and could not say so: it looks twice a second. The panel then says that the agent no longer waits.
+The program ends when the script of the hook is gone, also when the script was killed and could not say so: it looks twice a second, and one that has no script at its start asks nothing. The panel then says that the agent no longer waits.
 
 A notice can stand for several questions. It says that they went back to the agent only when all of them did. A tab whose notice says so is no tab with a panel for `rustermd`: the agent asks on its own screen, and Auto-Ask treats it as any other ([auto-nudge.md](auto-nudge.md)).
 
@@ -141,6 +141,8 @@ Limits:
 - While the hook waits, Claude Code shows no question, so the answer is given in the window.
 - A hook of the user that denies `AskUserQuestion` runs beside this one. Rusterm still shows the question, and Claude Code then gets the denial, whatever was answered.
 - The 590 seconds do not count while the Mac sleeps.
+- When Claude Code itself is killed or crashes and the script of the hook lives on, the question stays until the user closes it or the 590 seconds are over. An answer given there reaches nobody.
+- A question near 600 characters in a small window has to be scrolled to reach the choices.
 
 ## Time limits of the agents
 
