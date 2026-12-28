@@ -22,7 +22,16 @@ fn job(unread: usize, members: &[(i32, u64, u64)]) -> Sample {
 }
 
 fn of(before: &Sample, after: &Sample) -> Verdict {
-    verdict(before, after, ms(400))
+    verdict(before, after, ms(400)).expect("a verdict")
+}
+
+/// A second look that follows the first one at once says nothing of the time
+/// before them.
+#[test]
+fn a_time_too_short_to_judge_has_no_verdict() {
+    let one = job(0, &[(5, 0, 0)]);
+    assert!(verdict(&one, &one, ms(3)).is_none());
+    assert!(verdict(&one, &one, ms(50)).is_some());
 }
 
 #[test]
@@ -86,7 +95,7 @@ fn looked(script: &str) -> (Sample, Verdict) {
     let began = Instant::now();
     sleep(ms(600));
     let after = sample(terminal.pid()).expect("a sample");
-    let found = verdict(&before, &after, began.elapsed());
+    let found = verdict(&before, &after, began.elapsed()).expect("a verdict");
     (before, found)
 }
 
@@ -119,10 +128,41 @@ fn a_program_that_is_held_back_has_its_wait_counted() {
     let script = "echo ready; read x; exec taskpolicy -b /bin/sh -c 'while :; do :; done'";
     let (_, found) = looked(script);
     assert!(found.ran > Duration::ZERO, "it ran");
-    assert!(found.waited >= ms(5), "waited {:?}", found.waited);
+    // Only a Mac with slow processors holds it back while nothing else runs. A
+    // virtual one has one kind of processor.
+    if processor_kinds() > 1 {
+        assert!(found.waited >= ms(5), "waited {:?}", found.waited);
+    }
 }
 
+fn processor_kinds() -> u32 {
+    let mut kinds: u32 = 0;
+    let mut size = std::mem::size_of::<u32>();
+    // SAFETY: the name ends with a zero, and the size given is that of `kinds`.
+    let asked = unsafe {
+        libc::sysctlbyname(
+            c"hw.nperflevels".as_ptr(),
+            std::ptr::from_mut(&mut kinds).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if asked == 0 {
+        kinds
+    } else {
+        1
+    }
+}
+
+/// `top` runs as the system, as `sudo` does: what it used is not known, so
+/// nothing is said of the job, and not that the shell did nothing.
 #[test]
-fn a_program_of_another_user_gives_no_sample() {
-    assert!(sample(1).is_none());
+fn a_job_with_a_program_of_another_user_gives_no_sample() {
+    let terminal = start("echo ready; /usr/bin/top -l 0 -s 30 >/dev/null; :");
+    let end = Instant::now() + Duration::from_secs(30);
+    while sample(terminal.pid()).is_some() {
+        assert!(Instant::now() < end, "a sample without the other program");
+        sleep(ms(20));
+    }
 }
