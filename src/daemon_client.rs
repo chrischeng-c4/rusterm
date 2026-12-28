@@ -1259,7 +1259,12 @@ impl DaemonClient {
         global: Option<bool>,
         sessions: Vec<(SessionId, bool)>,
     ) -> io::Result<()> {
-        expect_ok(self.request(DaemonRequest::SetAutoNudge { global, sessions })?)
+        let judge = Default::default();
+        expect_ok(self.request(DaemonRequest::SetAutoNudge {
+            global,
+            sessions,
+            judge,
+        })?)
     }
 
     /// Requests a full daemon shutdown: terminates all session process groups

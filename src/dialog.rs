@@ -909,7 +909,7 @@ fn inheritance(app: &Rusterm, (on, source): (bool, crate::AutoNudgeSource)) -> S
     format!("Inherits {scope} ({})", if on { "On" } else { "Off" })
 }
 
-fn feature_flag_row_2(
+pub(crate) fn feature_flag_row_2(
     id_prefix: &str,
     title: &str,
     subtitle: &str,
@@ -1049,6 +1049,9 @@ pub(crate) fn app_settings_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Opti
     if !app.app_settings_open {
         return None;
     }
+    if app.judge_settings {
+        return Some(crate::judge_view::dialog(app, state, ui));
+    }
     let close = || {
         let ui = ui.clone();
         action(move || crate::close_app_settings(state, &ui))
@@ -1176,6 +1179,7 @@ pub(crate) fn app_settings_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Opti
         [
             section_heading,
             auto_nudge_row,
+            crate::judge_view::more(state),
             claude_row,
             group(
                 "",

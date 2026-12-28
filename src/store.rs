@@ -89,8 +89,8 @@ pub struct GlobalFeatureFlags {
 }
 
 impl GlobalFeatureFlags {
-    pub const fn is_default(&self) -> bool {
-        !self.auto_nudge
+    pub fn is_default(&self) -> bool {
+        !self.auto_nudge && self.judge.is_default()
     }
 }
 

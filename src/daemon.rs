@@ -372,6 +372,9 @@ pub(crate) enum DaemonRequest {
     SetAutoNudge {
         global: Option<bool>,
         sessions: Vec<(SessionId, bool)>,
+        /// A window of an earlier version sends none: the rules decide.
+        #[serde(default)]
+        judge: crate::judge::JudgeSettings,
     },
     Subscribe,
     Shutdown,
@@ -582,6 +585,9 @@ pub enum DaemonEvent {
         id: SessionId,
         reason: String,
         debounce_ms: u64,
+    },
+    JudgeChanged {
+        settings: crate::judge::JudgeSettings,
     },
     ShuttingDown,
 }
@@ -1295,7 +1301,9 @@ impl DaemonState {
     }
 
     /// Sets who judges before Auto-Ask (#468).
-    pub fn set_judge(&self, _settings: crate::judge::JudgeSettings) {}
+    pub fn set_judge(&self, settings: crate::judge::JudgeSettings) {
+        self.emit_event(DaemonEvent::JudgeChanged { settings });
+    }
 
     /// Broadcasts that an Auto-Ask nudge fired for `id` so attached GUIs can
     /// render the inline notice strip.
@@ -1981,7 +1989,12 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
             state.reset_stats();
             DaemonResponse::Ok
         }
-        DaemonRequest::SetAutoNudge { global, sessions } => {
+        DaemonRequest::SetAutoNudge {
+            global,
+            sessions,
+            judge,
+        } => {
+            state.set_judge(judge);
             state.set_auto_nudge(global, sessions);
             DaemonResponse::Ok
         }
@@ -2324,6 +2337,7 @@ mod tests {
             dispatch_request(
                 &state,
                 DaemonRequest::SetAutoNudge {
+                    judge: Default::default(),
                     global: Some(true),
                     sessions: vec![(1, false)],
                 }

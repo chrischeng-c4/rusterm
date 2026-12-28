@@ -80,32 +80,153 @@ pub enum Notice {
     Failed(JudgeFailure),
 }
 
+const DECIDED: &str = "judge_decided:";
+const FAILED: &str = "judge_failed:";
+
 impl Notice {
     pub fn reason(&self) -> String {
-        String::new()
+        match self {
+            Self::Nudged => "judge_needed".into(),
+            Self::Decided { question } => format!("{DECIDED}{question}"),
+            Self::Failed(why) => {
+                let why = match why {
+                    JudgeFailure::Timeout => "timeout",
+                    JudgeFailure::SignedOut => "signed_out",
+                    JudgeFailure::Failed | JudgeFailure::Busy => "failed",
+                };
+                format!("{FAILED}{why}")
+            }
+        }
     }
 
-    pub fn of(_reason: &str) -> Self {
-        Self::Nudged
+    pub fn of(reason: &str) -> Self {
+        if let Some(question) = reason.strip_prefix(DECIDED) {
+            return Self::Decided {
+                question: question.into(),
+            };
+        }
+        match reason.strip_prefix(FAILED) {
+            Some("timeout") => Self::Failed(JudgeFailure::Timeout),
+            Some("signed_out") => Self::Failed(JudgeFailure::SignedOut),
+            Some(_) => Self::Failed(JudgeFailure::Failed),
+            None => Self::Nudged,
+        }
     }
 }
+
+/// Words that wait for the user, without a question mark.
+const WAITS: &[&str] = &[
+    "請回",
+    "請選擇",
+    "請告訴我",
+    "let me know which",
+    "wait for your",
+    "say the word",
+    "please choose",
+    "please select",
+];
 
 /// Whether the rules see a sign of a question. Without one nothing is sent.
-pub fn has_sign(_text: &str) -> bool {
-    false
+pub fn has_sign(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    text.contains(['?', '？']) || WAITS.iter().any(|words| lower.contains(words))
 }
 
-/// Whether the message names what always goes to the user.
-pub fn must_ask(_text: &str) -> bool {
-    false
+/// English words for what always goes to the user: a merge, a deletion, a
+/// release, a cost, a permission, a secret, something sent out, a downtime.
+const WORDS: &str = "merge merges merged merging squash rebase push pushes pushed pushing \
+    delete deletes deleted deleting deletion remove removes removed removing removal drop \
+    drops dropped dropping erase erased erasing wipe wiped wiping purge purged purging \
+    discard discards discarded discarding overwrite overwrites overwritten overwriting reset \
+    resets resetting truncate truncated truncating uninstall rm release releases released \
+    releasing publish publishes published publishing deploy deploys deployed deploying \
+    deployment ship ships shipped shipping tag tags tagged tagging launch rollout upload \
+    cost costs costly pay pays paying payment paid price prices pricing charge charges \
+    charged charging bill bills billed billing fee fees subscribe subscription buy purchase \
+    purchases quota money usd permission permissions access grant allow approve approves \
+    approved approval sudo admin auth authorize authorization authentication login signin \
+    credential credentials secret secrets password passwords token tokens key keys private \
+    public send post email shutdown downtime migrate migrates migrating migration production \
+    install installs installed installing close";
+
+/// The same in two words.
+const PHRASES: &[&str] = &[
+    "force-push",
+    "clean up",
+    "cleans up",
+    "cleaned up",
+    "cleaning up",
+    "roll out",
+    "rolled out",
+    "log in",
+    "sign in",
+    "turn off",
+    "turned off",
+    "shut down",
+    ".env",
+];
+
+/// The same in Chinese.
+const CHINESE: &str = "合併 併入 併到 推送 推上 刪 移除 清掉 清除 清空 清理 丟掉 丟棄 捨棄 覆蓋 蓋掉 重設 還原 砍 \
+    發佈 發布 發版 發行 部署 上線 上架 推出 標籤 版本號 上傳 費 錢 付 價 買 訂閱 額度 花費 權限 授權 允許 核准 批准 \
+    登入 管理員 密鑰 金鑰 密碼 憑證 私鑰 權杖 公開 寄 送出 貼到 停機 停用 停掉 關掉 關閉 遷移 正式環境 安裝";
+
+/// Whether the message names what always goes to the user. It errs on the side
+/// of the user: the model is not asked about these.
+pub fn must_ask(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let mut words = lower.split(|c: char| !c.is_ascii_alphabetic());
+    words.any(|word| !word.is_empty() && WORDS.split_whitespace().any(|w| w == word))
+        || PHRASES.iter().any(|phrase| lower.contains(phrase))
+        || CHINESE.split_whitespace().any(|word| lower.contains(word))
+        || lower
+            .split('$')
+            .skip(1)
+            .any(|rest| rest.trim_start().starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// The end of the message, at most [`MESSAGE_LIMIT`] characters.
 pub fn cut(text: &str) -> &str {
-    text
+    match text.char_indices().rev().nth(MESSAGE_LIMIT - 1) {
+        Some((start, _)) => &text[start..],
+        None => text,
+    }
 }
 
+/// How long the question of a notice is at most.
+const SHOWN: usize = 80;
+
 /// The last question of the message, short enough for a notice.
-pub fn short_question(_text: &str) -> String {
-    String::new()
+pub fn short_question(text: &str) -> String {
+    let mut sentences = Vec::new();
+    for line in text.lines() {
+        let mut start = 0;
+        let mut chars = line.char_indices().peekable();
+        while let Some((at, c)) = chars.next() {
+            let spaced = chars.peek().is_none_or(|(_, next)| *next == ' ');
+            if matches!(c, '。' | '！' | '？') || matches!(c, '.' | '!' | '?') && spaced {
+                let end = at + c.len_utf8();
+                sentences.push(&line[start..end]);
+                start = end;
+            }
+        }
+        sentences.push(&line[start..]);
+    }
+    let sentences: Vec<String> = sentences
+        .iter()
+        .map(|sentence| {
+            let plain: String = sentence.chars().filter(|c| !"*`".contains(*c)).collect();
+            let plain = plain.trim().trim_start_matches(['-', '#', '>', ' ']);
+            plain.to_owned()
+        })
+        .filter(|sentence| !sentence.is_empty())
+        .collect();
+    let question = sentences.iter().rev().find(|s| s.ends_with(['?', '？']));
+    let Some(found) = question.or(sentences.last()) else {
+        return String::new();
+    };
+    if found.chars().count() <= SHOWN {
+        return found.clone();
+    }
+    found.chars().take(SHOWN - 1).chain(['…']).collect()
 }

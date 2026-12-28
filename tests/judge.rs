@@ -449,7 +449,7 @@ fn an_answer_that_is_not_one_of_the_three_words_is_no_answer() {
     for (name, body, wanted) in [
         (
             "menu",
-            r#"cat >/dev/null; echo '{"result":" Menu\n"}'"#,
+            r#"cat >/dev/null; printf '%s\n' '{"result":" Menu\n"}'"#,
             Ok(Verdict::Needed),
         ),
         (
