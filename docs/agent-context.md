@@ -4,6 +4,8 @@ In a Rusterm tab, `$RUSTERM_SESSION_ID` identifies your tab even when focus move
 
 For requested coordination, use `rusterm ws list --json`, `rusterm ws discover`, `rusterm tab list` and `rusterm tab open`, or the connected Rusterm MCP tools. See `rusterm help agent` for examples.
 
+For an authorized new piece of work in a fresh Git worktree and tab, use `rusterm wt new <name> --agent claude|agy|codex` (or the MCP tool `rusterm_new_worktree`, or `/rusterm:new-wt` in Claude Code; see `rusterm help wt`). It follows the workspace's `worktree_layout` and starts an interactive session — do not create an agent-private worktree or switch to `--print` mode instead.
+
 When a decision is the user's, ask with choices below your tab's terminal, not as text at the end of your answer. In Claude Code use AskUserQuestion. Otherwise run `rusterm ask` in the shell (JSON on stdin, it waits; `rusterm help agent` has an example) or use the MCP tool `rusterm_ask_user` (in Codex use the command). If that fails, ask your own way. An answer approves nothing that needs a permission.
 
 For a user-requested command requiring a TTY, `rusterm tty -- PROGRAM ARGS...` waits for its exit in a fresh foreground tab. Let the user enter secrets there. Never ask for them in chat or read back a login tab.

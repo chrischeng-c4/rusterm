@@ -98,7 +98,7 @@ Its arguments are `--no-daemon`, `--model=<model>` when given, and `-- <task>` w
 - `--` separates options from the task, so a task that starts with `-` or is a subcommand word such as `resume` stays one prompt argument, delivered once through `wt exec`.
 - `--session-name` names the pane only; `codex` gets no `--name` flag.
 - Like `agy`, `codex` reports its state: `running` or `done` ends the wait, `failed` ends with an error leaving the worktree, branch and tab in place, and `waiting` (for example a folder trust or permission prompt) returns with `waits_for_user` in `--json`. Rusterm never answers user permissions or passes hook/approval bypass flags.
-- The start brief for `codex` comes later via the start hook ([#444](https://github.com/chrischeng-c4/rusterm/issues/444)); `wt exec` does not pass Claude's `--append-system-prompt` or `--settings` to `codex`.
+- The start brief for `codex` comes by the start hook ([#444](https://github.com/chrischeng-c4/rusterm/issues/444)): `wt exec` prepends `-c hooks.SessionStart=[...]` from `RUSTERM_AGENT_ARGS` once (skipping duplicate `--no-daemon` via `once_flags`, and omitted when `RUSTERM_AGENT_CONTEXT=0`). `wt exec` never passes Claude's `--append-system-prompt` or `--settings` to `codex`.
 
 ## When it returns
 
@@ -135,4 +135,4 @@ Decided by the owner on 2026-12-22: **one switch** controls both the Rusterm ski
 
 ## Not in this
 
-Removing worktrees, launching an agent in an existing directory without a new worktree, a button in the app (#75). Typed `codex --no-daemon` (#441) and the Codex start hook (#444) are separate issues ([agent-launch.md](agent-launch.md)).
+Removing worktrees, launching an agent in an existing directory without a new worktree, a button in the app (#75). Typed `agy`/`codex` argument injection in a shell tab requires [rush#366](https://github.com/chrischeng-c4/rush/issues/366) ([agent-launch.md](agent-launch.md)).

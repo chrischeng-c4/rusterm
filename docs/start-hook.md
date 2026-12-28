@@ -14,8 +14,8 @@ The plugin for Claude Code has a second hook, for its question tool
 | Agent | What brings it in | Who adds it |
 |---|---|---|
 | Claude Code | `hooks/hooks.json` in the plugin that Rusterm already loads with `CLAUDE_CODE_PLUGIN_DIRS` ([new-work.md](new-work.md)) | nobody: every shell |
-| `agy` | `--add-dir <data folder>/agent-start/agy`, which holds `.agents/hooks.json` | Rush, and `wt exec` for its own `agy` |
-| Codex | `--no-daemon -c 'hooks.SessionStart=[…]'` | [#444](https://github.com/chrischeng-c4/rusterm/issues/444) |
+| `agy` | `--no-server --add-dir <data folder>/agent-start/agy`, which holds `.agents/hooks.json` | Rush ([rush#366](https://github.com/chrischeng-c4/rush/issues/366)), and `wt exec` for its own `agy` |
+| Codex | `--no-daemon -c 'hooks.SessionStart=[{hooks=[{type="command",command="..."}]}]'` | Rush ([rush#366](https://github.com/chrischeng-c4/rush/issues/366)), and `wt exec` for its own `codex` ([#441](https://github.com/chrischeng-c4/rusterm/issues/441), [#444](https://github.com/chrischeng-c4/rusterm/issues/444)) |
 
 **One script** (`plugin/hooks/start`) is in the plugin and in
 `<data folder>/agent-start/`. Its argument is the name of the agent, and it
@@ -166,19 +166,22 @@ A JSON object. Each key is the name of a program.
 ```json
 {
   "agy": {
-    "args": ["--add-dir", "<folder of Rusterm>"],
-    "flags": ["-c", "--continue"],
+    "args": ["--no-server", "--add-dir", "<folder of Rusterm>"],
+    "once_flags": ["--no-server"],
+    "flags": ["-c", "--continue", "--no-server"],
     "values": ["--model"],
     "task": false
   },
   "codex": {
     "args": ["--no-daemon"],
-    "more": { "args": ["-c", "hooks.SessionStart=[…]"], "unless": ["hooks"] },
-    "flags": ["--search"],
+    "once_flags": ["--no-daemon"],
+    "more": { "args": ["-c", "hooks.SessionStart=[{hooks=[{type=\"command\",command=\"sh '<script>' codex\"}]}]"], "unless": ["hooks"] },
+    "flags": ["--no-daemon", "--search"],
     "values": ["-m", "--model"],
     "task": true,
     "commands": {
-      "resume": { "flags": ["--last", "--all"], "values": [], "words": 2 }
+      "resume": { "flags": ["--last", "--all"], "values": [], "words": 2 },
+      "fork": { "flags": ["--last", "--all"], "values": [], "words": 2 }
     }
   }
 }
@@ -187,6 +190,7 @@ A JSON object. Each key is the name of a program.
 | Key | Type | Meaning |
 |---|---|---|
 | `args` | strings, required | What Rush adds |
+| `once_flags` | strings, optional | Flags listed in **both** `args` and `flags` (for example `--no-server` or `--no-daemon`). When the command line already contains such a flag (before `--`, never a task/value), Rush omits that same flag from the injected `args` and still adds the rest of `args` and `more` |
 | `flags` | strings | Known options without a value |
 | `values` | strings | Known options with one value: the next argument, or `--name=value` for a long option |
 | `task` | boolean, default `false` | One argument that is a task is allowed. A task is what Rush already takes for a task of `claude`: it does not start with `-` and has a character other than ASCII letters, digits, `-` and `_` |
@@ -238,7 +242,8 @@ The arguments go to the program as they are: no expansion, no split, no shell.
 - It stays in the environment of child programs, like `RUSTERM_CLAUDE_SETTINGS`.
   It holds no secret.
 - Limits: 16 KiB in all, which holds whatever the other limits allow; 8 programs;
-  `args` 16 entries of at most 4 KiB each, no NUL byte; `flags` and `values` 64
+  `args` 16 entries of at most 4 KiB each, no NUL byte; `once_flags` 16 entries,
+  each present in both `args` and `flags`; `flags` and `values` 64
   entries each; 8 commands; `words` at most 8. A name of a program or a command is
   `[a-z][a-z0-9_-]{0,31}`. `more.args` has the limits of `args`; `unless` holds
   at most 64 strings, none of them empty.
@@ -295,12 +300,18 @@ signed-in `agy`).
 
 ### What Rusterm puts in it
 
-From `agy --help` of 1.6.4 and `codex --help` of 0.180.0. `codex` comes with
-[#441](https://github.com/chrischeng-c4/rusterm/issues/441) and
-[#444](https://github.com/chrischeng-c4/rusterm/issues/444).
+From `agy --help` of 1.6.4 and `codex --help` of 0.180.0. Both `agy` and `codex`
+entries are emitted by Rusterm when the integration switch is on (`#422`, `#441`,
+`#444`); typed commands in a shell tab take effect once Rush implements
+[rush#366](https://github.com/chrischeng-c4/rush/issues/366) (see the joint test
+plan in [agent-launch.md](agent-launch.md#joint-verification-plan-with-rush-rush366)).
 
-**`agy`**, `task` false. (Note: `wt new --agent agy` and `agy` resume pass `--no-server` themselves; whether typed `agy` should also add `--no-server` in `args` is an open point in [agent-launch.md](agent-launch.md#open-questions-and-gaps-to-confirm-before-tdd), because moving `--no-server` out of `flags` would affect lines that already include `--no-server`.)
+**`agy`**, `task` false.
 
+- `args`: `["--no-server", "--add-dir", "<data folder>/agent-start/agy"]`.
+- `once_flags`: `["--no-server"]` (so `agy --no-server --conversation <id>` and a
+  user-typed `agy --no-server` omit the duplicate `--no-server` and still get
+  `--add-dir`).
 - `flags`: `-c`, `--continue`, `--dangerously-skip-permissions`, `--new-project`,
   `--no-server`, `--remote-control`, `--sandbox`.
 - `values`: `--add-dir`, `--agent`, `--conversation`, `-r`, `--resume`,
@@ -313,7 +324,14 @@ From `agy --help` of 1.6.4 and `codex --help` of 0.180.0. `codex` comes with
 
 **`codex`**, `task` true.
 
-- `flags`: `--oss`, `--strict-config`, `--approve-for-me`,
+- `args`: `["--no-daemon"]`.
+- `once_flags`: `["--no-daemon"]` (so a user-typed `codex --no-daemon` omits the
+  duplicate `--no-daemon` and still gets the `SessionStart` hook).
+- `more`: `args: ["-c", "hooks.SessionStart=[{hooks=[{type=\"command\",command=<TOML string>}]}]"]`,
+  `unless: ["hooks"]`. The command is `sh '<shell-quoted script>' codex`, escaped
+  for both POSIX `sh` single-quoting and TOML basic string syntax so spaces,
+  quotes and special characters in the data folder path survive both parsers.
+- `flags`: `--no-daemon`, `--oss`, `--strict-config`, `--approve-for-me`,
   `--dangerously-bypass-approvals-and-sandbox`, `--dangerously-bypass-hook-trust`,
   `--worktree`, `--search`, `--no-alt-screen`.
 - `values`: `-c`, `--config`, `--enable`, `--disable`, `-m`, `--model`,
@@ -322,6 +340,5 @@ From `agy --help` of 1.6.4 and `codex --help` of 0.180.0. `codex` comes with
 - `commands`: `resume` with the flags `--last`, `--all`,
   `--include-non-interactive` and `words` 2; `fork` with the flags `--last`,
   `--all` and `words` 2.
-- Left out: `--no-daemon` (the user gave it, and Rusterm would give it again);
-  `--remote`, `--remote-auth-token-env`, `--cloud`, `--env`, where the session is
-  not on this Mac; `-i`, `--image`, which takes several values.
+- Left out: `--remote`, `--remote-auth-token-env`, `--cloud`, `--env`, where the
+  session is not on this Mac; `-i`, `--image`, which takes several values.

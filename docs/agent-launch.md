@@ -1,9 +1,9 @@
 # Unified interactive agent launch
 
-Status: **Phase 1 (`#440`) approved for implementation** (confirmed by controller on 2026-12-28).
+Status: **`#440` complete (`d86c14da`); `#441`/`#444`/`#422` Rusterm side in progress** (confirmed by controller on 2026-12-28).
 Epics and issues: [#439](https://github.com/chrischeng-c4/rusterm/issues/439) (Codex tabs), [#440](https://github.com/chrischeng-c4/rusterm/issues/440) (`wt new --agent codex`), [#422](https://github.com/chrischeng-c4/rusterm/issues/422) (start hook), [#441](https://github.com/chrischeng-c4/rusterm/issues/441) (typed `codex --no-daemon`), [#444](https://github.com/chrischeng-c4/rusterm/issues/444) (Codex start hook), and external dependency [rush#366](https://github.com/chrischeng-c4/rush/issues/366).
 
-Items marked **planned** or **not yet implemented** (`#441`, `#444`, `#443`, `rush#366`, existing-directory launch) remain out of Phase 1 until their follow-up work lands.
+Typed-command injection in an interactive shell still requires Rush to implement [rush#366](https://github.com/chrischeng-c4/rush/issues/366). Items marked **planned** or **not yet implemented** (`#443`, `#494`, existing-directory launch) remain out of scope here.
 
 ## Goal
 
@@ -15,17 +15,15 @@ Give all three interactive coding agents — `claude`, `agy`, and `codex` — on
 
 ## Current state vs. Phase 1 target
 
-| Surface / capability | Current state (`a886b458`) | Phase 1 target (`#440`) | Later phases / dependencies |
+| Surface / capability | `#440` (`d86c14da`) | `#441`/`#444`/`#422` (Rusterm side) | External / later dependencies |
 |---|---|---|---|
-| `wt new` / `rusterm_new_worktree` agents | `claude`, `agy` | `claude`, `agy`, `codex` | — |
-| `wt exec` launch handoff | `claude` (`--append-system-prompt`, `--settings`, unsets `RUSTERM_START_HOOK`), `agy` (prepends `RUSTERM_AGENT_ARGS.agy.args`) | Shared agent-launch dispatch adding `codex` (`--no-daemon`, no Claude-only flags/launcher) | `#444` adds `codex` start-hook args from `RUSTERM_AGENT_ARGS` |
-| `agy --no-server` | Passed by `wt new` and `agy_resume`; not in `RUSTERM_AGENT_ARGS.agy.args` (typed `agy` keeps `--no-server` in `flags`) | Preserved in `wt new` and `agy_resume`; documented explicitly | Decide whether typed `agy` should add `--no-server` via `RUSTERM_AGENT_ARGS` (requires `rush#366`) |
-| `codex --no-daemon` | Not passed anywhere yet | Always passed by `wt new --agent codex` | `#441` + `rush#366` for typed `codex`; `#443` for resume |
-| Start brief ([agent-context.md](agent-context.md)) | `claude`: plugin hook or `wt exec` system prompt (once). `agy`: `--add-dir <data>/agent-start/agy` in `wt exec` and `RUSTERM_AGENT_ARGS`. `codex.json` and `plugin/hooks/start codex` exist, not wired into `RUSTERM_AGENT_ARGS` yet | Preserve `claude` and `agy` once-only delivery; `codex` gets no Claude `--append-system-prompt` | `#444` wires `codex` `-c hooks.SessionStart=[...]` into `RUSTERM_AGENT_ARGS` and `wt exec` (typed `codex` also needs `rush#366`) |
-| OSC 7501 program & status | `Program::Claude`, `Program::Agy`, `Program::Codex` already mapped in `src/lib.rs` (`shown_state`) | `wait_for_agent` handles `codex` `running`/`done`/`waiting`/`failed` | `#442` for full `codex` messaging and state handling |
-| Existing-directory launch | `tab open --cwd ... --cmd ...` types raw shell text; Inspector Start panel is Claude-only (`src/start_claude.rs`) | Out of scope for Phase 1; boundary documented below | Future unified existing-folder launch reusing the same launch spec |
-| Typed shell commands | Rush v0.9.x handles `claude` brief/settings; does not yet read `RUSTERM_AGENT_ARGS` or `RUSTERM_START_HOOK` | Out of scope for Phase 1; boundary documented below | `rush#366` + `#441` + `#444` |
-| Conversation resume | `claude --resume <id>` (`--effort`), `agy --no-server --conversation <id>` (`#412`) | Preserved; no `codex` resume in Phase 1 | `#443` (`codex resume <id> --no-daemon`) |
+| `wt new` / `rusterm_new_worktree` agents | `claude`, `agy`, `codex` | Same; `wt exec` injects start hook for `agy` and `codex` once without duplicating isolation flags | — |
+| `agy --no-server` + start hook | In `wt new` and `agy_resume`; `RUSTERM_AGENT_ARGS.agy` had `--add-dir` only | `RUSTERM_AGENT_ARGS.agy` emits `args: ["--no-server", "--add-dir", ...]`, `once_flags: ["--no-server"]`, keeping `--no-server` in `flags` | `rush#366` for typed `agy` and `agy --no-server --conversation` |
+| `codex --no-daemon` + start hook | `--no-daemon` in `wt new --agent codex`; no `codex` entry in `RUSTERM_AGENT_ARGS` | `RUSTERM_AGENT_ARGS.codex` emits `args: ["--no-daemon"]`, `once_flags: ["--no-daemon"]`, `more: { args: ["-c", "hooks.SessionStart=..."], unless: ["hooks"] }`, `commands: { resume, fork }`; `wt exec` injects `more.args` once when integration is on | `rush#366` for typed `codex`, `codex resume`, `codex fork` |
+| Integration switch Off (`RUSTERM_AGENT_CONTEXT=0`) | `wt new` keeps `--no-server`/`--no-daemon` without hook | Preserved: typed commands get no `RUSTERM_AGENT_ARGS`; `wt exec` keeps `--no-server`/`--no-daemon` without hook | — |
+| Start brief ([agent-context.md](agent-context.md)) | Static brief | Updated to direct authorized new work to `rusterm wt new --agent claude\|agy\|codex` / `rusterm_new_worktree` / `/rusterm:new-wt`, following `worktree_layout` without agent-private worktrees or `--print` | — |
+| Existing-directory launch | `tab open --cmd` raw shell text; Inspector Claude-only | Out of scope | Future unified existing-folder launch |
+| Conversation resume | `claude`, `agy` (`#412`) | `agy --no-server --conversation <id>` preserved with `once_flags` | `#443` (`codex resume <id> --no-daemon`) |
 
 ## Shared launch rules across the three interactive agents
 
@@ -47,7 +45,7 @@ Every interactive agent launched through `wt new` / `rusterm_new_worktree` follo
 | Model argv | `--model=<model>` | `--model=<model>` | `--model=<model>` |
 | Effort argv | `--effort=<level>` (`low..max`) | `--effort=<level>` (`low..max`, no `none`) | Refused before side effects (`codex` has no `--effort` flag) |
 | First prompt argv | `-- <prompt>` (refuses single lowercase ASCII word) | `--prompt-interactive=<prompt>` (single word allowed) | `-- <prompt>` (`--` separates options so leading `-` and subcommand names such as `resume` or `fork` stay one prompt argument) |
-| Start brief (`RUSTERM_AGENT_CONTEXT != 0`) | `wt exec` injects `--append-system-prompt <AGENT_BRIEF>` + optional `--settings $RUSTERM_CLAUDE_SETTINGS` before `--`, and removes `RUSTERM_START_HOOK` so the hook does not emit a second copy | `wt exec` prepends `start_hook::args_for(&RUSTERM_AGENT_ARGS, "agy")` (`--add-dir <data>/agent-start/agy`); `start agy` prints `agy.json` once | Phase 1 (`#440`): none (never injects Claude `--append-system-prompt` or `--settings`). With `#444`: `wt exec` prepends `codex` hook args from `RUSTERM_AGENT_ARGS` unless `RUSTERM_AGENT_CONTEXT=0` |
+| Start brief (`RUSTERM_AGENT_CONTEXT != 0`) | `wt exec` injects `--append-system-prompt <AGENT_BRIEF>` + optional `--settings $RUSTERM_CLAUDE_SETTINGS` before `--`, and removes `RUSTERM_START_HOOK` so the hook does not emit a second copy | `wt exec` prepends `start_hook::launch_args_for(&RUSTERM_AGENT_ARGS, "agy", &args)` (`--add-dir <data>/agent-start/agy`, omitting duplicate `--no-server` via `once_flags`); `start agy` prints `agy.json` once | `wt exec` prepends `start_hook::launch_args_for(&RUSTERM_AGENT_ARGS, "codex", &args)` (`-c hooks.SessionStart=[...]`, omitting duplicate `--no-daemon` via `once_flags`, never treating task text after `--` as a flag); `start codex` prints `codex.json` once |
 | Opt-out (`RUSTERM_AGENT_CONTEXT=0`) | No `--append-system-prompt`, no `--settings` | No `--add-dir` prepended | No hook args prepended (still keeps `--no-daemon`) |
 | Permissions / trust | Never answered | Never answered | Never answered; never passes bypass flags or writes `trusted_hash` |
 
@@ -104,9 +102,31 @@ Every interactive agent launched through `wt new` / `rusterm_new_worktree` follo
 4. **Waiting and failure reporting**: `codex` follows the OSC 7501 wait rules above (immediate return on `running`/`done`, immediate error on `failed` leaving worktree/branch/tab in place, extended `3 * settle` wait on `waiting`/`idle` and `waits_for_user: true` when still waiting, never answering trust or permission prompts).
 5. **Scope**: Phase 1 delivers `#440` and shared launch rules only. `#441` (typed `codex --no-daemon`), `#444` (Codex start hook in `RUSTERM_AGENT_ARGS` and `wt exec`), and typed `agy --no-server` remain follow-up work after `#440` review.
 
-## Remaining follow-up questions (for `#441` / `#444` / `rush#366`)
+## Decisions for `#441` / `#444` / `#422` (confirmed 2026-12-28)
 
-1. **Typed `agy --no-server` in `RUSTERM_AGENT_ARGS`**: currently `start_hook.rs` puts `--add-dir <folder>` in `RUSTERM_AGENT_ARGS.agy.args` and keeps `--no-server` in `AGY_FLAGS`. Moving `--no-server` into `args` and out of `flags` would cause `agy_resume.rs` (`agy --no-server --conversation <id>`) and users typing `agy --no-server` to be skipped by Rush and lose `--add-dir`, unless `agy` tolerates duplicate `--no-server` (so it can stay in `flags`) or Rush/Rusterm handles it. Measure before changing `start_hook.rs`.
+1. **`once_flags` contract with Rush (`rush#366`)**: each program entry in `RUSTERM_AGENT_ARGS` may include an optional `once_flags` string array listing only flags present in **both** `flags` and `args` (`["--no-server"]` for `agy`, `["--no-daemon"]` for `codex`). When a command line (before `--`) already contains that flag, only that duplicate flag is omitted from the injected `args`, while the rest of `args` and `more` are still added. This lets both `agy --no-server --conversation <id>` and user-typed `agy --no-server` / `codex --no-daemon` receive their start hooks without duplicating the isolation flag.
+2. **Escaping for Codex `-c hooks.SessionStart`**: `start_hook::agent_args` builds `sh '<shell-quoted script>' codex` and encodes the command string as a TOML basic string inside `hooks.SessionStart=[{hooks=[{type="command",command=<toml-string>}]}]`, with `more.unless = ["hooks"]`. Spaces, single/double quotes, backslashes, and shell metacharacters in the data folder path are preserved through both TOML parsing and `/bin/sh -c`.
+3. **`wt exec` deduplication and task safety**: `wt exec` uses the same `once_flags` rule when prepending `RUSTERM_AGENT_ARGS` (including `more.args` for `codex`), scanning existing arguments only before `--` so a prompt word like `--no-daemon` is never mistaken for an option. When integration is off (`RUSTERM_AGENT_CONTEXT=0` or `RUSTERM_AGENT_ARGS` absent), `wt exec` keeps `--no-server` / `--no-daemon` and adds no hook.
+4. **Start brief (`docs/agent-context.md`)**: explicitly directs authorized new work to `rusterm wt new <name> --agent claude|agy|codex` (or `rusterm_new_worktree` / `/rusterm:new-wt`; `rusterm help wt`), following `worktree_layout` and avoiding agent-private worktrees or `--print`.
+
+## Joint verification plan with Rush (`rush#366`)
+
+Do **not** run Rush from this branch until `rush#366` lands. Once Rush implements `RUSTERM_AGENT_ARGS` (including `once_flags`), `more.unless`, `commands`, and `RUSTERM_START_HOOK`, verify the Rusterm + Rush contract headless with stand-in `agy`, `codex`, and `claude` scripts on a temporary `PATH` (no real agents, no windows, temporary `HOME`):
+
+1. **Generate `RUSTERM_AGENT_ARGS` from Rusterm**: use `start_hook::agent_args(&temp_data)` (including a path with spaces/quotes) and export `RUSTERM_SESSION_ID=7`, `RUSTERM_SOCKET=/tmp/test.sock`, `RUSTERM_AGENT_ARGS=<json>`, `RUSTERM_START_HOOK=7`, `RUSTERM_AGENT_BRIEF=""`.
+2. **Verify typed `agy` through interactive Rush**:
+   - `agy` -> receives `--no-server --add-dir <data>/agent-start/agy`.
+   - `agy --no-server --conversation <uuid>` -> receives `--add-dir <data>/agent-start/agy` and exactly one `--no-server`.
+   - `agy --server` / `agy -p "hi"` -> receives no injected arguments.
+3. **Verify typed `codex` through interactive Rush**:
+   - `codex` -> receives `--no-daemon` and `-c hooks.SessionStart=[...]`.
+   - `codex --no-daemon` -> receives `-c hooks.SessionStart=[...]` and exactly one `--no-daemon`.
+   - `codex resume <id>` and `codex fork <id>` -> injected args appear immediately after `resume` / `fork`, before `<id>`.
+   - `codex -c hooks.PreToolUse=[]` -> receives `--no-daemon` only (`more.unless=["hooks"]` suppresses `-c hooks.SessionStart`).
+   - `codex "a task"` -> receives `--no-daemon` and `-c hooks.SessionStart=[...]` before `"a task"`.
+   - `codex -- --no-daemon` -> untouched (contains `--`), or task after `--` is never treated as a flag.
+4. **Verify integration Off**: unset `RUSTERM_AGENT_ARGS` and set `RUSTERM_AGENT_CONTEXT=0` -> typed `agy` and `codex` receive zero injected arguments; `wt new --agent agy|codex` still passes `--no-server` / `--no-daemon` without hook arguments.
+5. **Verify nested interactive Rush (`RUSTERM_START_HOOK`)**: start a second interactive Rush inside the tab with `RUSTERM_START_HOOK == RUSTERM_SESSION_ID` -> `claude` gets zero Rush `--append-system-prompt` copies (only the plugin hook once).
 
 ## Acceptance test plan (TDD)
 
@@ -155,8 +175,12 @@ All Phase 1 tests run headless with fake sockets, fake git repos, and stand-in a
 | D2 | Existing `tests/new_work.rs` suite for `agy` | `--no-server`, `--model`, `--effort`, `--prompt-interactive`, single-word prompt allowed, pane named without `--name` argv, `RUSTERM_AGENT_ARGS.agy.args` (`--add-dir`) prepended once unless `RUSTERM_AGENT_CONTEXT=0`, `$RUSTERM_CLAUDE` ignored, `waiting` -> `waits_for_user`, `failed` -> error. |
 | D3 | Launch dir compatibility (`a_launch_folder_without_an_agent_starts_claude`, `a_launch_folder_with_an_unknown_agent_starts_nothing`) and timeout cleanup ordering | Pre-`#413` launch dir without `agent` starts `claude`; unknown agent writes error and starts nothing; `Launch::drop` removes `launch.json` before `agent` and `wt exec` reads `agent` before removing `launch.json` so cleanup cannot mis-start `claude`. |
 
-### E. Follow-up acceptance plan (not in Phase 1; blocked on `#441`, `#444`, `rush#366`)
+### E. `#441` / `#444` / `#422` Rusterm-side acceptance tests (TDD)
 
-- **`#441` (typed `codex --no-daemon`)**: `start_hook::agent_args` emits `"codex"` with `args: ["--no-daemon"]`, `flags`, `values`, `task: true`, `commands: { resume, fork }`, leaving out `--no-daemon`, `--remote`, `--cloud`, `-i`/`--image`, within the 16 KiB limit. End-to-end typed `codex` behavior requires `rush#366`.
-- **`#444` (Codex start hook)**: `start_hook::agent_args` adds `more: { args: ["-c", "hooks.SessionStart=[...]"], unless: ["hooks"] }` with a stable command string `sh '<data>/agent-start/start' codex` (never passes `--dangerously-bypass-hook-trust`); `wt exec` reads `more.args` for `codex` unless `RUSTERM_AGENT_CONTEXT=0`. End-to-end typed `codex` and `codex resume` start-hook injection require `rush#366`.
-- **`rush#366` integration**: verify `RUSTERM_AGENT_ARGS` parsing/limits, `more.unless` preserving user `-c hooks...`, `commands.resume`/`fork` placement after the subcommand word, and `RUSTERM_START_HOOK == RUSTERM_SESSION_ID` preventing double brief in nested interactive Rush.
+| ID | Case | Expected result |
+|---|---|---|
+| E1 | `start_hook::agent_args` emits both `agy` and `codex` within 16 KiB | `agy` has `args: ["--no-server", "--add-dir", ...]`, `once_flags: ["--no-server"]`, `--no-server` in `flags`. `codex` has `args: ["--no-daemon"]`, `once_flags: ["--no-daemon"]`, `--no-daemon` in `flags`, `more.unless: ["hooks"]`, `more.args: ["-c", "hooks.SessionStart=..."]`, `task: true`, `commands: { resume, fork }`, excluding `--remote`/`--cloud`/`-i`/`--image`. |
+| E2 | Special characters in data folder path (`space`, `'`, `"`, `\`, `$HOME`) | `codex` `more.args[1]` parses cleanly as TOML (`toml_edit`), yields `hooks.SessionStart[0].hooks[0].command`, and executing it via `/bin/sh -c` in a Rusterm tab outputs valid JSON with `hookSpecificOutput.additionalContext == AGENT_BRIEF` (and `{}` outside a tab or with `RUSTERM_AGENT_CONTEXT=0`). Same for `agy` `.agents/hooks.json`. |
+| E3 | `start_hook::launch_args_for` with `once_flags` and `--` separator | Deduplicates `--no-server` / `--no-daemon` only when present before `--`; never treats a prompt word after `--` (e.g. `["--", "--no-daemon"]`) as a flag; includes `more.args` for `codex`; ignores malformed JSON or NUL bytes. |
+| E4 | `wt new --agent agy` and `wt new --agent codex` with `RUSTERM_AGENT_ARGS` set | `agy` gets `--add-dir <dir>` and exactly one `--no-server`; `codex` gets `-c hooks.SessionStart=...` and exactly one `--no-daemon`, plus `-- <prompt>` once. When `RUSTERM_AGENT_CONTEXT=0`, both keep `--no-server` / `--no-daemon` and get no hook args. |
+| E5 | `docs/agent-context.md` (`AGENT_BRIEF`) content | Mentions `rusterm wt new`, `--agent`, `worktree_layout`, avoiding agent-private worktree and `--print`, and verifiable skill/tool entry points (`rusterm_new_worktree`, `/rusterm:new-wt`, `rusterm help wt`). |
