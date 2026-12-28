@@ -544,6 +544,8 @@ pub(crate) struct Live {
     /// The active Claude Code session info (`sessionId` + optional `name`)
     /// under the shell process tree, if any.
     claude_session: Arc<Mutex<Option<ClaudeSessionInfo>>>,
+    /// What the scan has seen of an `agy` in this tab (#412).
+    agy: crate::agy_scan::Slot,
     transport: Arc<dyn SessionTransport>,
     shown: RefCell<Shown>,
     drag: PointDragSession,
@@ -756,6 +758,7 @@ impl Live {
             folder,
             branch,
             claude_session: Arc::new(Mutex::new(None)),
+            agy: Default::default(),
             transport,
             shown,
             drag: PointDragSession::new(),
@@ -924,6 +927,19 @@ impl Live {
     /// daemon-backed tabs writes it, so it keeps a clone of this handle.
     pub(crate) fn claude_slot(&self) -> Arc<Mutex<Option<ClaudeSessionInfo>>> {
         Arc::clone(&self.claude_session)
+    }
+
+    /// What the scan says of the `agy` of this tab.
+    pub(crate) fn agy_look(&self) -> crate::agy_scan::Look {
+        self.agy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .look
+            .clone()
+    }
+
+    pub(crate) fn agy_slot(&self) -> crate::agy_scan::Slot {
+        Arc::clone(&self.agy)
     }
 
     /// The active Claude Code session ID detected under this tab's shell, if any.

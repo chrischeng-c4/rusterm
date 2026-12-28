@@ -1722,8 +1722,10 @@ mod tests {
         let (other, client, _readers, agent) = attached("met-later");
         let codex = agent.id;
         let agent: Arc<dyn SessionTransport> = Arc::new(agent);
+        // An agent whose box is not read: the tab runs `cat`, which draws none,
+        // and a `codex` without its box gets no message.
         client
-            .write_user(codex, b"\x1b]7501;app=codex:state=idle\x07\r")
+            .write_user(codex, b"\x1b]7501;app=other-agent:state=idle\x07\r")
             .unwrap();
         let reported = || client.program_status(codex).unwrap().status.is_some();
         until("report", reported);
