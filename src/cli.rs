@@ -2312,6 +2312,12 @@ fn parse_tab_wait(args: &[String], default_ws: Option<&str>) -> Result<Command, 
                 let _ = take_value(&args, &mut i, flag)?;
             }
             other if !other.starts_with('-') => {
+                if target.is_some() {
+                    return Err(format!(
+                        "unexpected argument '{}' for '{CLI} tab wait'.",
+                        args[i]
+                    ));
+                }
                 target = Some(args[i].clone());
                 i += 1;
             }

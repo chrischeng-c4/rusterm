@@ -280,7 +280,10 @@ impl Changes {
             }
             if sight.adds_a_name(last) {
                 if let (Some(last), Some(now)) = (&mut last.claude, sight.claude) {
-                    last.name = now.name.or(last.name.take());
+                    if now.name.is_some() {
+                        last.name = now.name;
+                        last.derived = now.derived;
+                    }
                 }
                 return;
             }
