@@ -3,13 +3,40 @@
 # Together they run what `cargo test --workspace --locked` runs.
 # Usage: test-part.sh [--list] 1|2
 #   --list  Print what the part runs, one target on each line, and run nothing.
+#
+# The part builds its targets first and then runs several test files at the same
+# time (#487): most tests only wait. Each file is still one program, started by
+# cargo, so what a lock inside a file keeps apart stays apart.
+# RUSTERM_TEST_JOBS sets how many files run at once.
 set -euo pipefail
+
+# One target, its output in a file and then in one piece on the screen. The
+# script calls itself for this.
+if [[ "${1:-}" == "--one" ]]; then
+    logs="$2"
+    target="$3"
+    file="$logs/${target// /_}"
+    status=0
+    # shellcheck disable=SC2086 # "--test NAME" is two arguments.
+    cargo test --workspace --locked --no-fail-fast $target >"$file.log" 2>&1 || status=$?
+    echo "$status" >"$file.status"
+    until mkdir "$logs/printing" 2>/dev/null; do sleep 0.1; done
+    cat "$file.log"
+    rmdir "$logs/printing"
+    exit 0
+fi
+
 cd "$(dirname "$0")/.."
 
 # Part 1 is the unit tests, the doc tests and these files. Part 2 is every other
 # file in tests/, so a new file needs no change here. When the parts need
-# clearly different times on CI, move a file.
-part_1="bundle_rush bundle_script control_starts daemon_reopen hive move_in rush_pair start_on_show window_redraws"
+# clearly different times on CI, move a file. The slowest come first, so that
+# none of them starts last.
+part_1="start_on_show message_draft bundle_rush control_starts move_in daemon_reopen window_redraws hive rush_pair daemon_stop new_work sidebar_layout ask_user new_tabs restart_attach"
+
+# These fail when what they wait for comes a second or two late, so they run
+# after the others, one at a time.
+alone="control_waits new_tabs quick_tabs rename_standin small_waits start_disk"
 
 list=""
 if [[ "${1:-}" == "--list" ]]; then
@@ -26,25 +53,55 @@ targets=()
 if [[ "$part" == 1 ]]; then
     targets+=(--lib --bins)
     for name in $part_1; do
-        targets+=(--test "$name")
+        targets+=("--test $name")
     done
 else
     for file in tests/*.rs; do
         name="$(basename "$file" .rs)"
-        [[ " $part_1 " == *" $name "* ]] || targets+=(--test "$name")
+        [[ " $part_1 " == *" $name "* ]] || targets+=("--test $name")
     done
 fi
 
 if [[ -n "$list" ]]; then
-    printf '%s\n' "${targets[@]}" | sed -e '/^--test$/{' -e 'N' -e 's/\n/ /' -e '}'
+    printf '%s\n' "${targets[@]}"
     [[ "$part" != 1 ]] || echo "--doc"
     exit 0
 fi
 
+together=()
+later=()
+for target in "${targets[@]}"; do
+    if [[ " $alone " == *" ${target#--test } "* ]]; then
+        later+=("$target")
+    else
+        together+=("$target")
+    fi
+done
+
+# One build for all, so that the runs below only wait for tests.
+# shellcheck disable=SC2068 # "--test NAME" is two arguments.
+cargo test --workspace --locked --no-run ${targets[@]}
+
+logs="$(mktemp -d "${TMPDIR:-/tmp}/test-part.XXXXXX")"
+trap 'rm -rf "$logs"' EXIT
+script="scripts/test-part.sh"
+printf '%s\0' "${together[@]}" |
+    xargs -0 -n 1 -P "${RUSTERM_TEST_JOBS:-4}" "$script" --one "$logs"
+for target in ${later[@]+"${later[@]}"}; do
+    "$script" --one "$logs" "$target"
+done
+
 # A failure does not stop what is behind it, so one run shows every failure
-# (#290). The part still fails, with the status of the first step that failed.
+# (#290). The part still fails, with the status of the first target that failed.
+# A target without a status did not run, and that is a failure too.
 status=0
-cargo test --workspace --locked --no-fail-fast "${targets[@]}" || status=$?
+for target in "${targets[@]}"; do
+    one="$(cat "$logs/${target// /_}.status" 2>/dev/null || echo 1)"
+    if [[ "$one" != 0 ]]; then
+        echo "failed: $target" >&2
+        [[ "$status" != 0 ]] || status=$one
+    fi
+done
 if [[ "$part" == 1 ]]; then
     # Cargo does not run doc tests together with chosen targets.
     doc_status=0
