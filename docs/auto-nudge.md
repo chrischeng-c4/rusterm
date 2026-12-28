@@ -72,8 +72,8 @@ Legacy v1 workspaces migrate to Default with profile overrides set to Inherit. R
 
 ## 4. Transcript Discovery & Performance (`src/claude_session.rs`)
 
-1. **Exact `session_id` lookup first**: Uses Rusterm's zero-subprocess `libproc` detection (`~/.claude/sessions/<pid>.json`) to resolve the tab's exact Claude Code `session_id`, then reads `~/.claude/projects/<encoded-cwd>/<session_id>.jsonl` directly. This avoids cross-tab misreads when multiple Claude Code tabs share the same repository folder.
-2. **Fallback**: If `session_id` is unavailable or the file does not exist yet, falls back to the newest `.jsonl` in `<encoded-cwd>/`, and finally to the trailing 40 terminal lines (`from_tail_lines`).
+1. **Exact `session_id` lookup**: Uses Rusterm's zero-subprocess `libproc` detection (`~/.claude/sessions/<pid>.json`) to resolve the tab's exact Claude Code `session_id`, then reads `~/.claude/projects/<encoded-cwd>/<session_id>.jsonl` directly.
+2. **Fallback**: If `session_id` is unavailable or that file gives no turn, the trailing terminal lines of the tab (`from_tail_lines`). The newest `.jsonl` of the folder is not taken: with two tabs in one folder it can be the message of the other one (#468).
 3. **Tail-seek JSONL reading**: `extract_latest_assistant_turn_from_file` seeks to the last `256 KiB` of the `.jsonl` file (expanding only if no assistant record is found) rather than loading multi-megabyte transcripts into memory on every turn.
 
 ## 5. Classification, Debounce & Anti-Loop Rules (`src/auto_nudge.rs`)
@@ -188,12 +188,16 @@ When two calls already run on the Mac, the rules decide at once, without a notic
 
 - What the model gets: the instruction, and the **last message of the agent, its
   last 2000 characters**, as a JSON string on standard input. A message that was
-  read from the screen, or from a transcript that is not known to be the one of
-  this tab (two tabs can share a folder), is never sent: the rules decide.
-- When the settings file of the login has an `apiKeyHelper`, or sets an
-  `ANTHROPIC_*` or `CLAUDE_CODE_USE_*` variable, no call is made: the call reads no
-  settings, so it would go around the gateway that the tab uses. The rules decide,
-  and the notice says that the call failed.
+  read from the screen is never sent: the rules decide.
+- **A call never goes around a gateway.** The call reads no settings, so none is made
+  when the settings of the profile (`settings.json` of its login, the managed
+  settings in `/Library/Application Support/ClaudeCode`, or `.claude/settings.json`
+  and `settings.local.json` of the folder of the tab) hold `apiKeyHelper`, or `env`
+  with a name that starts with `ANTHROPIC_` or `CLAUDE_CODE_USE_`, or `HTTP_PROXY`,
+  `HTTPS_PROXY` or `ALL_PROXY`, or when one of these files cannot be read or parsed.
+  Only the names are read. The rules decide, without a notice; the page of Auto-Ask
+  says "Your Claude settings use a gateway; the rules decide" for the profile in view
+  (not for the folder of a tab). Settings of a device management profile are not read.
 - The `claude` of the profile of the tab, found as Rusterm finds it for a tab, with
   the login of that profile. No key is needed and no shell is in between.
 - `-p --model claude-haiku-5-5 --effort low --tools "" --strict-mcp-config

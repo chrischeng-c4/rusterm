@@ -21,7 +21,7 @@ use crate::input_box::{self, Content};
 use crate::judge::{
     self, Judge, JudgeChoice, JudgeFailure, JudgeSettings, Notice, Verdict, WhenAlone,
 };
-use crate::judge_claude::HaikuJudge;
+use crate::judge_claude::{self, HaikuJudge};
 use crate::terminal::{BlockKind, State};
 use crate::Program;
 
@@ -610,9 +610,8 @@ impl AutoNudgeEngine {
     }
 
     /// Like [`Self::evaluate_due`], but a judge that is chosen is asked first.
-    /// `not_its_own` says that the text is not known to be from the transcript
-    /// of this tab (from the screen, or the newest one of the folder): such a
-    /// text is never sent out.
+    /// `not_to_send` says that the text is not from the transcript of this tab,
+    /// or that the call would go around a gateway: such a text is never sent out.
     #[allow(clippy::too_many_arguments)]
     pub fn due(
         &mut self,
@@ -622,9 +621,9 @@ impl AutoNudgeEngine {
         block_kind: Option<BlockKind>,
         user_input_seq: u64,
         turn: Option<&AssistantTurn>,
-        not_its_own: bool,
+        not_to_send: bool,
     ) -> Due {
-        if self.judge.judge == JudgeChoice::Rules || not_its_own {
+        if self.judge.judge == JudgeChoice::Rules || not_to_send {
             let line = self.evaluate_due(session_id, now, state, block_kind, user_input_seq, turn);
             return line.map_or(Due::Nothing, |(prompt, reason)| {
                 Due::Send(Line {
@@ -716,7 +715,8 @@ impl AutoNudgeEngine {
                 if decision.should_nudge {
                     judged.line = needed(decision.reason.to_owned());
                 }
-                if why != JudgeFailure::Busy && !self.failure_told {
+                let silent = matches!(why, JudgeFailure::Busy | JudgeFailure::Gateway);
+                if !silent && !self.failure_told {
                     self.failure_told = true;
                     judged.failed = Some(why);
                 }
@@ -1048,25 +1048,22 @@ fn attach(
                     Some(projects) => Some(projects.clone()),
                     None => info.binding.directory().map(|dir| dir.join("projects")),
                 };
-                // Only the transcript of this tab may be sent out, or be what
-                // the rules outside the model look at. Two tabs can share a
-                // folder, and then the newest file there can be the other one.
+                // Only the transcript of this tab counts, for the rules too:
+                // two tabs can share a folder, and then the newest file there
+                // can be the other one. Without it the screen of the tab is
+                // looked at, which is never sent out.
                 let own = projects
                     .as_ref()
                     .zip(claude_sid.as_deref())
                     .and_then(|(base, id)| {
                         claude_session::assistant_turn_of(base, &info.folder, id)
                     });
-                let not_its_own = own.is_none();
-                let turn = own
-                    .or_else(|| {
-                        claude_session::find_latest_assistant_turn_for_session(
-                            projects.as_ref()?,
-                            &info.folder,
-                            claude_sid.as_deref(),
-                        )
-                    })
-                    .or_else(|| claude_session::from_tail_lines(&transport.tail_lines(40)));
+                // A project can name a gateway of its own.
+                let in_project = ["settings.json", "settings.local.json"]
+                    .map(|file| info.folder.join(".claude").join(file));
+                let not_to_send = own.is_none() || judge_claude::goes_elsewhere(in_project);
+                let turn =
+                    own.or_else(|| claude_session::from_tail_lines(&transport.tail_lines(40)));
 
                 let debounce_ms = config.debounce.as_millis() as u64;
                 let due = locked(&worker_engine).due(
@@ -1076,7 +1073,7 @@ fn attach(
                     current_block_kind,
                     current_input_seq,
                     turn.as_ref(),
-                    not_its_own,
+                    not_to_send,
                 );
                 match due {
                     Due::Nothing => {}

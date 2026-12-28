@@ -86,6 +86,9 @@ fn open(state: Shared) -> Action {
             rusterm.hive = None;
             rusterm.app_settings_open = true;
             rusterm.judge_settings = true;
+            // Read here, not while the page is drawn.
+            let binding = rusterm.profile.binding();
+            rusterm.judge_gateway = crate::judge_claude::keeps_the_rules(&binding);
         });
     })
 }
@@ -235,6 +238,15 @@ pub(crate) fn dialog(app: &Rusterm, state: Shared, ui: &Ui) -> V {
             "Uses your Claude login · No key",
             JudgeChoice::Haiku,
             settings.judge,
+        ),
+        text(
+            if app.judge_gateway {
+                "Your Claude settings use a gateway; the rules decide"
+            } else {
+                ""
+            },
+            11.,
+            ON_SURFACE,
         ),
         text(
             "The rules look first: without a sign of a question nothing is sent. Otherwise only the last message of the agent goes to the judge. If it fails, takes longer than 5 seconds or is not sure, the rules decide.",

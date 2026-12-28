@@ -1277,6 +1277,8 @@ pub struct Rusterm {
     pub app_settings_open: bool,
     /// The settings dialog shows the page of Auto-Ask (#468).
     pub judge_settings: bool,
+    /// The settings of the login keep the judge out, as the page says.
+    pub(crate) judge_gateway: bool,
     /// The result is transient. Sample windows never launch a version probe.
     rush_version: build_info::Rush,
     rush_query: u64,
@@ -1422,6 +1424,7 @@ impl Rusterm {
             close_confirm: None,
             app_settings_open: false,
             judge_settings: false,
+            judge_gateway: false,
             rush_version: Default::default(),
             rush_query: 0,
             rush_results: None,

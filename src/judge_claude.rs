@@ -1,11 +1,15 @@
 //! The judge that asks Claude Haiku with the login of the tab (#468).
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
+
+use serde::de::IgnoredAny;
+use serde::Deserialize;
 
 use crate::hive::process;
 use crate::judge::{Judge, JudgeFailure, Verdict};
@@ -18,6 +22,7 @@ pub const LIMIT: Duration = Duration::from_secs(5);
 pub struct HaikuJudge {
     program: PathBuf,
     folder: PathBuf,
+    managed: PathBuf,
     limit: Duration,
 }
 
@@ -27,6 +32,7 @@ impl HaikuJudge {
         Self {
             program,
             folder,
+            managed: MANAGED.into(),
             limit: LIMIT,
         }
     }
@@ -43,7 +49,8 @@ impl HaikuJudge {
     }
 
     /// Takes the place of the folder of the managed settings.
-    pub fn with_managed(self, _folder: PathBuf) -> Self {
+    pub fn with_managed(mut self, folder: PathBuf) -> Self {
+        self.managed = folder;
         self
     }
 
@@ -136,8 +143,8 @@ impl HaikuJudge {
 
 impl Judge for HaikuJudge {
     fn judge(&self, message: &str, binding: &Binding) -> Result<Verdict, JudgeFailure> {
-        if routed_by_settings(binding) {
-            return Err(JudgeFailure::Failed);
+        if goes_elsewhere(settings_files(binding, &self.managed)) {
+            return Err(JudgeFailure::Gateway);
         }
         let cwd = self.folder.join("empty");
         std::fs::create_dir_all(&cwd).map_err(|_| JudgeFailure::Failed)?;
@@ -164,22 +171,61 @@ impl Judge for HaikuJudge {
     }
 }
 
-/// Whether the settings of the login say where Claude Code sends its requests,
-/// or how it signs them. The call reads no settings, so it would take another
-/// way than the tab: the message could leave a gateway of the user out.
-fn routed_by_settings(binding: &Binding) -> bool {
-    let Some(file) = binding.directory().map(|dir| dir.join("settings.json")) else {
-        return false;
-    };
-    let settings: serde_json::Value = std::fs::read(file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    settings.get("apiKeyHelper").is_some()
-        || settings["env"].as_object().is_some_and(|env| {
-            env.keys()
-                .any(|name| name.starts_with("ANTHROPIC_") || name.starts_with("CLAUDE_CODE_USE_"))
-        })
+/// Where an administrator puts settings for everybody on the Mac.
+const MANAGED: &str = "/Library/Application Support/ClaudeCode";
+
+/// The names in a settings file that matter here. Values are not read.
+#[derive(Deserialize)]
+struct Names {
+    #[serde(default, rename = "apiKeyHelper")]
+    helper: Option<IgnoredAny>,
+    #[serde(default)]
+    env: Option<BTreeMap<String, IgnoredAny>>,
+}
+
+/// Whether one of the settings `files` says where Claude Code sends its
+/// requests, or how it signs them, or cannot be read. A file that is not there
+/// says nothing.
+pub(crate) fn goes_elsewhere(files: impl IntoIterator<Item = PathBuf>) -> bool {
+    files.into_iter().any(|file| {
+        let bytes = match std::fs::read(file) {
+            Ok(bytes) => bytes,
+            Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+        };
+        let Ok(names) = serde_json::from_slice::<Names>(&bytes) else {
+            return true;
+        };
+        names.helper.is_some()
+            || names
+                .env
+                .unwrap_or_default()
+                .keys()
+                .any(|name| routes(name))
+    })
+}
+
+fn routes(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    name.starts_with("ANTHROPIC_")
+        || name.starts_with("CLAUDE_CODE_USE_")
+        || matches!(upper.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY")
+}
+
+/// The settings of the login of `binding` and the managed ones in `managed`.
+fn settings_files(binding: &Binding, managed: &Path) -> Vec<PathBuf> {
+    let own = binding.directory().map(|dir| dir.join("settings.json"));
+    let more = std::fs::read_dir(managed.join("managed-settings.d"));
+    let more = more.into_iter().flatten().flatten().map(|file| file.path());
+    own.into_iter()
+        .chain([managed.join("managed-settings.json")])
+        .chain(more.filter(|path| path.extension().is_some_and(|e| e == "json")))
+        .collect()
+}
+
+/// Whether no call is made for the login of `binding`, because it would take
+/// another way than Claude Code does in a tab.
+pub(crate) fn keeps_the_rules(binding: &Binding) -> bool {
+    goes_elsewhere(settings_files(binding, Path::new(MANAGED)))
 }
 
 fn verdict(output: &process::Output) -> Result<Verdict, JudgeFailure> {

@@ -96,7 +96,7 @@ fn start_turn(
     let req = SpawnSessionRequest::from_options("devops".into(), opts, false);
     let tab = daemon.state().spawn_session(req).unwrap();
     let id = tab.id;
-    owns(&go.with_file_name("projects"), tab.pid.unwrap(), session);
+    owns(go.parent().unwrap(), tab.pid.unwrap(), session);
     std::fs::write(go, "").unwrap();
     is_seen(states, id, State::Working);
     std::fs::write(go.with_extension("done"), "").unwrap();
