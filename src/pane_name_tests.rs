@@ -2,7 +2,10 @@ use serde_json::json;
 
 use super::{apply_saved, checked};
 use crate::claude_session::ClaudeSessionInfo;
+use crate::resume_guard::tests::{kept, listed, open, rusterm, Home};
+use crate::stop_check::Seen;
 use crate::{locate, Program, Rusterm, Session, Status, Workspace};
+use crate::{restore_closed_tab, take_closed_tab, ClosedTab};
 
 fn claude(id: &str, name: Option<&str>) -> ClaudeSessionInfo {
     ClaudeSessionInfo {
@@ -234,4 +237,97 @@ fn a_name_that_looks_like_another_is_refused() {
     assert!(checked("dev\u{200d}").is_err());
     // It holds the signs of one picture together.
     assert!(checked("\u{1f468}\u{200d}\u{1f469}").is_ok());
+}
+
+/// A tab that Rusterm named over a conversation that Claude Code calls `old`.
+fn named() -> Session {
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    seen(&mut shown, "one", Some("old"));
+    shown.name_pane(1, "mine").unwrap();
+    seen(&mut shown, "one", Some("old"));
+    shown.workspaces[0].sessions.remove(0)
+}
+
+fn assert_kept(tab: &Session) {
+    assert_eq!(tab.session_name.as_deref(), Some("mine"));
+    assert!(tab.named_here);
+    let claude = tab.claude_name.as_ref().expect("what was seen");
+    assert_eq!(claude.name.as_deref(), Some("old"));
+}
+
+#[test]
+fn a_name_stays_when_the_window_attaches_again() {
+    let _home = Home::new();
+    let tab_id = "00000000-0000-4000-8000-000000000001";
+    let saved = kept(&format!(
+        r#"{{"tab_id":"{tab_id}","folder":"/","session_name":"mine","named_here":true,
+            "claude_name":{{"conversation":"one","name":"old"}}}}"#
+    ));
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), None);
+    // With the id of its profile, which the terminal has to carry too.
+    let restored = Rusterm::restored(&saved, |path| path.display().to_string());
+    let saved = restored.saved();
+    let mut status = listed(Some(tab_id.to_owned()));
+    status.sessions[0].binding = restored.profile.binding();
+    let shown = Rusterm::reattach_from_daemon(&status, &sessions, Some(&saved));
+    // The terminal went to the tab, which is then made anew from it: else
+    // there would be a second tab for it.
+    assert_eq!(shown.workspaces[0].sessions.len(), 1);
+    assert_kept(&shown.workspaces[0].sessions[0]);
+}
+
+#[test]
+fn a_reopened_tab_keeps_where_its_name_came_from() {
+    let _home = Home::new();
+    let (_harness, state, sessions) = open(rusterm(vec![pane(2, "/x/b")]), None);
+    let mut closed = named();
+    closed.live = None;
+    closed.claude_session_id = None;
+    state.1.update(|shown| {
+        shown.push_closed_tab(ClosedTab {
+            workspace_name: "home".to_owned(),
+            workspace_folder: None,
+            tab_index: 0,
+            session: closed,
+            closed_at: std::time::Instant::now(),
+        });
+    });
+    let ui = Some(sessions);
+    let closed = take_closed_tab(state, &ui).unwrap();
+    let started = Session::new("/x/a", None, Program::Shell, Status::Idle);
+    restore_closed_tab(state, &ui, closed, Some(started), false);
+    state
+        .0
+        .with(|shown| assert_kept(&shown.workspaces[0].sessions[0]));
+}
+
+#[test]
+fn a_conversation_that_moved_does_not_take_the_name() {
+    let tab = |id: u64, name: Option<&str>, here: bool| {
+        let mut tab = pane(id, "/x/a");
+        tab.claude_session_id = Some("x".to_owned());
+        tab.session_name = name.map(str::to_owned);
+        tab.named_here = here;
+        tab
+    };
+    let made_up: ClaudeSessionInfo =
+        serde_json::from_value(json!({"id": "y", "name": "main-1a", "derived": true})).unwrap();
+    let mut shown = window(vec![
+        tab(1, None, false),
+        tab(2, Some("mine"), true),
+        tab(3, Some("by-rename"), false),
+        tab(4, None, false),
+    ]);
+    shown.claim_claude(1, "x", &|live| {
+        Seen::Runs((live > 2).then(|| made_up.clone()))
+    });
+    let names: Vec<_> = shown.workspaces[0]
+        .sessions
+        .iter()
+        .map(|tab| tab.session_name.as_deref())
+        .collect();
+    assert_eq!(
+        names,
+        [None, Some("mine"), Some("by-rename"), Some("main-1a")]
+    );
 }

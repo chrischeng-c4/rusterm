@@ -2,10 +2,16 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
 use rusterm::cli::{parse_command, Command};
+use rusterm::notify::{Notification, Notifier};
 use rusterm::Launch;
 use serde_json::{json, Value};
 use support::slow_app::{empty_home, wait, App};
+use support::slow_daemon::SlowDaemon;
 use surface_app::{EditKey, Event};
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
@@ -209,4 +215,115 @@ fn start_claude_refuses_a_bad_name_and_names_a_renamed_pane() {
     app.harness.draw();
     app.settle();
     assert_eq!(app.ask("tab.list")["tabs"][0]["session_name"], "other");
+}
+
+#[test]
+fn a_tab_with_codex_is_renamed_and_nothing_is_typed_into_it() {
+    empty_home();
+    let folder = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("codex-stand-in");
+    std::fs::create_dir_all(&folder).unwrap();
+    let codex = folder.join("codex");
+    let script = "#!/bin/sh\nstty -echo; echo ready; while read x; do echo \"read-$x\"; done\n";
+    std::fs::write(&codex, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let launch = move || {
+        Ok(Launch {
+            options: support::sh(&format!("exec '{}'", codex.display())),
+            fallback: false,
+        })
+    };
+    let mut app = App::launching("name-codex", Clipboard::memory(), None, launch, |_| {});
+    let renamed = app.call(
+        "tab.rename",
+        json!({"session_id": 0, "session_name": "reviewer"}),
+    );
+    assert_eq!(renamed["session_name"], "reviewer");
+    // The next line that the program reads is the first one that was sent.
+    app.call("tab.send", json!({"target": "reviewer", "text": "after"}));
+    wait(&mut app.harness, "the line", |h| {
+        support::slow_app::grid(h, 0).contains("read-after")
+    });
+    let grid = support::slow_app::grid(&app.harness, 0);
+    assert_eq!(grid.matches("read-").count(), 1, "{grid}");
+    assert!(!grid.contains("reviewer"), "{grid}");
+}
+
+#[test]
+fn a_notification_is_headed_with_the_name_and_says_which_workspace() {
+    struct Spy(Mutex<Vec<Notification>>);
+    impl Notifier for Spy {
+        fn send(&self, notification: &Notification) {
+            self.0.lock().unwrap().push(notification.clone());
+        }
+    }
+    empty_home();
+    let spy = Arc::new(Spy(Mutex::new(Vec::new())));
+    let folder = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let gate = folder.join(format!("notify-{}", std::process::id()));
+    let _ = std::fs::remove_file(&gate);
+    let report = "printf '\\033]7501;state=blocked:app=agy:kind=permission\\033\\\\'";
+    let script = format!(
+        "echo ready; while [ ! -e '{}' ]; do sleep 0.02; done; {report}; read x",
+        gate.display()
+    );
+    let next = AtomicUsize::new(0);
+    let daemon = SlowDaemon::start("name-notify");
+    let control = daemon.socket.with_extension("ctl");
+    let (path, ctl, sink) = (daemon.socket.clone(), control.clone(), Arc::clone(&spy));
+    let mut harness = Harness::open(1000., 600., move |wake| {
+        rusterm::live_app_with_daemon_and_control(
+            move || wake.wake(),
+            move || {
+                let first = next.fetch_add(1, Ordering::Relaxed) == 0;
+                Ok(Launch {
+                    options: support::sh(if first { &script } else { "echo ready; read x" }),
+                    fallback: false,
+                })
+            },
+            Clipboard::memory(),
+            None,
+            sink,
+            path,
+            Some(ctl),
+        )
+    });
+    let call = |harness: &mut Harness, method: &'static str, params: Value| {
+        let (send, answer) = mpsc::channel();
+        let control = control.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(rusterm::control::send_request(&control, method, params));
+        });
+        let deadline = Instant::now() + support::PATIENCE;
+        loop {
+            harness.take_wake(Duration::from_millis(5));
+            if let Ok(answer) = answer.try_recv() {
+                return answer.expect(method);
+            }
+            assert!(Instant::now() < deadline, "no answer");
+        }
+    };
+    wait(&mut harness, "the first tab", |h| {
+        support::slow_app::grid(h, 0).contains("ready")
+    });
+    let twin = json!({"session_id": 0, "session_name": "twin"});
+    call(&mut harness, "tab.rename", twin);
+    let other = json!({"session_name": "twin"});
+    call(&mut harness, "tab.open", other);
+    std::fs::write(&gate, "").unwrap();
+    wait(&mut harness, "the notification", |_| {
+        !spy.0.lock().unwrap().is_empty()
+    });
+    let note = spy.0.lock().unwrap()[0].clone();
+    assert!(note.title.starts_with("twin ("), "{}", note.title);
+    let workspace = call(&mut harness, "workspace.list", json!({}));
+    let workspace = workspace["workspaces"][0]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        note.body.starts_with(&format!("{workspace} · ")),
+        "{}",
+        note.body
+    );
 }
