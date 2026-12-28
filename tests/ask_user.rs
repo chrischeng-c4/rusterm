@@ -1086,6 +1086,8 @@ fn the_keyboard_stays_at_the_notice_of_the_last_question_until_it_is_closed() {
     types(&mut window, "1");
     let_pass(&mut window, Duration::from_millis(300));
     assert_eq!(window.screen(&caller), screen);
+    window.key(Key::Tab, Modifiers::default());
+    assert_eq!(window.focused().as_deref(), Some("ask-notice-copy"));
     window.press("ask-notice-dismiss");
     window.gone("ask-notice");
     window.harness.settle(Duration::from_millis(50), LIMIT);

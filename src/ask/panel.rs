@@ -824,11 +824,22 @@ fn left(copy: String, of: &Of) -> V {
             close.on_key(escape(of)),
         ],
     );
-    // Keys do nothing here but Esc and Tab.
+    // Keys do nothing here but Esc and Tab. It is no stop of Tab itself, so it
+    // says where Tab goes from it.
+    let keys = of.clone();
     let style = frame_style(8.).shrink(0.);
     let node = focusable(Role::Status, TITLE, style)
         .id(HOLD)
-        .tab_index(0)
+        .tab_index(-1)
         .shrink_to_fit_width();
-    View::new(node).children([line]).on_key(escape(of))
+    View::new(node)
+        .children([line])
+        .on_key(move |press| match press.key {
+            Key::Escape if unmodified(press) => Some(keys.to_terminal()),
+            Key::Tab if unmodified(press) => Some(keys.to_node("ask-notice-copy".to_owned())),
+            Key::Tab if press.modifiers.shift => {
+                Some(keys.to_node("ask-notice-dismiss".to_owned()))
+            }
+            _ => None,
+        })
 }
