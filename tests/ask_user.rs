@@ -1732,8 +1732,10 @@ fn rustermd_hears_which_tabs_have_a_panel() {
     hears(&mut window, &asking, &[caller.session]);
     asked.kill().expect("the caller ends");
     asked.wait().expect("the caller ends");
+    // The notice that stays is a panel too.
     window.shows("ask-notice");
-    hears(&mut window, &asking, &[caller.session]);
+    let_pass(&mut window, Duration::from_secs(1));
+    assert!(asking.try_iter().all(|heard| heard == [caller.session]));
     daemon.shutdown();
 }
 
@@ -1782,7 +1784,7 @@ fn the_notice_of_the_judge_and_the_panel_both_show_their_buttons() {
     let caller = window.caller();
     hears(&mut window, &asking, &[]);
     let notice = rusterm::judge::Notice::Decided {
-        question: "要順便修 README 的錯字嗎？".into(),
+        question: "README 裡還有幾個錯字，另外測試的說明和現在的指令對不上，要我順便一起改掉並更新範例嗎？".into(),
     };
     daemon
         .state()
@@ -1815,7 +1817,56 @@ fn the_notice_of_the_judge_and_the_panel_both_show_their_buttons() {
         }
         let apart = show.y + show.height <= panel.y || panel.y + panel.height <= show.y;
         assert!(apart, "at {width}x{height}: {show:?} and {panel:?}");
+        if let Some(folder) = std::env::var_os("RUSTERM_TEST_PICTURES") {
+            let file = PathBuf::from(folder).join(format!("judge-and-panel-{width}.bmp"));
+            picture(&mut window, (width, height), &file);
+        }
     }
     drop(asked);
     daemon.shutdown();
+}
+
+/// Draws the window on the GPU, with no window on the desktop, into a bitmap.
+fn picture(window: &mut Window, (width, height): (f32, f32), file: &std::path::Path) {
+    let mut renderer = gpu_renderer();
+    let list = window
+        .harness
+        .runtime_mut()
+        .render_extended(width, height, &mut renderer.text)
+        .expect("a frame");
+    let size = (width as u32 * 2, height as u32 * 2);
+    let shot = renderer
+        .capture_extended(&list, size.0, size.1, 2.)
+        .expect("a picture");
+    let mut bytes = b"BM".to_vec();
+    let length = 54 + shot.rgba.len() as u32;
+    for word in [length, 0, 54, 40, shot.width, shot.height] {
+        bytes.extend(word.to_le_bytes());
+    }
+    bytes.extend([1, 0, 32, 0]);
+    bytes.extend([0; 24]);
+    for row in shot.rgba.chunks(shot.width as usize * 4).rev() {
+        for pixel in row.chunks(4) {
+            bytes.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+    }
+    std::fs::write(file, bytes).expect("the picture is written");
+}
+
+fn gpu_renderer() -> surface_wgpu::Renderer {
+    let instance = wgpu::Instance::default();
+    let adapter =
+        pollster::block_on(surface_wgpu::Renderer::request(&instance, None)).expect("a GPU");
+    let mut renderer = pollster::block_on(surface_wgpu::Renderer::new(
+        &adapter,
+        wgpu::TextureFormat::Rgba8Unorm,
+    ))
+    .expect("a renderer");
+    for font in rusterm::fonts() {
+        renderer.text.add_shared_font(Arc::new(font));
+    }
+    for path in rusterm::system_fallback_font_paths() {
+        let _ = renderer.text.add_font_file(path);
+    }
+    renderer
 }

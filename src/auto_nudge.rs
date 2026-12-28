@@ -6,7 +6,7 @@
 //! schedules a debounced, anti-loop-protected nudge prompt.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -393,6 +393,7 @@ pub struct AutoNudgeEngine {
     prompt: String,
     classifier: Box<dyn QuestionClassifier>,
     sessions: HashMap<u64, SessionNudgeState>,
+    asking: HashSet<u64>,
     judge: JudgeSettings,
     asked: u64,
     /// The user has heard that the judge does not answer.
@@ -414,6 +415,7 @@ impl AutoNudgeEngine {
             prompt: DEFAULT_NUDGE_PROMPT.to_owned(),
             classifier,
             sessions: HashMap::new(),
+            asking: HashSet::new(),
             judge: JudgeSettings::default(),
             asked: 0,
             failure_told: false,
@@ -517,6 +519,7 @@ impl AutoNudgeEngine {
         }
 
         if effective
+            && !self.asking.contains(&session_id)
             && program == Program::Claude
             && prev == Some(State::Working)
             && block_kind.is_none()
@@ -614,8 +617,19 @@ impl AutoNudgeEngine {
         Some(turn)
     }
 
-    /// Not written yet.
-    pub fn set_asking(&mut self, _sessions: &[u64]) {}
+    /// The tabs that have a panel of a question in the window (#466). Auto-Ask
+    /// leaves them alone: the agent has asked already, and a line in the
+    /// terminal would answer beside the user. A question there is also the
+    /// user's turn, as one of `AskUserQuestion` is.
+    pub fn set_asking(&mut self, sessions: &[u64]) {
+        self.asking = sessions.iter().copied().collect();
+        for id in &self.asking {
+            if let Some(state) = self.sessions.get_mut(id) {
+                state.nudged_since_human_input = false;
+                state.drop_pending();
+            }
+        }
+    }
 
     pub fn set_judge(&mut self, settings: JudgeSettings) {
         if settings.judge != self.judge.judge {
@@ -1013,6 +1027,9 @@ fn attach(
         DaemonEvent::AutoNudgeConfigChanged { global, sessions } => {
             locked(&listener_engine).sync_enabled(global, &sessions);
             listener_wake.notify_all();
+        }
+        DaemonEvent::AskingChanged { sessions } => {
+            locked(&listener_engine).set_asking(&sessions);
         }
         DaemonEvent::JudgeChanged { settings } => {
             locked(&listener_engine).set_judge(settings);

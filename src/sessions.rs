@@ -216,6 +216,7 @@ struct DaemonRuntime {
     nudges: Newest<(bool, Vec<(SessionId, bool)>)>,
     /// Who judges before Auto-Ask. It goes with each of the `nudges`.
     judge: Arc<Mutex<crate::judge::JudgeSettings>>,
+    asking: Arc<Mutex<Vec<SessionId>>>,
     switches: Switches,
 }
 
@@ -607,6 +608,7 @@ impl Sessions {
             .ok()?;
             let (layout_client, nudge_client) = (Arc::clone(&client), Arc::clone(&client));
             let judge = Arc::new(Mutex::new(Default::default()));
+            let asking: Arc<Mutex<Vec<SessionId>>> = Arc::default();
             Some(DaemonRuntime {
                 switches: Switches::new(Arc::clone(&client), daemon_pid, answered.clone()),
                 client,
@@ -615,9 +617,11 @@ impl Sessions {
                 daemon_pid,
                 layouts: Layouts::new(layout_client, daemon_pid),
                 judge: Arc::clone(&judge),
+                asking: Arc::clone(&asking),
                 nudges: Newest::new(move |(global, sessions)| {
                     let global = Some(global);
                     let judge = *lock(&judge);
+                    let asking = lock(&asking).clone();
                     tell(
                         &nudge_client,
                         daemon_pid,
@@ -625,6 +629,7 @@ impl Sessions {
                             global,
                             sessions,
                             judge,
+                            asking,
                         },
                         TABS,
                     );
@@ -783,6 +788,14 @@ impl Sessions {
     pub fn set_judge(&self, settings: crate::judge::JudgeSettings) {
         if let Some(daemon) = &self.daemon {
             *lock(&daemon.judge) = settings;
+        }
+    }
+
+    /// The tabs with a panel of a question, sent with the next
+    /// [`Self::sync_auto_nudge`].
+    pub(crate) fn set_asking(&self, sessions: Vec<SessionId>) {
+        if let Some(daemon) = &self.daemon {
+            *lock(&daemon.asking) = sessions;
         }
     }
 

@@ -1,7 +1,7 @@
 //! What the judge of #468 shows: the page of Auto-Ask in the settings dialog
 //! and the notices in a tab. Artboard `Next-question-judge`.
 
-use surface::{Align, Color, Edges, Insets, Length, Node, Role, Style};
+use surface::{Align, Color, Edges, Insets, Length, Node, Role, Style, TextWrap};
 use surface_app::{CursorStyle, ModalDismissal, View};
 use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action};
@@ -11,9 +11,12 @@ use crate::auto_nudge::AutoNudgeNotice;
 use crate::judge::{JudgeChoice, JudgeFailure, Notice, WhenAlone};
 use crate::look::{
     DIALOG, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE, PRIMARY, SECONDARY_CONTAINER, SURFACE_HIGH,
-    SURFACE_LOWEST,
+    SURFACE_LOWEST, UI_FONT_FAMILY,
 };
-use crate::view::{group, icon_button, inline, medium, pad, spacer, text, V};
+use crate::view::{
+    control, group, icon_button, icon_button_colored, inline, medium, pad, spacer, symbol, text,
+    type_style, V,
+};
 use crate::{Rusterm, Shared, Ui};
 
 /// How much of the question is looked for in the terminal. A longer part can
@@ -61,6 +64,68 @@ pub(crate) fn notice(notice: &AutoNudgeNotice, state: Shared, ui: &Ui) -> Strip 
             )
         }
     }
+}
+
+/// A notice with a button, in the look of the banner of Surface. Its message
+/// breaks into lines: a banner keeps it in one, which pushes the buttons out
+/// of the window when the question is long.
+pub(crate) fn wrapped((message, severity, artwork, button): Strip, dismiss: Action) -> V {
+    let colors = crate::dialog::theme().colors;
+    let (fill, border, ink, pressed) = match severity {
+        BannerSeverity::Warning => (
+            colors.tertiary_container,
+            colors.tertiary,
+            colors.on_tertiary_container,
+            colors.on_tertiary_container,
+        ),
+        _ => (
+            colors.secondary_container,
+            colors.outline_variant,
+            colors.on_secondary_container,
+            colors.primary,
+        ),
+    };
+    let words = type_style(14., ink, UI_FONT_FAMILY)
+        .width(Length::Px(0.))
+        .grow(1.);
+    let message = View::new(
+        Node::new(Role::Status, &message)
+            .id("auto-nudge-message")
+            .text(&message)
+            .text_wrap(TextWrap::words().max_lines(4))
+            .styled(words),
+    );
+    let mut parts = vec![symbol("auto-nudge-icon", artwork, ink), pad(12.), message];
+    if let Some((id, label, press)) = button {
+        let style = Style::row()
+            .height(Length::Px(32.))
+            .radius(16.)
+            .align(Align::Center)
+            .state_layer(pressed);
+        let words = [pad(12.), medium(label, 13., pressed), pad(12.)];
+        parts.extend([pad(8.), control(id, label, style, words).on_press(press)]);
+    }
+    let close = icon_button_colored(
+        "auto-nudge-dismiss",
+        "Dismiss auto-nudge notice",
+        32.,
+        MaterialSymbol::Close,
+        ink,
+    );
+    parts.extend([pad(4.), close.on_press(dismiss)]);
+    let style = Style::row()
+        .grow(1.)
+        .align(Align::Center)
+        .radius(12.)
+        .padding_edges(Edges::new(16., 6., 8., 6.))
+        .background(fill)
+        .border(1., border);
+    View::new(
+        Node::new(Role::Group, "Auto-Ask")
+            .id("auto-nudge")
+            .styled(style),
+    )
+    .children(parts)
 }
 
 /// Finds the question in the terminal of the tab, with the search bar.

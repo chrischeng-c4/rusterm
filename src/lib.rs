@@ -3902,10 +3902,14 @@ fn window(
             let nudge_sessions = Rc::clone(&sessions);
             let last_flags = RefCell::new(None);
             effect(move || {
-                let next = state.with(|h| (h.features.judge, h.auto_nudge_sync_payload()));
+                let next = state.with(|h| {
+                    let switches = (h.features.judge, h.auto_nudge_sync_payload());
+                    (switches, h.asks.panels())
+                });
                 if last_flags.borrow().as_ref() != Some(&next) {
                     last_flags.replace(Some(next.clone()));
-                    let (judge, (global, sessions)) = next;
+                    let ((judge, (global, sessions)), asking) = next;
+                    nudge_sessions.set_asking(asking);
                     nudge_sessions.set_judge(judge);
                     nudge_sessions.sync_auto_nudge(global, sessions);
                 }

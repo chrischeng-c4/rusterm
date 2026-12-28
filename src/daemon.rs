@@ -375,6 +375,9 @@ pub(crate) enum DaemonRequest {
         /// A window of an earlier version sends none: the rules decide.
         #[serde(default)]
         judge: crate::judge::JudgeSettings,
+        /// The tabs with a panel of a question; see [`DaemonState::set_asking`].
+        #[serde(default)]
+        asking: Vec<SessionId>,
     },
     Subscribe,
     Shutdown,
@@ -2003,7 +2006,9 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
             global,
             sessions,
             judge,
+            asking,
         } => {
+            state.set_asking(asking);
             state.set_judge(judge);
             state.set_auto_nudge(global, sessions);
             DaemonResponse::Ok
@@ -2348,6 +2353,7 @@ mod tests {
                 &state,
                 DaemonRequest::SetAutoNudge {
                     judge: Default::default(),
+                    asking: Vec::new(),
                     global: Some(true),
                     sessions: vec![(1, false)],
                 }

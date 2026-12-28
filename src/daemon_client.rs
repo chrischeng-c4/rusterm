@@ -1264,6 +1264,7 @@ impl DaemonClient {
             global,
             sessions,
             judge,
+            asking: Vec::new(),
         })?)
     }
 

@@ -1251,19 +1251,14 @@ pub(crate) fn banner_inset(banner: V) -> [V; 2] {
 /// and dismiss `×` (`#auto-nudge-dismiss`) inside `#auto-nudge-strip`.
 fn auto_nudge_strip(session: &Session, state: Shared, ui: &Ui) -> Option<[V; 2]> {
     let notice = session.auto_nudge_notice.as_ref()?;
-    let (message, severity, symbol, button) = crate::judge_view::notice(notice, state, ui);
-    let mut banner = BannerView::new("auto-nudge", &message)
-        .severity(severity)
-        .symbol(symbol);
-    if let Some((id, label, press)) = button {
-        banner = banner.action(id, label, press);
-    }
-    let banner = banner
-        .dismiss_label("Dismiss auto-nudge notice")
-        .on_dismiss(dismiss_auto_nudge_notice(state))
-        .build(dialog_theme());
+    let shown = crate::judge_view::notice(notice, state, ui);
+    let name = shown.0.clone();
+    let banner = match shown.3 {
+        Some(_) => crate::judge_view::wrapped(shown, dismiss_auto_nudge_notice(state)),
+        None => plain_notice(shown, state),
+    };
     let strip = View::new(
-        Node::new(Role::Group, &message)
+        Node::new(Role::Group, &name)
             .id("auto-nudge-strip")
             .styled(Style::column().grow(1.))
             .shrink_to_fit_width(),
@@ -1271,6 +1266,16 @@ fn auto_nudge_strip(session: &Session, state: Shared, ui: &Ui) -> Option<[V; 2]>
     .children([banner]);
     Some([inset(Style::row(), strip), gap(8.)])
 }
+
+fn plain_notice((message, severity, symbol, _): crate::judge_view::Strip, state: Shared) -> V {
+    BannerView::new("auto-nudge", &message)
+        .severity(severity)
+        .symbol(symbol)
+        .dismiss_label("Dismiss auto-nudge notice")
+        .on_dismiss(dismiss_auto_nudge_notice(state))
+        .build(dialog_theme())
+}
+
 /// The look of the terminal pane where there is no terminal.
 fn pane_style() -> Style {
     Style::column()

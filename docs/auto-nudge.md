@@ -194,6 +194,19 @@ ended with its whole process group. The same when the tab is closed or `rustermd
 ends. A `rustermd` that is killed hard cannot do that: the call it leaves running
 ends by itself. The same message is never judged twice.
 
+### Beside a question of `ask_user`
+
+While the window shows a panel below a tab (a question of
+[ask-user.md](ask-user.md), or the notice that one went without an answer),
+Auto-Ask leaves the tab alone, with Rules only too: no line is typed, no call
+starts, and a running call is ended. Claude Code lets a long call of a tool go to
+the background and can then end its turn while its question still waits. The
+window tells `rustermd` which tabs have a panel, together with the Auto-Ask
+switches. A question there also counts as the user's turn: after it, the one line
+between two inputs of the user starts again. A window that closes with a panel
+open leaves the tab alone until a window is back; an older window or `rustermd`
+does not tell or read the panels.
+
 ### When the judge does not answer
 
 After **5 seconds**, on an error, on an answer outside the three words or when the
