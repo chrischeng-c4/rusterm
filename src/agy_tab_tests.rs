@@ -31,6 +31,7 @@ fn report(app: &str) -> ProgramStatus {
         message: None,
         progress: None,
         subtasks: 0,
+        job: None,
     }
 }
 
