@@ -1669,6 +1669,37 @@ fn codex_refuses_effort_before_making_anything() {
     world.nothing_made();
 }
 
+/// (B5) `codex --effort` is refused before invoking `git` or any app RPC.
+#[test]
+fn codex_refuses_effort_before_calling_git_or_rpc() {
+    let world = World::new();
+    let fake_bin = world.dir.join("fake-git-bin");
+    let marker = world.dir.join("git-called");
+    script(
+        &fake_bin.join("git"),
+        &format!("printf called > '{}'\nexit 99", marker.display()),
+    );
+    let out = program(
+        &world,
+        &["wt", "new", "fix", "--agent", "codex", "--effort", "medium"],
+    )
+    .env("PATH", &fake_bin)
+    .output()
+    .expect("runs");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("codex") && stderr.contains("effort"),
+        "{stderr}"
+    );
+    assert!(
+        !marker.exists(),
+        "git must not be invoked before refusing --effort for codex"
+    );
+    assert!(world.app.methods().is_empty(), "{:?}", world.app.methods());
+    world.nothing_made();
+}
+
 #[test]
 fn a_codex_tab_is_named_as_a_claude_tab_is() {
     let world = World::new();
