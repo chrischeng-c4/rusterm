@@ -363,6 +363,17 @@ fn clean_sender_label_keeps_one_line_and_rejects_empty() {
     );
     assert_eq!(super::clean_sender_label("\n\r\t\x1b"), None);
     assert_eq!(super::clean_sender_label("   "), None);
+
+    // Explicit from_label longer than 128 bytes (including Traditional Chinese
+    // crossing the 128-byte boundary) must not be truncated.
+    let pad = "a".repeat(126);
+    let raw = format!("  {pad}繁體中文\n長標籤\u{202e}-tail  ");
+    let expected = format!("{pad}繁體中文長標籤-tail");
+    assert!(expected.len() > crate::start_claude::NAME_LIMIT);
+    assert_eq!(
+        super::clean_sender_label(&raw).as_deref(),
+        Some(expected.as_str())
+    );
 }
 
 #[test]
