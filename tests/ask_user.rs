@@ -2299,3 +2299,51 @@ fn a_program_whose_script_is_gone_takes_its_question_with_it() {
         window.press("ask-notice-dismiss");
     }
 }
+
+/// A script that is killed right after it started the program leaves it with no
+/// parent before the program has looked (second review of #486).
+#[test]
+fn a_program_that_starts_without_a_parent_asks_nothing() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let folder = PathBuf::from(format!("/tmp/rt-ask-orphan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let (input, out, id_file) = (folder.join("in"), folder.join("out"), folder.join("id"));
+    std::fs::write(&input, hook_input("AskUserQuestion", tea()).to_string()).unwrap();
+    let mut command = Command::new("/bin/sh");
+    command.alone();
+    caller.environment(&mut command);
+    // The first shell ends at once. The second one becomes the program later.
+    let later = format!(
+        "sleep 1; echo $$ > '{}'; exec '{BIN}' ask-hook claude < '{}' > '{}'",
+        id_file.display(),
+        input.display(),
+        out.display()
+    );
+    command.args(["-c", "/bin/sh -c \"$1\" >/dev/null 2>&1 &", "sh", &later]);
+    assert!(command.status().expect("the first shell").success());
+    let deadline = Instant::now() + LIMIT;
+    let id = loop {
+        let written = std::fs::read_to_string(&id_file).unwrap_or_default();
+        if let Ok(id) = written.trim().parse::<libc::pid_t>() {
+            break id;
+        }
+        assert!(Instant::now() < deadline, "the program did not start");
+        window.harness.take_wake(Duration::from_millis(20));
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // SAFETY: signal 0 only asks whether the process is there.
+    while unsafe { libc::kill(id, 0) } == 0 {
+        window.harness.take_wake(Duration::from_millis(10));
+        window.harness.draw();
+        let asks = window.has("ask-panel");
+        if asks || Instant::now() > deadline {
+            // SAFETY: the program that this test started.
+            unsafe { libc::kill(id, libc::SIGKILL) };
+            panic!("the program asks or does not end; panel: {asks}");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&out).expect("its output"), "");
+    let _ = std::fs::remove_dir_all(&folder);
+}
