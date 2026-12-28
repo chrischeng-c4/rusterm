@@ -149,7 +149,12 @@ pub mod terminal;
 mod threads;
 pub mod transport;
 mod tty;
+mod turn_count;
 mod typed_ahead;
+pub mod update;
+mod update_cli;
+#[cfg(test)]
+mod update_tests;
 mod view;
 mod waiting_ids;
 mod wake;
@@ -3594,6 +3599,7 @@ fn window(
         let (state, set_state) = signal(rusterm);
         let resume_sessions = Rc::clone(&sessions);
         cx.receive(watched, move |found| {
+            slow_record::came("resume");
             while_starting((state, set_state), &resume_sessions, |h| {
                 h.resume_confirmed(found, &resume_sessions);
             });
@@ -3651,15 +3657,21 @@ fn window(
                 set_state.update(|h| h.arrived = Some(report));
             }
         });
-        cx.receive(noticed, move |told| set_state.update(|h| h.told(told)));
+        cx.receive(noticed, move |told| {
+            slow_record::came("notice");
+            set_state.update(|h| h.told(told))
+        });
         cx.receive(signed_in, move |(profile, ok): (String, bool)| {
+            slow_record::came("sign in");
             set_state.update(|h| h.signed_in_answer(profile, ok));
         });
         let restart_sessions = Rc::clone(&sessions);
         cx.receive(restart_rx, move |done| {
+            slow_record::came("update");
             restart_window::finish(done, (state, set_state), &restart_sessions)
         });
         cx.receive(update_rx, move |offer: Option<(String, bool)>| {
+            slow_record::came("update");
             set_state.update(|h| {
                 h.update_needs_stop = offer.as_ref().is_some_and(|o| o.1);
                 h.update_build = offer.map(|o| o.0);
@@ -3681,11 +3693,13 @@ fn window(
             }
         });
         cx.receive(history_rx, move |(n, value)| {
+            slow_record::came("telemetry history");
             if state.with(|h| h.telemetry_open && h.history_minutes == n && h.history != value) {
                 set_state.update(|h| h.history = value);
             }
         });
         cx.receive(versions, move |(query, version)| {
+            slow_record::came("rush version");
             // Closing and reopening settings can leave an earlier probe in flight.
             if state.with(|h| h.app_settings_open && h.rush_query == query) {
                 set_state.update(|h| h.rush_version = version);
@@ -3923,10 +3937,12 @@ fn window(
         stop_check::hear_stops(stopped_tx);
         let quitting = Rc::clone(&sessions);
         cx.receive(stopped_rx, move |result| {
+            slow_record::came("stop check");
             stop_check::stopped((state, set_state), &quitting, result);
         });
         let checking = Rc::clone(&sessions);
         cx.receive(checked_rx, move |(seq, outcome)| {
+            slow_record::came("stop check");
             stop_check::checked((state, set_state), &checking, seq, outcome);
         });
         let asked = Rc::clone(&sessions);
@@ -3944,6 +3960,7 @@ fn window(
             });
         });
         cx.receive(profile_rx, move |reply| {
+            slow_record::came("profile");
             set_state.update(|h| profile_view::receive(h, reply))
         });
         cx.receive(hive_rx, move |reply| {
@@ -4065,6 +4082,7 @@ fn view_of(
         restart_window::hear_flushes(flushed);
         let writing = Rc::clone(sessions);
         cx.receive(answers, move |answer| {
+            slow_record::came("stop check");
             stop_check::flushed((state, set_state), &writing, answer);
         });
     }

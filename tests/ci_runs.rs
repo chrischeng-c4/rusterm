@@ -587,6 +587,7 @@ const READS_NO_DOCUMENT: &[(&str, &str)] = &[
     ("src/lib.rs", "(\"/repos/main/docs\", \"docs\"),"),
     ("src/links.rs", "https://example.com/docs/"),
     ("src/sample.rs", "~/dev/design-system/docs"),
+    ("src/update_cli.rs", "the steps in docs/rush-upgrade.md."),
     ("tests/control.rs", "main.join(\"docs\")"),
     ("tests/control.rs", "(&inside, \"docs\", \"alongside\")"),
     ("tests/workspace.rs", "create_dir(picked.join(\"docs\"))"),
