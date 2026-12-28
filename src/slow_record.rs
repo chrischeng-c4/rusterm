@@ -436,7 +436,9 @@ impl Writer {
         let Some(after) = key_look::sample(look.program) else {
             return;
         };
-        let verdict = key_look::verdict(&look.sample, &after, looked);
+        let Some(verdict) = key_look::verdict(&look.sample, &after, looked) else {
+            return;
+        };
         line.was = Some(verdict.was);
         line.times.extend([
             ("looked", looked),

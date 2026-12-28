@@ -59,11 +59,12 @@ tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
 
 What can be done: with `waited`, fewer builds at the same time, or `nice` for the builds. With `not read`, `ran` or `idle`, the time is the program's own, and a report belongs to its maker with these numbers.
 
-A line has no `was` when the program printed within 100 ms, when `rustermd` had not written the key by then, or when macOS does not say (a program of another user, as with `sudo`).
+A line has no `was` when the program printed within 100 ms, when `rustermd` had not written the key by then, when the line was due less than 50 ms after the first look (a key that is hardly late), or when macOS does not say: the job has a program of another user, as with `sudo`.
 
 The limits:
 
 - The first 100 ms are not looked at.
+- The second look is when the line is written, so it includes the `reader` and `window` time of the line. When those are large, `was` speaks of a time in which the program had printed.
 - What a program used that began and ended between the two looks, or ended before the second, is not known.
 - `not read` also counts input that was typed after the key. A program that had read the key and was too busy to read the next one shows the same. In the mode in which a terminal hands over whole lines, a line without Enter does not count as waiting.
 

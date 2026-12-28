@@ -170,7 +170,7 @@ fn late_by(tag: &str, script: &str) -> Value {
 
 #[test]
 fn a_key_that_the_program_has_not_read_is_named() {
-    let script = "stty raw -echo; echo ready; sleep 3; head -c1 >/dev/null; echo late; sleep 30";
+    let script = "stty raw -echo; echo ready; sleep 1.5; head -c1 >/dev/null; echo late; sleep 30";
     let line = late_by("unread", script);
     assert_eq!(line["was"], "not read", "{line}");
 }

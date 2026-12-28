@@ -2,9 +2,13 @@
 //! See `docs/slow-record.md`.
 
 use std::fs::OpenOptions;
+use std::io;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::time::Duration;
+
+/// Two looks that are closer say nothing of the time before them.
+const LEAST: Duration = Duration::from_millis(50);
 
 /// A program and what it used so far.
 #[derive(Clone, Copy)]
@@ -31,7 +35,7 @@ pub(crate) struct Verdict {
 
 /// The program of a tab and the job in the front of its terminal, with what
 /// waits there to be read. `None` when macOS does not say, as of a program of
-/// another user. Asks the system some times, and changes nothing.
+/// another user, also one in the job, as with `sudo`. Asks the system some times, and changes nothing.
 pub(crate) fn sample(program: u32) -> Option<Sample> {
     let program = i32::try_from(program).ok().filter(|&pid| pid > 1)?;
     let info = bsd_info(program)?;
@@ -56,10 +60,16 @@ pub(crate) fn sample(program: u32) -> Option<Sample> {
     let job = front[..count].iter().copied();
     let job = job.filter(|&pid| pid > 0 && pid != program);
     let timebase = timebase();
-    let members: Vec<_> = std::iter::once(program)
-        .chain(job)
-        .filter_map(|pid| used(pid, timebase))
-        .collect();
+    let mut members = Vec::new();
+    for pid in std::iter::once(program).chain(job) {
+        match used(pid, timebase) {
+            Ok(found) => members.push(found),
+            // It ended since it was listed.
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+            // Without it the others would look as if they were all.
+            Err(_) => return None,
+        }
+    }
     (!members.is_empty()).then_some(Sample { members, unread })
 }
 
@@ -124,18 +134,21 @@ fn timebase() -> (u64, u64) {
     }
 }
 
-fn used(pid: libc::pid_t, (numer, denom): (u64, u64)) -> Option<Used> {
+fn used(pid: libc::pid_t, (numer, denom): (u64, u64)) -> io::Result<Used> {
     // SAFETY: the structure is plain data, and the flavor names it.
     let info = unsafe {
         let mut info: libc::rusage_info_v4 = std::mem::zeroed();
         let at = std::ptr::from_mut(&mut info).cast();
-        (libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, at) == 0).then_some(info)?
+        if libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, at) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        info
     };
     let time = |units: u64| {
         let ns = u128::from(units) * u128::from(numer) / u128::from(denom);
         Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
     };
-    Some(Used {
+    Ok(Used {
         pid,
         ran: time(info.ri_user_time.saturating_add(info.ri_system_time)),
         ready: time(info.ri_runnable_time),
@@ -144,7 +157,10 @@ fn used(pid: libc::pid_t, (numer, denom): (u64, u64)) -> Option<Used> {
 
 /// What the job did in the `looked` time between two samples. Whether input
 /// waited is what the first one says.
-pub(crate) fn verdict(before: &Sample, after: &Sample, looked: Duration) -> Verdict {
+pub(crate) fn verdict(before: &Sample, after: &Sample, looked: Duration) -> Option<Verdict> {
+    if looked < LEAST {
+        return None;
+    }
     let mut ran = Duration::ZERO;
     let mut ready = Duration::ZERO;
     for now in &after.members {
@@ -164,5 +180,5 @@ pub(crate) fn verdict(before: &Sample, after: &Sample, looked: Duration) -> Verd
     } else {
         "ran"
     };
-    Verdict { was, ran, waited }
+    Some(Verdict { was, ran, waited })
 }
