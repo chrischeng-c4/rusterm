@@ -840,13 +840,13 @@ pub fn exec(dir: &Path) -> i32 {
                 let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
                 args.splice(at..at, more);
             }
-            // `agy` gets the text by its hook, which rush brings in for one that it runs.
-            Agent::Agy => {
+            // `agy` and `codex` get the text by their start hook, omitting any
+            // isolation flag already present before `--` via `once_flags`.
+            Agent::Agy | Agent::Codex => {
                 let offered = std::env::var(crate::start_hook::ARGS).unwrap_or_default();
-                args.splice(0..0, crate::start_hook::args_for(&offered, AGY));
+                let added = crate::start_hook::launch_args_for(&offered, agent.name(), &args);
+                args.splice(0..0, added);
             }
-            // `codex` start hook comes in #444.
-            Agent::Codex => {}
         }
     }
     report(dir, &format!("pid {}", std::process::id()));

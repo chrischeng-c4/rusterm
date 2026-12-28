@@ -52,6 +52,57 @@ const AGY_VALUES: [&str; 13] = [
     "--settings",
 ];
 
+/// The options of `codex` 0.180.0 with which a line still starts a session in
+/// the tab (#441, #444).
+const CODEX_FLAGS: [&str; 9] = [
+    "--no-daemon",
+    "--oss",
+    "--strict-config",
+    "--approve-for-me",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--dangerously-bypass-hook-trust",
+    "--worktree",
+    "--search",
+    "--no-alt-screen",
+];
+const CODEX_VALUES: [&str; 16] = [
+    "-c",
+    "--config",
+    "--enable",
+    "--disable",
+    "-m",
+    "--model",
+    "--local-provider",
+    "-p",
+    "--profile",
+    "-s",
+    "--sandbox",
+    "-C",
+    "--cd",
+    "--add-dir",
+    "-a",
+    "--ask-for-approval",
+];
+
+/// Quotes `text` as a single POSIX `sh` word.
+fn shell_single_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// Builds the `-c` TOML assignment that wires the Codex `SessionStart` hook.
+fn codex_hook_config(script_path: &str) -> io::Result<String> {
+    if script_path.contains('\0') {
+        return Err(io::Error::other("the hook path contains a NUL byte"));
+    }
+    let command = format!("sh {} codex", shell_single_quote(script_path));
+    // Every JSON string produced by `serde_json::to_string` is a valid TOML
+    // 1.0 basic string, preserving quotes, backslashes, spaces and controls.
+    let toml_command = serde_json::to_string(&command).map_err(io::Error::other)?;
+    Ok(format!(
+        "hooks.SessionStart=[{{hooks=[{{type=\"command\",command={toml_command}}}]}}]"
+    ))
+}
+
 /// What the script prints for `agent`.
 pub(crate) fn output(agent: &str) -> String {
     match agent {
@@ -76,10 +127,12 @@ pub(crate) fn agent_args(data: &Path) -> io::Result<String> {
             .ok_or_else(|| io::Error::other("the data folder is not UTF-8"))
     };
     let folder = data.join(FOLDER);
-    let script = utf8(&folder.join("start"))?.replace('\'', r"'\''");
+    let script_path = utf8(&folder.join("start"))?;
+    let agy_command = format!("sh {} agy", shell_single_quote(&script_path));
     let hooks = json!({ (CLI): {"SessionStart": [
-        {"type": "command", "command": format!("sh '{script}' agy")},
+        {"type": "command", "command": agy_command},
     ]}});
+    let codex_hook = codex_hook_config(&script_path)?;
     // An agent may have added to it, and that must not keep a changed hook.
     claude_tab::write_folder(
         data,
@@ -93,12 +146,38 @@ pub(crate) fn agent_args(data: &Path) -> io::Result<String> {
         ],
     )?;
     let added = utf8(&folder.join("agy"))?;
-    Ok(json!({"agy": {
-        "args": ["--add-dir", added],
-        "flags": AGY_FLAGS,
-        "values": AGY_VALUES,
-        "task": false,
-    }})
+    Ok(json!({
+        "agy": {
+            "args": ["--no-server", "--add-dir", added],
+            "once_flags": ["--no-server"],
+            "flags": AGY_FLAGS,
+            "values": AGY_VALUES,
+            "task": false,
+        },
+        "codex": {
+            "args": ["--no-daemon"],
+            "once_flags": ["--no-daemon"],
+            "more": {
+                "args": ["-c", codex_hook],
+                "unless": ["hooks"],
+            },
+            "flags": CODEX_FLAGS,
+            "values": CODEX_VALUES,
+            "task": true,
+            "commands": {
+                "resume": {
+                    "flags": ["--last", "--all", "--include-non-interactive"],
+                    "values": [],
+                    "words": 2,
+                },
+                "fork": {
+                    "flags": ["--last", "--all"],
+                    "values": [],
+                    "words": 2,
+                },
+            },
+        },
+    })
     .to_string())
 }
 
@@ -158,14 +237,54 @@ pub(crate) fn turned_off(settings: &str) -> bool {
         || settings["env"].get(PLUGIN_DIRS).is_some()
 }
 
+fn string_list(value: &Value) -> Option<Vec<String>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|arg| arg.as_str().filter(|arg| !arg.contains('\0')))
+        .map(|arg| arg.map(str::to_owned))
+        .collect()
+}
+
 /// The arguments for `program` in the value of [`ARGS`].
+#[cfg(test)]
 pub(crate) fn args_for(value: &str, program: &str) -> Vec<String> {
     let all: Value = serde_json::from_str(value).unwrap_or_default();
-    let args = all[program]["args"].as_array().into_iter().flatten();
-    args.map(|arg| arg.as_str().filter(|arg| !arg.contains('\0')))
-        .map(|arg| arg.map(str::to_owned))
-        .collect::<Option<_>>()
-        .unwrap_or_default()
+    string_list(&all[program]["args"]).unwrap_or_default()
+}
+
+/// The arguments that `wt exec` prepends for `program`, omitting any flag in
+/// `once_flags` that already appears in `existing` before `--` (never treating
+/// a task after `--` as a flag), and including `more.args` when present.
+pub(crate) fn launch_args_for(value: &str, program: &str, existing: &[String]) -> Vec<String> {
+    let all: Value = serde_json::from_str(value).unwrap_or_default();
+    let entry = &all[program];
+    let Some(args) = string_list(&entry["args"]) else {
+        return Vec::new();
+    };
+    let once_flags = match entry.get("once_flags") {
+        Some(raw) => match string_list(raw) {
+            Some(list) => list,
+            None => return Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    let end = existing
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(existing.len());
+    let existing_flags = &existing[..end];
+    let mut out: Vec<String> = args
+        .into_iter()
+        .filter(|arg| !(once_flags.contains(arg) && existing_flags.contains(arg)))
+        .collect();
+    if let Some(more) = entry.get("more").and_then(|m| m.get("args")) {
+        let Some(more_args) = string_list(more) else {
+            return Vec::new();
+        };
+        out.extend(more_args);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -509,13 +628,8 @@ mod tests {
         assert_eq!(codex["args"], serde_json::json!(["--no-daemon"]));
         assert_eq!(codex["once_flags"], serde_json::json!(["--no-daemon"]));
         assert_eq!(codex["task"], true);
-        let listed = |key: &str, word: &str| {
-            codex[key]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|w| w == word)
-        };
+        let listed =
+            |key: &str, word: &str| codex[key].as_array().unwrap().iter().any(|w| w == word);
         assert!(listed("flags", "--no-daemon") && listed("flags", "--search"));
         assert!(listed("values", "-c") && listed("values", "--model"));
         for out in [
@@ -620,6 +734,57 @@ mod tests {
             crate::cli::AGENT_BRIEF
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn launch_args_for_deduplicates_once_flags_and_never_treats_task_as_flag() {
+        let data = data("launch-args");
+        let value = agent_args(&data).unwrap();
+        let folder = data.join("agent-start/agy").to_str().unwrap().to_owned();
+
+        // agy: already has `--no-server` -> omits duplicate, keeps `--add-dir`.
+        assert_eq!(
+            launch_args_for(
+                &value,
+                "agy",
+                &[
+                    "--no-server".into(),
+                    "--prompt-interactive=--no-server".into(),
+                ]
+            ),
+            ["--add-dir", folder.as_str()]
+        );
+        // agy: `--no-server` only inside prompt value -> keeps `--no-server`.
+        assert_eq!(
+            launch_args_for(&value, "agy", &["--prompt-interactive=--no-server".into()]),
+            ["--no-server", "--add-dir", folder.as_str()]
+        );
+
+        // codex: already has `--no-daemon` before `--` -> omits duplicate, keeps `-c` hook.
+        let codex_dedup = launch_args_for(
+            &value,
+            "codex",
+            &["--no-daemon".into(), "--".into(), "task".into()],
+        );
+        assert_eq!(codex_dedup.len(), 2);
+        assert_eq!(codex_dedup[0], "-c");
+        assert!(codex_dedup[1].starts_with("hooks.SessionStart="));
+
+        // codex: `--no-daemon` only AFTER `--` (as task) -> keeps `--no-daemon` + `-c` hook.
+        let codex_task = launch_args_for(&value, "codex", &["--".into(), "--no-daemon".into()]);
+        assert_eq!(codex_task.len(), 3);
+        assert_eq!(codex_task[0], "--no-daemon");
+        assert_eq!(codex_task[1], "-c");
+        assert!(codex_task[2].starts_with("hooks.SessionStart="));
+
+        // Malformed `once_flags` or `more.args` yields empty.
+        for bad in [
+            r#"{"codex":{"args":["--no-daemon"],"once_flags":[1]}}"#,
+            r#"{"codex":{"args":["--no-daemon"],"more":{"args":["-c","a\u0000b"]}}}"#,
+        ] {
+            assert_eq!(launch_args_for(bad, "codex", &[]), Vec::<String>::new());
+        }
+        fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
