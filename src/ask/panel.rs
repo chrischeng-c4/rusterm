@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use surface::{Align, Color, Length, Node, Role, Style, TextSpan};
+use surface::{Align, Color, Length, Node, Role, Style, TextSpan, TextWrap};
 use surface_app::{CursorStyle, Key, KeyPress, Modifiers, View};
 use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action};
@@ -122,7 +122,7 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
     let mut shown = Vec::new();
     // What became of an earlier question stays above the next one.
     if let Some(copy) = app.asks.notices.get(&id) {
-        shown.push(left(copy.clone(), &of));
+        shown.push(left(copy.join("\n\n"), &of));
     }
     match waiting {
         Some(one) => {
@@ -186,6 +186,19 @@ fn label(content: &str, size: f32, color: Color, weight: u16) -> V {
             .text_spans(vec![TextSpan::new(content)])
             .styled(style),
     )
+}
+
+/// One line that takes the room of its row, and is cut with "…".
+fn one_line(content: &str, size: f32, color: Color, weight: u16) -> Node {
+    let style = type_style(size, color, UI_FONT_FAMILY)
+        .font_weight(weight)
+        .height(Length::Px(size * 1.5))
+        .grow(1.)
+        .width(Length::Px(0.));
+    Node::new(Role::Text, content)
+        .text(content)
+        .text_wrap(TextWrap::words().max_lines(1))
+        .styled(style)
 }
 
 fn medium(content: &str, size: f32, color: Color) -> V {
@@ -318,7 +331,7 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
         group("", Style::default().grow(1.), []),
     ];
     if inline {
-        about.extend((0..count).map(|n| name_of(one, n, of)));
+        about.extend((0..count).map(|n| name_of(one, n, of, false)));
     }
     let about = group(
         "",
@@ -355,7 +368,7 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
         head,
     )];
     if count > 1 && !inline {
-        let names = (0..count).map(|n| name_of(one, n, of));
+        let names = (0..count).map(|n| name_of(one, n, of, true));
         let style = Style::row().height(Length::Px(32.)).gap(4.).shrink(0.);
         all.push(group("", style, names));
     }
@@ -373,8 +386,9 @@ fn plain_line(content: &str) -> V {
     label(content, 12., ON_SURFACE_VARIANT, 400)
 }
 
-/// The name of the question `n` at the top.
-fn name_of(one: &Waiting, n: usize, of: &Of) -> V {
+/// The name of the question `n` at the top. In a line of their own the names
+/// share it, and each is cut to what it gets.
+fn name_of(one: &Waiting, n: usize, of: &Of, shares: bool) -> V {
     let question = &one.questions[n];
     let chosen = one.draft.at == n;
     let done = one.is_answered(n) && !chosen;
@@ -392,6 +406,9 @@ fn name_of(one: &Waiting, n: usize, of: &Of) -> V {
     if chosen {
         style = style.background(SECONDARY_CONTAINER);
     }
+    if shares {
+        style = style.grow(1.).width(Length::Px(0.));
+    }
     let name = format!("Question {}: {}", n + 1, question.name);
     let node = focusable(Role::Tab, name, style)
         .id(format!("ask-tab-{n}"))
@@ -402,7 +419,17 @@ fn name_of(one: &Waiting, n: usize, of: &Of) -> V {
         false => medium(&(n + 1).to_string(), 12., color),
     };
     View::new(node)
-        .children([pad(6.), mark, medium(&question.name, 12., color), pad(6.)])
+        .children([
+            pad(6.),
+            mark,
+            match shares {
+                true => View::new(
+                    one_line(&question.name, 12., color, 500).id(format!("ask-tab-{n}-name")),
+                ),
+                false => medium(&question.name, 12., color),
+            },
+            pad(6.),
+        ])
         .cursor(CursorStyle::Pointer)
         .on_press(of.goes(Act::At(n)))
         .on_key(escape(of))
@@ -762,16 +789,26 @@ fn folded(one: &Waiting, of: &Of) -> V {
     frame(node, "ask-folded", 6., vec![line])
 }
 
+/// The answers that were sent, one line each.
 fn answered(said: &str) -> V {
-    let text = format!("Answered: {said}");
+    let text = format!("Answered: {}", said.replace('\n', "; "));
+    let lines = said.split('\n').enumerate().map(|(n, said)| {
+        let line = match n {
+            0 => format!("Answered: {said}"),
+            _ => said.to_owned(),
+        };
+        // A row, so that the line takes the width and not the height.
+        let line = View::new(one_line(&line, 13., ON_SURFACE, 400));
+        group("", Style::row(), [line])
+    });
     let line = row(
         12.,
         [
             symbol("ask-answered-symbol", MaterialSymbol::CheckCircle, DONE),
-            column(0., [plain(&text, 13., ON_SURFACE)]),
+            column(0., lines.collect::<Vec<_>>()),
         ],
     );
-    let node = Node::new(Role::Status, text.clone());
+    let node = Node::new(Role::Status, text);
     frame(node, "ask-answered", 10., vec![line])
 }
 

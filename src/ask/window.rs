@@ -29,8 +29,9 @@ const FRESH: Duration = Duration::from_millis(500);
 pub(crate) struct Asks {
     /// In the order of arrival.
     waiting: Vec<Waiting>,
-    /// What a tab says of a question whose caller left, with its text to copy.
-    pub notices: HashMap<SessionId, String>,
+    /// What a tab says of the questions whose callers left, with their texts
+    /// to copy.
+    pub notices: HashMap<SessionId, Vec<String>>,
     /// What a tab says of the answer that was just sent.
     pub answered: HashMap<SessionId, (u64, String)>,
     count: u64,
@@ -113,6 +114,15 @@ impl Waiting {
 }
 
 impl Asks {
+    /// Keeps the text of a question whose caller left, and of those before
+    /// it, as many as a tab can have waiting.
+    fn keep(&mut self, one: &Waiting) {
+        let texts = self.notices.entry(one.session).or_default();
+        texts.push(one.copy());
+        let over = texts.len().saturating_sub(OF_A_TAB);
+        texts.drain(..over);
+    }
+
     /// The question that the terminal `session` shows now.
     pub(crate) fn of(&self, session: SessionId) -> Option<&Waiting> {
         self.waiting.iter().find(|one| one.session == session)
@@ -300,7 +310,7 @@ pub(crate) fn left(shared: Shared, sessions: &Rc<Sessions>, params: &Value) {
             .of(h.asks.waiting[at].session)
             .is_some_and(|one| one.token == token);
         let one = h.asks.waiting.remove(at);
-        h.asks.notices.insert(one.session, one.copy());
+        h.asks.keep(&one);
         if shown {
             next = h.asks.freshen(one.session).map(|line| (one.session, line));
         }
@@ -430,7 +440,8 @@ fn finish(app: &mut Rusterm, id: SessionId) -> Option<u64> {
     let said: Vec<_> = (0..one.questions.len()).map(|at| one.said(at)).collect();
     app.asks.count += 1;
     let seq = app.asks.count;
-    app.asks.answered.insert(id, (seq, said.join("; ")));
+    // A text of an answer has no line break, so this parts them.
+    app.asks.answered.insert(id, (seq, said.join("\n")));
     Some(seq)
 }
 
