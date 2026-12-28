@@ -9,7 +9,7 @@ A **pane** is one terminal in a tab (the word of iTerm2 and tmux). Today a tab h
 | Way | Who gets it |
 |---|---|
 | `rusterm wt new <name> [--session-name <name>]` | every agent; without the option the name is `<workspace>:<name>`, with a number when an open tab has it |
-| `rusterm tab open --session-name <name>` | the new tab, also with `--reuse` |
+| `rusterm tab open --session-name <name>` | the new tab, also with `--reuse`. A window older than this ignores it and says nothing |
 | `rusterm tab rename <tab> <name>` (MCP `rusterm_rename_tab`) | a tab that is open |
 | `/rename` in Claude Code | the pane it runs in |
 | Another name typed in the Start Claude field of the Inspector | a pane that Rusterm named, when Start is pressed |
@@ -22,6 +22,7 @@ Rusterm does not compare times. It remembers, for each pane, the name that Claud
 
 - The same conversation shows **another** name: that is a `/rename`, and it is the latest change.
 - The same name again, or no name: nothing changed.
+- A name that nobody gave does not count. Claude Code writes `<folder>-xx` with `"nameSource": "derived"` when a conversation has no name; such a name only fills an empty one, and replaces no name set in Rusterm or by `/rename`. Without the field, or with a value that Rusterm does not know, the name counts as given, so that a `/rename` in such a Claude Code still reaches the pane.
 - **Another** conversation (a start, `/resume`, `/clear`): a pane that Rusterm named keeps its name. A pane that Rusterm never named takes the name of the conversation, as before.
 
 A pane that Rusterm named keeps the name when its agent ends, and after a new start of the window or of `rustermd`, a reopened tab and a resumed conversation. A name that came only from Claude Code goes with its conversation, as before.
@@ -33,13 +34,13 @@ Limits:
 
 ## What a name may be
 
-At most 128 bytes, no control characters, no line or direction marks, no space at the start or end. Refused too: a number or a tab id (a command would take it for that), and `@all`. A name may start with `-`; give it as `--session-name=-x`, or `rusterm tab rename <tab> -x`. A temporary TTY tab cannot be renamed. A name is only ever passed to another program as one argument or as JSON, never as part of a line that a shell reads.
+At most 128 bytes, no control characters, no line or direction marks, no character that cannot be seen (a zero width joiner between two pictures is allowed), no space at the start or end. Refused too: a number or a tab id (a command would take it for that), and `@all`. A name may start with `-`; give it as `--session-name=-x`, or `rusterm tab rename <tab> -x`. A temporary TTY tab cannot be renamed. The Start Claude field of the Inspector refuses such a name too. A name is only ever passed to another program as one argument or as JSON, never as part of a line that a shell reads.
 
 ## Finding a pane by its name
 
 `tab send`, `msg send` and the other commands that take a `<tab>` accept the whole name, also one with a `:` in it, and still accept `<workspace>:<folder>`. When two panes answer, the command stops, lists both with their `session_id` and types nothing. It never picks one.
 
-A name that reads as a flag goes after `--` in `msg send`, `tab send` and `tab status`: `rusterm msg send -- -x "text"`.
+A name that reads as a flag goes after `--`, in `msg send` and in every `tab` command that takes a `<tab>`: `rusterm msg send -- -x "text"`, `rusterm tab close -- -x`, `rusterm tab rename 3 -- -x`.
 
 ## Where the name is shown
 

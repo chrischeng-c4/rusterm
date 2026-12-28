@@ -298,8 +298,7 @@ impl Scanner {
             // Not held while the system is asked: the window reads it.
             let mut seen = lock().clone();
             let differs = seen.see(pid, &agy_scan::Mac, &data);
-            *lock() = seen;
-            if differs {
+            if lock().keep(seen) && differs {
                 changed.push(session);
             }
         }
@@ -1144,6 +1143,7 @@ mod tests {
             id: id.to_owned(),
             name: name.map(str::to_owned),
             resumed: None,
+            derived: false,
         }
     }
 

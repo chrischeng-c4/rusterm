@@ -50,6 +50,9 @@ pub(crate) fn reason(prompt: Prompt) -> Option<&'static str> {
     })
 }
 
+const BAD_NAME: &str = "a tab cannot have this name";
+const BAD_NAME_NOTE: &str = "A tab cannot have this name.";
+
 fn accessible(label: &str, off: Option<&str>) -> String {
     match off {
         None => label.to_owned(),
@@ -239,12 +242,19 @@ fn start(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> V {
     let name = edited.unwrap_or(&proposal.name);
     let auth = session.auth_source;
     let line = start_line(name).map(|line| auth.claude_line(&line));
+    // Claude would take a name that the pane cannot have.
+    let refused = edited
+        .filter(|name| !name.trim().is_empty())
+        .is_some_and(|name| crate::pane_name::checked(name).is_err());
     let off = match facts {
+        _ if refused => Some(BAD_NAME),
         Some(facts) => reason(facts.prompt),
         None => reason(Prompt::Unsure),
     };
 
-    let note = if edited.is_none() && proposal.name != proposal.base {
+    let note = if refused {
+        text(BAD_NAME_NOTE, 11., WAITING)
+    } else if edited.is_none() && proposal.name != proposal.base {
         number_note(&proposal.base, app, session)
     } else {
         text(

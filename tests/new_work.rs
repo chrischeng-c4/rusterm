@@ -111,6 +111,8 @@ struct AppState {
     run_line: bool,
     /// `tab.open` loses its connection before the answer.
     lost: bool,
+    /// The window does not know `session_name`.
+    older: bool,
     children: Vec<Arc<Mutex<Child>>>,
 }
 
@@ -195,8 +197,8 @@ impl App {
                                 thread::sleep(Duration::from_millis(10));
                             });
                         }
-                        json!({ "session_id": 7, "workspace": "ws",
-                                "session_name": params["session_name"] })
+                        let name = (!state.older).then(|| params["session_name"].clone());
+                        json!({ "session_id": 7, "workspace": "ws", "session_name": name })
                     }
                     "tab.status" => {
                         let now = if state.states.len() > 1 {
@@ -1331,6 +1333,13 @@ fn an_agy_tab_is_named_as_a_claude_tab_is() {
     named.session_name = Some("-x".into());
     assert_eq!(other.run(&named).expect("started").session_name, "-x");
     assert_eq!(other.app.opened().unwrap()["session_name"], "-x");
+}
+
+#[test]
+fn an_older_window_leaves_an_agy_tab_without_a_name() {
+    let world = World::new();
+    world.app.set(|s| s.older = true);
+    assert_eq!(world.run(&agy("fix")).expect("started").session_name, "");
 }
 
 #[test]

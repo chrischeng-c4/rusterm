@@ -481,6 +481,15 @@ pub(crate) fn open(
     shown: Rusterm,
     bin: Option<PathBuf>,
 ) -> (Harness, Shared, std::rc::Rc<Sessions>) {
+    open_with(shown, bin, |_, _| {})
+}
+
+/// The same, for a test that gives the window a channel of its own.
+pub(crate) fn open_with(
+    shown: Rusterm,
+    bin: Option<PathBuf>,
+    setup: impl FnOnce(&mut Setup, Shared) + 'static,
+) -> (Harness, Shared, std::rc::Rc<Sessions>) {
     let kept: Kept = Default::default();
     let out = std::rc::Rc::clone(&kept);
     let harness = Harness::open(1280., 800., move |wake| {
@@ -517,6 +526,7 @@ pub(crate) fn open(
                 ));
                 let state = signal(shown);
                 *out.borrow_mut() = Some((state, std::rc::Rc::clone(&sessions)));
+                setup(cx, state);
                 view_of(cx, state, Some(sessions), None)
             },
         )
@@ -898,6 +908,7 @@ pub(crate) fn info(id: &str, resumed: Option<&str>) -> Option<ClaudeSessionInfo>
         id: id.to_owned(),
         name: None,
         resumed: resumed.map(str::to_owned),
+        derived: false,
     })
 }
 
@@ -1440,6 +1451,7 @@ fn a_conversation_that_runs_in_its_own_tab_by_now_stays_in_it() {
             id: x(),
             name: None,
             resumed: None,
+            derived: false,
         });
         shown.resume_confirmed(vec![(wait, found)], &sessions);
         assert_eq!(ids(first(&shown)), both(Some("x"), None), "{n}");

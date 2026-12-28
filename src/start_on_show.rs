@@ -112,6 +112,10 @@ pub(crate) struct Starts {
 impl Session {
     /// Whether the tab has a conversation, or waits for one.
     pub(crate) fn has_conversation(&self) -> bool {
+        self.waiting_agy().is_some() || self.has_claude_conversation()
+    }
+
+    pub(crate) fn has_claude_conversation(&self) -> bool {
         [&self.claude_session_id, &self.waiting_claude_session_id]
             .into_iter()
             .flatten()
@@ -315,10 +319,20 @@ impl Rusterm {
         let places = Places::current();
         let mut notes = Vec::new();
         let mut later = Vec::new();
+        let mut agys = Vec::new();
+        let mut guards = std::collections::HashMap::new();
         for desk in &self.profiles {
             let binding = desk.profile.binding();
             let mut guard = None;
             for tab in desk.workspaces.iter().flat_map(|w| &w.sessions) {
+                let agy = tab.waiting_agy().filter(|_| !tab.asked_agy());
+                if let Some(id) = agy.filter(|_| tab.live.is_some() && !tab.runs_its_own()) {
+                    let looked = (&places, &binding);
+                    if crate::resume_once::agy_first(tab, looked, self.holders_gone, &mut guards) {
+                        agys.push((tab.tab_id.clone(), id.to_owned()));
+                        continue;
+                    }
+                }
                 let waits = tab.waiting_claude_session_id.as_ref();
                 let Some(id) = waits
                     .filter(|id| tab.live.is_some() && Some(*id) != tab.claude_session_id.as_ref())
@@ -350,6 +364,9 @@ impl Rusterm {
         }
         for (tab, id) in later {
             self.check_first(&tab, &id, sessions);
+        }
+        for (tab, id) in agys {
+            self.check_agy_first(&tab, &id);
         }
     }
 
@@ -752,6 +769,7 @@ mod tests {
             id: "y".to_owned(),
             name: None,
             resumed: None,
+            derived: false,
         };
         shown.session_changed(77, None, None, Some(&seen), false);
         let first = &shown.workspaces[0].sessions[0].claude_session_id;

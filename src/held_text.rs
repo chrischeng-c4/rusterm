@@ -318,7 +318,8 @@ impl Rusterm {
             .as_ref()
             .is_some_and(|live| live.claude_session().is_some());
         let not_yet = unanswered || (awaits.old_report && !runs);
-        if !not_yet && tab.reported && tab.program == Program::Claude && reports {
+        if !not_yet && tab.reported && (tab.program == Program::Claude || tab.runs_agy()) && reports
+        {
             return Now::Ready;
         }
         if awaits.ready {
@@ -678,6 +679,7 @@ pub(crate) mod tests {
             id: "other".into(),
             name: None,
             resumed: None,
+            derived: false,
         };
         *live.claude_slot().lock().unwrap() = runs.then(info);
     }

@@ -113,6 +113,7 @@ fn an_agy_that_ended_is_forgotten_and_nothing_else_is() {
         kind: "later".to_owned(),
         session_id: "abc-1".to_owned(),
         waits: false,
+        asked: false,
     });
     assert!(seen(later, None, &Look::Gone).is_some());
 }

@@ -3727,6 +3727,23 @@ mod tests {
     }
 
     #[test]
+    fn a_name_moves_in_with_where_it_came_from() {
+        let tab = |text: &str| serde_json::from_str::<SavedTab>(text).unwrap();
+        let theirs = tab(concat!(
+            r#"{"folder":null,"session_name":"mine","named_here":true,"#,
+            r#""claude_name":{"conversation":"one","name":"old"}}"#,
+        ));
+        let mut mine = tab(r#"{"folder":null}"#);
+        merge_tab(&mut mine, &theirs, false);
+        assert_eq!(mine.session_name.as_deref(), Some("mine"));
+        assert!(mine.named_here);
+        assert_eq!(mine.claude_name, theirs.claude_name);
+        let made = blank_like(&theirs);
+        assert!(!made.named_here);
+        assert_eq!(made.claude_name, None);
+    }
+
+    #[test]
     fn a_tab_made_from_another_has_not_its_agent() {
         let proto: SavedTab = serde_json::from_str(
             r#"{"folder":null,"other_agent":{"kind":"agy","session_id":"a"}}"#,
