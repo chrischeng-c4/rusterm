@@ -1016,6 +1016,15 @@ fn only_a_run_on_main_saves_the_build_cache() {
     }
 }
 
+/// Line tables keep the file and the line in a backtrace, and the build has
+/// less to write (#487).
+#[test]
+fn the_tests_are_built_with_line_tables_only() {
+    let all = workflow("ci.yml");
+    assert!(job(&all, "test-workspace")
+        .contains("\n    env:\n      CARGO_PROFILE_TEST_DEBUG: line-tables-only\n"));
+}
+
 #[test]
 fn ci_only_reads_and_no_value_goes_into_a_shell_line() {
     let all = workflow("ci.yml");
