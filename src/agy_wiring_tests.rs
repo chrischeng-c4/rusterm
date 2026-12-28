@@ -10,6 +10,7 @@ use weave_reactive::signal;
 use super::*;
 use crate::agy_scan::Look;
 use crate::home::Alone;
+use crate::other_agent::AgentSession;
 use crate::{Program, Rusterm, Session, Shared, Status, Workspace};
 
 const A: &str = "11111111-2222-3333-4444-555555555555";
@@ -119,4 +120,72 @@ fn a_window_that_quits_takes_nothing_over() {
         reports && live.agy_look() == Look::Conversation(A.to_owned())
     });
     assert_eq!(found, None);
+}
+
+/// Attaches again to a `rustermd` with one tab, which holds `agent`, and tells
+/// whether the looks at it report that no `agy` is there.
+fn attached_again(label: &str, agent: Option<AgentSession>) -> bool {
+    let base = PathBuf::from(format!("/tmp/hg-agy-back-{}-{label}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let sock = base.join("rustermd.sock");
+    let daemon = Arc::new(crate::daemon::DaemonState::new());
+    let server = crate::daemon::DaemonServer::start_with_state(&sock, daemon).expect("daemon");
+    let client = Arc::new(DaemonClient::connect(&sock).expect("connect"));
+    let held = std::rc::Rc::new(std::cell::Cell::new(None));
+    let out = std::rc::Rc::clone(&held);
+    let _app = weave_desktop::WeaveApp::new(
+        || {},
+        move |cx| {
+            let (woken, _) = cx.channel::<SessionId>();
+            let (answered, _) = cx.channel::<Answer>();
+            let (telemetry, _) = cx.channel::<TelemetrySnapshot>();
+            let (sys, _) = cx.channel::<SystemMetrics>();
+            let sessions = Sessions::new_with_daemon(
+                || {
+                    let mut options = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
+                        .args(["-i"])
+                        .env("HISTFILE", "/dev/null");
+                    options.alone();
+                    Ok(Launch {
+                        options,
+                        fallback: false,
+                    })
+                },
+                Clipboard::memory(),
+                woken,
+                answered,
+                telemetry,
+                sys,
+                Arc::new(|_, _| {}),
+                Some((Arc::clone(&client), std::process::id())),
+            );
+            let mut tab = sessions.open(Some(Path::new("/tmp")), Some("ws"));
+            tab.other_agent = agent;
+            let shown = Rusterm::new(vec![Workspace::new("ws", vec![tab])]);
+            let mut status = client.status().expect("status");
+            status.layout = Some(shown.daemon_layout());
+            let back = Rusterm::reattach_from_daemon(&status, &sessions, None);
+            let id = back.workspaces[0].sessions[0].live.expect("attached");
+            let slot = sessions.live(id).expect("live").agy_slot();
+            out.set(Some(slot.lock().unwrap().held));
+            sessions.close(id);
+            move || surface_app::View::new(surface::Node::new(surface::Role::Group, "test"))
+        },
+    );
+    drop(server);
+    let _ = std::fs::remove_dir_all(&base);
+    held.get().expect("set up")
+}
+
+#[test]
+fn a_tab_that_comes_back_with_an_id_is_told_when_its_agy_is_gone() {
+    assert!(attached_again("id", Some(AgentSession::agy(A))));
+    assert!(!attached_again("none", None));
+    // A tab that waits for its conversation keeps it without an `agy`.
+    let waits = AgentSession {
+        waits: true,
+        ..AgentSession::agy(A)
+    };
+    assert!(!attached_again("waits", Some(waits)));
 }

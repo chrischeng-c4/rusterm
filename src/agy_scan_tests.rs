@@ -115,6 +115,36 @@ fn only_a_lock_with_a_well_formed_id_below_the_data_folder_counts() {
     assert_eq!(see(&mut seen, &Fake::agy(&files)), Look::Running);
 }
 
+/// Each tab of a window is looked at. News from each would cost a frame each,
+/// some seconds after the start, with nothing to change.
+#[test]
+fn a_tab_in_which_no_agy_was_seen_gives_no_news_that_none_is_there() {
+    let mut seen = Seen::default();
+    let none = Fake::with(SHELL, Vec::new());
+    let start = Instant::now();
+    for secs in [0, 4, 9] {
+        let now = start + Duration::from_secs(secs);
+        let news = seen.see_at(now, SHELL, &none, Path::new(DATA));
+        assert!(!news, "{secs}");
+    }
+    // It is known all the same, to whoever looks for another reason.
+    assert_eq!(seen.look, Look::Gone);
+}
+
+/// An `agy` can end while no window looks, and the tab still has its id.
+#[test]
+fn a_tab_that_holds_an_id_hears_that_no_agy_is_there() {
+    let mut seen = Seen {
+        held: true,
+        ..Seen::default()
+    };
+    let none = Fake::with(SHELL, Vec::new());
+    let start = Instant::now();
+    assert!(!seen.see_at(start, SHELL, &none, Path::new(DATA)));
+    let later = start + Duration::from_secs(4);
+    assert!(seen.see_at(later, SHELL, &none, Path::new(DATA)));
+}
+
 #[test]
 fn without_an_agy_on_the_terminal_the_conversation_has_ended() {
     let mut seen = Seen::default();

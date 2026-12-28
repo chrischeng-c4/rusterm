@@ -85,6 +85,10 @@ App 是 ad-hoc 簽章，**沒有 Apple 公證**：
 - 下載後第一次開啟會被 Gatekeeper 擋下。先試著開啟一次，再到「系統設定 → 隱私權與安全性」選「強制打開」。
 - 每次更新後，macOS 可能重新詢問資料夾與通知等隱私權限，因為 ad-hoc 簽章每次建置都不同。
 
+### 更新已安裝的 app：`rusterm update`
+
+已經裝好 Rusterm 時，一般做法是 `rusterm update`：它下載發行的 DMG、核對、用自己的身分簽章、保留舊版再換上（見 [update.md](update.md)）。下面的手動步驟只給第一次安裝，或指令不能用的時候。
+
 ### 用自己的身分簽章後再安裝
 
 想讓 macOS 在更新後保留權限時，在**取代**已安裝的 app **之前**，用自己的固定身分（預設 `Rusterm Local Signing`，以 `./scripts/create-signing-identity.sh` 建立一次）重簽從 DMG 拿出的 app。先結束 Rusterm，把 app 從 DMG 拖到一個暫存資料夾（不要直接拖到 Applications），然後：

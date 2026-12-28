@@ -60,6 +60,9 @@ pub(crate) enum Look {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Seen {
     pub look: Look,
+    /// The tab came back to the window with the id of a conversation: that no
+    /// `agy` is there is news also when none was seen.
+    pub held: bool,
     /// The process that the id was read from, and the id.
     from: Option<(u32, u64, String)>,
     /// Since when no `agy` is on the terminal.
@@ -75,7 +78,7 @@ pub(crate) type Slot = Arc<Mutex<Seen>>;
 
 impl Seen {
     /// Looks at the terminal of `shell`. What cannot be told changes nothing.
-    /// Returns whether [`Self::look`] changed.
+    /// Returns whether the window has to hear of it.
     pub(crate) fn see(&mut self, shell: u32, system: &dyn Processes, data: &Path) -> bool {
         self.see_at(Instant::now(), shell, system, data)
     }
@@ -92,8 +95,10 @@ impl Seen {
             return false;
         };
         let changed = self.look != next;
+        // That there is none where none was seen changes no tab.
+        let idle = self.look == Look::Unknown && next == Look::Gone && !self.held;
         self.look = next;
-        changed
+        changed && !idle
     }
 
     fn next(

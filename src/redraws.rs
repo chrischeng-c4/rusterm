@@ -2,8 +2,10 @@
 //!
 //! Every value that reaches the thread of the window costs a rebuild of the
 //! view and a frame, also when nothing changed: Surface asks for the frame
-//! before it knows. See `docs/window-and-rustermd.md`. A release build counts
-//! nothing. Only the kind of a source is kept, never a text of a terminal.
+//! before it knows. See `docs/window-and-rustermd.md`. A release build keeps
+//! none of these counts, and adds each source to the count of its turns (see
+//! `docs/slow-record.md`). Only the kind of a source is kept, never a text of
+//! a terminal.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -40,6 +42,8 @@ pub fn counts() -> Counts {
 
 /// A value of `source` has reached the window.
 pub(crate) fn arrived(source: &'static str) {
+    // Also in a release build: the count of the turns (#467).
+    crate::slow_record::came(source);
     if cfg!(debug_assertions) {
         COUNTS.with_borrow_mut(|counts| *counts.values.entry(source).or_default() += 1);
     }
