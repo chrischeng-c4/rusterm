@@ -94,6 +94,7 @@ fn report(app: Option<&str>) -> ProgramStatus {
         message: None,
         progress: Some(40),
         subtasks: 0,
+        job: None,
     }
 }
 

@@ -195,6 +195,71 @@ pub(crate) fn read_agy(screen: &Snapshot) -> Option<AgyBox> {
     Some(AgyBox { content })
 }
 
+/// The box of Codex CLI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CodexBox {
+    /// A draft of the shell mode starts with `!`.
+    pub(crate) content: Content,
+    /// Enter would run the text as a command, without asking.
+    pub(crate) shell: bool,
+    /// The box shows only the end of a tall text.
+    pub(crate) cut: bool,
+    /// A menu stands above the box, and would take the Enter.
+    pub(crate) menu: bool,
+}
+
+/// `None` when nobody can tell what is in the box of `codex`. Read as `codex`
+/// 0.180.0 drew it (`docs/codex.md`). It hides the cursor in its questions and
+/// pages, and the chosen line there starts like the box.
+pub(crate) fn read_codex(screen: &Snapshot) -> Option<CodexBox> {
+    screen.cursor?;
+    let (column, line) = screen.cursor_cell?;
+    let blank = |cell: &Cell| matches!(cell.character, ' ' | '\0');
+    let indented = |row| screen.row(row).iter().take(INDENT).all(blank);
+    // The row of the sign: bold, and not dim as in the history.
+    let top = (0..=line).rev().find(|row| !indented(*row))?;
+    let first = screen.row(top).first()?;
+    let sign = first.character;
+    let bold = first.flags.contains(CellFlags::BOLD) && !first.flags.contains(CellFlags::DIM);
+    if !matches!(sign, '›' | '!') || !bold || !screen.row(top).get(1).is_some_and(blank) {
+        return None;
+    }
+    // The box has a colour of its own, or a line above and below when the
+    // terminal did not say its colours.
+    let color = first.background;
+    let edge = |row| screen.row(row).iter().all(|cell| cell.character == EDGE);
+    let low = if color == Default::default() {
+        (top > 0 && edge(top - 1)).then_some(())?;
+        (line + 1..screen.size.rows).rev().find(|row| edge(*row))?
+    } else {
+        let filled = |row| screen.row(row).iter().all(|cell| cell.background == color);
+        (top == 0 || (filled(top - 1) && indented(top - 1))).then_some(())?;
+        (top + 1..screen.size.rows)
+            .find(|row| !filled(*row))
+            .unwrap_or(screen.size.rows)
+    };
+    (line < low).then_some(())?;
+    let rows = (top..low).map(|row| typed(screen.row(row), None));
+    let text = rows.collect::<Vec<_>>().join("\n").trim_end().to_owned();
+    let shell = sign == '!';
+    let empty = text.is_empty() && (line, usize::from(column)) == (top, INDENT);
+    let content = match (empty, shell) {
+        (true, false) => Content::Empty,
+        (true, true) => Content::Shell,
+        (false, false) => Content::Draft(text),
+        (false, true) => Content::Draft(format!("!{text}")),
+    };
+    let last = screen.row(top).last()?;
+    let footer = top.checked_sub(2).map(|row| screen.row_text(row));
+    Some(CodexBox {
+        content,
+        shell,
+        cut: last.character == '↑' && last.flags.contains(CellFlags::DIM),
+        menu: footer
+            .is_some_and(|row| row.trim_start().starts_with("enter") && row.contains("esc close")),
+    })
+}
+
 /// The text of a row of the box. What is dim is a hint and not typed. The
 /// cursor can stand on the first letter of one.
 fn typed(row: &[Cell], cursor: Option<usize>) -> String {

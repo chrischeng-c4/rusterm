@@ -681,6 +681,7 @@ fn the_notice_goes_when_the_own_conversation_of_the_tab_comes_up() {
         message: None,
         progress: None,
         subtasks: 0,
+        job: None,
     };
     for reports_first in [false, true] {
         let home = Home::new();
