@@ -174,6 +174,19 @@ pub fn for_process_tree_in(shell_pid: u32, sessions_dir: &Path) -> Option<Claude
     shown_under(&folder, shell_pid, &list_pid_ppid())
 }
 
+/// The process under `shell_pid`, or that itself, whose session file in
+/// `sessions_dir` names the conversation `id`.
+pub(crate) fn pid_of_session(shell_pid: u32, sessions_dir: &Path, id: &str) -> Option<u32> {
+    let table = list_pid_ppid();
+    let tree = Children::of(&table).under(shell_pid);
+    tree.into_iter().find(|pid| {
+        std::fs::read(sessions_dir.join(format!("{pid}.json")))
+            .ok()
+            .and_then(|file| serde_json::from_slice::<serde_json::Value>(&file).ok())
+            .is_some_and(|file| file["sessionId"] == id)
+    })
+}
+
 /// [`for_process_tree_in`] with the session files and a process table that was
 /// read after them.
 fn shown_under(folder: &Folder, shell_pid: u32, table: &[(u32, u32)]) -> Option<ClaudeSessionInfo> {
@@ -1067,11 +1080,19 @@ fn resumed(args: &[String]) -> Option<String> {
 /// The arguments of a live process, its program first. Empty when they cannot
 /// be read.
 pub(crate) fn process_args(pid: u32) -> Vec<String> {
+    process_args_and_names(pid).0
+}
+
+/// [`process_args`], and the names of the variables that the process was
+/// started with. Their values are left where they are. macOS shows no names for
+/// a program of the system.
+pub(crate) fn process_args_and_names(pid: u32) -> (Vec<String>, Vec<String>) {
+    let nothing = Default::default;
     let Ok(pid) = c_int::try_from(pid) else {
-        return Vec::new();
+        return nothing();
     };
     if pid <= 0 {
-        return Vec::new();
+        return nothing();
     }
     let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size = 0;
@@ -1087,7 +1108,7 @@ pub(crate) fn process_args(pid: u32) -> Vec<String> {
         )
     };
     if sized != 0 || size <= size_of::<c_int>() {
-        return Vec::new();
+        return nothing();
     }
     let mut buffer = vec![0u8; size];
     // SAFETY: `size` is the length of `buffer`.
@@ -1102,7 +1123,7 @@ pub(crate) fn process_args(pid: u32) -> Vec<String> {
         )
     };
     if read != 0 || size <= size_of::<c_int>() {
-        return Vec::new();
+        return nothing();
     }
     buffer.truncate(size);
     // The count of arguments, the path of the program, padding, the arguments.
@@ -1113,13 +1134,21 @@ pub(crate) fn process_args(pid: u32) -> Vec<String> {
         .position(|&b| b == 0)
         .and_then(|end| rest[end..].iter().position(|&b| b != 0).map(|at| end + at));
     let Some(start) = start else {
-        return Vec::new();
+        return nothing();
     };
-    rest[start..]
-        .split(|&b| b == 0)
+    let mut texts = rest[start..].split(|&b| b == 0);
+    let args = texts
+        .by_ref()
         .take(usize::try_from(count).unwrap_or(0))
         .map(|arg| String::from_utf8_lossy(arg).into_owned())
-        .collect()
+        .collect();
+    // The variables follow, up to an empty text.
+    let names = texts
+        .take_while(|text| !text.is_empty())
+        .filter_map(|text| text.split(|&b| b == b'=').next())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect();
+    (args, names)
 }
 
 /// When this process started, in seconds since 1970.
@@ -1505,6 +1534,17 @@ pub fn find_latest_assistant_turn_for_session(
     }
     let (_, path) = best?;
     extract_latest_assistant_turn_from_file(&path)
+}
+
+/// The latest assistant turn of the conversation `session_id` and of no other.
+pub fn assistant_turn_of(
+    projects_dir: &Path,
+    cwd: &Path,
+    session_id: &str,
+) -> Option<AssistantTurn> {
+    let dir = projects_dir.join(encode_project_dir(cwd));
+    let id = Some(session_id).filter(|id| is_valid_session_id(id))?;
+    extract_latest_assistant_turn_from_file(&dir.join(format!("{id}.jsonl")))
 }
 
 /// Reverse-scans a Claude Code `.jsonl` transcript file and extracts the latest

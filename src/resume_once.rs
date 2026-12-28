@@ -123,24 +123,35 @@ pub(crate) fn agy_first(
     let Some(agy) = tab.waiting_agy() else {
         return false;
     };
-    if !tab.has_claude_conversation() {
+    let (claude, waiting) = ids(tab);
+    let claude: Vec<_> = claude.iter().chain(&waiting).map(String::as_str).collect();
+    agy_used_last(agy, &claude, (places, &binding.profile_id), gone, guards)
+}
+
+/// The same of the ids alone: `agy` against the conversations `claude`.
+pub(crate) fn agy_used_last(
+    agy: &str,
+    claude: &[&str],
+    (places, profile): (&Places, &str),
+    gone: Option<SystemTime>,
+    guards: &mut HashMap<(String, Option<SystemTime>), Guard>,
+) -> bool {
+    if claude.is_empty() {
         return true;
     }
     let Some(agy) = crate::agy_resume::last_used(places.home.as_deref(), agy) else {
         return false;
     };
-    let profile = &binding.profile_id;
     // The same guard as the ask for Claude Code has, if it comes to that.
-    let guard = guards.entry((profile.clone(), gone)).or_insert_with(|| {
+    let guard = guards.entry((profile.to_owned(), gone)).or_insert_with(|| {
         let guard = Guard::of(places, profile);
         match gone {
             Some(at) => guard.holders_gone(at),
             None => guard,
         }
     });
-    let (claude, waiting) = ids(tab);
-    let ids: Vec<_> = claude.into_iter().chain(waiting).collect();
-    ids.iter()
+    claude
+        .iter()
         .all(|id| guard.last_used(id).is_some_and(|at| at < agy))
 }
 

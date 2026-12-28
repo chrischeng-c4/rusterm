@@ -36,6 +36,10 @@ pub(crate) trait Processes {
     /// `None` when it cannot be told, as for a shell that has ended.
     fn terminal(&self, shell: u32) -> Option<Terminal>;
     fn open_files(&self, pid: u32) -> Option<Vec<PathBuf>>;
+    /// The arguments that it was started with.
+    fn args(&self, _pid: u32) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// What is known of the `agy` of a tab.
@@ -71,6 +75,10 @@ pub(crate) struct Seen {
     from: Option<(u32, u64, String)>,
     /// Since when no `agy` is on the terminal.
     gone_since: Option<Instant>,
+    /// An `agy` is on the terminal, in front or not.
+    there: bool,
+    /// The `agy` in front holds no lock, and was started without a server.
+    unsent: bool,
 }
 
 /// How long none must be there before its conversation has ended. A stop ends
@@ -107,6 +115,23 @@ impl Seen {
         true
     }
 
+    /// Whether the `agy` in front is known to have no conversation yet.
+    /// Only in the mode that was measured: with a shared server another
+    /// process may hold the conversation.
+    pub(crate) fn nothing_sent(&self) -> bool {
+        self.unsent && matches!(self.look, Look::Running | Look::Fresh)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_nothing_sent(&mut self) {
+        (self.look, self.unsent) = (Look::Running, true);
+    }
+
+    /// Whether an `agy` is on the terminal, in front or not.
+    pub(crate) fn agy_there(&self) -> bool {
+        self.there
+    }
+
     /// Looks at the terminal of `shell`. What cannot be told changes nothing.
     /// Returns whether the window has to hear of it.
     pub(crate) fn see(&mut self, shell: u32, system: &dyn Processes, data: &Path) -> bool {
@@ -139,7 +164,9 @@ impl Seen {
         data: &Path,
     ) -> Option<Look> {
         let terminal = system.terminal(shell)?;
+        self.unsent = false;
         let agys: Vec<&Process> = terminal.all.iter().filter(|p| is_agy(p)).collect();
+        self.there = !agys.is_empty();
         if agys.is_empty() {
             let coming = |at| now.saturating_duration_since(at) < COMES_WITHIN;
             if self.typed.is_some_and(coming) {
@@ -164,6 +191,7 @@ impl Seen {
             return self.stopped(&agys);
         };
         let (holder, mut ids) = locks(top, &agys, system, data)?;
+        self.unsent = ids.is_empty() && system.args(top.pid).iter().any(|a| a == "--no-server");
         let same = |process: &Process| {
             let from = self.from.as_ref();
             from.is_some_and(|(pid, born, _)| (*pid, *born) == (process.pid, process.born))
@@ -256,6 +284,10 @@ pub(crate) fn default_data_dir() -> Option<PathBuf> {
 pub(crate) struct Mac;
 
 impl Processes for Mac {
+    fn args(&self, pid: u32) -> Vec<String> {
+        crate::claude_session::process_args(pid)
+    }
+
     fn terminal(&self, shell: u32) -> Option<Terminal> {
         let shell = c_int::try_from(shell).ok()?;
         let info = bsd_info(shell)?;

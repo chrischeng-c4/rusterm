@@ -84,7 +84,7 @@ impl Desk {
             "uuid": name,
             "message": { "id": name, "content": [{ "type": "text", "text": text }] }
         });
-        fs::write(said.join("a.jsonl"), format!("{line}\n")).unwrap();
+        fs::write(said.join(format!("{name}.jsonl")), format!("{line}\n")).unwrap();
 
         let mut options = SpawnOptions::new("/bin/sh", &folder)
             .args(["-c", TURNS])
@@ -94,7 +94,14 @@ impl Desk {
             .env("EDGE", "─".repeat(80));
         options.alone();
         let request = SpawnSessionRequest::from_options("w".into(), options, false);
-        self.daemon.state().spawn_session(request).unwrap().id
+        let tab = self.daemon.state().spawn_session(request).unwrap();
+        // As Claude Code says which conversation is the one of the tab.
+        let sessions = self.dir.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let pid = tab.pid.unwrap();
+        let file = serde_json::json!({ "pid": pid, "sessionId": name });
+        fs::write(sessions.join(format!("{pid}.json")), file.to_string()).unwrap();
+        tab.id
     }
 
     /// Lets the tab `id` in the folder `name` work, and end its turn.
