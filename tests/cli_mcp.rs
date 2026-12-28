@@ -181,9 +181,21 @@ fn agent_help_is_offline_and_documents_the_launch_brief() {
         "rusterm tab open",
         "rusterm msg send",
         "rusterm help agent",
+        // How an agent asks the user in the window (#469).
+        "rusterm ask",
     ] {
         assert!(brief.contains(command), "missing {command}");
     }
+    for said in [
+        "rusterm_ask_user",
+        "AskUserQuestion",
+        "ask your own way",
+        "approves nothing",
+    ] {
+        assert!(brief.contains(said), "missing {said}");
+    }
+    // It goes into every conversation.
+    assert!(brief.len() <= 1500, "{} bytes", brief.len());
     for example in [
         "rusterm ws create",
         "--cmd 'claude --name",

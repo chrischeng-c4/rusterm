@@ -316,3 +316,20 @@ pub(crate) fn run_cli(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    /// The start text sends an agent to this example (`rusterm help agent`).
+    #[test]
+    fn the_example_of_the_agent_help_is_a_question_that_is_taken() {
+        let guide = include_str!("../docs/agent-guide.md");
+        let (_, after) = guide
+            .split_once("rusterm ask <<'JSON'\n")
+            .expect("an example");
+        let (example, _) = after.split_once("\nJSON").expect("its end");
+        let example: Value = serde_json::from_str(example).expect("JSON");
+        super::parse(&example).expect("a question");
+    }
+}
