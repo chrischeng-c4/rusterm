@@ -237,16 +237,20 @@ impl App {
                                         } else {
                                             return Err(format!("no base for {trimmed:?}"));
                                         };
-                                        let meta = fs::metadata(&expanded)
-                                            .map_err(|e| format!("cannot access {expanded:?}: {e}"))?;
+                                        let meta = fs::metadata(&expanded).map_err(|e| {
+                                            format!("cannot access {expanded:?}: {e}")
+                                        })?;
                                         if !meta.is_dir() {
                                             return Err(format!("{expanded:?} is not a directory"));
                                         }
-                                        fs::canonicalize(&expanded)
-                                            .map_err(|e| format!("cannot resolve {expanded:?}: {e}"))?
+                                        fs::canonicalize(&expanded).map_err(|e| {
+                                            format!("cannot resolve {expanded:?}: {e}")
+                                        })?
                                     }
                                     None => base
-                                        .map(|b| fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf()))
+                                        .map(|b| {
+                                            fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf())
+                                        })
                                         .unwrap_or_else(|| win_home.to_path_buf()),
                                 };
                                 Ok((ws_name, cwd))
@@ -260,10 +264,7 @@ impl App {
                                             .args(["-c", cmd])
                                             .current_dir(&cwd)
                                             .alone()
-                                            .env(
-                                                "PATH",
-                                                format!("{}:/usr/bin:/bin", bin.display()),
-                                            )
+                                            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
                                             .env("HOME", &home)
                                             .env("OUT", &out)
                                             // So that a coverage run sees the program of the line.
@@ -288,8 +289,7 @@ impl App {
                                         });
                                     }
                                 }
-                                let name =
-                                    (!state.older).then(|| params["session_name"].clone());
+                                let name = (!state.older).then(|| params["session_name"].clone());
                                 let mut result = json!({
                                     "session_id": 7,
                                     "workspace": ws_name,
@@ -3041,7 +3041,11 @@ fn tab_open_agent_integer_workspace_beats_same_named_workspace() {
     let actual_cwd = fs::read_to_string(mcp_world.dir.join("out/cwd")).unwrap();
     assert_eq!(Path::new(actual_cwd.trim()), expected2);
     assert!(
-        !mcp_world.app.methods().iter().any(|m| m == "workspace.list"),
+        !mcp_world
+            .app
+            .methods()
+            .iter()
+            .any(|m| m == "workspace.list"),
         "{:?}",
         mcp_world.app.methods()
     );

@@ -984,23 +984,11 @@ impl OpenedAgentTab {
     }
 }
 
-fn workspace_by_value(listed: &Value, asked: Option<&Value>) -> Result<Workspace, String> {
-    match asked {
-        None | Some(Value::Null) => workspace(listed, None),
-        Some(Value::String(name)) => workspace(listed, Some(name)),
-        Some(Value::Number(idx)) => {
-            let text = idx.to_string();
-            workspace(listed, Some(&text))
-        }
-        Some(_) => Err("workspace must be a name or 0-based index".into()),
-    }
-}
-
-/// Validates and canonicalizes an existing directory for `tab open --agent`
-/// using the shared [`crate::expand_dir_path`] rules (`src/shell_commands.rs`).
+/// Validates and canonicalizes an absolute or `~` directory for
+/// `tab open --agent` using the shared [`crate::expand_dir_path`] rules.
 /// Rejects raw or symlink-resolved paths with leading/trailing whitespace so
 /// `tab.open` cannot trim them into a sibling directory.
-fn resolve_existing_cwd(raw: &str, relative_base: Option<&Path>) -> Result<PathBuf, String> {
+fn resolve_existing_cwd(raw: &str) -> Result<PathBuf, String> {
     if raw.trim().is_empty() {
         return Err("missing or empty --cwd: give an existing directory.".into());
     }
@@ -1012,8 +1000,7 @@ fn resolve_existing_cwd(raw: &str, relative_base: Option<&Path>) -> Result<PathB
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
-    let base = relative_base.or(home.as_deref());
-    let cwd = crate::expand_dir_path(raw, home.as_deref(), base)
+    let cwd = crate::expand_dir_path(raw, home.as_deref(), None)
         .map_err(|e| format!("cwd {raw:?}: {e}"))?;
     if cwd.to_str().is_none_or(|text| text != text.trim()) {
         return Err(format!(
@@ -1059,15 +1046,17 @@ pub(crate) fn start_in_folder(
         )
         .into());
     }
+    // Absolute and `~` paths are validated and canonicalized locally before any
+    // RPC. Relative paths go straight to `tab.open` so the window selects the
+    // workspace once (preserving integer index vs. name and avoiding focus
+    // races) and resolves against `workspace.folder.or(HOME)`.
     let is_relative =
         request.cwd != "~" && !request.cwd.starts_with("~/") && !request.cwd.starts_with('/');
-    let relative_base = if is_relative {
-        let workspaces = ask(&env.socket, "workspace.list", json!({}), patience)?;
-        Some(workspace_by_value(&workspaces, request.workspace.as_ref())?.folder)
-    } else {
+    let local_cwd = if is_relative {
         None
+    } else {
+        Some(resolve_existing_cwd(&request.cwd)?)
     };
-    let cwd = resolve_existing_cwd(&request.cwd, relative_base.as_deref())?;
     let args = agent.build_args(
         request.session_name.as_deref(),
         request.model.as_deref(),
@@ -1084,7 +1073,10 @@ pub(crate) fn start_in_folder(
     if let Some(ws) = &request.workspace {
         params.insert("workspace".into(), ws.clone());
     }
-    params.insert("cwd".into(), json!(cwd));
+    match &local_cwd {
+        Some(dir) => params.insert("cwd".into(), json!(dir)),
+        None => params.insert("cwd".into(), json!(request.cwd)),
+    };
     params.insert("cmd".into(), json!(line));
     if let Some(source) = &request.auth_source {
         params.insert("auth_source".into(), json!(source));
@@ -1097,8 +1089,14 @@ pub(crate) fn start_in_folder(
     }
 
     let mut tab = None;
+    let mut actual_cwd = local_cwd
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&request.cwd));
     let started = (|| {
         let opened = ask(&env.socket, "tab.open", Value::Object(params), patience)?;
+        if let Some(path) = opened["path"].as_str().filter(|p| !p.is_empty()) {
+            actual_cwd = PathBuf::from(path);
+        }
         let session_id = opened["session_id"]
             .as_u64()
             .ok_or("the app opened no tab")?;
@@ -1114,7 +1112,12 @@ pub(crate) fn start_in_folder(
                 format!("and maybe a tab, with or without {}", agent.name())
             }
         };
-        failed.explained(|why| format!("{why}\nFolder untouched ({}): {tab_note}.", cwd.display()))
+        failed.explained(|why| {
+            format!(
+                "{why}\nFolder untouched ({}): {tab_note}.",
+                actual_cwd.display()
+            )
+        })
     })?;
     let workspace = opened["workspace"].as_str().unwrap_or_default().to_owned();
     let session_name = opened["session_name"]
@@ -1124,7 +1127,7 @@ pub(crate) fn start_in_folder(
     Ok(OpenedAgentTab {
         tab: opened,
         agent: agent.name().to_owned(),
-        cwd,
+        cwd: actual_cwd,
         session_id,
         workspace,
         session_name,
