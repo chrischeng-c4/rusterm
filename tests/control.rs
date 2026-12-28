@@ -479,7 +479,7 @@ fn mcp_serve_io_end_to_end_against_live_control_socket() {
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
     );
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 29);
+    assert_eq!(tools.len(), 30);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"rusterm_update_workspace"));
     assert!(names.contains(&"rusterm_pin_workspace"));
