@@ -6436,7 +6436,7 @@ fn handle_control_request(
         return;
     }
     if envelope.request.method == ask::METHOD {
-        ask::window::take(shared, sessions, envelope);
+        ask::window::take(shared, envelope);
         return;
     }
     if envelope.request.method == "tty.run" {

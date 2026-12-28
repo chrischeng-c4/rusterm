@@ -1709,6 +1709,7 @@ impl Sessions {
     }
 
     /// Scrolls node `id` into view within its scroll container.
+    #[allow(dead_code)]
     pub fn reveal_node(&self, id: &str) {
         if let Some(queue) = &*self.queue.borrow() {
             queue.reveal(id);

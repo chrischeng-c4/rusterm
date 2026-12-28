@@ -211,14 +211,14 @@ pub(crate) fn take_news(shared: Shared) -> Vec<SessionId> {
 }
 
 /// Takes the request `ask.user`.
-pub(crate) fn take(shared: Shared, sessions: &Rc<Sessions>, envelope: ControlEnvelope) {
+pub(crate) fn take(shared: Shared, envelope: ControlEnvelope) {
     let id = envelope.request.id.clone();
     let reply = envelope.reply.clone();
     // The server said that it is too late.
     if envelope.call.is_gone() {
         return;
     }
-    match check(shared, sessions, &envelope.request.params) {
+    match check(shared, &envelope.request.params) {
         Ok((token, session, program, questions)) => {
             let count = questions.len();
             // Room for this and for the answer.
@@ -254,7 +254,7 @@ pub(crate) fn take(shared: Shared, sessions: &Rc<Sessions>, envelope: ControlEnv
 
 type Checked = (String, SessionId, Program, Vec<Question>);
 
-fn check(shared: Shared, sessions: &Rc<Sessions>, params: &Value) -> Result<Checked, String> {
+fn check(shared: Shared, params: &Value) -> Result<Checked, String> {
     let token = params[TOKEN].as_str().ok_or("Invalid question")?.to_owned();
     let caller = &params["_caller"];
     let id = caller["session_id"]
@@ -274,7 +274,6 @@ fn check(shared: Shared, sessions: &Rc<Sessions>, params: &Value) -> Result<Chec
             _ => Err("Unknown originating session"),
         }
     })?;
-    sessions.check_control_access(id)?;
     let questions = super::parse(&json!({ "questions": params["questions"] }))?;
     shared.0.with(|h| {
         let of_tab = h.asks.waiting.iter().filter(|one| one.session == id);

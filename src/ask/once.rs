@@ -12,10 +12,12 @@ use surface_app::View;
 
 use crate::view::V;
 
+/// The fonts and the width that were asked for.
+type Asked = (usize, Option<u32>);
+
 #[derive(Debug, Default)]
 struct Once {
-    /// The fonts and the width that were asked for, and the size.
-    found: Mutex<Vec<((usize, Option<u32>), (f32, f32))>>,
+    found: Mutex<Vec<(Asked, (f32, f32))>>,
 }
 
 impl MeasuredGroupLayout for Once {

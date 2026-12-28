@@ -81,7 +81,6 @@ impl Of {
         let of = self.clone();
         action(move || {
             of.sessions.focus_node(&node);
-            of.sessions.reveal_node(&node);
         })
     }
 
@@ -92,7 +91,6 @@ impl Of {
             act(of.shared, &of.sessions, of.id, &of.token, Act::Pick(option));
             let node = format!("ask-option-{option}");
             of.sessions.focus_node(&node);
-            of.sessions.reveal_node(&node);
         })
     }
 
@@ -228,7 +226,7 @@ fn plain(content: &str, size: f32, color: Color) -> V {
 /// A column that takes the room of its row, whatever its text would like to
 /// have, so that the text wraps. Only for a child of a row.
 fn column(spacing: f32, children: impl IntoIterator<Item = V>) -> V {
-    let style = Style::column().grow(1.).width(Length::Px(0.)).gap(spacing);
+    let style = Style::column().grow(1.).gap(spacing);
     View::new(
         Node::new(Role::Group, "")
             .styled(style)

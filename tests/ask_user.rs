@@ -1659,3 +1659,28 @@ fn a_second_notice_keeps_the_text_of_the_first() {
     assert!(copied.contains("Keep the first?"), "{copied}");
     assert!(copied.contains("Keep the second?"), "{copied}");
 }
+
+#[test]
+fn the_notification_of_a_profile_behind_says_that_its_tab_waits() {
+    let spy = Arc::new(Spy::default());
+    let mut window = Window::telling(Arc::clone(&spy) as Arc<dyn Notifier>);
+    let behind = window.caller();
+    window.press("profile-menu-button");
+    window.press("profile-add");
+    types(&mut window, "Work");
+    window.press("profile-confirm");
+    window.press("profile-close");
+    window.shows("empty-connect");
+
+    let mut asked = behind.ask(&[], &login());
+    window.until("no notification", |_| {
+        !spy.0.lock().expect("the list").is_empty()
+    });
+    let said = spy.0.lock().expect("the list")[0].body.clone();
+    assert_eq!(
+        said,
+        format!("Session · {}", rusterm::Status::Waiting.label())
+    );
+    asked.kill().expect("the caller ends");
+    asked.wait().expect("the caller ends");
+}
