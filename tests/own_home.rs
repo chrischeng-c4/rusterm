@@ -363,6 +363,12 @@ const WORDS: [&str; 11] = [
 /// The files that may use one of the words, how often, and why.
 const ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
+        "src/ask/hook.rs",
+        "env_remove.push(",
+        1,
+        "the app: what a new tab does not take over for the hook of a question",
+    ),
+    (
         "src/auth.rs",
         "env_clear",
         1,
