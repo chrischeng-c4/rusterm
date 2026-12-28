@@ -30,7 +30,7 @@ files beside it.
 
 ### Once, never twice
 
-Rush v0.9.1 and v0.9.2 add the text to a `claude` themselves. So each tab is told
+Rush v0.9.1 to v0.9.3 add the text to a `claude` themselves. So each tab is told
 which way it has:
 
 - When `rustermd` (or the window, for a tab of its own) starts a shell whose

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tab that must start at once, and the CLI</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Noto+Sans+TC:wght@400&amp;family=Roboto+Flex:opsz,wght@8..144,400;8..144,500;8..144,600&amp;display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+*,::before,::after{box-sizing:border-box}
+h1,h2,h3,p,pre{margin:0;font-weight:inherit}
+.ms{font-family:'Material Symbols Outlined';font-variation-settings:'FILL' 0,'wght' 400,'GRAD' 0,'opsz' 20;line-height:1;user-select:none;display:inline-block;white-space:nowrap}
+</style>
+</helmet>
+<div style="width:1000px;height:850px;overflow:hidden;background:#070d11;color:#e1e8ec;font-family:'Roboto Flex',sans-serif;-webkit-font-smoothing:antialiased;padding:36px 48px;display:flex;flex-direction:column;gap:24px"><div><h1 style="font-size:22px;font-weight:500;line-height:30px">Tabs that start at once, and the CLI (#217)</h1><p style="color:#8b9da7;font-size:13px;line-height:19px;margin-top:4px">Pinned tabs and the shown tab start with the app. In the pictures the moon means: nothing runs.</p></div><div><h3 style="font-size:14px;font-weight:500;line-height:20px">Right after the start</h3><p style="color:#8b9da7;font-size:12px;line-height:17px;margin-top:2px">api-gateway and infra are pinned and web-checkout is shown: they started. docs-site has just got a message: it started in the background and the view did not move.</p></div><div style="background:#0f1d23;border-radius:16px;padding:4px 12px;display:flex;align-items:center;gap:4px;height:48px;flex-shrink:0;overflow:hidden"><div style="position:relative;display:flex;align-items:center;gap:6px;height:40px;padding:0 12px;border-radius:8px;background:transparent;font-size:12.5px;font-weight:500;color:#e1e8ec"><span class="ms" aria-hidden="true" style="font-size:16px;color:#38bdf8">play_arrow</span><span class="ms" aria-hidden="true" style="font-size:16px;color:#8b9da7">bookmark</span><span class="ms" aria-hidden="true" style="font-size:16px;color:#DDB8FF">smart_toy</span><span style="white-space:nowrap">api-gateway</span></div><div style="position:relative;display:flex;align-items:center;gap:6px;height:40px;padding:0 12px;border-radius:8px;background:transparent;font-size:12.5px;font-weight:500;color:#e1e8ec"><span class="ms" aria-hidden="true" style="font-size:16px;color:#52646e">remove</span><span class="ms" aria-hidden="true" style="font-size:16px;color:#8b9da7">bookmark</span><span class="ms" aria-hidden="true" style="font-size:16px;color:#DDB8FF">smart_toy</span><span style="white-space:nowrap">infra</span></div><div style="position:relative;display:flex;align-items:center;gap:6px;height:40px;padding:0 12px;border-radius:8px;background:#1a2f38;font-size:12.5px;font-weight:500;color:#e1e8ec"><span class="ms" aria-hidden="true" style="font-size:16px;color:#52646e">remove</span><span class="ms" aria-hidden="true" style="font-size:16px;color:#DDB8FF">smart_toy</span><span style="white-space:nowrap">web-checkout</span><span class="ms" aria-hidden="true" style="font-size:16px;color:#8b9da7">close</span><span style="position:absolute;bottom:0;left:12px;right:12px;height:3px;border-radius:2px;background:#38bdf8"></span></div><div style="position:relative;display:flex;align-items:center;gap:6px;height:40px;padding:0 12px;border-radius:8px;background:transparent;font-size:12.5px;font-weight:500;color:#8b9da7"><span class="ms" aria-hidden="true" style="font-size:16px;color:#52646e">dark_mode</span><span class="ms" aria-hidden="true" style="font-size:16px;color:#DDB8FF">smart_toy</span><span style="white-space:nowrap">payments-worker</span></div><div style="position:relative;display:flex;align-items:center;gap:6px;height:40px;padding:0 12px;border-radius:8px;background:transparent;font-size:12.5px;font-weight:500;color:#e1e8ec"><span class="ms" aria-hidden="true" style="font-size:16px;color:#52646e">remove</span><span class="ms" aria-hidden="true" style="font-size:16px;color:#DDB8FF">smart_toy</span><span style="white-space:nowrap">docs-site</span></div><span class="ms" aria-hidden="true" style="font-size:18px;color:#8b9da7">add</span></div><div><h3 style="font-size:14px;font-weight:500;line-height:20px">tab list</h3><p style="color:#8b9da7;font-size:12px;line-height:17px;margin-top:2px">A tab that has not started has no session number yet. Its name addresses it.</p></div><pre style="background:#091115;border-radius:12px;padding:14px 16px;font-family:'JetBrains Mono','PingFang TC','Noto Sans TC',monospace;font-size:12px;line-height:19px;white-space:pre"><span style="color:#7DDBA3">$</span> rusterm tab list --ws checkout-platform
+  #3  [checkout-platform:0]  [pin]  claude  Done  (main)  ~/dev/checkout/api-gateway
+* #4  [checkout-platform:1]  claude  Running  (feat/retry)  ~/dev/checkout/web-checkout
+  #-  [checkout-platform:2]  claude  Not started  (fix/timeout)  ~/dev/checkout/payments-worker
+  #-  [checkout-platform:3]  claude  Not started  (main)  ~/dev/checkout/docs-site</pre><div><h3 style="font-size:14px;font-weight:500;line-height:20px">Text or a message for one tab starts it</h3><p style="color:#8b9da7;font-size:12px;line-height:17px;margin-top:2px">The tab starts in the background and the view does not move. Rusterm holds the text until Claude reports that it is ready and never types it into the shell. If Claude is not ready in 60 s, the text is dropped and the message history shows it as failed.</p></div><pre style="background:#091115;border-radius:12px;padding:14px 16px;font-family:'JetBrains Mono','PingFang TC','Noto Sans TC',monospace;font-size:12px;line-height:19px;white-space:pre"><span style="color:#7DDBA3">$</span> rusterm tab send docs-site &quot;Update the changelog&quot;
+Started tab &#x27;docs-site&#x27;. The text is sent when Claude is ready.
+
+<span style="color:#7DDBA3">$</span> rusterm msg send docs-site &quot;The API changed&quot;
+Started tab &#x27;docs-site&#x27;. The message is delivered when Claude is ready.
+
+<span style="color:#7DDBA3">$</span> rusterm msg send @all &quot;Rebase on main&quot;
+Delivered to 2 tabs. Not sent to 2 tabs that have not started.
+
+<span style="color:#7DDBA3">$</span> rusterm tab read docs-site
+error: tab &#x27;docs-site&#x27; has not started</pre></div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1000,"height":850}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

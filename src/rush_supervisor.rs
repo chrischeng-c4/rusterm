@@ -782,6 +782,21 @@ fn the_copies_of_the_app_hand_the_daemon_over_and_back() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// Rush 0.9.1 and older hand over only after 10 s in which no command ran, so
+/// their first answer is "busy". From 0.9.2 on only a held or awaited slot and
+/// a request on its way are, and the first look can be past "Update pending".
+#[cfg(test)]
+fn waits_for_quiet(rush: &Path) -> bool {
+    let out = Command::new(rush)
+        .args(["--version", "--json"])
+        .output()
+        .unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let version = info["version"].as_str().unwrap();
+    let parts: Vec<u32> = version.split('.').map(|n| n.parse().unwrap()).collect();
+    parts < vec![0, 9, 2]
+}
+
 #[cfg(test)]
 fn check_handoff(old: &Path, new: &Path, delay: Duration) {
     let old_id = revision(old).unwrap();
@@ -829,10 +844,20 @@ fn check_handoff(old: &Path, new: &Path, delay: Duration) {
         assert_eq!(probe.tick(&dir, &program, &before), "Mismatch");
         fs::write(dir.join("rush.sha"), &id).unwrap();
         let mut sup = Supervisor::default();
-        assert_eq!(sup.tick(&dir, &program, &before), "Update pending");
-        thread::sleep(delay);
-        sup.check = None;
-        let status = sup.tick(&dir, &program, &before);
+        let mut status = sup.tick(&dir, &program, &before);
+        if waits_for_quiet(old) {
+            assert_eq!(status, "Update pending");
+            thread::sleep(delay);
+            sup.check = None;
+            status = sup.tick(&dir, &program, &before);
+        } else {
+            let until = Instant::now() + Duration::from_secs(30);
+            while status == "Update pending" && Instant::now() < until {
+                thread::sleep(Duration::from_millis(100));
+                sup.check = None;
+                status = sup.tick(&dir, &program, &before);
+            }
+        }
         let after = fetch_status(&dir).unwrap();
         // This private runtime is created exclusively by the test.
         unsafe {

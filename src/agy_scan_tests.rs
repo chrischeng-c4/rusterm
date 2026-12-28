@@ -498,3 +498,15 @@ fn an_agy_that_is_not_in_front_is_seen_to_be_there() {
     assert!(there(Fake::agy(&[])));
     assert!(!there(Fake::with(SHELL, Vec::new())));
 }
+
+#[test]
+fn a_tab_takes_a_look_or_a_reporting_program_only_once() {
+    let mut taken = Taken::default();
+    let found = Look::Conversation(A.to_owned());
+    assert!(!is_news(&mut taken, &Look::Unknown, None));
+    assert!(is_news(&mut taken, &found, None));
+    assert!(!is_news(&mut taken, &found, None));
+    assert!(is_news(&mut taken, &found, Some("antigravity")));
+    assert!(!is_news(&mut taken, &found, Some("antigravity")));
+    assert!(is_news(&mut taken, &Look::Gone, Some("antigravity")));
+}

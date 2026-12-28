@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Run buttons</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Roboto+Flex:opsz,wght@8..144,400;8..144,500;8..144,600&amp;display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+*,::before,::after{box-sizing:border-box;border:0 solid #e5e7eb}
+button{font:inherit;color:inherit;background:transparent;border:0;margin:0;padding:0;cursor:pointer}
+.ms{font-family:'Material Symbols Outlined';font-variation-settings:'FILL' 0,'wght' 400,'GRAD' 0,'opsz' 20;line-height:1;user-select:none;display:inline-block}
+</style>
+</helmet>
+<div style="font-family:'Roboto Flex',sans-serif;background:#070d11;color:#e1e9ee;width:1280px;height:1024px;padding:48px;box-sizing:border-box;overflow:hidden;display:flex;flex-direction:column;align-items:stretch;justify-content:center;position:relative">
+<div style="display:flex;flex-direction:column;gap:28px;width:1184px;padding:40px;border-radius:24px;background:#121d24;box-sizing:border-box">
+<div style="display:flex;flex-direction:column;gap:6px"><span style="font-size:22px;line-height:31px;color:#e1e9ee;font-weight:500;">Run buttons</span><span style="font-size:13px;line-height:18px;color:#9aaab5;font-weight:400;">Shown on a command line in a tab.</span></div>
+
+<div style="display:flex;flex-direction:column;gap:8px"><span style="font-size:14px;line-height:20px;color:#cde7f5;font-weight:500;">A. Ordinary command: three buttons</span><div style="display:flex;flex-direction:column;gap:6px;padding:14px 20px;border-radius:16px;background:#091116;font-family:'JetBrains Mono',monospace;font-size:15px;line-height:22px;color:#e1e9ee"><div style="display:flex;flex-direction:row;align-items:center;justify-content:space-between;min-height:24px"><span style="white-space:pre"><span style="color:#38BDF8">!</span> echo hello</span><div style="display:flex;flex-direction:row;gap:4px;align-items:center;height:20px;padding:0 2px;border-radius:6px;background:#1a2f38"><button type="button" aria-label="Run command" style="display:flex;align-items:center;justify-content:center;width:24px;height:20px;border-radius:5px;background:transparent"><span class="ms" aria-hidden="true" style="font-size:18px;color:#38bdf8;">play_arrow</span></button><button type="button" aria-label="Run in interactive terminal" style="display:flex;align-items:center;justify-content:center;width:24px;height:20px;border-radius:5px;background:transparent"><span class="ms" aria-hidden="true" style="font-size:18px;color:#38bdf8;">terminal</span></button><button type="button" aria-label="Copy command" style="display:flex;align-items:center;justify-content:center;width:24px;height:20px;border-radius:5px;background:transparent"><span class="ms" aria-hidden="true" style="font-size:18px;color:#8b9da7;">content_copy</span></button></div></div></div></div>
+
+<div style="display:flex;flex-direction:column;gap:8px"><span style="font-size:14px;line-height:20px;color:#cde7f5;font-weight:500;">B. Command with a character that is not shown: only Copy</span><div style="display:flex;flex-direction:column;gap:6px;padding:14px 20px;border-radius:16px;background:#091116;font-family:'JetBrains Mono',monospace;font-size:15px;line-height:22px;color:#e1e9ee"><div style="display:flex;flex-direction:row;align-items:center;justify-content:space-between;min-height:24px"><span style="white-space:pre"><span style="color:#38BDF8">!</span> echo ab</span><div style="display:flex;flex-direction:row;gap:4px;align-items:center;height:20px;padding:0 2px;border-radius:6px;background:#1a2f38"><button type="button" aria-label="Copy command" style="display:flex;align-items:center;justify-content:center;width:24px;height:20px;border-radius:5px;background:transparent"><span class="ms" aria-hidden="true" style="font-size:18px;color:#8b9da7;">content_copy</span></button></div></div></div></div>
+
+<div style="display:flex;flex-direction:column;gap:8px"><span style="font-size:14px;line-height:20px;color:#cde7f5;font-weight:500;">C. Text in the background colour: only Copy</span><div style="display:flex;flex-direction:column;gap:6px;padding:14px 20px;border-radius:16px;background:#091116;font-family:'JetBrains Mono',monospace;font-size:15px;line-height:22px;color:#e1e9ee"><div style="display:flex;flex-direction:row;align-items:center;justify-content:space-between;min-height:24px"><span style="white-space:pre"><span style="color:#38BDF8">!</span> echo a<span style="color:#091116">; echo hidden</span></span><div style="display:flex;flex-direction:row;gap:4px;align-items:center;height:20px;padding:0 2px;border-radius:6px;background:#1a2f38"><button type="button" aria-label="Copy command" style="display:flex;align-items:center;justify-content:center;width:24px;height:20px;border-radius:5px;background:transparent"><span class="ms" aria-hidden="true" style="font-size:18px;color:#8b9da7;">content_copy</span></button></div></div></div></div>
+
+<div style="display:flex;flex-direction:column;gap:8px"><span style="font-size:14px;line-height:20px;color:#cde7f5;font-weight:500;">D. Command reaching the buttons: the buttons move to the empty line below</span><div style="display:flex;flex-direction:column;gap:6px;padding:14px 20px;border-radius:16px;background:#091116;font-family:'JetBrains Mono',monospace;font-size:15px;line-height:22px;color:#e1e9ee"><div style="display:flex;flex-direction:row;align-items:center;justify-content:space-between;min-height:24px"><span style="white-space:pre"><span style="color:#38BDF8">!</span> echo</span><span style="white-space:pre">; echo tail</span></div><div style="display:flex;flex-direction:row;gap:4px;align-items:center;justify-content:flex-end;min-height:24px"><div style="display:flex;flex-direction:row;gap:4px;align-items:center;height:20px;padding:0 2px;border-radius:6px;background:#1a2f38"><button type="button" aria-label="Run command" style="display:flex;align-items:center;justify-content:center;width:24px;height:20px;border-radius:5px;background:transparent"><span class="ms" aria-hidden="true" style="font-size:18px;color:#38bdf8;">play_arrow</span></button><button type="button" aria-label="Run in interactive terminal" style="display:flex;align-items:center;justify-content:center;width:24px;height:20px;border-radius:5px;background:transparent"><span class="ms" aria-hidden="true" style="font-size:18px;color:#38bdf8;">terminal</span></button><button type="button" aria-label="Copy command" style="display:flex;align-items:center;justify-content:center;width:24px;height:20px;border-radius:5px;background:transparent"><span class="ms" aria-hidden="true" style="font-size:18px;color:#8b9da7;">content_copy</span></button></div></div></div></div>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":1024}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>
