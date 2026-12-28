@@ -217,6 +217,8 @@ mod macos {
 
 struct SessionState {
     last_status: Status,
+    /// Whether a question of the tab waited then.
+    asked: bool,
     last_exit: Option<ExitStatus>,
     last_notified_at: Option<Instant>,
     sign_in: SignIn,
@@ -268,6 +270,12 @@ impl NotificationTracker {
         of.is_some_and(|of| matches!(of.sign_in, SignIn::Due(at) if now >= at))
     }
 
+    /// Whether a question of the tab came or went since the last check. The
+    /// tab shows another status then, and no report of its program says so.
+    pub(crate) fn is_news(&self, id: SessionId, asking: bool) -> bool {
+        self.sessions.get(&id).is_some_and(|of| of.asked) != asking
+    }
+
     pub fn set_window_focused(&mut self, focused: bool) {
         self.window_focused = focused;
     }
@@ -288,6 +296,7 @@ impl NotificationTracker {
     ) -> Option<Notification> {
         let entry = self.sessions.entry(id).or_insert(SessionState {
             last_status: Status::Idle,
+            asked: false,
             last_exit: None,
             last_notified_at: None,
             sign_in: SignIn::None,
@@ -297,6 +306,7 @@ impl NotificationTracker {
         let current = session.shown_status();
         let current_exit = session.exit;
         entry.last_status = current;
+        entry.asked = session.asking;
         entry.last_exit = current_exit;
 
         let signs_in = session.program == Program::Agy

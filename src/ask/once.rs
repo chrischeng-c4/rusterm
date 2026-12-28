@@ -25,7 +25,9 @@ impl MeasuredGroupLayout for Once {
         width: Option<f32>,
         fonts: &mut dyn TextMeasurer,
     ) -> (f32, f32) {
-        let Some((text, spans)) = children.first().and_then(|node| Some((node, node.spans()?)))
+        let Some((text, spans)) = children
+            .first()
+            .and_then(|node| Some((node, node.spans()?)))
         else {
             return (0., 0.);
         };
@@ -43,12 +45,7 @@ impl MeasuredGroupLayout for Once {
         size
     }
 
-    fn place(
-        &self,
-        children: &[&Node],
-        size: (f32, f32),
-        _: &mut dyn TextMeasurer,
-    ) -> Vec<Rect> {
+    fn place(&self, children: &[&Node], size: (f32, f32), _: &mut dyn TextMeasurer) -> Vec<Rect> {
         children
             .iter()
             .map(|_| Rect::new(0., 0., size.0, size.1))

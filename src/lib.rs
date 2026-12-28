@@ -2779,14 +2779,21 @@ impl Rusterm {
             let session = &mut ws.sessions[tab_idx];
             *session = tab;
             if let Some(seq) = seq {
-                session.last_active_seq = seq;
-                ws.last_active_seq = seq;
-                ws.apply_tab_sort();
-                self.apply_workspace_sort();
+                self.moved_up(ws_idx, tab_idx, seq);
             } else if name_changed && ws.tab_sort != SortOrder::Manual {
                 ws.apply_tab_sort();
             }
         }
+    }
+
+    /// The tab shows another status now: it counts as used, and a sort by
+    /// status or by use places it anew.
+    fn moved_up(&mut self, workspace: usize, tab: usize, seq: u64) {
+        let ws = &mut self.workspaces[workspace];
+        ws.sessions[tab].last_active_seq = seq;
+        ws.last_active_seq = seq;
+        ws.apply_tab_sort();
+        self.apply_workspace_sort();
     }
 
     fn reveal_waiting_workspace(&mut self) {
@@ -3869,6 +3876,7 @@ fn window(
             let nudge_notice = woken_sessions.take_auto_nudge_notice(id);
             if nudge_notice.is_some()
                 || notify_tracker.borrow().is_due(id, Instant::now())
+                || state.with(|h| notify_tracker.borrow().is_news(id, h.asks.of(id).is_some()))
                 || state.with(|rusterm| {
                     rusterm.is_outdated(id, exit, report.as_ref(), claude_info.as_ref())
                 })
@@ -3906,7 +3914,8 @@ fn window(
                             if let Some(n) = &mut pending {
                                 if background {
                                     n.title = format!("{APP} · {name}");
-                                    n.body = format!("Session · {}", session.status.label());
+                                    let shown = session.shown_status().label();
+                                    n.body = format!("Session · {shown}");
                                 } else if rusterm.profiles.len() > 1 {
                                     n.title = format!("{name} · {}", n.title);
                                 }

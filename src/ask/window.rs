@@ -176,8 +176,15 @@ pub(crate) fn close_orphans(shared: Shared, gone: Vec<SessionId>) {
 fn mark(app: &mut Rusterm, id: SessionId) {
     let asks = app.asks.of(id).is_some();
     app.in_owner(id, |app| {
-        if let Some(tab) = app.live_session(id) {
-            tab.asking = asks;
+        let Some((ws, at)) = crate::find_session_location(app, id) else {
+            return;
+        };
+        let tab = &mut app.workspaces[ws].sessions[at];
+        let before = tab.shown_status();
+        tab.asking = asks;
+        if tab.shown_status() != before {
+            let seq = app.next_activity_seq();
+            app.moved_up(ws, at, seq);
         }
     });
     app.asks.news.push(id);
