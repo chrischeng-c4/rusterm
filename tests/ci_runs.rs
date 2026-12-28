@@ -1047,7 +1047,15 @@ fn ci_only_reads_and_no_value_goes_into_a_shell_line() {
             let key = line.trim_start().split(':').next().unwrap();
             // The part of the tests is a number from this file.
             let part = line == "      - run: ./scripts/test-part.sh ${{ matrix.part }}";
-            let value = ["group", "cancel-in-progress", "name", "if", "documents", "save-if"].contains(&key)
+            let value = [
+                "group",
+                "cancel-in-progress",
+                "name",
+                "if",
+                "documents",
+                "save-if",
+            ]
+            .contains(&key)
                 || key.bytes().all(|b| b.is_ascii_uppercase() || b == b'_');
             assert!(part || value, "an expression outside a plain value: {line}");
         }
