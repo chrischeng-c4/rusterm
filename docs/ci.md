@@ -76,7 +76,7 @@ A ruleset requires one check for `main`: `gate`. Nothing else is required. GitHu
 
 Decided by the owner on 2026-12-28 (#487): the full run after a merge is skipped when the content on `main` is exactly what the pull request has tested. `scripts/ci-tested.sh`, run by the job `files`, decides, and its log says why.
 
-A run of a ready pull request records the git tree that it checked out, which is GitHub's merge for that run and not the head of the branch, as the name of an artifact (`tested-tree-<tree>`). On `main` the clippy and test jobs are skipped only when all of this is sure:
+A run of a ready pull request records the git tree that it checked out, which is GitHub's merge for that run and not the head of the branch, as the name of an artifact (`tested-tree-<tree>`, the job `record`). No job waits for that one: when it fails, `gate` is not touched and `main` runs everything. On `main` the clippy and test jobs are skipped only when all of this is sure:
 
 - the pushed commit is the merge of one pull request into `main`, from a branch of this repository;
 - a run of `ci.yml` for the head of that pull request recorded the same tree;
