@@ -13,7 +13,8 @@ Issue [#238](https://github.com/chrischeng-c4/rusterm/issues/238). `msg send` an
 | Claude Code, a draft with an open menu | Does not type: the menu hides whether another draft is stashed |
 | Claude Code, shell mode with nothing after the `!` | Does not type: the message would run as a command |
 | Antigravity (`agy`) | See [below](#antigravity-agy) |
-| Another program that reports its state (Codex) | Types as before when it does not wait for an answer, and the last key that went through this window was Enter or there was none. Otherwise it does not type |
+| Codex CLI (`codex`) | See [below](#codex) |
+| Another program that reports its state | Types as before when it does not wait for an answer, and the last key that went through this window was Enter or there was none. Otherwise it does not type |
 | A program that reports nothing, such as a shell | Types as before. A half written command line is not protected |
 
 The report of a program can stay after the program has ended. So when there is no box, or for another agent, Rusterm asks `rustermd` whether the shell shows an empty prompt. If it does, the tab is a shell.
@@ -135,7 +136,7 @@ A tab whose program reports nothing gets its text as before, and the answer come
 | `rustermd` did not answer; the message was not typed, and a blank may be in the box when the answer says so | no |
 | The connection was lost while the message was typed; it may have been sent. No part of a message is typed a second time | no |
 
-**A half written line** in Codex or Antigravity (for `agy` the box is read as well): letters and pastes make one, Enter and Ctrl+C end it. An empty paste (⌘V without a text, #301) changes nothing. The keys Up, Down, Ctrl+P and Ctrl+N make one too, because they can bring back an older prompt; it stays one when Down leads back to an empty line. Escape, other arrows, page keys, other control keys and the mouse change nothing, and neither do keys that answer a question.
+**A half written line** in Codex or Antigravity (their box is read as well): letters and pastes make one, Enter and Ctrl+C end it. An empty paste (⌘V without a text, #301) changes nothing. The keys Up, Down, Ctrl+P and Ctrl+N make one too, because they can bring back an older prompt; it stays one when Down leads back to an empty line. Escape, other arrows, page keys, other control keys and the mouse change nothing, and neither do keys that answer a question.
 
 ## The shared way: an agent whose box can only be read
 
@@ -144,22 +145,47 @@ whose input box has no stash is typed into in one way
 (`src/deliver_agent.rs`): look until the box rests, paste, look again, press
 Enter once, and see that the box is empty. A text in the box is never joined,
 a question gets neither the text nor an Enter, and no Enter is pressed a second
-time. `agy` is the one entry of the table today.
-Codex comes with [#442](https://github.com/chrischeng-c4/rusterm/issues/442);
-until then a `codex` tab is typed into as the table at the top says.
+time. The table has `agy` and, since
+[#442](https://github.com/chrischeng-c4/rusterm/issues/442), `codex`.
 
-| The shared way asks the agent | For `agy` |
-|---|---|
-| which program its report names | `antigravity` |
-| the names of its process, to know it before the first report | `agy`, `antigravity` |
-| what is in the box: empty, a text, shell mode, or not known | [below](#antigravity-agy) |
-| whether the box holds exactly this message, also as a mark for a long paste | [below](#antigravity-agy) |
-| whether a paste that ends in `\` needs a blank behind it | yes; `codex` needs none ([codex.md](codex.md)) |
+| The shared way asks the agent | For `agy` | For `codex` |
+|---|---|---|
+| which program its report names | `antigravity` | `codex` |
+| the names of its process, to know it before the first report | `agy`, `antigravity` | `codex`, also below a `node` in front |
+| what is in the box: empty, a text, shell mode, or not known | [below](#antigravity-agy) | [below](#codex) |
+| whether the box holds exactly this message, also as a mark for a long paste | [below](#antigravity-agy) | [below](#codex) |
+| what is pasted | the message, with a blank behind a final `\` | the message with a blank behind it, and one in front of a first `!` |
+| what else stops the Enter | nothing | shell mode, an open menu |
+| which report counts | that of `agy`, [of this run](#a-report-of-an-earlier-run) | that of `codex`, of this run |
 
 Before the first report of an agent, a text with Enter is not typed when its
 process runs in front, also when the report of another program is still in the
 tab. Both ways of writing look: the direct one of the window, for a tab without
 a report, hands the message over.
+
+### A report of an earlier run
+
+A `done` or `error` stays in the tab when its program has ended. So an `agy` or
+`codex` that is started again must not count it: it can be asking to trust its
+folder. `rustermd` says which job sent a report, and it has to be the job in
+front.
+
+A `rustermd` of an earlier version does not say it:
+
+- For `codex` it then cannot be told, and no `done` or `error` counts. The sender
+  hears that. Pressing Enter in the tab once, with an empty box, ends it: a `done` or
+  `error` that the user has seen becomes `idle`.
+- For `agy` they count, as in 0.9.2: an `agy` that has just finished is the most
+  common receiver. So there an `agy` that was started again can be typed into
+  before its first report.
+
+The other states count, because such a `rustermd` drops them when their job
+loses the terminal.
+
+`codex` is also looked for below a `node` in front, as an install with npm
+starts it. That is not done when the `node` has itself reported another program,
+such as Claude Code with a `codex mcp-server` below it. With an older `rustermd`
+it is not done when the report names `claude-code`.
 
 **Claude Code does not use this way.** Its own puts a draft aside and gets it
 back (`Ctrl+S`, the stash), shows with a blank that the box takes input, waits
@@ -204,6 +230,54 @@ with an Enter behind a backslash was not measured. A report of `agy` that stays 
 has ended is told from a running one by the empty prompt of the shell, as for
 Codex. `tab send --no-enter` types exactly what it is told, as before.
 
+## Codex
+
+Issue [#442](https://github.com/chrischeng-c4/rusterm/issues/442). The same
+commands as for `agy`, and no stash either. The measurements are in
+[codex.md](codex.md#messages-the-input-box-measured-2026-12-27).
+
+| What the tab shows | What Rusterm does |
+|---|---|
+| Empty box: `›`, the cursor in the third column, nothing but the dim placeholder | Pastes the message, sees that the box holds exactly it, and presses Enter |
+| A text in the box, also with the cursor at its start | Does not type |
+| Shell mode | Does not type |
+| `codex` runs in front and has not reported yet | Does not type a text with Enter |
+| A question (`blocked`) | Does not type |
+| A line that may be half written in this window | Does not type |
+| `codex` works | The same as with an empty box: the message reaches the model at once |
+| No box that can be read: the cursor is hidden or outside the box, or there is no bracketed paste | Does not type, and says so |
+
+The box is read only when the cursor is shown and stands in it. It is the rows
+with the colour of the row of `›`, or what is between two rows of `─` when the
+terminal does not answer the colour queries. A message that `codex` shows as
+`[Pasted Content N chars]` counts when N is its number of letters. Of a message
+that is taller than the box only the end is in view, and only that is compared.
+
+**Never a command of the shell.** A message whose first letter is `!` gets a
+blank in front, so `codex` sends it to the model as text. Enter is not pressed in
+shell mode. A box of the user that is in shell mode gets nothing. In Claude Code
+`tab send '!ls'` runs the command, on purpose; in a `codex` tab it does not.
+`tab send --no-enter` types exactly what it is told.
+
+**Menus.** Every message gets a blank behind it: the menu of `codex` for a last
+word with `@` or `$` would take the Enter, and `codex` removes the blank from what
+it sends. Enter is not pressed while such a menu is open. A message that ends
+with `\` needs nothing else.
+
+**Commands with `/`** work as when the user types them: `tab send /status` runs
+it. `msg send` puts the name of the sender first, so its text is never a command. A text that starts with `/` and has more lines is not typed: `codex` would drop them. So a text of several lines that starts with a path such as `/tmp/x` is refused too.
+
+**The first report.** `codex` draws a box before it asks to trust a folder. So
+nothing is typed until the `codex` in front has reported in this run
+([above](#a-report-of-an-earlier-run)).
+
+The message is sent when the box is empty after Enter. When that does not show,
+because the text is still there (seen once in three tries while `codex` worked)
+or because a command has opened a page over the box, Enter is not pressed again
+and the answer says that nobody knows. A text that stays in the box stops the
+next message until the user sends or deletes it. The window shows nothing about
+it; that would need a design first.
+
 ## Limits
 
 - A busy `agy` can have opened a question that it has not drawn or reported
@@ -228,7 +302,12 @@ Codex. `tab send --no-enter` types exactly what it is told, as before.
 - A shell in whose tab the report of an `agy` stays, and that does not mark its
   prompt, gets no message: there is no box to read. `agy` takes its report back
   when it ends with `/exit`.
-- Claude Code and `agy` can change how their box looks. Then the box cannot be read, nothing is typed, and the sender is told. The tests use a stand-in and do not notice such a change.
+- After an update of Rusterm, the `rustermd` that still runs can be of an earlier version. Then `codex` gets no message after a turn, until Enter was pressed once in its tab, with an empty box.
+- A `codex` that never reports (`codex exec`, `codex login`, an older version) gets no text with Enter for as long as it runs. `tab send --no-enter` still types it.
+- Before its first report a `codex` is known by the name of the program in front, or of a program in the group of a `node` in front. Under another name the message is typed as into a shell. The install with npm was not tried.
+- A `tab send` to `codex` that names a command and gets an error from it (`/model and words`) is answered as sent: the box is empty, and nothing tells the two apart.
+- A menu of `codex` is known by the row "enter … esc close" above the box.
+- Claude Code, `agy` and `codex` can change how their box looks. Then the box cannot be read, nothing is typed, and the sender is told. The tests use a stand-in and do not notice such a change.
 - A question that appears between the last look and the Enter gets the Enter. That is some milliseconds. Keys of the user have the same risk.
 - With vim mode in normal mode a `!command` before a blank is text and not a command. So one of several lines, or one for a box with only blanks, is not sent there: it stays in the box, and the sender is told.
 - A report is lost at `Ctrl+Z` all the same when the program cleared it itself before it stopped, or when a process of the job that had the terminal has ended since the report, also a helper with the terminal. A program that writes nothing after `fg` has its report again when `rustermd` is next asked for it, so the window can show it late.
@@ -251,7 +330,7 @@ Codex. `tab send --no-enter` types exactly what it is told, as before.
 
 ## Tests
 
-`src/input_box.rs` tests the reading with screens like those of the measurement. `src/deliver_agy_tests.rs` holds the bytes and the refusals for `agy`, and `src/deliver_agent_tests.rs` the shared way for an agent that behaves as `codex` was measured to, with a box that is made up. `src/deliver.rs` tests the steps against a model of the box, with each way to stop. `tests/message_draft.rs` uses the real window, control socket and `rustermd` with a stand-in for Claude Code. `src/last_keys.rs` tests what counts as drawn. In the tests for late letters the stand-in takes the keys only when the test opens a gate, so they do not depend on the speed of the machine. The rule for late keys was not tried on the real Claude Code.
+`src/input_box.rs` tests the reading with screens like those of the measurement. `src/deliver_agy_tests.rs` holds the bytes and the refusals for `agy`, and `src/deliver_agent_tests.rs` those for `codex`, with a stand-in that draws the box as it was measured (`tests/support/fake_codex.rs`). `src/deliver.rs` tests the steps against a model of the box, with each way to stop. `tests/message_draft.rs` uses the real window, control socket and `rustermd` with a stand-in for Claude Code. `src/last_keys.rs` tests what counts as drawn. In the tests for late letters the stand-in takes the keys only when the test opens a gate, so they do not depend on the speed of the machine. The rule for late keys was not tried on the real Claude Code.
 
 The same code was tried by hand on the real Claude Code 2.1.357 on 2026-12-23, in a test process with its own settings folder and without the API, in both modes of `tui`:
 

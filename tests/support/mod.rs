@@ -7,6 +7,7 @@
 
 pub mod fake_agy;
 pub mod fake_claude;
+pub mod fake_codex;
 pub mod held;
 pub mod home;
 pub mod slow_app;

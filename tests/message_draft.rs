@@ -14,6 +14,7 @@ use rusterm::terminal::SpawnOptions;
 use serde_json::{json, Value};
 use support::fake_agy::FakeAgy;
 use support::fake_claude::FakeClaude;
+use support::fake_codex::FakeCodex;
 use support::home::Alone;
 use support::slow_app::{empty_home, App, ECHO};
 use support::slow_daemon::Cut;
@@ -710,13 +711,21 @@ fn stand_in_agy() {
         return;
     };
     let mut agy = FakeAgy::default();
+    // It reports the end of a turn and goes, as when it is killed.
+    if setup == "killed" {
+        print!("\x1b]7501;app=antigravity:state=done\x07");
+        let _ = std::io::stdout().flush();
+        std::thread::sleep(Duration::from_millis(500));
+        return;
+    }
     // It has not reported yet, and writes down what reaches it.
     // `stale`: the report of another program is still there.
     if matches!(setup.as_str(), "silent" | "stale") {
         if setup == "stale" {
             print!("\x1b]7501;app=codex:state=done\x07");
         }
-        print!("Antigravity CLI starts\r\n");
+        // On a line of its own, also behind what a run before it left.
+        print!("\r\nAntigravity CLI starts\r\n");
         let mut bytes = [0; 65536];
         loop {
             let _ = std::io::stdout().flush();
@@ -733,13 +742,7 @@ fn stand_in_agy() {
     }
     let mut bytes = [0; 65536];
     loop {
-        // SAFETY: the call fills a plain struct that is ours.
-        let columns = unsafe {
-            let mut size: libc::winsize = std::mem::zeroed();
-            libc::ioctl(0, libc::TIOCGWINSZ, &mut size);
-            size.ws_col
-        };
-        agy.columns = usize::from(columns);
+        agy.columns = columns();
         let mut out = std::io::stdout();
         let _ = out.write_all(agy.screen().as_bytes());
         let _ = out.flush();
@@ -748,6 +751,16 @@ fn stand_in_agy() {
             _ => return,
         }
     }
+}
+
+fn columns() -> usize {
+    // SAFETY: the call fills a plain struct that is ours.
+    let columns = unsafe {
+        let mut size: libc::winsize = std::mem::zeroed();
+        libc::ioctl(0, libc::TIOCGWINSZ, &mut size);
+        size.ws_col
+    };
+    usize::from(columns)
 }
 
 fn agy(setup: &str) -> SpawnOptions {
@@ -813,17 +826,25 @@ fn an_agy_that_has_not_reported_gets_nothing() {
             named.display()
         )
     });
+    // Each run is a job of its own, as in a shell of the user.
+    let (first, args) = (
+        folder.join("agy").display().to_string(),
+        "--exact stand_in_agy --ignored --nocapture",
+    );
+    let again = format!(
+        "stty raw -echo; set -m; AGY=killed '{first}' {args}; AGY=silent '{first}' {args}; :"
+    );
     let mut app = App::with("agy-starts", Clipboard::memory(), |client| {
         let [first, second] = programs.each_ref().map(|p| sh(p).env("AGY", "silent"));
         let stale = sh(&programs[0]).env("AGY", "stale");
-        for options in [sh(ECHO), first, second, stale] {
+        for options in [sh(ECHO), first, second, stale, sh(&again)] {
             let tab = SpawnSessionRequest::from_options("w".into(), options, false);
             client.spawn_session(tab).expect("spawn");
         }
     });
     // Without a report the window writes by itself, and with the report of
     // another program it hands the message over at once. Both look who runs.
-    for id in 1..=3 {
+    for id in 1..=4 {
         until(&app, id, "agy", |text| {
             text.contains("Antigravity CLI starts")
         });
@@ -837,6 +858,203 @@ fn an_agy_that_has_not_reported_gets_nothing() {
         let sent = answer(&mut app, &asked).expect("an answer");
         assert_eq!(sent["deliveries"][0]["status"], "failed", "{sent}");
         assert!(!screen(&app, id).contains("GOT<"), "{}", screen(&app, id));
+    }
+    std::fs::remove_dir_all(&folder).expect("removed");
+}
+
+/// Runs in a tab: `CODEX` says how it starts.
+#[test]
+#[ignore = "the stand-in for Codex CLI"]
+fn stand_in_codex() {
+    let Ok(setup) = std::env::var("CODEX") else {
+        return;
+    };
+    let show = |text: &str| {
+        print!("{text}");
+        let _ = std::io::stdout().flush();
+    };
+    let mut codex = FakeCodex::default();
+    match setup.as_str() {
+        // As one that was killed: its last report stays.
+        "killed" => return show("\x1b]7501;app=codex:state=done\x07"),
+        // Another agent that is a `node`, with a `codex` below it that serves
+        // it: the message is for the agent.
+        "serves" => {
+            let program = std::env::var("BELOW").expect("the program");
+            let mut child = std::process::Command::new(program)
+                .args(["--exact", "stand_in_codex", "--ignored", "--nocapture"])
+                .env("CODEX", "child")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("the program");
+            show("\x1b]7501;app=other-agent:state=idle\x07\r\nOpenAI Codex serves\r\n");
+            let mut bytes = [0; 65536];
+            while let Ok(n @ 1..) = std::io::stdin().read(&mut bytes) {
+                show(&format!("GOT<{}>", bytes[..n].escape_ascii()));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        "child" => return std::thread::sleep(Duration::from_secs(120)),
+        // The wrapper of npm: `node`, with the program below it.
+        "wrapper" => {
+            let program = std::env::var("BELOW").expect("the program");
+            let status = std::process::Command::new(program)
+                .args(["--exact", "stand_in_codex", "--ignored", "--nocapture"])
+                .env("CODEX", "silent")
+                .status()
+                .expect("the program");
+            assert!(status.success());
+            return;
+        }
+        // The box is there, and its first report is not. `late`: the question
+        // about the folder comes 2 s later.
+        "silent" | "stale" | "late" => {
+            if setup == "stale" {
+                show("\x1b]7501;app=antigravity:state=done\x07");
+            }
+            show(&codex.screen_without_report());
+            if setup == "late" {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(2));
+                    codex.asks = true;
+                    print!("{}", codex.screen());
+                    let _ = std::io::stdout().flush();
+                });
+            }
+            let mut bytes = [0; 65536];
+            loop {
+                match std::io::stdin().read(&mut bytes) {
+                    Ok(n @ 1..) => show(&format!("GOT<{}>", bytes[..n].escape_ascii())),
+                    _ => return,
+                }
+            }
+        }
+        _ => assert_eq!(setup, ""),
+    }
+    let mut bytes = [0; 65536];
+    loop {
+        codex.columns = columns();
+        show(&codex.screen());
+        match std::io::stdin().read(&mut bytes) {
+            Ok(n @ 1..) => codex.key(&bytes[..n]),
+            _ => return,
+        }
+    }
+}
+
+/// A folder with copies of this test under the names of programs.
+fn programs(folder: &str, names: &[&str]) -> std::path::PathBuf {
+    let folder = std::env::temp_dir().join(format!("rusterm-{folder}-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("a folder");
+    for name in names {
+        // A link would run under the name of its target.
+        let me = std::env::current_exe().expect("this test");
+        std::fs::copy(me, folder.join(name)).expect("a copy");
+    }
+    folder
+}
+
+#[test]
+fn codex_gets_a_message_once() {
+    empty_home();
+    let me = std::env::current_exe().expect("this test");
+    let run = format!(
+        "stty raw -echo; exec '{}' --exact stand_in_codex --ignored --nocapture",
+        me.display()
+    );
+    let mut app = App::with("codex", Clipboard::memory(), |client| {
+        for options in [sh(ECHO), sh(&run).env("CODEX", "")] {
+            let tab = SpawnSessionRequest::from_options("w".into(), options, false);
+            client.spawn_session(tab).expect("spawn");
+        }
+    });
+    until(&app, 1, "codex", |text| text.contains("OpenAI Codex"));
+
+    let sent = send(&mut app, 1, "one\ntwo").expect("sent");
+    assert_eq!(sent["sent"], true, "{sent}");
+    let asked = ask(
+        &app,
+        "msg.send",
+        json!({"to": "1", "message": "!see @file"}),
+    );
+    let sent = answer(&mut app, &asked).expect("an answer");
+    assert_eq!(sent["deliveries"][0]["status"], "delivered", "{sent}");
+    let sent = send(&mut app, 1, "!touch x").expect("sent");
+    assert_eq!(sent["sent"], true, "{sent}");
+    let text = screen(&app, 1);
+    assert!(text.contains("SENT<one|two>"), "{text}");
+    assert!(text.contains("!see @file>"), "{text}");
+    assert!(text.contains("SENT<!touch x>"), "{text}");
+}
+
+/// The box that `codex` draws before its first report proves nothing: the
+/// question about the folder can follow. A report that an earlier run or
+/// another program has left does not count.
+#[test]
+fn a_codex_that_has_not_reported_gets_nothing() {
+    empty_home();
+    let folder = programs("codex-starts", &["codex", "node"]);
+    let codex = folder.join("codex").display().to_string();
+    let node = folder.join("node").display().to_string();
+    let args = "--exact stand_in_codex --ignored --nocapture";
+    let alone = |program: &str| format!("stty raw -echo; exec '{program}' {args}");
+    // Each run is a job of its own, as in a shell of the user.
+    let again = format!(
+        "stty raw -echo; set -m; CODEX=killed '{codex}' {args}; CODEX=silent '{codex}' {args}; :"
+    );
+    let mut app = App::with("codex-starts", Clipboard::memory(), |client| {
+        let tabs = [
+            sh(ECHO),
+            sh(&alone(&codex)).env("CODEX", "silent"),
+            sh(&alone(&codex)).env("CODEX", "stale"),
+            sh(&again),
+            sh(&alone(&node))
+                .env("CODEX", "wrapper")
+                .env("BELOW", codex.as_str()),
+            sh(&alone(&codex)).env("CODEX", "late"),
+        ];
+        for options in tabs {
+            let tab = SpawnSessionRequest::from_options("w".into(), options, false);
+            client.spawn_session(tab).expect("spawn");
+        }
+        let serves = sh(&alone(&node))
+            .env("CODEX", "serves")
+            .env("BELOW", codex.as_str());
+        let tab = SpawnSessionRequest::from_options("w".into(), serves, false);
+        client.spawn_session(tab).expect("spawn");
+    });
+    until(&app, 6, "the node", |text| text.contains("serves"));
+    send(&mut app, 6, "for the node").expect("it is not codex");
+    until(&app, 6, "the message", |text| {
+        text.replace('\n', "").contains("for the node")
+    });
+    let refused = |app: &mut App, id: u64, why: &str| {
+        let error = send(app, id, "the message").expect_err("nothing to type into");
+        assert!(error.contains(why), "{id}: {error}");
+        let asked = ask(
+            app,
+            "msg.send",
+            json!({"to": id.to_string(), "message": "the message"}),
+        );
+        let sent = answer(app, &asked).expect("an answer");
+        assert_eq!(sent["deliveries"][0]["status"], "failed", "{id}: {sent}");
+        let text = screen(app, id);
+        assert!(!text.contains("GOT<"), "{id}: {text}");
+    };
+    // The late one first: its question is not there yet. The message is tried
+    // while it comes up, and afterwards.
+    until(&app, 5, "codex", |text| text.contains("OpenAI Codex"));
+    send(&mut app, 5, "the message").expect_err("no report, then a question");
+    until(&app, 5, "the question", |text| {
+        text.contains("Yes, proceed")
+    });
+    refused(&mut app, 5, "waits for an answer");
+    for id in 1..=4 {
+        until(&app, id, "codex", |text| text.contains("OpenAI Codex"));
+        refused(&mut app, id, "has not reported");
     }
     std::fs::remove_dir_all(&folder).expect("removed");
 }

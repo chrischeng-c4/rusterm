@@ -1,48 +1,14 @@
-//! The shared way of typing (#438), for an agent that is not in the table yet,
-//! against a stand-in for `codex`. The rules are in
-//! `docs/message-and-draft.md`.
+//! Messages into the box of `codex` (#442), against a stand-in that behaves as
+//! measured (docs/codex.md). The rules are in `docs/message-and-draft.md`.
 
-use super::agent::{same_text, Agent, AGENTS};
+use super::agent::{Agent, AGENTS};
 use super::*;
-use crate::input_box::Content;
-use crate::terminal::{program_status_from_vt, snapshot_from_vt, Snapshot};
-use crate::Program;
+use crate::terminal::{program_status_from_vt, snapshot_from_vt};
 use std::sync::Arc;
 
 #[path = "../tests/support/fake_codex.rs"]
 mod fake_codex;
 use fake_codex::FakeCodex;
-
-/// What is needed of the box of the stand-in.
-fn read(screen: &Snapshot) -> Option<Content> {
-    let rows: Vec<String> = (0..screen.size.rows)
-        .map(|row| screen.row_text(row).trim_end().to_owned())
-        .collect();
-    let at = rows.iter().position(|row| row.starts_with('›'))?;
-    let text = rows[at..]
-        .iter()
-        .map(|row| row.chars().skip(2).collect::<String>())
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim_end()
-        .to_owned();
-    Some(match text.is_empty() {
-        true => Content::Empty,
-        false => Content::Draft(text),
-    })
-}
-
-fn holds(found: &Content, text: &str) -> bool {
-    matches!(found, Content::Draft(seen) if same_text(seen, text))
-}
-
-const CODEX: Agent = Agent {
-    program: Program::Codex,
-    names: &[b"codex"],
-    read,
-    holds,
-    blank_after_backslash: false,
-};
 
 struct CodexTab {
     codex: FakeCodex,
@@ -55,19 +21,28 @@ struct CodexTab {
     screen: Option<String>,
     /// The program in front of the terminal is `codex`.
     in_front: bool,
+    /// Its `rustermd` does not say which job sent a report.
+    old_rustermd: bool,
+    /// The agent in front is below a `node`.
+    wrapped: bool,
+    /// The job in front: 0 is the one that the stand-in reports from.
+    job: u32,
 }
 
 impl CodexTab {
     fn new(codex: FakeCodex) -> Self {
         Self {
             codex,
-            agents: &[CODEX],
+            agents: AGENTS,
             typed: 0,
             half: false,
             time: Instant::now(),
             writes: Vec::new(),
             screen: None,
             in_front: false,
+            old_rustermd: false,
+            wrapped: false,
+            job: 0,
         }
     }
 
@@ -85,12 +60,25 @@ impl CodexTab {
 }
 
 impl Tab for CodexTab {
+    fn wrapped(&mut self) -> bool {
+        self.wrapped
+    }
+
+    fn front_job(&mut self) -> Option<u32> {
+        Some(self.job)
+    }
+
     fn look(&mut self) -> io::Result<Now> {
         let screen = self.screen.clone().unwrap_or_else(|| self.codex.screen());
+        let columns = self.codex.columns as u16;
+        let mut status = program_status_from_vt(screen.as_bytes());
+        if let Some(status) = status.as_mut().filter(|_| self.old_rustermd) {
+            status.job = None;
+        }
         Ok(Now {
-            screen: Arc::new(snapshot_from_vt(100, 60, screen.as_bytes())),
+            screen: Arc::new(snapshot_from_vt(columns, 40, screen.as_bytes())),
             exit: None,
-            status: program_status_from_vt(screen.as_bytes()),
+            status,
             typed: self.typed,
         })
     }
@@ -126,7 +114,8 @@ impl Tab for CodexTab {
     }
 
     fn in_front(&mut self) -> Option<&'static Agent> {
-        self.in_front.then(|| &self.agents[0])
+        let codex = |agent: &&Agent| agent.program == Program::Codex;
+        self.agents.iter().find(codex).filter(|_| self.in_front)
     }
 }
 
@@ -142,11 +131,12 @@ fn a_message_is_pasted_and_entered_once() {
     let mut tab = CodexTab::new(FakeCodex::default());
     assert_eq!(tab.send("one\ntwo"), Answer::Sent(Draft::None));
     assert_eq!(tab.codex.sent, ["one\ntwo"]);
-    assert_eq!(tab.writes, [&b"\x1b[200~one\rtwo\x1b[201~"[..], b"\r"]);
+    // With the blank that closes a menu, which `codex` does not send.
+    assert_eq!(tab.writes, [&b"\x1b[200~one\rtwo \x1b[201~"[..], b"\r"]);
 }
 
 #[test]
-fn a_paste_that_ends_in_a_backslash_gets_no_blank() {
+fn a_message_that_ends_in_a_backslash_is_sent_as_it_is() {
     let mut tab = CodexTab::new(FakeCodex::default());
     assert_eq!(tab.send("C:\\"), Answer::Sent(Draft::None));
     assert_eq!(tab.codex.sent, ["C:\\"]);
@@ -184,7 +174,7 @@ fn an_enter_without_effect_is_not_known_and_not_pressed_again() {
     tab.writes.clear();
     assert_eq!(tab.send("again"), not(Why::DraftThere));
     assert!(tab.writes.is_empty(), "{:?}", tab.writes);
-    assert_eq!(tab.codex.text, "hi");
+    assert_eq!(tab.codex.text.trim(), "hi");
 }
 
 #[test]
@@ -214,19 +204,247 @@ fn nothing_is_typed_before_the_first_report() {
 #[test]
 fn nothing_is_typed_when_another_agent_runs_than_the_report_names() {
     let mut tab = CodexTab::new(FakeCodex::default());
-    tab.agents = &[CODEX, super::agy::AGY];
     tab.screen = Some("\x1b[?2004h\x1b]7501;app=antigravity:state=done\x07Trust?".into());
     tab.in_front = true;
     assert_eq!(tab.send("hi"), not(Why::NotReported(Program::Codex)));
     assert!(tab.writes.is_empty(), "{:?}", tab.writes);
 }
 
-/// Until #442 puts it into the table, a `codex` tab is typed into as before.
+/// A `rustermd` of an earlier version does not say which job sent a result. For
+/// `codex` it does not count, and the sender hears what helps. For `agy` it
+/// does (`deliver_agy_tests.rs`).
 #[test]
-fn codex_is_not_in_the_table_yet() {
-    assert!(AGENTS.iter().all(|agent| agent.program != Program::Codex));
+fn a_result_without_its_job_does_not_count() {
     let mut tab = CodexTab::new(FakeCodex::default());
-    tab.agents = AGENTS;
+    tab.screen = Some("\x1b[?2004h\x1b]7501;app=codex:state=done\x07Trust?".into());
+    tab.in_front = true;
+    tab.old_rustermd = true;
+    let answer = tab.send("hi");
+    assert_eq!(answer, not(Why::UnknownJob));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+    let (reason, _) = answer.not_sent().expect("why");
+    assert!(reason.contains("cannot tell"), "{reason}");
+    assert!(reason.contains("press Enter in the tab once"), "{reason}");
+}
+
+/// A tab with a `node` in front that has a `codex` below it, and `report`.
+fn below_node(report: &str) -> CodexTab {
+    let mut tab = CodexTab::new(FakeCodex::default());
+    tab.screen = Some(format!("\x1b[?2004h\x1b]7501;{report}\x07> "));
+    tab.in_front = true;
+    tab.wrapped = true;
+    tab
+}
+
+/// Claude Code from npm is a `node`, and can have `codex mcp-server` below it.
+#[test]
+fn a_node_that_reports_itself_is_not_the_codex_below_it() {
+    let mut tab = below_node("app=other-agent:state=idle");
     assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
-    assert_eq!(tab.writes, [&b"hi"[..], b"\r"]);
+
+    // An older `rustermd` says no job, and the name of the report is all.
+    let mut tab = below_node("app=claude-code:state=idle");
+    tab.old_rustermd = true;
+    assert_eq!(tab.send("hi"), not(Why::NoBox));
+}
+
+#[test]
+fn a_report_of_an_earlier_job_does_not_name_the_node_in_front() {
+    let mut tab = below_node("app=other-agent:state=done");
+    tab.job = 7;
+    assert_eq!(tab.send("hi"), not(Why::NotReported(Program::Codex)));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+}
+
+/// The name of the program itself tells, whatever it reports.
+#[test]
+fn a_codex_in_front_is_codex_also_with_another_report() {
+    let mut tab = below_node("app=other-agent:state=idle");
+    tab.wrapped = false;
+    assert_eq!(tab.send("hi"), not(Why::NotReported(Program::Codex)));
+}
+
+#[test]
+fn a_command_with_more_lines_is_refused() {
+    for text in ["/status\nand more", "/zzz\r\nmore"] {
+        let mut tab = CodexTab::new(FakeCodex::default());
+        let answer = tab.send(text);
+        assert_eq!(answer, not(Why::CommandLines), "{text:?}");
+        assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+        let (reason, _) = answer.not_sent().expect("why");
+        assert!(reason.contains("lines"), "{reason}");
+    }
+    // A new line at the end is no other line, and behind a blank it is a text.
+    for text in ["/status\n", " /status\nand more"] {
+        let mut tab = CodexTab::new(FakeCodex::default());
+        assert_eq!(tab.send(text), Answer::Sent(Draft::None), "{text:?}");
+    }
+}
+
+fn not_entered(tab: &CodexTab) {
+    let enters = tab.writes.iter().filter(|w| *w == ENTER).count();
+    assert_eq!(enters, 0, "{:?}", tab.writes);
+    assert!(tab.codex.sent.is_empty() && tab.codex.ran.is_empty());
+}
+
+fn reason(answer: Answer) -> String {
+    answer.not_sent().expect("not sent").0
+}
+
+/// The shell mode of `codex` runs a command without asking.
+#[test]
+fn a_message_is_never_a_command_of_the_shell() {
+    let long = format!("!touch {}", "x".repeat(1200));
+    for text in [
+        "!touch x",
+        "! touch x",
+        "!touch x\nand more",
+        &long,
+        "\x1b!touch x",
+        "\n!touch x",
+    ] {
+        let mut tab = CodexTab::new(FakeCodex::default());
+        assert_eq!(tab.send(text), Answer::Sent(Draft::None), "{text:?}");
+        assert!(tab.codex.ran.is_empty(), "{:?}", tab.codex.ran);
+        let want = text.replace('\x1b', "");
+        assert_eq!(tab.codex.sent, [want.trim()], "{text:?}");
+    }
+}
+
+#[test]
+fn a_box_of_the_user_in_shell_mode_gets_nothing() {
+    for command in ["", "env"] {
+        let mut tab = CodexTab::new(FakeCodex::default());
+        tab.codex.key(b"!");
+        tab.codex.key(command.as_bytes());
+        let answer = tab.send("hi");
+        let why = if command.is_empty() {
+            Why::ShellMode
+        } else {
+            Why::DraftThere
+        };
+        assert_eq!(answer, not(why));
+        assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+    }
+}
+
+#[test]
+fn no_enter_when_the_box_is_in_shell_mode_after_the_paste() {
+    let mut tab = CodexTab::new(FakeCodex {
+        shell_after_paste: true,
+        ..FakeCodex::default()
+    });
+    let answer = tab.send("hi");
+    let why = reason(answer);
+    assert!(why.contains("shell mode"), "{why}");
+    not_entered(&tab);
+}
+
+/// An Enter at the menu of `@` or `$` completes a name and sends nothing.
+#[test]
+fn a_last_word_that_opens_a_menu_is_sent() {
+    for text in ["see @file", "use $skill", "see\n@file", "@file"] {
+        let mut tab = CodexTab::new(FakeCodex::default());
+        assert_eq!(tab.send(text), Answer::Sent(Draft::None), "{text:?}");
+        assert_eq!(tab.codex.sent, [text]);
+    }
+}
+
+#[test]
+fn no_enter_while_a_menu_is_open() {
+    let mut tab = CodexTab::new(FakeCodex {
+        menu_stays: true,
+        ..FakeCodex::default()
+    });
+    let why = reason(tab.send("hi"));
+    assert!(why.contains("menu"), "{why}");
+    not_entered(&tab);
+}
+
+/// More than 1000 letters are shown as `[Pasted Content N chars]`.
+#[test]
+fn a_long_message_is_known_by_its_mark() {
+    for text in [
+        "y".repeat(999),
+        "y".repeat(1500),
+        "中".repeat(1100),
+        "a line\n".repeat(200),
+    ] {
+        for columns in [100, 20] {
+            let mut tab = CodexTab::new(FakeCodex {
+                columns,
+                height: 30,
+                ..FakeCodex::default()
+            });
+            if columns == 20 && text.chars().count() < 1000 {
+                continue;
+            }
+            let answer = tab.send(&text);
+            let chars = text.chars().count();
+            assert_eq!(
+                answer,
+                Answer::Sent(Draft::None),
+                "{columns} {chars} {}",
+                tab.codex.screen()
+            );
+            assert_eq!(tab.codex.sent, [text.trim()]);
+        }
+    }
+    let mut tab = CodexTab::new(FakeCodex {
+        miscounts: 1,
+        ..FakeCodex::default()
+    });
+    assert_eq!(tab.send(&"y".repeat(1500)), not(Why::NotShown));
+    not_entered(&tab);
+}
+
+#[test]
+fn of_a_message_taller_than_the_box_the_end_is_compared() {
+    let text: String = (0..60).map(|n| format!("row {n}\n")).collect();
+    let mut tab = CodexTab::new(FakeCodex::default());
+    assert_eq!(tab.send(&text), Answer::Sent(Draft::None));
+    assert_eq!(tab.codex.sent, [text.trim()]);
+}
+
+#[test]
+fn the_box_is_read_without_colours_too() {
+    let mut tab = CodexTab::new(FakeCodex {
+        no_colors: true,
+        ..FakeCodex::default()
+    });
+    assert_eq!(tab.send("one\n\nthree"), Answer::Sent(Draft::None));
+    tab.codex.key(b"mine");
+    assert_eq!(tab.send("hi"), not(Why::DraftThere));
+    assert_eq!(tab.codex.text, "mine");
+}
+
+/// The placeholder is dim, a text is not, also with the cursor at its start.
+#[test]
+fn a_text_behind_the_cursor_is_a_draft() {
+    for (text, no_colors) in [
+        ("mine", false),
+        ("\nmine", false),
+        ("\n\nmine", true),
+        ("Ask Codex to do anything", false),
+    ] {
+        let mut tab = CodexTab::new(FakeCodex {
+            text: text.into(),
+            at_start: true,
+            no_colors,
+            ..FakeCodex::default()
+        });
+        assert_eq!(tab.send("hi"), not(Why::DraftThere), "{text:?}");
+        assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+    }
+}
+
+/// The status page or the list of models: the cursor is hidden.
+#[test]
+fn a_page_over_the_box_gets_nothing() {
+    let mut tab = CodexTab::new(FakeCodex {
+        page: true,
+        ..FakeCodex::default()
+    });
+    assert_eq!(tab.send("hi"), not(Why::NoBox));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
 }

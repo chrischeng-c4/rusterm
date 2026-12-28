@@ -75,6 +75,7 @@ fn a_report_before_the_process_is_seen_forgets_nothing() {
         message: None,
         progress: None,
         subtasks: 0,
+        job: None,
     };
     shown.session_changed(1, None, Some(&report), None, false);
     let shown = after(shown, false, info("c", None));
@@ -339,6 +340,7 @@ fn the_own_one_stays_when_a_report_comes_before_the_process_after_a_restart() {
         message: None,
         progress: None,
         subtasks: 0,
+        job: None,
     };
     shown.session_changed(1, None, Some(&report), None, false);
     // And the window starts again before the process is seen.

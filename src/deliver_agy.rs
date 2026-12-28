@@ -10,11 +10,20 @@ pub(crate) const AGY: Agent = Agent {
     program: Program::Agy,
     // The second is what the `agy` of Homebrew starts.
     names: &[b"agy", b"antigravity"],
+    wrappers: &[],
     read,
     holds,
-    // As for Claude Code. Not measured with `agy`.
-    blank_after_backslash: true,
+    refuses: |_| None,
+    pasted,
+    hindrance: |_| None,
 };
+
+/// An Enter right behind a backslash only makes a new line. As for Claude Code;
+/// not measured with `agy`.
+fn pasted(text: &str) -> String {
+    let blank = if text.ends_with('\\') { " " } else { "" };
+    format!("{text}{blank}")
+}
 
 fn read(screen: &Snapshot) -> Option<Content> {
     input_box::read_agy(screen).map(|found| found.content)
@@ -22,8 +31,8 @@ fn read(screen: &Snapshot) -> Option<Content> {
 
 /// Whether the box holds `text` and nothing else. A long text is shown as
 /// `[Pasted text #1 +40 lines]`, or as `[Pasted text #1 3000 chars]`.
-fn holds(found: &Content, text: &str) -> bool {
-    let Content::Draft(seen) = found else {
+fn holds(screen: &Snapshot, text: &str) -> bool {
+    let Some(Content::Draft(seen)) = &read(screen) else {
         return false;
     };
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
