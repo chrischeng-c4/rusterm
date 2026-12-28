@@ -1835,6 +1835,52 @@ fn the_tool_cli_help_and_skill_take_codex() {
     assert!(skill.contains("codex"), "{skill}");
 }
 
+/// (#444) Codex and `agy` do not auto-discover Claude Code's plugin skills;
+/// `rusterm help wt` exposes the embedded `SKILL.md` offline (no window, no
+/// agent settings) with explicit `--agent` examples and no `--effort` on codex.
+#[test]
+fn help_wt_exposes_embedded_skill_offline_for_all_agents() {
+    let raw_skill = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin/skills/new-wt/SKILL.md"),
+    )
+    .expect("SKILL.md");
+    let body = raw_skill
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .expect("YAML frontmatter")
+        .1
+        .trim();
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let line = words(&["rusterm", "help", "wt"]);
+    let code = rusterm::cli::run_with_io(&line, Path::new("/nonexistent"), None, &mut out, &mut err);
+    assert_eq!(code, Some(0));
+    let help = String::from_utf8(out).unwrap();
+    assert!(
+        help.contains(body),
+        "`rusterm help wt` must include the embedded SKILL.md body"
+    );
+
+    // Explicit `--agent` examples for all three agents, and codex omits `--effort`.
+    assert!(body.contains("--agent claude"), "{body}");
+    assert!(body.contains("--agent agy"), "{body}");
+    let codex_line = body
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("rusterm wt new ") && line.contains("--agent codex"))
+        .expect("SKILL.md must include an explicit `rusterm wt new ... --agent codex` example");
+    assert!(
+        !codex_line.contains("--effort"),
+        "codex example must omit --effort: {codex_line}"
+    );
+    let lower = body.to_lowercase();
+    assert!(
+        lower.contains("authorized") || lower.contains("requested"),
+        "SKILL.md must require authorization: {body}"
+    );
+}
+
 #[test]
 fn wt_exec_starts_codex_once_and_never_falls_back_to_claude_after_cleanup() {
     let world = World::new();

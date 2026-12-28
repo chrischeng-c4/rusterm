@@ -580,41 +580,18 @@ mod tests {
         fs::remove_dir_all(data).unwrap();
     }
 
-    /// Strictly parses `hooks.SessionStart=[{hooks=[{type="command",command=<TOML basic string>}]}]`
-    /// per TOML 1.0 basic-string escaping rules and returns the decoded command.
+    /// Parses `hooks.SessionStart=[{hooks=[{type="command",command=...}]}]`
+    /// with the real `toml_edit` parser and returns the decoded command.
     fn parse_codex_hook_command(hook_cfg: &str) -> String {
-        let rest = hook_cfg
-            .strip_prefix(r#"hooks.SessionStart=[{hooks=[{type="command",command=""#)
-            .and_then(|s| s.strip_suffix(r#""}]}]"#))
-            .unwrap_or_else(|| panic!("unexpected codex hook TOML shape: {hook_cfg}"));
-        let mut out = String::new();
-        let mut chars = rest.chars();
-        while let Some(c) = chars.next() {
-            assert!(
-                !c.is_control() && c != '"',
-                "unescaped char {c:?} in TOML basic string: {hook_cfg}"
-            );
-            if c != '\\' {
-                out.push(c);
-                continue;
-            }
-            match chars.next().expect("dangling backslash in TOML string") {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                'b' => out.push('\u{0008}'),
-                'f' => out.push('\u{000C}'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'u' => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    let code = u32::from_str_radix(&hex, 16).expect("valid \\uXXXX");
-                    out.push(char::from_u32(code).expect("valid scalar"));
-                }
-                other => panic!("invalid TOML escape \\{other} in {hook_cfg}"),
-            }
-        }
-        out
+        let doc: toml_edit::DocumentMut = hook_cfg
+            .parse()
+            .unwrap_or_else(|e| panic!("invalid TOML in codex -c {hook_cfg:?}: {e}"));
+        let entry = &doc["hooks"]["SessionStart"][0]["hooks"][0];
+        assert_eq!(entry["type"].as_str(), Some("command"), "{hook_cfg}");
+        entry["command"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing command string in {hook_cfg}"))
+            .to_owned()
     }
 
     #[test]
@@ -681,7 +658,7 @@ mod tests {
     #[test]
     fn codex_and_agy_hooks_survive_quotes_spaces_and_special_chars_in_path() {
         let root = std::env::temp_dir().join(format!(
-            "rt-sh-{}-special 'sq' \"dq\" \\bs $HOME",
+            "rt-sh-{}-special 'sq' \"dq\" \\bs $HOME \u{007f}del",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
@@ -691,11 +668,14 @@ mod tests {
         let value = agent_args(&data).unwrap();
         let all: Value = serde_json::from_str(&value).unwrap();
 
-        // Codex: TOML parse -> /bin/sh -c -> prints codex.json once in a tab, `{}` when off.
+        // Codex: real TOML parse (U+007F must be escaped as \u007F) -> /bin/sh -c
+        // -> prints codex.json once in a tab, `{}` when off.
         let hook_cfg = all["codex"]["more"]["args"][1]
             .as_str()
             .expect("codex hook config");
+        assert!(!hook_cfg.contains('\u{007f}'), "raw U+007F is invalid TOML");
         let codex_cmd = parse_codex_hook_command(hook_cfg);
+        assert!(codex_cmd.contains('\u{007f}'), "{codex_cmd:?}");
         let run_sh = |cmd: &str, env: &[(&str, &str)]| {
             let out = Command::new("/bin/sh")
                 .args(["-c", cmd])
