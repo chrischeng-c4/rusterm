@@ -94,6 +94,14 @@ pub(crate) trait Tab {
     fn in_front(&mut self) -> Option<&'static Agent> {
         None
     }
+    /// The one of [`Self::in_front`] is below a wrapper such as `node`.
+    fn wrapped(&mut self) -> bool {
+        false
+    }
+    /// The job in front, as a report names its sender.
+    fn front_job(&mut self) -> Option<u32> {
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -199,8 +207,17 @@ pub enum Why {
     QuestionCame,
     /// The same in `agy`, whose box keeps the text behind the question.
     QuestionBehind,
+    /// The box is in shell mode behind the paste.
+    ShellBehind,
+    /// A menu is open behind the paste.
+    MenuBehind,
     /// The agent runs, and nothing tells yet what it shows.
     NotReported(Program),
+    /// The report names the agent in front, and an older `rustermd` does not
+    /// say whether it is of this run.
+    UnknownJob,
+    /// A command of the agent with more lines, which it would lose.
+    CommandLines,
     OtherInput,
     /// The same behind the message, so an Enter there has sent it.
     TypedBehind,
@@ -233,6 +250,7 @@ impl Why {
                 | Self::HasDraft
                 | Self::DraftThere
                 | Self::NotReported(_)
+                | Self::UnknownJob
                 | Self::Slow
         )
     }
@@ -264,6 +282,24 @@ impl Why {
             Self::QuestionBehind => {
                 "a question came up while the message was typed, so Enter was not pressed; \
                  the message can still be in the input box"
+            }
+            Self::ShellBehind => {
+                "the input box is in shell mode, so Enter was not pressed; \
+                 the message can still be in the input box"
+            }
+            Self::MenuBehind => {
+                "a menu is open at the input box, so Enter was not pressed; \
+                 the message can still be in the input box"
+            }
+            Self::UnknownJob => concat!(
+                "this ",
+                crate::names::daemon!(),
+                " cannot tell whether the report belongs to the running codex, \
+                 so nothing was typed; press Enter in the tab once, with an empty box"
+            ),
+            Self::CommandLines => {
+                "a message that starts with / is a command of codex, and its other lines \
+                 would be lost, so nothing was typed"
             }
             Self::NotReported(Program::Codex) => {
                 "codex has not reported its state yet, so nothing was typed"
@@ -599,8 +635,30 @@ fn attempt(
     // allows. A report of another one can still be there. Keys alone go in as
     // told.
     let front = (!text.trim().is_empty()).then(|| tab.in_front()).flatten();
-    if let Some(front) = front.filter(|front| !front.reports(&now)) {
-        return Ok(Err(Why::NotReported(front.program)));
+    if let Some(front) = front {
+        // An earlier run can have left its report: of its reports, only a
+        // result stays when it ends. An older `rustermd` does not say which job
+        // sent one.
+        let job = tab.front_job();
+        let status = now.status.as_ref();
+        // A `node` that reports itself is not the agent below it, such as
+        // Claude Code with a `codex mcp-server`.
+        let itself = status.is_some_and(|status| match status.job {
+            Some(of) => job == Some(of) && !front.reports(&now),
+            None => status.app.as_deref() == Some("claude-code"),
+        });
+        if !(itself && tab.wrapped()) {
+            let other = status.and_then(|status| status.job);
+            if !front.reports(&now) || other.is_some_and(|of| job.is_some_and(|job| job != of)) {
+                return Ok(Err(Why::NotReported(front.program)));
+            }
+            // A worker that has just finished is the most common receiver, so
+            // for `agy` such a result counts, as before.
+            let result = status.is_some_and(|s| s.job.is_none() && s.state.is_a_result());
+            if result && front.program == Program::Codex {
+                return Ok(Err(Why::UnknownJob));
+            }
+        }
     }
     if now
         .status
@@ -1189,6 +1247,12 @@ impl Tab for Direct<'_> {
     fn in_front(&mut self) -> Option<&'static Agent> {
         agent::in_front(self.agents(), self.to.pid())
     }
+    fn wrapped(&mut self) -> bool {
+        agent::wrapped(self.agents(), self.to.pid())
+    }
+    fn front_job(&mut self) -> Option<u32> {
+        agent::front_job(self.to.pid())
+    }
 }
 
 /// A tab that is only looked at, each time in its turn of the queue. The screen
@@ -1258,6 +1322,12 @@ impl Tab for Watched<'_> {
     fn in_front(&mut self) -> Option<&'static Agent> {
         agent::in_front(self.agents(), self.to.pid())
     }
+    fn wrapped(&mut self) -> bool {
+        agent::wrapped(self.agents(), self.to.pid())
+    }
+    fn front_job(&mut self) -> Option<u32> {
+        agent::front_job(self.to.pid())
+    }
 }
 
 #[path = "deliver_agent.rs"]
@@ -1265,6 +1335,9 @@ pub(crate) mod agent;
 
 #[path = "deliver_agy.rs"]
 mod agy;
+
+#[path = "deliver_codex.rs"]
+mod codex;
 
 #[cfg(test)]
 #[path = "deliver_agy_tests.rs"]
@@ -2796,10 +2869,10 @@ mod tests {
     fn a_program_that_got_its_answer_gets_the_message_later() {
         let message = message("hi");
         let mut tab = Model::new(FakeClaude::default());
-        tab.screen = Some("\x1b]7501;app=codex:state=blocked\x07> ".into());
+        tab.screen = Some("\x1b]7501;app=other-agent:state=blocked\x07> ".into());
         let answer = try_now(&mut tab, &message);
         assert!(matches!(answer, Answer::Not { why, .. } if why.passes()));
-        tab.screen = Some("\x1b]7501;app=codex:state=idle\x07> ".into());
+        tab.screen = Some("\x1b]7501;app=other-agent:state=idle\x07> ".into());
         assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
         assert_eq!(tab.writes, [&b"hi"[..], b"\r"]);
     }
@@ -3250,29 +3323,29 @@ mod tests {
 
     #[test]
     fn another_agent_gets_text_only_behind_an_enter() {
-        let codex = |state: &str| {
+        let other = |state: &str| {
             let mut tab = Model::new(FakeClaude::default());
-            tab.screen = Some(format!("\x1b]7501;app=codex:state={state}\x07> "));
+            tab.screen = Some(format!("\x1b]7501;app=other-agent:state={state}\x07> "));
             tab
         };
-        let mut tab = codex("idle");
+        let mut tab = other("idle");
         assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
         assert_eq!(tab.writes, [&b"hi"[..], b"\r"]);
 
         // The text, or its Enter, can have arrived.
         for write in [1, 2] {
-            let mut tab = codex("idle");
+            let mut tab = other("idle");
             tab.lost_write = Some(write);
             assert_eq!(tab.send("hi"), not(Why::Unknown), "{write}");
             assert_eq!(tab.writes.len(), write);
         }
 
-        let mut tab = codex("idle");
+        let mut tab = other("idle");
         tab.half = true;
         assert_eq!(tab.send("hi"), not(Why::HalfWritten));
         assert!(tab.writes.is_empty() && Why::HalfWritten.passes());
 
-        let mut tab = codex("blocked");
+        let mut tab = other("blocked");
         assert_eq!(tab.send("hi"), not(Why::Question));
         assert!(tab.writes.is_empty());
     }
