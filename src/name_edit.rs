@@ -293,13 +293,6 @@ pub(crate) fn on_tab_press(
             return None;
         }
         let (on_name, on_x) = (presses.on_name.take(), presses.on_x.take());
-        // The field is modal, so this press is in it.
-        if state
-            .0
-            .with(|rusterm| rusterm.name_edit_in(false).is_some())
-        {
-            return None;
-        }
         if input.click_count < 2 {
             let part = if on_x {
                 First::Close
