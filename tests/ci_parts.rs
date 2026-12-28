@@ -128,12 +128,6 @@ for ((i = 1; i < ${#args[@]}; i++)); do
         --no-run) build=1 ;;
         --doc|--lib|--bins) runs+=("${args[$i]}") ;;
         --test) i=$((i + 1)); runs+=("--test ${args[$i]}") ;;
-        --) i=$((i + 1))
-            # Only the number of threads: nothing that chooses among tests.
-            [[ $((i + 1)) -eq ${#args[@]} && "${args[$i]}" == --test-threads=* ]] ||
-                echo "other -- ${args[*]:$i}" >> "$FAKE_CARGO_LOG"
-            echo "threads ${args[$i]#--test-threads=} ${runs[*]}" >> "$FAKE_CARGO_LOG.threads"
-            break ;;
         *) echo "other ${args[$i]}" >> "$FAKE_CARGO_LOG" ;;
     esac
 done
@@ -174,11 +168,21 @@ const ALONE: [&str; 6] = [
     "start_disk",
 ];
 
+/// These use the processor or the disk, so they get slower beside each other
+/// instead of faster: one of them at a time.
+const HEAVY: [&str; 7] = [
+    "--lib",
+    "--test beside_old_app",
+    "--test bundle_folders",
+    "--test bundle_names",
+    "--test bundle_rush",
+    "--test move_in",
+    "--test rush_pair",
+];
+
 struct PartRun {
     output: Output,
     log: Vec<String>,
-    /// The runs that were given a number of test threads.
-    threads: Vec<String>,
 }
 
 impl PartRun {
@@ -231,17 +235,13 @@ fn run_part_with_fake_cargo(label: &str, part: &str, fail: &[&str], meet: bool) 
         .env_remove("RUSTERM_TEST_JOBS")
         .output()
         .expect("scripts/test-part.sh starts");
-    let lines = |file: &str| -> Vec<String> {
-        let text = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
-        text.lines().map(str::to_owned).collect()
-    };
-    let (log, threads) = (lines("runs.txt"), lines("runs.txt.threads"));
+    let log = std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
     let _ = std::fs::remove_dir_all(&dir);
-    PartRun {
-        output,
-        log,
-        threads,
-    }
+    PartRun { output, log }
 }
 
 #[test]
@@ -336,11 +336,14 @@ fn every_name_in_the_lists_of_the_script_is_a_test_file() {
         let names = rest.split_once('"').expect(name).0;
         names.split_whitespace().map(str::to_owned).collect()
     };
-    for name in list("part_1").into_iter().chain(list("alone")) {
+    let lists = ["part_1", "alone", "heavy"];
+    for name in lists.into_iter().flat_map(list) {
         let file = root().join("tests").join(format!("{name}.rs"));
         assert!(file.is_file(), "scripts/test-part.sh names {name}");
     }
     assert_eq!(sorted(list("alone")), ALONE);
+    let heavy = list("heavy").into_iter().map(|n| format!("--test {n}"));
+    assert_eq!(sorted(heavy.collect()), HEAVY[1..]);
 }
 
 /// The next split needs the times, without reading the whole log (#487).
@@ -361,10 +364,29 @@ fn a_part_ends_with_its_times() {
     }
 }
 
-/// The unit tests are one program and take the longest. They mostly wait, so
-/// they get more threads than the runner has cores (#487). No other target does.
+/// The runner has three cores: one heavy file, and two that mostly wait.
 #[test]
-fn only_the_unit_tests_get_more_threads() {
-    let run = run_part_with_fake_cargo("threads", "1", &[], false);
-    assert_eq!(run.threads, ["threads 6 --lib"], "{}", run.text());
+fn heavy_files_run_one_at_a_time_and_at_most_three_runs_go_on() {
+    let mut seen = 0;
+    for part in PARTS {
+        let run = run_part_with_fake_cargo(&format!("heavy-{part}"), part, &[], false);
+        let (mut running, mut heavy) = (0, 0);
+        for line in &run.log {
+            let (step, target) = if let Some(target) = line.strip_prefix("start ") {
+                (1, target)
+            } else if let Some(target) = line.strip_prefix("end ") {
+                (-1, target)
+            } else {
+                continue;
+            };
+            running += step;
+            if HEAVY.contains(&target) {
+                heavy += step;
+                seen += i32::from(step == 1);
+            }
+            assert!(heavy <= 1, "{line}: two heavy files at once");
+            assert!(running <= 3, "{line}: {running} at once");
+        }
+    }
+    assert_eq!(seen, i32::try_from(HEAVY.len()).unwrap());
 }
