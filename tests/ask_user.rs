@@ -1376,15 +1376,9 @@ fn in_view(window: &Window, id: &str) -> bool {
         let node = runtime.dom().by_id(id).unwrap_or_else(|| panic!("no {id}"));
         runtime.computed().expect("a layout").nodes[node.index()].bounds
     };
-    let scroller = scroller(window);
-    let offset = runtime
-        .scroll_metrics(&scroller)
-        .expect("it scrolls")
-        .offset
-        .1;
-    let (seen, at) = (bounds(&scroller), bounds(id));
-    let top = at.y - offset;
-    top >= seen.y - 1. && top + at.height <= seen.y + seen.height + 1.
+    // What is laid out has the scrolling in it already.
+    let (seen, at) = (bounds(&scroller(window)), bounds(id));
+    at.y >= seen.y - 1. && at.y + at.height <= seen.y + seen.height + 1.
 }
 
 #[test]

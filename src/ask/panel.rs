@@ -24,11 +24,20 @@ use crate::{Rusterm, Session, Shared, Ui};
 const NARROW: f32 = 640.;
 /// What the sidebar and the Inspector take from the window.
 const SIDEBAR: f32 = 264.;
-/// What the window shows above and below the terminal area.
-const CHROME: f32 = 140.;
-/// The lowest height that the panel is held to. Its header and its buttons
-/// need about half of it.
-const LOW: f32 = 200.;
+/// What the window shows above and below the terminal and the panel.
+const CHROME: f32 = 162.;
+/// Below this height of the window the panel takes a larger part of it.
+const SMALL: f32 = 700.;
+/// The rows of the terminal that the panel leaves, and the room around them.
+const ROWS: f32 = 6.;
+const AROUND_ROWS: f32 = 32.;
+/// What a notice above the panel takes.
+const NOTICE: f32 = 62.;
+/// The lowest height that the panel is held to: its header, its buttons and a
+/// little between them.
+const LOW: f32 = 150.;
+/// The notice. It takes the keyboard when the question that had it goes.
+const HOLD: &str = "ask-notice";
 
 /// What the controls of one panel need.
 #[derive(Clone)]
@@ -69,7 +78,30 @@ impl Of {
 
     fn to_node(&self, node: String) -> Action {
         let of = self.clone();
-        action(move || of.sessions.focus_node(&node))
+        action(move || {
+            of.sessions.focus_node(&node);
+            of.sessions.reveal_node(&node);
+        })
+    }
+
+    /// Picks the choice `option`, and puts the keyboard on it.
+    fn picks(&self, option: usize) -> Action {
+        let of = self.clone();
+        action(move || {
+            act(of.shared, &of.sessions, of.id, &of.token, Act::Pick(option));
+            let node = format!("ask-option-{option}");
+            of.sessions.focus_node(&node);
+            of.sessions.reveal_node(&node);
+        })
+    }
+
+    /// Folds the panel. The keyboard goes back to the terminal.
+    fn folds(&self) -> Action {
+        let of = self.clone();
+        action(move || {
+            act(of.shared, &of.sessions, of.id, &of.token, Act::Fold(true));
+            of.sessions.focus(Some(of.id));
+        })
     }
 }
 
@@ -97,11 +129,16 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
                 true => folded(one, &of),
                 false => open(app, session, one, &of),
             };
+            let held = match app.asks.notices.contains_key(&id) {
+                true => HOLD,
+                false => &terminal,
+            };
             shown.push(match one.fresh {
-                // It has just taken the place of another one. A click or a key
-                // was still meant for that: the keyboard goes back to the
-                // terminal, and nothing here takes a click.
-                Some(_) => panel.without_interaction(Some(&terminal)),
+                // It has just taken the place of another one. A click was
+                // still meant for that, so nothing here takes one. A keyboard
+                // that was on that one stays here and not in the terminal,
+                // where its keys would answer the program.
+                Some(_) => panel.without_interaction(Some(held)),
                 None => panel,
             });
         }
@@ -120,6 +157,8 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
             .shrink_to_fit_width(),
     )
     .children(shown)
+    // The first one that is there: the notice, else the terminal.
+    .restore_focus_in_subtree_on_removal(HOLD)
     .restore_focus_in_subtree_on_removal(terminal);
     Some(vec![
         group("", Style::row(), [pad(8.), wrap, pad(8.)]),
@@ -212,10 +251,24 @@ fn body(one: &Waiting, parts: Vec<V>) -> V {
         .accessibility_scroll_pages()
 }
 
-/// The panel, at most about half of the terminal area.
+/// The most height of the panel: half of what it shares with the terminal, 60 %
+/// in a small window, and never the last rows of the terminal.
+fn height(app: &Rusterm) -> f32 {
+    let area = app.window.1 - CHROME;
+    let share = if app.window.1 < SMALL { 0.6 } else { 0.5 };
+    let rows = ROWS * crate::cells::line_height(app.font_size) + AROUND_ROWS;
+    let session = app.current().and_then(|ws| ws.current()?.live);
+    let notice = match session.is_some_and(|id| app.asks.notices.contains_key(&id)) {
+        true => NOTICE,
+        false => 0.,
+    };
+    (area * share).min(area - rows - notice).max(LOW)
+}
+
+/// The panel.
 fn panel(app: &Rusterm, name: String, parts: Vec<V>) -> V {
     let mut style = frame_style(14.);
-    style.max_height = Length::Px(((app.window.1 - CHROME) / 2.).max(LOW));
+    style.max_height = Length::Px(height(app));
     let node = Node::new(Role::Group, name)
         .id("ask-panel")
         .styled(style)
@@ -285,7 +338,7 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
             32.,
             MaterialSymbol::KeyboardArrowDown,
         )
-        .on_press(of.does(Act::Fold(true)))
+        .on_press(of.folds())
         .on_key(escape(of)),
         icon_button("ask-close", "Do not answer", 32., MaterialSymbol::Close)
             .on_press(of.does(Act::Dismiss))
@@ -391,7 +444,7 @@ fn choosing(
                 let number: usize = text.parse().ok()?;
                 (1..=options)
                     .contains(&number)
-                    .then(|| of.does(Act::Pick(number - 1)))
+                    .then(|| of.picks(number - 1))
             }
             _ => None,
         }
@@ -771,6 +824,11 @@ fn left(copy: String, of: &Of) -> V {
             close.on_key(escape(of)),
         ],
     );
-    let node = Node::new(Role::Status, TITLE);
-    frame(node, "ask-notice", 8., vec![line])
+    // Keys do nothing here but Esc and Tab.
+    let style = frame_style(8.).shrink(0.);
+    let node = focusable(Role::Status, TITLE, style)
+        .id(HOLD)
+        .tab_index(0)
+        .shrink_to_fit_width();
+    View::new(node).children([line]).on_key(escape(of))
 }
