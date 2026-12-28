@@ -33,6 +33,7 @@ struct Fake {
     others: Vec<Process>,
     open: HashMap<u32, Vec<PathBuf>>,
     silent: bool,
+    args: Vec<(u32, String)>,
 }
 
 impl Fake {
@@ -46,6 +47,11 @@ impl Fake {
 
     fn holding(mut self, pid: u32, files: &[PathBuf]) -> Self {
         self.open.insert(pid, files.to_vec());
+        self
+    }
+
+    fn started_with(mut self, arg: &str) -> Self {
+        self.args.push((200, arg.to_owned()));
         self
     }
 
@@ -64,6 +70,11 @@ impl Processes for Fake {
             front: self.front,
             all,
         })
+    }
+
+    fn args(&self, pid: u32) -> Vec<String> {
+        let own = self.args.iter().filter(|(of, _)| *of == pid);
+        own.map(|(_, arg)| arg.clone()).collect()
     }
 
     fn open_files(&self, pid: u32) -> Option<Vec<PathBuf>> {
@@ -454,4 +465,20 @@ fn the_stopped_one_has_its_conversation_again_when_the_second_has_ended() {
     assert_eq!(seen.look, Look::Fresh);
     let stopped = Fake::with(SHELL, vec![process(200, SHELL, 200, "agy")]);
     assert_eq!(see(&mut seen, &stopped), Look::Stopped(A.to_owned()));
+}
+
+/// Only the mode that was measured says it: with a shared server another
+/// process may hold the conversation.
+#[test]
+fn an_agy_without_a_lock_has_nothing_sent_only_without_a_server() {
+    let unsent = |system: Fake| {
+        let mut seen = Seen::default();
+        see(&mut seen, &system);
+        seen.nothing_sent()
+    };
+    assert!(unsent(Fake::agy(&[]).started_with("--no-server")));
+    assert!(!unsent(Fake::agy(&[])));
+    assert!(!unsent(Fake::agy(&[lock(A)]).started_with("--no-server")));
+    let two = [lock(A), lock(B)];
+    assert!(!unsent(Fake::agy(&two).started_with("--no-server")));
 }

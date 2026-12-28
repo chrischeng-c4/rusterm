@@ -1,0 +1,198 @@
+//! What "Stop all", the upgrade of `rustermd` and `rusterm update` say of the
+//! `agy` tabs (#412, part 3). Every folder and process is made up.
+
+use std::fs;
+
+use serde_json::json;
+
+use super::{agy_line_en, agy_line_zh};
+use crate::agy_scan::Seen;
+use crate::daemon_upgrade::{saved_line, Saved};
+use crate::other_agent::AgentSession;
+use crate::resume_guard::tests::{age, rusterm, tab, Home};
+use crate::{Program, Session};
+
+const A: &str = "11111111-2222-3333-4444-555555555555";
+
+fn agent(id: &str, waits: bool) -> AgentSession {
+    AgentSession {
+        waits,
+        ..AgentSession::agy(id)
+    }
+}
+
+/// A running tab whose program is `agy`.
+fn agy(name: &str, live: u64, id: Option<&str>) -> Session {
+    let mut session = tab(None, None);
+    session.session_name = Some(name.to_owned());
+    session.program = Program::Agy;
+    session.live = Some(live);
+    session.other_agent = id.map(|id| agent(id, false));
+    session
+}
+
+fn said(home: &Home, id: &str, seconds: u64) {
+    let dir = home.root.join(".gemini/antigravity-cli/conversations");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{id}.db"));
+    fs::write(&path, "made up").unwrap();
+    age(&path, seconds);
+}
+
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+fn counts(tabs: Vec<Session>) -> (usize, usize, usize) {
+    let saved = rusterm(tabs).saved_counts();
+    (saved.resumable, saved.others, saved.agy)
+}
+
+#[test]
+fn a_saved_agy_conversation_is_counted() {
+    let _home = Home::new();
+    let tabs = vec![
+        tab(Some("x"), None),
+        agy("api", 1, Some(A)),
+        agy("docs", 2, None),
+        tab(None, None),
+    ];
+    assert_eq!(counts(tabs), (2, 2, 1));
+}
+
+#[test]
+fn a_tab_with_both_counts_as_the_one_that_the_resume_takes() {
+    let home = Home::new();
+    let both = || {
+        let mut tab = tab(None, Some("x"));
+        tab.other_agent = Some(agent(A, true));
+        tab.live = Some(1);
+        tab
+    };
+    age(&home.said("x"), 600);
+    said(&home, A, 60);
+    assert_eq!(counts(vec![both()]), (1, 0, 1), "agy was used last");
+    said(&home, A, 6000);
+    assert_eq!(counts(vec![both()]), (1, 0, 0), "Claude was used last");
+}
+
+#[test]
+fn only_an_agy_whose_conversation_is_not_known_is_lost() {
+    let mut old = agy("old id", 3, Some(A));
+    old.other_agent = Some(agent(A, true));
+    let mut typed = agy("typed", 4, Some(A));
+    typed.other_agent = Some(AgentSession {
+        asked: true,
+        ..agent(A, true)
+    });
+    let mut ended = agy("ended", 6, None);
+    ended.exit = Some(crate::terminal::ExitStatus::Code(0));
+    let mut claude = tab(None, None);
+    claude.program = Program::Claude;
+    claude.live = Some(7);
+    let shown = rusterm(vec![
+        agy("no id", 1, None),
+        agy("saved", 2, Some(A)),
+        old,
+        typed,
+        agy("nothing sent", 5, None),
+        ended,
+        claude,
+    ]);
+    let lost = shown.agy_lost(&|live| live == 5);
+    assert_eq!(lost, names(&["no id", "old id"]));
+}
+
+#[test]
+fn the_lines_name_three_and_count_the_rest() {
+    assert_eq!(agy_line_en(&[]), None);
+    assert_eq!(agy_line_zh(&[]), None);
+    assert_eq!(
+        agy_line_en(&names(&["docs-site"])).as_deref(),
+        Some("1 agy conversation has no saved id and cannot be resumed automatically: docs-site.")
+    );
+    let five = names(&["a", "b", "c", "d", "e"]);
+    assert_eq!(
+        agy_line_en(&five).as_deref(),
+        Some(
+            "5 agy conversations have no saved id and cannot be resumed automatically: \
+             a, b, c and 2 more."
+        )
+    );
+    assert_eq!(
+        agy_line_zh(&names(&["docs-site"])).as_deref(),
+        Some("1 個 agy 對話沒有存到 id，無法自動接回：docs-site。")
+    );
+    assert_eq!(
+        agy_line_zh(&five).as_deref(),
+        Some("5 個 agy 對話沒有存到 id，無法自動接回：a、b、c，還有 2 個。")
+    );
+}
+
+#[test]
+fn the_count_line_changes_only_where_there_is_agy() {
+    let line = |resumable, agy| {
+        saved_line(&Saved {
+            resumable,
+            agy,
+            ..Saved::default()
+        })
+    };
+    assert_eq!(
+        line(4, 1),
+        "4 tabs have a saved conversation and resume it: 3 Claude, 1 agy."
+    );
+    assert_eq!(
+        line(1, 1),
+        "1 tab has a saved conversation and resumes it: 1 agy."
+    );
+    assert_eq!(
+        line(2, 2),
+        "2 tabs have a saved conversation and resume it: 2 agy."
+    );
+    assert_eq!(
+        line(1, 0),
+        "1 tab has a saved Claude session ID and resumes its conversation."
+    );
+    for n in [0, 3] {
+        assert_eq!(
+            line(n, 0),
+            format!("{n} tabs have a saved Claude session ID and resume their conversation.")
+        );
+    }
+}
+
+/// The window of a new build counts from the saved file.
+#[test]
+fn the_saved_file_says_which_agy_tabs_are_lost() {
+    let session = |id: u64, app: Option<&str>| {
+        json!({ "id": id, "tab_id": format!("t{id}"), "workspace": "w", "folder": "/f",
+                "branch": null, "fallback": null, "pid": 100 + id, "exit": null,
+                "status": app.map(|app| json!({ "state": "idle", "app": app,
+                    "kind": null, "title": null })),
+                "user_input_seq": 0 })
+    };
+    let status: crate::daemon::DaemonStatus = serde_json::from_value(json!({
+        "protocol_version": 1, "daemon_pid": 1, "uptime_secs": 1, "layout": null,
+        "sessions": [
+            session(1, Some("antigravity")), session(2, Some("antigravity")),
+            session(3, Some("antigravity")), session(4, None),
+        ],
+    }))
+    .unwrap();
+    let tab = |id: u64, name: &str| json!({ "tab_id": format!("t{id}"), "session_name": name });
+    let mut kept = tab(2, "saved");
+    kept["other_agent"] = json!({ "kind": "agy", "session_id": A });
+    let saved = json!({ "workspaces": [{ "name": "w", "tabs": [
+        tab(1, "no id"), kept, tab(3, "nothing sent"), tab(4, "a shell"),
+    ] }] });
+    let look = |pid: u32| {
+        let mut seen = Seen::default();
+        if pid == 103 {
+            seen.set_nothing_sent();
+        }
+        seen
+    };
+    let lost = crate::claude_scan::agy_lost_saved(&status, &saved, &look);
+    assert_eq!(lost, names(&["no id"]));
+}

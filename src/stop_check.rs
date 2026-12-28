@@ -204,7 +204,14 @@ impl Rusterm {
         crate::daemon_upgrade::Saved {
             resumable,
             others: sessions_of(self).count() - resumable,
+            ..Default::default()
         }
+    }
+
+    /// The tabs whose `agy` conversation will not come back. `unsent` says of
+    /// a running shell that its `agy` has no conversation yet.
+    pub(crate) fn agy_lost(&self, _unsent: &dyn Fn(SessionId) -> bool) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -248,6 +255,16 @@ pub(crate) fn missing_line_zh(missing: &Missing) -> Option<String> {
         "沒有存到 id，無法自動接回"
     };
     Some(format!("{count} 個 Claude 對話{why}：{list}。"))
+}
+
+/// The line that names the `agy` tabs, in English.
+pub(crate) fn agy_line_en(_names: &[String]) -> Option<String> {
+    None
+}
+
+/// The line that names the `agy` tabs, in Chinese.
+pub(crate) fn agy_line_zh(_names: &[String]) -> Option<String> {
+    None
 }
 
 /// The line of a question, in English.
@@ -588,3 +605,7 @@ pub(crate) fn checked(state: Shared, sessions: &Rc<Sessions>, seq: u64, outcome:
 #[cfg(test)]
 #[path = "stop_check_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "agy_stop_tests.rs"]
+mod agy_tests;

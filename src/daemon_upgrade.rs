@@ -46,10 +46,19 @@ impl Counts {
 }
 
 /// The saved tabs of every profile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Saved {
     pub resumable: usize,
     pub others: usize,
+    /// How many of those that resume, resume `agy`.
+    pub agy: usize,
+    /// The tabs whose `agy` conversation will not come back.
+    pub agy_lost: Vec<String>,
+}
+
+/// The line that counts the tabs which resume.
+pub(crate) fn saved_line(_saved: &Saved) -> String {
+    String::new()
 }
 
 #[derive(Clone)]
@@ -96,6 +105,7 @@ fn saved_tabs(file: &Path) -> Option<Saved> {
     Some(Saved {
         resumable: resumable.len(),
         others: others.len(),
+        ..Saved::default()
     })
 }
 
@@ -648,7 +658,7 @@ fn view(
     if now.confirm {
         children.push(stop_dialog(
             counts.running,
-            now.saved.or(counts.saved),
+            now.saved.clone().or_else(|| counts.saved.clone()),
             match (&now.unsaved, crate::stop_check::line_en(&now.check)) {
                 (Some(reason), _) => Some((crate::stop_check::unsaved_en(reason), WAITING)),
                 (None, line) => line,

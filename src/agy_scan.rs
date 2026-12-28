@@ -36,6 +36,10 @@ pub(crate) trait Processes {
     /// `None` when it cannot be told, as for a shell that has ended.
     fn terminal(&self, shell: u32) -> Option<Terminal>;
     fn open_files(&self, pid: u32) -> Option<Vec<PathBuf>>;
+    /// The arguments that it was started with.
+    fn args(&self, _pid: u32) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// What is known of the `agy` of a tab.
@@ -106,6 +110,14 @@ impl Seen {
         self.held |= held;
         true
     }
+
+    /// Whether the `agy` in front is known to have no conversation yet.
+    pub(crate) fn nothing_sent(&self) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_nothing_sent(&mut self) {}
 
     /// Looks at the terminal of `shell`. What cannot be told changes nothing.
     /// Returns whether the window has to hear of it.

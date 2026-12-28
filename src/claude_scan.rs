@@ -663,6 +663,16 @@ fn places(status: &DaemonStatus, desks: &[&Value]) -> HashMap<SessionId, Place> 
     found
 }
 
+/// The saved tabs whose `agy` conversation will not come back, for a window
+/// that has no tabs of its own. `look` looks at the terminal of a shell.
+pub(crate) fn agy_lost_saved(
+    _status: &DaemonStatus,
+    _saved: &Value,
+    _look: &dyn Fn(u32) -> agy_scan::Seen,
+) -> Vec<String> {
+    Vec::new()
+}
+
 fn saved_name(tab: &Value) -> String {
     let folder = || Path::new(tab["folder"].as_str()?).file_name()?.to_str();
     tab["session_name"]
