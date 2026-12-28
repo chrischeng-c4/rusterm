@@ -1792,7 +1792,10 @@ fn a_question_of_claude_code_is_answered_in_the_window() {
         ],
         "metadata": {"source": "made-up"},
     });
-    let hook = caller.hook(&[], &hook_input("AskUserQuestion", input.clone()).to_string());
+    let hook = caller.hook(
+        &[],
+        &hook_input("AskUserQuestion", input.clone()).to_string(),
+    );
     window.press("ask-option-0");
     window.press("ask-send");
     window.press("ask-option-0");
@@ -1854,9 +1857,18 @@ fn the_hook_says_nothing_for_another_tool_or_an_input_it_does_not_know() {
         ("a preview", in_option("preview")),
         ("a new field of an option", in_option("icon")),
         ("a new field", with("layout", json!("wide"))),
-        ("answers that are there", with("answers", json!({"Tea or coffee?": "Tea"}))),
-        ("five questions", with("questions", json!([one, one, one, one, one]))),
-        ("twice the same question", with("questions", json!([one, one]))),
+        (
+            "answers that are there",
+            with("answers", json!({"Tea or coffee?": "Tea"})),
+        ),
+        (
+            "five questions",
+            with("questions", json!([one, one, one, one, one])),
+        ),
+        (
+            "twice the same question",
+            with("questions", json!([one, one])),
+        ),
         (
             "a label that is too long",
             with(
@@ -1893,7 +1905,10 @@ fn a_question_near_the_limit_of_the_hook_goes_back_and_the_panel_says_so() {
     says_nothing(&mut window, hook, "late");
     window.shows("ask-notice");
     let said = window.texts();
-    assert!(said.contains("The question went back to the agent"), "{said}");
+    assert!(
+        said.contains("The question went back to the agent"),
+        "{said}"
+    );
 }
 
 #[test]
@@ -1906,7 +1921,10 @@ fn without_a_window_that_takes_it_the_hook_says_nothing() {
             session: 1,
             profile: "default".to_owned(),
         };
-        let out = caller.hook(&[], &input).wait_with_output().expect("the hook");
+        let out = caller
+            .hook(&[], &input)
+            .wait_with_output()
+            .expect("the hook");
         assert_eq!(out.status.code(), Some(0));
         assert_eq!(String::from_utf8_lossy(&out.stdout), "");
     }

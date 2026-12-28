@@ -2,7 +2,7 @@
 //! question belongs to the terminal that asked (`session_id`). It lives only
 //! here and only while its caller is connected.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
@@ -32,6 +32,8 @@ pub(crate) struct Asks {
     /// What a tab says of the questions whose callers left, with their texts
     /// to copy.
     pub notices: HashMap<SessionId, Vec<String>>,
+    /// The tabs whose notice is of a question that went back to the agent.
+    pub went_back: HashSet<SessionId>,
     /// What a tab says of the answer that was just sent.
     pub answered: HashMap<SessionId, (u64, String)>,
     count: u64,
@@ -299,6 +301,7 @@ pub(crate) fn left(shared: Shared, sessions: &Rc<Sessions>, params: &Value) {
     {
         return;
     }
+    let back = params["back"] == true;
     let mut next = None;
     shared.1.update(|h| {
         let Some(at) = h.asks.waiting.iter().position(|one| one.token == token) else {
@@ -310,6 +313,10 @@ pub(crate) fn left(shared: Shared, sessions: &Rc<Sessions>, params: &Value) {
             .is_some_and(|one| one.token == token);
         let one = h.asks.waiting.remove(at);
         h.asks.keep(&one);
+        match back {
+            true => h.asks.went_back.insert(one.session),
+            false => h.asks.went_back.remove(&one.session),
+        };
         if shown {
             next = h.asks.freshen(one.session).map(|line| (one.session, line));
         }

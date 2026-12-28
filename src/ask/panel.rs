@@ -122,7 +122,8 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
     let mut shown = Vec::new();
     // What became of an earlier question stays above the next one.
     if let Some(copy) = app.asks.notices.get(&id) {
-        shown.push(left(copy.join("\n\n"), &of));
+        let back = app.asks.went_back.contains(&id);
+        shown.push(left(copy.join("\n\n"), back, &of));
     }
     match waiting {
         Some(one) => {
@@ -839,17 +840,22 @@ fn answered(said: &str) -> V {
 }
 
 /// The caller left before the answer.
-fn left(copy: String, of: &Of) -> V {
-    const TITLE: &str = "The agent no longer waits for an answer";
+fn left(copy: String, back: bool, of: &Of) -> V {
+    let (title, about) = match back {
+        true => (
+            "The question went back to the agent",
+            "Nothing was sent. Answer it in the terminal.",
+        ),
+        false => (
+            "The agent no longer waits for an answer",
+            "Nothing was sent. You can write to it in the terminal.",
+        ),
+    };
     let lines = column(
         0.,
         [
-            medium(TITLE, 14., ON_SURFACE),
-            plain(
-                "Nothing was sent. You can write to it in the terminal.",
-                13.,
-                ON_SURFACE_VARIANT,
-            ),
+            medium(title, 14., ON_SURFACE),
+            plain(about, 13., ON_SURFACE_VARIANT),
         ],
     );
     let sessions = Rc::clone(&of.sessions);
@@ -892,7 +898,7 @@ fn left(copy: String, of: &Of) -> V {
     // says where Tab goes from it.
     let keys = of.clone();
     let style = frame_style(8.).shrink(0.);
-    let node = focusable(Role::Status, TITLE, style)
+    let node = focusable(Role::Status, title, style)
         .id(HOLD)
         .tab_index(-1)
         .shrink_to_fit_width();

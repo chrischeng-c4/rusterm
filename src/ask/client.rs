@@ -13,6 +13,9 @@ use serde_json::{json, Value};
 
 use crate::names::{APP, CLI};
 
+/// The line of a caller whose question goes back to the agent.
+pub(super) const BACK: &[u8] = b"back\n";
+
 /// Ends a call from another thread.
 #[derive(Clone, Default)]
 pub(crate) struct Cancel(Arc<Mutex<(bool, Option<UnixStream>)>>);
@@ -38,6 +41,15 @@ impl Cancel {
     }
 }
 
+/// What the window is told when the time of the caller is over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Late {
+    /// Nothing: the caller leaves.
+    Leave,
+    /// That the question went back to the agent, which shows it itself.
+    SayBack,
+}
+
 /// Asks the window at `socket`. `patience` is for the window to take the
 /// question, `take` for all of it. `None` when `cancel` ended the call.
 pub(crate) fn ask(
@@ -46,6 +58,7 @@ pub(crate) fn ask(
     patience: Duration,
     take: Option<Duration>,
     cancel: &Cancel,
+    late: Late,
 ) -> Result<Option<Value>, String> {
     let start = Instant::now();
     // The window checks it again.
@@ -86,7 +99,12 @@ pub(crate) fn ask(
         };
         match read(&mut reader, start, limit) {
             _ if cancel.is_cancelled() => return Ok(None),
-            Read::Late if waits => return Ok(Some(super::not_answered("timeout"))),
+            Read::Late if waits => {
+                if late == Late::SayBack {
+                    let _ = (&stream).write_all(BACK);
+                }
+                return Ok(Some(super::not_answered("timeout")));
+            }
             Read::Late => {
                 return Err(format!(
                     "{APP} did not take the question in {} s; ask the user in your own way",

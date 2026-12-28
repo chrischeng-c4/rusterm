@@ -6,6 +6,7 @@
 
 pub(crate) mod client;
 pub(crate) mod held;
+pub(crate) mod hook;
 pub(crate) mod mcp;
 mod once;
 pub(crate) mod panel;
@@ -35,7 +36,7 @@ const DESCRIPTION: usize = 200;
 pub(crate) const OWN: usize = 2000;
 const NO_WIDTH: usize = 8;
 /// The most that a command reads from its input.
-const INPUT: u64 = 64 * 1024;
+pub(crate) const INPUT: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Question {
@@ -277,7 +278,8 @@ pub(crate) fn run_cli(
         let input: Value = serde_json::from_str(&input)
             .map_err(|error| format!("the request is not JSON: {error}"))?;
         let patience = crate::control::limits().caller;
-        client::ask(socket, &input, patience, take, &client::Cancel::default())
+        let cancel = client::Cancel::default();
+        client::ask(socket, &input, patience, take, &cancel, client::Late::Leave)
     })();
     match answer {
         Ok(Some(answer)) => match writeln!(stdout, "{answer}") {

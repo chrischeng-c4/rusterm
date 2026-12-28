@@ -1,0 +1,11 @@
+#!/bin/sh
+# Shows the question of Claude Code's own tool in the Rusterm window
+# (docs/ask-user.md). It never fails the tool: an exit of 2 would stop it.
+if [ -n "$RUSTERM_SESSION_ID" ] && [ -n "$RUSTERM_SOCKET" ] &&
+    [ "$RUSTERM_AGENT_CONTEXT" != 0 ] && [ -x "$RUSTERM_ASK_HOOK" ]; then
+    said=$("$RUSTERM_ASK_HOOK" ask-hook claude 2>/dev/null) && [ -n "$said" ] &&
+        printf '%s\n' "$said"
+else
+    cat >/dev/null 2>&1
+fi
+exit 0

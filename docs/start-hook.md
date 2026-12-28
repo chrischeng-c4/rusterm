@@ -6,6 +6,9 @@ Issue [#422](https://github.com/chrischeng-c4/rusterm/issues/422), epic
 Code, `agy` and Codex get it through a hook that is brought in when the agent
 starts. Rusterm writes to no settings of an agent.
 
+The plugin for Claude Code has a second hook, for its question tool
+([ask-user.md](ask-user.md#the-question-tool-of-claude-code)).
+
 ## How the hook comes in
 
 | Agent | What brings it in | Who adds it |
