@@ -37,7 +37,7 @@ On `main` a run that has started goes on to its end. Only one run waits behind i
 
 ## How the tests run
 
-A part builds all its targets first (`cargo test --no-run`) and then runs several test files at the same time, each with its own `cargo test --test <name>` (#487). Most tests only wait, so the files hardly disturb each other. `RUSTERM_TEST_JOBS` sets how many run at once; the default is 4.
+A part builds all its targets first (`cargo test --no-run`) and then runs several test files at the same time, each with its own `cargo test --test <name>` (#487). Most tests only wait, so the files hardly disturb each other. `RUSTERM_TEST_JOBS` sets how many run at once; the default is 4. The unit tests of the library are one program and take the longest, so they get 6 test threads in place of one for each core (`RUSTERM_LIB_TEST_THREADS`).
 
 - Each file is still one program with the threads of libtest. A lock or a `OnceLock` inside a file keeps its meaning. It does **not** keep two files apart: a new test must not use a fixed folder, socket or port that another file uses too. Put the process id in the name.
 - A file in the list `alone` of the script runs after the others, one at a time: `control_waits`, `new_tabs`, `quick_tabs`, `rename_standin`, `small_waits`, `start_disk`. Their tests say that something did not wait, and fail when it is a second or two late. Add a file with such a limit to the list, and to `ALONE` in `tests/ci_parts.rs`.

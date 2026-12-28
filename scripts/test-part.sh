@@ -7,7 +7,8 @@
 # The part builds its targets first and then runs several test files at the same
 # time (#487): most tests only wait. Each file is still one program, started by
 # cargo, so what a lock inside a file keeps apart stays apart.
-# RUSTERM_TEST_JOBS sets how many files run at once.
+# RUSTERM_TEST_JOBS sets how many files run at once, RUSTERM_LIB_TEST_THREADS
+# the threads of the unit tests, which are one program and take the longest.
 set -euo pipefail
 
 # One target, its output in a file and then in one piece on the screen. The
@@ -19,7 +20,10 @@ if [[ "${1:-}" == "--one" ]]; then
     status=0
     SECONDS=0
     # shellcheck disable=SC2086 # "--test NAME" is two arguments.
-    cargo test --workspace --locked --no-fail-fast $target >"$file.log" 2>&1 || status=$?
+    threads=()
+    [[ "$target" != --lib ]] || threads=(-- "--test-threads=${RUSTERM_LIB_TEST_THREADS:-6}")
+    cargo test --workspace --locked --no-fail-fast $target ${threads[@]+"${threads[@]}"} \
+        >"$file.log" 2>&1 || status=$?
     echo "$status" >"$file.status"
     echo "$SECONDS" >"$file.seconds"
     until mkdir "$logs/printing" 2>/dev/null; do sleep 0.1; done
@@ -34,7 +38,7 @@ cd "$(dirname "$0")/.."
 # file in tests/, so a new file needs no change here. When the parts need
 # clearly different times on CI, move a file. The slowest come first, so that
 # none of them starts last.
-part_1="start_on_show message_draft bundle_rush control_starts move_in daemon_reopen window_redraws hive rush_pair daemon_stop new_work sidebar_layout ask_user new_tabs restart_attach"
+part_1="start_on_show message_draft control_starts move_in daemon_reopen window_redraws hive rush_pair daemon_stop new_work ask_user new_tabs restart_attach"
 
 # These fail when what they wait for comes a second or two late, so they run
 # after the others, one at a time.
