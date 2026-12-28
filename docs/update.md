@@ -40,7 +40,7 @@
 
 - 問 `https://api.github.com/repos/chrischeng-c4/rusterm/releases/latest`（草稿與 pre-release 不算）。`--version` 時不問最新版，直接用該標籤。
 - 回答只取標籤，必須是 `vX.Y.Z`。**其他網址都由程式用固定的前綴與這個標籤組成**，不使用回答裡的任何網址。
-- 目前版本讀 `Info.plist`，顯示的是 build（版本加 commit，例如 `0.9.2+1a2b3c4`）。只比版本號：不比最新版舊就結束（`Nothing new`）。自己在本機建置的同版本 commit 可能不同，看得到 build；`--version 0.9.2` 安裝發行的那一個。上一次更新中斷、還有步驟沒做完時，任何一次執行（`--check` 除外）都先做完並印出它的回報，才繼續（見下面的中斷表）。
+- 目前版本讀 `Info.plist`，顯示的是 build（版本加 commit，例如 `0.9.3+1a2b3c4`）。只比版本號：不比最新版舊就結束（`Nothing new`）。自己在本機建置的同版本 commit 可能不同，看得到 build；`--version 0.9.3` 安裝發行的那一個。上一次更新中斷、還有步驟沒做完時，任何一次執行（`--check` 除外）都先做完並印出它的回報，才繼續（見下面的中斷表）。
 - 這裡顯示版本與更新內容的連結。`--check` 到此結束。
 
 ### 2. 檢查誰在呼叫，以及簽章身分
@@ -126,7 +126,7 @@
 | 新 app 的 requirement 與舊 app 不同（或舊的是 `cdhash`） | 需要全部停止一次，macOS 會再問一次權限 |
 | 協定不同，或執行中的 `rustermd` 的 requirement 與新版不同（`codesign -d -r- +<pid>`），或讀不到 | 需要 ⌘Q「全部停止並離開」一次 |
 
-**例外：從 0.9.2 或更早升到把 shims 移到 `~/.<通道>/rush` 的版本**（#456）。shim 資料夾由執行中的 `rustermd` 決定，所以「Restart Rusterm」之後，新開的 `agy` 分頁仍然不能執行指令。要全部停止一次（所有分頁結束），再啟動，新開的 `agy` 分頁才會用新位置。`rusterm update` 是在這個版本一起或之後才有的，所以這次升級不會由它印出下一步。
+**例外：從 0.9.2 或更早升到 0.9.3 以上（shims 移到 `~/.<通道>/rush`）**（#456）。shim 資料夾由執行中的 `rustermd` 決定，所以「Restart Rusterm」之後，新開的 `agy` 分頁仍然不能執行指令。要全部停止一次（所有分頁結束），再啟動，新開的 `agy` 分頁才會用新位置。`rusterm update` 從 0.9.3 才有，所以這次升級不會由它印出下一步。
 
 另外：
 
@@ -154,15 +154,15 @@
 ## 使用者看到的文字（範例）
 
     $ rusterm update
-    Installed: Rusterm 0.9.1+1a2b3c4  (/Applications/Rusterm.app)
-    Newest:    Rusterm 0.9.2
-    Notes:     https://github.com/chrischeng-c4/rusterm/releases/tag/v0.9.2
+    Installed: Rusterm 0.9.3+1a2b3c4  (/Applications/Rusterm.app)
+    Newest:    Rusterm 0.9.4
+    Notes:     https://github.com/chrischeng-c4/rusterm/releases/tag/v0.9.4
     Update now? [y/N] y
     Downloaded, checksum OK.
     The app in the image is the one of the release.
     Signature OK.
-    Installed Rusterm 0.9.2. The old app is kept at
-      /Users/me/Library/Application Support/rusterm/previous.noindex/0.9.1+1a2b3c4/Rusterm.app
+    Installed Rusterm 0.9.4. The old app is kept at
+      /Users/me/Library/Application Support/rusterm/previous.noindex/0.9.3+1a2b3c4/Rusterm.app
     Updated ~/.local/bin/rush.
 
     Next: quit with ⌘Q and choose "全部停止並離開" once, then open Rusterm.
@@ -188,9 +188,9 @@
 
 其他：
 
-    Nothing new: Rusterm 0.9.2+1a2b3c4 is installed.
-    To install the published 0.9.2 again:
-      rusterm update --version 0.9.2
+    Nothing new: Rusterm 0.9.4+1a2b3c4 is installed.
+    To install the published 0.9.4 again:
+      rusterm update --version 0.9.4
     Nothing was changed: the checksum of the download does not match.
     Nothing was changed: cannot get an answer from GitHub.
 
