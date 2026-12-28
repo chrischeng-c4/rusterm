@@ -265,7 +265,7 @@ pub(crate) fn settings_part(app: &Rusterm, session: &Session, state: Shared) -> 
         )
     };
     let note = if refused {
-        warning("A name cannot be a number, a tab id or @all.")
+        warning("A tab cannot have this name.")
     } else if taken {
         warning("Another tab has this name. Messages by name will ask which one.")
     } else if name.is_empty() {
