@@ -947,6 +947,37 @@ fn only_a_push_that_leaves_the_build_cache_as_it_is_may_be_skipped() {
     }
 }
 
+/// The record is only a help for later: without one, `main` tests again.
+#[test]
+fn without_a_record_everything_runs() {
+    let pushed = Pushed::new("src/lib.rs");
+    let mut said = pushed.good();
+    said.artifacts = serde_json::json!({"total_count": 0, "artifacts": []});
+    assert_eq!(pushed.answer(&said, &[]), "");
+}
+
+/// So a record that cannot be uploaded makes neither `files` nor `gate` red:
+/// it has a job of its own, which no job waits for.
+#[test]
+fn a_record_that_fails_stops_nothing() {
+    let all = workflow("ci.yml");
+    let record = job(&all, "record");
+    for line in [
+        "    if: github.event_name == 'pull_request' && !github.event.pull_request.draft\n",
+        "    runs-on: ubuntu-latest\n",
+        "          name: tested-tree-${{ steps.tree.outputs.tree }}\n",
+        "          overwrite: true\n",
+        "        if: failure()\n",
+        "        run: echo \"no record, so main tests this content again\"\n",
+    ] {
+        assert!(record.contains(line), "{line}");
+    }
+    for line in all.lines().filter(|line| line.starts_with("    needs:")) {
+        assert!(!line.contains("record"), "{line}");
+    }
+    assert!(!job(&all, "files").contains("upload-artifact"));
+}
+
 /// The record is made where the run checks out, and the skip needs both the
 /// record and the jobs of that run.
 #[test]
@@ -956,9 +987,6 @@ fn the_workflow_records_the_tested_tree_and_asks_for_it_on_main() {
     for line in [
         "      tested: ${{ steps.tested.outputs.tested }}\n",
         "    permissions:\n      contents: read\n      actions: read\n      pull-requests: read\n",
-        "        if: github.event_name == 'pull_request' && !github.event.pull_request.draft\n",
-        "          name: tested-tree-${{ steps.tree.outputs.tree }}\n",
-        "          overwrite: true\n",
         "        id: tested\n",
         "          BEFORE: ${{ github.event.before }}\n",
         "        run: ./scripts/ci-tested.sh >> \"$GITHUB_OUTPUT\"\n",
@@ -1298,7 +1326,8 @@ fn the_macos_jobs_run_only_when_they_are_needed() {
         assert!(!job(&all, name).contains("\n    if:"), "{name}");
     }
     assert_eq!(all.matches("runs-on: macos-26").count(), 2);
-    assert_eq!(all.matches("runs-on:").count(), 5);
+    // With the job `record`.
+    assert_eq!(all.matches("runs-on:").count(), 6);
 
     let all = workflow("dmg.yml");
     assert!(job(&all, "dmg").contains(
