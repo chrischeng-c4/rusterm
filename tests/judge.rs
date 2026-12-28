@@ -1190,20 +1190,18 @@ fn the_settings_argument_of_a_claude_process_is_read() {
     }
 }
 
+/// A process that is not there gives nothing to read. What is shown of one that
+/// is there is looked at beside the rule, in `src/judge_route.rs`.
 #[test]
 fn a_process_that_cannot_be_read_counts_as_elsewhere() {
-    // macOS hides the variables of a program of the system.
-    let mut hidden = std::process::Command::new("/bin/sleep")
+    let mut ended = std::process::Command::new("/bin/sleep")
         .alone()
-        .arg("30")
+        .arg("0")
         .spawn()
         .unwrap();
-    let got = process_goes_elsewhere(hidden.id(), Path::new("/"), &Binding::default());
-    let _ = hidden.kill();
-    let _ = hidden.wait();
-    assert!(got, "no variables were read");
-    let ended = process_goes_elsewhere(hidden.id(), Path::new("/"), &Binding::default());
-    assert!(ended, "it is gone");
+    ended.wait().unwrap();
+    let got = process_goes_elsewhere(ended.id(), Path::new("/"), &Binding::default());
+    assert!(got, "it is gone");
 }
 
 /// Rusterm itself starts `claude` with `--settings`. For an API key profile it

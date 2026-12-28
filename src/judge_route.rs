@@ -121,15 +121,18 @@ fn arguments_go_elsewhere(args: &[String], binding: &Binding) -> bool {
     false
 }
 
+/// What the arguments and the variable names of a process say by themselves.
+/// Every process has some of both: none means that they are not shown.
+fn read_goes_elsewhere(args: &[String], names: &[String]) -> bool {
+    args.is_empty() || names.is_empty() || names.iter().any(|name| routes(name))
+}
+
 /// Whether the `claude` with the process `pid`, in the folder `folder`, may go
 /// another way than the call: by a variable or a `--settings` of its own, or by
 /// the settings of its project.
 pub fn process_goes_elsewhere(pid: u32, folder: &Path, binding: &Binding) -> bool {
     let (args, names) = claude_session::process_args_and_names(pid);
-    // Every process has some variables: none means that they are not shown.
-    args.is_empty()
-        || names.is_empty()
-        || names.iter().any(|name| routes(name))
+    read_goes_elsewhere(&args, &names)
         || arguments_go_elsewhere(&args, binding)
         || ["settings.json", "settings.local.json"]
             .iter()
@@ -145,4 +148,38 @@ pub fn tab_goes_elsewhere(claude: Option<u32>, folder: &Path, binding: &Binding)
 /// Whether the settings of the login of `binding` keep the judge out.
 pub(crate) fn keeps_the_rules(binding: &Binding) -> bool {
     login_goes_elsewhere(binding, Path::new(MANAGED))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+    use crate::home::Alone;
+
+    #[test]
+    fn what_is_not_shown_counts_as_elsewhere() {
+        let shown = [String::from("claude")];
+        let names = [String::from("HOME")];
+        assert!(read_goes_elsewhere(&[], &names), "no arguments");
+        assert!(read_goes_elsewhere(&shown, &[]), "no variables");
+        assert!(!read_goes_elsewhere(&shown, &names));
+    }
+
+    /// Whether macOS shows the variables of a program of the system depends on
+    /// its system protection, so what was really read decides what is expected.
+    #[test]
+    fn a_program_of_the_system_is_judged_by_what_can_be_read() {
+        let mut sleeper = Command::new("/bin/sleep")
+            .alone()
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let (args, names) = claude_session::process_args_and_names(sleeper.id());
+        let got = process_goes_elsewhere(sleeper.id(), Path::new("/"), &Binding::default());
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        let hidden = args.is_empty() || names.is_empty();
+        assert_eq!(got, hidden || names.iter().any(|name| routes(name)));
+    }
 }
