@@ -308,9 +308,23 @@ fn check_commit(bundle: &Path, commit: &str) -> io::Result<()> {
     ))
 }
 
-/// Lets the first copy in `bin` know the one in `former`, where the copies were
-/// before (#456).
-pub(crate) fn carry_over(_former: &Path, _bin: &Path) {}
+/// Lets the first copy in `bin` know the current one in `former`, where the
+/// copies were up to 0.9.2: the daemon can still run it, and the handover to the
+/// new version compares with it (#456). The copies in `former` stay.
+pub(crate) fn carry_over(former: &Path, bin: &Path) {
+    let current = bin.join("current");
+    if fs::symlink_metadata(&current).is_ok() {
+        return;
+    }
+    let Ok(name) = fs::read_link(former.join("current")) else {
+        return;
+    };
+    let made = DirBuilder::new().recursive(true).mode(0o700).create(bin);
+    if made.and_then(|()| own_folder(bin)).is_ok() {
+        // The next copy replaces the link with a name in `bin`.
+        let _ = point_at(&current, &former.join(name));
+    }
+}
 
 /// The rush for a new tab, from the app this program runs in. `None` outside
 /// an app, or when the copy cannot be made (the reason goes to stderr).
@@ -321,7 +335,11 @@ pub(crate) fn current() -> Option<PathBuf> {
     let commit = option_env!(crate::names::var!("RUSH_SHA"))?;
     let dirs = crate::rush_bridge::default_dirs()?;
     let legacy = std::env::var_os("HOME").map(|home| Path::new(&home).join(".local/bin"));
-    match THIS.current(&exe, &dirs.root.join("bin"), commit, legacy.as_deref()) {
+    let bin = dirs.root.join("bin");
+    if let Some(former) = dirs.former.filter(|_| in_bundle(&exe).is_some()) {
+        carry_over(&former.join("bin"), &bin);
+    }
+    match THIS.current(&exe, &bin, commit, legacy.as_deref()) {
         Ok(copy) => copy,
         Err(error) => {
             eprintln!(

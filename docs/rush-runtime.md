@@ -6,15 +6,45 @@
 
 | 內容 | 路徑 |
 |---|---|
-| `shims/`（`rush-agent`、`rush`、`sh`、`bash`、`zsh`，指向目前的 `rush`） | `~/Library/Application Support/rusterm/rush/shims` |
-| `bin/`（App 內附 rush 的穩定副本，分頁與 daemon 執行的程式；見 [bundled-rush.md](bundled-rush.md)） | `~/Library/Application Support/rusterm/rush/bin` |
-| `rush --daemon` 目錄（`rpc.sock`、`rpc.fifo`、`daemon.lock` 等） | `~/Library/Application Support/rusterm/rush` |
+| `shims/`（`rush-agent`、`rush`、`sh`、`bash`、`zsh`，指向目前的 `rush`） | `~/.rusterm/rush/shims` |
+| `bin/`（App 內附 rush 的穩定副本，分頁與 daemon 執行的程式；見 [bundled-rush.md](bundled-rush.md)） | `~/.rusterm/rush/bin` |
+| `rush --daemon` 目錄（`rpc.sock`、`rpc.fifo`、`daemon.lock`、`state/` 等） | `~/Library/Application Support/rusterm/rush` |
 
-macOS 的 Unix socket 路徑上限是 104 bytes（含結尾的 NUL）。`<daemon 目錄>/rpc.sock` 超過上限時（家目錄路徑很長），只有 daemon 目錄改用 `~/.rusterm/rush`；`shims/` 不動。`rush --daemon` 只有一個 `--dir`，所以 socket 不能單獨搬走。兩者權限都是 `0700`。
+表中的 `rusterm` 是通道名稱。Rusterm Preview 使用 `~/.rusterm-preview/rush` 與 `~/Library/Application Support/rusterm-preview/rush`，兩個通道不共用任何一個。資料夾權限都是 `0700`。
+
+### 為什麼程式在家目錄、資料在 Application Support（#456）
+
+agent 的 sandbox 可以禁止讀 `~/Library/Application Support`（`agy` 1.6.x 在 macOS 預設如此），此時那裡的任何檔案都不能執行：分頁的每個指令都得到 `execvp() … Operation not permitted`。用自造的 `sandbox-exec` 規則實測：
+
+- 被執行的檔案在禁讀資料夾裡：不能執行。
+- 連結在禁讀資料夾裡、目標在外面：一樣不能執行。所以 shims 與副本要一起搬。
+- shims 與副本在外面、整個 daemon 目錄禁讀：`rush` 照常執行指令。所以 socket 與資料不用搬。
+
+選 `~/.<通道>/rush`，因為它在 `~/Library` 與 `/tmp` 之外、路徑短，Rusterm 本來就用 `~/.<通道>` 放 profile，長 socket 路徑時也用同一個資料夾。`~/.local/share/<通道>` 較深，也要多一個不屬於 Rusterm 的上層資料夾。
+
+macOS 的 Unix socket 路徑上限是 104 bytes（含結尾的 NUL）。`<daemon 目錄>/rpc.sock` 超過上限時（家目錄路徑很長），daemon 目錄改用 `~/.rusterm/rush`。`rush --daemon` 只有一個 `--dir`，所以 socket 不能單獨搬走。
 
 路徑含空格。Claude Code 會替 `CLAUDE_CODE_SHELL_PREFIX` 加引號（Bash tool 與 hooks 都實測過）；自己寫的腳本引用 `$RUSH_SHIM_DIR`、`$RUSH_DAEMON_DIR` 時要加雙引號。
 
-表中的 `rusterm` 是通道名稱。Rusterm Preview 使用自己的 `~/Library/Application Support/rusterm-preview/rush`（路徑太長時 `~/.rusterm-preview/rush`），兩個通道不共用 `rush --daemon`。
+### 各 agent 的 sandbox
+
+| Agent | sandbox 能否禁止讀家目錄的某個資料夾 |
+|---|---|
+| `agy` | 預設禁讀 `~/Library/Application Support`（來自它的 changelog）；使用者可以用規則放行。 |
+| Codex、Claude Code | 對 `~/.rusterm` 與 Application Support 的行為未實測。 |
+
+使用者若另外設定禁讀整個家目錄的規則，這裡的 shims 也一樣不能執行。
+
+### 舊資料夾
+
+0.9.2 以前的版本把 `shims/` 與 `bin/` 放在 `~/Library/Application Support/<通道>/rush`。那些版本開的分頁，環境變數仍指向舊資料夾：
+
+- 舊資料夾保留，Rusterm 不刪除其中任何檔案。`shims/` 存在時，和新的一起指向目前的 `rush`；不存在時不建立。
+- 舊版本再次啟動時照舊使用舊資料夾，兩邊互不影響。
+- 這些分頁照常工作，但在禁讀 Application Support 的 sandbox 裡仍然不能執行指令：**要重新開啟分頁**。
+- shim 資料夾由 `rustermd` 決定。更新後仍在執行的舊 `rustermd`（「Restart Rusterm」只換視窗）開的**新分頁也用舊資料夾**：要 ⌘Q「全部停止並離開」一次，讓新版的 `rustermd` 啟動。
+- 新位置第一次建立副本時，`bin/current` 先指向舊 `bin/` 的目前副本，讓 `rush.previous` 指到 daemon 正在執行的版本（見 [bundled-rush.md](bundled-rush.md)）。
+- 舊資料夾的 `shims/` 與 `bin/` 可以在沒有任何 0.9.2 以前開的分頁、也不再回到舊版本之後手動刪除。新版的 `rush.previous` 可能仍指向舊 `bin/`，所以要等下一次 rush 換版之後。同一資料夾裡 daemon 的其他檔案不能刪。
 
 ## 檢查與修復
 

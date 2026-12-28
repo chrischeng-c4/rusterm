@@ -83,7 +83,7 @@ Rusterm 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源�
   讀同一份位元組（見下面的「Agent 狀態」）。
 - shell 依序取用：
   1. `RUSTERM_SHELL`（路徑或 `PATH` 上的名稱）。指到不是可執行檔的東西就是錯誤，不會改用別的。
-  2. App 內附的 rush（`Contents/Helpers/rush`；實際執行的是它在 Application Support 的穩定副本，見 [docs/bundled-rush.md](docs/bundled-rush.md)）。
+  2. App 內附的 rush（`Contents/Helpers/rush`；實際執行的是它在 `~/.rusterm/rush/bin` 的穩定副本，見 [docs/bundled-rush.md](docs/bundled-rush.md)）。
   3. `~/.local/bin/rush`（rush 的安裝位置）。
   4. `PATH` 上的 `rush`（不含分頁的 shim 資料夾）。
   5. `$SHELL`，分頁裡會提示找不到 rush。
@@ -235,7 +235,7 @@ App 設定的 **Rusterm Skills and Startup Text**（預設 On）讓 Rusterm 分�
 
 ## Rush 加速與遙測面板
 
-當分頁使用 `rush` 作為 shell 時，rusterm 會自動在 `~/Library/Application Support/rusterm/rush`（權限 `0700`）啟動 `rush --daemon`、建立 `shims/`（`rush-agent`、`rush`、`sh`、`bash`、`zsh`），並為每個分頁注入 `RUSTERM_SESSION_ID`、`RUSH_DAEMON_DIR`、`CLAUDE_CODE_SHELL_PREFIX`、`RUSH_LOGIN_SHELL`、`SHELL`、`RUSH_SHIM_DIR` 與前置 `PATH`。
+當分頁使用 `rush` 作為 shell 時，rusterm 會自動在 `~/Library/Application Support/rusterm/rush`（權限 `0700`）啟動 `rush --daemon`、在 `~/.rusterm/rush` 建立 `shims/`（`rush-agent`、`rush`、`sh`、`bash`、`zsh`），並為每個分頁注入 `RUSTERM_SESSION_ID`、`RUSH_DAEMON_DIR`、`CLAUDE_CODE_SHELL_PREFIX`、`RUSH_LOGIN_SHELL`、`SHELL`、`RUSH_SHIM_DIR` 與前置 `PATH`。
 
 - 這些檔案不放在 `/tmp`：啟動分頁前和之後每 2 秒檢查一次，缺少或指向舊執行檔的 shim 會重建，沒回應的 daemon 會重啟。
 - shims 建不起來時，分頁照常啟動但不注入 `CLAUDE_CODE_SHELL_PREFIX` 與 shim `PATH`，原因寫到 stderr。

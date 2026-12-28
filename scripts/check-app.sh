@@ -81,7 +81,7 @@ done
 [[ "$status" -eq 0 ]] || exit 1
 
 # The copy that the app made is the proof that it used its own rush: there was no other one.
-bin="$home/Library/Application Support/$NAMES_MAIN_PROGRAM/rush/bin"
+bin="$home/.$NAMES_MAIN_PROGRAM/rush/bin"
 sum="$(/usr/bin/shasum -a 256 "$helper")"
 copy="$bin/$commit-${sum:0:12}"
 programs="$(find "$home" -type f -name "$NAMES_RUSH_PROGRAM")"

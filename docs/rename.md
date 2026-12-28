@@ -20,7 +20,7 @@ This section is the contract between this repository and rush ([rush#157](https:
 | Switch that turns the text off (`0`) | `HANGAR_AGENT_CONTEXT` | `RUSTERM_AGENT_CONTEXT` | user | rush |
 | Runtime folder, `--dir` and `RUSH_DAEMON_DIR` | `/tmp/hangar-rush-<uid>` (before 0.6.0), `~/Library/Application Support/hangar/rush` (from 0.6.0) | `~/Library/Application Support/rusterm/rush` | app | rush |
 | The same, when the socket path is longer than 103 bytes | `~/.hangar/rush` | `~/.rusterm/rush` | app | rush |
-| Shims, `RUSH_SHIM_DIR` | `<old runtime folder>/shims` | `~/Library/Application Support/rusterm/rush/shims` | app | rush, Claude Code |
+| Shims, `RUSH_SHIM_DIR` | `<old runtime folder>/shims` | `~/.rusterm/rush/shims` (up to 0.9.2: below the runtime folder, see [rush-runtime.md](rush-runtime.md)) | app | rush, Claude Code |
 | State folder of the daemon | `~/Library/Application Support/Rush/hangar` (for the `/tmp` folder), `<runtime folder>/state` (for all others) | `<runtime folder>/state`, so `~/Library/Application Support/rusterm/rush/state` | rush daemon | rush daemon |
 | Preview channel | `hangar-preview` in the paths above | `rusterm-preview` in the paths above | app | rush |
 

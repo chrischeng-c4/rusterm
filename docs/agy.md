@@ -151,6 +151,20 @@ not.
 **Rusterm does not mark a folder as trusted.** A new worktree shows the trust
 dialog of `agy`, the tab is shown as waiting, and the user answers it.
 
+## The sandbox and the Rush shell
+
+The macOS sandbox of `agy` 1.6.x denies reading `~/Library/Application Support`
+by default, unless a rule of the user allows it. Up to Rusterm 0.9.2 the shims
+of the Rush shell were there, so no command ran. They are in `~/.<channel>/rush`
+now ([rush-runtime.md](rush-runtime.md),
+[#456](https://github.com/chrischeng-c4/rusterm/issues/456)).
+
+**An `agy` tab that was opened before the update has to be opened again.** Its
+environment names the old folder.
+The folder is chosen by `rustermd`: while the one from before the update runs
+(“Restart Rusterm” replaces only the window), new tabs get the old folder too.
+Quit with “Stop all” once.
+
 ## Sign-in report at the start
 
 Issue [#414](https://github.com/chrischeng-c4/rusterm/issues/414). A signed-in
