@@ -9,7 +9,7 @@ use surface_app::{CursorStyle, Key, KeyPress, Modifiers, View};
 use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action};
 
-use super::once::once;
+use super::once::{once, whole};
 use super::window::{act, Act, Waiting};
 use crate::live::SessionId;
 use crate::look::{
@@ -37,6 +37,8 @@ const NOTICE: f32 = 62.;
 /// The lowest height that the panel is held to: its header, its buttons and a
 /// little between them.
 const LOW: f32 = 150.;
+/// The width of the thumb of a scroll bar.
+const SCROLL_BAR: f32 = 10.;
 /// The notice. It takes the keyboard when the question that had it goes.
 const HOLD: &str = "ask-notice";
 
@@ -258,8 +260,13 @@ fn body(one: &Waiting, parts: Vec<V>) -> V {
         .styled(Style::column().clip(true))
         .shrink_to_fit_width()
         .shrink_to_fit_height();
+    // The thumb of the scroll bar lies over what is at the right edge.
+    let beside = Node::new(Role::Group, "")
+        .styled(Style::row().shrink(0.))
+        .shrink_to_fit_width();
+    let inside = View::new(beside).children([column(10., parts), pad(SCROLL_BAR)]);
     View::new(node)
-        .children([stack(10., parts)])
+        .children([inside])
         .on_scroll_input(|_| None)
         .vertical_touch_scroll()
         .accessibility_scroll_pages()
@@ -326,8 +333,8 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
     // own.
     let inline = count > 1 && !narrow(app);
     let mut about = vec![
-        once(line_of(&title, 13., ON_SURFACE, 500).id("ask-title")),
-        once(
+        whole(line_of(&title, 13., ON_SURFACE, 500).id("ask-title")),
+        whole(
             line_of(
                 &format!("{}, {}", one.program.label(), ago(one)),
                 12.,
@@ -434,8 +441,17 @@ fn name_of(one: &Waiting, n: usize, of: &Of, shares: bool) -> V {
                 true => View::new(
                     one_line(&question.name, 12., color, 500).id(format!("ask-tab-{n}-name")),
                 ),
-                false => once(
-                    line_of(&question.name, 12., color, 500).id(format!("ask-tab-{n}-name")),
+                // As wide as its text, and cut when the row has less.
+                false => View::new(
+                    Node::new(Role::Text, question.name.as_str())
+                        .id(format!("ask-tab-{n}-name"))
+                        .text(question.name.as_str())
+                        .text_wrap(TextWrap::words().max_lines(1))
+                        .styled(
+                            type_style(12., color, UI_FONT_FAMILY)
+                                .font_weight(500)
+                                .height(Length::Px(18.)),
+                        ),
                 ),
             },
             pad(6.),

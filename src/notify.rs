@@ -221,6 +221,8 @@ struct SessionState {
     asked: bool,
     last_exit: Option<ExitStatus>,
     last_notified_at: Option<Instant>,
+    /// When a question of the tab was last notified.
+    question_notified_at: Option<Instant>,
     sign_in: SignIn,
 }
 
@@ -299,6 +301,7 @@ impl NotificationTracker {
             asked: false,
             last_exit: None,
             last_notified_at: None,
+            question_notified_at: None,
             sign_in: SignIn::None,
         });
         let mut previous = entry.last_status;
@@ -355,13 +358,21 @@ impl NotificationTracker {
         if is_active_tab && self.window_focused {
             return None;
         }
-        if entry
-            .last_notified_at
-            .is_some_and(|at| now.saturating_duration_since(at) < MIN_NOTIFY_INTERVAL)
-        {
+        // A question comes through: another notice before it would say
+        // something that is not true any more. Between questions the limit
+        // stays.
+        let question = status_changed && current == Status::Waiting && session.asking;
+        let last = match question {
+            true => entry.question_notified_at,
+            false => entry.last_notified_at,
+        };
+        if last.is_some_and(|at| now.saturating_duration_since(at) < MIN_NOTIFY_INTERVAL) {
             return None;
         }
         entry.last_notified_at = Some(now);
+        if question {
+            entry.question_notified_at = Some(now);
+        }
 
         if failed_exit && !status_changed {
             let title = format!(
