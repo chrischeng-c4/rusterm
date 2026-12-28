@@ -509,6 +509,58 @@ fn a_disk_that_does_not_answer_holds_nobody_and_the_lost_lines_are_counted() {
     assert!((100..200).contains(&lost), "{lost}");
 }
 
+/// A program that sleeps, for a key that is looked at.
+fn sleeper() -> crate::terminal::Terminal {
+    use crate::home::Alone as _;
+    let mut options = crate::terminal::SpawnOptions::new("/bin/sleep", "/").args(["30"]);
+    options.alone();
+    crate::terminal::Terminal::spawn(options, || {}).expect("a program")
+}
+
+#[test]
+fn the_look_of_a_closed_tab_is_dropped() {
+    let folder = Folder::new("closed");
+    let record = record(&folder);
+    let program = sleeper();
+    let times = Times::new(1, Some(record.clone()));
+    times.key_of(true, || Some(program.pid()));
+    times.put(true);
+    times.done(false);
+    until("a look", || (record.looks_for_test() == 1).then_some(()));
+    drop(times);
+    record.line_for_test();
+    until("no look", || (record.looks_for_test() == 0).then_some(()));
+}
+
+#[test]
+fn a_key_that_finds_no_place_is_counted_as_lost() {
+    static HELD: AtomicBool = AtomicBool::new(true);
+    let held = || {
+        while HELD.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(5));
+        }
+        false
+    };
+    let folder = Folder::new("full");
+    let record = Record::with(folder.file(), || false, held).unwrap();
+    // The writer waits with the first one, and the rest fill its queue.
+    for _ in 0..71 {
+        record.line_for_test();
+        sleep(Duration::from_millis(1));
+    }
+    let times = Times::new(1, Some(record.clone()));
+    times.key_of(true, || Some(1));
+    HELD.store(false, Ordering::SeqCst);
+    until("the writer", || record.is_written_for_test().then_some(()));
+    record.line_for_test();
+    // 72 lines and one key.
+    until("each line, or a word of it", || {
+        let lines = read(&folder.file());
+        let lost: u64 = lines.iter().filter_map(|line| line["lost"].as_u64()).sum();
+        (lines.len() as u64 + lost == 73).then_some(())
+    });
+}
+
 #[test]
 fn a_method_from_outside_is_named_only_when_it_is_known() {
     assert_eq!(control_part("tab.list"), "control tab.list");

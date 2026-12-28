@@ -84,6 +84,16 @@ pub(crate) enum Found {
     Left(Option<String>, Option<String>),
     /// The shell is in use, so nothing is typed into it.
     InUse,
+    /// The conversation of `agy` is the one to resume, when `state` says so.
+    Agy {
+        id: String,
+        state: State,
+    },
+    /// Its line: the holder of the terminal looked, and typed it or not.
+    AgySent {
+        id: String,
+        typed: bool,
+    },
 }
 
 /// How long a shell that an earlier window left may take to its prompt.
@@ -102,6 +112,38 @@ fn at_prompt(transport: &dyn SessionTransport) -> bool {
     }
 }
 
+/// Whether the conversation of `agy` of the tab was used after those of
+/// Claude Code. When that cannot be told, Claude Code comes first.
+pub(crate) fn agy_first(
+    tab: &Session,
+    (places, binding): (&Places, &Binding),
+    gone: Option<SystemTime>,
+    guards: &mut HashMap<(String, Option<SystemTime>), Guard>,
+) -> bool {
+    let Some(agy) = tab.waiting_agy() else {
+        return false;
+    };
+    if !tab.has_claude_conversation() {
+        return true;
+    }
+    let Some(agy) = crate::agy_resume::last_used(places.home.as_deref(), agy) else {
+        return false;
+    };
+    let profile = &binding.profile_id;
+    // The same guard as the ask for Claude Code has, if it comes to that.
+    let guard = guards.entry((profile.clone(), gone)).or_insert_with(|| {
+        let guard = Guard::of(places, profile);
+        match gone {
+            Some(at) => guard.holders_gone(at),
+            None => guard,
+        }
+    });
+    let (claude, waiting) = ids(tab);
+    let ids: Vec<_> = claude.into_iter().chain(waiting).collect();
+    ids.iter()
+        .all(|id| guard.last_used(id).is_some_and(|at| at < agy))
+}
+
 /// Asks the guards, and waits once when something was written lately.
 pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
     let mut guards: HashMap<(String, Option<SystemTime>), Guard> = HashMap::new();
@@ -112,6 +154,13 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
             Look::Again { .. } => None,
             Look::First { left, .. } if left.as_deref().is_some_and(|left| !at_prompt(left)) => {
                 Some(Found::InUse)
+            }
+            Look::First { tab, gone, .. }
+                if agy_first(tab, (&wait.places, &wait.binding), *gone, &mut guards) =>
+            {
+                let id = tab.waiting_agy().unwrap_or_default().to_owned();
+                let state = crate::agy_resume::check(wait.places.home.as_deref(), &id);
+                Some(Found::Agy { id, state })
             }
             Look::First {
                 tab,
@@ -288,20 +337,26 @@ type Told = Arc<Mutex<(Option<(Pending, Found)>, bool)>>;
 /// closed, it says that nothing was typed.
 struct Telling {
     what: Option<(Pending, String, String, Option<String>)>,
+    /// The line of `agy`, in place of `what`.
+    agy: Option<(Pending, String)>,
     told: Told,
     tx: Option<weave_desktop::Sender<Vec<(Pending, Found)>>>,
 }
 
 impl Telling {
     fn tell(&mut self, typed: bool) {
-        let Some((wait, saved, end, waiting)) = self.what.take() else {
+        let (wait, found) = if let Some((wait, id)) = self.agy.take() {
+            (wait, Found::AgySent { id, typed })
+        } else if let Some((wait, saved, end, waiting)) = self.what.take() {
+            let found = Found::Sent {
+                saved,
+                end,
+                waiting,
+                typed,
+            };
+            (wait, found)
+        } else {
             return;
-        };
-        let found = Found::Sent {
-            saved,
-            end,
-            waiting,
-            typed,
         };
         let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
         match &self.tx {
@@ -627,6 +682,10 @@ impl Rusterm {
             {
                 self.typed.release(end);
             }
+            if let Found::Agy { .. } | Found::AgySent { .. } = found {
+                sent.extend(self.agy_is_checked(wait, found, sessions));
+                continue;
+            }
             let elsewhere = |end: &str| {
                 self.profiles.iter().flat_map(|p| &p.workspaces).any(|w| {
                     w.sessions.iter().any(|tab| {
@@ -722,6 +781,7 @@ impl Rusterm {
                         let told = Told::default();
                         let telling = Telling {
                             what: Some((wait, saved, end, waiting)),
+                            agy: None,
                             told: Arc::clone(&told),
                             tx,
                         };
@@ -783,6 +843,8 @@ impl Rusterm {
                     self.note(&wait.tab_id, &saved, state, &wait.binding);
                     self.note_went_on(&wait.tab_id, &end);
                 }
+                // Taken above.
+                Found::Agy { .. } | Found::AgySent { .. } => {}
                 Found::InUse => {
                     self.refuse_texts(&wait.tab_id, wait.live, NO_PROMPT, wait.input_seq);
                 }
@@ -804,6 +866,88 @@ impl Rusterm {
         if !sent.is_empty() {
             self.resume_confirmed(sent, sessions);
         }
+    }
+
+    /// Types the line of `agy` into the tab, or says why not. Returns what a
+    /// terminal in this process answered at once.
+    fn agy_is_checked(
+        &mut self,
+        wait: Pending,
+        found: Found,
+        sessions: &Sessions,
+    ) -> Option<(Pending, Found)> {
+        let (Found::Agy { ref id, .. } | Found::AgySent { ref id, .. }) = found else {
+            return None;
+        };
+        let id = id.clone();
+        let other = crate::agy_resume::holder(self, &wait.tab_id, &id).is_some();
+        let taken = self.typed.clone();
+        let tab = self
+            .profiles
+            .iter_mut()
+            .flat_map(|p| &mut p.workspaces)
+            .flat_map(|w| &mut w.sessions)
+            .find(|tab| tab.tab_id == wait.tab_id && tab.live == Some(wait.live))?;
+        let live = sessions.live(wait.live)?;
+        let key = crate::agy_resume::key(&id);
+        match found {
+            Found::Agy { state, .. } => {
+                // Used since: an `agy` by hand, or a Claude.
+                if tab.waiting_agy() != Some(id.as_str()) || tab.claude_session_id != wait.seen {
+                    tab.starting = None;
+                    return None;
+                }
+                tab.leave_for_agy();
+                // Input since the check is seen by the terminal itself.
+                let used = live.exit().is_some() || live.claude_session().is_some();
+                let free = state == State::Free && !other && !used;
+                let new = free.then(|| taken.reserve(&key, &wait.tab_id)).flatten();
+                if new.is_some() {
+                    let line = format!("{}\r", crate::agy_resume::line(&id));
+                    let slot = live.agy_slot();
+                    let mut seen = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    seen.typed(std::time::Instant::now());
+                    drop(seen);
+                    let seq = wait.input_seq;
+                    let told = Told::default();
+                    let telling = Telling {
+                        what: None,
+                        agy: Some((wait, id)),
+                        told: Arc::clone(&told),
+                        tx: self.resume_tx.clone(),
+                    };
+                    let done = Box::new(move |typed| {
+                        let mut telling = telling;
+                        telling.tell(typed);
+                    });
+                    live.type_untouched(line, seq, done);
+                    let mut told = told.lock().unwrap_or_else(PoisonError::into_inner);
+                    told.1 = true;
+                    return told.0.take();
+                }
+                tab.starting = None;
+                let state = match state {
+                    State::Free if other || (!used && new.is_none()) => State::Elsewhere,
+                    state => state,
+                };
+                self.note_agy(&wait.tab_id, &id, state);
+            }
+            Found::AgySent { typed: true, .. } => {
+                if let Some(start) = tab.starting.as_mut() {
+                    start.checked = true;
+                }
+                if tab.waiting_agy() == Some(id.as_str()) {
+                    tab.typed_agy();
+                }
+                self.notices.remove(&wait.tab_id);
+            }
+            _ => {
+                taken.release(&key);
+                tab.starting = None;
+                self.note_agy(&wait.tab_id, &id, State::Free);
+            }
+        }
+        None
     }
 
     /// The tab at `place`.

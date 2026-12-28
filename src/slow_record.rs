@@ -11,11 +11,12 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
+use crate::key_look::{self, Sample};
 use crate::names::CLI;
 use crate::turn_count::Count;
 
@@ -53,6 +54,32 @@ struct Line {
     /// The named parts of a turn.
     parts: Vec<(&'static str, Duration)>,
     lost: u64,
+    /// Of a key to its picture: which key of the tab, and whether it is one
+    /// that a program does not echo by its nature.
+    of: Option<u64>,
+    no_echo: bool,
+    /// What the program did while the echo was late.
+    was: Option<&'static str>,
+}
+
+/// A key to look after, when its echo is late.
+struct Watch {
+    times: Weak<Times>,
+    tab: u64,
+    key: u64,
+    program: u32,
+    due: Instant,
+}
+
+/// The first look at the program of a late key.
+struct Look {
+    /// Gone with the tab.
+    times: Weak<Times>,
+    tab: u64,
+    key: u64,
+    program: u32,
+    at: Instant,
+    sample: Sample,
 }
 
 /// What the writer hears.
@@ -60,6 +87,7 @@ enum News {
     Line(Box<Line>),
     /// A line of the count of the turns.
     Count(String),
+    Watch(Watch),
     /// The window has turns again.
     Turns,
 }
@@ -85,6 +113,9 @@ struct Shared {
     hidden: fn() -> bool,
     #[cfg(test)]
     open: Arc<AtomicU64>,
+    /// How many first looks the writer keeps.
+    #[cfg(test)]
+    kept: Arc<AtomicU64>,
 }
 
 /// Has the records that this thread starts from now on ask `locked` whether
@@ -126,6 +157,8 @@ impl Record {
         });
         #[cfg(test)]
         let open = Arc::<AtomicU64>::default();
+        #[cfg(test)]
+        let kept = Arc::<AtomicU64>::default();
         let writer = Writer {
             file,
             locked,
@@ -133,8 +166,12 @@ impl Record {
             unseen: None,
             lost: 0,
             said: false,
+            watched: Vec::new(),
+            looks: Vec::new(),
             #[cfg(test)]
             open: Arc::clone(&open),
+            #[cfg(test)]
+            kept: Arc::clone(&kept),
         };
         let started = std::thread::Builder::new()
             .name("slow-record".into())
@@ -151,6 +188,8 @@ impl Record {
             hidden,
             #[cfg(test)]
             open,
+            #[cfg(test)]
+            kept,
         })))
     }
 
@@ -168,6 +207,14 @@ impl Record {
             self.0.lost.fetch_add(lost + 1, Ordering::AcqRel);
             #[cfg(test)]
             self.0.open.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Never waits. A key that finds no place is not looked after, and counts
+    /// as a lost line.
+    fn watch_key(&self, watch: Watch) {
+        if self.0.news.try_send(News::Watch(watch)).is_err() {
+            self.0.lost.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -189,6 +236,11 @@ impl Record {
             #[cfg(test)]
             self.0.open.fetch_sub(1, Ordering::AcqRel);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn looks_for_test(&self) -> u64 {
+        self.0.kept.load(Ordering::Acquire)
     }
 
     /// A line as each other one, without waiting until something is late.
@@ -217,6 +269,9 @@ impl Line {
             times: Vec::new(),
             parts: Vec::new(),
             lost: 0,
+            of: None,
+            no_echo: false,
+            was: None,
         }
     }
 
@@ -243,6 +298,12 @@ impl Line {
         }
         for &(name, time) in &self.times {
             put(name, ms(time).into());
+        }
+        if let Some(was) = self.was {
+            put("was", was.into());
+        }
+        if self.no_echo {
+            put("echo", false.into());
         }
         if self.lost > 0 {
             put("lost", self.lost.into());
@@ -300,22 +361,37 @@ struct Writer {
     lost: u64,
     /// The log says once that the disk takes none.
     said: bool,
+    /// Keys whose echo is not late yet, and those that were looked at.
+    watched: Vec<Watch>,
+    looks: Vec<Look>,
     #[cfg(test)]
     open: Arc<AtomicU64>,
+    #[cfg(test)]
+    kept: Arc<AtomicU64>,
 }
 
 impl Writer {
     /// Ends with the last [`Record`].
     fn run(mut self, waiting: &Receiver<News>) {
+        // When the lock is asked for next while the window has turns.
+        let mut looks_at = Instant::now() + LOOKS;
         loop {
-            let news = if self.turns.asleep.load(Ordering::SeqCst) {
-                waiting.recv().map_err(|_| RecvTimeoutError::Disconnected)
-            } else {
-                waiting.recv_timeout(LOOKS)
+            self.looks.retain(|look| look.times.strong_count() > 0);
+            #[cfg(test)]
+            self.kept.store(self.looks.len() as u64, Ordering::Release);
+            let now = Instant::now();
+            let awake = !self.turns.asleep.load(Ordering::SeqCst);
+            let due = self.watched.iter().map(|watch| watch.due);
+            let next = due.chain(awake.then_some(looks_at)).min();
+            let news = match next {
+                Some(next) => waiting.recv_timeout(next.saturating_duration_since(now)),
+                None => waiting.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
+            self.look_after_keys();
             match news {
-                Ok(News::Line(line)) => {
+                Ok(News::Line(mut line)) => {
                     self.look();
+                    self.ask(&mut line);
                     self.take(*line);
                     #[cfg(test)]
                     self.open.fetch_sub(1, Ordering::AcqRel);
@@ -328,14 +404,72 @@ impl Writer {
                     #[cfg(test)]
                     self.open.fetch_sub(1, Ordering::AcqRel);
                 }
+                Ok(News::Watch(watch)) => {
+                    self.watched.push(watch);
+                    continue;
+                }
                 Ok(News::Turns) => self.look(),
                 Err(RecvTimeoutError::Timeout) => {
+                    // Woken for a key, or without turns to look at.
+                    if Instant::now() < looks_at || self.turns.asleep.load(Ordering::SeqCst) {
+                        continue;
+                    }
                     self.look();
                     self.sleeps_without_turns();
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
             }
+            looks_at = Instant::now() + LOOKS;
         }
+    }
+
+    /// Looks at the program of each key whose echo is late by now.
+    fn look_after_keys(&mut self) {
+        let now = Instant::now();
+        let (due, later) = std::mem::take(&mut self.watched)
+            .into_iter()
+            .partition::<Vec<_>, _>(|watch| watch.due <= now);
+        self.watched = later;
+        for watch in due {
+            let times = watch.times.upgrade();
+            if !times.is_some_and(|times| times.waits(watch.key)) {
+                continue;
+            }
+            let Some(sample) = key_look::sample(watch.program) else {
+                continue;
+            };
+            self.looks.retain(|look| look.tab != watch.tab);
+            self.looks.push(Look {
+                times: watch.times.clone(),
+                tab: watch.tab,
+                key: watch.key,
+                program: watch.program,
+                at: Instant::now(),
+                sample,
+            });
+        }
+    }
+
+    /// Looks a second time for the line of a key that was looked at.
+    fn ask(&mut self, line: &mut Line) {
+        let same = |look: &Look| Some(look.tab) == line.tab && Some(look.key) == line.of;
+        let Some(found) = self.looks.iter().position(same) else {
+            return;
+        };
+        let look = self.looks.swap_remove(found);
+        let looked = look.at.elapsed();
+        let Some(after) = key_look::sample(look.program) else {
+            return;
+        };
+        let Some(verdict) = key_look::verdict(&look.sample, &after, looked) else {
+            return;
+        };
+        line.was = Some(verdict.was);
+        line.times.extend([
+            ("looked", looked),
+            ("ran", verdict.ran),
+            ("waited", verdict.waited),
+        ]);
     }
 
     fn look(&mut self) {
@@ -662,6 +796,10 @@ pub(crate) fn control_part(method: &str) -> &'static str {
 
 /// A key on its way.
 struct Key {
+    /// Which key of the tab it is.
+    serial: u64,
+    /// It is not a text, which a program echoes by its nature.
+    no_echo: bool,
     pressed: Instant,
     /// The terminal got it.
     came: Instant,
@@ -704,6 +842,8 @@ struct State {
     /// Changes that were put into the queue of the tab, and that are done.
     put: u64,
     done: u64,
+    /// Keys that were measured so far.
+    keys: u64,
     /// Screens that were read and are news for the window.
     screens: u64,
     /// The newest screen that a view was built with, and when it first was.
@@ -715,6 +855,8 @@ struct State {
 /// When the key and the change of tab that are open in one tab came how far.
 /// The window, the queue and the reader of the tab each say their part.
 pub struct Times {
+    /// For the thread that looks after a late key.
+    this: Weak<Times>,
     tab: u64,
     /// Without it nothing is measured.
     record: Option<Record>,
@@ -723,7 +865,8 @@ pub struct Times {
 
 impl Times {
     pub(crate) fn new(tab: u64, record: Option<Record>) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
             tab,
             record,
             state: Mutex::default(),
@@ -734,8 +877,25 @@ impl Times {
         lock(&self.state)
     }
 
-    /// The terminal got a key. Its bytes are the next thing that is typed.
+    /// Whether `rustermd` has written the key with this number and nothing
+    /// has come of it yet.
+    fn waits(&self, serial: u64) -> bool {
+        self.state().key.as_ref().is_some_and(|key| {
+            let nothing = key.printed.is_none() && key.screen.is_none();
+            key.serial == serial && key.answered.is_some() && nothing
+        })
+    }
+
+    /// [`Self::key_of`] a text in a tab whose program is not known.
+    #[cfg(test)]
     pub(crate) fn key(&self) {
+        self.key_of(true, || None);
+    }
+
+    /// The terminal got a key. Its bytes are the next thing that is typed.
+    /// `echo` when it is a text. `program` is the one of the tab, which is
+    /// looked at when the echo is late.
+    pub(crate) fn key_of(&self, echo: bool, program: impl FnOnce() -> Option<u32>) {
         let Some(record) = &self.record else {
             return;
         };
@@ -747,7 +907,11 @@ impl Times {
             return;
         }
         let before = state.put;
+        state.keys += 1;
+        let serial = state.keys;
         state.key = Some(Key {
+            serial,
+            no_echo: !echo,
             pressed: pressed(now, macos::since_key_press()),
             came: now,
             hides: record.hides(),
@@ -758,6 +922,16 @@ impl Times {
             printed: None,
             screen: None,
         });
+        drop(state);
+        if let Some(program) = program() {
+            record.watch_key(Watch {
+                times: self.this.clone(),
+                tab: self.tab,
+                key: serial,
+                program,
+                due: now + LIMIT,
+            });
+        }
     }
 
     /// The tab does not take the bytes of the key.
@@ -954,6 +1128,8 @@ impl Times {
         }
         let mut line = Line::new("key to picture", key.pressed, at);
         line.tab = Some(self.tab);
+        line.of = Some(key.serial);
+        line.no_echo = key.no_echo;
         // Without word of the program, the question for the screen was first.
         let asked = key.screen.map(|(asked, _, _)| asked);
         let printed = key.printed.or(asked);

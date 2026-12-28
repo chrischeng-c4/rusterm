@@ -63,11 +63,19 @@ fn find<'a>(app: &'a Rusterm, tab_id: &str) -> Option<At<'a>> {
     all(app).find(|at| at.tab.tab_id == tab_id)
 }
 
-/// The conversation that runs in `tab`. Only that of Claude Code is kept so
-/// far (#412 adds another kind).
+/// The conversation that runs in `tab`, of Claude Code or of `agy`.
 fn running(tab: &Session) -> Option<Conversation> {
-    let runs = tab.program == Program::Claude && tab.live.is_some() && tab.exit.is_none();
-    let id = own_by_now(tab).filter(|_| runs)?;
+    if tab.live.is_none() || tab.exit.is_some() {
+        return None;
+    }
+    let id = match tab.program {
+        Program::Claude => own_by_now(tab)?,
+        Program::Agy => {
+            let agent = tab.other_agent.as_ref().filter(|agent| !agent.waits)?;
+            (agent.kind == crate::other_agent::AGY).then(|| agent.session_id.clone())?
+        }
+        _ => return None,
+    };
     Some((tab.program, id))
 }
 
@@ -116,6 +124,11 @@ fn named(me: At<'_>, other: At<'_>) -> String {
     name
 }
 
+/// How the notice of the tab `me` names the tab `other`.
+pub(crate) fn named_by_id(app: &Rusterm, me: &str, other: &str) -> Option<String> {
+    Some(named(find(app, me)?, find(app, other)?))
+}
+
 /// What a tab that waits for the conversation of `notice` says, when a tab has
 /// it, under its id or the one that it went on with.
 /// One in which it runs is named before one that only holds its id.
@@ -142,12 +155,14 @@ pub(crate) fn says(app: &Rusterm, tab_id: &str) -> Option<Says> {
     let me = find(app, tab_id)?;
     if let Some(notice) = app.notice(tab_id).filter(|notice| !notice.dismissed) {
         return match notice.state {
+            State::Elsewhere if notice.agy => crate::agy_resume::says(app, tab_id, notice),
             State::Elsewhere => left(app, me, notice),
             _ => None,
         };
     }
     let (conversation, tabs) = holders(app, me)?;
     let ids: Vec<_> = tabs.iter().map(|at| at.tab.tab_id.clone()).collect();
+    let kind = conversation.0;
     let hidden = app.two_tabs_hidden.borrow();
     if hidden.get(tab_id) == Some(&(conversation, ids)) {
         return None;
@@ -160,8 +175,12 @@ pub(crate) fn says(app: &Rusterm, tab_id: &str) -> Option<Says> {
         1 => (" and 1 more tab".to_owned(), "have"),
         more => (format!(" and {more} more tabs"), "have"),
     };
+    let title = match kind {
+        Program::Agy => "This tab’s agy conversation is also open in another tab",
+        _ => "This tab’s Claude conversation is also open in another tab",
+    };
     Some(Says {
-        title: "This tab’s Claude conversation is also open in another tab",
+        title,
         text: format!(
             "{}{more} {have} it too. What you write in one does not appear in the other.",
             named(me, other)

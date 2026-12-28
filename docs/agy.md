@@ -54,6 +54,17 @@ folder, with `--no-server`.
 | A turn with one subagent | the process held one presence lock all along (one run, sampled every second) |
 | Shell command of the agent | not seen among the descendants of the `agy` process. To be checked again before #106 relies on it |
 
+### Not measured for the resume (#412)
+
+Left out on 2026-12-28, with `agy` 1.6.4. The resume (part 2 of #412) is designed
+so that none of these has to be known:
+
+| Not measured | What the code does because of that |
+|---|---|
+| Which process holds the lock and the conversation file with a shared server | When it is not clear who holds a lock, nothing is resumed and the tab says so |
+| Whether the agent view makes one process hold two locks | With two locks on one process no single id can be read: the id that the tab had is kept. When it cannot be told whether a conversation is open, nothing is resumed and the tab says so |
+| How long after `--conversation <id>` the lock is held | When no lock of the id appears after the typed command, nothing is typed again and the id stays |
+
 ## Messages: the input box and the state, measured 2026-12-27
 
 `agy` 1.6.4 in a terminal without a window, 100 columns, `--no-server`, an empty
@@ -170,6 +181,48 @@ the field that a later version writes is left out, and the file loads.
 A limit: which process an id was read from is known only to the window that read
 it. After a restart of the window, another `agy` without a conversation that was
 started meanwhile leaves the old id until it has one.
+
+**The resume** ([#412](https://github.com/chrischeng-c4/rusterm/issues/412)). A
+tab whose new shell waits for a conversation types
+`agy --no-server --conversation <id>` into it, by the rules of the resume of
+Claude Code: when the tab is first shown, at the start of the window when it is
+pinned, and when a closed tab is reopened; only while the user has typed nothing
+there. It does so only when:
+
+- `agy` has the conversation (`conversations/<id>.db`). Else the tab says that it
+  no longer has it, and stays a shell.
+- No process holds `presence/<id>.lock`. A lock that is left behind is held by
+  nothing. When a process holds it, or that cannot be told, the tab says so.
+- No other tab has the conversation, or was just given it.
+
+The notices are those of the [approved design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-agy-notices).
+"Resume" of the notice that could not check types the command all the same: the
+user has read that it could not be told. When both Claude Code and `agy` were in
+a tab, the one whose conversation was written last is resumed and the other waits
+in the tab; Claude Code comes first when the times cannot be read. After the
+command is typed the id is kept until `agy` is seen with its lock, also when it
+ends before, and nothing is typed again. That holds for a window that starts
+again too: the tab keeps that the command was typed. What was seen of the tab
+before the command does not count, and for 30 seconds after it no `agy` on the
+terminal is no end of one, as long as none was there.
+
+A window that attaches to a shell that ran on says why an `agy` tab waits, with
+the same notices; it types nothing by itself. A tab whose typed command showed no
+`agy` in those 30 seconds says it then. The check reads files and processes, so
+it runs off the thread that draws, and the notice comes with its answer.
+
+Two tabs in which one `agy` conversation runs say so, as for Claude Code
+([restart-window.md](restart-window.md#a-conversation-in-two-tabs-291)).
+
+Limits: a window that ends between the new shell of a tab and the command types
+nothing into that shell by itself later, and the id stays. An `agy` that the typed
+command starts only after those 30 seconds is taken for one that the person
+started: the id of the tab goes when it reports without its lock, and it is lost
+if that `agy` ends before the lock. Two installations
+(Rusterm and Rusterm Preview) that check the same conversation before either
+`agy` holds its lock can both type the command. When the conversation of `agy`
+was used last and cannot be resumed, the conversation of Claude Code is not
+resumed in its place.
 
 **Rusterm itself will refuse to open one conversation twice**, because `agy` does
 not.

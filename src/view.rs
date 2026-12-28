@@ -119,7 +119,12 @@ pub(crate) fn status_look(status: Status) -> (&'static VectorIcon, Color) {
 /// What a screen reader calls a tab: `usual`, or that it has not started.
 pub(crate) fn spoken(session: &Session, usual: String) -> String {
     if session.not_started() {
-        return format!("{}, Claude, Not started", session.display_name());
+        let agent = if session.has_claude_conversation() {
+            "Claude"
+        } else {
+            "agy"
+        };
+        return format!("{}, {agent}, Not started", session.display_name());
     }
     usual
 }

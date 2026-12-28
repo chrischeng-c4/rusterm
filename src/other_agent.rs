@@ -19,6 +19,10 @@ pub struct AgentSession {
     /// there ends nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waits: bool,
+    /// Rusterm typed the line that resumes it, and no `agy` with its lock has
+    /// been seen since. A window that attaches meanwhile needs it too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asked: bool,
 }
 
 impl AgentSession {
@@ -27,6 +31,7 @@ impl AgentSession {
             kind: AGY.to_owned(),
             session_id: id.to_owned(),
             waits: false,
+            asked: false,
         }
     }
 
@@ -66,3 +71,7 @@ pub(crate) fn is_agy_id(id: &str) -> bool {
             }
         })
 }
+
+#[cfg(test)]
+#[path = "agy_resume_tests.rs"]
+mod resume_tests;

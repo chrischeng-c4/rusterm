@@ -481,6 +481,15 @@ pub(crate) fn open(
     shown: Rusterm,
     bin: Option<PathBuf>,
 ) -> (Harness, Shared, std::rc::Rc<Sessions>) {
+    open_with(shown, bin, |_, _| {})
+}
+
+/// The same, for a test that gives the window a channel of its own.
+pub(crate) fn open_with(
+    shown: Rusterm,
+    bin: Option<PathBuf>,
+    setup: impl FnOnce(&mut Setup, Shared) + 'static,
+) -> (Harness, Shared, std::rc::Rc<Sessions>) {
     let kept: Kept = Default::default();
     let out = std::rc::Rc::clone(&kept);
     let harness = Harness::open(1280., 800., move |wake| {
@@ -517,6 +526,7 @@ pub(crate) fn open(
                 ));
                 let state = signal(shown);
                 *out.borrow_mut() = Some((state, std::rc::Rc::clone(&sessions)));
+                setup(cx, state);
                 view_of(cx, state, Some(sessions), None)
             },
         )
