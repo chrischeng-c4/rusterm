@@ -295,7 +295,7 @@ fn a_refused_stop_keeps_the_window() {
     assert!(ask_of(state).is_none());
 }
 
-fn open(rusterm: Rusterm) -> (Harness, Shared, Rc<Sessions>) {
+pub(super) fn open(rusterm: Rusterm) -> (Harness, Shared, Rc<Sessions>) {
     let kept: Kept = Rc::default();
     let out = Rc::clone(&kept);
     let mut harness = Harness::open(1280., 800., move |wake| {
@@ -351,7 +351,7 @@ fn ask_of(state: Shared) -> Option<Ask> {
     state.0.with(|h| h.restart_ask.clone())
 }
 
-fn text_of(harness: &Harness) -> String {
+pub(super) fn text_of(harness: &Harness) -> String {
     let dom = harness.runtime().dom();
     let mut stack = vec![dom.by_id("window").expect("window node")];
     let mut all = String::new();

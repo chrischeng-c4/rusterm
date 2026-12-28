@@ -666,11 +666,38 @@ fn places(status: &DaemonStatus, desks: &[&Value]) -> HashMap<SessionId, Place> 
 /// The saved tabs whose `agy` conversation will not come back, for a window
 /// that has no tabs of its own. `look` looks at the terminal of a shell.
 pub(crate) fn agy_lost_saved(
-    _status: &DaemonStatus,
-    _saved: &Value,
-    _look: &dyn Fn(u32) -> agy_scan::Seen,
+    status: &DaemonStatus,
+    saved: &Value,
+    look: &dyn Fn(u32) -> agy_scan::Seen,
 ) -> Vec<String> {
-    Vec::new()
+    let inactive = saved["inactive"].as_array().into_iter().flatten();
+    let desks: Vec<&Value> = std::iter::once(saved).chain(inactive).collect();
+    let at = places(status, &desks);
+    let mut lost = Vec::new();
+    for session in status.sessions.iter().filter(|s| s.exit.is_none()) {
+        let (Some(&(d, w, t)), Some(pid)) = (at.get(&session.id), session.pid) else {
+            continue;
+        };
+        let tab = &desks[d]["workspaces"][w]["tabs"][t];
+        let seen = look(pid);
+        let app = session.status.as_ref().and_then(|s| s.app.as_deref());
+        let in_front = !matches!(seen.look, agy_scan::Look::Unknown | agy_scan::Look::Gone);
+        let is_agy = in_front || crate::Program::from_app(app) == crate::Program::Agy;
+        if !is_agy || seen.nothing_sent() {
+            continue;
+        }
+        let kept = &tab["other_agent"];
+        let comes_back = kept["kind"] == crate::other_agent::AGY
+            && kept["session_id"]
+                .as_str()
+                .is_some_and(crate::other_agent::is_agy_id)
+            // One that waits is not the conversation of what runs now.
+            && (kept["waits"] != true || kept["asked"] == true);
+        if !comes_back {
+            lost.push(saved_name(tab));
+        }
+    }
+    lost
 }
 
 fn saved_name(tab: &Value) -> String {

@@ -938,6 +938,14 @@ impl Live {
             .clone()
     }
 
+    /// Whether the `agy` of the tab is known to have no conversation yet.
+    pub(crate) fn agy_nothing_sent(&self) -> bool {
+        self.agy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .nothing_sent()
+    }
+
     pub(crate) fn agy_slot(&self) -> crate::agy_scan::Slot {
         Arc::clone(&self.agy)
     }

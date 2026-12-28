@@ -198,6 +198,7 @@ Not wired yet: `lib.rs`, `daemon_upgrade.rs` (`relaunch`), `control.rs` (`app.re
   - A click on the button checks again. It goes on when nothing is wrong or the answer is the one already shown; otherwise it shows the new answer.
   - In the running window this is `Sessions::begin_claude_scan`; each changed tab is applied as after a wake before anything is saved or stopped. A tab counts as not resumable when it runs Claude and has no saved id, or the scan is unsure of it.
   - On the upgrade screen that meets an older rustermd it is `claude_scan::save_claude_ids`, on a background thread, when the confirmation opens and again on the click.
+  - The `agy` tabs that will not come back have a line of their own below this one ([agy.md](agy.md), #412): *N agy conversations have no saved id and cannot be resumed automatically: a, b, c and M more.* / 「N 個 agy 對話沒有存到 id，無法自動接回：a、b、c，還有 M 個。」. It comes from what the window holds, so it needs no look.
 - **One conversation, one tab.** When the scan is sure that a conversation runs in tab A, no other tab keeps its id: tab B takes its own, or none. B keeps it while the window cannot tell what B runs (not scanned yet, resuming, or showing the same conversation).
 - **Closing the window.** ⌘Q *僅關閉視窗* closes at once: the tabs keep running in rustermd, and the periodic scan of the next window saves what is missing.
 - **Failures.** A restart that does not start, or a new window whose tabs differ from the saved ones, says why in a line under the tab strip, with *Dismiss*.

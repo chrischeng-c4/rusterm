@@ -201,7 +201,7 @@ fn report_lines<W: Write>(report: &Report, out: &mut W) -> std::io::Result<()> {
                 Some(_) => {}
                 None => writeln!(
                     out,
-                    "The tabs could not be listed. Tabs that run agy do not resume their conversation."
+                    "The tabs could not be listed. Tabs that run agy may not resume their conversation."
                 )?,
             }
             if let Some(profile) = &report.agy_profile {
@@ -355,7 +355,8 @@ fn agy_tabs(list: &Value) -> Option<Vec<String>> {
     let tabs = list["tabs"].as_array()?;
     Some(
         tabs.iter()
-            .filter(|tab| tab["program"] == "agy")
+            // A window of an older version does not say that it comes back.
+            .filter(|tab| tab["program"] == "agy" && tab["agy_comes_back"] != true)
             .filter_map(|tab| tab["name"].as_str().map(str::to_owned))
             .collect(),
     )

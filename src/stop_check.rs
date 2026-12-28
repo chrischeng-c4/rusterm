@@ -11,14 +11,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use surface::Color;
 
 use crate::claude_scan::{Pass, ScanOutcome};
+use crate::claude_session::is_valid_session_id;
 use crate::claude_session::ClaudeSessionInfo;
 use crate::live::SessionId;
 use crate::look::{ON_SURFACE_VARIANT, WAITING};
 use crate::restart_claude::WouldEnd;
 use crate::restart_window::{Flush, Flushed};
+use crate::resume_guard::Places;
 use crate::sessions::Sessions;
 use crate::store::Saved;
 use crate::{Program, Rusterm, Session, Shared};
+use std::collections::HashMap;
 
 /// How long a look for the Claude sessions may take.
 pub(crate) const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -196,22 +199,56 @@ impl Rusterm {
         missing
     }
 
-    /// How many saved tabs resume a conversation, and how many do not.
+    /// How many saved tabs resume a conversation, and how many do not. A tab
+    /// with one of Claude Code and one of `agy` counts as the one that the
+    /// resume takes.
     pub(crate) fn saved_counts(&self) -> crate::daemon_upgrade::Saved {
-        let resumable = sessions_of(self)
-            .filter(|(_, s)| s.claude_session_id.is_some() || s.waiting_claude_session_id.is_some())
-            .count();
-        crate::daemon_upgrade::Saved {
-            resumable,
-            others: sessions_of(self).count() - resumable,
-            ..Default::default()
+        let places = Places::current();
+        let mut guards = HashMap::new();
+        let mut saved = crate::daemon_upgrade::Saved::default();
+        for desk in &self.profiles {
+            let binding = desk.profile.binding();
+            for tab in desk.workspaces.iter().flat_map(|w| &w.sessions) {
+                let claude = [&tab.claude_session_id, &tab.waiting_claude_session_id];
+                let claude: Vec<_> = claude.into_iter().flatten().map(String::as_str).collect();
+                let agy = tab.other_agent.as_ref();
+                let agy = agy.filter(|a| a.kind == crate::other_agent::AGY && a.is_well_formed());
+                let takes_agy = agy.is_some_and(|agy| {
+                    let claude: Vec<_> = claude
+                        .iter()
+                        .copied()
+                        .filter(|id| is_valid_session_id(id))
+                        .collect();
+                    let of = (&places, binding.profile_id.as_str());
+                    crate::resume_once::agy_used_last(
+                        &agy.session_id,
+                        &claude,
+                        of,
+                        None,
+                        &mut guards,
+                    )
+                });
+                saved.agy += usize::from(takes_agy);
+                match claude.is_empty() && agy.is_none() {
+                    true => saved.others += 1,
+                    false => saved.resumable += 1,
+                }
+            }
         }
+        saved
     }
 
     /// The tabs whose `agy` conversation will not come back. `unsent` says of
     /// a running shell that its `agy` has no conversation yet.
-    pub(crate) fn agy_lost(&self, _unsent: &dyn Fn(SessionId) -> bool) -> Vec<String> {
-        Vec::new()
+    pub(crate) fn agy_lost(&self, unsent: &dyn Fn(SessionId) -> bool) -> Vec<String> {
+        sessions_of(self)
+            .filter(|(_, s)| s.exit.is_none() && s.program == Program::Agy && !s.runs_agy())
+            .filter(|(_, s)| s.live.is_some_and(|live| !unsent(live)))
+            .map(|(workspace, s)| {
+                let name = s.session_name.clone();
+                name.unwrap_or_else(|| workspace.to_owned())
+            })
+            .collect()
     }
 }
 
@@ -257,14 +294,39 @@ pub(crate) fn missing_line_zh(missing: &Missing) -> Option<String> {
     Some(format!("{count} 個 Claude 對話{why}：{list}。"))
 }
 
+/// How many names a line about `agy` tabs has.
+const NAMED_AGY: usize = 3;
+
 /// The line that names the `agy` tabs, in English.
-pub(crate) fn agy_line_en(_names: &[String]) -> Option<String> {
-    None
+pub(crate) fn agy_line_en(names: &[String]) -> Option<String> {
+    let count = names.len();
+    let (noun, have) = match count {
+        0 => return None,
+        1 => ("conversation", "has"),
+        _ => ("conversations", "have"),
+    };
+    let mut list = names[..count.min(NAMED_AGY)].join(", ");
+    if count > NAMED_AGY {
+        list.push_str(&format!(" and {} more", count - NAMED_AGY));
+    }
+    Some(format!(
+        "{count} agy {noun} {have} no saved id and cannot be resumed automatically: {list}."
+    ))
 }
 
 /// The line that names the `agy` tabs, in Chinese.
-pub(crate) fn agy_line_zh(_names: &[String]) -> Option<String> {
-    None
+pub(crate) fn agy_line_zh(names: &[String]) -> Option<String> {
+    let count = names.len();
+    if count == 0 {
+        return None;
+    }
+    let mut list = names[..count.min(NAMED_AGY)].join("、");
+    if count > NAMED_AGY {
+        list.push_str(&format!("，還有 {} 個", count - NAMED_AGY));
+    }
+    Some(format!(
+        "{count} 個 agy 對話沒有存到 id，無法自動接回：{list}。"
+    ))
 }
 
 /// The line of a question, in English.

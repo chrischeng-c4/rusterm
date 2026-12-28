@@ -5,10 +5,12 @@ use std::fs;
 
 use serde_json::json;
 
-use super::{agy_line_en, agy_line_zh};
+use super::tests::{open, text_of};
+use super::{agy_line_en, agy_line_zh, Ask, Stop};
 use crate::agy_scan::Seen;
 use crate::daemon_upgrade::{saved_line, Saved};
 use crate::other_agent::AgentSession;
+use crate::restart_claude::WouldEnd;
 use crate::resume_guard::tests::{age, rusterm, tab, Home};
 use crate::{Program, Session};
 
@@ -168,8 +170,8 @@ fn the_saved_file_says_which_agy_tabs_are_lost() {
     let session = |id: u64, app: Option<&str>| {
         json!({ "id": id, "tab_id": format!("t{id}"), "workspace": "w", "folder": "/f",
                 "branch": null, "fallback": null, "pid": 100 + id, "exit": null,
-                "status": app.map(|app| json!({ "state": "idle", "app": app,
-                    "kind": null, "title": null })),
+                "status": app.map(|app| json!({ "state": "Idle", "app": app,
+                    "kind": null, "title": null, "subtasks": 0 })),
                 "user_input_seq": 0 })
     };
     let status: crate::daemon::DaemonStatus = serde_json::from_value(json!({
@@ -213,4 +215,47 @@ fn the_count_of_the_saved_file_knows_agy() {
     fs::write(&file, saved.to_string()).unwrap();
     let counts = crate::daemon_upgrade::saved_tabs(&file).unwrap();
     assert_eq!((counts.resumable, counts.others, counts.agy), (3, 1, 2));
+}
+
+/// The window that asks `stop`, with one `agy` tab that would be lost.
+fn asking(stop: Stop) -> String {
+    let mut shown = rusterm(vec![agy("docs-site", 1, None), agy("api", 2, Some(A))]);
+    shown.restart_ask = Some(Ask::new(stop));
+    let (mut harness, _, _) = open(shown);
+    harness.draw();
+    text_of(&harness)
+}
+
+#[test]
+fn every_question_of_a_stop_names_the_lost_agy_tabs() {
+    let _home = Home::new();
+    let zh = "1 個 agy 對話沒有存到 id，無法自動接回：docs-site。";
+    let quit = asking(Stop::Quit);
+    assert!(quit.contains(zh), "{quit}");
+    let ends = asking(Stop::WouldEnd(WouldEnd {
+        private: 1,
+        in_window: 0,
+    }));
+    assert!(ends.contains(zh), "{ends}");
+    let update = asking(Stop::Update { tabs: 2 });
+    for line in [
+        "1 tab has a saved conversation and resumes it: 1 agy.",
+        "1 tab has none and reopens as a plain shell.",
+        "1 agy conversation has no saved id and cannot be resumed automatically: docs-site.",
+    ] {
+        assert!(update.contains(line), "{line}: {update}");
+    }
+}
+
+#[test]
+fn the_list_of_tabs_says_which_agy_comes_back() {
+    let _home = Home::new();
+    let tabs = vec![agy("docs-site", 1, None), agy("api", 2, Some(A))];
+    let ids: Vec<_> = tabs.iter().map(|tab| tab.tab_id.clone()).collect();
+    let (_harness, state, sessions) = open(rusterm(tabs));
+    let comes_back = |at: usize| {
+        let tab = crate::tab_json(state.0, &sessions, &ids[at]).unwrap();
+        tab["agy_comes_back"].as_bool()
+    };
+    assert_eq!((comes_back(0), comes_back(1)), (Some(false), Some(true)));
 }

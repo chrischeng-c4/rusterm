@@ -57,8 +57,27 @@ pub(crate) struct Saved {
 }
 
 /// The line that counts the tabs which resume.
-pub(crate) fn saved_line(_saved: &Saved) -> String {
-    String::new()
+pub(crate) fn saved_line(saved: &Saved) -> String {
+    let (n, agy) = (saved.resumable, saved.agy);
+    let one = n == 1;
+    // A window with no `agy` reads as before.
+    if agy == 0 {
+        return match one {
+            true => "1 tab has a saved Claude session ID and resumes its conversation.".to_owned(),
+            false => {
+                format!("{n} tabs have a saved Claude session ID and resume their conversation.")
+            }
+        };
+    }
+    let (tabs, resume) = match one {
+        true => ("1 tab has".to_owned(), "resumes"),
+        false => (format!("{n} tabs have"), "resume"),
+    };
+    let claude = match n.saturating_sub(agy) {
+        0 => String::new(),
+        claude => format!("{claude} Claude, "),
+    };
+    format!("{tabs} a saved conversation and {resume} it: {claude}{agy} agy.")
 }
 
 #[derive(Clone)]
@@ -96,17 +115,60 @@ fn running_tabs(socket: &Path) -> Option<usize> {
 pub(crate) fn saved_tabs(file: &Path) -> Option<Saved> {
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
     let desks = std::iter::once(&saved).chain(saved["inactive"].as_array().into_iter().flatten());
-    let (resumable, others): (Vec<_>, Vec<_>) = desks
-        .flat_map(|desk| desk["workspaces"].as_array().into_iter().flatten())
-        .flat_map(|workspace| workspace["tabs"].as_array().into_iter().flatten())
-        .partition(|tab| {
-            tab["claude_session_id"].is_string() || tab["waiting_claude_session_id"].is_string()
-        });
-    Some(Saved {
-        resumable: resumable.len(),
-        others: others.len(),
-        ..Saved::default()
-    })
+    let places = crate::resume_guard::Places::current();
+    let mut guards = std::collections::HashMap::new();
+    let mut counts = Saved::default();
+    for desk in desks {
+        let profile = desk["profile"]["id"]
+            .as_str()
+            .unwrap_or(crate::profiles::DEFAULT);
+        let workspaces = desk["workspaces"].as_array().into_iter().flatten();
+        for tab in workspaces.flat_map(|w| w["tabs"].as_array().into_iter().flatten()) {
+            let claude = ["claude_session_id", "waiting_claude_session_id"];
+            let claude: Vec<_> = claude.iter().filter_map(|key| tab[*key].as_str()).collect();
+            let agy = &tab["other_agent"];
+            let agy = agy["session_id"]
+                .as_str()
+                .filter(|_| agy["kind"] == crate::other_agent::AGY)
+                .filter(|id| crate::other_agent::is_agy_id(id));
+            let takes_agy = agy.is_some_and(|agy| {
+                let claude: Vec<_> = claude
+                    .iter()
+                    .copied()
+                    .filter(|id| crate::claude_session::is_valid_session_id(id))
+                    .collect();
+                let of = (&places, profile);
+                crate::resume_once::agy_used_last(agy, &claude, of, None, &mut guards)
+            });
+            counts.agy += usize::from(takes_agy);
+            match claude.is_empty() && agy.is_none() {
+                true => counts.others += 1,
+                false => counts.resumable += 1,
+            }
+        }
+    }
+    Some(counts)
+}
+
+/// The tabs of the old daemon whose `agy` conversation will not come back.
+fn agy_lost(socket: &Path, file: &Path) -> Vec<String> {
+    let status = DaemonClient::connect_any_version(socket).and_then(|client| client.status());
+    let saved = std::fs::read(file).ok();
+    let saved = saved.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let (Ok(status), Some(saved)) = (status, saved) else {
+        return Vec::new();
+    };
+    let data = crate::agy_scan::default_data_dir();
+    // The system names open files by their real path.
+    let data = data.map(|dir| std::fs::canonicalize(&dir).unwrap_or(dir));
+    let look = |pid| {
+        let mut seen = crate::agy_scan::Seen::default();
+        if let Some(data) = &data {
+            seen.see(pid, &crate::agy_scan::Mac, data);
+        }
+        seen
+    };
+    crate::claude_scan::agy_lost_saved(&status, &saved, &look)
 }
 
 /// Nothing listens at `socket`: it is gone, or a dead daemon left it.
@@ -310,7 +372,10 @@ fn app_with(
             let (check, told) = (check.clone(), told.clone());
             std::thread::spawn(move || {
                 let found = check(&socket, file.as_deref());
-                let saved = file.as_deref().and_then(saved_tabs);
+                let saved = file.as_deref().and_then(|file| {
+                    let agy_lost = agy_lost(&socket, file);
+                    saved_tabs(file).map(|saved| Saved { agy_lost, ..saved })
+                });
                 told.send(Told::Looked(seq, found, saved));
             });
         };
@@ -432,19 +497,10 @@ pub(crate) fn stop_dialog(
         format!("{first} Unsaved work in running programs is lost. This cannot be undone.");
     let mut lines = vec![medium(&heading, 19., ON_SURFACE)];
     lines.push(text(&message, 13., ON_SURFACE_VARIANT));
+    let agy_lost = saved.as_ref().map(|saved| saved.agy_lost.clone());
     match saved {
         Some(saved) => {
-            lines.push(text(
-                &match saved.resumable {
-                    1 => "1 tab has a saved Claude session ID and resumes its conversation."
-                        .to_owned(),
-                    n => format!(
-                        "{n} tabs have a saved Claude session ID and resume their conversation."
-                    ),
-                },
-                13.,
-                ON_SURFACE_VARIANT,
-            ));
+            lines.push(text(&saved_line(&saved), 13., ON_SURFACE_VARIANT));
             match saved.others {
                 0 => {}
                 1 => lines.push(text(
@@ -470,6 +526,9 @@ pub(crate) fn stop_dialog(
     }
     if let Some((line, color)) = status {
         lines.push(medium(&line, 13., color));
+    }
+    if let Some(line) = agy_lost.and_then(|lost| crate::stop_check::agy_line_en(&lost)) {
+        lines.push(medium(&line, 13., WAITING));
     }
     let cancel = || cancel.clone();
     lines.push(inline(
