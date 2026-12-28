@@ -13,7 +13,7 @@ use crate::look::{
     DIALOG, ON_SURFACE, ON_SURFACE_VARIANT, PRIMARY, SECONDARY_CONTAINER, SURFACE_HIGH,
     SURFACE_LOWEST,
 };
-use crate::view::{group, inline, medium, pad, spacer, text, V};
+use crate::view::{group, icon_button, inline, medium, pad, spacer, text, V};
 use crate::{Rusterm, Shared, Ui};
 
 /// How much of the question is looked for in the terminal. A longer part can
@@ -88,7 +88,7 @@ fn open(state: Shared) -> Action {
             rusterm.judge_settings = true;
             // Read here, not while the page is drawn.
             let binding = rusterm.profile.binding();
-            rusterm.judge_gateway = crate::judge_claude::keeps_the_rules(&binding);
+            rusterm.judge_gateway = crate::judge_route::keeps_the_rules(&binding);
         });
     })
 }
@@ -126,6 +126,7 @@ fn radio(
     id: &str,
     title: &str,
     note: &str,
+    side: &str,
     choice: JudgeChoice,
     chosen: JudgeChoice,
 ) -> V {
@@ -150,12 +151,13 @@ fn radio(
             medium(mark, 14., PRIMARY),
             group(
                 "",
-                Style::column().gap(2.),
+                Style::column().gap(2.).grow(1.),
                 [
                     medium(title, 13., ON_SURFACE),
                     text(note, 11., ON_SURFACE_VARIANT),
                 ],
             ),
+            text(side, 11., ON_SURFACE_VARIANT),
         ])
         .cursor(CursorStyle::Pointer)
         .on_press(action(move || {
@@ -227,7 +229,8 @@ pub(crate) fn dialog(app: &Rusterm, state: Shared, ui: &Ui) -> V {
             state,
             "judge-rules",
             "Rules only",
-            "Word patterns, as today · Stays on this Mac",
+            "Word patterns, as today",
+            "Stays on this Mac",
             JudgeChoice::Rules,
             settings.judge,
         ),
@@ -235,7 +238,8 @@ pub(crate) fn dialog(app: &Rusterm, state: Shared, ui: &Ui) -> V {
             state,
             "judge-haiku",
             "Claude Haiku 5.5",
-            "Uses your Claude login · No key",
+            "Uses your Claude login",
+            "No key",
             JudgeChoice::Haiku,
             settings.judge,
         ),
@@ -270,6 +274,14 @@ pub(crate) fn dialog(app: &Rusterm, state: Shared, ui: &Ui) -> V {
             button("judge-done", "Done", PRIMARY, SURFACE_LOWEST, close()),
         ],
     );
+    let header = inline(
+        8.,
+        [
+            medium("Auto-Ask", 20., ON_SURFACE),
+            spacer(),
+            icon_button("judge-close", "Close", 32., MaterialSymbol::Close).on_press(close()),
+        ],
+    );
     let width = (app.window.0 - 32.).clamp(280., 560.);
     let panel = View::new(
         Node::new(Role::Dialog, "Auto-Ask")
@@ -284,7 +296,7 @@ pub(crate) fn dialog(app: &Rusterm, state: Shared, ui: &Ui) -> V {
                     .foreground(ON_SURFACE),
             ),
     )
-    .children([medium("Auto-Ask", 20., ON_SURFACE), body, footer]);
+    .children([header, body, footer]);
     let backdrop = Node::new(Role::Group, "").id("judge-backdrop").styled(
         Style::column()
             .align(Align::Center)

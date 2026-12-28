@@ -663,6 +663,8 @@ struct Tab<'a> {
     args: &'a str,
     /// Text on its screen, above the input box.
     screen: &'a str,
+    /// Claude has written no transcript yet.
+    unwritten: bool,
 }
 
 fn wait_for_file(file: &Path) -> String {
@@ -700,8 +702,14 @@ impl Fake {
             .alone()
             .envs(env.iter().copied())
             .env("FAKE_PID", &file)
-            .args(["--exact", "fake_claude", "--ignored", "--"])
-            .args(args)
+            .args(["--exact", "fake_claude", "--ignored"])
+            // libtest takes `--settings` as what it shall skip, and it stands
+            // in the arguments as `claude` would have it.
+            .args(args.iter().flat_map(|arg| {
+                let prompt = args.first() == Some(&"--");
+                let skip = (!prompt && arg.starts_with("--settings")).then_some("--skip");
+                skip.into_iter().chain([*arg])
+            }))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -813,16 +821,19 @@ impl Desk {
             env,
             args,
             screen,
+            unwritten,
         } = how;
         let folder = if folder.is_empty() { name } else { folder };
         let cwd = self.dir.join(folder);
         fs::create_dir_all(&cwd).unwrap();
-        write_turn(&self.dir.join("projects"), &cwd, name, text);
+        if !unwritten {
+            write_turn(&self.dir.join("projects"), &cwd, name, text);
+        }
         let go = self.dir.join(format!("go-{name}"));
         let edge = "─".repeat(80);
         let script = format!(
             "stty -echo; \
-             FAKE_PID=\"$GO.pid\" \"$CLAUDE\" --exact fake_claude --ignored -- {args} >/dev/null 2>&1 & \
+             FAKE_PID=\"$GO.pid\" \"$CLAUDE\" --exact fake_claude --ignored {args} >/dev/null 2>&1 & \
              until [ -e \"$GO\" ]; do sleep 0.02; done; \
              printf '\\033]7501;state=working:app=claude-code\\007'; \
              until [ -e \"$GO.done\" ]; do sleep 0.02; done; \
@@ -1117,7 +1128,7 @@ fn the_dialog_says_why_a_gateway_keeps_the_rules() {
 fn the_names_of_a_claude_process_say_where_it_goes() {
     let dir = StandIn::new("names", "");
     let binding = Binding::default();
-    let plain = Fake::start(&dir.dir, "plain", &[("EDITOR", "vi")], &["--model", "opus"]);
+    let plain = Fake::start(&dir.dir, "plain", &[("EDITOR", "vi")], &["--nocapture"]);
     assert!(!plain.goes_elsewhere(&dir.dir, &binding));
     for (number, name) in [
         "ANTHROPIC_BASE_URL",
@@ -1146,6 +1157,7 @@ fn the_settings_argument_of_a_claude_process_is_read() {
     let joined = format!("--settings={proxy}");
     for (number, (args, elsewhere)) in [
         (vec!["--settings", line], false),
+        // What follows `--` is the prompt.
         (vec!["--", "--settings", proxy], false),
         (vec!["--settings", proxy], true),
         (vec![joined.as_str()], true),
@@ -1264,7 +1276,7 @@ fn a_tab_whose_claude_has_settings_with_a_gateway_is_not_judged() {
     let desk = Desk::new("tab-arg");
     let how = Tab {
         known: true,
-        args: r#"--settings /nonexistent/gateway.json"#,
+        args: "--skip --settings /nonexistent/gateway.json",
         ..Tab::default()
     };
     let id = desk.tab_of("one", ASKS, how);
@@ -1277,6 +1289,8 @@ fn the_text_of_the_screen_is_never_given_to_the_model() {
     let desk = Desk::new("screen");
     let how = Tab {
         screen: "要選哪個？請回「A」",
+        known: true,
+        unwritten: true,
         ..Tab::default()
     };
     let id = desk.tab_of("one", "改好了。", how);

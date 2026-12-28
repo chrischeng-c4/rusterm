@@ -1,6 +1,6 @@
 //! The judge that asks Claude Haiku with the login of the tab (#468).
 
-use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -8,11 +8,9 @@ use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use serde::de::IgnoredAny;
-use serde::Deserialize;
-
 use crate::hive::process;
 use crate::judge::{Judge, JudgeFailure, Verdict};
+use crate::judge_route::{login_goes_elsewhere, routes, MANAGED};
 use crate::profiles::Binding;
 
 /// A judge that has not answered by then is ended.
@@ -23,6 +21,8 @@ pub struct HaikuJudge {
     program: PathBuf,
     folder: PathBuf,
     managed: PathBuf,
+    /// The names of the variables of this process.
+    environment: Vec<OsString>,
     limit: Duration,
 }
 
@@ -33,6 +33,7 @@ impl HaikuJudge {
             program,
             folder,
             managed: MANAGED.into(),
+            environment: std::env::vars_os().map(|(name, _)| name).collect(),
             limit: LIMIT,
         }
     }
@@ -55,7 +56,8 @@ impl HaikuJudge {
     }
 
     /// Takes the place of the names of the variables of this process.
-    pub fn with_environment(self, _names: Vec<std::ffi::OsString>) -> Self {
+    pub fn with_environment(mut self, names: Vec<OsString>) -> Self {
+        self.environment = names;
         self
     }
 
@@ -148,7 +150,21 @@ impl HaikuJudge {
 
 impl Judge for HaikuJudge {
     fn judge(&self, message: &str, binding: &Binding) -> Result<Verdict, JudgeFailure> {
-        if goes_elsewhere(settings_files(binding, &self.managed)) {
+        self.judge_until(message, binding, &AtomicBool::new(false))
+    }
+
+    fn judge_until(
+        &self,
+        message: &str,
+        binding: &Binding,
+        cancel: &AtomicBool,
+    ) -> Result<Verdict, JudgeFailure> {
+        // The call gets the variables of this process.
+        let inherited = self
+            .environment
+            .iter()
+            .any(|name| name.to_str().is_some_and(routes));
+        if inherited || login_goes_elsewhere(binding, &self.managed) {
             return Err(JudgeFailure::Gateway);
         }
         let cwd = self.folder.join("empty");
@@ -157,12 +173,11 @@ impl Judge for HaikuJudge {
         let mut command = self.command(&cwd, binding)?;
         let data = serde_json::Value::from(message);
         let input = format!("Label this one message. Answer only with the label.\n{data}");
-        let cancel = AtomicBool::new(false);
         let output = process::run(
             &mut command,
             input.as_bytes(),
             self.limit,
-            &cancel,
+            cancel,
             |_, _| {},
         )
         .map_err(|error| {
@@ -174,63 +189,6 @@ impl Judge for HaikuJudge {
         })?;
         verdict(&output)
     }
-}
-
-/// Where an administrator puts settings for everybody on the Mac.
-const MANAGED: &str = "/Library/Application Support/ClaudeCode";
-
-/// The names in a settings file that matter here. Values are not read.
-#[derive(Deserialize)]
-struct Names {
-    #[serde(default, rename = "apiKeyHelper")]
-    helper: Option<IgnoredAny>,
-    #[serde(default)]
-    env: Option<BTreeMap<String, IgnoredAny>>,
-}
-
-/// Whether one of the settings `files` says where Claude Code sends its
-/// requests, or how it signs them, or cannot be read. A file that is not there
-/// says nothing.
-pub(crate) fn goes_elsewhere(files: impl IntoIterator<Item = PathBuf>) -> bool {
-    files.into_iter().any(|file| {
-        let bytes = match std::fs::read(file) {
-            Ok(bytes) => bytes,
-            Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
-        };
-        let Ok(names) = serde_json::from_slice::<Names>(&bytes) else {
-            return true;
-        };
-        names.helper.is_some()
-            || names
-                .env
-                .unwrap_or_default()
-                .keys()
-                .any(|name| routes(name))
-    })
-}
-
-fn routes(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    name.starts_with("ANTHROPIC_")
-        || name.starts_with("CLAUDE_CODE_USE_")
-        || matches!(upper.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY")
-}
-
-/// The settings of the login of `binding` and the managed ones in `managed`.
-fn settings_files(binding: &Binding, managed: &Path) -> Vec<PathBuf> {
-    let own = binding.directory().map(|dir| dir.join("settings.json"));
-    let more = std::fs::read_dir(managed.join("managed-settings.d"));
-    let more = more.into_iter().flatten().flatten().map(|file| file.path());
-    own.into_iter()
-        .chain([managed.join("managed-settings.json")])
-        .chain(more.filter(|path| path.extension().is_some_and(|e| e == "json")))
-        .collect()
-}
-
-/// Whether no call is made for the login of `binding`, because it would take
-/// another way than Claude Code does in a tab.
-pub(crate) fn keeps_the_rules(binding: &Binding) -> bool {
-    goes_elsewhere(settings_files(binding, Path::new(MANAGED)))
 }
 
 fn verdict(output: &process::Output) -> Result<Verdict, JudgeFailure> {

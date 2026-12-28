@@ -21,7 +21,8 @@ use crate::input_box::{self, Content};
 use crate::judge::{
     self, Judge, JudgeChoice, JudgeFailure, JudgeSettings, Notice, Verdict, WhenAlone,
 };
-use crate::judge_claude::{self, HaikuJudge};
+use crate::judge_claude::HaikuJudge;
+use crate::judge_route;
 use crate::terminal::{BlockKind, State};
 use crate::Program;
 
@@ -343,7 +344,21 @@ struct PendingNudge {
     input_seq_at_schedule: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+/// A question that waits for the judge. Its call is ended when the question no
+/// longer waits: a key, a new turn, a closed tab, a switch that goes off.
+#[derive(Debug)]
+struct Asking {
+    serial: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Debug, Default)]
 struct SessionNudgeState {
     prev_state: Option<State>,
     pending: Option<PendingNudge>,
@@ -351,8 +366,8 @@ struct SessionNudgeState {
     nudged_since_human_input: bool,
     last_user_input_seq: u64,
     nudge_count: u64,
-    /// The serial of the question that the judge has now.
-    asked: Option<u64>,
+    /// The question that the judge has now.
+    asked: Option<Asking>,
     last_judged_turn_key: Option<String>,
 }
 
@@ -602,9 +617,7 @@ impl AutoNudgeEngine {
     pub fn set_judge(&mut self, settings: JudgeSettings) {
         if settings.judge != self.judge.judge {
             // What the judge of before still answers does not count.
-            for state in self.sessions.values_mut() {
-                state.asked = None;
-            }
+            self.drop_questions();
         }
         self.judge = settings;
     }
@@ -653,7 +666,10 @@ impl AutoNudgeEngine {
         }
         self.asked += 1;
         entry.last_judged_turn_key = Some(turn.turn_key.clone());
-        entry.asked = Some(self.asked);
+        entry.asked = Some(Asking {
+            serial: self.asked,
+            cancel: Arc::default(),
+        });
         Due::Ask(Ticket {
             session_id,
             text: turn.text.clone(),
@@ -672,20 +688,15 @@ impl AutoNudgeEngine {
         user_input_seq: u64,
         answer: Result<Verdict, JudgeFailure>,
     ) -> Judged {
-        let enabled = self.effective_enabled(ticket.session_id);
         let Some(entry) = self.sessions.get_mut(&ticket.session_id) else {
             return Judged::default();
         };
-        if entry.asked != Some(ticket.serial) {
+        if entry.asked.as_ref().map(|asked| asked.serial) != Some(ticket.serial) {
             return Judged::default();
         }
         entry.asked = None;
-        if !enabled
-            || state != State::Done
-            || block_kind.is_some()
-            || user_input_seq != ticket.input_seq
-            || entry.nudged_since_human_input
-        {
+        // A switch that went off has taken the question away above.
+        if state != State::Done || block_kind.is_some() || user_input_seq != ticket.input_seq {
             return Judged::default();
         }
         // What Auto-Ask does when the user is needed. The question panel of
@@ -699,7 +710,8 @@ impl AutoNudgeEngine {
         let mut judged = Judged::default();
         match answer {
             Ok(Verdict::Needed) => judged.line = needed(Notice::Nudged.reason()),
-            Ok(Verdict::Alone) if judge::must_ask(&ticket.text) => {
+            // The rules outside the model win over each of its answers.
+            Ok(_) if judge::must_ask(&ticket.text) => {
                 judged.line = needed(Notice::Nudged.reason());
             }
             Ok(Verdict::Alone) if self.judge.alone == WhenAlone::Decide => {
@@ -729,6 +741,19 @@ impl AutoNudgeEngine {
             entry.nudge(&ticket.turn_key);
         }
         judged
+    }
+
+    /// Where the call for `ticket` learns that nobody waits for it any more.
+    fn cancel_of(&self, ticket: &Ticket) -> Option<Arc<AtomicBool>> {
+        let asked = self.sessions.get(&ticket.session_id)?.asked.as_ref()?;
+        (asked.serial == ticket.serial).then(|| Arc::clone(&asked.cancel))
+    }
+
+    /// Takes every question away, which ends its call.
+    fn drop_questions(&mut self) {
+        for state in self.sessions.values_mut() {
+            state.asked = None;
+        }
     }
 
     /// Forgets the nudge that was due at `at`, because the look at its tab
@@ -802,6 +827,9 @@ type BeforeDue = Arc<Mutex<Option<Box<dyn FnMut(u64) + Send>>>>;
 
 type SharedJudge = Arc<Mutex<Arc<dyn Judge>>>;
 
+/// The threads of the calls that may still run.
+type Calls = Arc<Mutex<Vec<thread::JoinHandle<()>>>>;
+
 /// Types `line` when the input box is empty, and says so to the window.
 fn type_line(state: &DaemonState, id: u64, line: &Line, debounce_ms: u64) {
     let Some(transport) = state.get_transport(id) else {
@@ -817,7 +845,9 @@ fn type_line(state: &DaemonState, id: u64, line: &Line, debounce_ms: u64) {
 
 /// Asks the judge on a thread of its own, so that a slow one holds up no other
 /// tab, and types what follows from the answer.
+#[allow(clippy::too_many_arguments)]
 fn ask_judge(
+    calls: &Calls,
     state: Arc<DaemonState>,
     engine: Arc<Mutex<AutoNudgeEngine>>,
     stop: Arc<AtomicBool>,
@@ -826,13 +856,16 @@ fn ask_judge(
     binding: crate::profiles::Binding,
     debounce_ms: u64,
 ) {
+    let Some(cancel) = locked(&engine).cancel_of(&ticket) else {
+        return;
+    };
     let ask = move || {
         let id = ticket.session_id;
         let mut ticket_and_answer = None;
         // A failure in here counts as no answer. Its message could quote the
         // text of the tab, so it is kept back.
         let asked = guarded(|| {
-            let answer = judge.judge(judge::cut(&ticket.text), &binding);
+            let answer = judge.judge_until(judge::cut(&ticket.text), &binding, &cancel);
             ticket_and_answer = Some(answer);
         });
         if let Err(place) = asked {
@@ -863,9 +896,12 @@ fn ask_judge(
         }
     };
     // Without a thread the question stays unanswered, which types nothing.
-    let _ = thread::Builder::new()
+    let call = thread::Builder::new()
         .name(concat!(crate::names::cli!(), "-judge").to_owned())
         .spawn(ask);
+    let mut calls = locked(calls);
+    calls.retain(|call| !call.is_finished());
+    calls.extend(call.ok());
 }
 
 /// Background worker handle for daemon-attached auto-nudge (`#36`).
@@ -876,6 +912,7 @@ pub struct AutoNudgeHandle {
     worker: Option<thread::JoinHandle<()>>,
     before_due: BeforeDue,
     judge: SharedJudge,
+    calls: Calls,
 }
 
 impl AutoNudgeHandle {
@@ -910,6 +947,11 @@ impl Drop for AutoNudgeHandle {
         self.wake.notify_all();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+        // No call outlives this process: each one is ended, and waited for.
+        locked(&self.engine).drop_questions();
+        for call in std::mem::take(&mut *locked(&self.calls)) {
+            let _ = call.join();
         }
     }
 }
@@ -969,6 +1011,7 @@ fn attach(
             locked(&listener_engine).set_judge(settings);
         }
         DaemonEvent::ShuttingDown => {
+            locked(&listener_engine).drop_questions();
             listener_stop.store(true, Ordering::Relaxed);
             listener_wake.notify_all();
         }
@@ -982,6 +1025,8 @@ fn attach(
     let worker_gate = Arc::clone(&before_due);
     let judge: SharedJudge = Arc::new(Mutex::new(Arc::new(HaikuJudge::installed())));
     let worker_judge = Arc::clone(&judge);
+    let calls = Calls::default();
+    let worker_calls = Arc::clone(&calls);
     let worker = thread::Builder::new()
         .name("rusterm-auto-nudge".to_owned())
         .spawn(move || loop {
@@ -1041,8 +1086,8 @@ fn attach(
                 };
                 let claude_sid = info
                     .pid
-                    .zip(sessions)
-                    .and_then(|(pid, dir)| claude_session::for_process_tree_in(pid, &dir))
+                    .zip(sessions.as_deref())
+                    .and_then(|(pid, dir)| claude_session::for_process_tree_in(pid, dir))
                     .map(|s| s.id);
                 let projects = match &projects_dir {
                     Some(projects) => Some(projects.clone()),
@@ -1058,10 +1103,17 @@ fn attach(
                     .and_then(|(base, id)| {
                         claude_session::assistant_turn_of(base, &info.folder, id)
                     });
-                // A project can name a gateway of its own.
-                let in_project = ["settings.json", "settings.local.json"]
-                    .map(|file| info.folder.join(".claude").join(file));
-                let not_to_send = own.is_none() || judge_claude::goes_elsewhere(in_project);
+                // The text goes out only when the call takes the way that the
+                // `claude` of this tab takes.
+                let claude = info
+                    .pid
+                    .zip(sessions.as_deref())
+                    .zip(claude_sid.as_deref())
+                    .and_then(|((pid, dir), id)| claude_session::pid_of_session(pid, dir, id));
+                let not_to_send = own.is_none()
+                    || claude.is_none_or(|pid| {
+                        judge_route::process_goes_elsewhere(pid, &info.folder, &info.binding)
+                    });
                 let turn =
                     own.or_else(|| claude_session::from_tail_lines(&transport.tail_lines(40)));
 
@@ -1079,6 +1131,7 @@ fn attach(
                     Due::Nothing => {}
                     Due::Send(line) => type_line(&state, due_id, &line, debounce_ms),
                     Due::Ask(ticket) => ask_judge(
+                        &worker_calls,
                         Arc::clone(&state),
                         Arc::clone(&worker_engine),
                         Arc::clone(&worker_stop),
@@ -1108,6 +1161,7 @@ fn attach(
         worker: Some(worker),
         before_due,
         judge,
+        calls,
     }
 }
 

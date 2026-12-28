@@ -157,13 +157,14 @@ Only a message in which the rules see a sign of a question causes a call.
    `wait for your`, `say the word`). Without one, nothing happens and no call is made.
 3. The judge sorts the message into **you are needed**, **the agent can decide it
    alone** or **no question**.
-4. The rules outside the model check a "decide it alone". A message that names a
-   merge, a push, a deletion, a release or deployment, a cost, a permission or
-   access, a secret, something sent out, a downtime or something that is stopped or
-   taken back (kill, restart, revert), in English or in Chinese of both scripts, is **never** answered with
-   "decide it yourself": it counts as *you are needed*. The word lists are in
-   `src/judge.rs`. They look at the whole message, not only at the part that the
-   model got, and they err on the side of the user.
+4. The rules outside the model **win over each of its answers**. A message that names
+   one of these always counts as *you are needed*, also when the model says "decide
+   alone" or "no question": removing or replacing, merging, releasing or publishing,
+   sending to somebody outside, money in any currency, access, rights and secrets,
+   switching a service off or restarting it, and rewriting history; in English and in
+   Chinese of both scripts. The word lists are in `src/judge.rs`. They look at the
+   whole message, not only at the part that the model got, and they err on the side
+   of the user. A list never ends, so the line to the agent says the same itself.
 
 | Result | What Rusterm does |
 |---|---|
@@ -172,10 +173,21 @@ Only a message in which the rules see a sign of a question causes a call.
 | Decide alone, *Leave it to me* | Nothing |
 | No question | Nothing |
 
+The line that tells the agent to decide is fixed (`DECIDE_PROMPT`):
+
+> Decide this yourself and go on, but only if what you decide can be undone and is
+> part of your task. Say in your report what you decided. This gives you no new
+> permission: to delete, merge, release or publish anything, to send anything to
+> somebody, to spend money, to change access, rights or secrets, or to touch
+> production, stop and ask the user with the AskUserQuestion tool. Do the same when
+> you are not sure.
+
 The line to the agent is written the same way as the nudge: only into an empty input
 box, not after a key of the user, and at most one line between two inputs of the
 user. A key, a new turn, a question of the agent, the switch turned off or another
-judge chosen while the model thinks: the answer is dropped. The same message is never judged twice.
+judge chosen while the model thinks: the answer is dropped, and the running call is
+ended with its whole process group. The same when the tab is closed or `rustermd`
+ends. The same message is never judged twice.
 
 ### When the judge does not answer
 
@@ -189,17 +201,29 @@ When two calls already run on the Mac, the rules decide at once, without a notic
 - What the model gets: the instruction, and the **last message of the agent, its
   last 2000 characters**, as a JSON string on standard input. A message that was
   read from the screen is never sent: the rules decide.
-- **A call never goes around a gateway.** The call reads no settings, so none is made
-  when the settings of the profile (`settings.json` of its login, the managed
-  settings in `/Library/Application Support/ClaudeCode`, or `.claude/settings.json`
-  and `settings.local.json` of the folder of the tab) hold `apiKeyHelper`, or `env`
-  with a name that starts with `ANTHROPIC_` or `CLAUDE_CODE_USE_`, or `HTTP_PROXY`,
-  `HTTPS_PROXY` or `ALL_PROXY`, or when one of these files cannot be read or parsed.
-  Only the names are read. The rules decide, without a notice; the page of Auto-Ask
-  says "Your Claude settings use a gateway; the rules decide" for the profile in view
-  (not for the folder of a tab). Settings of a device management profile are not read.
+- **A call never goes around a gateway.** The call reads no settings of the tab, so
+  none is made when Claude Code in the tab may send its requests elsewhere. A name
+  counts when it is `apiKeyHelper`, starts with `ANTHROPIC_` or `CLAUDE_CODE_USE_`,
+  or is `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`. Rusterm looks at:
+  - the settings of the profile (`settings.json` of its login), the managed settings
+    in `/Library/Application Support/ClaudeCode`, and `.claude/settings.json` and
+    `settings.local.json` of the folder of the tab;
+  - the variables of the `claude` process of the tab and of `rustermd`, as a login
+    shell can export one that no file of Claude Code names;
+  - each `--settings` of that process. The one that Rusterm writes for the profile
+    passes: it is compared with what the same function makes now, so a tab of an
+    older version with another value is not judged.
+  What cannot be read or parsed counts as a gateway, and so does a process whose
+  variables macOS does not show. Only names are read; no value is kept or printed.
+  The rules decide, without a notice. The page of Auto-Ask says "Your Claude
+  settings use a gateway; the rules decide" when the files of the profile or the
+  managed ones say so; it does not look at single tabs or at `rustermd`. Settings of
+  a device management profile are not read.
+- For a profile with an **API key** the call gets the same `--settings` as a tab of
+  that profile (the key helper and the official address), so it goes the same way
+  and is paid by the same key. A profile with OAuth uses its login.
 - The `claude` of the profile of the tab, found as Rusterm finds it for a tab, with
-  the login of that profile. No key is needed and no shell is in between.
+  the login of that profile. No shell is in between.
 - `-p --model claude-haiku-5-5 --effort low --tools "" --strict-mcp-config
   --setting-sources "" --disable-slash-commands --safe-mode
   --no-session-persistence --output-format json --system-prompt …`, in an empty

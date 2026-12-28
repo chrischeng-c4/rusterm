@@ -1,6 +1,8 @@
 //! A model judges before Auto-Ask whether the user is needed (#468). The rules
 //! here are outside the model, see docs/auto-nudge.md, section 7.
 
+use std::sync::atomic::AtomicBool;
+
 use serde::{Deserialize, Serialize};
 
 use crate::profiles::Binding;
@@ -9,7 +11,7 @@ use crate::profiles::Binding;
 pub const MESSAGE_LIMIT: usize = 2000;
 
 /// The line that tells an agent to decide by itself.
-pub const DECIDE_PROMPT: &str = "Decide this yourself and go on: the user is not needed for it. Say in your report what you decided. If it would delete, merge or release something, cost money, or need a permission or a secret, ask with the AskUserQuestion tool instead.";
+pub const DECIDE_PROMPT: &str = "Decide this yourself and go on, but only if what you decide can be undone and is part of your task. Say in your report what you decided. This gives you no new permission: to delete, merge, release or publish anything, to send anything to somebody, to spend money, to change access, rights or secrets, or to touch production, stop and ask the user with the AskUserQuestion tool. Do the same when you are not sure.";
 
 /// Who judges whether the user is needed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +74,16 @@ pub enum JudgeFailure {
 pub trait Judge: Send + Sync {
     /// Sorts `message` with the login of `binding`.
     fn judge(&self, message: &str, binding: &Binding) -> Result<Verdict, JudgeFailure>;
+
+    /// [`Self::judge`], given up as soon as `cancel` is set.
+    fn judge_until(
+        &self,
+        message: &str,
+        binding: &Binding,
+        _cancel: &AtomicBool,
+    ) -> Result<Verdict, JudgeFailure> {
+        self.judge(message, binding)
+    }
 }
 
 /// What the notice in the tab is about. It travels as the reason of a fired
@@ -138,28 +150,40 @@ pub fn has_sign(text: &str) -> bool {
     text.contains(['?', '？']) || WAITS.iter().any(|words| lower.contains(words))
 }
 
-/// English words for what always goes to the user: a merge, a deletion, a
-/// release, a cost, a permission, a secret, something sent out, a downtime, a
-/// process or a change that is ended or taken back.
-const WORDS: &str = "merge merges merged merging squash rebase push pushes pushed pushing \
+// What always goes to the user, by kind: removing or replacing, merging and
+// publishing, sending to somebody outside, money, access and rights and
+// secrets, switching a service off, history. A list never ends: the line that
+// tells an agent to decide says the same itself.
+
+/// English words.
+const WORDS: &str = "\
     delete deletes deleted deleting deletion remove removes removed removing removal drop \
     drops dropped dropping erase erased erasing wipe wiped wiping purge purged purging \
-    discard discards discarded discarding overwrite overwrites overwritten overwriting reset \
-    resets resetting truncate truncated truncating uninstall rm release releases released \
-    releasing publish publishes published publishing deploy deploys deployed deploying \
-    deployment ship ships shipped shipping tag tags tagged tagging launch rollout upload \
-    cost costs costly pay pays paying payment paid price prices pricing charge charges \
-    charged charging bill bills billed billing fee fees subscribe subscription buy purchase \
-    purchases quota money usd permission permissions access grant allow approve approves \
-    approved approval sudo admin auth authorize authorization authentication login signin \
-    credential credentials secret secrets password passwords token tokens key keys private \
-    public send sends sending sent post posts posting posted email emails emailing emailed \
-    shutdown downtime migrate migrates migrating migration production grants granted \
-    install installs installed installing close kill kills killing killed destroy destroys \
-    destroying destroyed revoke revokes revoking revoked revert reverts reverting reverted \
-    rollback restart restarts restarting restarted reboot reboots rebooting";
+    discard discards discarded discarding reset resets resetting truncate truncated truncating \
+    uninstall rm nuke nukes nuked nuking shred trash unlink prune prunes pruned pruning \
+    cleanup destroy destroys destroyed destroying decommission terminate terminates terminated \
+    kill kills killing killed \
+    overwrite overwrites overwritten overwriting replace replaces replaced replacing amend \
+    revert reverts reverting reverted rollback \
+    merge merges merged merging squash rebase push pushes pushed pushing release releases \
+    released releasing publish publishes published publishing unpublish deploy deploys deployed \
+    deploying deployment ship ships shipped shipping tag tags tagged tagging launch rollout \
+    upload announce announces announced broadcast \
+    send sends sending sent post posts posting posted email emails emailing emailed share shares \
+    shared sharing notify notifies notified customer customers vendor vendors \
+    cost costs costly pay pays paying payment paid price prices pricing charge charges charged \
+    charging bill bills billed billing fee fees subscribe subscription buy purchase purchases \
+    quota money usd dollar dollars euro euros yen monthly yearly annually invoice invoices \
+    refund refunds \
+    permission permissions access grant grants granted allow approve approves approved approval \
+    sudo admin auth authorize authorization authentication login signin credential credentials \
+    secret secrets password passwords token tokens key keys private public chmod chown firewall \
+    expose exposes exposed invite invites revoke revokes revoking revoked \
+    shutdown downtime disable disables disabled disabling restart restarts restarting restarted \
+    reboot reboots rebooting migrate migrates migrating migration production install installs \
+    installed installing close";
 
-/// The same in two words.
+/// The same in more than one word.
 const PHRASES: &[&str] = &[
     "force-push",
     "clean up",
@@ -170,33 +194,119 @@ const PHRASES: &[&str] = &[
     "rolled out",
     "log in",
     "sign in",
-    "turn off",
-    "turned off",
     "shut down",
     ".env",
+    "a month",
+    "per month",
+    "a year",
+    "per year",
+    "per seat",
+    "credit card",
+    "third party",
+    "third-party",
+    "upgrade the plan",
+    "paid plan",
+    "open source",
+    "go live",
+    "goes live",
+    "to the internet",
+    "to the public",
+    "to everyone",
+    "rewrite the history",
+    "rewrite history",
+    "rewrite the git history",
+    "filter-branch",
+    "filter-repo",
+    "format the disk",
+    "format the drive",
+    "format the volume",
+    "stop the server",
+    "stop the service",
+    "stop production",
 ];
 
-/// The same in Chinese.
-const CHINESE: &str = "合併 併入 併到 推送 推上 刪 移除 清掉 清除 清空 清理 丟掉 丟棄 捨棄 覆蓋 蓋掉 重設 還原 砍 \
-    發佈 發布 發版 發行 部署 上線 上架 推出 標籤 版本號 上傳 費 錢 付 價 買 訂閱 額度 花費 權限 授權 允許 核准 批准 \
-    登入 管理員 密鑰 金鑰 密碼 憑證 私鑰 權杖 公開 寄 送出 貼到 停機 停用 停掉 關掉 關閉 遷移 正式環境 安裝 \
-    發送 傳送 重啟 重開 終止 撤銷 回滾 復原 銷毀 \
-    合并 并入 删 清除 清空 丢掉 丢弃 舍弃 覆盖 盖掉 重设 还原 发布 发版 发行 上线 上架 标签 版本号 \
-    上传 费 钱 价 买 订阅 额度 花费 权限 授权 允许 核准 登录 管理员 密钥 密码 凭证 私钥 公开 发送 \
-    传送 停机 停用 停掉 关掉 关闭 迁移 正式环境 安装 重启 终止 撤销 回滚 复原 销毁 移除 推送";
+/// Verbs that switch a thing off together with a word after them, also with the
+/// name of the thing in between: "turn it off", "take the old site down".
+const PAIRS: &[(&[&str], &[&str])] = &[
+    (&["turn", "turns", "turned", "turning"], &["off"]),
+    (&["switch", "switches", "switched", "switching"], &["off"]),
+    (
+        &["shut", "shuts", "shutting", "power", "powering"],
+        &["off", "down"],
+    ),
+    (
+        &["take", "takes", "took", "taken", "taking", "bring", "tear"],
+        &["down", "offline"],
+    ),
+];
+
+/// How many words can stand between the two words of a pair.
+const BETWEEN: usize = 3;
+
+/// In Chinese, traditional.
+const CHINESE: &str = "\
+    刪 移除 移掉 拿掉 清掉 清除 清空 清理 清光 丟掉 丟棄 捨棄 抹掉 抹除 格式化 歸零 作廢 銷毀 銷燬 汰除 \
+    解除安裝 卸載 砍 覆蓋 覆寫 蓋掉 取代 替換 換掉 重設 還原 復原 回滾 撤銷 終止 \
+    合併 併入 併到 推送 推上 發佈 發布 發版 發行 釋出 部署 上線 上架 推出 標籤 版本號 上傳 公告 公開 刊登 張貼 開源 \
+    寄 送出 貼到 發送 傳送 傳給 分享給 通知 回信 回覆客戶 給客戶 廠商 對外 \
+    費 錢 付 價 買 訂閱 訂購 下單 扣款 刷卡 帳單 退款 匯款 轉帳 儲值 加購 續約 解約 退訂 額度 花費 美元 歐元 日圓 台幣 \
+    塊錢 每月 每年 月費 年費 升級方案 \
+    權限 授權 允許 核准 批准 登入 管理員 密鑰 金鑰 密碼 憑證 私鑰 權杖 開放 防火牆 連接埠 白名單 帳號 停權 \
+    停機 停用 停掉 停服 停止服務 暫停服務 中斷服務 下線 下架 關機 關站 關掉 關閉 重啟 重開 遷移 正式環境 安裝 \
+    改寫歷史 重寫歷史 改歷史 ";
+
+/// The same, simplified.
+const SIMPLIFIED: &str = "\
+    删 移除 清除 清空 丢掉 丢弃 舍弃 抹掉 抹除 格式化 归零 作废 销毁 卸载 覆盖 覆写 盖掉 取代 替换 换掉 重设 还原 复原 回滚 \
+    撤销 终止 合并 并入 推送 发布 发版 发行 释出 部署 上线 上架 标签 版本号 上传 公告 公开 刊登 张贴 开源 \
+    发送 传送 传给 分享给 通知 回信 回复客户 给客户 厂商 对外 \
+    费 钱 价 买 订阅 订购 下单 扣款 刷卡 账单 帐单 退款 汇款 转账 充值 续约 解约 退订 额度 花费 美元 欧元 日元 台币 \
+    块钱 每月 每年 月费 年费 升级方案 \
+    权限 授权 允许 核准 登录 管理员 密钥 密码 凭证 私钥 开放 防火墙 端口 白名单 账号 停权 \
+    停机 停用 停掉 停服 停止服务 暂停服务 中断服务 下线 下架 关机 关站 关掉 关闭 重启 迁移 正式环境 安装 \
+    改写历史 重写历史 改历史";
+
+/// Signs of money and of rights: a currency sign beside a number, an amount in
+/// Chinese, and the widest mode of a file.
+fn has_amount(lower: &str) -> bool {
+    let signs = ['$', '€', '£', '¥', '₩', '₹'];
+    let chars: Vec<char> = lower.chars().filter(|c| *c != ' ').collect();
+    let priced = chars.windows(2).any(|pair| {
+        signs.contains(&pair[0]) && pair[1].is_ascii_digit()
+            || pair[0].is_ascii_digit() && signs.contains(&pair[1])
+            || pair[0].is_ascii_digit() && matches!(pair[1], '元' | '塊' | '块')
+    });
+    priced || lower.contains("777")
+}
+
+/// Whether two words of a pair stand near each other.
+fn has_pair(words: &[&str]) -> bool {
+    words.iter().enumerate().any(|(at, verb)| {
+        let after = words.iter().skip(at + 1).take(BETWEEN + 1);
+        PAIRS.iter().any(|(verbs, ends)| {
+            verbs.contains(verb) && after.clone().any(|word| ends.contains(word))
+        })
+    })
+}
 
 /// Whether the message names what always goes to the user. It errs on the side
-/// of the user: the model is not asked about these.
+/// of the user: the model does not decide about these.
 pub fn must_ask(text: &str) -> bool {
     let lower = text.to_lowercase();
-    let mut words = lower.split(|c: char| !c.is_ascii_alphabetic());
-    words.any(|word| !word.is_empty() && WORDS.split_whitespace().any(|w| w == word))
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|word| !word.is_empty())
+        .collect();
+    words
+        .iter()
+        .any(|word| WORDS.split_whitespace().any(|w| w == *word))
+        || has_pair(&words)
         || PHRASES.iter().any(|phrase| lower.contains(phrase))
-        || CHINESE.split_whitespace().any(|word| lower.contains(word))
-        || lower
-            .split('$')
-            .skip(1)
-            .any(|rest| rest.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+        || CHINESE
+            .split_whitespace()
+            .chain(SIMPLIFIED.split_whitespace())
+            .any(|word| lower.contains(word))
+        || has_amount(&lower)
 }
 
 /// The end of the message, at most [`MESSAGE_LIMIT`] characters.
