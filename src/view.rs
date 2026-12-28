@@ -1201,7 +1201,7 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
                 .build(dialog_theme());
                 parts.extend(banner_inset(banner));
             }
-            if let Some(strip) = auto_nudge_strip(session, state) {
+            if let Some(strip) = auto_nudge_strip(session, state, ui) {
                 parts.extend(strip);
             }
             let notice = state.0.with(|rusterm| {
@@ -1225,7 +1225,7 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
         Some(Tab::Failed(error)) => pane(failed(index, session.live, &error, state, ui)).into(),
         None => {
             let mut parts = Vec::new();
-            if let Some(strip) = auto_nudge_strip(session, state) {
+            if let Some(strip) = auto_nudge_strip(session, state, ui) {
                 parts.extend(strip);
             }
             parts.extend(pane(placeholder(session)));
@@ -1249,18 +1249,16 @@ pub(crate) fn banner_inset(banner: V) -> [V; 2] {
 /// MD3 Compact inline auto-nudge banner (Stitch Screen `8aa7466daae548b5a076f6df17113f1a`):
 /// displays `Auto-nudged → AskUserQuestion (1.5s) · anti-loop 1/1` with `MaterialSymbol::Bolt`
 /// and dismiss `×` (`#auto-nudge-dismiss`) inside `#auto-nudge-strip`.
-fn auto_nudge_strip(session: &Session, state: Shared) -> Option<[V; 2]> {
+fn auto_nudge_strip(session: &Session, state: Shared, ui: &Ui) -> Option<[V; 2]> {
     let notice = session.auto_nudge_notice.as_ref()?;
-    let secs = notice.debounce_ms as f32 / 1000.0;
-    let message = format!("Auto-nudged → AskUserQuestion ({secs:.1}s) · anti-loop 1/1");
-    let banner = BannerView::new("auto-nudge", &message)
-        .severity(BannerSeverity::Info)
-        .symbol(MaterialSymbol::Bolt)
-        .dismiss_label("Dismiss auto-nudge notice")
-        .on_dismiss(dismiss_auto_nudge_notice(state))
-        .build(dialog_theme());
+    let shown = crate::judge_view::notice(notice, state, ui);
+    let name = shown.0.clone();
+    let banner = match shown.3 {
+        Some(_) => crate::judge_view::wrapped(shown, dismiss_auto_nudge_notice(state)),
+        None => plain_notice(shown, state),
+    };
     let strip = View::new(
-        Node::new(Role::Group, &message)
+        Node::new(Role::Group, &name)
             .id("auto-nudge-strip")
             .styled(Style::column().grow(1.))
             .shrink_to_fit_width(),
@@ -1268,6 +1266,16 @@ fn auto_nudge_strip(session: &Session, state: Shared) -> Option<[V; 2]> {
     .children([banner]);
     Some([inset(Style::row(), strip), gap(8.)])
 }
+
+fn plain_notice((message, severity, symbol, _): crate::judge_view::Strip, state: Shared) -> V {
+    BannerView::new("auto-nudge", &message)
+        .severity(severity)
+        .symbol(symbol)
+        .dismiss_label("Dismiss auto-nudge notice")
+        .on_dismiss(dismiss_auto_nudge_notice(state))
+        .build(dialog_theme())
+}
+
 /// The look of the terminal pane where there is no terminal.
 fn pane_style() -> Style {
     Style::column()

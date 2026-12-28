@@ -6,7 +6,7 @@
 //! schedules a debounced, anti-loop-protected nudge prompt.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -18,6 +18,11 @@ use std::time::{Duration, Instant};
 use crate::claude_session::{self, AssistantTurn};
 use crate::daemon::{DaemonEvent, DaemonState};
 use crate::input_box::{self, Content};
+use crate::judge::{
+    self, Judge, JudgeChoice, JudgeFailure, JudgeSettings, Notice, Verdict, WhenAlone,
+};
+use crate::judge_claude::HaikuJudge;
+use crate::judge_route;
 use crate::terminal::{BlockKind, State};
 use crate::Program;
 
@@ -299,13 +304,61 @@ fn has_binary_confirmation_question(text: &str) -> bool {
     en_confirm.iter().any(|p| last_lower.contains(p))
 }
 
+/// A line that is due to be typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Line {
+    pub prompt: String,
+    pub reason: String,
+}
+
+/// A question that the judge was asked about, until its answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ticket {
+    pub session_id: u64,
+    /// The message of the agent.
+    pub text: String,
+    turn_key: String,
+    input_seq: u64,
+    serial: u64,
+}
+
+/// What a due nudge needs next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Due {
+    Nothing,
+    Send(Line),
+    Ask(Ticket),
+}
+
+/// What follows from the answer of the judge.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Judged {
+    pub line: Option<Line>,
+    /// A failure that the user has not heard of yet.
+    pub failed: Option<JudgeFailure>,
+}
+
 #[derive(Clone, Debug)]
 struct PendingNudge {
     scheduled_at: Instant,
     input_seq_at_schedule: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+/// A question that waits for the judge. Its call is ended when the question no
+/// longer waits: a key, a new turn, a closed tab, a switch that goes off.
+#[derive(Debug)]
+struct Asking {
+    serial: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Debug, Default)]
 struct SessionNudgeState {
     prev_state: Option<State>,
     pending: Option<PendingNudge>,
@@ -313,6 +366,23 @@ struct SessionNudgeState {
     nudged_since_human_input: bool,
     last_user_input_seq: u64,
     nudge_count: u64,
+    /// The question that the judge has now.
+    asked: Option<Asking>,
+    last_judged_turn_key: Option<String>,
+}
+
+impl SessionNudgeState {
+    /// Nothing that waits for this tab counts any more.
+    fn drop_pending(&mut self) {
+        self.pending = None;
+        self.asked = None;
+    }
+
+    fn nudge(&mut self, turn_key: &str) {
+        self.last_nudged_turn_key = Some(turn_key.to_owned());
+        self.nudged_since_human_input = true;
+        self.nudge_count += 1;
+    }
 }
 
 /// Per-session debounce and anti-loop state machine for auto-nudge.
@@ -323,6 +393,11 @@ pub struct AutoNudgeEngine {
     prompt: String,
     classifier: Box<dyn QuestionClassifier>,
     sessions: HashMap<u64, SessionNudgeState>,
+    asking: HashSet<u64>,
+    judge: JudgeSettings,
+    asked: u64,
+    /// The user has heard that the judge does not answer.
+    failure_told: bool,
 }
 
 impl Default for AutoNudgeEngine {
@@ -340,6 +415,10 @@ impl AutoNudgeEngine {
             prompt: DEFAULT_NUDGE_PROMPT.to_owned(),
             classifier,
             sessions: HashMap::new(),
+            asking: HashSet::new(),
+            judge: JudgeSettings::default(),
+            asked: 0,
+            failure_told: false,
         }
     }
 
@@ -355,7 +434,7 @@ impl AutoNudgeEngine {
         for (&id, state) in &mut self.sessions {
             let eff = self.session_enabled.get(&id).copied().unwrap_or(enabled);
             if !eff {
-                state.pending = None;
+                state.drop_pending();
             }
         }
     }
@@ -371,7 +450,7 @@ impl AutoNudgeEngine {
             self.session_enabled.insert(id, eff);
             if !eff {
                 if let Some(state) = self.sessions.get_mut(&id) {
-                    state.pending = None;
+                    state.drop_pending();
                 }
             }
         }
@@ -379,7 +458,7 @@ impl AutoNudgeEngine {
         for (&id, state) in &mut self.sessions {
             let eff = self.session_enabled.get(&id).copied().unwrap_or(global_now);
             if !eff {
-                state.pending = None;
+                state.drop_pending();
             }
         }
     }
@@ -424,22 +503,23 @@ impl AutoNudgeEngine {
         if user_input_seq > entry.last_user_input_seq {
             entry.last_user_input_seq = user_input_seq;
             entry.nudged_since_human_input = false;
-            entry.pending = None;
+            entry.drop_pending();
         }
 
         if block_kind == Some(BlockKind::Question) {
             entry.nudged_since_human_input = false;
-            entry.pending = None;
+            entry.drop_pending();
         }
 
         let prev = entry.prev_state.replace(state);
 
         if state != State::Done {
-            entry.pending = None;
+            entry.drop_pending();
             return;
         }
 
         if effective
+            && !self.asking.contains(&session_id)
             && program == Program::Claude
             && prev == Some(State::Working)
             && block_kind.is_none()
@@ -469,9 +549,36 @@ impl AutoNudgeEngine {
         current_user_input_seq: u64,
         turn: Option<&AssistantTurn>,
     ) -> Option<(String, &'static str)> {
+        let turn = self.take_due(
+            session_id,
+            now,
+            current_state,
+            current_block_kind,
+            current_user_input_seq,
+            turn,
+        )?;
+        let decision = self.classifier.classify(&turn.text);
+        if !decision.should_nudge {
+            return None;
+        }
+        self.sessions.get_mut(&session_id)?.nudge(&turn.turn_key);
+        Some((self.prompt.clone(), decision.reason))
+    }
+
+    /// Consumes a nudge that is due, and gives the turn that it is about when
+    /// nothing speaks against it.
+    fn take_due<'a>(
+        &mut self,
+        session_id: u64,
+        now: Instant,
+        current_state: State,
+        current_block_kind: Option<BlockKind>,
+        current_user_input_seq: u64,
+        turn: Option<&'a AssistantTurn>,
+    ) -> Option<&'a AssistantTurn> {
         if !self.effective_enabled(session_id) {
             if let Some(entry) = self.sessions.get_mut(&session_id) {
-                entry.pending = None;
+                entry.drop_pending();
             }
             return None;
         }
@@ -507,15 +614,167 @@ impl AutoNudgeEngine {
             return None;
         }
 
-        let decision = self.classifier.classify(&turn.text);
-        if !decision.should_nudge {
-            return None;
-        }
+        Some(turn)
+    }
 
-        entry.last_nudged_turn_key = Some(turn.turn_key.clone());
-        entry.nudged_since_human_input = true;
-        entry.nudge_count += 1;
-        Some((self.prompt.clone(), decision.reason))
+    /// The tabs that have a panel of a question in the window (#466). Auto-Ask
+    /// leaves them alone: the agent has asked already, and a line in the
+    /// terminal would answer beside the user. A question there is also the
+    /// user's turn, as one of `AskUserQuestion` is.
+    pub fn set_asking(&mut self, sessions: &[u64]) {
+        self.asking = sessions.iter().copied().collect();
+        for id in &self.asking {
+            if let Some(state) = self.sessions.get_mut(id) {
+                state.nudged_since_human_input = false;
+                state.drop_pending();
+            }
+        }
+    }
+
+    pub fn set_judge(&mut self, settings: JudgeSettings) {
+        if settings.judge != self.judge.judge {
+            // What the judge of before still answers does not count.
+            self.drop_questions();
+        }
+        self.judge = settings;
+    }
+
+    /// Like [`Self::evaluate_due`], but a judge that is chosen is asked first.
+    /// `not_to_send` says that the text is not from the transcript of this tab,
+    /// or that the call would go around a gateway: such a text is never sent out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn due(
+        &mut self,
+        session_id: u64,
+        now: Instant,
+        state: State,
+        block_kind: Option<BlockKind>,
+        user_input_seq: u64,
+        turn: Option<&AssistantTurn>,
+        not_to_send: bool,
+    ) -> Due {
+        if self.judge.judge == JudgeChoice::Rules || not_to_send {
+            let line = self.evaluate_due(session_id, now, state, block_kind, user_input_seq, turn);
+            return line.map_or(Due::Nothing, |(prompt, reason)| {
+                Due::Send(Line {
+                    prompt,
+                    reason: reason.to_owned(),
+                })
+            });
+        }
+        let Some(turn) = self.take_due(session_id, now, state, block_kind, user_input_seq, turn)
+        else {
+            return Due::Nothing;
+        };
+        // What the rules leave alone for a reason of its own is not asked about.
+        let decision = self.classifier.classify(&turn.text);
+        let left_alone = matches!(
+            decision.reason,
+            "manual_terminal_commands" | "explicit_plain_text_fallback" | "polite_sign_off"
+        );
+        if left_alone || !(decision.should_nudge || judge::has_sign(&turn.text)) {
+            return Due::Nothing;
+        }
+        let Some(entry) = self.sessions.get_mut(&session_id) else {
+            return Due::Nothing;
+        };
+        if entry.last_judged_turn_key.as_deref() == Some(turn.turn_key.as_str()) {
+            return Due::Nothing;
+        }
+        self.asked += 1;
+        entry.last_judged_turn_key = Some(turn.turn_key.clone());
+        entry.asked = Some(Asking {
+            serial: self.asked,
+            cancel: Arc::default(),
+        });
+        Due::Ask(Ticket {
+            session_id,
+            text: turn.text.clone(),
+            turn_key: turn.turn_key.clone(),
+            input_seq: user_input_seq,
+            serial: self.asked,
+        })
+    }
+
+    /// The answer for `ticket`, with the tab as it is now.
+    pub fn judged(
+        &mut self,
+        ticket: &Ticket,
+        state: State,
+        block_kind: Option<BlockKind>,
+        user_input_seq: u64,
+        answer: Result<Verdict, JudgeFailure>,
+    ) -> Judged {
+        let Some(entry) = self.sessions.get_mut(&ticket.session_id) else {
+            return Judged::default();
+        };
+        if entry.asked.as_ref().map(|asked| asked.serial) != Some(ticket.serial) {
+            return Judged::default();
+        }
+        entry.asked = None;
+        // A switch that went off has taken the question away above.
+        if state != State::Done || block_kind.is_some() || user_input_seq != ticket.input_seq {
+            return Judged::default();
+        }
+        // What Auto-Ask does when the user is needed. The question panel of
+        // #466 takes this place.
+        let needed = |reason: String| {
+            Some(Line {
+                prompt: self.prompt.clone(),
+                reason,
+            })
+        };
+        let mut judged = Judged::default();
+        match answer {
+            Ok(Verdict::Needed) => judged.line = needed(Notice::Nudged.reason()),
+            // The rules outside the model win over its answers: the wide list
+            // over "decide alone", the narrow one over "no question".
+            Ok(Verdict::Alone) if judge::must_ask(&ticket.text) => {
+                judged.line = needed(Notice::Nudged.reason());
+            }
+            Ok(Verdict::NoQuestion) if judge::must_show(&ticket.text) => {
+                judged.line = needed(Notice::Nudged.reason());
+            }
+            Ok(Verdict::Alone) if self.judge.alone == WhenAlone::Decide => {
+                let question = judge::short_question(&ticket.text);
+                judged.line = Some(Line {
+                    prompt: judge::DECIDE_PROMPT.to_owned(),
+                    reason: Notice::Decided { question }.reason(),
+                });
+            }
+            Ok(Verdict::Alone | Verdict::NoQuestion) => {}
+            Err(why) => {
+                let decision = self.classifier.classify(&ticket.text);
+                if decision.should_nudge {
+                    judged.line = needed(decision.reason.to_owned());
+                }
+                let silent = matches!(why, JudgeFailure::Busy | JudgeFailure::Gateway);
+                if !silent && !self.failure_told {
+                    self.failure_told = true;
+                    judged.failed = Some(why);
+                }
+            }
+        }
+        if answer.is_ok() {
+            self.failure_told = false;
+        }
+        if judged.line.is_some() {
+            entry.nudge(&ticket.turn_key);
+        }
+        judged
+    }
+
+    /// Where the call for `ticket` learns that nobody waits for it any more.
+    fn cancel_of(&self, ticket: &Ticket) -> Option<Arc<AtomicBool>> {
+        let asked = self.sessions.get(&ticket.session_id)?.asked.as_ref()?;
+        (asked.serial == ticket.serial).then(|| Arc::clone(&asked.cancel))
+    }
+
+    /// Takes every question away, which ends its call.
+    fn drop_questions(&mut self) {
+        for state in self.sessions.values_mut() {
+            state.asked = None;
+        }
     }
 
     /// Forgets the nudge that was due at `at`, because the look at its tab
@@ -587,6 +846,85 @@ fn report(session_id: u64, place: &str) {
 /// What [`AutoNudgeHandle::before_due`] runs.
 type BeforeDue = Arc<Mutex<Option<Box<dyn FnMut(u64) + Send>>>>;
 
+type SharedJudge = Arc<Mutex<Arc<dyn Judge>>>;
+
+/// The threads of the calls that may still run.
+type Calls = Arc<Mutex<Vec<thread::JoinHandle<()>>>>;
+
+/// Types `line` when the input box is empty, and says so to the window.
+fn type_line(state: &DaemonState, id: u64, line: &Line, debounce_ms: u64) {
+    let Some(transport) = state.get_transport(id) else {
+        return;
+    };
+    // With a draft in the box the user is writing already.
+    let screen = transport.snapshot();
+    let empty = input_box::read(&screen).is_some_and(|b| b.content == Content::Empty);
+    if empty && transport.send_control_input(&line.prompt, true).is_ok() {
+        state.notify_auto_nudge_fired(id, line.reason.clone(), debounce_ms);
+    }
+}
+
+/// Asks the judge on a thread of its own, so that a slow one holds up no other
+/// tab, and types what follows from the answer.
+#[allow(clippy::too_many_arguments)]
+fn ask_judge(
+    calls: &Calls,
+    state: Arc<DaemonState>,
+    engine: Arc<Mutex<AutoNudgeEngine>>,
+    stop: Arc<AtomicBool>,
+    judge: Arc<dyn Judge>,
+    ticket: Ticket,
+    binding: crate::profiles::Binding,
+    debounce_ms: u64,
+) {
+    let Some(cancel) = locked(&engine).cancel_of(&ticket) else {
+        return;
+    };
+    let ask = move || {
+        let id = ticket.session_id;
+        let mut ticket_and_answer = None;
+        // A failure in here counts as no answer. Its message could quote the
+        // text of the tab, so it is kept back.
+        let asked = guarded(|| {
+            let answer = judge.judge_until(judge::cut(&ticket.text), &binding, &cancel);
+            ticket_and_answer = Some(answer);
+        });
+        if let Err(place) = asked {
+            report(id, &place);
+        }
+        let answer = ticket_and_answer.unwrap_or(Err(JudgeFailure::Failed));
+        if stop.load(Ordering::Relaxed) || state.is_shutting_down() {
+            return;
+        }
+        let Some(transport) = state.get_transport(id) else {
+            return;
+        };
+        let (_, now) = transport.program_status();
+        let judged = locked(&engine).judged(
+            &ticket,
+            now.as_ref().map_or(State::Idle, |r| r.state),
+            now.as_ref().and_then(|r| r.kind),
+            transport.user_input_seq(),
+            answer,
+        );
+        if let Some(line) = judged.line {
+            type_line(&state, id, &line, debounce_ms);
+        }
+        // After the line, whose notice this one takes the place of. Also when
+        // nothing could be typed: it comes only once.
+        if let Some(why) = judged.failed {
+            state.notify_auto_nudge_fired(id, Notice::Failed(why).reason(), debounce_ms);
+        }
+    };
+    // Without a thread the question stays unanswered, which types nothing.
+    let call = thread::Builder::new()
+        .name(concat!(crate::names::cli!(), "-judge").to_owned())
+        .spawn(ask);
+    let mut calls = locked(calls);
+    calls.retain(|call| !call.is_finished());
+    calls.extend(call.ok());
+}
+
 /// Background worker handle for daemon-attached auto-nudge (`#36`).
 pub struct AutoNudgeHandle {
     engine: Arc<Mutex<AutoNudgeEngine>>,
@@ -594,6 +932,8 @@ pub struct AutoNudgeHandle {
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
     before_due: BeforeDue,
+    judge: SharedJudge,
+    calls: Calls,
 }
 
 impl AutoNudgeHandle {
@@ -610,6 +950,11 @@ impl AutoNudgeHandle {
         locked(&self.engine).nudge_count(session_id)
     }
 
+    /// Takes the place of Claude Haiku.
+    pub fn judge_with(&self, judge: Arc<dyn Judge>) {
+        *locked(&self.judge) = judge;
+    }
+
     /// For tests: `gate` gets the session on the worker when its nudge is due,
     /// before anything about it is read.
     pub fn before_due(&self, gate: impl FnMut(u64) + Send + 'static) {
@@ -623,6 +968,11 @@ impl Drop for AutoNudgeHandle {
         self.wake.notify_all();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+        // No call outlives this process: each one is ended, and waited for.
+        locked(&self.engine).drop_questions();
+        for call in std::mem::take(&mut *locked(&self.calls)) {
+            let _ = call.join();
         }
     }
 }
@@ -678,7 +1028,17 @@ fn attach(
             locked(&listener_engine).sync_enabled(global, &sessions);
             listener_wake.notify_all();
         }
+        DaemonEvent::AskingChanged { sessions } => {
+            locked(&listener_engine).set_asking(&sessions);
+        }
+        DaemonEvent::JudgeChanged { settings } => {
+            locked(&listener_engine).set_judge(settings);
+        }
         DaemonEvent::ShuttingDown => {
+            // Here and in the drop of the handle: a stop that takes too long
+            // ends the process before that drop, and a handle can be dropped
+            // while the daemon goes on.
+            locked(&listener_engine).drop_questions();
             listener_stop.store(true, Ordering::Relaxed);
             listener_wake.notify_all();
         }
@@ -690,6 +1050,10 @@ fn attach(
     let worker_stop = Arc::clone(&stop);
     let before_due = BeforeDue::default();
     let worker_gate = Arc::clone(&before_due);
+    let judge: SharedJudge = Arc::new(Mutex::new(Arc::new(HaikuJudge::installed())));
+    let worker_judge = Arc::clone(&judge);
+    let calls = Calls::default();
+    let worker_calls = Arc::clone(&calls);
     let worker = thread::Builder::new()
         .name("rusterm-auto-nudge".to_owned())
         .spawn(move || loop {
@@ -749,46 +1113,58 @@ fn attach(
                 };
                 let claude_sid = info
                     .pid
-                    .zip(sessions)
-                    .and_then(|(pid, dir)| claude_session::for_process_tree_in(pid, &dir))
+                    .zip(sessions.as_deref())
+                    .and_then(|(pid, dir)| claude_session::for_process_tree_in(pid, dir))
                     .map(|s| s.id);
-                let turn = match &projects_dir {
-                    Some(base) => claude_session::find_latest_assistant_turn_for_session(
-                        base,
-                        &info.folder,
-                        claude_sid.as_deref(),
-                    ),
-                    None => info
-                        .binding
-                        .directory()
-                        .map(|d| d.join("projects"))
-                        .and_then(|base| {
-                            claude_session::find_latest_assistant_turn_for_session(
-                                &base,
-                                &info.folder,
-                                claude_sid.as_deref(),
-                            )
-                        }),
-                }
-                .or_else(|| claude_session::from_tail_lines(&transport.tail_lines(40)));
+                let projects = match &projects_dir {
+                    Some(projects) => Some(projects.clone()),
+                    None => info.binding.directory().map(|dir| dir.join("projects")),
+                };
+                // Only the transcript of this tab counts, for the rules too:
+                // two tabs can share a folder, and then the newest file there
+                // can be the other one. Without it the screen of the tab is
+                // looked at, which is never sent out.
+                let own = projects
+                    .as_ref()
+                    .zip(claude_sid.as_deref())
+                    .and_then(|(base, id)| {
+                        claude_session::assistant_turn_of(base, &info.folder, id)
+                    });
+                // The text goes out only when the call takes the way that the
+                // `claude` of this tab takes.
+                let claude = info
+                    .pid
+                    .zip(sessions.as_deref())
+                    .zip(claude_sid.as_deref())
+                    .and_then(|((pid, dir), id)| claude_session::pid_of_session(pid, dir, id));
+                let not_to_send = own.is_none()
+                    || judge_route::tab_goes_elsewhere(claude, &info.folder, &info.binding);
+                let turn =
+                    own.or_else(|| claude_session::from_tail_lines(&transport.tail_lines(40)));
 
                 let debounce_ms = config.debounce.as_millis() as u64;
-                let decision = locked(&worker_engine).evaluate_due(
+                let due = locked(&worker_engine).due(
                     due_id,
                     Instant::now(),
                     current_state,
                     current_block_kind,
                     current_input_seq,
                     turn.as_ref(),
+                    not_to_send,
                 );
-                if let Some((prompt, reason)) = decision {
-                    // With a draft in the box the user is writing already.
-                    let screen = transport.snapshot();
-                    let empty =
-                        input_box::read(&screen).is_some_and(|b| b.content == Content::Empty);
-                    if empty && transport.send_control_input(&prompt, true).is_ok() {
-                        state.notify_auto_nudge_fired(due_id, reason.to_owned(), debounce_ms);
-                    }
+                match due {
+                    Due::Nothing => {}
+                    Due::Send(line) => type_line(&state, due_id, &line, debounce_ms),
+                    Due::Ask(ticket) => ask_judge(
+                        &worker_calls,
+                        Arc::clone(&state),
+                        Arc::clone(&worker_engine),
+                        Arc::clone(&worker_stop),
+                        Arc::clone(&locked(&worker_judge)),
+                        ticket,
+                        info.binding.clone(),
+                        debounce_ms,
+                    ),
                 }
             };
             // One tab must not end this thread, which serves all of them.
@@ -809,6 +1185,8 @@ fn attach(
         stop,
         worker: Some(worker),
         before_due,
+        judge,
+        calls,
     }
 }
 

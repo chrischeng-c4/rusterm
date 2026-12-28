@@ -79,6 +79,10 @@ use quick_tabs::{
 mod inspector;
 #[cfg(test)]
 mod inspector_tests;
+pub mod judge;
+pub mod judge_claude;
+pub mod judge_route;
+mod judge_view;
 mod link_box;
 mod link_files;
 pub(crate) mod links;
@@ -1355,6 +1359,10 @@ pub struct Rusterm {
     pub(crate) close_confirm: Option<usize>,
     /// Whether the App Settings dialog (`⌘,`) is open.
     pub app_settings_open: bool,
+    /// The settings dialog shows the page of Auto-Ask (#468).
+    pub judge_settings: bool,
+    /// The settings of the login keep the judge out, as the page says.
+    pub(crate) judge_gateway: bool,
     /// The result is transient. Sample windows never launch a version probe.
     rush_version: build_info::Rush,
     rush_query: u64,
@@ -1502,6 +1510,8 @@ impl Rusterm {
 
             close_confirm: None,
             app_settings_open: false,
+            judge_settings: false,
+            judge_gateway: false,
             rush_version: Default::default(),
             rush_query: 0,
             rush_results: None,
@@ -3896,10 +3906,16 @@ fn window(
             let nudge_sessions = Rc::clone(&sessions);
             let last_flags = RefCell::new(None);
             effect(move || {
-                let next = state.with(Rusterm::auto_nudge_sync_payload);
+                let next = state.with(|h| {
+                    let switches = (h.features.judge, h.auto_nudge_sync_payload());
+                    (switches, h.asks.panels())
+                });
                 if last_flags.borrow().as_ref() != Some(&next) {
                     last_flags.replace(Some(next.clone()));
-                    nudge_sessions.sync_auto_nudge(next.0, next.1);
+                    let ((judge, (global, sessions)), asking) = next;
+                    nudge_sessions.set_asking(asking);
+                    nudge_sessions.set_judge(judge);
+                    nudge_sessions.sync_auto_nudge(global, sessions);
                 }
             });
             // The first one too: the first frame does not wait for rustermd.
@@ -5496,6 +5512,7 @@ pub(crate) fn open_app_settings((_, set_state): Shared, _ui: &Ui) -> Action {
             rusterm.picker = None;
             rusterm.tab_settings_open = false;
             rusterm.hive = None;
+            rusterm.judge_settings = false;
             if !rusterm.app_settings_open {
                 rusterm.app_settings_open = true;
                 if let Some(results) = rusterm.rush_results.clone() {
@@ -5515,7 +5532,10 @@ pub(crate) fn open_app_settings((_, set_state): Shared, _ui: &Ui) -> Action {
 
 /// Closes the App Settings dialog and returns focus to the terminal.
 pub(crate) fn close_app_settings((state, set_state): Shared, ui: &Ui) {
-    set_state.update(|rusterm| rusterm.app_settings_open = false);
+    set_state.update(|rusterm| {
+        rusterm.app_settings_open = false;
+        rusterm.judge_settings = false;
+    });
     if let Some(sessions) = ui {
         sessions.focus(state.with(Rusterm::shown_live));
     }

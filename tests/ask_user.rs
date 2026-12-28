@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use home::Alone;
 use rusterm::cli::send_request;
+use rusterm::daemon::{DaemonEvent, DaemonServer};
 use rusterm::terminal::SpawnOptions;
 use rusterm::Launch;
 use serde_json::{json, Value};
@@ -59,10 +60,14 @@ impl Window {
 
     /// A window that tells `notifier` what it would tell macOS.
     fn telling(notifier: Arc<dyn Notifier>) -> Self {
+        // No `rustermd` listens there, so the shells run in this process.
+        Self::on(notifier, socket_path("no-daemon"))
+    }
+
+    /// A window whose `rustermd` is the one at `daemon`.
+    fn on(notifier: Arc<dyn Notifier>, daemon: PathBuf) -> Self {
         let socket = socket_path("window");
         let for_app = socket.clone();
-        // No `rustermd` listens here, so the shells run in this process.
-        let daemon = socket_path("no-daemon");
         let clipboard = Clipboard::memory();
         let held = clipboard.clone();
         let harness = Harness::open(1200., 800., move |wake| {
@@ -1683,4 +1688,185 @@ fn the_notification_of_a_profile_behind_says_that_its_tab_waits() {
     );
     asked.kill().expect("the caller ends");
     asked.wait().expect("the caller ends");
+}
+
+/// What `rustermd` hears of the panels, one list after the other.
+fn daemon_that_hears(label: &str) -> (DaemonServer, PathBuf, mpsc::Receiver<Vec<u64>>) {
+    let socket = socket_path(label);
+    let daemon = DaemonServer::start(socket.clone()).expect("a daemon");
+    let (heard, asking) = mpsc::channel();
+    daemon.state().add_event_listener(Arc::new(move |event| {
+        if let DaemonEvent::AskingChanged { sessions } = event {
+            let _ = heard.send(sessions);
+        }
+    }));
+    (daemon, socket, asking)
+}
+
+fn hears(window: &mut Window, asking: &mpsc::Receiver<Vec<u64>>, wanted: &[u64]) {
+    let deadline = Instant::now() + LIMIT;
+    let mut last = None;
+    while last.as_deref() != Some(wanted) {
+        window.harness.draw();
+        window.harness.take_wake(Duration::from_millis(10));
+        last = asking.try_iter().last().or(last);
+        assert!(Instant::now() < deadline, "{wanted:?}, heard {last:?}");
+    }
+}
+
+/// `rustermd` is told which tabs have a panel: a question, or the notice of a
+/// question whose caller left. It types nothing into those (#468).
+#[test]
+fn rustermd_hears_which_tabs_have_a_panel() {
+    let (daemon, socket, asking) = daemon_that_hears("panels");
+    let mut window = Window::on(Arc::new(rusterm::notify::NoopNotifier), socket);
+    let caller = window.caller();
+    hears(&mut window, &asking, &[]);
+    let asked = caller.ask(&[], &login());
+    hears(&mut window, &asking, &[caller.session]);
+    window.press("ask-close");
+    window.answer_of(asked);
+    hears(&mut window, &asking, &[]);
+
+    let mut asked = caller.ask(&[], &login());
+    hears(&mut window, &asking, &[caller.session]);
+    asked.kill().expect("the caller ends");
+    asked.wait().expect("the caller ends");
+    // The notice that stays is a panel too.
+    window.shows("ask-notice");
+    let_pass(&mut window, Duration::from_secs(1));
+    assert!(asking.try_iter().all(|heard| heard == [caller.session]));
+    daemon.shutdown();
+}
+
+/// The agent can end its turn while its question waits. The tab stays
+/// "waiting", and the user is told once.
+#[test]
+fn a_turn_that_ends_while_a_question_waits_tells_nothing_new() {
+    let spy = Arc::new(Spy::default());
+    let mut window = Window::telling(Arc::clone(&spy) as Arc<dyn Notifier>);
+    let hidden = window.hidden_caller();
+    let_pass(&mut window, Duration::from_millis(600));
+    let mut asked = hidden.ask(&[], &login());
+    window.until("no notification", |_| {
+        !spy.0.lock().expect("the list").is_empty()
+    });
+    let report = |state: &str| format!("printf '\\033]7501;state={state}:app=claude-code\\007'");
+    let script = format!(
+        "{}; sleep 0.3; {}; echo ended",
+        report("working"),
+        report("done")
+    );
+    window.rpc(
+        "tab.send",
+        json!({"session_id": hidden.session, "text": script}),
+    );
+    let deadline = Instant::now() + LIMIT;
+    while !window.screen(&hidden).lines().any(|line| line == "ended") {
+        assert!(Instant::now() < deadline, "{}", window.screen(&hidden));
+        window.harness.take_wake(Duration::from_millis(20));
+    }
+    let_pass(&mut window, Duration::from_secs(1));
+    assert_eq!(window.status(&hidden), "waiting");
+    let told = spy.0.lock().expect("the list").len();
+    assert_eq!(told, 1, "one notification");
+    asked.kill().expect("the caller ends");
+    asked.wait().expect("the caller ends");
+}
+
+/// The notice of the judge and the panel stand one below the other, and no
+/// button of either is hidden. With `RUSTERM_TEST_PICTURES`, a picture of each
+/// size is written there.
+#[test]
+fn the_notice_of_the_judge_and_the_panel_both_show_their_buttons() {
+    let (daemon, socket, asking) = daemon_that_hears("both");
+    let mut window = Window::on(Arc::new(rusterm::notify::NoopNotifier), socket);
+    let caller = window.caller();
+    hears(&mut window, &asking, &[]);
+    let notice = rusterm::judge::Notice::Decided {
+        question: "README 裡還有幾個錯字，另外測試的說明和現在的指令對不上，要我順便一起改掉並更新範例嗎？".into(),
+    };
+    daemon
+        .state()
+        .notify_auto_nudge_fired(caller.session, notice.reason(), 1500);
+    window.shows("auto-nudge-show");
+    let asked = caller.ask(&[], &login());
+    window.shows("ask-panel");
+    for (width, height) in [(1200., 800.), (900., 600.)] {
+        window.harness.resize(width, height);
+        window.harness.settle(Duration::from_millis(100), LIMIT);
+        window.harness.draw();
+        let bounds = |id: &str| {
+            let shown = window.harness.runtime();
+            let node = shown.dom().by_id(id).unwrap_or_else(|| panic!("no {id}"));
+            shown.computed().expect("a layout").nodes[node.index()].bounds
+        };
+        let panel = bounds("ask-panel");
+        let show = bounds("auto-nudge-show");
+        for (id, of) in [
+            ("auto-nudge-show", show),
+            ("ask-close", bounds("ask-close")),
+            ("ask-send", bounds("ask-send")),
+        ] {
+            let inside = of.x >= 0. && of.y >= 0.;
+            let inside = inside && of.x + of.width <= width && of.y + of.height <= height;
+            assert!(
+                inside && of.height >= 24.,
+                "{id} at {width}x{height}: {of:?}"
+            );
+        }
+        let apart = show.y + show.height <= panel.y || panel.y + panel.height <= show.y;
+        assert!(apart, "at {width}x{height}: {show:?} and {panel:?}");
+        if let Some(folder) = std::env::var_os("RUSTERM_TEST_PICTURES") {
+            let file = PathBuf::from(folder).join(format!("judge-and-panel-{width}.bmp"));
+            picture(&mut window, (width, height), &file);
+        }
+    }
+    drop(asked);
+    daemon.shutdown();
+}
+
+/// Draws the window on the GPU, with no window on the desktop, into a bitmap.
+fn picture(window: &mut Window, (width, height): (f32, f32), file: &std::path::Path) {
+    let mut renderer = gpu_renderer();
+    let list = window
+        .harness
+        .runtime_mut()
+        .render_extended(width, height, &mut renderer.text)
+        .expect("a frame");
+    let size = (width as u32 * 2, height as u32 * 2);
+    let shot = renderer
+        .capture_extended(&list, size.0, size.1, 2.)
+        .expect("a picture");
+    let mut bytes = b"BM".to_vec();
+    let length = 54 + shot.rgba.len() as u32;
+    for word in [length, 0, 54, 40, shot.width, shot.height] {
+        bytes.extend(word.to_le_bytes());
+    }
+    bytes.extend([1, 0, 32, 0]);
+    bytes.extend([0; 24]);
+    for row in shot.rgba.chunks(shot.width as usize * 4).rev() {
+        for pixel in row.chunks(4) {
+            bytes.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+    }
+    std::fs::write(file, bytes).expect("the picture is written");
+}
+
+fn gpu_renderer() -> surface_wgpu::Renderer {
+    let instance = wgpu::Instance::default();
+    let adapter =
+        pollster::block_on(surface_wgpu::Renderer::request(&instance, None)).expect("a GPU");
+    let mut renderer = pollster::block_on(surface_wgpu::Renderer::new(
+        &adapter,
+        wgpu::TextureFormat::Rgba8Unorm,
+    ))
+    .expect("a renderer");
+    for font in rusterm::fonts() {
+        renderer.text.add_shared_font(Arc::new(font));
+    }
+    for path in rusterm::system_fallback_font_paths() {
+        let _ = renderer.text.add_font_file(path);
+    }
+    renderer
 }

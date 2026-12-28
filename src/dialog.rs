@@ -909,10 +909,21 @@ fn inheritance(app: &Rusterm, (on, source): (bool, crate::AutoNudgeSource)) -> S
     format!("Inherits {scope} ({})", if on { "On" } else { "Off" })
 }
 
-fn feature_flag_row_2(
+pub(crate) fn feature_flag_row_2(
     id_prefix: &str,
     title: &str,
     subtitle: &str,
+    value: bool,
+    on_select: impl Fn(bool) -> weave_desktop::Action,
+) -> V {
+    let segments = on_off_segments(id_prefix, title, value, on_select);
+    feature_flag_card(title, subtitle, segments)
+}
+
+/// The Off and On of [`feature_flag_row_2`].
+pub(crate) fn on_off_segments(
+    id_prefix: &str,
+    title: &str,
     value: bool,
     on_select: impl Fn(bool) -> weave_desktop::Action,
 ) -> V {
@@ -933,7 +944,7 @@ fn feature_flag_row_2(
         ])
         .single(theme(), selected_id)
         .unwrap_or_else(|| group("", Style::row(), []));
-    feature_flag_card(title, subtitle, segments)
+    segments
 }
 
 pub(crate) fn feature_flag_row_3(
@@ -1048,6 +1059,9 @@ fn build_versions(app: &Rusterm) -> V {
 pub(crate) fn app_settings_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     if !app.app_settings_open {
         return None;
+    }
+    if app.judge_settings {
+        return Some(crate::judge_view::dialog(app, state, ui));
     }
     let close = || {
         let ui = ui.clone();
@@ -1176,6 +1190,7 @@ pub(crate) fn app_settings_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Opti
         [
             section_heading,
             auto_nudge_row,
+            crate::judge_view::more(state),
             claude_row,
             group(
                 "",

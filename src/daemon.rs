@@ -372,6 +372,12 @@ pub(crate) enum DaemonRequest {
     SetAutoNudge {
         global: Option<bool>,
         sessions: Vec<(SessionId, bool)>,
+        /// A window of an earlier version sends none: the rules decide.
+        #[serde(default)]
+        judge: crate::judge::JudgeSettings,
+        /// The tabs with a panel of a question; see [`DaemonState::set_asking`].
+        #[serde(default)]
+        asking: Vec<SessionId>,
     },
     Subscribe,
     Shutdown,
@@ -582,6 +588,13 @@ pub enum DaemonEvent {
         id: SessionId,
         reason: String,
         debounce_ms: u64,
+    },
+    /// The tabs that have a panel of a question in the window (#468).
+    AskingChanged {
+        sessions: Vec<SessionId>,
+    },
+    JudgeChanged {
+        settings: crate::judge::JudgeSettings,
     },
     ShuttingDown,
 }
@@ -1294,6 +1307,17 @@ impl DaemonState {
         self.emit_event(DaemonEvent::AutoNudgeConfigChanged { global, sessions });
     }
 
+    /// Says which tabs have a panel of a question in the window: Auto-Ask
+    /// leaves them alone.
+    pub fn set_asking(&self, sessions: Vec<SessionId>) {
+        self.emit_event(DaemonEvent::AskingChanged { sessions });
+    }
+
+    /// Sets who judges before Auto-Ask (#468).
+    pub fn set_judge(&self, settings: crate::judge::JudgeSettings) {
+        self.emit_event(DaemonEvent::JudgeChanged { settings });
+    }
+
     /// Broadcasts that an Auto-Ask nudge fired for `id` so attached GUIs can
     /// render the inline notice strip.
     pub fn notify_auto_nudge_fired(&self, id: SessionId, reason: String, debounce_ms: u64) {
@@ -1978,7 +2002,14 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
             state.reset_stats();
             DaemonResponse::Ok
         }
-        DaemonRequest::SetAutoNudge { global, sessions } => {
+        DaemonRequest::SetAutoNudge {
+            global,
+            sessions,
+            judge,
+            asking,
+        } => {
+            state.set_asking(asking);
+            state.set_judge(judge);
             state.set_auto_nudge(global, sessions);
             DaemonResponse::Ok
         }
@@ -2321,6 +2352,8 @@ mod tests {
             dispatch_request(
                 &state,
                 DaemonRequest::SetAutoNudge {
+                    judge: Default::default(),
+                    asking: Vec::new(),
                     global: Some(true),
                     sessions: vec![(1, false)],
                 }

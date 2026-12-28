@@ -214,6 +214,9 @@ struct DaemonRuntime {
     /// thread that draws does not wait for it.
     layouts: Layouts,
     nudges: Newest<(bool, Vec<(SessionId, bool)>)>,
+    /// Who judges before Auto-Ask. It goes with each of the `nudges`.
+    judge: Arc<Mutex<crate::judge::JudgeSettings>>,
+    asking: Arc<Mutex<Vec<SessionId>>>,
     switches: Switches,
 }
 
@@ -604,6 +607,8 @@ impl Sessions {
             .map_err(|error| no_threads = Some(error))
             .ok()?;
             let (layout_client, nudge_client) = (Arc::clone(&client), Arc::clone(&client));
+            let judge = Arc::new(Mutex::new(Default::default()));
+            let asking: Arc<Mutex<Vec<SessionId>>> = Arc::default();
             Some(DaemonRuntime {
                 switches: Switches::new(Arc::clone(&client), daemon_pid, answered.clone()),
                 client,
@@ -611,12 +616,21 @@ impl Sessions {
                 _subscription: sub,
                 daemon_pid,
                 layouts: Layouts::new(layout_client, daemon_pid),
+                judge: Arc::clone(&judge),
+                asking: Arc::clone(&asking),
                 nudges: Newest::new(move |(global, sessions)| {
                     let global = Some(global);
+                    let judge = *lock(&judge);
+                    let asking = lock(&asking).clone();
                     tell(
                         &nudge_client,
                         daemon_pid,
-                        &DaemonRequest::SetAutoNudge { global, sessions },
+                        &DaemonRequest::SetAutoNudge {
+                            global,
+                            sessions,
+                            judge,
+                            asking,
+                        },
                         TABS,
                     );
                 }),
@@ -767,6 +781,21 @@ impl Sessions {
     pub fn save_daemon_layout(&self, layout: DaemonLayout) {
         if let Some(daemon) = self.daemon.as_ref().filter(|d| !d.readers.ended()) {
             daemon.layouts.ask(layout);
+        }
+    }
+
+    /// Who judges. The next [`Self::sync_auto_nudge`] takes it along.
+    pub fn set_judge(&self, settings: crate::judge::JudgeSettings) {
+        if let Some(daemon) = &self.daemon {
+            *lock(&daemon.judge) = settings;
+        }
+    }
+
+    /// The tabs with a panel of a question, sent with the next
+    /// [`Self::sync_auto_nudge`].
+    pub(crate) fn set_asking(&self, sessions: Vec<SessionId>) {
+        if let Some(daemon) = &self.daemon {
+            *lock(&daemon.asking) = sessions;
         }
     }
 

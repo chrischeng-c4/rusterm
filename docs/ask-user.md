@@ -84,7 +84,7 @@ With an error, `rusterm ask` ends with 1, the text is on stderr, and the MCP too
 | The window does not take the question in 15 seconds (45 for the MCP tool) | then; it is not shown later |
 | The window ends or is restarted while the question waits | at once |
 
-`rustermd` has no part in a question, so an older one changes nothing. A tab whose environment does not say which tab it is gets the first case.
+`rustermd` has no part in a question, so an older one changes nothing. It only hears which tabs have a panel, so that Auto-Ask leaves them alone ([auto-nudge.md](auto-nudge.md)). A tab whose environment does not say which tab it is gets the first case.
 
 ## When the question goes away
 
