@@ -188,8 +188,10 @@ fn a_program_that_sleeps_on_a_key_is_named_idle() {
 
 #[test]
 fn a_program_that_works_on_a_key_is_named() {
-    let script = "stty -echo; echo ready; read x; \
-        /usr/bin/perl -e 'alarm 1; 1 while 1'; echo late; sleep 30";
+    // It stays: what a program used that ended in between is not known.
+    let script = "stty -echo; echo ready; read x; exec /usr/bin/perl -e \
+        '$SIG{ALRM} = sub { $done = 1 }; alarm 1; 1 until $done; \
+        syswrite STDOUT, \"late\"; sleep 30'";
     let line = late_by("works", script);
     // A machine that is busy may let it wait more than it runs.
     let was = line["was"].as_str().unwrap_or_default();
