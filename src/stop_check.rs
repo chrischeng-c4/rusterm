@@ -160,7 +160,12 @@ impl Rusterm {
             };
             session.claude_session_id = own.as_ref().map(|info| info.id.clone());
             if !session.named_here {
-                session.session_name = own.and_then(|info| info.name);
+                // A name that Claude Code made up replaces none.
+                let kept = session
+                    .session_name
+                    .take()
+                    .filter(|_| own.as_ref().is_some_and(|info| info.derived));
+                session.session_name = kept.or_else(|| own.and_then(|info| info.name));
             }
         }
     }

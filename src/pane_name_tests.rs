@@ -9,6 +9,7 @@ fn claude(id: &str, name: Option<&str>) -> ClaudeSessionInfo {
         id: id.to_owned(),
         name: name.map(str::to_owned),
         resumed: None,
+        derived: false,
     }
 }
 

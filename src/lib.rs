@@ -702,6 +702,7 @@ pub(crate) fn resolved_claude(
             session.claude_name.as_ref(),
             &info.id,
             info.name.as_deref(),
+            info.derived,
         );
         return HeldClaude {
             id: Some(info.id.clone()),
@@ -9614,6 +9615,7 @@ mod tests {
             id: "uuid-resume-1".to_owned(),
             name: None,
             resumed: None,
+            derived: false,
         };
         assert!(rusterm.is_outdated(7, None, None, Some(&resumed_info)));
         rusterm.session_changed(7, None, None, Some(&resumed_info), false);
@@ -9628,6 +9630,7 @@ mod tests {
             id: "uuid-resume-1".to_owned(),
             name: Some("qa:billing".to_owned()),
             resumed: None,
+            derived: false,
         };
         assert!(rusterm.is_outdated(7, None, None, Some(&renamed_info)));
         rusterm.session_changed(7, None, None, Some(&renamed_info), false);

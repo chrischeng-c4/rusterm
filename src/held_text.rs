@@ -678,6 +678,7 @@ pub(crate) mod tests {
             id: "other".into(),
             name: None,
             resumed: None,
+            derived: false,
         };
         *live.claude_slot().lock().unwrap() = runs.then(info);
     }

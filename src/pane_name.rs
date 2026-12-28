@@ -30,6 +30,7 @@ pub(crate) fn follow(
     seen: Option<&ClaudeName>,
     id: &str,
     found: Option<&str>,
+    derived: bool,
 ) -> (Option<String>, Option<ClaudeName>) {
     let found = found
         .map(crate::start_claude::clean)
@@ -39,7 +40,17 @@ pub(crate) fn follow(
         conversation: id.to_owned(),
         name: found.clone(),
     };
-    match seen.filter(|seen| seen.conversation == id) {
+    let before = seen.filter(|seen| seen.conversation == id);
+    // A name that Claude Code made up only fills an empty one. What was seen
+    // of a `/rename` is kept, so that it does not count as a new one later.
+    if derived && (current.is_some() || here) {
+        let kept = before.cloned().unwrap_or(ClaudeName {
+            conversation: id.to_owned(),
+            name: None,
+        });
+        return (current, Some(kept));
+    }
+    match before {
         Some(before) => match &found {
             // Claude Code does not say its name. That is no change.
             None => (current.filter(|_| here || own), Some(before.clone())),
@@ -53,6 +64,20 @@ pub(crate) fn follow(
     }
 }
 
+/// Whether `name` holds a character that shows nothing, so that two names can
+/// look the same. A zero width joiner holds the signs of one picture together,
+/// so only one beside plain text or at an end counts.
+fn looks_like_another(name: &str) -> bool {
+    let chars: Vec<char> = name.chars().collect();
+    let plain = |i: Option<usize>| i.and_then(|i| chars.get(i)).is_none_or(|c| c.is_ascii());
+    chars.iter().enumerate().any(|(i, c)| match c {
+        '\u{ad}' | '\u{180e}' | '\u{200b}' | '\u{200c}' | '\u{feff}' => true,
+        '\u{2060}'..='\u{2064}' => true,
+        '\u{200d}' => plain(i.checked_sub(1)) || plain(Some(i + 1)),
+        _ => false,
+    })
+}
+
 /// `raw` as a pane can be named, or why not.
 pub(crate) fn checked(raw: &str) -> Result<String, String> {
     let limit = crate::start_claude::NAME_LIMIT;
@@ -62,6 +87,8 @@ pub(crate) fn checked(raw: &str) -> Result<String, String> {
         return Err(format!("the name is longer than {limit} bytes."));
     } else if crate::start_claude::clean(raw) != raw {
         "it holds a control character or a direction mark"
+    } else if looks_like_another(raw) {
+        "it holds a character that cannot be seen"
     } else if raw.trim() != raw {
         "it starts or ends with a space"
     } else if TabRef::parse(raw).is_some() || raw.parse::<f64>().is_ok() {
@@ -134,6 +161,7 @@ pub(crate) fn apply_saved(tab: &mut Value, claude: &ClaudeSessionInfo) {
         seen.as_ref(),
         &claude.id,
         claude.name.as_deref(),
+        claude.derived,
     );
     if let Some(name) = name {
         tab["session_name"] = name.into();

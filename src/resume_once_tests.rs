@@ -201,6 +201,7 @@ fn a_conversation_that_the_user_resumed_by_hand_is_in_the_tab() {
         id: id.to_owned(),
         name: None,
         resumed: from.map(str::to_owned),
+        derived: false,
     };
     assert!(super::took_up(&info("x", None), "x", "y"));
     assert!(super::took_up(&info("y", None), "x", "y"));

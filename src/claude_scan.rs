@@ -1144,6 +1144,7 @@ mod tests {
             id: id.to_owned(),
             name: name.map(str::to_owned),
             resumed: None,
+            derived: false,
         }
     }
 

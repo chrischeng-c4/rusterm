@@ -82,6 +82,7 @@ fn info(id: &str, resumed: Option<&str>) -> ClaudeSessionInfo {
         id: id.to_owned(),
         name: Some(format!("name-{id}")),
         resumed: resumed.map(str::to_owned),
+        derived: false,
     }
 }
 

@@ -20,6 +20,7 @@ fn info(id: &str) -> ClaudeSessionInfo {
         id: id.to_owned(),
         name: Some(format!("name-{id}")),
         resumed: None,
+        derived: false,
     }
 }
 
