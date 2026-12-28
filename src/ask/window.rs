@@ -147,6 +147,16 @@ impl Asks {
         Some(line)
     }
 
+    /// The terminals that have a panel: of a question, or of the notice that
+    /// one went without an answer.
+    pub(crate) fn panels(&self) -> Vec<SessionId> {
+        let waiting = self.waiting.iter().map(|one| one.session);
+        let mut all: Vec<_> = waiting.chain(self.notices.keys().copied()).collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.waiting.is_empty()
     }

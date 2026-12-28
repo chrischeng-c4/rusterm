@@ -18,7 +18,7 @@ pub(crate) fn missing_line(missing: &Missing) -> Option<String> {
     } else {
         format!("{have} no saved id and cannot be resumed automatically")
     };
-    let mut list = names[..count.min(NAMED)].join(", ");
+    let mut list = crate::stop_check::on_one_line(&names[..count.min(NAMED)]).join(", ");
     if count > NAMED {
         list.push_str(&format!(" and {} more", count - NAMED));
     }

@@ -369,6 +369,18 @@ impl Binding {
             cmd.env_remove(key);
         }
         cmd.env("CLAUDE_CONFIG_DIR", self.ensure_config()?);
+        if let Some(settings) = self.settings_argument(status_line)? {
+            cmd.args(["--settings", &settings]);
+        }
+        Ok(())
+    }
+
+    /// The value of the `--settings` that Rusterm gives `claude` for this
+    /// profile, if any.
+    pub(crate) fn settings_argument(
+        &self,
+        status_line: Option<serde_json::Value>,
+    ) -> Result<Option<String>, String> {
         // Claude takes one `--settings`, so all of them are in one.
         let mut settings = serde_json::Map::new();
         if let Some(line) = status_line {
@@ -393,11 +405,7 @@ impl Binding {
                 serde_json::json!({"ANTHROPIC_BASE_URL":"https://api.anthropic.com"}),
             );
         }
-        if !settings.is_empty() {
-            let settings = serde_json::Value::Object(settings).to_string();
-            cmd.args(["--settings", &settings]);
-        }
-        Ok(())
+        Ok((!settings.is_empty()).then(|| serde_json::Value::Object(settings).to_string()))
     }
 
     pub(crate) fn login_options(&self) -> Result<SpawnOptions, String> {

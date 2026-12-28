@@ -625,6 +625,56 @@ fn a_typed_agy_that_never_came_is_said_in_the_window_that_attached() {
 }
 
 #[test]
+fn a_tab_of_which_no_line_was_typed_is_not_asked_about_when_agy_is_gone() {
+    let home = Home::new();
+    said(&home, A, 120);
+    let (bin, _) = fakes(&home);
+    let (_harness, state, sessions) = open(rusterm(Vec::new()), Some(bin));
+    let tab = left(&home, &sessions, false);
+    let (id, live) = (tab.tab_id.clone(), tab.live.unwrap());
+    state.1.update(|h| h.workspaces[0].sessions = vec![tab]);
+    let slot = sessions.live(live).unwrap().agy_slot();
+    slot.lock().unwrap().look = crate::agy_scan::Look::Gone;
+    crate::apply_claude(state, &sessions, live);
+    assert!(state.0.with(|h| h.notice(&id).is_none()));
+}
+
+/// Which of the two is resumed is read from the transcripts, which can be long:
+/// the first picture does not wait for that either.
+#[test]
+fn a_window_that_attaches_compares_the_two_off_its_own_thread() {
+    let home = Home::new();
+    // Old enough that the guard answers without watching it.
+    said(&home, A, 7200);
+    age(&home.said("x"), 3600);
+    let (bin, _) = fakes(&home);
+    let (mut harness, state, sessions) = open_with(rusterm(Vec::new()), Some(bin), |cx, state| {
+        let (tx, answers) = cx.channel();
+        state.1.update(|h| h.notice_tx = Some(tx));
+        cx.receive(answers, move |told| state.1.update(|h| h.told(told)));
+    });
+    let mut tab = left(&home, &sessions, false);
+    tab.waiting_claude_session_id = Some("x".to_owned());
+    let id = tab.tab_id.clone();
+    let noted = || {
+        state
+            .0
+            .with(|h| h.notice(&id).map(|notice| notice.id.clone()))
+    };
+    state.1.update(|h| {
+        h.workspaces[0].sessions = vec![tab];
+        h.sort_out_saved_tabs(&sessions);
+    });
+    assert_eq!(noted(), None);
+    let until = Instant::now() + Duration::from_secs(60);
+    while noted().is_none() {
+        assert!(Instant::now() < until, "no notice");
+        harness.settle(Duration::from_millis(50), Duration::from_secs(5));
+    }
+    assert_eq!(noted().as_deref(), Some("x"), "Claude Code was used last");
+}
+
+#[test]
 fn a_screen_reader_hears_that_an_agy_tab_has_not_started() {
     let mut tab = agy_tab(A);
     tab.session_name = Some("api".to_owned());
