@@ -15,7 +15,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "NSAlert", "NSButton", "NSControl", "NSWindow", "NSView",
     "NSSecureTextField", "NSTextField", "NSResponder", "NSWorkspace",
-    "NSRunningApplication", "NSApplication", "NSEvent", "libc",
+    "NSRunningApplication", "NSApplication", "NSEvent", "block2", "libc",
 ] }
 # VT parser and screen state. Its PTY layer is not used, see src/terminal/mod.rs.
 alacritty_terminal = { version = "=0.26.0", default-features = false }

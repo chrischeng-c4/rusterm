@@ -294,6 +294,7 @@ pub(crate) fn watch(cx: &mut Setup, state: ReadSignal<Rusterm>, set_state: Write
         }
     });
     cx.receive(founds, move |found| {
+        crate::slow_record::came("context");
         set_state.update(|app| {
             app.context = found;
             app.note_efforts();
