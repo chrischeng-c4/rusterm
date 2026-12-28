@@ -1867,7 +1867,7 @@ fn tab_name(
     ui: &Ui,
 ) -> V {
     if let Some(edit) = app.name_edit_in(false).filter(|_| selected) {
-        return crate::name_edit::strip_field(edit, state, ui);
+        return crate::name_edit::strip_field(edit, app.window.0, state, ui);
     }
     let name = Node::new(Role::Group, "")
         .id(format!("session-name-{index}"))

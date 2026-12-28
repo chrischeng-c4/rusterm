@@ -167,69 +167,58 @@ pub(crate) fn on_double_click(name: V, state: Shared, ui: &Ui, index: usize) -> 
     })
 }
 
-fn input(state: Shared, id: &str, shown: &str, size: f32) -> V {
-    View::new(
-        crate::look::focusable(
-            Role::TextInput,
-            "Tab name",
-            type_style(size, ON_SURFACE, UI_FONT_FAMILY)
-                .height(Length::Px(22.))
-                .grow(1.),
-        )
-        .id(id)
-        .shrink_to_fit_width()
-        .text(shown),
-    )
-    .on_input(move |typed| crate::change(state.1, move |rusterm| rusterm.type_name(&typed)))
-    .center_single_line_text()
+/// The text field itself, in the looks of `node`.
+fn input(state: Shared, id: &str, shown: &str, node: Node) -> V {
+    View::new(node.id(id).shrink_to_fit_width().text(shown))
+        .on_input(move |typed| crate::change(state.1, move |rusterm| rusterm.type_name(&typed)))
+        .center_single_line_text()
 }
 
-fn boxed(
-    width: Length,
-    height: f32,
-    radius: f32,
-    border: (f32, surface::Color),
-    id: &str,
-    field: V,
-) -> V {
-    let style = Style::row()
-        .width(width)
-        .height(Length::Px(height))
-        .radius(radius)
-        .padding_edges(Edges {
-            left: 8.,
-            right: 8.,
-            top: 0.,
-            bottom: 0.,
-        })
+/// The box of a field.
+fn boxed(id: &str, style: Style, border: (f32, surface::Color), field: V) -> V {
+    let style = style
+        .padding_edges(sides(8.))
         .align(Align::Center)
         .background(SURFACE_LOWEST)
         .border(border.0, border.1)
         .clip(true);
-    View::new(Node::new(Role::Group, "").id(id).styled(style)).children([field])
+    let node = Node::new(Role::Group, "").id(id).styled(style);
+    View::new(node).children([field])
+}
+
+fn sides(width: f32) -> Edges {
+    Edges {
+        left: width,
+        right: width,
+        top: 0.,
+        bottom: 0.,
+    }
 }
 
 /// The field in the place of the name in the tab strip. A press outside of it
 /// keeps the name, Escape keeps the old one.
-pub(crate) fn strip_field(edit: &NameEdit, state: Shared, ui: &Ui) -> V {
+pub(crate) fn strip_field(edit: &NameEdit, window: f32, state: Shared, ui: &Ui) -> V {
     let keep = end(state, ui, true);
     let key_ui = ui.clone();
-    let field = input(state, FIELD, &edit.text, 12.5).on_key(move |press: &KeyPress| {
+    let style = type_style(12.5, ON_SURFACE, UI_FONT_FAMILY)
+        .height(Length::Px(22.))
+        .grow(1.);
+    let node = crate::look::focusable(Role::TextInput, "Tab name", style);
+    let field = input(state, FIELD, &edit.text, node).on_key(move |press: &KeyPress| {
         (press.key == Key::Enter && press.modifiers.is_empty()).then(|| end(state, &key_ui, true))
     });
+    // A narrow window has no room for all of it beside the icons of the tab.
+    let width = if window < 800. { 120. } else { 168. };
     // A modal needs an id. A press outside of it keeps the name.
-    boxed(
-        Length::Px(168.),
-        26.,
-        8.,
-        (2., PRIMARY),
-        "tab-name-edit",
-        field,
-    )
-    .modal_overlay(keep)
-    .modal_dismissal(ModalDismissal::EscapeOrOutside)
-    .modal_escape_with(end(state, ui, false))
-    .modal_initial_focus(FIELD)
+    let style = Style::row()
+        .width(Length::Px(width))
+        .height(Length::Px(26.))
+        .radius(8.);
+    boxed("tab-name-edit", style, (2., PRIMARY), field)
+        .modal_overlay(keep)
+        .modal_dismissal(ModalDismissal::EscapeOrOutside)
+        .modal_escape_with(end(state, ui, false))
+        .modal_initial_focus(FIELD)
 }
 
 /// The part **Name** of Tab settings.
@@ -240,17 +229,20 @@ pub(crate) fn settings_part(app: &Rusterm, session: &Session, state: Shared) -> 
     let taken = app.name_is_taken(edit);
     let name = edit.text.trim();
     let refused = !name.is_empty() && crate::pane_name::checked(name).is_err();
-    let border = if taken || refused {
-        (1., WAITING)
-    } else {
-        (1., OUTLINE)
-    };
-    let field = input(state, SETTING, &edit.text, 13.)
+    // The accent color is that of a focus ring, which a press does not show.
+    let border = if taken || refused { WAITING } else { OUTLINE };
+    let style = type_style(13., ON_SURFACE, UI_FONT_FAMILY)
+        .height(Length::Px(22.))
+        .grow(1.);
+    let node = crate::look::focusable(Role::TextInput, "Tab name", style);
+    let field = input(state, SETTING, &edit.text, node)
         .text_input_placeholder(session.name(), ON_SURFACE_VARIANT)
         .on_key(move |press: &KeyPress| {
             (press.key == Key::Enter && press.modifiers.is_empty())
                 .then(|| crate::change(state.1, Rusterm::keep_name))
         });
+    let style = Style::row().height(Length::Px(36.)).radius(12.);
+    let field = boxed("tab-settings-name-box", style, (1., border), field);
     let warning = |words: &str| {
         inline(
             6.,
@@ -281,16 +273,5 @@ pub(crate) fn settings_part(app: &Rusterm, session: &Session, state: Shared) -> 
             ON_SURFACE_VARIANT,
         )
     };
-    vec![
-        mono("NAME", 11., ON_SURFACE_VARIANT),
-        boxed(
-            Length::Auto,
-            36.,
-            12.,
-            border,
-            "tab-settings-name-box",
-            field,
-        ),
-        note,
-    ]
+    vec![mono("NAME", 11., ON_SURFACE_VARIANT), field, note]
 }
