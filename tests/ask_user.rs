@@ -4,12 +4,13 @@
 #[path = "support/home.rs"]
 mod home;
 
+use rusterm::notify::{Notification, Notifier};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -52,10 +53,17 @@ struct Window {
 
 impl Window {
     fn open() -> Self {
+        Self::telling(Arc::new(rusterm::notify::NoopNotifier))
+    }
+
+    /// A window that tells `notifier` what it would tell macOS.
+    fn telling(notifier: Arc<dyn Notifier>) -> Self {
         let socket = socket_path("window");
         let for_app = socket.clone();
+        // No `rustermd` listens here, so the shells run in this process.
+        let daemon = socket_path("no-daemon");
         let harness = Harness::open(1200., 800., move |wake| {
-            rusterm::live_app_with_control(
+            rusterm::live_app_with_daemon_and_control(
                 move || wake.wake(),
                 || {
                     let mut options = SpawnOptions::new("/bin/sh", "/tmp")
@@ -69,7 +77,9 @@ impl Window {
                 },
                 Clipboard::memory(),
                 None,
-                for_app,
+                Arc::clone(&notifier),
+                daemon.clone(),
+                Some(for_app.clone()),
             )
         });
         Self { harness, socket }
@@ -106,6 +116,35 @@ impl Window {
             assert!(Instant::now() < deadline, "the first shell did not start");
             self.harness.take_wake(Duration::from_millis(20));
         }
+    }
+
+    /// A second tab, which is not shown.
+    fn hidden_caller(&mut self) -> Caller {
+        let shown = self.caller();
+        self.rpc("tab.open", json!({"focus": false}));
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let tabs = self.rpc("tab.list", json!({}));
+            let tabs = tabs["tabs"].as_array().expect("tabs");
+            let other = tabs
+                .iter()
+                .filter_map(|tab| tab["session_id"].as_u64())
+                .find(|&session| session != shown.session);
+            if let Some(session) = other {
+                return Caller { session, ..shown };
+            }
+            assert!(Instant::now() < deadline, "no second shell");
+            self.harness.take_wake(Duration::from_millis(20));
+        }
+    }
+
+    /// The sessions of the tabs, in the order of the tab bar.
+    fn order(&mut self) -> Vec<u64> {
+        let tabs = self.rpc("tab.list", json!({}));
+        let tabs = tabs["tabs"].as_array().expect("tabs");
+        tabs.iter()
+            .filter_map(|tab| tab["session_id"].as_u64())
+            .collect()
     }
 
     fn status(&mut self, caller: &Caller) -> Value {
@@ -1496,4 +1535,54 @@ fn a_small_window_gives_the_panel_more_and_keeps_six_rows_of_the_terminal() {
     assert!(height(&mut window, &grid) >= rows);
     window.press("ask-close");
     window.answer_of(second);
+}
+
+#[derive(Default)]
+struct Spy(Mutex<Vec<Notification>>);
+
+impl Notifier for Spy {
+    fn send(&self, notification: &Notification) {
+        self.0.lock().expect("the list").push(notification.clone());
+    }
+}
+
+#[test]
+fn a_question_in_a_hidden_tab_sends_a_notification() {
+    let spy = Arc::new(Spy::default());
+    let mut window = Window::telling(Arc::clone(&spy) as Arc<dyn Notifier>);
+    let hidden = window.hidden_caller();
+    let_pass(&mut window, Duration::from_millis(600));
+    assert!(spy.0.lock().expect("the list").is_empty());
+
+    let asked = hidden.ask(&[], &login());
+    window.until("no notification", |_| {
+        !spy.0.lock().expect("the list").is_empty()
+    });
+    {
+        let told = spy.0.lock().expect("the list");
+        assert!(told[0].title.ends_with("needs an answer"), "{}", told[0].title);
+        assert_eq!(told[0].body, "A question is waiting in the window");
+    }
+    let mut asked = asked;
+    asked.kill().expect("the caller ends");
+    asked.wait().expect("the caller ends");
+}
+
+#[test]
+fn the_tab_that_asks_comes_first_in_a_sort_by_status() {
+    let mut window = Window::open();
+    let shown = window.caller();
+    let hidden = window.hidden_caller();
+    window.press("tab-count");
+    window.press("tab-sort-status");
+    assert_eq!(window.order(), [shown.session, hidden.session]);
+
+    let mut asked = hidden.ask(&[], &login());
+    let deadline = Instant::now() + LIMIT;
+    while window.order() != [hidden.session, shown.session] {
+        assert!(Instant::now() < deadline, "the tab that asks stays behind");
+        window.harness.take_wake(Duration::from_millis(20));
+    }
+    asked.kill().expect("the caller ends");
+    asked.wait().expect("the caller ends");
 }
