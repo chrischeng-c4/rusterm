@@ -25,19 +25,19 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.40.2", default-features = false }
 sha2 = "0.11"
-surface = { git = "https://github.com/chrischeng-c4/surface", rev = "a764d70136d16533dde36c7f1848c527291a4609" }
-surface-app = { git = "https://github.com/chrischeng-c4/surface", rev = "a764d70136d16533dde36c7f1848c527291a4609" }
-surface-material = { git = "https://github.com/chrischeng-c4/surface", rev = "a764d70136d16533dde36c7f1848c527291a4609" }
-surface-platform = { git = "https://github.com/chrischeng-c4/surface", rev = "a764d70136d16533dde36c7f1848c527291a4609" }
-surface-wgpu = { git = "https://github.com/chrischeng-c4/surface", rev = "a764d70136d16533dde36c7f1848c527291a4609" }
+surface = { git = "https://github.com/chrischeng-c4/surface", rev = "3b271a6250fc1c252cc6c4fa6819a23b3a518538" }
+surface-app = { git = "https://github.com/chrischeng-c4/surface", rev = "3b271a6250fc1c252cc6c4fa6819a23b3a518538" }
+surface-material = { git = "https://github.com/chrischeng-c4/surface", rev = "3b271a6250fc1c252cc6c4fa6819a23b3a518538" }
+surface-platform = { git = "https://github.com/chrischeng-c4/surface", rev = "3b271a6250fc1c252cc6c4fa6819a23b3a518538" }
+surface-wgpu = { git = "https://github.com/chrischeng-c4/surface", rev = "3b271a6250fc1c252cc6c4fa6819a23b3a518538" }
 # The width of a tab name. Surface and alacritty_terminal build both already.
 unicode-segmentation = "1"
 unicode-width = "0.2"
 # Weave names the same Surface URL and revision as above. Keep them equal, or
 # Cargo builds two copies of Surface and their types do not match.
-weave-desktop = { git = "https://github.com/chrischeng-c4/weave", rev = "af343696e8d6e6c6daa95b02b8c834915696c3f9" }
-weave-reactive = { git = "https://github.com/chrischeng-c4/weave", rev = "af343696e8d6e6c6daa95b02b8c834915696c3f9" }
-weave-surface = { git = "https://github.com/chrischeng-c4/weave", rev = "af343696e8d6e6c6daa95b02b8c834915696c3f9", default-features = false, features = ["desktop"] }
+weave-desktop = { git = "https://github.com/chrischeng-c4/weave", rev = "1db32ce5d9ab3055d47a7a7fca8d640a1f8f900f" }
+weave-reactive = { git = "https://github.com/chrischeng-c4/weave", rev = "1db32ce5d9ab3055d47a7a7fca8d640a1f8f900f" }
+weave-surface = { git = "https://github.com/chrischeng-c4/weave", rev = "1db32ce5d9ab3055d47a7a7fca8d640a1f8f900f", default-features = false, features = ["desktop"] }
 
 [dev-dependencies]
 # One test draws the pages of a start without a window. Surface has both.
