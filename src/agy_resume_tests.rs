@@ -532,6 +532,10 @@ fn attached(home: &Home, asked: bool) -> (Rusterm, Window) {
     let (bin, _) = fakes(home);
     let (harness, _, sessions) = open(rusterm(Vec::new()), Some(bin));
     let mut tab = sessions.open(Some(&home.root), Some("home"));
+    // As the tab was saved after the line.
+    if asked {
+        tab.program = crate::Program::Agy;
+    }
     tab.other_agent = Some(AgentSession {
         waits: true,
         asked,

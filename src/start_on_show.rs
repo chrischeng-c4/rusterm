@@ -319,10 +319,20 @@ impl Rusterm {
         let places = Places::current();
         let mut notes = Vec::new();
         let mut later = Vec::new();
+        let mut agys = Vec::new();
+        let mut guards = std::collections::HashMap::new();
         for desk in &self.profiles {
             let binding = desk.profile.binding();
             let mut guard = None;
             for tab in desk.workspaces.iter().flat_map(|w| &w.sessions) {
+                let agy = tab.waiting_agy().filter(|_| !tab.asked_agy());
+                if let Some(id) = agy.filter(|_| tab.live.is_some() && !tab.runs_its_own()) {
+                    let looked = (&places, &binding);
+                    if crate::resume_once::agy_first(tab, looked, self.holders_gone, &mut guards) {
+                        agys.push((tab.tab_id.clone(), id.to_owned()));
+                        continue;
+                    }
+                }
                 let waits = tab.waiting_claude_session_id.as_ref();
                 let Some(id) = waits
                     .filter(|id| tab.live.is_some() && Some(*id) != tab.claude_session_id.as_ref())
@@ -354,6 +364,13 @@ impl Rusterm {
         }
         for (tab, id) in later {
             self.check_first(&tab, &id, sessions);
+        }
+        for (tab, id) in agys {
+            let state = match crate::agy_resume::holder(self, &tab, &id) {
+                Some(_) => crate::resume_notice::State::Elsewhere,
+                None => crate::agy_resume::check(places.home.as_deref(), &id),
+            };
+            self.note_agy(&tab, &id, state);
         }
     }
 

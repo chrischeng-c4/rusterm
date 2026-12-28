@@ -114,7 +114,7 @@ fn at_prompt(transport: &dyn SessionTransport) -> bool {
 
 /// Whether the conversation of `agy` of the tab was used after those of
 /// Claude Code. When that cannot be told, Claude Code comes first.
-fn agy_first(
+pub(crate) fn agy_first(
     tab: &Session,
     (places, binding): (&Places, &Binding),
     gone: Option<SystemTime>,
@@ -898,14 +898,16 @@ impl Rusterm {
                     return None;
                 }
                 tab.leave_for_agy();
-                let used = live.transport().user_input_seq() != wait.input_seq
-                    || live.exit().is_some()
-                    || live.claude_session().is_some();
-                let new = (state == State::Free && !other)
-                    .then(|| taken.reserve(&key, &wait.tab_id))
-                    .flatten();
-                if !used && new.is_some() {
+                // Input since the check is seen by the terminal itself.
+                let used = live.exit().is_some() || live.claude_session().is_some();
+                let free = state == State::Free && !other && !used;
+                let new = free.then(|| taken.reserve(&key, &wait.tab_id)).flatten();
+                if new.is_some() {
                     let line = format!("{}\r", crate::agy_resume::line(&id));
+                    let slot = live.agy_slot();
+                    let mut seen = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    seen.typed(std::time::Instant::now());
+                    drop(seen);
                     let seq = wait.input_seq;
                     let told = Told::default();
                     let telling = Telling {
@@ -925,7 +927,7 @@ impl Rusterm {
                 }
                 tab.starting = None;
                 let state = match state {
-                    State::Free if other || new.is_none() => State::Elsewhere,
+                    State::Free if other || (!used && new.is_none()) => State::Elsewhere,
                     state => state,
                 };
                 self.note_agy(&wait.tab_id, &id, state);

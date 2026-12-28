@@ -201,13 +201,21 @@ user has read that it could not be told. When both Claude Code and `agy` were in
 a tab, the one whose conversation was written last is resumed and the other waits
 in the tab; Claude Code comes first when the times cannot be read. After the
 command is typed the id is kept until `agy` is seen with its lock, also when it
-ends before, and nothing is typed again.
+ends before, and nothing is typed again. That holds for a window that starts
+again too: the tab keeps that the command was typed. What was seen of the tab
+before the command does not count, and for 30 seconds after it no `agy` on the
+terminal is no end of one, as long as none was there.
+
+A window that attaches to a shell that ran on says why an `agy` tab waits, with
+the same notices; it types nothing by itself.
 
 Two tabs in which one `agy` conversation runs say so, as for Claude Code
 ([restart-window.md](restart-window.md#a-conversation-in-two-tabs-291)).
 
 Limits: a window that ends between the new shell of a tab and the command types
-nothing into that shell later, and the id stays. When the conversation of `agy`
+nothing into that shell by itself later, and the id stays. Two installations
+(Rusterm and Rusterm Preview) that check the same conversation before either
+`agy` holds its lock can both type the command. When the conversation of `agy`
 was used last and cannot be resumed, the conversation of Claude Code is not
 resumed in its place.
 

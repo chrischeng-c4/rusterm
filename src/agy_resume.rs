@@ -111,21 +111,27 @@ impl Session {
     fn has_agy(&self, id: &str) -> bool {
         let ours = |a: &AgentSession| a.kind == crate::other_agent::AGY && a.session_id == id;
         self.other_agent.as_ref().is_some_and(|agent| {
-            ours(agent) && self.live.is_some() && (!agent.waits || self.agy_started)
+            ours(agent) && self.live.is_some() && (!agent.waits || agent.asked)
         })
     }
 
     /// Whether the `agy` that Rusterm resumes in the tab, or that has its
     /// conversation, is the program of the tab.
     pub(crate) fn runs_agy(&self) -> bool {
-        let runs = |a: &AgentSession| a.kind == crate::other_agent::AGY && !a.waits;
-        self.program == Program::Agy
-            && (self.agy_started || self.other_agent.as_ref().is_some_and(runs))
+        let runs = |a: &AgentSession| a.kind == crate::other_agent::AGY && (!a.waits || a.asked);
+        self.program == Program::Agy && self.other_agent.as_ref().is_some_and(runs)
+    }
+
+    /// Whether the line is typed and its `agy` not yet seen.
+    pub(crate) fn asked_agy(&self) -> bool {
+        self.other_agent.as_ref().is_some_and(|agent| agent.asked)
     }
 
     /// The line of `agy` is typed into the tab.
     pub(crate) fn typed_agy(&mut self) {
-        self.agy_started = true;
+        if let Some(agent) = &mut self.other_agent {
+            agent.asked = true;
+        }
         self.program = Program::Agy;
     }
 

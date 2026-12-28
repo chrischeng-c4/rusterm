@@ -411,7 +411,7 @@ impl Rusterm {
         let (_, tab) = self.tab(tab_id)?;
         let id = Some(notice.id.as_str());
         if notice.agy {
-            let keeps = tab.waiting_agy() == id && !tab.agy_started;
+            let keeps = tab.waiting_agy() == id && !tab.asked_agy();
             return keeps.then_some(notice);
         }
         let keeps = if tab.claude_session_id.as_deref() == id {
@@ -612,6 +612,14 @@ impl Rusterm {
         let live = self.tab(tab_id).and_then(|(_, tab)| tab.live);
         let transport = live.and_then(|id| Some(sessions.live(id)?.transport().clone()));
         let other = crate::agy_resume::holder(self, tab_id, &id).is_some();
+        // What was seen before the line says nothing of it.
+        if kind == Kind::Resume {
+            if let Some(live) = live.and_then(|id| sessions.live(id)) {
+                let slot = live.agy_slot();
+                let mut seen = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                seen.typed(Instant::now());
+            }
+        }
         let (home, typed) = (Places::current().home, self.typed.clone());
         let tab_id = tab_id.to_owned();
         self.off_this_thread(move || {
