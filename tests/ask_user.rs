@@ -1288,6 +1288,58 @@ fn measured(window: &mut Window, size: (f32, f32)) -> impl Fn(&Window, &str) -> 
     }
 }
 
+/// Counts how often a layout asks for the size of a text. Each character is 8 px
+/// wide and a text wraps at the room it has, so that the count does not depend
+/// on fonts.
+#[derive(Default)]
+struct Counts(usize);
+
+impl surface::TextMeasurer for Counts {
+    fn measure(&mut self, text: &str, size: f32, width: Option<f32>) -> (f32, f32) {
+        self.0 += 1;
+        let long = 8. * text.chars().count() as f32;
+        let room = width.map_or(long, |width| width.max(8.));
+        let lines = (long / room).ceil().max(1.);
+        (long.min(room), lines * size * 1.5)
+    }
+}
+
+/// The measures of one full layout of the window, of which nothing is kept. A
+/// pick and a key in the own answer can cost that much.
+fn measures_of_a_layout(window: &Window) -> usize {
+    let mut counts = Counts::default();
+    let dom = window.harness.runtime().dom();
+    surface::LayoutEngine::default()
+        .compute(dom, 1200., 800., &mut counts)
+        .expect("a layout");
+    counts.0
+}
+
+#[test]
+fn the_measures_of_a_layout_grow_in_a_straight_line_with_the_texts() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let without = measures_of_a_layout(&window);
+    let mut with = |options: usize| {
+        let labels: Vec<_> = (1..=options).map(|n| format!("Way {n}")).collect();
+        let labels: Vec<_> = labels.iter().map(String::as_str).collect();
+        let asked = caller.ask(&[], &call(&[question("Way", "Which way?", &labels)]));
+        window.shows("ask-panel");
+        let count = measures_of_a_layout(&window);
+        window.press("ask-close");
+        window.answer_of(asked);
+        count
+    };
+    let (two, three, four) = (with(2), with(3), with(4));
+    eprintln!("measures: {without} without the panel; {two}, {three}, {four} with it");
+    // Each choice brings two texts, and the panel has about ten more. A few
+    // passes for each.
+    let panel = four.saturating_sub(without);
+    assert!(panel <= 200, "{panel}");
+    assert!(four - three <= three - two + 4, "{two} {three} {four}");
+    assert!(four - two <= 40, "{two} {four}");
+}
+
 #[test]
 fn long_texts_wrap_and_every_control_stays_in_the_window() {
     let text = "Which of these ways should the sign-in of the new web page take, given \
