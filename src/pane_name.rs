@@ -41,9 +41,10 @@ pub(crate) fn follow(
         name: found.clone(),
     };
     let before = seen.filter(|seen| seen.conversation == id);
-    // A name that Claude Code made up only fills an empty one. What was seen
-    // of a `/rename` is kept, so that it does not count as a new one later.
-    if derived && (current.is_some() || here) {
+    // A name that Claude Code made up replaces no name that was set here, and
+    // no name of its own conversation. What was seen of a `/rename` is kept,
+    // so that it does not count as a new one later.
+    if derived && (here || current.is_some() && (before.is_some() || own)) {
         let kept = before.cloned().unwrap_or(ClaudeName {
             conversation: id.to_owned(),
             name: None,
@@ -66,13 +67,20 @@ pub(crate) fn follow(
 
 /// Whether `name` holds a character that shows nothing, so that two names can
 /// look the same. A zero width joiner holds the signs of one picture together,
-/// so only one beside plain text or at an end counts.
+/// so only one beside plain text or at an end counts; a non-joiner between two
+/// letters that are not ASCII changes how they look, so it does not count.
 fn looks_like_another(name: &str) -> bool {
     let chars: Vec<char> = name.chars().collect();
     let plain = |i: Option<usize>| i.and_then(|i| chars.get(i)).is_none_or(|c| c.is_ascii());
+    let letter = |i: Option<usize>| {
+        i.and_then(|i| chars.get(i))
+            .is_some_and(|c| c.is_alphabetic() && !c.is_ascii())
+    };
     chars.iter().enumerate().any(|(i, c)| match c {
-        '\u{ad}' | '\u{180e}' | '\u{200b}' | '\u{200c}' | '\u{feff}' => true,
-        '\u{2060}'..='\u{2064}' => true,
+        '\u{ad}' | '\u{180e}' | '\u{200b}' | '\u{3164}' | '\u{feff}' => true,
+        '\u{2060}'..='\u{2064}' | '\u{e0000}'..='\u{e007f}' => true,
+        // Persian writes it between two letters.
+        '\u{200c}' => !letter(i.checked_sub(1)) || !letter(Some(i + 1)),
         '\u{200d}' => plain(i.checked_sub(1)) || plain(Some(i + 1)),
         _ => false,
     })

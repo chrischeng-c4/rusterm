@@ -7,9 +7,11 @@
 use crate::names::CLI;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
+use std::sync::Mutex;
 
 use serde_json::{json, Map, Value};
 
+use crate::ask::mcp as ask;
 use crate::caller::{as_json, Failed, Patience};
 use crate::cli::{request, socket_path};
 use crate::sort::SortOrder;
@@ -28,8 +30,7 @@ const ERR_INVALID_PARAMS: i64 = -32602;
 pub fn run_stdio() -> i32 {
     let socket = socket_path();
     let stdin = io::stdin();
-    let stdout = io::stdout();
-    match serve_io(stdin.lock(), stdout.lock(), &socket) {
+    match serve_io(stdin.lock(), io::stdout(), &socket) {
         Ok(()) => 0,
         Err(err) => {
             let _ = writeln!(io::stderr(), "{CLI} mcp: I/O error: {err}");
@@ -40,41 +41,52 @@ pub fn run_stdio() -> i32 {
 
 /// Runs the MCP JSON-RPC 2.0 message loop over arbitrary buffered I/O streams
 /// against `socket`.
-pub fn serve_io<R: BufRead, W: Write>(
+pub fn serve_io<R: BufRead, W: Write + Send>(
     mut reader: R,
-    mut writer: W,
+    writer: W,
     socket: &Path,
 ) -> io::Result<()> {
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+    let writer = Mutex::new(writer);
+    // The calls of the question tool wait beside the other requests.
+    let calls = ask::Calls::default();
+    std::thread::scope(|scope| {
+        let mut serve = || -> io::Result<()> {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let read = reader.read_line(&mut line)?;
+                if read == 0 {
+                    return Ok(());
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
 
-        let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(message) => handle_message(&message, socket),
-            Err(err) => Some(jsonrpc_error(
-                Value::Null,
-                ERR_PARSE,
-                &format!("Parse error: {err}"),
-            )),
+                let response = match serde_json::from_str::<Value>(trimmed) {
+                    Ok(message) if message["method"] == "notifications/cancelled" => {
+                        calls.cancel(&message["params"]["requestId"]);
+                        None
+                    }
+                    Ok(message) if calls.take(&message, socket.to_owned(), &writer, scope) => None,
+                    Ok(message) => handle_message(&message, socket),
+                    Err(err) => Some(jsonrpc_error(
+                        Value::Null,
+                        ERR_PARSE,
+                        &format!("Parse error: {err}"),
+                    )),
+                };
+
+                if let Some(resp) = response {
+                    ask::write(&writer, &resp)?;
+                }
+            }
         };
-
-        if let Some(resp) = response {
-            let encoded = serde_json::to_string(&resp)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-            writer.write_all(encoded.as_bytes())?;
-            writer.write_all(b"\n")?;
-            writer.flush()?;
-        }
-    }
-    Ok(())
+        let served = serve();
+        // Nobody can hear the answer any more.
+        calls.cancel_all();
+        served
+    })
 }
 
 fn handle_message(message: &Value, socket: &Path) -> Option<Value> {
@@ -263,7 +275,7 @@ fn tool_error_result(failed: &Failed) -> Value {
     result
 }
 
-fn tool_error(message: &str) -> Value {
+pub(crate) fn tool_error(message: &str) -> Value {
     json!({
         "content": [
             {
@@ -997,6 +1009,12 @@ pub fn tool_definitions() -> Value {
             }
         }
     ]);
+    if ask::offered() {
+        tools
+            .as_array_mut()
+            .unwrap()
+            .push(crate::ask::tool_definition());
+    }
     if crate::hive::enabled() {
         tools
             .as_array_mut()

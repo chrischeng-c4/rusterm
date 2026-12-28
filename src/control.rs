@@ -447,6 +447,15 @@ fn make_wakeup_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((read_fd, write_fd))
 }
 
+/// One of the connections that are served at the same time.
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn accept_loop(
     listener: UnixListener,
     wake_read: OwnedFd,
@@ -514,14 +523,8 @@ fn accept_loop(
                     let spawned = thread::Builder::new()
                         .name("rusterm-ctl-client".to_owned())
                         .spawn(move || {
-                            struct ActiveGuard(Arc<AtomicUsize>);
-                            impl Drop for ActiveGuard {
-                                fn drop(&mut self) {
-                                    self.0.fetch_sub(1, Ordering::AcqRel);
-                                }
-                            }
-                            let _guard = ActiveGuard(active);
-                            handle_client(stream, &dispatch, &shutdown, &limits);
+                            let slot = ActiveGuard(active);
+                            handle_client(stream, &dispatch, &shutdown, &limits, slot);
                         });
                     if spawned.is_err() {
                         active_clients.fetch_sub(1, Ordering::AcqRel);
@@ -602,6 +605,7 @@ fn handle_client(
     dispatch: &Arc<dyn Fn(ControlEnvelope) + Send + Sync>,
     shutdown: &AtomicBool,
     limits: &SharedLimits,
+    slot: ActiveGuard,
 ) {
     let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
     let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
@@ -656,6 +660,20 @@ fn handle_client(
         // Both sides can have been held back for longer than the caller waits.
         if caller_is_gone(&stream) {
             break;
+        }
+
+        if request.method == crate::ask::METHOD {
+            let window = read_limits(limits).window;
+            crate::ask::held::hold(
+                &stream,
+                &mut reader,
+                request,
+                &**dispatch,
+                shutdown,
+                window,
+                slot,
+            );
+            return;
         }
 
         let id = request.id.clone();
@@ -995,8 +1013,80 @@ mod tests {
             let _ = env.reply.send(ControlResponse::ok(json!(1), json!(true)));
         });
         let limits = Arc::new(Mutex::new(LIMITS));
-        handle_client(stream, &dispatch, &AtomicBool::new(false), &limits);
+        let slot = ActiveGuard(Arc::new(AtomicUsize::new(1)));
+        handle_client(stream, &dispatch, &AtomicBool::new(false), &limits, slot);
         count.load(Ordering::SeqCst)
+    }
+
+    /// A window that takes every question and answers none. Other methods are
+    /// answered.
+    fn takes_questions(sock: PathBuf) -> (ControlServer, Arc<Mutex<Vec<ControlEnvelope>>>) {
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let keeps = Arc::clone(&held);
+        let server = ControlServer::start(sock, move |env| {
+            let id = env.request.id.clone();
+            let asks = env.request.method == crate::ask::METHOD;
+            let result = json!({ "state": "waiting" });
+            let _ = env.reply.try_send(ControlResponse::ok(id, result));
+            if asks {
+                keeps.lock().unwrap().push(env);
+            }
+        })
+        .expect("server starts");
+        (server, held)
+    }
+
+    fn first_line(stream: &UnixStream) -> String {
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        line
+    }
+
+    fn ask(sock: &Path) -> (UnixStream, String) {
+        let mut stream = UnixStream::connect(sock).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        writeln!(
+            stream,
+            "{}",
+            json!({"id": 1, "method": "ask.user", "params": {}})
+        )
+        .unwrap();
+        let line = first_line(&stream);
+        (stream, line)
+    }
+
+    #[test]
+    fn a_question_that_waits_takes_no_place_of_the_other_commands() {
+        let sock = temp_sock("held");
+        let (server, _held) = takes_questions(sock.clone());
+        let mut waiting = Vec::new();
+        for _ in 0..MAX_ACTIVE_CLIENTS + 2 {
+            let (stream, line) = ask(&sock);
+            assert!(line.contains("waiting"), "{line}");
+            waiting.push(stream);
+        }
+        drop(server);
+    }
+
+    #[test]
+    fn a_window_that_does_not_take_a_question_is_given_up() {
+        let sock = temp_sock("late-ask");
+        use_limits(Limits {
+            window: Duration::from_millis(300),
+            ..LIMITS
+        });
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let keeps = Arc::clone(&held);
+        let server = ControlServer::start(sock.clone(), move |env| {
+            keeps.lock().unwrap().push(env);
+        })
+        .expect("server starts");
+        let (_stream, line) = ask(&sock);
+        use_limits(LIMITS);
+        assert!(line.contains("the question is not shown"), "{line}");
+        drop(server);
     }
 
     /// The window was held back, and its caller gave up in the meantime (#354).

@@ -165,6 +165,18 @@ fn every_tab_command_takes_a_name_with_a_dash_after_two_dashes() {
     assert_eq!(params["session_id"], 3);
 }
 
+#[test]
+fn tab_wait_takes_one_target() {
+    for argv in [
+        &["tab", "wait", "3", "5"][..],
+        &["tab", "wait", "--", "-x", "--timeout", "5"],
+    ] {
+        assert!(parsed(argv).is_err(), "{argv:?}");
+    }
+    let (_, params) = parsed(&["tab", "wait", "--timeout", "5", "--", "-x"]).unwrap();
+    assert_eq!(params["target"], "-x");
+}
+
 /// A shell at its prompt, as rush marks it.
 const AT_PROMPT: &str = "stty raw -echo; \
     printf 'ready\\r\\n$ \\033]133;B\\007\\033[?2004h'; exec cat >/dev/null";

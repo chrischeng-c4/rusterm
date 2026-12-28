@@ -22,6 +22,7 @@ mod agy_tab_tests;
 mod app_rush;
 pub mod auth;
 use crate::tab_id::TabRef;
+mod ask;
 pub mod auto_nudge;
 pub mod awake;
 #[cfg(test)]
@@ -801,7 +802,6 @@ fn resolved_session_update(
                 subtasks,
             )
         };
-
     let claude = resolved_claude(session, exit.is_some(), reports_claude, detected_claude);
 
     SessionUpdate {
@@ -824,6 +824,8 @@ fn resolved_session_update(
 /// One tab: a working folder and the program that runs in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
+    /// A question of its agent waits in this window, so it waits for the user.
+    pub(crate) asking: bool,
     pub auth_source: AuthSource,
     /// The id that stays the same across restarts (`RUSTERM_TAB_ID`).
     tab_id: String,
@@ -917,10 +919,20 @@ pub struct Session {
 }
 
 impl Session {
+    /// The state that the window shows. A question that waits here comes before
+    /// what the program reports, and `status` keeps that report.
+    pub(crate) fn shown_status(&self) -> Status {
+        match self.asking {
+            true => Status::Waiting,
+            false => self.status,
+        }
+    }
+
     pub fn new(folder: &str, branch: Option<&str>, program: Program, status: Status) -> Self {
         Self {
             auth_source: AuthSource::Native,
             tab_id: tab_id::new(),
+            asking: false,
             folder: folder.to_owned(),
             branch: branch.map(str::to_owned),
             program,
@@ -1060,7 +1072,8 @@ impl Workspace {
     }
 
     pub fn count(&self, status: Status) -> usize {
-        self.sessions.iter().filter(|s| s.status == status).count()
+        let is = |s: &&Session| s.shown_status() == status;
+        self.sessions.iter().filter(is).count()
     }
 
     pub fn current(&self) -> Option<&Session> {
@@ -1075,7 +1088,9 @@ impl Workspace {
     pub fn active_count(&self) -> usize {
         self.sessions
             .iter()
-            .filter(|s| s.exit.is_none() && matches!(s.status, Status::Running | Status::Waiting))
+            .filter(|s| {
+                s.exit.is_none() && matches!(s.shown_status(), Status::Running | Status::Waiting)
+            })
             .count()
     }
 
@@ -1261,8 +1276,8 @@ impl Workspace {
 fn compare_sessions(a: &Session, b: &Session, order: SortOrder) -> Ordering {
     match order {
         SortOrder::Manual => Ordering::Equal,
-        SortOrder::Status => sort::status_rank(a.status)
-            .cmp(&sort::status_rank(b.status))
+        SortOrder::Status => sort::status_rank(a.shown_status())
+            .cmp(&sort::status_rank(b.shown_status()))
             .then_with(|| sort::natural_cmp(a.display_name(), b.display_name())),
         SortOrder::Name => sort::natural_cmp(a.display_name(), b.display_name()),
         SortOrder::Recent => b
@@ -1357,6 +1372,8 @@ pub(crate) struct QuitDialog {
 }
 
 pub struct Rusterm {
+    /// The questions of agents that wait for an answer here (#466).
+    pub(crate) asks: ask::window::Asks,
     /// The closed tabs that are on their way back.
     reopening: Vec<Reopened>,
     hive: Option<hive_view::Panel>,
@@ -1540,6 +1557,7 @@ impl Rusterm {
             update_build: None,
             update_needs_stop: false,
             restart_ask: None,
+            asks: Default::default(),
             restart_error: None,
             arrived: None,
             holders_gone: None,
@@ -1963,7 +1981,9 @@ impl Rusterm {
     /// Pushes a closed tab onto the LIFO reopen stack (capped at
     /// [`MAX_CLOSED_TABS`]). Returns the evicted oldest entry's live
     /// `SessionId`, if any, so the caller can hard-close its parked PTY.
-    fn push_closed_tab(&mut self, entry: ClosedTab) -> Option<SessionId> {
+    fn push_closed_tab(&mut self, mut entry: ClosedTab) -> Option<SessionId> {
+        // Its question goes with it, and it comes back without one.
+        entry.session.asking = false;
         let evicted = if self.closed_tabs.len() >= MAX_CLOSED_TABS {
             self.closed_tabs.remove(0).session.live
         } else {
@@ -2888,14 +2908,21 @@ impl Rusterm {
             let session = &mut ws.sessions[tab_idx];
             *session = tab;
             if let Some(seq) = seq {
-                session.last_active_seq = seq;
-                ws.last_active_seq = seq;
-                ws.apply_tab_sort();
-                self.apply_workspace_sort();
+                self.moved_up(ws_idx, tab_idx, seq);
             } else if name_changed && ws.tab_sort != SortOrder::Manual {
                 ws.apply_tab_sort();
             }
         }
+    }
+
+    /// The tab shows another status now: it counts as used, and a sort by
+    /// status or by use places it anew.
+    fn moved_up(&mut self, workspace: usize, tab: usize, seq: u64) {
+        let ws = &mut self.workspaces[workspace];
+        ws.sessions[tab].last_active_seq = seq;
+        ws.last_active_seq = seq;
+        ws.apply_tab_sort();
+        self.apply_workspace_sort();
     }
 
     /// What the scan says of the `agy` of the tab `id`.
@@ -2971,7 +2998,11 @@ impl Rusterm {
         let start = all.iter().position(|&at| at == here).map_or(0, |i| i + 1);
         (0..all.len())
             .map(|step| all[(start + step) % all.len()])
-            .find(|&(w, s)| self.workspaces[w].sessions[s].status.needs_attention())
+            .find(|&(w, s)| {
+                self.workspaces[w].sessions[s]
+                    .shown_status()
+                    .needs_attention()
+            })
     }
 
     fn step_tab(&mut self, forward: bool) {
@@ -3997,6 +4028,7 @@ fn window(
             let nudge_notice = woken_sessions.take_auto_nudge_notice(id);
             if nudge_notice.is_some()
                 || notify_tracker.borrow().is_due(id, Instant::now())
+                || state.with(|h| notify_tracker.borrow().is_news(id, h.asks.of(id).is_some()))
                 || state.with(|rusterm| {
                     rusterm.is_outdated(id, exit, report.as_ref(), claude_info.as_ref())
                 })
@@ -4038,7 +4070,8 @@ fn window(
                                 }
                                 if background {
                                     n.title = format!("{APP} · {name}");
-                                    n.body = format!("Session · {}", session.status.label());
+                                    let shown = session.shown_status().label();
+                                    n.body = format!("Session · {shown}");
                                 } else if rusterm.profiles.len() > 1 {
                                     n.title = format!("{name} · {}", n.title);
                                 }
@@ -4101,6 +4134,7 @@ fn window(
             set_state.update(|rusterm| hive_view::receive(rusterm, reply));
         });
         let reap_sessions = Rc::clone(&sessions);
+        let (looks, asked_looks) = (Rc::clone(&heard), Rc::clone(&heard));
         cx.receive(sys_rx, move |snapshot| {
             let _part = part("metrics");
             redraws::arrived("system metrics");
@@ -4111,11 +4145,40 @@ fn window(
                 hive_view::refresh_if_open(rusterm);
             });
         });
+        let (gone_tx, gone_rx) = cx.channel::<Vec<SessionId>>();
+        cx.receive(gone_rx, move |gone| {
+            let _part = part("question whose tab is gone");
+            redraws::arrived("question");
+            ask::window::close_orphans((state, set_state), gone);
+            ask::window::take_news((state, set_state))
+                .into_iter()
+                .for_each(&*looks);
+        });
+        effect(move || {
+            let gone = state.with(|h| match h.asks.is_empty() {
+                true => Vec::new(),
+                false => ask::window::orphans(h),
+            });
+            if !gone.is_empty() {
+                gone_tx.send(gone);
+            }
+        });
+        let (answered_tx, answered_rx) = cx.channel::<(SessionId, u64)>();
+        sessions.hear_answered(answered_tx);
+        cx.receive(answered_rx, move |line| {
+            let _part = part("time of a question");
+            redraws::arrived("question");
+            ask::window::time_is_over((state, set_state), line);
+        });
         let ctl_sessions = Rc::clone(&sessions);
         cx.receive(control_rx, move |envelope| {
             let _part = part(slow_record::control_part(&envelope.request.method));
             redraws::arrived("control command");
             handle_control_request((state, set_state), &ctl_sessions, envelope);
+            // A question came or went: the tab says it at once.
+            ask::window::take_news((state, set_state))
+                .into_iter()
+                .for_each(&*asked_looks);
         });
         let fitted = Rc::clone(&sessions);
         cx.cell_grid_fit_changed(move |node, fit| fitted.fit(node, fit));
@@ -6301,7 +6364,7 @@ fn shortcuts(
         ];
     }
     let mut shortcuts = vec![
-        Shortcut::new(key("j"), command, to(Rusterm::select_next_waiting)),
+        Shortcut::new(key("j"), command, next_waiting(shared, ui)),
         Shortcut::new(key("j"), command_shift, to(Rusterm::select_waiting_any)),
         Shortcut::new(key("J"), command_shift, to(Rusterm::select_waiting_any)),
         Shortcut::new(key("p"), command, toggle_picker(shared, ui)),
@@ -6489,6 +6552,17 @@ fn shortcuts(
     shortcuts
 }
 
+/// `⌘J`: the next tab that waits, and the keyboard to its question.
+fn next_waiting(state: Shared, ui: &Ui) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        show(state.1, &ui, Rusterm::select_next_waiting);
+        if let (Some(sessions), Some(node)) = (&ui, state.0.with(ask::window::first_node)) {
+            sessions.focus_node(node);
+        }
+    })
+}
+
 fn handle_control_request(
     shared: Shared,
     sessions: &Rc<Sessions>,
@@ -6502,6 +6576,11 @@ fn handle_control_request(
         .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
     {
         tty::handle(shared, sessions, envelope);
+        return;
+    }
+    // As for a private terminal: the caller of a question says it once.
+    if envelope.request.method == ask::LEFT {
+        ask::window::left(shared, sessions, &envelope.request.params);
         return;
     }
     let call = &envelope.call;
@@ -6535,6 +6614,10 @@ fn handle_control_request(
             envelope.request.id,
             "Private sign-in in progress",
         ));
+        return;
+    }
+    if envelope.request.method == ask::METHOD {
+        ask::window::take(shared, envelope);
         return;
     }
     if envelope.request.method == "tty.run" {
@@ -7014,6 +7097,11 @@ fn tab_info_json(
         }
     };
 
+    // A question that waits comes before what the program reports.
+    let status = match session.asking {
+        true => Status::Waiting,
+        false => status,
+    };
     let (auto_nudge_effective, auto_nudge_source) = rusterm.resolve_auto_nudge(ws_idx, tab_idx);
     Some(serde_json::json!({
         "session_id": session.live,

@@ -254,6 +254,7 @@ pub(crate) struct Sessions {
     copies: Copies,
     /// The home folder, with its links resolved.
     home: Option<PathBuf>,
+    answered_lines: OnceLock<Sender<(SessionId, u64)>>,
     woken: Sender<SessionId>,
     /// Lists folders for the dialog, and looks at the one Create asks for.
     /// Each has its own thread, so a list that does not end holds up no
@@ -653,6 +654,7 @@ impl Sessions {
             copies: Copies::default(),
             home,
             woken,
+            answered_lines: OnceLock::new(),
             lists,
             checks,
             checkouts,
@@ -1597,6 +1599,29 @@ impl Sessions {
     /// The copies of the window, for a copy button that is not in a tab.
     pub(crate) fn copies(&self) -> &Copies {
         &self.copies
+    }
+
+    /// Has the window look at the tab of `id` again.
+    pub(crate) fn wake(&self, id: SessionId) {
+        self.woken.send(id);
+    }
+
+    pub(crate) fn hear_answered(&self, to: Sender<(SessionId, u64)>) {
+        let _ = self.answered_lines.set(to);
+    }
+
+    /// Says after `time` that the time of `line` of `id` is over.
+    pub(crate) fn after(&self, id: SessionId, line: u64, time: std::time::Duration) {
+        let Some(to) = self.answered_lines.get().cloned() else {
+            return;
+        };
+        // Without a thread the line stays until the next question.
+        let _ = std::thread::Builder::new()
+            .name("rusterm-answered".into())
+            .spawn(move || {
+                std::thread::sleep(time);
+                to.send((id, line));
+            });
     }
 
     pub(crate) fn copy_text(&self, text: &str) {
