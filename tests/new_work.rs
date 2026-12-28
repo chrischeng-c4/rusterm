@@ -2642,17 +2642,8 @@ fn tab_open_agent_resolves_relative_cwd_against_target_workspace_not_caller() {
     let out = program(
         &world,
         &[
-            "tab",
-            "open",
-            "--ws",
-            "ws",
-            "--cwd",
-            "shared",
-            "--agent",
-            "codex",
-            "--prompt",
-            "check",
-            "--json",
+            "tab", "open", "--ws", "ws", "--cwd", "shared", "--agent", "codex", "--prompt",
+            "check", "--json",
         ],
     )
     .current_dir(&caller_dir)
@@ -2815,10 +2806,7 @@ fn tab_open_agent_tilde_double_slash_stays_under_home_never_tmp() {
     let out = child.wait_with_output().unwrap();
     let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(answer["result"]["isError"], true, "{answer:?}");
-    assert_eq!(
-        answer["result"]["structuredContent"]["outcome"],
-        "not_done"
-    );
+    assert_eq!(answer["result"]["structuredContent"]["outcome"], "not_done");
     assert_eq!(world.app.opened(), None);
 }
 

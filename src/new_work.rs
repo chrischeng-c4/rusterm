@@ -984,30 +984,44 @@ impl OpenedAgentTab {
     }
 }
 
-/// Validates and canonicalizes an existing directory for `tab open --agent`.
-/// Never falls back to `$HOME`, the workspace folder, or the current directory.
-fn resolve_existing_cwd(raw: &str) -> Result<PathBuf, String> {
+fn workspace_by_value(listed: &Value, asked: Option<&Value>) -> Result<Workspace, String> {
+    match asked {
+        None | Some(Value::Null) => workspace(listed, None),
+        Some(Value::String(name)) => workspace(listed, Some(name)),
+        Some(Value::Number(idx)) => {
+            let text = idx.to_string();
+            workspace(listed, Some(&text))
+        }
+        Some(_) => Err("workspace must be a name or 0-based index".into()),
+    }
+}
+
+/// Validates and canonicalizes an existing directory for `tab open --agent`
+/// using the shared [`crate::expand_dir_path`] rules (`src/shell_commands.rs`).
+/// Rejects raw or symlink-resolved paths with leading/trailing whitespace so
+/// `tab.open` cannot trim them into a sibling directory.
+fn resolve_existing_cwd(raw: &str, relative_base: Option<&Path>) -> Result<PathBuf, String> {
     if raw.trim().is_empty() {
         return Err("missing or empty --cwd: give an existing directory.".into());
     }
-    let path = if raw == "~" || raw.starts_with("~/") {
-        let home = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| format!("cannot expand '~' in cwd {raw:?}: HOME is not set."))?;
-        let rest = raw.strip_prefix("~/").unwrap_or("");
-        if rest.is_empty() {
-            PathBuf::from(home)
-        } else {
-            PathBuf::from(home).join(rest)
-        }
-    } else {
-        PathBuf::from(raw)
-    };
-    let meta = fs::metadata(&path).map_err(|e| format!("cwd {raw:?} is not accessible: {e}"))?;
-    if !meta.is_dir() {
-        return Err(format!("cwd {raw:?} is not a directory."));
+    if raw != raw.trim() {
+        return Err(format!(
+            "cwd {raw:?} has leading or trailing whitespace and cannot be passed safely to tab.open."
+        ));
     }
-    fs::canonicalize(&path).map_err(|e| format!("cwd {raw:?} is not accessible: {e}"))
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    let base = relative_base.or(home.as_deref());
+    let cwd = crate::expand_dir_path(raw, home.as_deref(), base)
+        .map_err(|e| format!("cwd {raw:?}: {e}"))?;
+    if cwd.to_str().is_none_or(|text| text != text.trim()) {
+        return Err(format!(
+            "resolved cwd {:?} has leading or trailing whitespace and cannot be passed safely to tab.open.",
+            cwd.display()
+        ));
+    }
+    Ok(cwd)
 }
 
 /// Starts an interactive agent in an existing folder (#494).
@@ -1027,7 +1041,6 @@ pub(crate) fn start_in_folder(
             return Err("Use native, oauth or api_key".into());
         }
     }
-    let cwd = resolve_existing_cwd(&request.cwd)?;
     let (agent, prompt) = check_agent_options(
         &request.agent,
         request.model.as_deref(),
@@ -1036,6 +1049,25 @@ pub(crate) fn start_in_folder(
         request.prompt.as_deref(),
         request.prompt_file.as_deref(),
     )?;
+    if request.cwd.trim().is_empty() {
+        return Err("missing or empty --cwd: give an existing directory.".into());
+    }
+    if request.cwd != request.cwd.trim() {
+        return Err(format!(
+            "cwd {:?} has leading or trailing whitespace and cannot be passed safely to tab.open.",
+            request.cwd
+        )
+        .into());
+    }
+    let is_relative =
+        request.cwd != "~" && !request.cwd.starts_with("~/") && !request.cwd.starts_with('/');
+    let relative_base = if is_relative {
+        let workspaces = ask(&env.socket, "workspace.list", json!({}), patience)?;
+        Some(workspace_by_value(&workspaces, request.workspace.as_ref())?.folder)
+    } else {
+        None
+    };
+    let cwd = resolve_existing_cwd(&request.cwd, relative_base.as_deref())?;
     let args = agent.build_args(
         request.session_name.as_deref(),
         request.model.as_deref(),
