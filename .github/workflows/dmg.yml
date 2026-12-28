@@ -14,7 +14,15 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/workflows/dmg.yml
-      - scripts/**
+      - scripts/bundle-app.sh
+      - scripts/check-app.sh
+      - scripts/check-dmg.sh
+      - scripts/draft-release.sh
+      - scripts/home-paths.sh
+      - scripts/licenses.py
+      - scripts/names.sh
+      - scripts/package-dmg.sh
+      - scripts/release-check.sh
       - licenses/**
       - rush.pair
       - rust-toolchain.toml

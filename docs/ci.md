@@ -19,7 +19,7 @@ A draft cannot be merged, and a push to it brings no check with the name `gate`.
 | Pull request, draft | yes | no | `gate (draft)` |
 | Pull request, ready | yes | yes | `gate` |
 | Pull request into `main`, ready, only documents | yes | no | `gate` |
-| Push to `main`, see below | yes | yes, whatever changed | `gate` |
+| Push to `main`, see below | yes | yes, unless its content has been tested | `gate` |
 | By hand | yes | yes | `gate (by hand)` |
 
 - `linux`: `cargo fmt --check`, and the search for the old name of the app (`scripts/ci-names.sh`). It comes first: when it fails, no macOS job starts.
@@ -33,7 +33,7 @@ When a draft becomes ready while its run goes on, the new run replaces it. A run
 
 On `main` a run that has started goes on to its end. Only one run waits behind it: when another commit comes, the waiting run is cancelled and the newer one waits. So not every commit of `main` has a run of its own, but the newest one always gets it, and it tests everything before it too.
 
-`dmg` does not run for a draft either. It runs when a pull request that changes the packaging becomes ready, by hand and for tags; see [release-dmg.md](release-dmg.md).
+`dmg` does not run for a draft either. It runs when a pull request that changes the packaging (the list `paths` in `dmg.yml`, with each script that the DMG uses by name) becomes ready, by hand and for tags; see [release-dmg.md](release-dmg.md).
 
 ## How the tests run
 
@@ -71,6 +71,20 @@ A ruleset requires one check for `main`: `gate`. Nothing else is required. GitHu
 - It has the name `gate` only for a push and for a pull request that is not a draft. If a draft had a green or skipped `gate`, the pull request could merge untested in the moment it becomes ready. Without it the check is missing, GitHub waits, and the run that starts with "ready" brings it.
 - It passes only when `linux`, `files`, `lint` and both test parts succeeded. There is one exception: `lint` and `test` may be skipped when `files` succeeded and said that only documents change.
 - For a draft it passes when `linux` and `files` succeeded.
+
+## A push to `main` whose content has been tested
+
+Decided by the owner on 2026-12-28 (#487): the full run after a merge is skipped when the content on `main` is exactly what the pull request has tested. `scripts/ci-tested.sh`, run by the job `files`, decides, and its log says why.
+
+A run of a ready pull request records the git tree that it checked out, which is GitHub's merge for that run and not the head of the branch, as the name of an artifact (`tested-tree-<tree>`). On `main` the clippy and test jobs are skipped only when all of this is sure:
+
+- the pushed commit is the merge of one pull request into `main`, from a branch of this repository;
+- a run of `ci.yml` for the head of that pull request recorded the same tree;
+- in that run clippy, both test parts and `gate` passed. A draft, a documents-only run and a run by hand never count.
+
+Everything runs when there is any doubt, when GitHub does not answer, and when the push changes what the build cache is made of (`Cargo.lock`, `Cargo.toml`, the toolchain, `.cargo/`, `ci.yml`): then `main` has to save a new cache. `gate` on `main` names the run that it relies on. The token only reads. A run by hand and `dmg` are as before.
+
+What this costs: an unstable test runs less often, so it shows itself less often.
 
 ## Only documents
 
