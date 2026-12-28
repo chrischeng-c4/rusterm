@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Stop all and update: Claude tabs without a saved id</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Roboto+Flex:opsz,wght@8..144,400;8..144,500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+*,::before,::after{box-sizing:border-box;border:0 solid #e5e7eb}
+button{font:inherit;color:inherit;background:transparent;border:0;margin:0;padding:0;cursor:pointer}
+</style>
+</helmet>
+<div style="font-family:'Roboto Flex',sans-serif;background:#070d11;color:#e1e9ee;width:1280px;height:1024px;overflow:hidden;position:relative;display:flex;align-items:center;justify-content:center">
+<div style="position:relative;width:1280px;height:800px;border-radius:24px;overflow:hidden;background:#121d24;display:flex;align-items:center;justify-content:center">
+<div style="position:absolute;left:16px;top:18px;display:flex;gap:8px"><span style="width:12px;height:12px;border-radius:9999px;background:#ff5f57"></span><span style="width:12px;height:12px;border-radius:9999px;background:#febc2e"></span><span style="width:12px;height:12px;border-radius:9999px;background:#28c840"></span></div>
+<div style="position:absolute;inset:0;background:rgba(0,0,0,0.6)"></div>
+<div role="dialog" aria-label="Stop all 9 tabs and update?" style="position:relative;display:flex;flex-direction:column;gap:9px;width:480px;padding:18px;border-radius:22px;background:#24262b">
+<span style="font-size:19px;line-height:27px;font-weight:500">Stop all 9 tabs and update?</span>
+<div style="display:flex;flex-direction:column;gap:10px;padding:4px">
+<span style="font-size:13px;line-height:18px">All 9 terminal tabs stop now. Unsaved work in running programs is lost. This cannot be undone.</span>
+<span style="font-size:13px;line-height:18px;color:#9aaab5">4 tabs have a saved Claude session ID and resume their conversation.</span>
+<span style="font-size:13px;line-height:18px;color:#9aaab5">5 tabs have none and reopen as plain shells.</span>
+<span style="font-size:13px;line-height:18px;color:#FFB95F;font-weight:500">2 Claude conversations have no saved id and cannot be resumed automatically: rusterm:links, weave:console.</span>
+</div>
+<div style="display:flex;gap:8px;justify-content:flex-end">
+<button type="button" style="height:36px;border-radius:18px;padding:0 18px;background:#1e3a4a;font-size:12px;font-weight:500">Cancel</button>
+<button type="button" style="height:36px;border-radius:18px;padding:0 18px;background:#FFB4AB;color:#3a0b07;font-size:12px;font-weight:500">Stop 9 tabs and update</button>
+</div>
+</div>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":1024}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

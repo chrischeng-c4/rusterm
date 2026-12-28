@@ -91,6 +91,18 @@ const COMES_WITHIN: Duration = Duration::from_secs(30);
 /// Shared by the thread that looks and the window.
 pub(crate) type Slot = Arc<Mutex<Seen>>;
 
+/// What a tab took last of the scan: the look, and the program that reports.
+pub(crate) type Taken = (Look, Option<String>);
+
+/// Whether there is something new for the tab. It is then kept in `taken`.
+pub(crate) fn is_news(taken: &mut Taken, look: &Look, app: Option<&str>) -> bool {
+    let new = taken.0 != *look || taken.1.as_deref() != app;
+    if new {
+        *taken = (look.clone(), app.map(str::to_owned));
+    }
+    new
+}
+
 impl Seen {
     /// The line that starts an `agy` goes to the tab at `now`: what was seen
     /// before is of no use any more.

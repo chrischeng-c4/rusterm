@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Rusterm, move: confirmation before all tabs stop</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Roboto+Flex:opsz,wght@8..144,400;8..144,500;8..144,600&amp;display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+*,::before,::after{box-sizing:border-box;border:0 solid #e5e7eb}
+button{font:inherit;color:inherit;background:transparent;border:0;margin:0;padding:0;cursor:pointer}
+.ms{font-family:'Material Symbols Outlined';font-variation-settings:'FILL' 0,'wght' 400,'GRAD' 0,'opsz' 20;line-height:1;user-select:none;display:inline-block}
+</style>
+</helmet>
+<div style="font-family:'Roboto Flex',sans-serif;background:#070d11;color:#e1e9ee;width:1280px;height:1024px;overflow:hidden;position:relative;display:flex;align-items:center;justify-content:center">
+<div role="application" aria-label="Rusterm window" style="position:relative;width:1280px;height:800px;border-radius:24px;overflow:hidden;background:#121d24;display:flex;align-items:center;justify-content:center">
+<div style="position:absolute;left:16px;top:18px;display:flex;gap:8px"><span style="width:12px;height:12px;border-radius:9999px;background:#ff5f57"></span><span style="width:12px;height:12px;border-radius:9999px;background:#febc2e"></span><span style="width:12px;height:12px;border-radius:9999px;background:#28c840"></span></div>
+<div style="display:flex;flex-direction:column;gap:18px;align-items:flex-start;width:600px"><div style="display:flex;align-items:center;justify-content:center;width:56px;height:56px;border-radius:20px;background:#1e3a4a"><span class="ms" aria-hidden="true" style="font-size:28px;color:#cde7f5">drive_file_move</span></div><span style="font-size:22px;line-height:31px;font-weight:500">Rusterm found your Hangar tabs</span><span style="font-size:14px;line-height:20px;color:#9aaab5;max-width:560px">Hangar is now called Rusterm. Your tabs still run in the old version. Rusterm can copy your workspaces and settings, and open the same tabs here.</span><div style="display:flex;flex-direction:column;gap:8px;padding:14px 18px;border-radius:16px;background:#091116;max-width:600px"><div style="display:flex;gap:10px;align-items:flex-start"><span style="width:8px;height:8px;margin-top:5px;flex-shrink:0;border-radius:9999px;background:#4EE6AA"></span><span style="font-size:13px;line-height:18px"><b style="font-weight:500">9 tabs are still running.</b> Closing this window does not stop them.</span></div><div style="display:flex;gap:10px;align-items:flex-start"><span style="width:8px;height:8px;margin-top:5px;flex-shrink:0;border-radius:9999px;background:#FFB95F"></span><span style="font-size:13px;line-height:18px">Moving stops all 9 tabs. Running commands and agent turns end.</span></div></div><div style="display:flex;gap:10px"><button type="button" style="height:36px;border-radius:18px;padding:0 18px;font-size:12px;font-weight:500;white-space:nowrap;background:#1e3a4a;color:#e1e9ee">Close window</button><button type="button" style="height:36px;border-radius:18px;padding:0 18px;font-size:12px;font-weight:500;white-space:nowrap;background:#8ed0ff;color:#0b2538">Stop all and move…</button></div><span style="font-size:12px;line-height:17px;color:#9aaab5;max-width:560px">Afterwards Rusterm reopens your tabs. A tab with a saved Claude session ID runs claude --resume. All other tabs reopen as plain shells in the same folder.</span><span style="font-size:12px;line-height:17px;color:#9aaab5;max-width:560px">Hangar and its data stay on this Mac.</span></div><div style="position:absolute;inset:0;background:rgba(0,0,0,0.6)"></div><div role="dialog" aria-label="Stop all 9 tabs and move to Rusterm?" style="position:absolute;left:400px;top:270px;display:flex;flex-direction:column;gap:9px;width:480px;padding:18px;border-radius:22px;background:#24262b"><span style="font-size:19px;line-height:27px;font-weight:500">Stop all 9 tabs and move to Rusterm?</span><div style="display:flex;flex-direction:column;gap:10px;padding:4px"><span style="font-size:13px;line-height:18px;color:#e1e9ee;font-weight:400">All 9 tabs stop now. Unsaved work in running programs is lost. This cannot be undone.</span><span style="font-size:13px;line-height:18px;color:#9aaab5;font-weight:400">4 tabs have a saved Claude session ID and resume their conversation.</span><span style="font-size:13px;line-height:18px;color:#9aaab5;font-weight:400">5 tabs have none and reopen as plain shells.</span><span style="font-size:13px;line-height:18px;color:#FFB95F;font-weight:500">1 Claude conversation may not be resumed automatically: api-gateway.</span><span style="font-size:13px;line-height:18px;color:#FFB95F;font-weight:500">1 Claude conversation runs in the background. Rusterm does not open it a second time.</span></div><div style="display:flex;gap:8px;justify-content:flex-end"><button type="button" style="height:36px;border-radius:18px;padding:0 18px;font-size:12px;font-weight:500;white-space:nowrap;background:#1e3a4a;color:#e1e9ee">Cancel</button><button type="button" style="height:36px;border-radius:18px;padding:0 18px;font-size:12px;font-weight:500;white-space:nowrap;background:#FFB4AB;color:#3a0b07">Stop 9 tabs and move</button></div></div>
+</div>
+<div style="position:absolute;left:0;right:0;bottom:40px;display:flex;justify-content:center"><span style="font-family:'JetBrains Mono',monospace;font-size:12px;color:#9aaab5">The amber lines appear only when they apply · Cancel changes nothing</span></div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":1024}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

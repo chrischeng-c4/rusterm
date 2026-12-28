@@ -329,3 +329,14 @@ fn a_name_with_a_line_break_stays_on_its_line() {
         assert!(line.contains("a b c d"), "{line:?}");
     }
 }
+
+/// A stop that takes long can end `agy` before the shell of its tab.
+#[test]
+fn an_agy_that_a_confirmed_stop_ends_is_not_forgotten() {
+    let _home = Home::new();
+    let mut shown = rusterm(vec![agy("api", 1, Some(A))]);
+    shown.quit_confirmed = true;
+    shown.agy_seen(1, None, None, &crate::agy_scan::Look::Gone);
+    let kept = shown.workspaces[0].sessions[0].other_agent.as_ref();
+    assert_eq!(kept.map(|kept| kept.session_id.as_str()), Some(A));
+}

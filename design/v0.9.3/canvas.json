@@ -1,0 +1,1115 @@
+{
+ "attachments": {},
+ "boards": {
+  "Auto-ask-main.dc.html": {
+   "h": 1024,
+   "page": "main",
+   "title": "Auto-ask and command action pill",
+   "w": 1280,
+   "x": 1360,
+   "y": 2352
+  },
+  "Dialogs/App-settings.dc.html": {
+   "h": 1024,
+   "page": "archive",
+   "title": "App settings dialog (archived: replaced in #203)",
+   "w": 1280,
+   "x": 0,
+   "y": 2352
+  },
+  "Dialogs/Go-to-tab.dc.html": {
+   "h": 1024,
+   "page": "dialogs",
+   "title": "Go to tab",
+   "w": 1280,
+   "x": 1360,
+   "y": 0
+  },
+  "Dialogs/New-workspace.dc.html": {
+   "h": 1024,
+   "page": "dialogs",
+   "title": "New workspace",
+   "w": 1280,
+   "x": 0,
+   "y": 0
+  },
+  "Dialogs/Quit-daemon-detach.dc.html": {
+   "h": 1024,
+   "page": "archive",
+   "title": "Quit and daemon detach dialog (archived: replaced by Restart-quit-dialog in #127, last in 0.6.2)",
+   "w": 1280,
+   "x": 0,
+   "y": 1176
+  },
+  "Dialogs/Quit-hangar.dc.html": {
+   "h": 1024,
+   "page": "archive",
+   "title": "Quit Hangar? dialog (archived: never built, the quit dialog on main is Restart-quit-dialog)",
+   "w": 1280,
+   "x": 1360,
+   "y": 1176
+  },
+  "Dialogs/Tab-settings.dc.html": {
+   "h": 1024,
+   "page": "dialogs",
+   "title": "Tab settings dialog",
+   "w": 1280,
+   "x": 0,
+   "y": 3528
+  },
+  "Dialogs/Workspace-settings.dc.html": {
+   "h": 1024,
+   "page": "archive",
+   "title": "Workspace settings dialog (archived: without the worktree location, replaced by Workspace-worktree-location)",
+   "w": 1280,
+   "x": 2720,
+   "y": 2352
+  },
+  "Explorations/MD3-adoption.dc.html": {
+   "h": 1024,
+   "page": "explore",
+   "title": "MD3 expressive compact (density -2) adoption",
+   "w": 1280,
+   "x": 0,
+   "y": 1176
+  },
+  "Explorations/Tab-bar-comparison.dc.html": {
+   "h": 1024,
+   "page": "explore",
+   "title": "Tab bar and context row comparison",
+   "w": 1280,
+   "x": 1360,
+   "y": 0
+  },
+  "Explorations/Terminal-palette.dc.html": {
+   "h": 1024,
+   "page": "explore",
+   "title": "Terminal palette comparison",
+   "w": 1280,
+   "x": 0,
+   "y": 0
+  },
+  "Main-agents-failed.dc.html": {
+   "h": 1024,
+   "page": "archive",
+   "title": "Main window: agents, failed state and shortcuts (archived: replaced by Shell/Failed-agent)",
+   "w": 1280,
+   "x": 2720,
+   "y": 5000
+  },
+  "Main-inspector.dc.html": {
+   "h": 1024,
+   "page": "main",
+   "title": "Main window with inspector",
+   "w": 1280,
+   "x": 0,
+   "y": 1176
+  },
+  "Main-updated.dc.html": {
+   "h": 1056,
+   "page": "archive",
+   "title": "Main window (updated) (archived: replaced by Main-inspector, the context row changed in #63)",
+   "w": 1280,
+   "x": 1360,
+   "y": 5000
+  },
+  "Main.dc.html": {
+   "h": 1024,
+   "page": "archive",
+   "title": "Main window (archived: replaced by Main-inspector, the context row changed in #63)",
+   "w": 1280,
+   "x": 0,
+   "y": 5000
+  },
+  "Many-tabs.dc.html": {
+   "h": 1024,
+   "page": "main",
+   "title": "Many tabs",
+   "w": 1280,
+   "x": 1360,
+   "y": 0
+  },
+  "Shell/Failed-agent.dc.html": {
+   "h": 1024,
+   "page": "shell",
+   "title": "Failed agent state",
+   "w": 1280,
+   "x": 1360,
+   "y": 1176
+  },
+  "Shell/Shell-exited.dc.html": {
+   "h": 1024,
+   "page": "shell",
+   "title": "Shell exited",
+   "w": 1280,
+   "x": 0,
+   "y": 1176
+  },
+  "Shell/Shell-failed.dc.html": {
+   "h": 1024,
+   "page": "shell",
+   "title": "Shell failed to start (final)",
+   "w": 1280,
+   "x": 1360,
+   "y": 0
+  },
+  "Shell/Shell-fallback.dc.html": {
+   "h": 1024,
+   "page": "shell",
+   "title": "Shell fallback notice (final)",
+   "w": 1280,
+   "x": 0,
+   "y": 0
+  },
+  "Telemetry/Auto-nudge-controls.dc.html": {
+   "h": 1024,
+   "page": "archive",
+   "title": "Auto-nudge AskUserQuestion controls (archived: never built, main shows the strip of Auto-ask-main)",
+   "w": 1280,
+   "x": 2720,
+   "y": 1176
+  },
+  "Telemetry/OSC-7501.dc.html": {
+   "h": 1056,
+   "page": "telemetry",
+   "title": "OSC 7501 metadata and notifications",
+   "w": 1280,
+   "x": 1360,
+   "y": 0
+  },
+  "Telemetry/Rush-telemetry.dc.html": {
+   "h": 1024,
+   "page": "telemetry",
+   "title": "Rush telemetry and concurrency gate",
+   "w": 1280,
+   "x": 0,
+   "y": 0
+  },
+  "Telemetry/Worktree-code-review.dc.html": {
+   "h": 1056,
+   "page": "archive",
+   "title": "Worktree code review view (archived: removed in #62, last in 0.4.0)",
+   "w": 1280,
+   "x": 1360,
+   "y": 0
+  },
+  "Shell/Start-claude.dc.html": {
+   "h": 1024,
+   "page": "shell",
+   "title": "Shell content: Start Claude with a session name",
+   "w": 1280,
+   "x": 0,
+   "y": 4704
+  },
+  "Shell/Start-claude-numbered.dc.html": {
+   "h": 1024,
+   "page": "shell",
+   "title": "Shell content: Start Claude, name with a number",
+   "w": 1280,
+   "x": 1360,
+   "y": 4704
+  },
+  "Main-processes.dc.html": {
+   "h": 1024,
+   "page": "main",
+   "title": "Inspector: Processes page",
+   "w": 1280,
+   "x": 0,
+   "y": 5880
+  },
+  "Main-pr-line.dc.html": {
+   "h": 1280,
+   "page": "main",
+   "title": "Pull request line: six states",
+   "w": 1280,
+   "x": 1360,
+   "y": 5880
+  },
+  "Main-narrow.dc.html": {
+   "h": 1024,
+   "page": "main",
+   "title": "Narrow window: Inspector hidden",
+   "w": 900,
+   "x": 0,
+   "y": 7280
+  },
+  "Main-status-line.dc.html": {
+   "h": 1024,
+   "page": "main",
+   "title": "Status line in all states, 320 px",
+   "w": 1280,
+   "x": 1360,
+   "y": 7280
+  },
+  "Telemetry/Worktree-live-diff.dc.html": {
+   "h": 1024,
+   "page": "archive",
+   "title": "Worktree live diff view (archived: removed in #62, last in 0.4.0)",
+   "w": 1280,
+   "x": 0,
+   "y": 0
+  },
+  "Profiles-switcher.dc.html": {
+   "x": 1520,
+   "y": 7344,
+   "w": 1280,
+   "h": 1024,
+   "title": "Profile switcher (archived: without shortcuts, replaced by Next-profile-shortcuts in #220, last in 0.8.1)",
+   "page": "archive"
+  },
+  "Profiles-empty.dc.html": {
+   "x": 1360,
+   "y": 0,
+   "w": 1280,
+   "h": 1024,
+   "title": "New profile, no workspace",
+   "page": "profiles"
+  },
+  "Profiles-settings.dc.html": {
+   "x": 0,
+   "y": 1144,
+   "w": 1280,
+   "h": 1024,
+   "title": "Profile settings: signed in",
+   "page": "profiles"
+  },
+  "Profiles-settings-states.dc.html": {
+   "x": 1360,
+   "y": 1144,
+   "w": 1280,
+   "h": 1360,
+   "title": "Profile settings: signed out and confirmations",
+   "page": "profiles"
+  },
+  "Profiles-login.dc.html": {
+   "x": 0,
+   "y": 2544,
+   "w": 1280,
+   "h": 1024,
+   "title": "Private sign-in terminal: running",
+   "page": "profiles"
+  },
+  "Profiles-login-success.dc.html": {
+   "x": 1360,
+   "y": 2544,
+   "w": 1280,
+   "h": 1024,
+   "title": "Sign-in succeeded",
+   "page": "profiles"
+  },
+  "Profiles-login-failure.dc.html": {
+   "x": 0,
+   "y": 3688,
+   "w": 1280,
+   "h": 1024,
+   "title": "Sign-in failed or cancelled",
+   "page": "profiles"
+  },
+  "Profiles-copy-workspaces.dc.html": {
+   "x": 1360,
+   "y": 3688,
+   "w": 1280,
+   "h": 1024,
+   "title": "Copy workspaces",
+   "page": "profiles"
+  },
+  "Tabs-sign-in-source.dc.html": {
+   "x": 0,
+   "y": 4832,
+   "w": 1280,
+   "h": 1880,
+   "title": "Sign-in source chip and New tab with…",
+   "page": "profiles"
+  },
+  "Workspace-worktree-location.dc.html": {
+   "x": 1360,
+   "y": 4832,
+   "w": 1280,
+   "h": 1360,
+   "title": "Workspace settings: worktree location",
+   "page": "profiles"
+  },
+  "Daemon-update-required.dc.html": {
+   "x": 0,
+   "y": 0,
+   "w": 1280,
+   "h": 1024,
+   "title": "Daemon update required",
+   "page": "lifecycle"
+  },
+  "Daemon-update-required-confirm.dc.html": {
+   "x": 1360,
+   "y": 0,
+   "w": 1280,
+   "h": 1024,
+   "title": "Daemon update: confirmation",
+   "page": "lifecycle"
+  },
+  "Terminal-links.dc.html": {
+   "x": 1360,
+   "y": 10488,
+   "w": 1280,
+   "h": 1024,
+   "title": "Terminal-links",
+   "page": "shell"
+  },
+  "Daemon-cannot-reach.dc.html": {
+   "x": 0,
+   "y": 1144,
+   "w": 1280,
+   "h": 1024,
+   "title": "Cannot reach rustermd",
+   "page": "lifecycle"
+  },
+  "Daemon-cannot-reach-other-user.dc.html": {
+   "x": 1360,
+   "y": 1144,
+   "w": 1280,
+   "h": 1024,
+   "title": "Cannot reach rustermd: address in use",
+   "page": "lifecycle"
+  },
+  "Run-buttons.dc.html": {
+   "x": 0,
+   "y": 10488,
+   "w": 1280,
+   "h": 1024,
+   "title": "Run buttons",
+   "page": "shell"
+  },
+  "Restart-menu.dc.html": {
+   "x": 2720,
+   "y": 0,
+   "w": 1280,
+   "h": 1024,
+   "title": "Hangar menu: Restart Hangar (archived: never built, replaced by a button in App settings, #127)",
+   "page": "archive"
+  },
+  "Restart-quit-dialog.dc.html": {
+   "x": 1360,
+   "y": 2288,
+   "w": 1280,
+   "h": 1024,
+   "title": "Quit dialog with Restart Rusterm",
+   "page": "lifecycle"
+  },
+  "Restart-notice.dc.html": {
+   "x": 0,
+   "y": 3432,
+   "w": 1280,
+   "h": 1024,
+   "title": "Update notice: a new build is installed",
+   "page": "lifecycle"
+  },
+  "Restart-notice-stop-all.dc.html": {
+   "x": 1360,
+   "y": 3432,
+   "w": 1280,
+   "h": 1024,
+   "title": "Update notice: all tabs must stop",
+   "page": "lifecycle"
+  },
+  "Restart-would-end.dc.html": {
+   "x": 0,
+   "y": 4576,
+   "w": 1280,
+   "h": 1024,
+   "title": "Restart Rusterm: tabs that would end",
+   "page": "lifecycle"
+  },
+  "Restart-stop-all-confirm-missing-ids.dc.html": {
+   "x": 1360,
+   "y": 4576,
+   "w": 1280,
+   "h": 1024,
+   "title": "Stop all and update: Claude tabs without a saved id",
+   "page": "lifecycle"
+  },
+  "Restart-stop-all-checking.dc.html": {
+   "x": 0,
+   "y": 5720,
+   "w": 1280,
+   "h": 1024,
+   "title": "Stop all and update: checking Claude conversations",
+   "page": "lifecycle"
+  },
+  "Restart-stop-all-check-failed.dc.html": {
+   "x": 1360,
+   "y": 5720,
+   "w": 1280,
+   "h": 1024,
+   "title": "Stop all and update: could not check",
+   "page": "lifecycle"
+  },
+  "Restart-quit-stop-checking.dc.html": {
+   "x": 0,
+   "y": 6864,
+   "w": 1280,
+   "h": 1024,
+   "title": "Quit, stop all: checking Claude conversations",
+   "page": "lifecycle"
+  },
+  "Restart-quit-stop-check-failed.dc.html": {
+   "x": 1360,
+   "y": 6864,
+   "w": 1280,
+   "h": 1024,
+   "title": "Quit, stop all: could not check",
+   "page": "lifecycle"
+  },
+  "Rename-found.dc.html": {
+   "x": 0,
+   "y": 0,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, first start: Hangar tabs found",
+   "page": "rename"
+  },
+  "Rename-found-hangar-open.dc.html": {
+   "x": 1360,
+   "y": 0,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, first start: Hangar is still open",
+   "page": "rename"
+  },
+  "Rename-checking.dc.html": {
+   "x": 0,
+   "y": 1144,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, move: checking Claude conversations",
+   "page": "rename"
+  },
+  "Rename-confirm.dc.html": {
+   "x": 1360,
+   "y": 1144,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, move: confirmation before all tabs stop",
+   "page": "rename"
+  },
+  "Rename-progress.dc.html": {
+   "x": 0,
+   "y": 2288,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, move: progress",
+   "page": "rename"
+  },
+  "Rename-done.dc.html": {
+   "x": 1360,
+   "y": 2288,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, move: done",
+   "page": "rename"
+  },
+  "Rename-failed-before.dc.html": {
+   "x": 0,
+   "y": 3432,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, move: failed before any tab stopped",
+   "page": "rename"
+  },
+  "Rename-failed-after.dc.html": {
+   "x": 1360,
+   "y": 3432,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, move: failed after the tabs stopped",
+   "page": "rename"
+  },
+  "Rename-main.dc.html": {
+   "x": 0,
+   "y": 6200,
+   "w": 1280,
+   "h": 1024,
+   "title": "Main window with the name Rusterm (archived: never built as drawn, the app menu has no such items; the window is Main-inspector)",
+   "page": "archive"
+  },
+  "Rename-found-no-tabs.dc.html": {
+   "x": 1360,
+   "y": 4576,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, first start: Hangar data, no tabs running",
+   "page": "rename"
+  },
+  "Rename-cannot-reach.dc.html": {
+   "x": 0,
+   "y": 5720,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, first start: hangard does not answer",
+   "page": "rename"
+  },
+  "Rename-file-unreadable.dc.html": {
+   "x": 1360,
+   "y": 5720,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, first start: the Hangar file cannot be read",
+   "page": "rename"
+  },
+  "Rename-file-missing.dc.html": {
+   "x": 0,
+   "y": 6864,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, first start: the Hangar file is missing",
+   "page": "rename"
+  },
+  "Rename-confirm-changed.dc.html": {
+   "x": 1360,
+   "y": 6864,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, move: something changed before the stop",
+   "page": "rename"
+  },
+  "Rename-still-stopping.dc.html": {
+   "x": 0,
+   "y": 8008,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, move: Hangar is still stopping",
+   "page": "rename"
+  },
+  "Rename-hangar-opened.dc.html": {
+   "x": 1360,
+   "y": 8008,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, move: Hangar was opened during the move",
+   "page": "rename"
+  },
+  "Rename-failed-after-background.dc.html": {
+   "x": 0,
+   "y": 9152,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, move: failed, and a conversation runs in the background",
+   "page": "rename"
+  },
+  "Rename-done-not-resumed.dc.html": {
+   "x": 1360,
+   "y": 9152,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, move: done, with conversations that were not resumed",
+   "page": "rename"
+  },
+  "Rename-failed-after-profile.dc.html": {
+   "x": 0,
+   "y": 10296,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, move: failed, and a conversation of a profile runs in the background",
+   "page": "rename"
+  },
+  "Rename-own-file-appeared.dc.html": {
+   "x": 1360,
+   "y": 10296,
+   "w": 1280,
+   "h": 1024,
+   "title": "Rusterm, move: a file appeared during the move",
+   "page": "rename"
+  },
+  "Resume-background.dc.html": {
+   "x": 0,
+   "y": 11440,
+   "w": 1280,
+   "h": 1024,
+   "title": "Tab: the conversation still runs in the background",
+   "page": "rename"
+  },
+  "Resume-unknown.dc.html": {
+   "x": 1360,
+   "y": 11440,
+   "w": 1280,
+   "h": 1024,
+   "title": "Tab: not known whether the conversation still runs",
+   "page": "rename"
+  },
+  "Resume-background-narrow.dc.html": {
+   "x": 0,
+   "y": 12584,
+   "w": 900,
+   "h": 1024,
+   "title": "Narrow window: the conversation still runs in the background",
+   "page": "rename"
+  },
+  "Resume-unknown-narrow.dc.html": {
+   "x": 1360,
+   "y": 12584,
+   "w": 900,
+   "h": 1024,
+   "title": "Narrow window: not known whether the conversation still runs",
+   "page": "rename"
+  },
+  "Resume-states.dc.html": {
+   "x": 0,
+   "y": 13728,
+   "w": 1280,
+   "h": 1024,
+   "title": "Tab notice: the other states",
+   "page": "rename"
+  },
+  "Start-still-stopping.dc.html": {
+   "x": 0,
+   "y": 8008,
+   "w": 1280,
+   "h": 1024,
+   "title": "Start: the tabs of the last run are still ending",
+   "page": "lifecycle"
+  },
+  "Start-still-stopping-late.dc.html": {
+   "x": 1360,
+   "y": 8008,
+   "w": 1280,
+   "h": 1024,
+   "title": "Start: the tabs are still ending after the time limit",
+   "page": "lifecycle"
+  },
+  "Dialogs/App-settings-claude-skills.dc.html": {
+   "x": 0,
+   "y": 2352,
+   "w": 1280,
+   "h": 1024,
+   "page": "dialogs",
+   "title": "App settings dialog"
+  },
+  "Next-context-inspector.dc.html": {
+   "x": 0,
+   "y": 3496,
+   "w": 1520,
+   "h": 880,
+   "title": "Inspector: context usage (archived: never built, replaced by Next-context-inspector-model in #215)",
+   "page": "archive"
+  },
+  "Next-context-tab-list.dc.html": {
+   "x": 1600,
+   "y": 8424,
+   "w": 1000,
+   "h": 640,
+   "title": "Tab list: context mark",
+   "page": "main"
+  },
+  "Next-context-switch-off.dc.html": {
+   "x": 1360,
+   "y": 6200,
+   "w": 1240,
+   "h": 840,
+   "title": "Context usage with the switch Off (archived: never built as drawn, the card \"No percentage\" of Next-context-inspector-model shows this case)",
+   "page": "archive"
+  },
+  "Next-context-inspector-model.dc.html": {
+   "x": 0,
+   "y": 8424,
+   "w": 1520,
+   "h": 940,
+   "title": "Inspector: model, effort and cost",
+   "page": "main"
+  },
+  "Next-profile-shortcuts.dc.html": {
+   "x": 0,
+   "y": 0,
+   "w": 1280,
+   "h": 1056,
+   "title": "Profile switcher with shortcuts",
+   "page": "profiles"
+  },
+  "Next-ime-composition.dc.html": {
+   "x": 0,
+   "y": 12602,
+   "w": 1200,
+   "h": 800,
+   "page": "shell",
+   "title": "Text being composed: start, middle, covered text, end of line, after Enter"
+  },
+  "Next-resume-tab-list.dc.html": {
+   "x": 0,
+   "y": 11632,
+   "w": 1000,
+   "h": 660,
+   "page": "shell",
+   "title": "Not started: tab strip, tab list, sidebar"
+  },
+  "Next-resume-first-look.dc.html": {
+   "x": 1080,
+   "y": 11632,
+   "w": 1000,
+   "h": 780,
+   "page": "shell",
+   "title": "Not started: the first look, context row and terminal"
+  },
+  "Next-resume-at-once-cli.dc.html": {
+   "x": 2160,
+   "y": 11632,
+   "w": 1000,
+   "h": 850,
+   "page": "shell",
+   "title": "Not started: tabs that start at once, and the CLI"
+  },
+  "Next-quiet-tabs-a.dc.html": {
+   "x": 0,
+   "y": 0,
+   "w": 1440,
+   "h": 900,
+   "page": "quiet-tabs",
+   "title": "Variant A: strip and list, 50 tabs (approved 2026-12-24)"
+  },
+  "Next-quiet-tabs-a-states.dc.html": {
+   "x": 1520,
+   "y": 0,
+   "w": 1440,
+   "h": 960,
+   "page": "quiet-tabs",
+   "title": "Variant A: a tab comes out, fold open, 5 tabs (approved 2026-12-24)"
+  },
+  "Next-quiet-tabs-b.dc.html": {
+   "x": 0,
+   "y": 7344,
+   "w": 1440,
+   "h": 900,
+   "page": "archive",
+   "title": "Fold quiet tabs, variant B: only the list, 50 tabs (archived: never built, variant A was chosen, #279)"
+  },
+  "Next-start-without-answer.dc.html": {
+   "x": 0,
+   "y": 9152,
+   "w": 1280,
+   "h": 1024,
+   "page": "lifecycle",
+   "title": "Start: no answer from rustermd yet"
+  },
+  "Next-two-tabs.dc.html": {
+   "x": 0,
+   "y": 9508,
+   "w": 1280,
+   "h": 1024,
+   "page": "main",
+   "title": "Tab: the conversation is also open in another tab"
+  },
+  "Next-two-tabs-states.dc.html": {
+   "x": 1360,
+   "y": 9508,
+   "w": 1280,
+   "h": 1024,
+   "page": "main",
+   "title": "The other states of the notice"
+  },
+  "Next-two-tabs-narrow.dc.html": {
+   "x": 2720,
+   "y": 9508,
+   "w": 900,
+   "h": 1024,
+   "page": "main",
+   "title": "Narrow window: also open in another tab"
+  },
+  "Next-agy-first-look.dc.html": {
+   "x": 0,
+   "y": 13522,
+   "w": 1000,
+   "h": 780,
+   "page": "shell",
+   "title": "agy tab: the first look"
+  },
+  "Next-agy-notices.dc.html": {
+   "x": 1360,
+   "y": 13522,
+   "w": 1280,
+   "h": 1024,
+   "page": "shell",
+   "title": "agy tab: the notices"
+  },
+  "Next-agy-stop-all.dc.html": {
+   "x": 1360,
+   "y": 9152,
+   "w": 1280,
+   "h": 1024,
+   "page": "lifecycle",
+   "title": "Stop all: agy tabs too"
+  },
+  "Next-agy-inspector.dc.html": {
+   "x": 0,
+   "y": 0,
+   "w": 1160,
+   "h": 640,
+   "page": "agy",
+   "title": "Inspector of an agy tab (approved 2026-12-27)"
+  },
+  "Next-usage-limits.dc.html": {
+   "x": 0,
+   "y": 0,
+   "w": 1880,
+   "h": 900,
+   "page": "usage",
+   "title": "Inspector: plan limits (approved 2026-12-27)"
+  },
+  "Next-question-window.dc.html": {
+   "x": 0,
+   "y": 1200,
+   "w": 1440,
+   "h": 1000,
+   "title": "A question below the terminal",
+   "page": "telemetry"
+  },
+  "Next-question-states.dc.html": {
+   "x": 1520,
+   "y": 1200,
+   "w": 1440,
+   "h": 1220,
+   "title": "The states of a question",
+   "page": "telemetry"
+  },
+  "Next-question-judge.dc.html": {
+   "x": 3040,
+   "y": 1200,
+   "w": 1440,
+   "h": 1000,
+   "title": "The judge before a question, and its settings (#468)",
+   "page": "telemetry"
+  },
+  "Next-question-several.dc.html": {
+   "x": 4560,
+   "y": 1200,
+   "w": 1440,
+   "h": 1130,
+   "title": "Several questions, and several choices",
+   "page": "telemetry"
+  },
+  "Next-pane-name.dc.html": {
+   "x": 0,
+   "y": 0,
+   "w": 1440,
+   "h": 760,
+   "page": "pane-name",
+   "title": "The name of a tab, changed in the window"
+  }
+ },
+ "createdOnFiles": {
+  "at": "2026-12-18T12:00:00Z",
+  "v": 1
+ },
+ "designSystems": [],
+ "launch": {
+  "view": "canvas"
+ },
+ "notes": {
+  "ported": {
+   "fill": "blue",
+   "page": "main",
+   "size": 24,
+   "text": "Rusterm Design keeps versions (docs/design-versions.md, #189).\n\nCurrent: what main shows. A pull request that builds a screen moves it here.\nNext: not built yet. \"(waiting for approval)\" in the title until the user approves it.\nArchive: replaced or never built, with the reason.\n\nPorted from Stitch on 2026-12-18. Stitch is a reference only.",
+   "w": 560,
+   "x": 131,
+   "y": -520
+  },
+  "first-picture-rules": {
+   "fill": "blue",
+   "page": "lifecycle",
+   "size": 24,
+   "x": 1360,
+   "y": 9152,
+   "w": 640,
+   "text": "Start without an answer (#352)\n\n0 to 0.3 s: only the empty window, in the same color. A normal start never shows this page.\nFrom 0.3 s: this page, until rustermd has answered. Then the tabs open without a click.\nNo answer within the limit: \"Rusterm cannot reach rustermd\", as today.\n\nClose window and Quit work at once.\nCmd+, opens the App settings once, when the tabs are there.\nOther shortcuts and typed text are not kept: nobody can see which tab would get them.\n\nDark only: the app has no light theme."
+  },
+  "two-tabs-rules": {
+   "fill": "blue",
+   "page": "two-tabs",
+   "size": 24,
+   "x": 1360,
+   "y": 1144,
+   "w": 720,
+   "text": "One conversation in two tabs (#291)\n\nEach tab that has the conversation shows the notice, also after a restart of the window.\nIt stands above the terminal and covers nothing. It takes no key and does not move the keyboard.\n\n\"Go to that tab\" shows the other tab, also in another workspace or profile.\nRusterm closes and stops nothing, and no tab forgets its conversation.\n\nIt goes by itself when only one tab still has the conversation.\nThe X hides it in this tab until one of the tabs changes its conversation."
+  }
+ },
+ "order": [
+  "Main.dc.html",
+  "Many-tabs.dc.html",
+  "Main-inspector.dc.html",
+  "Main-updated.dc.html",
+  "Main-agents-failed.dc.html",
+  "Auto-ask-main.dc.html",
+  "Dialogs/New-workspace.dc.html",
+  "Dialogs/Go-to-tab.dc.html",
+  "Dialogs/Quit-daemon-detach.dc.html",
+  "Dialogs/Quit-hangar.dc.html",
+  "Dialogs/App-settings.dc.html",
+  "Dialogs/Workspace-settings.dc.html",
+  "Dialogs/Tab-settings.dc.html",
+  "Shell/Shell-fallback.dc.html",
+  "Shell/Shell-failed.dc.html",
+  "Shell/Shell-exited.dc.html",
+  "Shell/Failed-agent.dc.html",
+  "Telemetry/Rush-telemetry.dc.html",
+  "Telemetry/OSC-7501.dc.html",
+  "Telemetry/Worktree-live-diff.dc.html",
+  "Telemetry/Worktree-code-review.dc.html",
+  "Telemetry/Auto-nudge-controls.dc.html",
+  "Explorations/Terminal-palette.dc.html",
+  "Explorations/Tab-bar-comparison.dc.html",
+  "Explorations/MD3-adoption.dc.html",
+  "Shell/Start-claude.dc.html",
+  "Shell/Start-claude-numbered.dc.html",
+  "Main-processes.dc.html",
+  "Main-pr-line.dc.html",
+  "Main-narrow.dc.html",
+  "Main-status-line.dc.html",
+  "Profiles-switcher.dc.html",
+  "Profiles-empty.dc.html",
+  "Profiles-settings.dc.html",
+  "Profiles-settings-states.dc.html",
+  "Profiles-login.dc.html",
+  "Profiles-login-success.dc.html",
+  "Profiles-login-failure.dc.html",
+  "Profiles-copy-workspaces.dc.html",
+  "Tabs-sign-in-source.dc.html",
+  "Workspace-worktree-location.dc.html",
+  "Daemon-update-required.dc.html",
+  "Daemon-update-required-confirm.dc.html",
+  "Terminal-links.dc.html",
+  "Daemon-cannot-reach.dc.html",
+  "Daemon-cannot-reach-other-user.dc.html",
+  "Run-buttons.dc.html",
+  "Restart-menu.dc.html",
+  "Restart-quit-dialog.dc.html",
+  "Restart-notice.dc.html",
+  "Restart-notice-stop-all.dc.html",
+  "Restart-would-end.dc.html",
+  "Restart-stop-all-confirm-missing-ids.dc.html",
+  "Restart-stop-all-checking.dc.html",
+  "Restart-stop-all-check-failed.dc.html",
+  "Restart-quit-stop-checking.dc.html",
+  "Restart-quit-stop-check-failed.dc.html",
+  "Rename-found.dc.html",
+  "Rename-found-hangar-open.dc.html",
+  "Rename-checking.dc.html",
+  "Rename-confirm.dc.html",
+  "Rename-progress.dc.html",
+  "Rename-done.dc.html",
+  "Rename-failed-before.dc.html",
+  "Rename-failed-after.dc.html",
+  "Rename-main.dc.html",
+  "Rename-found-no-tabs.dc.html",
+  "Rename-cannot-reach.dc.html",
+  "Rename-file-unreadable.dc.html",
+  "Rename-file-missing.dc.html",
+  "Rename-confirm-changed.dc.html",
+  "Rename-still-stopping.dc.html",
+  "Rename-hangar-opened.dc.html",
+  "Rename-failed-after-background.dc.html",
+  "Rename-done-not-resumed.dc.html",
+  "Rename-failed-after-profile.dc.html",
+  "Rename-own-file-appeared.dc.html",
+  "Resume-background.dc.html",
+  "Resume-unknown.dc.html",
+  "Resume-background-narrow.dc.html",
+  "Resume-unknown-narrow.dc.html",
+  "Resume-states.dc.html",
+  "Start-still-stopping.dc.html",
+  "Start-still-stopping-late.dc.html",
+  "Dialogs/App-settings-claude-skills.dc.html",
+  "Next-context-inspector.dc.html",
+  "Next-context-tab-list.dc.html",
+  "Next-context-switch-off.dc.html",
+  "Next-context-inspector-model.dc.html",
+  "Next-profile-shortcuts.dc.html",
+  "Next-ime-composition.dc.html",
+  "Next-resume-tab-list.dc.html",
+  "Next-resume-first-look.dc.html",
+  "Next-resume-at-once-cli.dc.html",
+  "Next-quiet-tabs-a.dc.html",
+  "Next-quiet-tabs-a-states.dc.html",
+  "Next-quiet-tabs-b.dc.html",
+  "Next-start-without-answer.dc.html",
+  "Next-two-tabs.dc.html",
+  "Next-two-tabs-states.dc.html",
+  "Next-two-tabs-narrow.dc.html",
+  "Next-agy-first-look.dc.html",
+  "Next-agy-notices.dc.html",
+  "Next-agy-stop-all.dc.html",
+  "Next-agy-inspector.dc.html",
+  "Next-usage-limits.dc.html",
+  "Next-question-window.dc.html",
+  "Next-question-states.dc.html",
+  "Next-question-judge.dc.html",
+  "Next-question-several.dc.html",
+  "Next-pane-name.dc.html"
+ ],
+ "pages": [
+  {
+   "id": "main",
+   "name": "Current: Main window"
+  },
+  {
+   "id": "dialogs",
+   "name": "Current: Dialogs"
+  },
+  {
+   "id": "shell",
+   "name": "Current: Shell states"
+  },
+  {
+   "id": "telemetry",
+   "name": "Current: Telemetry and agents"
+  },
+  {
+   "id": "profiles",
+   "name": "Current: Profiles"
+  },
+  {
+   "id": "lifecycle",
+   "name": "Current: App lifecycle"
+  },
+  {
+   "id": "rename",
+   "name": "Current: Move from Hangar"
+  },
+  {
+   "id": "links",
+   "name": "Next: Terminal links (#116, #117)"
+  },
+  {
+   "id": "explore",
+   "name": "Explorations"
+  },
+  {
+   "id": "archive",
+   "name": "Archive"
+  },
+  {
+   "id": "ime",
+   "name": "Next 0.8.1: Text being composed (#225)"
+  },
+  {
+   "id": "quiet-tabs",
+   "name": "Next: Fold quiet tabs (#279)"
+  },
+  {
+   "id": "first-picture",
+   "name": "Next: The first picture without an answer (#352)"
+  },
+  {
+   "id": "agy",
+   "name": "Next: agy tabs, Inspector (#415)"
+  },
+  {
+   "id": "usage",
+   "name": "Next: Plan limits in the Inspector (#451, #452)"
+  },
+  {
+   "id": "questions",
+   "name": "Next: Questions of agents (#466)"
+  },
+  {
+   "id": "pane-name",
+   "name": "Next: The name of a tab (#471)"
+  }
+ ],
+ "title": "Rusterm Design",
+ "v": 3
+}
