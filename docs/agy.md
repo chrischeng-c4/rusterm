@@ -195,6 +195,11 @@ there. It does so only when:
   nothing. When a process holds it, or that cannot be told, the tab says so.
 - No other tab has the conversation, or was just given it.
 
+While such a tab starts, its first look says "Its saved agy conversation is
+resumed." below "Starting this tab…", and it takes no keys. When both Claude Code
+and `agy` were in the tab, neither line is shown until it is known which of the
+two is resumed.
+
 The notices are those of the [approved design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-agy-notices).
 "Resume" of the notice that could not check types the command all the same: the
 user has read that it could not be told. When both Claude Code and `agy` were in
