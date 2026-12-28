@@ -56,7 +56,7 @@ fn a_saved_agy_conversation_is_counted() {
     let tabs = vec![
         tab(Some("x"), None),
         agy("api", 1, Some(A)),
-        agy("docs", 2, None),
+        agy("notes", 2, None),
         tab(None, None),
     ];
     assert_eq!(counts(tabs), (2, 2, 1));
