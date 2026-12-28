@@ -140,6 +140,7 @@ impl App {
         fs::create_dir_all(&out).unwrap();
         script(&bin.join("claude"), STAYS);
         script(&bin.join("agy"), STAYS);
+        script(&bin.join("codex"), STAYS);
         let home = dir.join("home");
         fs::create_dir_all(&home).unwrap();
         let thread = thread::spawn(move || {
@@ -848,7 +849,7 @@ fn what_is_wrong_in_the_request_is_said_before_anything_is_asked() {
         let error = world.run(&wanted).expect_err(part);
         assert!(error.contains(part), "{part} is not in {error}");
     };
-    refuse(&|r| r.agent = Some("codex".into()), "claude");
+    refuse(&|r| r.agent = Some("other".into()), "codex");
     refuse(&|r| r.name = "a/b".into(), "name");
     refuse(&|r| r.name = "-a".into(), "name");
     refuse(&|r| r.name = "a b".into(), "branch");
@@ -1414,13 +1415,13 @@ fn the_tool_and_the_command_take_agy() {
         serde_json::from_value(json!({"name": "fix", "agent": "agy"})).unwrap();
     let taken = new_work::request_from_tool(&args).unwrap();
     assert_eq!(taken.agent.as_deref(), Some("agy"));
-    assert_eq!(&new_work::AGENTS[..], ["claude", "agy"]);
+    assert_eq!(&new_work::AGENTS[..], ["claude", "agy", "codex"]);
     let mut out = Vec::new();
     let mut err = Vec::new();
     let line = words(&["rusterm", "help", "wt"]);
     rusterm::cli::run_with_io(&line, Path::new("/nonexistent"), None, &mut out, &mut err);
     let usage = String::from_utf8(out).unwrap();
-    assert!(usage.contains("[--agent claude|agy]"), "{usage}");
+    assert!(usage.contains("[--agent claude|agy|codex]"), "{usage}");
 }
 
 /// A `rusterm mcp` that runs since before #413 writes only the arguments, and
@@ -1544,4 +1545,283 @@ fn a_tab_with_its_own_sign_in_still_starts_agy() {
     world.args();
     let program = fs::read_to_string(world.dir.join("out/program")).unwrap();
     assert!(program.ends_with("/agy"), "{program}");
+}
+
+/// A request for a `codex` (#440).
+fn codex(name: &str) -> Request {
+    Request {
+        agent: Some("codex".into()),
+        ..request(name)
+    }
+}
+
+fn codex_app(world: &World, states: Vec<&'static str>) {
+    world.app.set(|s| {
+        s.program = "codex".into();
+        s.states = states;
+    });
+}
+
+#[test]
+fn codex_gets_no_daemon_model_and_task_after_double_dash() {
+    let world = World::new();
+    let marker = world.dir.join("ran");
+    let task = format!(
+        "-p it's \"two\" $HOME `touch {m}` $(touch {m}); touch {m}\nsecond line\t\\ 漢字 ",
+        m = marker.display()
+    );
+    let mut asked = codex("fix");
+    asked.model = Some("gpt-5".into());
+    asked.prompt = Some(task.clone());
+    asked.background = true;
+    let made = world.run(&asked).expect("started");
+    assert_eq!(
+        world.args(),
+        [
+            "--no-daemon".to_owned(),
+            "--model=gpt-5".to_owned(),
+            "--".to_owned(),
+            task,
+        ]
+    );
+    assert!(!marker.exists());
+    let program = fs::read_to_string(world.dir.join("out/program")).unwrap();
+    assert!(program.ends_with("/codex"), "{program}");
+    assert_eq!(made.agent, "codex");
+    let line = world.app.opened().unwrap()["cmd"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!line.contains("second line") && line.len() < 512, "{line}");
+}
+
+#[test]
+fn codex_long_prompt_from_file_arrives_once() {
+    let world = World::new();
+    let task = "word $x 'y'\n".repeat(16_000);
+    assert!(task.len() > 180_000);
+    let file = world.dir.join("task.md");
+    fs::write(&file, &task).unwrap();
+    let mut asked = codex("fix");
+    asked.prompt_file = Some(file);
+    world.run(&asked).expect("started");
+    assert_eq!(
+        world.args(),
+        ["--no-daemon".to_owned(), "--".to_owned(), task]
+    );
+}
+
+#[test]
+fn codex_single_word_and_subcommand_prompts_stay_prompts() {
+    for prompt in ["resume", "fork", "-p"] {
+        let world = World::new();
+        let mut asked = codex("fix");
+        asked.prompt = Some(prompt.into());
+        world.run(&asked).expect("started");
+        assert_eq!(
+            world.args(),
+            ["--no-daemon".to_owned(), "--".to_owned(), prompt.to_owned()],
+            "{prompt}"
+        );
+    }
+}
+
+#[test]
+fn codex_without_task_gets_only_no_daemon_and_no_claude_or_agy_args() {
+    let world = World::new();
+    let launcher = world.dir.join("launcher");
+    script(&launcher, STAYS);
+    world.app.set(|s| {
+        s.tab_env = vec![
+            ("RUSTERM_AUTH_SOURCE".into(), "oauth".into()),
+            ("RUSTERM_CLAUDE".into(), launcher.display().to_string()),
+            ("RUSTERM_CLAUDE_SETTINGS".into(), "{}".into()),
+            ("RUSTERM_START_HOOK".into(), "7".into()),
+            (
+                "RUSTERM_AGENT_ARGS".into(),
+                r#"{"agy":{"args":["--add-dir","/a b"]}}"#.into(),
+            ),
+        ];
+    });
+    world.run(&codex("fix")).expect("started");
+    assert_eq!(world.args(), ["--no-daemon"]);
+    let program = fs::read_to_string(world.dir.join("out/program")).unwrap();
+    assert!(program.ends_with("/codex"), "{program}");
+
+    let off = World::new();
+    off.app
+        .set(|s| s.tab_env = vec![("RUSTERM_AGENT_CONTEXT".into(), "0".into())]);
+    off.run(&codex("fix")).expect("started");
+    assert_eq!(off.args(), ["--no-daemon"]);
+}
+
+#[test]
+fn codex_refuses_effort_before_making_anything() {
+    let world = World::new();
+    let mut asked = codex("fix");
+    asked.effort = Some("medium".into());
+    let error = world.run(&asked).expect_err("codex has no --effort");
+    assert!(error.contains("codex") && error.contains("effort"), "{error}");
+    assert!(world.app.methods().is_empty(), "{:?}", world.app.methods());
+    world.nothing_made();
+}
+
+#[test]
+fn a_codex_tab_is_named_as_a_claude_tab_is() {
+    let world = World::new();
+    let made = world.run(&codex("fix")).expect("started");
+    assert_eq!(made.session_name, "ws:fix");
+    assert_eq!(world.app.opened().unwrap()["session_name"], "ws:fix");
+    assert_eq!(made.json()["session_name"], "ws:fix");
+    assert_eq!(world.args(), ["--no-daemon"]);
+
+    let other = World::new();
+    let mut named = codex("fix");
+    named.session_name = Some("-x".into());
+    assert_eq!(other.run(&named).expect("started").session_name, "-x");
+    assert_eq!(other.app.opened().unwrap()["session_name"], "-x");
+
+    let older = World::new();
+    older.app.set(|s| s.older = true);
+    assert_eq!(older.run(&codex("fix")).expect("started").session_name, "");
+}
+
+#[test]
+fn a_codex_that_waits_at_a_trust_prompt_is_said_to_wait_without_answering() {
+    let world = World::new();
+    codex_app(&world, vec!["idle", "waiting"]);
+    let mut env = world.env();
+    env.settle = Duration::from_millis(600);
+    let made = new_work::run(&codex("fix"), &env).expect("started");
+    assert!(made.waits);
+    assert!(made.text().contains("waits for you"), "{}", made.text());
+    assert_eq!(made.json()["waits_for_user"], true);
+    let methods = world.app.methods();
+    assert!(
+        !methods.iter().any(|m| m == "tab.send" || m == "msg.send"),
+        "Rusterm never answers a trust prompt: {methods:?}"
+    );
+}
+
+#[test]
+fn a_codex_that_works_or_is_done_ends_the_wait_at_once() {
+    for end in ["running", "done"] {
+        let world = World::new();
+        codex_app(&world, vec!["waiting", end]);
+        let mut env = world.env();
+        env.settle = Duration::from_secs(60);
+        let began = Instant::now();
+        let made = new_work::run(&codex("fix"), &env).expect("started");
+        assert!(began.elapsed() < Duration::from_secs(15), "{end}");
+        assert_eq!(made.json().get("waits_for_user"), None, "{end}");
+    }
+}
+
+#[test]
+fn a_codex_that_reports_a_failure_is_said_to_have_failed() {
+    let world = World::new();
+    codex_app(&world, vec!["failed"]);
+    let mut env = world.env();
+    env.settle = Duration::from_secs(60);
+    let began = Instant::now();
+    let error = new_work::run(&codex("fix"), &env).expect_err("failed");
+    assert!(began.elapsed() < Duration::from_secs(15));
+    assert!(error.contains("codex reported a failure"), "{error}");
+    let still = "It may still run in the tab; read the tab before you start the work again.";
+    assert!(error.contains(still), "{error}");
+    assert!(
+        error.contains("#7") && error.contains("branch fix"),
+        "{error}"
+    );
+    assert!(world.dir.join("repo/main-wt/fix").is_dir());
+}
+
+#[test]
+fn a_codex_that_is_not_installed_or_exits_at_once_is_an_error() {
+    let world = World::new();
+    fs::remove_file(world.dir.join("bin/codex")).unwrap();
+    let error = new_work::run(&codex("fix"), &world.env()).unwrap_err();
+    assert!(error.contains("codex is not installed"), "{error}");
+    assert!(error.contains("#7") && error.contains("branch fix"), "{error}");
+
+    let exits = World::new();
+    script(&exits.dir.join("bin/codex"), "exit 2");
+    let mut env = exits.env();
+    env.settle = Duration::from_secs(3);
+    let error = new_work::run(&codex("fix"), &env).unwrap_err();
+    assert!(error.contains("codex ended"), "{error}");
+    assert!(error.contains("#7") && error.contains("branch fix"), "{error}");
+}
+
+#[test]
+fn the_tool_cli_help_and_skill_take_codex() {
+    let args: Map<String, Value> = serde_json::from_value(json!({
+        "name": "fix",
+        "agent": "codex",
+        "model": "gpt-5",
+        "prompt": "do it"
+    }))
+    .unwrap();
+    let taken = new_work::request_from_tool(&args).unwrap();
+    assert_eq!(taken.agent.as_deref(), Some("codex"));
+    assert_eq!(taken.model.as_deref(), Some("gpt-5"));
+    assert_eq!(taken.prompt.as_deref(), Some("do it"));
+
+    let tools = rusterm::mcp::tool_definitions();
+    let tool = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == new_work::TOOL)
+        .expect("the tool is listed");
+    assert_eq!(
+        tool["inputSchema"]["properties"]["agent"]["enum"],
+        json!(["claude", "agy", "codex"])
+    );
+    let desc = tool["description"].as_str().unwrap().to_lowercase();
+    assert!(desc.contains("codex"), "{desc}");
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let line = words(&["rusterm", "help", "agent"]);
+    rusterm::cli::run_with_io(&line, Path::new("/nonexistent"), None, &mut out, &mut err);
+    let guide = String::from_utf8(out).unwrap();
+    assert!(guide.contains("--agent claude|agy|codex"), "{guide}");
+
+    let skill = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin/skills/new-wt/SKILL.md"),
+    )
+    .expect("the skill");
+    assert!(skill.contains("codex"), "{skill}");
+}
+
+#[test]
+fn wt_exec_starts_codex_once_and_never_falls_back_to_claude_after_cleanup() {
+    let world = World::new();
+    let launch = world.dir.join("launch");
+    fs::create_dir_all(&launch).unwrap();
+    fs::write(launch.join("agent"), "codex").unwrap();
+    fs::write(launch.join("launch.json"), r#"["--no-daemon","--","resume"]"#).unwrap();
+    let bin = world.dir.join("bin");
+    let status = program(&world, &["wt", "exec", launch.to_str().unwrap()])
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("OUT", world.dir.join("out"))
+        .status()
+        .expect("runs");
+    assert!(status.success(), "{status}");
+    assert_eq!(world.args(), ["--no-daemon", "--", "resume"]);
+    let program_ran = fs::read_to_string(world.dir.join("out/program")).unwrap();
+    assert!(program_ran.ends_with("/codex"), "{program_ran}");
+
+    // Second exec after launch.json is consumed starts nothing, even if agent is gone.
+    fs::remove_file(world.dir.join("out/args")).unwrap();
+    fs::remove_file(world.dir.join("out/program")).unwrap();
+    let _ = fs::remove_file(launch.join("agent"));
+    let second = program(&world, &["wt", "exec", launch.to_str().unwrap()])
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("OUT", world.dir.join("out"))
+        .status()
+        .expect("runs");
+    assert_eq!(second.code(), Some(1));
+    assert!(!world.dir.join("out/program").exists());
 }
