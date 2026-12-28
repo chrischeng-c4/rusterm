@@ -17,7 +17,7 @@ tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
 {"at":"2026-12-24T16:21:10.950+08:00","stage":"tab to picture","ms":180,"load":70.9,"tab":7,"reader":165,"window":15}
 ```
 
-`at` is when the late thing ended, `ms` how long it took, and the other times are parts of `ms`. `load` is the load of the last minute when the line was written. `tab` is the number that `rusterm tab list` shows. `lost` is there when lines before this one were dropped, and says how many.
+`at` is when the late thing ended, `ms` how long it took, and the other times are parts of `ms`. `load` is the load of the last minute when the line was written. `tab` is the number that `rusterm tab list` shows. `lost` is there when lines before this one were dropped, or keys that were to be looked at, and says how many.
 
 **`turn`**: the window's thread was busy, from the moment when macOS woke it until it waited again. Nothing else happens in the window meanwhile. `cpu` is how long the thread really ran in that time. Near `ms`, it had much to do, and `parts` says what. Far below `ms`, it did not run: it waited for a lock, a file or another program, or macOS gave the processor to others. Then a part with much time is only where the thread stood, not what is slow. `parts` has up to four names with the most time, each without the parts inside it, and in the same time as `ms`:
 
@@ -36,7 +36,42 @@ tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
 
 **`key to rustermd`**: from a key to the answer of `rustermd` that its bytes are written. `before` is the time from the key press, as macOS stamped it, until the terminal got the key. More than 10 s is not believed and counts as 0: AppKit can still hand out an old event. `queue` is the wait for what was typed before, `rustermd` the time until the thread of the queue heard the answer.
 
-**`key to picture`**: from a key to the first build of the view with another screen, asked for after everything before the key was done. `program` is the time until the program printed something, `reader` until the new screen was read from `rustermd`, `window` until the view was built with it. When the picture was there before the answer was heard, the picture counts, and `rustermd` ends when the program printed. A key that `rustermd` took late has both lines, unless the program printed something else meanwhile. A large `program` means that the program in the tab was slow, not Rusterm.
+**`key to picture`**: from a key to the first build of the view with another screen, asked for after everything before the key was done. `program` is the time until the program printed something, `reader` until the new screen was read from `rustermd`, `window` until the view was built with it. When the picture was there before the answer was heard, the picture counts, and `rustermd` ends when the program printed. A key that `rustermd` took late has both lines, unless the program printed something else meanwhile. A large `program` means that the time passed in the program in the tab and not in Rusterm; [what the program did](#what-the-program-did-was) says more.
+
+### What the program did: `was`
+
+`program` alone does not say whether the program worked, waited or had not even read the key (#478). So when nothing has come of a key 100 ms after the terminal got it, and `rustermd` has written it, the thread that writes the record looks at the program once, and once more when the line is written:
+
+```json
+{"at":"…","stage":"key to picture","ms":1019,"load":9.1,"tab":0,"echo":false,"was":"idle","looked":906,"ran":2,"waited":0,"before":0,"queue":0,"rustermd":0,"program":1016,"reader":1,"window":1}
+```
+
+| `was` | What it says |
+| --- | --- |
+| `not read` | Input still waited in the terminal at the first look: the program had not read it. |
+| `ran` | It used the processor. |
+| `waited` | It was in the line for a processor longer than it was on one: the Mac was busy, or macOS held it back. |
+| `idle` | It ran and waited for less than a quarter of the time: it waited for something else, such as the network, the disk, a timer or a program that is not in its job, or the key made it print nothing until later. |
+
+`looked` is the time between the two looks, `ran` the processor time of the job in it and `waited` the time that the job was ready to run and did not. These three are not parts of `ms`. The job is the program of the tab and the process group in the front of its terminal, so several programs and threads count together and `ran` can be more than `looked`.
+
+`echo` is `false` for a key press that is not a text, such as Enter, Esc or an arrow. A program need not print anything for it, so its `program` time can be long for no fault of anybody.
+
+What can be done: with `waited`, fewer builds at the same time, or `nice` for the builds. With `not read`, `ran` or `idle`, the time was not spent in Rusterm; a report to the maker of the program can give these numbers. They are a hint and no proof, because of the limits below: a program that starts many short ones, such as a build, shows as `idle`, and typing that goes on shows as `not read`.
+
+A line has no `was` when the program printed within 100 ms, when `rustermd` had not written the key by then, when the line was due less than 50 ms after the first look (a key that is hardly late), or when macOS does not say: the job has a program of another user, as with `sudo`, has more than 256 processes, or has one at the second look that was there before the first and not in the job then, as a job that `fg` brought to the front.
+
+The limits:
+
+- The first 100 ms are not looked at.
+- The second look is when the line is written, so it includes the `reader` and `window` time of the line. When those are large, `was` speaks of a time in which the program had printed.
+- What a program used that began and ended between the two looks, or ended before the second, is not known. A compiler that is started for each file is such a program.
+- `waited` of a program that macOS holds back is tested only on a Mac with two kinds of processors.
+- `not read` also counts input that was typed after the key. A program that had read the key and was too busy to read the next one shows the same. In the mode in which a terminal hands over whole lines, a line without Enter does not count as waiting.
+
+### Scheduling of a program in a tab
+
+`rustermd` sets nothing on the scheduling of the programs that it starts. A program in a tab has the values that a shell gets anywhere: nice 0, priority 31, no task role and no clamp (measured 2026-12-28 in a tab, macOS 27, M1 Max; not side by side with a program in Terminal.app). A build that is not started with `nice` has the same priority, and `nice -n 10` gives priority 21. macOS lowers the priority of threads that use much processor time, so that those that wait for input run soon ([Kernel Programming Guide](https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/KernelProgramming/scheduler/scheduler.html)). The window has priority 47 as the app in front, which is not passed on to its programs.
 
 **`tab to picture`**: from the change to a tab until the view was built with its current screen. A tab that resumes a conversation which was written less than 60 s before waits about 2 s first, on purpose (`WATCH` in `src/resume_guard.rs`), and that shows here as 2.2 to 2.6 s, nearly all under `window`: it is no stall.
 
@@ -80,21 +115,22 @@ A turn in `none` had no event and nothing from another thread. That is what Surf
 
 ## What is never in it
 
-Only numbers and names from a fixed list in the code. No text or title of a tab, no key, no path, no conversation id, no name of a workspace. The type of a line has no place for a text that is made at run time.
+Only numbers, `false` and names from a fixed list in the code. No text or title of a tab, no key, no path, no conversation id, no name of a workspace. The type of a line has no place for a text that is made at run time.
 
 ## How it works
 
-`src/slow_record.rs` has all of it, apart from the sums of the count in `src/turn_count.rs`. The limit is 100 ms for each stage.
+`src/slow_record.rs` has all of it, apart from the sums of the count in `src/turn_count.rs` and the looks at a program in `src/key_look.rs`. The limit is 100 ms for each stage.
 
 - **A turn** is measured by an observer of the run loop (`CFRunLoopObserver`), so it also covers what Surface and macOS do, without a hook in them. It starts after the wait and ends before the next one, behind the observer of winit, which draws there. winit registers its own observer when the event loop is made, before the window, and equal ones run in the order in which they were registered. The end of one run of the loop is not the end of a turn: AppKit handles an event after it. A dialog of macOS runs a loop inside the turn. Each of its turns counts for itself, and what began before it counts only from there.
 - **Parts** are guards on the stack (`part("view")`). On a thread without a turn they do nothing. The lock of the readers is tried first, so a free one costs nothing more.
 - **Keys and tabs** have one small record in the mirror of each tab. The window, the queue and the reader each write their time into it. A key is found again by counting: the queue carries out its changes in order, so the key is done when as many changes are done as were put in up to it.
+- **A late key** costs the looks only when it is late. Each measured key is told to the writing thread with one message; 100 ms later that thread sees whether something came, and only if not it asks macOS: the process group of the terminal, the unread input (`FIONREAD` on the tty, opened a second time) and `proc_pid_rusage` of each program of the job. Nothing of it goes through `rustermd`, so an older one serves as well, and nothing of it is done on the window's thread or with a lock of the tab held.
 - **Writing** is on a thread of its own behind a queue of 64 lines. When it is full, lines are dropped and counted. So a disk that does not answer costs lines and never time of the window.
 - **Hidden** is read at the end of each turn (`NSApplication.occlusionState`). A change of it wakes the loop, so the value is current.
 - **Locked** is asked by the thread that writes (`CGSessionCopyCurrentDictionary`, `CGDisplayIsAsleep`), because the answer can take some milliseconds. It asks for each line. It also asks once a second while the window's thread has turns, so that a moment that began behind a locked screen and ended after it is known. A line that began up to 2 s after the last moment in which the screen was found locked is dropped. Without turns nothing is asked and the thread sleeps.
 
 ## Tests
 
-`tests/slow_record.rs` holds up each stage with a stand-in and looks for its line: `rustermd` that answers late to a key or for a screen, a program that prints late, a window that is not served, a command that takes long. It also checks that a key without an echo gives no line, and that no text gets in. The unit tests in `src/slow_record.rs` cover the run loop, the parts, a turn in time, the hidden window, the locked screen, answers and screens that come in another order, the size of the files, and a disk that does not answer (a named pipe that nobody reads). `the_cost_of_a_frame` is ignored by default. It compares a window with the record and one without: in a debug build at a load of 30 to 40, both took 1.1 to 1.4 ms for a frame (median of 2000, four rounds each), and neither was faster in all of them.
+`src/key_look_tests.rs` looks at stand-ins: one that does not read, one that sleeps, one that works and one that macOS holds back because it is of the background class. `tests/slow_record.rs` holds up each stage with a stand-in and looks for its line: `rustermd` that answers late to a key or for a screen, a program that prints late, a window that is not served, a command that takes long. It also checks that a key without an echo gives no line, and that no text gets in. The unit tests in `src/slow_record.rs` cover the run loop, the parts, a turn in time, the hidden window, the locked screen, answers and screens that come in another order, the size of the files, and a disk that does not answer (a named pipe that nobody reads). `the_cost_of_a_frame` is ignored by default. It compares a window with the record and one without: in a debug build at a load of 30 to 40, both took 1.1 to 1.4 ms for a frame (median of 2000, four rounds each), and neither was faster in all of them.
 
 The tests put the answer about the lock in from outside, so they also pass on a locked Mac. No test opens a real window or locks the screen, so the order behind the observer of winit is read from its source (0.30.13), and what macOS says of a hidden window and a locked screen is not tested.

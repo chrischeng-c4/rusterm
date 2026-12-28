@@ -134,7 +134,13 @@ fn search(name: &OsStr, path: Option<&OsStr>, home: Option<&OsStr>) -> Option<Pa
     // is known by its place: a folder of the user can have a `rush-agent` too.
     let shims = home.filter(|_| name == DEFAULT_SHELL).map(|home| {
         [crate::names::CLI, crate::names::CLI_PREVIEW]
-            .map(|channel| RushDirs::for_channel(Path::new(home), channel).shims())
+            .into_iter()
+            .flat_map(|channel| {
+                let dirs = RushDirs::for_channel(Path::new(home), channel);
+                let former = dirs.former.as_ref().map(|root| root.join("shims"));
+                std::iter::once(dirs.shims()).chain(former)
+            })
+            .collect::<Vec<_>>()
     });
     std::env::split_paths(path?)
         // A relative entry would depend on the folder of the session.
@@ -339,21 +345,25 @@ mod tests {
     #[test]
     fn the_shim_folder_of_a_tab_is_not_taken_for_rush_on_the_path() {
         for channel in [crate::names::CLI, crate::names::CLI_PREVIEW] {
-            let shims = format!("Library/Application Support/{channel}/rush/shims");
-            let (home, shim) = with_program("app-shims", &format!("{shims}/rush"));
-            let folder = shim.parent().unwrap();
-            assert_eq!(
-                resolve_app(
-                    None,
-                    None,
-                    home.to_str().unwrap(),
-                    folder.to_str().unwrap(),
-                    "/bin/sh"
-                ),
-                shell("/bin/sh", true),
-                "{channel}"
-            );
-            std::fs::remove_dir_all(home).unwrap();
+            for shims in [
+                format!(".{channel}/rush/shims"),
+                format!("Library/Application Support/{channel}/rush/shims"),
+            ] {
+                let (home, shim) = with_program("app-shims", &format!("{shims}/rush"));
+                let folder = shim.parent().unwrap();
+                assert_eq!(
+                    resolve_app(
+                        None,
+                        None,
+                        home.to_str().unwrap(),
+                        folder.to_str().unwrap(),
+                        "/bin/sh"
+                    ),
+                    shell("/bin/sh", true),
+                    "{shims}"
+                );
+                std::fs::remove_dir_all(home).unwrap();
+            }
         }
     }
 

@@ -6,7 +6,7 @@ use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -215,7 +215,7 @@ pub(crate) fn default_dirs() -> Option<RushDirs> {
         return Some(RushDirs::under(std::env::temp_dir().join(name)));
     }
     let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
-    Some(RushDirs::for_home(Path::new(&home)))
+    Some(RushDirs::for_home(Path::new(&home)).usable())
 }
 
 fn ensure_private_dir(path: &Path) -> io::Result<()> {
@@ -231,6 +231,11 @@ pub struct RushDirs {
     pub root: PathBuf,
     /// The `--dir` of `rush --daemon`: sockets, lock and statistics.
     pub daemon: PathBuf,
+    /// The `root` of the versions up to 0.9.2. Tabs that they opened have it in
+    /// their environment.
+    pub former: Option<PathBuf>,
+    /// Why `root` is not below the home folder. Settings shows it.
+    pub problem: Option<String>,
 }
 
 impl RushDirs {
@@ -240,33 +245,73 @@ impl RushDirs {
         Self {
             daemon: root.clone(),
             root,
+            former: None,
+            problem: None,
         }
     }
 
     /// The folders of the user with this home folder.
     ///
-    /// Both are `~/Library/Application Support/<channel>/rush`. `rush` takes one
-    /// `--dir` for the daemon, so when the socket path there is too long, the
-    /// daemon folder alone moves to `~/.rusterm/rush`. When that is too long as
-    /// well, it stays, and `rush` uses its `rpc.fifo`.
+    /// What a tab executes, the shims and the copies of `rush` behind them, is
+    /// below `~/.<channel>/rush`: a sandbox of an agent can forbid to read
+    /// `~/Library/Application Support`, and a restart empties `/tmp` (#456).
+    /// The sockets and the data of the daemon stay in
+    /// `~/Library/Application Support/<channel>/rush`, as a command runs
+    /// without them. `rush` takes one `--dir` for the daemon, so when the
+    /// socket path there is too long, it is `~/.<channel>/rush` too. When that
+    /// is too long as well, it stays, and `rush` uses its `rpc.fifo`.
     pub(crate) fn for_home(home: &Path) -> Self {
         Self::for_channel(home, crate::instance_name())
     }
 
     /// The folders of the channel `name` (`rusterm` or `rusterm-preview`), so
-    /// that the two never share a Rush daemon.
+    /// that the two never share a shim or a Rush daemon.
     pub(crate) fn for_channel(home: &Path, name: &str) -> Self {
-        let mut dirs = Self::under(
-            home.join("Library/Application Support")
-                .join(name)
-                .join("rush"),
-        );
+        let data = home
+            .join("Library/Application Support")
+            .join(name)
+            .join("rush");
+        let own = home.join(format!(".{name}/rush"));
         let fits = |dir: &Path| dir.join("rpc.sock").as_os_str().len() <= SOCKET_PATH_MAX;
-        let short = home.join(format!(".{name}/rush"));
-        if !fits(&dirs.daemon) && fits(&short) {
-            dirs.daemon = short;
+        let daemon = if !fits(&data) && fits(&own) {
+            own.clone()
+        } else {
+            data.clone()
+        };
+        Self {
+            root: own,
+            daemon,
+            former: Some(data),
+            problem: None,
         }
-        dirs
+    }
+
+    /// These folders, or the former ones when what is at `root` cannot be used.
+    /// What is below the home folder is used when `~/.<channel>`, its `rush`
+    /// and `shims` are folders of this user or are not there yet. A tab must
+    /// not lose its shims because one of them cannot be used. Nothing is made.
+    pub(crate) fn usable(self) -> Self {
+        let Some(data) = self.former.clone() else {
+            return self;
+        };
+        let Some(hidden) = self.root.parent() else {
+            return self;
+        };
+        let home = hidden.parent().unwrap_or(hidden);
+        let blocked = [hidden.to_path_buf(), self.root.clone(), self.shims()]
+            .iter()
+            .find_map(|path| {
+                let why = in_the_way(path)?;
+                let below = path.strip_prefix(home).unwrap_or(path);
+                Some(format!("Old shim folder · ~/{} {why}", below.display()))
+            });
+        match blocked {
+            None => self,
+            Some(problem) => Self {
+                problem: Some(problem),
+                ..Self::under(data)
+            },
+        }
     }
 
     pub(crate) fn shims(&self) -> PathBuf {
@@ -274,10 +319,48 @@ impl RushDirs {
     }
 }
 
+/// Why `path` cannot be a folder of Rusterm, or `None` when it can, or when
+/// there is nothing at it.
+fn in_the_way(path: &Path) -> Option<&'static str> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        // Something above it is in the way, and that one is named.
+        Err(_) => return Some("cannot be read"),
+    };
+    if meta.file_type().is_symlink() {
+        Some("is a link")
+    } else if !meta.is_dir() {
+        Some("is not a folder")
+    } else {
+        // SAFETY: geteuid has no preconditions.
+        (meta.uid() != unsafe { libc::geteuid() }).then_some("is of another user")
+    }
+}
+
 /// A folder of commands that this app or the old one put into the `PATH` of a
 /// tab: `shims`, or one of the old app (docs/rename.md, 2.5).
 fn is_rusterm_shims(path: &Path, shims: &Path) -> bool {
-    path == shims || is_tmp_shims(path) || is_of_an_old_tab(path)
+    path == shims || is_former_shims(path, shims) || is_tmp_shims(path) || is_of_an_old_tab(path)
+}
+
+/// Where versions up to 0.9.2 had the shims of the channel of `shims`, which is
+/// `<home>/.<channel>/rush/shims` (#456).
+fn is_former_shims(path: &Path, shims: &Path) -> bool {
+    let hidden = shims.parent().and_then(Path::parent);
+    let channel = hidden
+        .and_then(Path::file_name)
+        .and_then(OsStr::to_str)
+        .and_then(|name| name.strip_prefix('.'));
+    match (hidden.and_then(Path::parent), channel) {
+        (Some(home), Some(channel)) => {
+            path == home
+                .join("Library/Application Support")
+                .join(channel)
+                .join("rush/shims")
+        }
+        _ => false,
+    }
 }
 
 /// The names of a folder and of those above it.
@@ -435,6 +518,20 @@ pub(crate) fn setup_shims(runtime_dir: &Path, rush_program: &Path) -> io::Result
     Ok(shims_dir)
 }
 
+/// Tabs that a version up to 0.9.2 opened run the shims of the former folder.
+/// They keep getting the newest `rush`, where that folder is there. It is never
+/// made and nothing in it is removed: it can go when no tab of such a version
+/// runs.
+fn update_former_shims(dirs: &RushDirs, rush_program: &Path) {
+    let Some(former) = &dirs.former else { return };
+    if !fs::symlink_metadata(former.join("shims")).is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
+    if let Err(err) = setup_shims(former, rush_program) {
+        eprintln!("{CLI}: cannot update the shims of older tabs: {err}");
+    }
+}
+
 /// Brings the shims and the daemon up to date. An error means that tabs must
 /// not be pointed at the shims.
 fn repair(dirs: &RushDirs, rush_program: &Path, daemon: &Mutex<bool>) -> io::Result<()> {
@@ -447,6 +544,7 @@ fn repair(dirs: &RushDirs, rush_program: &Path, daemon: &Mutex<bool>) -> io::Res
         ));
     }
     setup_shims(&dirs.root, rush_program)?;
+    update_former_shims(dirs, rush_program);
     // A supervisor that hands the daemon over starts the next one itself, and
     // one started here would take its place.
     match daemon.try_lock() {
@@ -875,6 +973,7 @@ impl RushBridge {
             Condvar::new(),
         ));
         let poll_dirs = dirs.clone();
+        let problem = dirs.problem.clone();
         let daemon_dir = dirs.daemon.clone();
         let poll_rush = Arc::clone(&rush_program);
         let poll_daemon = Arc::clone(&daemon);
@@ -906,6 +1005,9 @@ impl RushBridge {
                     }
                     if let Some(goes_on) = &mut handover {
                         **goes_on = supervisor.hands_over();
+                    }
+                    if let Some(problem) = &problem {
+                        snap.sync_state.clone_from(problem);
                     }
                     snap
                 };
@@ -1243,11 +1345,13 @@ mod repair_tests {
     }
 
     #[test]
-    fn the_runtime_folder_is_in_application_support() {
+    fn programs_are_in_the_home_folder_and_data_is_in_application_support() {
         let dirs = RushDirs::for_home(Path::new("/Users/a"));
 
-        let root = Path::new("/Users/a/Library/Application Support/rusterm/rush");
-        assert_eq!(dirs, RushDirs::under(root));
+        let data = Path::new("/Users/a/Library/Application Support/rusterm/rush");
+        assert_eq!(dirs.root, Path::new("/Users/a/.rusterm/rush"));
+        assert_eq!(dirs.daemon, data);
+        assert_eq!(dirs.former.as_deref(), Some(data));
     }
 
     #[test]
@@ -1257,28 +1361,24 @@ mod repair_tests {
         let long = PathBuf::from(format!("/{}", "a".repeat(53)));
 
         assert_eq!(socket_length(&RushDirs::for_home(&fits)), 103);
-        assert!(RushDirs::for_home(&fits).daemon.starts_with(&fits));
         assert_eq!(
             RushDirs::for_home(&fits).daemon,
-            RushDirs::for_home(&fits).root
+            fits.join("Library/Application Support/rusterm/rush")
         );
         let dirs = RushDirs::for_home(&long);
-        assert_eq!(
-            dirs.root,
-            long.join("Library/Application Support/rusterm/rush")
-        );
-        assert_eq!(dirs.daemon, long.join(".rusterm/rush"));
+        assert_eq!(dirs.root, long.join(".rusterm/rush"));
+        assert_eq!(dirs.daemon, dirs.root);
         assert!(socket_length(&dirs) <= 103);
     }
 
     #[test]
-    fn a_home_too_long_for_any_socket_keeps_one_folder() {
+    fn a_home_too_long_for_any_socket_keeps_the_daemon_folder() {
         // rush still has `rpc.fifo` there.
         let home = PathBuf::from(format!("/{}", "a".repeat(100)));
 
         let dirs = RushDirs::for_home(&home);
 
-        assert_eq!(dirs.daemon, dirs.root);
+        assert_eq!(Some(dirs.daemon), dirs.former);
     }
 
     #[test]
@@ -2138,3 +2238,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "rush_place_tests.rs"]
+mod place_tests;

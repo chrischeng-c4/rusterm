@@ -101,7 +101,7 @@ fn a_tag_that_is_not_a_version_stops_the_release() {
 /// one, it copies its rush below HOME and reports the versions.
 const HONEST: &str = r##"
 app="$(cd "$(dirname "$0")/.." && pwd -P)"
-bin="$HOME/Library/Application Support/rusterm/rush/bin"
+bin="$HOME/.rusterm/rush/bin"
 sum="$(/usr/bin/shasum -a 256 "$app/Helpers/rush")"
 folder="@COMMIT@-$(printf %s "$sum" | /usr/bin/cut -c1-12)"
 /bin/mkdir -p "$bin/$folder"

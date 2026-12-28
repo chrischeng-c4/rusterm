@@ -126,6 +126,8 @@
 | 新 app 的 requirement 與舊 app 不同（或舊的是 `cdhash`） | 需要全部停止一次，macOS 會再問一次權限 |
 | 協定不同，或執行中的 `rustermd` 的 requirement 與新版不同（`codesign -d -r- +<pid>`），或讀不到 | 需要 ⌘Q「全部停止並離開」一次 |
 
+**例外：從 0.9.2 或更早升到把 shims 移到 `~/.<通道>/rush` 的版本**（#456）。shim 資料夾由執行中的 `rustermd` 決定，所以「Restart Rusterm」之後，新開的 `agy` 分頁仍然不能執行指令。要全部停止一次（所有分頁結束），再啟動，新開的 `agy` 分頁才會用新位置。`rusterm update` 是在這個版本一起或之後才有的，所以這次升級不會由它印出下一步。
+
 另外：
 
 - 需要全部停止時，列出對話不會自動接回的分頁（`program` 是 `agy`，#412）。只看得到目前 profile 的分頁，所以說明看的是哪一個 profile；全部停止會結束所有 profile 的分頁。問不到視窗時說無法列出。
