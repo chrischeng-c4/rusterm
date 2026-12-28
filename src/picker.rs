@@ -205,8 +205,10 @@ pub(crate) fn view(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
 
     let key_ui = ui.clone();
     let input_opts = OutlinedTextFieldOptions::new("go-to-tab-input", "Go to tab", &picker.query);
+    let font = crate::dialog::ui_font();
     let search_field = theme()
         .text_fields_for(DisplayContrast::Normal)
+        .with_value_font(&font)
         .with_key_handler(move |press| {
             let cmd = Modifiers {
                 meta: true,

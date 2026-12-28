@@ -5,7 +5,7 @@ use crate::names::{APP, CLI, DAEMON};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use surface::{Align, Color, Insets, Length, Node, Role, Style};
+use surface::{Align, Color, FontFamily, Insets, Length, Node, Role, Style};
 use surface_app::{CursorStyle, DisplayContrast, Key, KeyPress, ModalDismissal, View};
 use surface_material::shape::LayoutDirection;
 use surface_material::{
@@ -18,9 +18,9 @@ use weave_desktop::action;
 use weave_surface::desktop::{Density, DesktopTheme, SegmentedChoice, SegmentedControl};
 
 use crate::look::{
-    DIALOG, DONE, ERROR, ERROR_CONTAINER, ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT,
-    OUTLINE, PRIMARY, PRIMARY_CONTAINER, SECONDARY_CONTAINER, SURFACE_HIGH, SURFACE_LOWEST,
-    WAITING, WARNING_CONTAINER,
+    DIALOG, DONE, ERROR, ERROR_CONTAINER, FONT_FAMILY, ON_SECONDARY_CONTAINER, ON_SURFACE,
+    ON_SURFACE_VARIANT, OUTLINE, PRIMARY, PRIMARY_CONTAINER, SECONDARY_CONTAINER, SURFACE_HIGH,
+    SURFACE_LOWEST, UI_FONT_FAMILY, WAITING, WARNING_CONTAINER,
 };
 use crate::new_workspace::{Form, FOLDER_FIELD};
 use crate::store::FeatureFlag;
@@ -66,6 +66,18 @@ pub(crate) fn theme() -> &'static Theme {
     desktop_theme().theme()
 }
 
+/// The family of text, and of paths and branch names, for the parts of
+/// Surface that can name one: the value of a field and the supporting text of
+/// a dialog. Its labels, headings, buttons and menus cannot
+/// (chrischeng-c4/surface#674).
+pub(crate) fn ui_font() -> FontFamily {
+    FontFamily::Named(UI_FONT_FAMILY.to_owned())
+}
+
+fn mono_font() -> FontFamily {
+    FontFamily::Named(FONT_FAMILY.to_owned())
+}
+
 /// Where a new worktree of the main checkout `repo` goes, from the folder that
 /// holds it. It is drawn, so it does not read the disk.
 pub(crate) fn worktree_preview(
@@ -105,9 +117,11 @@ pub(crate) fn workspace_dialog(
     let keyed_ui = ui.clone();
     let typed_ui = ui.clone();
     let enter = submit.clone();
+    let paths = mono_font();
     let folder = theme
         .text_fields_for(DisplayContrast::Normal)
         .caret_at_end_on_value_change()
+        .with_value_font(&paths)
         .with_key_handler(move |press: &KeyPress| {
             if !press.modifiers.is_empty() {
                 return None;
@@ -180,8 +194,9 @@ pub(crate) fn workspace_dialog(
     let home = ui.as_ref().and_then(|sessions| sessions.home());
     let name = form.name_shown(home);
     let enter = submit.clone();
-    let name = theme.outlined_text_field_with_submit(
+    let name = theme.outlined_text_field_with_submit_and_font(
         OutlinedTextFieldOptions::new("workspace-name", "Name", &name),
+        &ui_font(),
         move |text| {
             action(move || {
                 state.1.update(|rusterm| {
@@ -375,7 +390,7 @@ pub(crate) fn close_workspace_confirm(
         action(move || crate::confirm_close_workspace(state, &ui))
     };
 
-    theme.basic_dialog(
+    theme.basic_dialog_with_supporting_font(
         BasicDialogOptions {
             id: "close-workspace-dialog",
             label: "Close workspace",
@@ -396,6 +411,7 @@ pub(crate) fn close_workspace_confirm(
             cancel: Some(("Cancel", cancel())),
             on_dismiss: cancel(),
         },
+        &ui_font(),
     )
 }
 
@@ -497,8 +513,9 @@ pub(crate) fn quick_tab_picker(
         );
         wt_opts.error = picker.error.as_deref();
         let submit_ui = ui.clone();
-        let wt_field = theme.outlined_text_field_with_submit(
+        let wt_field = theme.outlined_text_field_with_submit_and_font(
             wt_opts,
+            &mono_font(),
             move |text| {
                 action(move || {
                     state.1.update(|rusterm| {
@@ -575,7 +592,7 @@ pub(crate) fn quick_tab_picker(
         (("Close", close()), None)
     };
 
-    theme.basic_dialog(
+    theme.basic_dialog_with_supporting_font(
         BasicDialogOptions {
             id: "quick-tab-picker-dialog",
             label: "Quick open tab",
@@ -596,6 +613,7 @@ pub(crate) fn quick_tab_picker(
             cancel,
             on_dismiss: close(),
         },
+        &ui_font(),
     )
 }
 

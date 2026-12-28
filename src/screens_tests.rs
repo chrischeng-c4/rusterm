@@ -65,12 +65,27 @@ const CANNOT_NAME: &[(&str, &str)] = &[
     ("tab-menu-", "a menu of Surface"),
     ("workspace-menu-", "a menu of Surface"),
     ("-message Status", "a banner of Surface"),
+    (
+        "workspace-settings-dialog-supporting ",
+        "Surface has no dialog with both a disabled confirm and a font",
+    ),
+    (
+        "new-workspace-dialog-supporting ",
+        "Surface has no dialog with both a disabled confirm and a font",
+    ),
 ];
 
 /// The parts of Surface that can name a family, and the one that the artboards
 /// have there: an id, or with a `-` in front the end of one.
 const NAMED_PARTS: &[(&str, &str)] = &[
-    ("-dialog-supporting", crate::look::UI_FONT_FAMILY),
+    (
+        "close-workspace-dialog-supporting",
+        crate::look::UI_FONT_FAMILY,
+    ),
+    (
+        "quick-tab-picker-dialog-supporting",
+        crate::look::UI_FONT_FAMILY,
+    ),
     ("workspace-folder", crate::look::FONT_FAMILY),
     ("workspace-name", crate::look::UI_FONT_FAMILY),
     ("quick-tab-worktree-input", crate::look::FONT_FAMILY),
