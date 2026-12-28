@@ -93,7 +93,7 @@ fn running_tabs(socket: &Path) -> Option<usize> {
     Some(status.sessions.len())
 }
 
-fn saved_tabs(file: &Path) -> Option<Saved> {
+pub(crate) fn saved_tabs(file: &Path) -> Option<Saved> {
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
     let desks = std::iter::once(&saved).chain(saved["inactive"].as_array().into_iter().flatten());
     let (resumable, others): (Vec<_>, Vec<_>) = desks

@@ -196,3 +196,21 @@ fn the_saved_file_says_which_agy_tabs_are_lost() {
     let lost = crate::claude_scan::agy_lost_saved(&status, &saved, &look);
     assert_eq!(lost, names(&["no id"]));
 }
+
+#[test]
+fn the_count_of_the_saved_file_knows_agy() {
+    let home = Home::new();
+    age(&home.said("x"), 600);
+    said(&home, A, 60);
+    let agy = json!({ "kind": "agy", "session_id": A });
+    let file = home.root.join("tabs.json");
+    let saved = json!({ "workspaces": [{ "tabs": [
+        { "claude_session_id": "x" },
+        { "other_agent": agy },
+        { "waiting_claude_session_id": "x", "other_agent": agy },
+        {},
+    ] }] });
+    fs::write(&file, saved.to_string()).unwrap();
+    let counts = crate::daemon_upgrade::saved_tabs(&file).unwrap();
+    assert_eq!((counts.resumable, counts.others, counts.agy), (3, 1, 2));
+}
