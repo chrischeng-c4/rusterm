@@ -9,6 +9,8 @@ use std::time::Duration;
 
 /// Two looks that are closer say nothing of the time before them.
 const LEAST: Duration = Duration::from_millis(50);
+/// The largest job that is looked at.
+const MOST_MEMBERS: usize = 256;
 
 /// A program and what it used so far.
 #[derive(Clone, Copy)]
@@ -42,28 +44,19 @@ pub(crate) struct Verdict {
 /// another user, also one in the job, as with `sudo`. Asks the system some times, and changes nothing.
 pub(crate) fn sample(program: u32) -> Option<Sample> {
     let program = i32::try_from(program).ok().filter(|&pid| pid > 1)?;
+    let timebase = timebase();
+    // Before the list: what begins after this is new at the next look.
+    let taken = since_start(timebase);
     let info = bsd_info(program)?;
     let unread = unread(info.e_tdev)?;
-    let mut front = [0 as libc::pid_t; 256];
-    let group = i32::try_from(info.e_tpgid).unwrap_or_default();
-    let count = if group > 1 {
-        // SAFETY: the size given is that of the buffer.
-        unsafe {
-            libc::proc_listpgrppids(
-                group,
-                front.as_mut_ptr().cast(),
-                std::mem::size_of_val(&front) as libc::c_int,
-            )
-        }
-    } else {
-        0
-    };
-    let count = usize::try_from(count).unwrap_or(0).min(front.len());
+    let group = i32::try_from(info.e_tpgid)
+        .ok()
+        .filter(|&group| group > 1)?;
+    let front = listed(group, MOST_MEMBERS + 1)?;
     // The program itself is always counted, so that the end of a job does not
     // leave a shell whose whole life counts as new.
-    let job = front[..count].iter().copied();
+    let job = front.into_iter();
     let job = job.filter(|&pid| pid > 0 && pid != program);
-    let timebase = timebase();
     let mut members = Vec::new();
     for pid in std::iter::once(program).chain(job) {
         match used(pid, timebase) {
@@ -74,7 +67,6 @@ pub(crate) fn sample(program: u32) -> Option<Sample> {
             Err(_) => return None,
         }
     }
-    let taken = Duration::ZERO;
     (!members.is_empty()).then_some(Sample {
         members,
         unread,
@@ -82,7 +74,8 @@ pub(crate) fn sample(program: u32) -> Option<Sample> {
     })
 }
 
-/// The processes of the group, when all of them fit into `most`.
+/// The processes of the group, when there are some and all of them fit into
+/// less than `most`.
 pub(crate) fn listed(group: libc::pid_t, most: usize) -> Option<Vec<libc::pid_t>> {
     let mut found = vec![0 as libc::pid_t; most];
     // SAFETY: the size given is that of the buffer.
@@ -93,8 +86,12 @@ pub(crate) fn listed(group: libc::pid_t, most: usize) -> Option<Vec<libc::pid_t>
             std::mem::size_of_val(found.as_slice()) as libc::c_int,
         )
     };
-    found.truncate(usize::try_from(count).unwrap_or(0).min(most));
-    Some(found)
+    // A full buffer may have been cut off.
+    let count = usize::try_from(count).ok()?;
+    (count > 0 && count < most).then(|| {
+        found.truncate(count);
+        found
+    })
 }
 
 fn bsd_info(pid: libc::pid_t) -> Option<libc::proc_bsdinfo> {
@@ -158,6 +155,19 @@ fn timebase() -> (u64, u64) {
     }
 }
 
+fn duration(units: u64, (numer, denom): (u64, u64)) -> Duration {
+    let ns = u128::from(units) * u128::from(numer) / u128::from(denom);
+    Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
+}
+
+/// The time since the start of the Mac, on the clock that says when a process
+/// began.
+#[allow(deprecated)]
+fn since_start(timebase: (u64, u64)) -> Duration {
+    // SAFETY: a plain call.
+    duration(unsafe { libc::mach_absolute_time() }, timebase)
+}
+
 fn used(pid: libc::pid_t, (numer, denom): (u64, u64)) -> io::Result<Used> {
     // SAFETY: the structure is plain data, and the flavor names it.
     let info = unsafe {
@@ -168,20 +178,19 @@ fn used(pid: libc::pid_t, (numer, denom): (u64, u64)) -> io::Result<Used> {
         }
         info
     };
-    let time = |units: u64| {
-        let ns = u128::from(units) * u128::from(numer) / u128::from(denom);
-        Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
-    };
+    let time = |units: u64| duration(units, (numer, denom));
     Ok(Used {
         pid,
         ran: time(info.ri_user_time.saturating_add(info.ri_system_time)),
         ready: time(info.ri_runnable_time),
-        born: Duration::ZERO,
+        born: time(info.ri_proc_start_abstime),
     })
 }
 
 /// What the job did in the `looked` time between two samples. Whether input
-/// waited is what the first one says.
+/// waited is what the first one says. None when that time is too short, or when
+/// a process is there that was there before and was not seen: what it used in
+/// between is not known.
 pub(crate) fn verdict(before: &Sample, after: &Sample, looked: Duration) -> Option<Verdict> {
     if looked < LEAST {
         return None;
@@ -190,6 +199,9 @@ pub(crate) fn verdict(before: &Sample, after: &Sample, looked: Duration) -> Opti
     let mut ready = Duration::ZERO;
     for now in &after.members {
         let then = before.members.iter().find(|then| then.pid == now.pid);
+        if then.is_none() && now.born < before.taken {
+            return None;
+        }
         let (ran_then, ready_then) = then.map_or_else(Default::default, |t| (t.ran, t.ready));
         ran += now.ran.saturating_sub(ran_then);
         ready += now.ready.saturating_sub(ready_then);

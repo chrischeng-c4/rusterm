@@ -17,7 +17,7 @@ tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
 {"at":"2026-12-24T16:21:10.950+08:00","stage":"tab to picture","ms":180,"load":70.9,"tab":7,"reader":165,"window":15}
 ```
 
-`at` is when the late thing ended, `ms` how long it took, and the other times are parts of `ms`. `load` is the load of the last minute when the line was written. `tab` is the number that `rusterm tab list` shows. `lost` is there when lines before this one were dropped, and says how many.
+`at` is when the late thing ended, `ms` how long it took, and the other times are parts of `ms`. `load` is the load of the last minute when the line was written. `tab` is the number that `rusterm tab list` shows. `lost` is there when lines before this one were dropped, or keys that were to be looked at, and says how many.
 
 **`turn`**: the window's thread was busy, from the moment when macOS woke it until it waited again. Nothing else happens in the window meanwhile. `cpu` is how long the thread really ran in that time. Near `ms`, it had much to do, and `parts` says what. Far below `ms`, it did not run: it waited for a lock, a file or another program, or macOS gave the processor to others. Then a part with much time is only where the thread stood, not what is slow. `parts` has up to four names with the most time, each without the parts inside it, and in the same time as `ms`:
 
@@ -57,20 +57,21 @@ tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
 
 `echo` is `false` for a key press that is not a text, such as Enter, Esc or an arrow. A program need not print anything for it, so its `program` time can be long for no fault of anybody.
 
-What can be done: with `waited`, fewer builds at the same time, or `nice` for the builds. With `not read`, `ran` or `idle`, the time is the program's own, and a report belongs to its maker with these numbers.
+What can be done: with `waited`, fewer builds at the same time, or `nice` for the builds. With `not read`, `ran` or `idle`, the time was not spent in Rusterm; a report to the maker of the program can give these numbers. They are a hint and no proof, because of the limits below: a program that starts many short ones, such as a build, shows as `idle`, and typing that goes on shows as `not read`.
 
-A line has no `was` when the program printed within 100 ms, when `rustermd` had not written the key by then, when the line was due less than 50 ms after the first look (a key that is hardly late), or when macOS does not say: the job has a program of another user, as with `sudo`.
+A line has no `was` when the program printed within 100 ms, when `rustermd` had not written the key by then, when the line was due less than 50 ms after the first look (a key that is hardly late), or when macOS does not say: the job has a program of another user, as with `sudo`, has more than 256 processes, or has one at the second look that was there before the first and not in the job then, as a job that `fg` brought to the front.
 
 The limits:
 
 - The first 100 ms are not looked at.
 - The second look is when the line is written, so it includes the `reader` and `window` time of the line. When those are large, `was` speaks of a time in which the program had printed.
-- What a program used that began and ended between the two looks, or ended before the second, is not known.
+- What a program used that began and ended between the two looks, or ended before the second, is not known. A compiler that is started for each file is such a program.
+- `waited` of a program that macOS holds back is tested only on a Mac with two kinds of processors.
 - `not read` also counts input that was typed after the key. A program that had read the key and was too busy to read the next one shows the same. In the mode in which a terminal hands over whole lines, a line without Enter does not count as waiting.
 
 ### Scheduling of a program in a tab
 
-`rustermd` sets nothing on the scheduling of the programs that it starts. A program in a tab has the values that a shell gets anywhere: nice 0, priority 31, no task role and no clamp (measured 2026-12-28, macOS 27, M1 Max). A build that is not started with `nice` has the same priority, and `nice -n 10` gives priority 21. macOS lowers the priority of threads that use much processor time, so that those that wait for input run soon ([Kernel Programming Guide](https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/KernelProgramming/scheduler/scheduler.html)). The window has priority 47 as the app in front, which is not passed on to its programs.
+`rustermd` sets nothing on the scheduling of the programs that it starts. A program in a tab has the values that a shell gets anywhere: nice 0, priority 31, no task role and no clamp (measured 2026-12-28 in a tab, macOS 27, M1 Max; not side by side with a program in Terminal.app). A build that is not started with `nice` has the same priority, and `nice -n 10` gives priority 21. macOS lowers the priority of threads that use much processor time, so that those that wait for input run soon ([Kernel Programming Guide](https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/KernelProgramming/scheduler/scheduler.html)). The window has priority 47 as the app in front, which is not passed on to its programs.
 
 **`tab to picture`**: from the change to a tab until the view was built with its current screen. A tab that resumes a conversation which was written less than 60 s before waits about 2 s first, on purpose (`WATCH` in `src/resume_guard.rs`), and that shows here as 2.2 to 2.6 s, nearly all under `window`: it is no stall.
 

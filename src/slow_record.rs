@@ -73,6 +73,8 @@ struct Watch {
 
 /// The first look at the program of a late key.
 struct Look {
+    /// Gone with the tab.
+    times: Weak<Times>,
     tab: u64,
     key: u64,
     program: u32,
@@ -208,9 +210,12 @@ impl Record {
         }
     }
 
-    /// Never waits. A key that finds no place is not looked after.
+    /// Never waits. A key that finds no place is not looked after, and counts
+    /// as a lost line.
     fn watch_key(&self, watch: Watch) {
-        let _ = self.0.news.try_send(News::Watch(watch));
+        if self.0.news.try_send(News::Watch(watch)).is_err() {
+            self.0.lost.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     /// Never waits. A writer that has no place for it is not asleep.
@@ -371,6 +376,7 @@ impl Writer {
         // When the lock is asked for next while the window has turns.
         let mut looks_at = Instant::now() + LOOKS;
         loop {
+            self.looks.retain(|look| look.times.strong_count() > 0);
             #[cfg(test)]
             self.kept.store(self.looks.len() as u64, Ordering::Release);
             let now = Instant::now();
@@ -434,6 +440,7 @@ impl Writer {
             };
             self.looks.retain(|look| look.tab != watch.tab);
             self.looks.push(Look {
+                times: watch.times.clone(),
                 tab: watch.tab,
                 key: watch.key,
                 program: watch.program,
