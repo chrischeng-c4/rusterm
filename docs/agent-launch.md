@@ -1,9 +1,9 @@
 # Unified interactive agent launch
 
-Status: **`#440` complete (`d86c14da`); `#441`/`#444`/`#422` Rusterm side in progress** (confirmed by controller on 2026-12-28).
-Epics and issues: [#439](https://github.com/chrischeng-c4/rusterm/issues/439) (Codex tabs), [#440](https://github.com/chrischeng-c4/rusterm/issues/440) (`wt new --agent codex`), [#422](https://github.com/chrischeng-c4/rusterm/issues/422) (start hook), [#441](https://github.com/chrischeng-c4/rusterm/issues/441) (typed `codex --no-daemon`), [#444](https://github.com/chrischeng-c4/rusterm/issues/444) (Codex start hook), and external dependency [rush#366](https://github.com/chrischeng-c4/rush/issues/366).
+Status: **`#440` complete (`d86c14da`); `#441`/`#444`/`#422` Rusterm side complete (`9ceb70cb`); `#494` in progress** (approved 2026-12-29).
+Epics and issues: [#439](https://github.com/chrischeng-c4/rusterm/issues/439) (Codex tabs), [#440](https://github.com/chrischeng-c4/rusterm/issues/440) (`wt new --agent codex`), [#422](https://github.com/chrischeng-c4/rusterm/issues/422) (start hook), [#441](https://github.com/chrischeng-c4/rusterm/issues/441) (typed `codex --no-daemon`), [#444](https://github.com/chrischeng-c4/rusterm/issues/444) (Codex start hook), [#494](https://github.com/chrischeng-c4/rusterm/issues/494) (`tab open --cwd --agent`), and external dependency [rush#366](https://github.com/chrischeng-c4/rush/issues/366).
 
-Typed-command injection in an interactive shell still requires Rush to implement [rush#366](https://github.com/chrischeng-c4/rush/issues/366). Items marked **planned** or **not yet implemented** (`#443`, `#494`, existing-directory launch) remain out of scope here.
+Typed-command injection in an interactive shell still requires Rush to implement [rush#366](https://github.com/chrischeng-c4/rush/issues/366). Items marked **planned** or **not yet implemented** (`#443`, Inspector Start panel `#75`) remain out of scope here.
 
 ## Goal
 
@@ -22,7 +22,7 @@ Give all three interactive coding agents — `claude`, `agy`, and `codex` — on
 | `codex --no-daemon` + start hook | `--no-daemon` in `wt new --agent codex`; no `codex` entry in `RUSTERM_AGENT_ARGS` | `RUSTERM_AGENT_ARGS.codex` emits `args: ["--no-daemon"]`, `once_flags: ["--no-daemon"]`, `more: { args: ["-c", "hooks.SessionStart=..."], unless: ["hooks"] }`, `commands: { resume, fork }`; `wt exec` injects `more.args` once when integration is on | `rush#366` for typed `codex`, `codex resume`, `codex fork` |
 | Integration switch Off (`RUSTERM_AGENT_CONTEXT=0`) | `wt new` keeps `--no-server`/`--no-daemon` without hook | Preserved: typed commands get no `RUSTERM_AGENT_ARGS`; `wt exec` keeps `--no-server`/`--no-daemon` without hook | — |
 | Start brief ([agent-context.md](agent-context.md)) | Static brief | Updated to direct authorized new work to `rusterm wt new --agent claude\|agy\|codex` / `rusterm_new_worktree` / `/rusterm:new-wt`, following `worktree_layout` without agent-private worktrees or `--print` | — |
-| Existing-directory launch | `tab open --cmd` raw shell text; Inspector Claude-only | Out of scope | Future unified existing-folder launch |
+| Existing-directory launch (`#494`) | `tab open --cmd` raw shell text; Inspector Claude-only | `rusterm tab open --cwd <dir> --agent claude\|agy\|codex` & MCP `rusterm_open_tab` share `wt new`'s validation, `wt exec` handoff, start-hook injection, and wait/failure reporting without calling `git` | Inspector Start panel (`#75`) remains separate |
 | Conversation resume | `claude`, `agy` (`#412`) | `agy --no-server --conversation <id>` preserved with `once_flags` | `#443` (`codex resume <id> --no-daemon`) |
 
 ## Shared launch rules across the three interactive agents
@@ -69,12 +69,20 @@ Every interactive agent launched through `wt new` / `rusterm_new_worktree` follo
 - Uses the private `launch.json` + `wt exec` handoff so arbitrary prompts and agent flags never pass through shell parsing.
 - Single source of truth for per-agent argv construction, `wt exec` injection, and `wait_for_agent` semantics.
 
-### 2. Existing-directory launch (`tab open --cwd --cmd`, Inspector Start panel)
+### 2. Existing-directory launch (`rusterm tab open --cwd <dir> --agent`, MCP `rusterm_open_tab`, `#494`)
 
-- **Not changed in Phase 1.**
-- `rusterm tab open --cwd <dir> --cmd <cmd>` (and MCP `rusterm_open_tab`) sends raw shell text (`<cmd>\r`) to the PTY. It does **not** use `wt exec`, does **not** validate agent flags/prompts, and does **not** wait for agent startup or report `waits_for_user`.
-- The Inspector's Start panel (`src/start_claude.rs`, `src/start_claude_view.rs`) currently constructs only `claude --name=...` and `claude --resume ...` lines.
-- **Shared boundary for future work**: if Rusterm later adds an agent-aware launch command for an existing directory (e.g. launching `claude`/`agy`/`codex` with model/prompt in an existing folder without creating a worktree), it should reuse the same agent launch spec and `wt exec` handoff rather than duplicating shell-quoting or prompt typing. Until then, `tab open --cmd` remains a plain shell command and relies on Rush (below) for typed `claude`/`agy`/`codex` arguments.
+- **Owned by `#494`**. Opens a fresh tab in a directory that already exists — including a linked Git worktree or a plain folder outside Git — using the exact same `Agent` specification, pure validation, private `launch.json` + `wt exec` handoff, start-hook injection, and `wait_for_agent` reporting as `wt new`.
+- **No Git operations**: never invokes `git`, never creates a folder, branch, or worktree, and never switches branches.
+- **Strict validation before opening**:
+  - `--cwd <dir>` is required and must be a non-empty, existing directory (never falls back to `$HOME`, the workspace folder, or the caller's cwd).
+  - Refuses conflicting options: `--cmd`, `--reuse` (`reuse_existing: true`), `--worktree`, `--branch`, and `--base`.
+  - Refuses `--model`, `--effort`, `--prompt`, or `--prompt-file` when `--agent` is omitted; refuses `--effort` for `codex`, unknown agents, invalid models/efforts/names/prompts, and both `--prompt` and `--prompt-file`.
+  - Never sends input to any existing tab and never retries automatically.
+- **Backwards compatibility**:
+  - Ordinary `tab open` / `rusterm_open_tab` without `--agent` (including raw `--cmd`, `--reuse`, `--worktree`) is unchanged.
+  - Preserves existing `tab.open` parameters (`workspace`, `auth_source`, `focus` / `--bg`, `session_name`) and JSON response fields, adding `"agent"` and optional `"waits_for_user": true`.
+  - Without `--session-name`, `claude` starts without `--name=...`; with `--session-name`, the pane gets the name for all three agents and `claude` also gets `--name=<name>`.
+- The Inspector's Start panel (`src/start_claude.rs`, `#75`) remains separate.
 
 ### 3. Typed commands in a shell tab (`claude`, `agy`, `codex`)
 
@@ -184,3 +192,13 @@ All Phase 1 tests run headless with fake sockets, fake git repos, and stand-in a
 | E3 | `start_hook::launch_args_for` with `once_flags` and `--` separator | Deduplicates `--no-server` / `--no-daemon` only when present before `--`; never treats a prompt word after `--` (e.g. `["--", "--no-daemon"]`) as a flag; includes `more.args` for `codex`; ignores malformed JSON or NUL bytes. |
 | E4 | `wt new --agent agy` and `wt new --agent codex` with `RUSTERM_AGENT_ARGS` set | `agy` gets `--add-dir <dir>` and exactly one `--no-server`; `codex` gets `-c hooks.SessionStart=...` and exactly one `--no-daemon`, plus `-- <prompt>` once. When `RUSTERM_AGENT_CONTEXT=0`, both keep `--no-server` / `--no-daemon` and get no hook args. |
 | E5 | `rusterm help wt` offline skill consistency & `docs/agent-context.md` (`AGENT_BRIEF`) | `rusterm help wt` outputs the embedded `plugin/skills/new-wt/SKILL.md` body offline (no window, no agent config); `SKILL.md` requires user authorization, preserves requested `--agent`, and gives explicit `--agent` examples (omitting `--effort` for `codex`); `AGENT_BRIEF` points all agents to `rusterm help wt` (noting `/rusterm:new-wt` for Claude Code only, without claiming native skill auto-discovery for Codex/`agy`). |
+
+### F. Existing-directory agent launch (`#494`) acceptance tests (TDD)
+
+| ID | Case | Expected result |
+|---|---|---|
+| F1 | `rusterm tab open --cwd <dir> --agent claude\|agy\|codex` in a plain non-git folder and in a linked Git worktree (with `git` stubbed to fail/record calls) | Opens a new tab at `<dir>`, passes normal per-agent args (`--no-server` for `agy`, `--no-daemon` for `codex`, hooks via `RUSTERM_AGENT_ARGS` once, respected when `RUSTERM_AGENT_CONTEXT=0`), never invokes `git`, creates no folder/branch/worktree, preserves `tab.open` JSON fields (`session_id`, `workspace`, `auth_source`, `reused`, `session_name`, etc.) plus `"agent"`. |
+| F2 | Validation before RPC (CLI & MCP) | Rejects missing/empty/whitespace/nonexistent/file `cwd` (never falls back to `$HOME`), conflicts with `--cmd`, `--reuse`/`reuse_existing: true`, `--worktree`, `--branch`, `--base`, unknown agent, `--effort` with `codex`, `--model`/`--effort`/`--prompt`/`--prompt-file` without `--agent`, bad JSON types on MCP; zero RPCs sent and no existing tab receives input. |
+| F3 | Prompt delivery once (long >180 KiB via `--prompt-file`, quotes, newlines, leading `-`, shell metachars) | Arrives byte-for-byte once via `wt exec`; `tab.open` `cmd` stays short; second `wt exec` fails and starts nothing. |
+| F4 | Waiting, missing executable, immediate exit, reported failure, timeout, unknown outcome (`Outcome::Unknown`) | `waiting` -> `waits_for_user: true` without sending input; missing bin / exit / `failed` / timeout -> error naming tab & folder left in place, no retry, temp dir cleaned; lost `tab.open` -> exit `3` (`outcome: "unknown"`) on CLI and `structuredContent.outcome == "unknown"` on MCP. |
+| F5 | Regression & parity | Ordinary `tab open` (raw `--cmd`, `--reuse`, `--worktree`) unchanged; MCP `rusterm_open_tab` schema includes `agent`, `model`, `effort`, `prompt`, `prompt_file` and matches CLI behavior; `help tab`, `help agent`, `docs/agent-context.md`, and `SKILL.md` updated. |

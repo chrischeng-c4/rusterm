@@ -22,10 +22,13 @@ Creating a workspace also opens its first shell. Use an existing directory. Use 
 ```sh
 rusterm ws create ~/repos/platform --name platform --bg --json
 rusterm tab open --ws platform --cwd ~/repos/platform/api --reuse --bg --json
-rusterm tab open --ws platform --cwd ~/repos/platform/api --cmd 'claude --name api-check' --bg --json
+rusterm tab open --ws platform --cwd ~/repos/platform/api --agent claude --session-name api-check --bg --json
+rusterm tab open --ws platform --cwd ~/repos/platform/api --agent codex --prompt-file task.md --bg --json
 ```
 
-For isolated edits, add `--worktree api-check --branch feat/api-check --base main` to a tab open command after checking the repository and base. This can create a branch and sibling checkout or reuse an existing directory. Check the returned path, branch and session_id.
+Use `rusterm tab open --cwd <dir> --agent claude|agy|codex` (or MCP `rusterm_open_tab` with `agent`) to start an interactive agent in a folder that already exists (including a linked worktree or a plain non-Git folder): it shares `wt new`'s validation, private argument handoff, `--no-server`/`--no-daemon`, start hook, and wait/failure reporting without running `git`. It requires an existing `--cwd` and cannot be combined with `--cmd`, `--reuse`, `--worktree`, `--branch`, or `--base`.
+
+For a new isolated worktree and branch from `origin/main`, use `rusterm wt new` below. For a raw shell command or reusing a worktree via `tab open`, `--worktree api-check --branch feat/api-check --base main` remains available without `--agent`.
 
 `--cmd` submits shell input immediately, even with `--reuse` on a matching live tab. Avoid combining them. A saved Claude tab that has not started resumes its conversation with `--reuse`, and refuses `--cmd`; its session_id is null at first, so use the returned tab_id. Never construct commands from untrusted text. Opening a tab does not prove the worker is ready.
 
