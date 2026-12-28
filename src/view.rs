@@ -158,8 +158,12 @@ pub(crate) fn state_of(
         Some(ExitStatus::Code(code)) => (error, ERROR, format!("Exited with code {code}")),
         Some(ExitStatus::Signal(signal)) => (error, ERROR, format!("Exited by signal {signal}")),
         None => {
-            let (icon, color) = status_look(session.status);
-            (icon, color, session.status.label().to_owned())
+            let (icon, color) = status_look(session.shown_status());
+            let label = match session.asking {
+                true => "Waiting for your answer",
+                false => session.shown_status().label(),
+            };
+            (icon, color, label.to_owned())
         }
     }
 }
@@ -1187,7 +1191,7 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
                     .build(dialog_theme());
                 parts.extend(banner_inset(banner));
             }
-            if session.status == Status::Failed && session.exit.is_none() {
+            if session.shown_status() == Status::Failed && session.exit.is_none() {
                 let banner = BannerView::new(
                     "agent-error",
                     "Agent reported error via OSC 7501 · Included in ⌘J attention cycle",
@@ -1209,6 +1213,10 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
                 state.0.with(|rusterm| rusterm.filter_focused.set(false));
             });
             parts.extend(pane(body));
+            let asked = state
+                .0
+                .with(|rusterm| crate::ask::panel::view(rusterm, session, state, ui));
+            parts.extend(asked.into_iter().flatten());
             if let Some(sessions) = ui.as_ref().filter(|_| live.has_start_field()) {
                 parts.push(crate::typed_ahead::field_view(sessions, &session.tab_id));
             }
@@ -1892,7 +1900,7 @@ fn tab(
             medium(&title(display), 12.5, name_ink(session, ON_SURFACE)),
         ]
     };
-    if session.status == Status::Failed {
+    if session.shown_status() == Status::Failed {
         let badge = View::new(
             Node::new(Role::Group, "Failed")
                 .id(format!("session-{index}-failed"))
@@ -1929,7 +1937,7 @@ fn tab(
     }
     parts.push(pad(if session.pinned { 6. } else { 8. }));
     if selected {
-        let indicator_color = if session.status == Status::Failed {
+        let indicator_color = if session.shown_status() == Status::Failed {
             ERROR
         } else {
             PRIMARY
@@ -2085,6 +2093,13 @@ fn shortcut_bar(app: &Rusterm, ui: &Ui) -> V {
     } else {
         ROOM_FOR_PROFILES
     };
+    if !app.asks.is_empty() {
+        for hint in &mut hint_pairs {
+            if hint.0 == "⌘J" {
+                hint.1 = "Next waiting, and its question";
+            }
+        }
+    }
     if app.profiles().len() > 1 && app.window.0 >= room {
         hint_pairs.insert(4, ("⌃⌘1-9", "Profile"));
     }

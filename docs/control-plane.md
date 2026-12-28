@@ -109,7 +109,7 @@ An answer can be missing although the command was carried out: the window or the
 
 **Different versions.** A new command line with an older window knows the case from the text of the error. Some of those texts are the same for a text that was typed and one that was not; then it says "not known". An older command line with a new window ignores `outcome` and ends with 1, as before.
 
-## 2. JSON-RPC Method Reference (29 Methods)
+## 2. JSON-RPC Method Reference (30 Methods)
 
 Workspace selectors (`workspace`) accept either an exact workspace `name` (string) or a 0-based `index` (integer; numeric strings also fall back to index lookup). When `workspace` is omitted or `null` in methods that default it, Rusterm uses the currently selected workspace (or `RUSTERM_WORKSPACE` in the CLI).
 
@@ -177,6 +177,12 @@ When the shell of `workspace.create` does not start, the answer is an error and 
 |---|---|---|---|
 | `tty.run` | `argv` (nonempty string array), `cwd` (absolute path), optional `path` (search path) and `caller` (numeric session ID) | One of `{"code": n}`, `{"signal": n}` or `{"cancelled": true}` | One dedicated connection per command. A stale caller fails without launching a program. If omitted, the caller defaults to the selected live tab. The connection closes after the reply. |
 
+### Question Method
+
+| Method | Parameters | Result | Notes |
+|---|---|---|---|
+| `ask.user` | `questions` (1 to 4; see [ask-user.md](ask-user.md)) and the `_caller` of the tab | First `{"state":"waiting"}`, later `{"result":"answered","answers":[…]}` or `{"result":"not_answered","reason":…}`, each as a response line of its own with the id of the request; or one error | One dedicated connection per call, which the caller keeps open until the second line. Closing it takes the question away. The call does not count among the 32 concurrent clients. |
+
 ### Cross-Session Messaging Methods
 
 | Method | Parameters | Result | Notes |
@@ -208,7 +214,7 @@ In a script: `rusterm inside >/dev/null 2>&1 && …`. Where Rusterm is not insta
 
 ## 3. `~/.local/bin/rusterm` CLI & Workflows
 
-`scripts/bundle-app.sh` symlinks `~/.local/bin/rusterm` to `~/Applications/Rusterm.app/Contents/MacOS/rusterm`. When invoked with `profile`, `ws`/`workspace`, `tab`, `tty`, `msg`, `config`, `mcp`, or `help`/`--help`/`-h`, the binary runs in zero-dependency CLI/MCP mode (`src/cli.rs`) without launching a GUI window. For `tty`, everything following `--` belongs to the child program, including any `--json` option.
+`scripts/bundle-app.sh` symlinks `~/.local/bin/rusterm` to `~/Applications/Rusterm.app/Contents/MacOS/rusterm`. When invoked with `ask`, `profile`, `ws`/`workspace`, `tab`, `tty`, `msg`, `config`, `mcp`, or `help`/`--help`/`-h`, the binary runs in zero-dependency CLI/MCP mode (`src/cli.rs`) without launching a GUI window. For `tty`, everything following `--` belongs to the child program, including any `--json` option.
 
 ```text
 rusterm help agent
@@ -249,6 +255,10 @@ rusterm msg history [--ws <workspace>] [--session <id>] [--limit 50] [--json]
 rusterm daemon <run|status|stop>
 rusterm mcp
 ```
+
+### A question for the user
+
+`rusterm ask [--timeout SECONDS]` reads the questions as JSON from stdin, shows them below the terminal of the tab that runs it, and writes the answer as JSON to stdout. The MCP tool `rusterm_ask_user` does the same. Both are for choices only, never for a permission. See [ask-user.md](ask-user.md).
 
 ### Interactive terminal
 
@@ -315,9 +325,9 @@ Register it in Claude Code:
 claude mcp add rusterm -- ~/.local/bin/rusterm mcp
 ```
 
-### Exposed MCP Tools (34 Tools)
+### Exposed MCP Tools (35 Tools)
 
-The 7 [Hive tools](hive.md) are hidden unless Rusterm runs with `RUSTERM_HIVE=1`. They connect directly to the local `rustermd` socket, including while the GUI is detached. The other 27 tools use the GUI control socket.
+The 7 [Hive tools](hive.md) are hidden unless Rusterm runs with `RUSTERM_HIVE=1`. They connect directly to the local `rustermd` socket, including while the GUI is detached. The other 28 tools use the GUI control socket. `rusterm_ask_user` is not offered when the integration is turned off (`RUSTERM_AGENT_CONTEXT=0`).
 
 | MCP Tool | Backing RPC Method |
 |---|---|
@@ -348,6 +358,7 @@ The 7 [Hive tools](hive.md) are hidden unless Rusterm runs with `RUSTERM_HIVE=1`
 | `rusterm_set_tab_auto_nudge` | `tab.auto_nudge` |
 | `rusterm_send_message` | `msg.send` |
 | `rusterm_message_history` | `msg.history` |
+| `rusterm_ask_user` | `ask.user` |
 | `rusterm_pipeline_profiles` | `pipeline` / `profiles` |
 | `rusterm_pipeline_submit` | `pipeline` / `submit` |
 | `rusterm_pipeline_list` | `pipeline` / `list` |

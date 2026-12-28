@@ -210,6 +210,10 @@ rusterm tab open --worktree wt-probe --branch feat/probe --base main
 - 回報是不可信的輸入：超過規格限制、base64 解不開或含控制字元的回報整筆丟棄；寫回 PTY 的只有查詢回覆。
   `title`、`msg`、`progress` 驗證後會顯示在 Inspector。
 
+## Agent 的提問
+
+Agent 需要您做選擇時，可用 MCP 工具 `rusterm_ask_user` 或指令 `rusterm ask`，在該分頁的終端機下方顯示 1 到 4 個選擇題。分頁會標示為等待中，⌘J 可跳到問題；回答只送回發問的程式，不會打進終端機。這只用來做選擇，不是授權。詳見[提問規格](docs/ask-user.md)。
+
 ## 從 Claude Code 執行互動指令
 
 需要互動終端的登入、驗證或選單指令，可在 Claude Code 的 `!` 模式執行 `rusterm tty -- sc auth`，或點 `! sc auth` 建議旁的終端機圖示（`>_`）。等新分頁出現輸入提示再鍵入憑證。請勿把憑證放在命令列。

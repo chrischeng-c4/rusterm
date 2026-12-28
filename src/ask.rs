@@ -1,0 +1,294 @@
+//! A question of an agent that the window shows below the terminal (#466).
+//! This module has what a question is and the two ways in; `client` asks,
+//! `held` keeps the connection in the window's control server, `window` keeps
+//! the questions and `panel` draws them. No text of a question or an answer is
+//! written to a log or a file.
+
+pub(crate) mod client;
+pub(crate) mod held;
+pub(crate) mod mcp;
+mod once;
+pub(crate) mod panel;
+pub(crate) mod window;
+
+use std::io::{Read, Write};
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::{json, Map, Value};
+
+use crate::names::{APP, CLI};
+
+/// The method of the control socket.
+pub(crate) const METHOD: &str = "ask.user";
+/// What the window sends to itself when the caller of a question left.
+pub(crate) const LEFT: &str = "ask.left";
+/// The MCP tool.
+pub(crate) const TOOL: &str = "rusterm_ask_user";
+
+const QUESTIONS: std::ops::RangeInclusive<usize> = 1..=4;
+const OPTIONS: std::ops::RangeInclusive<usize> = 2..=4;
+const NAME: usize = 20;
+const QUESTION: usize = 300;
+const LABEL: usize = 60;
+const DESCRIPTION: usize = 200;
+pub(crate) const OWN: usize = 2000;
+const NO_WIDTH: usize = 8;
+/// The most that a command reads from its input.
+const INPUT: u64 = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Question {
+    pub name: String,
+    pub text: String,
+    pub multiple: bool,
+    pub options: Vec<Choice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Choice {
+    pub label: String,
+    pub description: Option<String>,
+    pub recommended: bool,
+}
+
+/// The questions of a request, or which field breaks which rule.
+pub(crate) fn parse(input: &Value) -> Result<Vec<Question>, String> {
+    let input = object(input, "the request", &["questions"])?;
+    let questions = array(input, "questions", "questions", QUESTIONS)?;
+    let mut all: Vec<Question> = Vec::new();
+    for (at, value) in questions.iter().enumerate() {
+        let here = format!("questions[{at}]");
+        let fields = &["name", "question", "multiple", "options"];
+        let one = object(value, &here, fields)?;
+        let name = text(one, "name", &here, NAME, false)?;
+        if all.iter().any(|other| other.name == name) {
+            return Err(format!("{here}.name is the name of an earlier question"));
+        }
+        let question = text(one, "question", &here, QUESTION, true)?;
+        let multiple = flag(one, "multiple", &here)?;
+        let mut options: Vec<Choice> = Vec::new();
+        for (at, value) in array(one, "options", &format!("{here}.options"), OPTIONS)?
+            .iter()
+            .enumerate()
+        {
+            let here = format!("{here}.options[{at}]");
+            let fields = &["label", "description", "recommended"];
+            let choice = object(value, &here, fields)?;
+            let label = text(choice, "label", &here, LABEL, false)?;
+            if options.iter().any(|other| other.label == label) {
+                return Err(format!("{here}.label is the label of an earlier option"));
+            }
+            let description = match choice.get("description") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(text(choice, "description", &here, DESCRIPTION, true)?),
+            };
+            let recommended = flag(choice, "recommended", &here)?;
+            if recommended && options.iter().any(|other| other.recommended) {
+                return Err(format!(
+                    "{here}.recommended: at most one option of a question is recommended"
+                ));
+            }
+            options.push(Choice {
+                label,
+                description,
+                recommended,
+            });
+        }
+        all.push(Question {
+            name,
+            text: question,
+            multiple,
+            options,
+        });
+    }
+    Ok(all)
+}
+
+fn object<'a>(
+    value: &'a Value,
+    here: &str,
+    fields: &[&str],
+) -> Result<&'a Map<String, Value>, String> {
+    let Some(object) = value.as_object() else {
+        return Err(format!("{here} must be an object"));
+    };
+    match object.keys().find(|key| !fields.contains(&key.as_str())) {
+        // A name that somebody else wrote is not repeated as it is.
+        Some(key) => Err(format!(
+            "{here} has the unknown field {}",
+            key.chars()
+                .take(40)
+                .flat_map(char::escape_debug)
+                .collect::<String>()
+        )),
+        None => Ok(object),
+    }
+}
+
+fn array<'a>(
+    object: &'a Map<String, Value>,
+    key: &str,
+    here: &str,
+    count: std::ops::RangeInclusive<usize>,
+) -> Result<&'a Vec<Value>, String> {
+    let list = object.get(key).and_then(Value::as_array);
+    list.filter(|list| count.contains(&list.len()))
+        .ok_or_else(|| {
+            format!(
+                "{here} must be a list of {} to {}",
+                count.start(),
+                count.end()
+            )
+        })
+}
+
+fn flag(object: &Map<String, Value>, key: &str, here: &str) -> Result<bool, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(format!("{here}.{key} must be true or false")),
+    }
+}
+
+/// A text that can be shown as it is. With `breaks`, a line break is a blank.
+fn text(
+    object: &Map<String, Value>,
+    key: &str,
+    here: &str,
+    most: usize,
+    breaks: bool,
+) -> Result<String, String> {
+    let here = format!("{here}.{key}");
+    let Some(raw) = object.get(key).and_then(Value::as_str) else {
+        return Err(format!("{here} must be a text"));
+    };
+    let raw = match breaks {
+        true => blanks(raw),
+        false => raw.to_owned(),
+    };
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err(format!("{here} is empty"));
+    }
+    if text.chars().count() > most {
+        return Err(format!("{here} has more than {most} characters"));
+    }
+    if let Some(bad) = text.chars().find(|c| is_refused(*c)) {
+        return Err(format!(
+            "{here} has the character U+{:04X}, which is not shown",
+            u32::from(bad)
+        ));
+    }
+    let mut run = 0;
+    for c in text.chars() {
+        run = match unicode_width::UnicodeWidthChar::width(c) {
+            Some(0) => run + 1,
+            _ => 0,
+        };
+        if run > NO_WIDTH {
+            return Err(format!(
+                "{here} has more than {NO_WIDTH} characters of no width in a row"
+            ));
+        }
+    }
+    Ok(text.to_owned())
+}
+
+/// Line breaks and tabs as one blank each.
+pub(crate) fn blanks(raw: &str) -> String {
+    raw.replace("\r\n", " ")
+        .replace(['\n', '\r', '\t', '\u{2028}', '\u{2029}'], " ")
+}
+
+/// Control characters and those that turn the direction of a text.
+pub(crate) fn is_refused(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+pub(crate) fn not_answered(reason: &str) -> Value {
+    json!({ "result": "not_answered", "reason": reason })
+}
+
+/// The text of the MCP tool, and what it takes.
+pub(crate) fn tool_definition() -> Value {
+    let option = json!({
+        "type": "object",
+        "properties": {
+            "label": {"type": "string", "description": "Up to 60 characters. No two equal."},
+            "description": {"type": "string", "description": "What the choice means. Up to 200 characters."},
+            "recommended": {"type": "boolean", "description": "At most one option of a question."},
+        },
+        "required": ["label"],
+        "additionalProperties": false,
+    });
+    let question = json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "A short name of the question, up to 20 characters."},
+            "question": {"type": "string", "description": "Up to 300 characters."},
+            "multiple": {"type": "boolean", "description": "Several options can be chosen."},
+            "options": {"type": "array", "items": option, "minItems": 2, "maxItems": 4},
+        },
+        "required": ["name", "question", "options"],
+        "additionalProperties": false,
+    });
+    json!({
+        "name": TOOL,
+        "description": format!(
+            "Asks the user 1 to 4 questions of choices in the {APP} window, below the terminal \
+             of this tab, and waits for the answer. The user can always write an own answer. \
+             Only for decisions that are the user's: never ask for a permission with it, and an \
+             answer is never the approval of a command or of anything a permission is needed for. \
+             The answer can take long. If this call moves to the background, go on with other \
+             work only: Do not decide the question by yourself while it waits. A result \
+             not_answered is no answer and no approval. If the tool says that it cannot tell \
+             the tab, run `{CLI} ask` in the shell with the same JSON on stdin."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "questions": {"type": "array", "items": question, "minItems": 1, "maxItems": 4},
+            },
+            "required": ["questions"],
+            "additionalProperties": false,
+        },
+    })
+}
+
+/// `rusterm ask`: the question on stdin, the answer on stdout.
+pub(crate) fn run_cli(
+    socket: &Path,
+    take: Option<Duration>,
+    stdin: &mut impl Read,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> i32 {
+    let answer = (|| {
+        let mut input = String::new();
+        stdin
+            .take(INPUT + 1)
+            .read_to_string(&mut input)
+            .map_err(|error| format!("cannot read the question: {error}"))?;
+        if input.len() as u64 > INPUT {
+            return Err(format!("the request has more than {INPUT} bytes"));
+        }
+        let input: Value = serde_json::from_str(&input)
+            .map_err(|error| format!("the request is not JSON: {error}"))?;
+        let patience = crate::control::limits().caller;
+        client::ask(socket, &input, patience, take, &client::Cancel::default())
+    })();
+    match answer {
+        Ok(Some(answer)) => match writeln!(stdout, "{answer}") {
+            Ok(()) => 0,
+            Err(_) => 1,
+        },
+        // Nothing cancels a command but its end.
+        Ok(None) => 1,
+        Err(why) => {
+            let _ = writeln!(stderr, "{CLI} ask: {why}");
+            1
+        }
+    }
+}

@@ -526,6 +526,11 @@ fn follow(matches: &mut Vec<SearchMatch>, found: SearchMatch, now: SearchMatch) 
     gone
 }
 
+/// The node that has the keyboard of the terminal of `session`.
+pub(crate) fn input_node(session: SessionId) -> String {
+    NodeIds::new(session).input
+}
+
 pub(crate) struct Live {
     session_id: SessionId,
     ids: NodeIds,
