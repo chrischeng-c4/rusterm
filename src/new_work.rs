@@ -271,13 +271,6 @@ fn check(request: &Request) -> Result<Checked, String> {
     if branch.starts_with('-') {
         return Err(refused());
     }
-    let valid = Command::new("git")
-        .args(["check-ref-format", &format!("refs/heads/{branch}")])
-        .status()
-        .map_err(|e| format!("cannot run git: {e}"))?;
-    if !valid.success() {
-        return Err(refused());
-    }
     if let Some(base) = &request.base {
         discover::validate_git_ref("base", base)?;
     }
@@ -308,6 +301,13 @@ fn check(request: &Request) -> Result<Checked, String> {
     };
     if let Some(prompt) = &prompt {
         check_prompt(agent, prompt)?;
+    }
+    let valid = Command::new("git")
+        .args(["check-ref-format", &format!("refs/heads/{branch}")])
+        .status()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !valid.success() {
+        return Err(refused());
     }
     Ok(Checked {
         agent,
