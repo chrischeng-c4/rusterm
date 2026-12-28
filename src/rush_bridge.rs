@@ -6,7 +6,7 @@ use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -215,7 +215,7 @@ pub(crate) fn default_dirs() -> Option<RushDirs> {
         return Some(RushDirs::under(std::env::temp_dir().join(name)));
     }
     let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
-    Some(RushDirs::for_home(Path::new(&home)))
+    Some(RushDirs::for_home(Path::new(&home)).usable())
 }
 
 fn ensure_private_dir(path: &Path) -> io::Result<()> {
@@ -287,12 +287,54 @@ impl RushDirs {
     }
 
     /// These folders, or the former ones when what is at `root` cannot be used.
+    /// What is below the home folder is used when `~/.<channel>`, its `rush`
+    /// and `shims` are folders of this user or are not there yet. A tab must
+    /// not lose its shims because one of them cannot be used. Nothing is made.
     pub(crate) fn usable(self) -> Self {
-        self
+        let Some(data) = self.former.clone() else {
+            return self;
+        };
+        let Some(hidden) = self.root.parent() else {
+            return self;
+        };
+        let home = hidden.parent().unwrap_or(hidden);
+        let blocked = [hidden.to_path_buf(), self.root.clone(), self.shims()]
+            .iter()
+            .find_map(|path| {
+                let why = in_the_way(path)?;
+                let below = path.strip_prefix(home).unwrap_or(path);
+                Some(format!("Old shim folder · ~/{} {why}", below.display()))
+            });
+        match blocked {
+            None => self,
+            Some(problem) => Self {
+                problem: Some(problem),
+                ..Self::under(data)
+            },
+        }
     }
 
     pub(crate) fn shims(&self) -> PathBuf {
         self.root.join("shims")
+    }
+}
+
+/// Why `path` cannot be a folder of Rusterm, or `None` when it can, or when
+/// there is nothing at it.
+fn in_the_way(path: &Path) -> Option<&'static str> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        // Something above it is in the way, and that one is named.
+        Err(_) => return Some("cannot be read"),
+    };
+    if meta.file_type().is_symlink() {
+        Some("is a link")
+    } else if !meta.is_dir() {
+        Some("is not a folder")
+    } else {
+        // SAFETY: geteuid has no preconditions.
+        (meta.uid() != unsafe { libc::geteuid() }).then_some("is of another user")
     }
 }
 
@@ -931,6 +973,7 @@ impl RushBridge {
             Condvar::new(),
         ));
         let poll_dirs = dirs.clone();
+        let problem = dirs.problem.clone();
         let daemon_dir = dirs.daemon.clone();
         let poll_rush = Arc::clone(&rush_program);
         let poll_daemon = Arc::clone(&daemon);
@@ -962,6 +1005,9 @@ impl RushBridge {
                     }
                     if let Some(goes_on) = &mut handover {
                         **goes_on = supervisor.hands_over();
+                    }
+                    if let Some(problem) = &problem {
+                        snap.sync_state.clone_from(problem);
                     }
                     snap
                 };

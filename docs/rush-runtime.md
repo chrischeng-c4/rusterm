@@ -43,11 +43,16 @@ Claude Code 與 Codex 的行為都沒有實測。
 0.9.2 以前的版本把 `shims/` 與 `bin/` 放在 `~/Library/Application Support/<通道>/rush`。那些版本開的分頁，環境變數仍指向舊資料夾：
 
 - 舊資料夾保留，Rusterm 不刪除其中任何檔案。`shims/` 存在時，和新的一起指向目前的 `rush`；不存在時不建立。
-- 舊版本再次啟動時照舊使用舊資料夾，兩邊互不影響。
+- 舊版本再次啟動時照舊使用舊資料夾，不會改到新資料夾的檔案。
+- 限制：退回帶另一個 rush commit 的舊版、再回到新版時，新資料夾的 `rush.previous` 可能指向過時的版本（`bin/current` 已經在，不再參考舊資料夾），面板顯示 Restart required。舊 daemon 照常工作；處理方式見 [bundled-rush.md](bundled-rush.md#daemon-換版)。
 - 這些分頁照常工作，但在禁讀 Application Support 的 sandbox 裡仍然不能執行指令：**要重新開啟分頁**。
 - shim 資料夾由 `rustermd` 決定。更新後仍在執行的舊 `rustermd`（「Restart Rusterm」只換視窗）開的**新分頁也用舊資料夾**：要 ⌘Q「全部停止並離開」一次，讓新版的 `rustermd` 啟動。
 - 新位置第一次建立副本時，`bin/current` 先指向舊 `bin/` 的目前副本，讓 `rush.previous` 指到 daemon 正在執行的版本（見 [bundled-rush.md](bundled-rush.md)）。
 - 舊資料夾的 `shims/` 與 `bin/` 可以在沒有任何 0.9.2 以前開的分頁、也不再回到舊版本之後手動刪除。新版的 `rush.previous` 可能仍指向舊 `bin/`，所以要等下一次 rush 換版之後。同一資料夾裡 daemon 的其他檔案不能刪。
+
+### 新資料夾不能用時
+
+`~/.<通道>`、其中的 `rush` 或 `shims` 是檔案、連結，或屬於別的使用者時，Rusterm 照舊使用舊資料夾（`~/Library/Application Support/<通道>/rush`），分頁仍有 shims。Settings 的「Rush daemon」那一列改顯示原因，例如 `Old shim folder · ~/.rusterm is a link`。這時在禁讀 Application Support 的 sandbox 裡不能執行指令。`rustermd` 在啟動時決定一次，改正後要重新啟動它。
 
 ## 檢查與修復
 
