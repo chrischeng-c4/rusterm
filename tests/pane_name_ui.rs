@@ -403,7 +403,7 @@ fn no_key_passes_the_field(app: &mut App, after: &str) {
 fn no_key_reaches_the_terminal_while_the_field_is_drawn() {
     let mut app = open_tabs("name-ui-keys", &[]);
     click(&mut app, "session-1", 1);
-    for letter in [",", "p"] {
+    for letter in [",", "p", "f"] {
         edit(&mut app);
         command(&mut app.harness, letter, false);
         app.settle();
@@ -445,10 +445,15 @@ fn no_key_reaches_the_terminal_while_the_field_is_drawn() {
             {"label": "Email", "description": "About Email."}
         ]
     }]});
+    let tab = app.ask("tab.list")["tabs"][1].clone();
     let mut asked = Command::new(env!("CARGO_BIN_EXE_rusterm"))
         .alone()
         .env("RUSTERM_SOCKET", &app.control)
-        .env("RUSTERM_SESSION_ID", "1")
+        .env("RUSTERM_SESSION_ID", tab["session_id"].to_string())
+        .env(
+            "RUSTERM_PROFILE_ID",
+            tab["profile_id"].as_str().expect("a profile"),
+        )
         .arg("ask")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -515,6 +520,7 @@ fn tab_settings_of_a_closed_tab_goes_with_it() {
     app.end(&asked).expect("closed");
     app.settle();
     assert!(!has(&app, "tab-settings-dialog"));
+    terminal_has_keys(&mut app);
 }
 
 #[test]

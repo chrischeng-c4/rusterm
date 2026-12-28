@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use surface::{Align, Edges, Length, Node, Role, Style};
-use surface_app::{Key, KeyPress, PointerButton, PointerInput, PointerPhase, View};
+use surface_app::{Key, KeyPress, ModalDismissal, PointerButton, PointerInput, PointerPhase, View};
 use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action};
 
@@ -21,6 +21,8 @@ use crate::{Rusterm, Session, Shared, Ui};
 pub(crate) const FIELD: &str = "tab-name-field";
 /// The field in Tab settings.
 pub(crate) const SETTING: &str = "tab-settings-name";
+/// How far apart the two presses of a double click can be.
+const NEAR: f32 = 4.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NameEdit {
@@ -33,23 +35,23 @@ pub(crate) struct NameEdit {
     settings: bool,
 }
 
-/// What the first press of a click was on. The second press of a double click
-/// belongs to it, wherever the strip stands by then.
+/// What the first press of a click was on, and where. The second press of a
+/// double click belongs to it, wherever the strip stands by then.
 #[derive(Default)]
 pub(crate) struct Presses {
-    first: RefCell<First>,
-    /// Said by an x, the field or a tab to the handlers around it, which get
-    /// the same press after it.
+    first: RefCell<Option<(First, (f32, f32))>>,
+    /// Said by a name or an x to the handler of its tab, which gets the same
+    /// press after it.
+    on_name: Cell<bool>,
     on_x: Cell<bool>,
-    on_field: Cell<bool>,
-    in_tab: Cell<bool>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 enum First {
-    #[default]
-    Elsewhere,
-    Tab(String),
+    /// The name of the tab with this `tab_id`.
+    Name(String),
+    /// Another part of a tab.
+    Tab,
     Close,
 }
 
@@ -175,6 +177,18 @@ impl Rusterm {
     }
 }
 
+/// A press outside of the field of the strip: keeps the name and closes the
+/// field, also with a name that is not allowed.
+fn leave(state: Shared, ui: &Ui) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        state.1.update(Rusterm::leave_name_edit);
+        if let Some(sessions) = &ui {
+            sessions.focus(state.0.with(Rusterm::shown_live));
+        }
+    })
+}
+
 /// Ends the edit and gives the keyboard back to the terminal. A name that is
 /// not allowed leaves the field of the strip as it is.
 fn end(state: Shared, ui: &Ui, keep: bool) -> Action {
@@ -215,15 +229,23 @@ fn primary_down(input: &PointerInput) -> bool {
     input.phase == PointerPhase::Down && input.button == Some(PointerButton::Primary)
 }
 
-/// Tells the handler of the tab that the press is on its x.
-pub(crate) fn on_close_press(close: V, presses: &Rc<Presses>) -> V {
+/// Tells the handler of the tab that the press is on its name or its x.
+fn told(part: V, presses: &Rc<Presses>, mark: fn(&Presses) -> &Cell<bool>) -> V {
     let presses = Rc::clone(presses);
-    close.on_pointer_input(move |input: PointerInput| {
+    part.on_pointer_input(move |input: PointerInput| {
         if primary_down(&input) {
-            presses.on_x.set(true);
+            mark(&presses).set(true);
         }
         None
     })
+}
+
+pub(crate) fn on_name_press(name: V, presses: &Rc<Presses>) -> V {
+    told(name, presses, |presses| &presses.on_name)
+}
+
+pub(crate) fn on_close_press(close: V, presses: &Rc<Presses>) -> V {
+    told(close, presses, |presses| &presses.on_x)
 }
 
 /// Shows the tab `tab_id` and edits its name in the strip.
@@ -246,8 +268,8 @@ fn place_of(state: Shared, tab_id: &str) -> Option<usize> {
 }
 
 /// The presses on a tab. A first press is noted and goes on to the tab or its
-/// x. A second one opens the name of the tab that the first was on, and never
-/// closes one. While a name is edited, one press keeps it and does its work.
+/// x. A second one opens the name of the tab whose name the first was on, and
+/// never closes one.
 pub(crate) fn on_tab_press(
     tab: V,
     presses: &Rc<Presses>,
@@ -260,81 +282,37 @@ pub(crate) fn on_tab_press(
         if !primary_down(&input) {
             return None;
         }
-        let on_x = presses.on_x.take();
-        presses.in_tab.set(true);
-        if presses.on_field.take() {
-            *presses.first.borrow_mut() = First::Elsewhere;
-            return None;
-        }
-        let edited = state.0.with(|rusterm| {
-            let edit = rusterm.name_edit_in(false);
-            edit.map(|edit| edit.tab_id.clone())
-        });
-        if input.click_count >= 2 {
-            let first = presses.first.borrow().clone();
-            return match first {
-                First::Tab(first) if input.click_count == 2 && edited.as_ref() != Some(&first) => {
-                    Some(edit_tab(state, &ui, &first))
-                }
-                First::Tab(_) => Some(action(|| {})),
-                First::Close if on_x => Some(action(|| {})),
-                _ => None,
-            };
-        }
-        *presses.first.borrow_mut() = if on_x {
-            First::Close
-        } else {
-            First::Tab(tab_id.clone())
-        };
-        edited.as_ref()?;
-        // The strip moves when the field goes, so the release would miss.
-        let (ui, tab_id) = (ui.clone(), tab_id.clone());
-        Some(action(move || {
-            state.1.update(Rusterm::leave_name_edit);
-            let Some(index) = place_of(state, &tab_id) else {
-                return;
-            };
-            if on_x {
-                crate::close_tab(state, &ui, Some(index))();
-            } else {
-                crate::select(state.1, &ui, move |rusterm| rusterm.select_session(index))();
-                if let Some(sessions) = &ui {
-                    sessions.focus(state.0.with(Rusterm::shown_live));
-                }
-            }
-        }))
-    })
-}
-
-/// The presses that no tab took: in the strip, where the second press of a
-/// double click can be beside its tab, and in the rest of the window.
-pub(crate) fn on_window_press(view: V, presses: &Rc<Presses>, state: Shared, ui: &Ui) -> V {
-    let (presses, ui) = (Rc::clone(presses), ui.clone());
-    view.on_pointer_input(move |input: PointerInput| {
-        if !primary_down(&input) {
-            return None;
-        }
-        let in_tab = presses.in_tab.take();
-        presses.on_x.set(false);
-        if presses.on_field.take() || in_tab {
-            return None;
-        }
-        if input.click_count >= 2 {
-            let first = presses.first.borrow().clone();
-            return match first {
-                First::Tab(first) if input.click_count == 2 => Some(edit_tab(state, &ui, &first)),
-                _ => None,
-            };
-        }
-        *presses.first.borrow_mut() = First::Elsewhere;
-        // Nothing moves where this press is, so it goes on to do its work.
+        let (on_name, on_x) = (presses.on_name.take(), presses.on_x.take());
+        // The field is modal, so this press is in it.
         if state
             .0
             .with(|rusterm| rusterm.name_edit_in(false).is_some())
         {
-            state.1.update(Rusterm::leave_name_edit);
+            return None;
         }
-        None
+        if input.click_count < 2 {
+            let part = if on_x {
+                First::Close
+            } else if on_name {
+                First::Name(tab_id.clone())
+            } else {
+                First::Tab
+            };
+            *presses.first.borrow_mut() = Some((part, input.position));
+            return None;
+        }
+        let (first, at) = presses.first.borrow().clone()?;
+        let (x, y) = input.position;
+        // A press that no tab saw can be between the two.
+        if (x - at.0).abs() > NEAR || (y - at.1).abs() > NEAR {
+            return None;
+        }
+        match first {
+            First::Name(first) if input.click_count == 2 => Some(edit_tab(state, &ui, &first)),
+            First::Name(_) | First::Tab => Some(action(|| {})),
+            First::Close if on_x => Some(action(|| {})),
+            First::Close => None,
+        }
     })
 }
 
@@ -393,21 +371,22 @@ fn sides(width: f32) -> Edges {
     }
 }
 
-/// The field in the place of the name in the tab strip. A press outside of it
-/// keeps the name, Escape keeps the old one.
-pub(crate) fn strip_field(
-    edit: &NameEdit,
-    window: f32,
-    presses: &Rc<Presses>,
-    state: Shared,
-    ui: &Ui,
-) -> V {
+/// The field in the place of the name in the tab strip. It is modal: a press
+/// outside of it keeps the name and does nothing else, Escape keeps the old
+/// one.
+pub(crate) fn strip_field(edit: &NameEdit, window: f32, state: Shared, ui: &Ui) -> V {
     let key_ui = ui.clone();
     let len = edit.text.len();
+    let name = edit.text.trim();
+    let refused = !name.is_empty() && crate::pane_name::checked(name).is_err();
     let style = type_style(12.5, ON_SURFACE, UI_FONT_FAMILY)
         .height(Length::Px(22.))
         .grow(1.);
-    let node = crate::look::focusable(Role::TextInput, "Tab name", style);
+    let mut node = crate::look::focusable(Role::TextInput, "Tab name", style);
+    // The amber frame alone says that the name is refused.
+    if refused {
+        node = node.focus_color(surface::Color::TRANSPARENT);
+    }
     let field = input(state, FIELD, &edit.text, node).on_key(move |press: &KeyPress| {
         let done = matches!(press.key, Key::Enter | Key::Tab) && press.modifiers.is_empty();
         move_caret(press, FIELD, len, &key_ui).or_else(|| done.then(|| end(state, &key_ui, true)))
@@ -418,18 +397,13 @@ pub(crate) fn strip_field(
         .width(Length::Px(width))
         .height(Length::Px(26.))
         .radius(8.);
-    let name = edit.text.trim();
-    let refused = !name.is_empty() && crate::pane_name::checked(name).is_err();
     let border = if refused { WAITING } else { PRIMARY };
-    let presses = Rc::clone(presses);
+    // A modal needs an id.
     boxed("tab-name-edit", style, (2., border), field)
-        .on_pointer_input(move |input: PointerInput| {
-            if primary_down(&input) {
-                presses.on_field.set(true);
-            }
-            None
-        })
-        .on_cancel_within(end(state, ui, false))
+        .modal_overlay(leave(state, ui))
+        .modal_dismissal(ModalDismissal::EscapeOrOutside)
+        .modal_escape_with(end(state, ui, false))
+        .modal_initial_focus(FIELD)
 }
 
 /// The part **Name** of Tab settings.

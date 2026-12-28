@@ -310,7 +310,7 @@ pub fn window(app: &Rusterm, state: Shared, ui: &Ui) -> V {
         .styled(Style::row().grow(1.).clip(true))
         .shrink_to_fit_height();
     let body = View::new(body).children([sidebar(app, state, ui), main_area(app, state, ui)]);
-    let window = View::new(
+    View::new(
         Node::new(Role::Window, crate::names::CLI)
             .id("window")
             .styled(
@@ -335,8 +335,7 @@ pub fn window(app: &Rusterm, state: Shared, ui: &Ui) -> V {
             .chain(workspace_sort_menu(app, state, ui))
             .chain(workspace_context_menu(app, state, ui))
             .chain(crate::picker::view(app, state, ui)),
-    );
-    crate::name_edit::on_window_press(window, &app.presses, state, ui)
+    )
 }
 
 fn dialog_theme() -> &'static Theme {
@@ -1212,12 +1211,6 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
             parts.extend(notice.into_iter().flatten());
             let body = Live::view(&live, session.tty_parent.is_none(), move || {
                 state.0.with(|rusterm| rusterm.filter_focused.set(false));
-                if state
-                    .0
-                    .with(|rusterm| rusterm.name_edit_in(false).is_some())
-                {
-                    state.1.update(Rusterm::leave_name_edit);
-                }
             });
             parts.extend(pane(body));
             let asked = state
@@ -1890,12 +1883,13 @@ fn tab_name(
     ui: &Ui,
 ) -> V {
     if let Some(edit) = app.name_edit_in(false).filter(|_| selected) {
-        return crate::name_edit::strip_field(edit, app.window.0, &app.presses, state, ui);
+        return crate::name_edit::strip_field(edit, app.window.0, state, ui);
     }
     let name = Node::new(Role::Group, "")
         .id(format!("session-name-{index}"))
         .styled(Style::row().align(Align::Center));
-    View::new(name).children([medium(shown, 12.5, name_ink(session, ON_SURFACE))])
+    let name = View::new(name).children([medium(shown, 12.5, name_ink(session, ON_SURFACE))]);
+    crate::name_edit::on_name_press(name, &app.presses)
 }
 
 fn tab(
