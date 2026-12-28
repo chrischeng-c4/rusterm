@@ -41,13 +41,14 @@ impl Cancel {
     }
 }
 
-/// What the window is told when the time of the caller is over.
+/// Who asks.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Late {
-    /// Nothing: the caller leaves.
-    Leave,
-    /// That the question went back to the agent, which shows it itself.
-    SayBack,
+pub(crate) enum Asker {
+    /// `rusterm ask` or the MCP tool.
+    Command,
+    /// The hook of an agent's own tool. Its texts may be longer, and it tells
+    /// the window when the question goes back to the agent.
+    Hook,
 }
 
 /// Asks the window at `socket`. `patience` is for the window to take the
@@ -58,12 +59,20 @@ pub(crate) fn ask(
     patience: Duration,
     take: Option<Duration>,
     cancel: &Cancel,
-    late: Late,
+    asker: Asker,
 ) -> Result<Option<Value>, String> {
     let start = Instant::now();
     // The window checks it again.
-    super::parse(input)?;
-    let mut params = json!({ "questions": input["questions"] });
+    let request = json!({ "questions": input["questions"] });
+    let mut params = request.clone();
+    match asker {
+        // Only here may the request have no other field.
+        Asker::Command => super::parse(input)?,
+        Asker::Hook => {
+            params[super::HOOK] = true.into();
+            super::parse_hook(&request)?
+        }
+    };
     crate::cli::add_caller(socket, &mut params)?;
     if params.get("_caller").is_none() {
         return Err(format!(
@@ -100,7 +109,7 @@ pub(crate) fn ask(
         match read(&mut reader, start, limit) {
             _ if cancel.is_cancelled() => return Ok(None),
             Read::Late if waits => {
-                if late == Late::SayBack {
+                if asker == Asker::Hook {
                     let _ = (&stream).write_all(BACK);
                 }
                 return Ok(Some(super::not_answered("timeout")));

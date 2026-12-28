@@ -62,13 +62,14 @@ fn answer(socket: &Path, take: Duration, input: &str) -> Option<Value> {
     let request = request(tool)?;
     let patience = crate::control::limits().caller;
     let cancel = client::Cancel::default();
+    end_with_the_parent(cancel.clone());
     let answer = client::ask(
         socket,
         &request,
         patience,
         Some(take),
         &cancel,
-        client::Late::SayBack,
+        client::Asker::Hook,
     )
     .ok()??;
     let answers = answers(&tool["questions"], &answer)?;
@@ -79,6 +80,24 @@ fn answer(socket: &Path, take: Duration, input: &str) -> Option<Value> {
         "permissionDecision": "allow",
         "updatedInput": updated,
     }}))
+}
+
+/// How often the program looks whether the script that started it is there.
+const PARENT: Duration = Duration::from_millis(500);
+
+/// Ends the call when the script that waits for the answer is gone: nobody
+/// would get it. A signal of Claude Code reaches the script alone, at times.
+fn end_with_the_parent(cancel: client::Cancel) {
+    let parent = std::os::unix::process::parent_id();
+    // Without a thread the question stays until the hook's time is over.
+    let _ = std::thread::Builder::new()
+        .name("rusterm-ask-hook".into())
+        .spawn(move || {
+            while std::os::unix::process::parent_id() == parent {
+                std::thread::sleep(PARENT);
+            }
+            cancel.cancel();
+        });
 }
 
 /// Whether `value` is an object with no other field than these.
@@ -129,7 +148,7 @@ fn request(tool: &Value) -> Option<Value> {
         }));
     }
     let request = json!({ "questions": all });
-    super::parse(&request).ok()?;
+    super::parse_hook(&request).ok()?;
     Some(request)
 }
 

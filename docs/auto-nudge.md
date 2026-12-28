@@ -197,7 +197,8 @@ ends by itself. The same message is never judged twice.
 ### Beside a question of `ask_user`
 
 While the window shows a panel below a tab (a question of
-[ask-user.md](ask-user.md), or the notice that one went without an answer),
+[ask-user.md](ask-user.md), or the notice that one went without an answer; not
+the notice that one [went back to the agent](ask-user.md#the-question-tool-of-claude-code)),
 Auto-Ask leaves the tab alone, with Rules only too: no line is typed, no call
 starts, and a running call is ended. Claude Code lets a long call of a tool go to
 the background and can then end its turn while its question still waits. The

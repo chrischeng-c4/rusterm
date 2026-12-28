@@ -118,7 +118,14 @@ impl Waiting {
 impl Asks {
     /// Keeps the text of a question whose caller left, and of those before
     /// it, as many as a tab can have waiting.
-    fn keep(&mut self, one: &Waiting) {
+    fn keep(&mut self, one: &Waiting, back: bool) {
+        // The notice says of all its questions that they went back, or of
+        // none.
+        if back && !self.notices.contains_key(&one.session) {
+            self.went_back.insert(one.session);
+        } else if !back {
+            self.went_back.remove(&one.session);
+        }
         let texts = self.notices.entry(one.session).or_default();
         texts.push(one.copy());
         let over = texts.len().saturating_sub(OF_A_TAB);
@@ -153,7 +160,15 @@ impl Asks {
     /// one went without an answer.
     pub(crate) fn panels(&self) -> Vec<SessionId> {
         let waiting = self.waiting.iter().map(|one| one.session);
-        let mut all: Vec<_> = waiting.chain(self.notices.keys().copied()).collect();
+        let mut all: Vec<_> = waiting
+            .chain(
+                // A question that went back is one of the agent's own screen.
+                self.notices
+                    .keys()
+                    .filter(|id| !self.went_back.contains(id))
+                    .copied(),
+            )
+            .collect();
         all.sort_unstable();
         all.dedup();
         all
@@ -286,7 +301,11 @@ fn check(shared: Shared, params: &Value) -> Result<Checked, String> {
             _ => Err("Unknown originating session"),
         }
     })?;
-    let questions = super::parse(&json!({ "questions": params["questions"] }))?;
+    let request = json!({ "questions": params["questions"] });
+    let questions = match params[super::HOOK] == true {
+        true => super::parse_hook(&request)?,
+        false => super::parse(&request)?,
+    };
     shared.0.with(|h| {
         let of_tab = h.asks.waiting.iter().filter(|one| one.session == id);
         if of_tab.count() >= OF_A_TAB {
@@ -322,11 +341,7 @@ pub(crate) fn left(shared: Shared, sessions: &Rc<Sessions>, params: &Value) {
             .of(h.asks.waiting[at].session)
             .is_some_and(|one| one.token == token);
         let one = h.asks.waiting.remove(at);
-        h.asks.keep(&one);
-        match back {
-            true => h.asks.went_back.insert(one.session),
-            false => h.asks.went_back.remove(&one.session),
-        };
+        h.asks.keep(&one, back);
         if shown {
             next = h.asks.freshen(one.session).map(|line| (one.session, line));
         }

@@ -422,9 +422,11 @@ fn name_of(one: &Waiting, n: usize, of: &Of, shares: bool) -> V {
     if chosen {
         style = style.background(SECONDARY_CONTAINER);
     }
-    if shares {
-        style = style.grow(1.).width(Length::Px(0.));
-    }
+    // In the line of the header it gives way, and its name ends in "…".
+    style = match shares {
+        true => style.grow(1.).width(Length::Px(0.)),
+        false => style.shrink(1.),
+    };
     let name = format!("Question {}: {}", n + 1, question.name);
     let node = focusable(Role::Tab, name, style)
         .id(format!("ask-tab-{n}"))
@@ -432,7 +434,10 @@ fn name_of(one: &Waiting, n: usize, of: &Of, shares: bool) -> V {
         .shrink_to_fit_width();
     let mark = match done {
         true => symbol(&format!("ask-tab-{n}-done"), MaterialSymbol::Check, DONE),
-        false => medium(&(n + 1).to_string(), 12., color),
+        // It keeps its width whatever the names need.
+        false => {
+            whole(line_of(&(n + 1).to_string(), 12., color, 500).id(format!("ask-tab-{n}-number")))
+        }
     };
     View::new(node)
         .children([
@@ -451,7 +456,8 @@ fn name_of(one: &Waiting, n: usize, of: &Of, shares: bool) -> V {
                         .styled(
                             type_style(12., color, UI_FONT_FAMILY)
                                 .font_weight(500)
-                                .height(Length::Px(18.)),
+                                .height(Length::Px(18.))
+                                .shrink(1.),
                         ),
                 ),
             },

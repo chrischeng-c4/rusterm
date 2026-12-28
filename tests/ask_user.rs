@@ -2261,69 +2261,41 @@ fn a_notice_of_two_questions_says_went_back_only_when_both_did() {
     let mut first = caller.ask(&[], &login());
     window.shows("ask-panel");
     let hook = caller.hook(
-        &["--timeout", "2"],
+        &["--timeout", "3"],
         &hook_input("AskUserQuestion", tea()).to_string(),
     );
-    says_nothing(&mut window, hook, "late");
-    window.shows("ask-notice");
+    // The second one is in the line. The first one goes, and then the second.
+    let_pass(&mut window, Duration::from_millis(800));
     first.kill().expect("the caller ends");
     first.wait().expect("the caller ends");
+    says_nothing(&mut window, hook, "late");
     window.until("the question", |w| !w.has("ask-panel"));
     let said = window.texts();
     assert!(said.contains("no longer waits"), "{said}");
     assert!(!said.contains("went back to the agent"), "{said}");
 }
 
-/// Claude Code ends its hook with a signal to the script. The program that it
-/// started must not stay and wait.
+/// Claude Code ends its hook with a signal to the script, and a script that is
+/// killed can tell its program nothing. The program ends when it has no parent.
 #[test]
-fn a_signal_to_the_script_ends_the_program_that_asks() {
-    use std::os::unix::fs::PermissionsExt;
-    let folder = PathBuf::from(format!("/tmp/rt-ask-signal-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(&folder).unwrap();
-    let stand_in = folder.join("stand-in");
-    let id_file = folder.join("id");
-    let text = format!(
-        "#!/bin/sh\necho $$ > '{}'\nexec /bin/sleep 30\n",
-        id_file.display()
-    );
-    std::fs::write(&stand_in, text).unwrap();
-    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+fn a_program_whose_script_is_gone_takes_its_question_with_it() {
+    let mut window = Window::open();
+    let caller = window.caller();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin/hooks/ask");
-    for signal in [libc::SIGTERM, libc::SIGHUP] {
-        let _ = std::fs::remove_file(&id_file);
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
         let mut command = Command::new("/bin/sh");
         command.alone();
-        command
-            .arg(&script)
-            .env("RUSTERM_SESSION_ID", "7")
-            .env("RUSTERM_SOCKET", "/tmp/made-up.sock")
-            .env("RUSTERM_ASK_HOOK", &stand_in);
-        let mut run = start(&mut command, "{}");
-        let deadline = Instant::now() + LIMIT;
-        let id = loop {
-            let written = std::fs::read_to_string(&id_file).unwrap_or_default();
-            if let Ok(id) = written.trim().parse::<libc::pid_t>() {
-                break id;
-            }
-            assert!(Instant::now() < deadline, "the program did not start");
-            thread::sleep(Duration::from_millis(10));
-        };
+        caller.environment(&mut command);
+        command.arg(&script).env("RUSTERM_ASK_HOOK", BIN);
+        let input = hook_input("AskUserQuestion", tea()).to_string();
+        let mut run = start(&mut command, &input);
+        window.shows("ask-panel");
         // To the script alone.
         // SAFETY: the id of a child of this test.
         unsafe { libc::kill(run.id() as libc::pid_t, signal) };
         run.wait().expect("the script");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        // SAFETY: signal 0 only asks whether the process is there.
-        while unsafe { libc::kill(id, 0) } == 0 {
-            if Instant::now() > deadline {
-                // SAFETY: the stand-in of this test.
-                unsafe { libc::kill(id, libc::SIGKILL) };
-                panic!("signal {signal}: the program still runs");
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        window.gone("ask-panel");
+        window.shows("ask-notice");
+        window.press("ask-notice-dismiss");
     }
-    let _ = std::fs::remove_dir_all(&folder);
 }
