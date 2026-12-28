@@ -5,7 +5,7 @@
 mod home;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -158,10 +158,14 @@ impl Window {
 
     fn press(&mut self, id: &str) {
         self.shows(id);
-        self.harness
-            .runtime_mut()
-            .activate(id)
-            .unwrap_or_else(|why| panic!("{id}: {why:?}"));
+        // A question that took the place of another one takes no click for a
+        // moment.
+        let deadline = Instant::now() + LIMIT;
+        while let Err(why) = self.harness.runtime_mut().activate(id) {
+            assert!(Instant::now() < deadline, "{id}: {why:?}");
+            self.harness.take_wake(Duration::from_millis(20));
+            self.harness.draw();
+        }
         self.harness.draw();
     }
 
@@ -948,4 +952,317 @@ fn a_cancelled_call_and_a_closed_input_take_the_question_away() {
     mcp.close();
     window.gone("ask-panel");
     window.shows("ask-notice");
+}
+
+fn command_j() -> Modifiers {
+    Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    }
+}
+
+/// Draws for `time`, as the app does while nothing happens.
+fn let_pass(window: &mut Window, time: Duration) {
+    let end = Instant::now() + time;
+    while Instant::now() < end {
+        window.harness.take_wake(Duration::from_millis(20));
+        window.harness.draw();
+    }
+}
+
+/// Two calls of one tab, the first one shown.
+fn two_calls(window: &mut Window, caller: &Caller) -> (Child, Child) {
+    let first = caller.ask(&[], &call(&[question("A", "Keep it?", &["Keep", "Move"])]));
+    window.shows("ask-panel");
+    let second = caller.ask(
+        &[],
+        &call(&[question("B", "And the old one?", &["Delete", "Stay"])]),
+    );
+    let_pass(window, Duration::from_millis(600));
+    assert!(window.texts().contains("Keep it?"));
+    (first, second)
+}
+
+#[test]
+fn a_replaced_question_gets_no_key_and_no_click_that_was_meant_for_the_other() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    window.harness.draw();
+    let terminal = window.focused();
+    let (mut first, mut second) = two_calls(&mut window, &caller);
+    window.key(Key::Character("j".into()), command_j());
+    assert!(window.focused().unwrap_or_default().starts_with("ask-"));
+
+    first.kill().unwrap();
+    first.wait().unwrap();
+    window.until("the next question", |w| {
+        w.texts().contains("And the old one?")
+    });
+    window.harness.settle(Duration::from_millis(50), LIMIT);
+    window.harness.draw();
+    // A click at once does nothing, on a choice or on Close.
+    let _ = window.harness.runtime_mut().activate("ask-close");
+    window.harness.draw();
+    assert!(window.has("ask-panel"));
+    assert_eq!(
+        window.focused(),
+        terminal,
+        "the keyboard is in the terminal"
+    );
+    window.key(Key::Character("1".into()), Modifiers::default());
+    window.key(Key::Enter, Modifiers::default());
+    let_pass(&mut window, Duration::from_millis(600));
+    assert!(second.try_wait().unwrap().is_none(), "nothing was answered");
+
+    window.press("ask-option-1");
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(second)["answers"][0]["chosen"],
+        json!(["Stay"])
+    );
+}
+
+#[test]
+fn the_notice_stays_above_the_next_question_and_its_answer() {
+    const GONE: &str = "The agent no longer waits for an answer";
+    let mut window = Window::open();
+    let caller = window.caller();
+    let (mut first, second) = two_calls(&mut window, &caller);
+    first.kill().unwrap();
+    first.wait().unwrap();
+    window.shows("ask-notice");
+    assert!(window.has("ask-panel"), "the next question is below it");
+    assert!(window.texts().contains(GONE));
+    let_pass(&mut window, Duration::from_millis(600));
+    window.press("ask-option-0");
+    window.press("ask-send");
+    window.answer_of(second);
+    window.shows("ask-answered");
+    assert!(window.has("ask-notice"), "both are said");
+    assert!(window.texts().contains("Answered: Delete"));
+}
+
+#[test]
+fn a_tab_that_was_closed_and_reopened_waits_for_nothing() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let before = window.status(&caller);
+    let asked = caller.ask(&[], &login());
+    window.shows("ask-panel");
+    window.rpc("tab.open", json!({}));
+    window.rpc("tab.close", json!({"session_id": caller.session}));
+    assert_eq!(window.answer_of(asked), not_answered("tab_closed"));
+    window.rpc("tab.reopen", json!({}));
+    window.until("the tab", |w| !w.has("ask-panel"));
+    assert_eq!(window.status(&caller), before);
+    assert!(!window.texts().contains("Waiting for your answer"));
+}
+
+#[test]
+fn the_line_of_the_answer_goes_away() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &login());
+    window.press("ask-option-0");
+    window.press("ask-send");
+    window.answer_of(asked);
+    window.shows("ask-answered");
+    let start = Instant::now();
+    window.gone("ask-answered");
+    assert!(start.elapsed() > Duration::from_secs(1));
+}
+
+#[test]
+fn an_own_answer_takes_no_control_characters() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &login());
+    write_own(&mut window, "a\u{7}b\u{202e}c\u{1b}[2J");
+    window.press("ask-send");
+    assert_eq!(window.answer_of(asked)["answers"][0]["own"], "abc[2J");
+}
+
+#[test]
+fn a_temporary_terminal_cannot_ask() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let out = PathBuf::from(format!("/tmp/rt-ask-tty-{}", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    let script = format!(
+        "printf %s '{}' | '{BIN}' ask >'{}' 2>&1; sleep 30",
+        login(),
+        out.display()
+    );
+    let mut command = Command::new(BIN);
+    command.alone();
+    caller.environment(&mut command);
+    let mut tty = start(command.args(["tty", "--", "/bin/sh", "-c", &script]), "");
+    window.until("the refusal", |_| {
+        std::fs::read_to_string(&out).is_ok_and(|said| said.contains("originating"))
+    });
+    assert!(!window.has("ask-panel"));
+    tty.kill().unwrap();
+    tty.wait().unwrap();
+    let _ = std::fs::remove_file(&out);
+}
+
+#[test]
+fn a_caller_of_another_profile_cannot_ask() {
+    let mut window = Window::open();
+    let mut caller = window.caller();
+    caller.profile = "nobody".into();
+    let asked = caller.ask(&[], &login());
+    let (code, _, err) = window.end_of(asked);
+    assert_eq!(code, 1);
+    assert!(err.contains("profile"), "{err}");
+    window.harness.draw();
+    assert!(!window.has("ask-panel"));
+}
+
+/// The first line of the window for one call of `session`, and the connection
+/// that keeps the question.
+fn ask_raw(window: &mut Window, caller: &Caller, session: u64) -> (UnixStream, Value) {
+    let mut stream = UnixStream::connect(&window.socket).expect("the window listens");
+    let request = json!({"id": 1, "method": "ask.user", "params": {
+        "questions": login()["questions"],
+        "_caller": {"session_id": session, "profile_id": caller.profile},
+    }});
+    writeln!(stream, "{request}").unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(10)))
+        .unwrap();
+    let deadline = Instant::now() + LIMIT;
+    let mut line = Vec::new();
+    while !line.ends_with(b"\n") {
+        let mut byte = [0];
+        if let Ok(1) = stream.read(&mut byte) {
+            line.push(byte[0]);
+            continue;
+        }
+        assert!(Instant::now() < deadline, "no first line");
+        window.harness.take_wake(Duration::from_millis(5));
+    }
+    (stream, serde_json::from_slice(&line).expect("JSON"))
+}
+
+#[test]
+fn only_so_many_questions_wait_in_the_window() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let mut sessions = vec![caller.session];
+    for _ in 0..16 {
+        window.rpc("tab.open", json!({}));
+        let tabs = window.rpc("tab.list", json!({}));
+        for tab in tabs["tabs"].as_array().expect("tabs") {
+            if let Some(id) = tab["session_id"].as_u64() {
+                if !sessions.contains(&id) {
+                    sessions.push(id);
+                }
+            }
+        }
+    }
+    assert_eq!(sessions.len(), 17, "each new tab has a shell");
+    let mut held = Vec::new();
+    for &session in &sessions[..16] {
+        for _ in 0..4 {
+            let (stream, first) = ask_raw(&mut window, &caller, session);
+            assert_eq!(first["result"]["state"], "waiting", "{first}");
+            held.push(stream);
+        }
+    }
+    let (_, first) = ask_raw(&mut window, &caller, sessions[16]);
+    let why = first["error"].as_str().unwrap_or_default();
+    assert!(why.contains("64"), "{first}");
+}
+
+/// What the fonts of the app make of the panel. The harness counts 8 px for a
+/// character and never wraps.
+fn measured(window: &mut Window, size: (f32, f32)) -> impl Fn(&Window, &str) -> surface::Rect {
+    let mut fonts = surface_wgpu::TextSystem::default();
+    for font in rusterm::fonts() {
+        fonts.add_font(font);
+    }
+    window.harness.resize(size.0, size.1);
+    for _ in 0..4 {
+        window
+            .harness
+            .runtime_mut()
+            .render_extended(size.0, size.1, &mut fonts)
+            .expect("a frame");
+    }
+    |window: &Window, id: &str| {
+        let runtime = window.harness.runtime();
+        let node = runtime.dom().by_id(id).unwrap_or_else(|| panic!("no {id}"));
+        runtime.computed().expect("a layout").nodes[node.index()].bounds
+    }
+}
+
+#[test]
+fn long_texts_wrap_and_every_control_stays_in_the_window() {
+    let text = "Which of these ways should the sign-in of the new web page take, given \
+                that the old one is still used by some people who have not moved yet, and \
+                that the page has to be ready before the end of the month?"
+        .to_owned();
+    let about = "It keeps the accounts that exist and needs a second screen for people who \
+                 sign in for the first time, which takes a few days more to build and test.";
+    let one = |n: usize| {
+        let options: Vec<_> = (1..=4)
+            .map(|o| {
+                json!({"label": format!("Way number {o} with the longer name of it"),
+                       "description": about})
+            })
+            .collect();
+        json!({"name": format!("Sign-in part {n}"), "question": text, "options": options})
+    };
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &call(&[one(1), one(2), one(3), one(4)]));
+    window.shows("ask-panel");
+
+    for size in [(900., 600.), (1200., 800.)] {
+        let bounds = measured(&mut window, size);
+        let panel = bounds(&window, "ask-panel");
+        assert!(panel.height <= size.1 * 0.55, "{size:?}: {panel:?}");
+        for id in ["ask-fold", "ask-close", "ask-own", "ask-send"] {
+            let at = bounds(&window, id);
+            assert!(
+                at.x >= panel.x
+                    && at.x + at.width <= panel.x + panel.width
+                    && at.y >= panel.y
+                    && at.y + at.height <= panel.y + panel.height
+                    && at.y + at.height <= size.1,
+                "{size:?} {id}: {at:?} in {panel:?}"
+            );
+        }
+        for n in 0..4 {
+            let at = bounds(&window, &format!("ask-option-{n}"));
+            assert!(
+                at.x >= panel.x && at.x + at.width <= panel.x + panel.width,
+                "{size:?}: choice {n} {at:?} in {panel:?}"
+            );
+            assert!(at.height > 60., "the explanation wraps: {at:?}");
+        }
+        let asks = bounds(&window, "ask-question");
+        assert!(asks.height > 30., "the question wraps: {asks:?}");
+        assert!(asks.x + asks.width <= panel.x + panel.width, "{asks:?}");
+    }
+    assert!(window.texts().contains("Enter"), "the key is named");
+
+    window.harness.resize(900., 600.);
+    for _ in 0..4 {
+        window.press("ask-option-0");
+        window.press("ask-send");
+    }
+    window.shows("ask-row-3");
+    let bounds = measured(&mut window, (900., 600.));
+    let panel = bounds(&window, "ask-panel");
+    assert!(panel.height <= 600. * 0.55, "{panel:?}");
+    for id in ["ask-close", "ask-send", "ask-back"] {
+        let at = bounds(&window, id);
+        assert!(at.y + at.height <= panel.y + panel.height, "{id}: {at:?}");
+    }
+    let row = bounds(&window, "ask-row-0");
+    assert!(row.x + row.width <= panel.x + panel.width, "{row:?}");
+    window.press("ask-close");
+    window.answer_of(asked);
 }
