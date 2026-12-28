@@ -586,6 +586,10 @@ pub enum DaemonEvent {
         reason: String,
         debounce_ms: u64,
     },
+    /// The tabs that have a panel of a question in the window (#468).
+    AskingChanged {
+        sessions: Vec<SessionId>,
+    },
     JudgeChanged {
         settings: crate::judge::JudgeSettings,
     },
@@ -1298,6 +1302,12 @@ impl DaemonState {
     /// effective overrides) and broadcasts to attached listeners (`auto_nudge`).
     pub fn set_auto_nudge(&self, global: Option<bool>, sessions: Vec<(SessionId, bool)>) {
         self.emit_event(DaemonEvent::AutoNudgeConfigChanged { global, sessions });
+    }
+
+    /// Says which tabs have a panel of a question in the window: Auto-Ask
+    /// leaves them alone.
+    pub fn set_asking(&self, sessions: Vec<SessionId>) {
+        self.emit_event(DaemonEvent::AskingChanged { sessions });
     }
 
     /// Sets who judges before Auto-Ask (#468).

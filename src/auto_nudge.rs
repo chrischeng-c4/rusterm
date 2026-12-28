@@ -614,6 +614,9 @@ impl AutoNudgeEngine {
         Some(turn)
     }
 
+    /// Not written yet.
+    pub fn set_asking(&mut self, _sessions: &[u64]) {}
+
     pub fn set_judge(&mut self, settings: JudgeSettings) {
         if settings.judge != self.judge.judge {
             // What the judge of before still answers does not count.

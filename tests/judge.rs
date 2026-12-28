@@ -665,6 +665,8 @@ struct Tab<'a> {
     screen: &'a str,
     /// Claude has written no transcript yet.
     unwritten: bool,
+    /// The window has a question of this tab open before its turn ends.
+    asking: bool,
 }
 
 fn wait_for_file(file: &Path) -> String {
@@ -822,6 +824,7 @@ impl Desk {
             args,
             screen,
             unwritten,
+            asking,
         } = how;
         let folder = if folder.is_empty() { name } else { folder };
         let cwd = self.dir.join(folder);
@@ -853,6 +856,9 @@ impl Desk {
         let request = SpawnSessionRequest::from_options("devops".into(), opts, false);
         let tab = self.daemon.state().spawn_session(request).unwrap();
         let id = tab.id;
+        if asking {
+            self.daemon.state().set_asking(vec![id]);
+        }
         if known {
             let sessions = self.dir.join("sessions");
             fs::create_dir_all(&sessions).unwrap();
@@ -1605,4 +1611,94 @@ fn the_question_that_must_not_be_missed_is_shown_after_all() {
         let judged = after_none(text);
         assert!(typed(&judged).is_some(), "{text}");
     }
+}
+
+// The question tool of #466: while the window shows a panel of a question for
+// a tab, Auto-Ask leaves the tab alone. Claude Code can end its turn then, as
+// a call of a tool goes to the background after a while.
+
+#[test]
+fn a_tab_with_an_open_question_is_not_judged_and_gets_no_line() {
+    for settings in [HAIKU, JudgeSettings::default()] {
+        let (mut engine, at) = ended(settings);
+        engine.set_asking(&[1]);
+        assert_eq!(due(&mut engine, at, ASKS), Due::Nothing, "{settings:?}");
+        // Also a turn that ends while the panel is still there.
+        work_and_end(&mut engine, 0, at);
+        let later = at + Duration::from_secs(5);
+        assert_eq!(due(&mut engine, later, ASKS), Due::Nothing, "{settings:?}");
+    }
+}
+
+#[test]
+fn a_question_that_opens_takes_the_answer_of_the_judge_away() {
+    let (mut engine, at) = ended(HAIKU);
+    let asked = due(&mut engine, at, ASKS);
+    engine.set_asking(&[1]);
+    assert_eq!(
+        answer(&mut engine, asked, Verdict::Alone),
+        Judged::default()
+    );
+}
+
+#[test]
+fn after_the_question_the_next_turn_is_judged_as_usual() {
+    let (mut engine, at) = ended(HAIKU);
+    engine.set_asking(&[1]);
+    assert_eq!(due(&mut engine, at, ASKS), Due::Nothing);
+    engine.set_asking(&[]);
+    work_and_end(&mut engine, 0, at);
+    let later = at + Duration::from_secs(5);
+    let asked = due(&mut engine, later, ASKS);
+    let judged = answer(&mut engine, asked, Verdict::Alone);
+    assert_eq!(typed(&judged), Some(DECIDE_PROMPT));
+}
+
+#[test]
+fn rustermd_types_nothing_into_a_tab_with_a_panel() {
+    let desk = Desk::new("panel");
+    let how = Tab {
+        known: true,
+        asking: true,
+        ..Tab::default()
+    };
+    let id = desk.tab_of("one", ASKS, how);
+    // The one worker is through with the first tab when a later one is asked.
+    let other = "第 1 步完成了。要我繼續做第 2 步嗎？";
+    desk.tab("two", other);
+    let asked = desk
+        .asked
+        .recv_timeout(PATIENCE)
+        .expect("asked for the other");
+    assert_eq!(asked, other, "a call for the tab with a panel");
+    desk.answer.send(Ok(Verdict::Alone)).unwrap();
+    assert!(
+        desk.asked.try_recv().is_err(),
+        "a call for the tab with a panel"
+    );
+    assert!(!desk.text(id).contains("Decide this"), "{}", desk.text(id));
+}
+
+#[test]
+fn a_question_that_opens_ends_the_running_call() {
+    let (desk, _stand_in, id, child) = running("opens");
+    desk.daemon.state().set_asking(vec![id]);
+    ends(child);
+}
+
+/// An answer in the panel is no key in the terminal, and still the user's turn:
+/// the one line between two inputs of the user starts again.
+#[test]
+fn a_question_in_the_panel_counts_as_the_users_turn() {
+    let (mut engine, at) = ended(HAIKU);
+    let asked = due(&mut engine, at, ASKS);
+    assert!(typed(&answer(&mut engine, asked, Verdict::Alone)).is_some());
+    // The agent asks in the panel instead, and is answered there.
+    engine.set_asking(&[1]);
+    engine.set_asking(&[]);
+    work_and_end(&mut engine, 0, at);
+    let next = turn("t2", ASKS);
+    let later = at + Duration::from_secs(5);
+    let asked = engine.due(1, later, State::Done, None, 0, Some(&next), false);
+    assert!(matches!(asked, Due::Ask(_)), "{asked:?}");
 }
