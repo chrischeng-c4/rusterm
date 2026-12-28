@@ -577,6 +577,37 @@ fn the_states_in_pictures() {
     let typed = Event::Text("web-checkout".to_owned());
     host.runtime.dispatch(typed).unwrap();
     picture(&mut host, wide, "4-taken.bmp");
+
+    host.runtime.dispatch(Event::Cancel).unwrap();
+    layout(&mut host, wide);
+    let long = "一個很長很長很長很長很長很長很長很長的名字";
+    for (name, file) in [(long, "6-long-name.bmp"), ("abc", "6-after-long.bmp")] {
+        let params = serde_json::json!({"session_id": 2, "session_name": name});
+        ask(&mut host, "tab.rename", params);
+        layout(&mut host, wide);
+        press(&mut host, "session-name-2", 1);
+        press(&mut host, "session-name-2", 2);
+        picture(&mut host, wide, file);
+        host.runtime.dispatch(Event::Cancel).unwrap();
+        layout(&mut host, wide);
+    }
+    press(&mut host, "session-name-2", 1);
+    press(&mut host, "session-name-2", 2);
+    let typed = Event::Text("@all".to_owned());
+    host.runtime.dispatch(typed).unwrap();
+    host.runtime.key(&enter).unwrap();
+    picture(&mut host, wide, "7-refused.bmp");
+    host.runtime.dispatch(Event::Cancel).unwrap();
+
+    let low = (900., 600.);
+    layout(&mut host, low);
+    press(&mut host, "session-name-2", 1);
+    press(&mut host, "session-name-2", 2);
+    for _ in 0..3 {
+        host.serve_for(Duration::from_millis(100));
+        layout(&mut host, low);
+    }
+    picture(&mut host, low, "8-900x600.bmp");
 }
 
 type Painted = Host<surface_wgpu::TextSystem>;
