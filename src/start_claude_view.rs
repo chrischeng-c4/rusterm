@@ -477,6 +477,7 @@ pub(crate) fn watch(
         }
     });
     cx.receive(facts, move |(tab, facts)| {
+        crate::slow_record::came("start facts");
         set_state.update(|rusterm| {
             rusterm.shell_panel.facts.insert(tab, facts);
         });
