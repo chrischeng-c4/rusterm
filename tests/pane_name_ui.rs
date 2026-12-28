@@ -2,10 +2,14 @@
 
 mod support;
 
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use support::slow_app::{command, empty_home, wait, App, ECHO};
+use support::home::Alone;
+use support::slow_app::{command, empty_home, grid, wait, App, ECHO};
 use support::slow_daemon::SlowDaemon;
 use support::start_host::Host;
 use surface_app::{
@@ -500,6 +504,106 @@ fn a_narrow_window_shows_the_whole_field_and_the_x() {
         key(&mut app, Key::Escape);
         app.settle();
     }
+}
+
+/// A window on the `rustermd` that is running, with the tabs of `file`.
+fn window(daemon: PathBuf, control: PathBuf, file: PathBuf) -> weave_desktop::testing::Harness {
+    weave_desktop::testing::Harness::open(1000., 600., move |wake| {
+        rusterm::live_app_with_daemon_and_control(
+            move || wake.wake(),
+            || {
+                Ok(rusterm::Launch {
+                    options: support::sh(ECHO),
+                    fallback: false,
+                })
+            },
+            surface_platform::Clipboard::memory(),
+            Some(file),
+            Arc::new(rusterm::notify::NoopNotifier),
+            daemon,
+            Some(control),
+        )
+    })
+}
+
+fn saved_names(file: &Path) -> Vec<Value> {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return Vec::new();
+    };
+    let saved: Value = serde_json::from_str(&text).unwrap_or_default();
+    let mut names = Vec::new();
+    let mut left = vec![&saved];
+    while let Some(value) = left.pop() {
+        match value {
+            Value::Object(object) => {
+                names.extend(object.get("session_name").cloned());
+                left.extend(object.values());
+            }
+            Value::Array(array) => left.extend(array),
+            _ => {}
+        }
+    }
+    names
+}
+
+/// From the double click to a command that finds the tab by its name, after
+/// the window was started again.
+#[test]
+fn a_name_typed_in_the_window_is_saved_and_reaches_the_tab_after_a_restart() {
+    empty_home();
+    let folder = std::env::temp_dir().join(format!("rusterm-name-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("a folder");
+    let file = folder.join("workspaces.json");
+    let clipboard = surface_platform::Clipboard::memory();
+    let mut app = App::keeping("name-ui-e2e", clipboard, Some(file.clone()), |_| {});
+    app.second_tab();
+    app.settle();
+    app.print(1, "marker");
+
+    click(&mut app, "session-name-1", 1);
+    edit(&mut app);
+    type_text(&mut app, "cart");
+    key(&mut app, Key::Enter);
+    wait(&mut app.harness, "the saved name", |_| {
+        saved_names(&file).contains(&Value::from("cart"))
+    });
+
+    // The window goes, and `rustermd` keeps the terminals.
+    let control = app.control.with_extension("again");
+    let gone = std::mem::replace(
+        &mut app.harness,
+        window(app.daemon.socket.clone(), control.clone(), file.clone()),
+    );
+    drop(gone);
+    app.control = control.clone();
+    wait(&mut app.harness, "the tab again", |h| {
+        grid(h, 1).contains("got-marker")
+    });
+    app.settle();
+    assert_eq!(name_of(&mut app, 1), "cart");
+
+    let mut read = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .alone()
+        .env("RUSTERM_SOCKET", &control)
+        .args(["tab", "read", "cart"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the command");
+    let deadline = Instant::now() + support::PATIENCE;
+    while read.try_wait().expect("the command").is_none() {
+        app.harness.take_wake(Duration::from_millis(5));
+        assert!(Instant::now() < deadline, "no answer");
+    }
+    let read = read.wait_with_output().expect("its output");
+    let out = String::from_utf8_lossy(&read.stdout);
+    assert!(
+        read.status.success() && out.contains("got-marker"),
+        "{out}{}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    let _ = std::fs::remove_dir_all(folder);
 }
 
 /// The states of the design as pictures, drawn on the GPU with no window.
