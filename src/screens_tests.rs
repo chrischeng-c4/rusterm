@@ -7,7 +7,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-use surface::{ExtendedDisplayList, ExtendedPaintOp, FontFamily, NodeId, PaintOp};
+use surface::{ExtendedDisplayList, ExtendedPaintOp, FontFamily, NodeId, PaintOp, TextMeasurer};
 use surface_app::Runtime;
 use surface_wgpu::{Renderer, TextSystem};
 
@@ -707,6 +707,37 @@ fn scenes() -> Vec<Scene> {
     all
 }
 
+/// How long a window is drawn after it shows its scene.
+#[derive(Clone, Copy)]
+struct Wait {
+    /// Frames in a row without a wake.
+    quiet: usize,
+    /// The least number of frames.
+    rounds: usize,
+}
+
+/// For the walk over the tree: what a shell prints is not looked at.
+const FOR_THE_TEXTS: Wait = Wait {
+    quiet: 3,
+    rounds: 0,
+};
+/// For a picture: the first half second is for what a shell prints.
+const FOR_A_PICTURE: Wait = Wait {
+    quiet: 10,
+    rounds: 50,
+};
+
+/// A measurer with a cell for each letter. The family of a text is in its
+/// style and does not depend on the measure, and the real fonts take most of
+/// the time of a debug build.
+struct Cells;
+
+impl TextMeasurer for Cells {
+    fn measure(&mut self, text: &str, _: f32, _: Option<f32>) -> (f32, f32) {
+        (text.chars().count() as f32 * 8., 16.)
+    }
+}
+
 /// A window of a scene, with no window of the system.
 struct Win {
     runtime: Runtime<WeaveApp>,
@@ -717,7 +748,11 @@ struct Win {
 
 impl Win {
     /// The window of `scene`, once it shows what the scene is about.
-    fn open(scene: &Scene, text: &mut TextSystem) -> (Self, ExtendedDisplayList) {
+    fn open<T: TextMeasurer>(
+        scene: &Scene,
+        text: &mut T,
+        wait: Wait,
+    ) -> (Self, ExtendedDisplayList) {
         let woken = Arc::new(AtomicBool::new(false));
         let wake = Arc::clone(&woken);
         let wake: Wake = Box::new(move || wake.store(true, Ordering::Release));
@@ -733,17 +768,20 @@ impl Win {
             clock: 0.,
         };
         if let Some(button) = scene.press {
-            win.settle(text, |win| win.runtime.dom().by_id(button).is_some());
+            win.settle(text, wait, |win| win.runtime.dom().by_id(button).is_some());
             win.runtime.activate(button).expect("a button");
         }
-        let list = win.settle(text, |win| scene.marks.iter().all(|mark| win.has(mark)));
+        let list = win.settle(text, wait, |win| {
+            scene.marks.iter().all(|mark| win.has(mark))
+        });
         (win, list)
     }
 
     /// Draws until `done` holds for some frames without a wake.
-    fn settle(
+    fn settle<T: TextMeasurer>(
         &mut self,
-        text: &mut TextSystem,
+        text: &mut T,
+        wait: Wait,
         done: impl Fn(&Self) -> bool,
     ) -> ExtendedDisplayList {
         let mut quiet = 0;
@@ -760,8 +798,7 @@ impl Win {
                 .render_extended(self.size.0, self.size.1, text)
                 .expect("a frame");
             quiet = if !woke && done(self) { quiet + 1 } else { 0 };
-            // The first half second is for what a shell prints.
-            if quiet >= 10 && round >= 50 {
+            if quiet >= wait.quiet && round >= wait.rounds {
                 return list;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -902,13 +939,11 @@ fn add_fonts(text: &mut TextSystem) {
 
 #[test]
 fn every_text_names_a_family() {
-    let mut text = TextSystem::default();
-    add_fonts(&mut text);
     let mut found = BTreeSet::new();
     let mut seen = BTreeSet::new();
     for scene in scenes() {
         let ran = catch_unwind(AssertUnwindSafe(|| {
-            let (win, list) = Win::open(&scene, &mut text);
+            let (win, list) = Win::open(&scene, &mut Cells, FOR_THE_TEXTS);
             let mut all = win.without_family(&list);
             all.extend(win.other_family(&mut seen));
             all
@@ -973,7 +1008,7 @@ fn every_screen_in_pictures() {
     let mut failed = Vec::new();
     for scene in scenes() {
         let ran = catch_unwind(AssertUnwindSafe(|| {
-            let (_win, list) = Win::open(&scene, &mut renderer.text);
+            let (_win, list) = Win::open(&scene, &mut renderer.text, FOR_A_PICTURE);
             let file = into.join(format!("{}.bmp", scene.name));
             save(&mut renderer, &file, &list, scene.size);
         }));
