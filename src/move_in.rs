@@ -3023,6 +3023,8 @@ fn blank_like(proto: &SavedTab) -> SavedTab {
     tab.other_agent = None;
     tab.session_name = None;
     tab.former_name = None;
+    tab.named_here = false;
+    tab.claude_name = None;
     tab.last_status = None;
     tab.task_summary = None;
     tab.features = crate::store::FeatureOverrides::default();
@@ -3218,7 +3220,7 @@ fn merge_desk(mine: &mut SavedDesk, theirs: &SavedDesk, newer: bool) {
                 let slot = slots.iter_mut().flatten().nth(host).expect("a host");
                 slot.tab.pinned |= tab.pinned;
                 match (&slot.tab.session_name, &tab.session_name) {
-                    (None, Some(_)) => slot.tab.session_name.clone_from(&tab.session_name),
+                    (None, Some(_)) => take_name(&mut slot.tab, tab),
                     (Some(have), Some(name)) if have != name => {
                         slots[to].push(Slot {
                             tab: displaced_tab(tab, ids[0]),
@@ -3307,13 +3309,20 @@ fn merge_desk(mine: &mut SavedDesk, theirs: &SavedDesk, newer: bool) {
     }
 }
 
+/// The name of `from`, with what says where it came from.
+fn take_name(to: &mut SavedTab, from: &SavedTab) {
+    to.session_name.clone_from(&from.session_name);
+    to.named_here = from.named_here;
+    to.claude_name.clone_from(&from.claude_name);
+}
+
 /// What a tab of the other file adds to the matched tab. The result is the
 /// ids that the tab had and no longer holds: each gets a tab of its own.
 fn merge_tab(mine: &mut SavedTab, theirs: &SavedTab, newer: bool) -> Vec<String> {
     mine.pinned |= theirs.pinned;
     match (&mine.session_name, &theirs.session_name) {
-        (None, Some(_)) => mine.session_name.clone_from(&theirs.session_name),
-        (Some(_), Some(_)) if newer => mine.session_name.clone_from(&theirs.session_name),
+        (None, Some(_)) => take_name(mine, theirs),
+        (Some(_), Some(_)) if newer => take_name(mine, theirs),
         _ => {}
     }
     if mine.former_name.is_none() {
@@ -3459,6 +3468,8 @@ fn add_tab(
         own_waits: false,
         session_name: None,
         former_name: None,
+        named_here: false,
+        claude_name: None,
         last_status: None,
         task_summary: None,
         claude_efforts: Default::default(),
@@ -3713,6 +3724,23 @@ mod tests {
         // Above every process id of macOS.
         assert_eq!(Mac.start(200_001), None);
         assert_eq!(TABLES.with(std::cell::Cell::get), before);
+    }
+
+    #[test]
+    fn a_name_moves_in_with_where_it_came_from() {
+        let tab = |text: &str| serde_json::from_str::<SavedTab>(text).unwrap();
+        let theirs = tab(concat!(
+            r#"{"folder":null,"session_name":"mine","named_here":true,"#,
+            r#""claude_name":{"conversation":"one","name":"old"}}"#,
+        ));
+        let mut mine = tab(r#"{"folder":null}"#);
+        merge_tab(&mut mine, &theirs, false);
+        assert_eq!(mine.session_name.as_deref(), Some("mine"));
+        assert!(mine.named_here);
+        assert_eq!(mine.claude_name, theirs.claude_name);
+        let made = blank_like(&theirs);
+        assert!(!made.named_here);
+        assert_eq!(made.claude_name, None);
     }
 
     #[test]

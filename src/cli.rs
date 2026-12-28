@@ -134,6 +134,8 @@ pub struct RpcCall {
 pub enum Command {
     /// `ask [--timeout SECONDS]`.
     Ask(Option<std::time::Duration>),
+    /// The hook of an agent's own question tool (#469), with what follows it.
+    AskHook(Vec<String>),
     Help(HelpTopic),
     Pipeline(Vec<String>),
     Tty(Vec<String>),
@@ -270,6 +272,9 @@ fn execute_parsed<W: Write, E: Write>(
             }
         },
         Ok(Command::Mcp) => crate::mcp::run_stdio(),
+        Ok(Command::AskHook(args)) => {
+            crate::ask::hook::run(socket, &args, &mut io::stdin().lock(), stdout)
+        }
         Ok(Command::Ask(take)) => {
             crate::ask::run_cli(socket, take, &mut std::io::stdin().lock(), stdout, stderr)
         }
@@ -628,6 +633,7 @@ pub fn parse_command(
         }),
         "mcp" => Some(parse_mcp(rest)),
         "ask" => Some(parse_ask(rest)),
+        "ask-hook" => Some(Ok(Command::AskHook(rest.to_vec()))),
         "profile" => Some(parse_profile(rest)),
         "config" => Some(parse_config(rest)),
         "msg" => Some(parse_msg(rest, default_ws)),
@@ -773,6 +779,7 @@ fn parse_tab(args: &[String], default_ws: Option<&str>) -> Result<Command, Strin
         "focus" => parse_tab_id_only(rest, "tab.focus", "focus"),
         "pin" => parse_tab_pin(rest, false),
         "unpin" => parse_tab_pin(rest, true),
+        "rename" => parse_tab_rename(rest),
         "move" => parse_tab_move(rest),
         "sort" => parse_tab_sort(rest, default_ws),
         "close" => parse_tab_close(rest),
@@ -1475,6 +1482,7 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
     let mut branch: Option<String> = None;
     let mut base: Option<String> = None;
     let mut cmd: Option<String> = None;
+    let mut name: Option<String> = None;
     let mut reuse = false;
     let mut bg = false;
     let mut json_out = false;
@@ -1561,9 +1569,14 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
                 cmd = Some(arg["--cmd=".len()..].to_owned());
                 i += 1;
             }
+            "--session-name" => name = Some(take_value(args, &mut i, arg)?),
+            _ if arg.starts_with("--session-name=") => {
+                name = Some(arg["--session-name=".len()..].to_owned());
+                i += 1;
+            }
             other => {
                 return Err(format!(
-                    "unexpected argument '{other}' for '{CLI} tab open'. Usage: {CLI} tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>] [--reuse] [--bg] [--json]"
+                    "unexpected argument '{other}' for '{CLI} tab open'. Usage: {CLI} tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>] [--session-name <name>] [--reuse] [--bg] [--json]"
                 ));
             }
         }
@@ -1595,6 +1608,9 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
     if let Some(cmd) = cmd {
         params.insert("cmd".to_owned(), Value::String(cmd));
     }
+    if let Some(name) = name {
+        params.insert("session_name".to_owned(), Value::String(name));
+    }
     if bg {
         params.insert("focus".to_owned(), Value::Bool(false));
     }
@@ -1609,12 +1625,72 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
     }))
 }
 
+/// `tab rename <tab> <name>`. The word after the tab is the name, whatever it
+/// looks like.
+/// The arguments of a `tab` command without its first `--`, and from which one
+/// on each is a word, also when it starts with `-`.
+fn after_dashes(args: &[String]) -> (Vec<String>, usize) {
+    let mut kept = args.to_vec();
+    let words = kept.iter().position(|arg| arg == "--");
+    if let Some(at) = words {
+        kept.remove(at);
+    }
+    let words = words.unwrap_or(kept.len());
+    (kept, words)
+}
+
+/// `arg` where it can be a flag, else what no flag matches.
+fn flag(arg: &str, at: usize, words: usize) -> &str {
+    if at < words {
+        arg
+    } else {
+        ""
+    }
+}
+
+fn parse_tab_rename(args: &[String]) -> Result<Command, String> {
+    let usage = || {
+        concat!(
+            "Usage: ",
+            crate::names::cli!(),
+            " tab rename <tab> <name> [--json]"
+        )
+        .to_owned()
+    };
+    let mut tab = None;
+    let mut name = None;
+    let mut json_out = false;
+    let (args, words) = after_dashes(args);
+    for (i, arg) in args.iter().enumerate() {
+        match flag(arg, i, words) {
+            "--json" => json_out = true,
+            "" if arg == "--json" && name.is_some() => json_out = true,
+            "--help" | "-h" if tab.is_none() => return Ok(Command::Help(HelpTopic::Tab)),
+            _ if tab.is_none() => tab = Some(parse_session_id(arg, "rename")?),
+            _ if name.is_none() => name = Some(arg.clone()),
+            _ => return Err(usage()),
+        }
+    }
+    let (Some((key, id)), Some(name)) = (tab, name) else {
+        return Err(usage());
+    };
+    let mut params = Map::new();
+    params.insert(key.to_owned(), id);
+    params.insert("session_name".to_owned(), Value::String(name));
+    Ok(Command::Rpc(RpcCall {
+        method: "tab.rename",
+        params: Value::Object(params),
+        json: json_out,
+    }))
+}
+
 fn parse_tab_id_only(args: &[String], method: &'static str, verb: &str) -> Result<Command, String> {
     let mut session_id: Option<(&str, Value)> = None;
     let mut json_out = false;
 
-    for arg in args {
-        match arg.as_str() {
+    let (args, words) = after_dashes(args);
+    for (i, arg) in args.iter().enumerate() {
+        match flag(arg, i, words) {
             "--help" | "-h" => return Ok(Command::Help(HelpTopic::Tab)),
             "--json" => json_out = true,
             other if other.starts_with('-') => {
@@ -1622,13 +1698,13 @@ fn parse_tab_id_only(args: &[String], method: &'static str, verb: &str) -> Resul
                     "unknown flag '{other}' for '{CLI} tab {verb}'. Usage: {CLI} tab {verb} <id> [--json]"
                 ));
             }
-            other => {
+            _ => {
                 if session_id.is_some() {
                     return Err(format!(
-                        "unexpected argument '{other}' for '{CLI} tab {verb}'. Usage: {CLI} tab {verb} <id> [--json]"
+                        "unexpected argument '{arg}' for '{CLI} tab {verb}'. Usage: {CLI} tab {verb} <id> [--json]"
                     ));
                 }
-                session_id = Some(parse_session_id(other, verb)?);
+                session_id = Some(parse_session_id(arg, verb)?);
             }
         }
     }
@@ -1650,8 +1726,9 @@ fn parse_tab_close(args: &[String]) -> Result<Command, String> {
     let mut force = false;
     let mut json_out = false;
 
-    for arg in args {
-        match arg.as_str() {
+    let (args, words) = after_dashes(args);
+    for (i, arg) in args.iter().enumerate() {
+        match flag(arg, i, words) {
             "--help" | "-h" => return Ok(Command::Help(HelpTopic::Tab)),
             "--json" => json_out = true,
             "--force" => force = true,
@@ -1660,13 +1737,13 @@ fn parse_tab_close(args: &[String]) -> Result<Command, String> {
                     "unknown flag '{other}' for '{CLI} tab close'. Usage: {USAGE}"
                 ));
             }
-            other => {
+            _ => {
                 if session_id.is_some() {
                     return Err(format!(
-                        "unexpected argument '{other}' for '{CLI} tab close'. Usage: {USAGE}"
+                        "unexpected argument '{arg}' for '{CLI} tab close'. Usage: {USAGE}"
                     ));
                 }
-                session_id = Some(parse_session_id(other, "close")?);
+                session_id = Some(parse_session_id(arg, "close")?);
             }
         }
     }
@@ -1712,8 +1789,9 @@ fn parse_tab_pin(args: &[String], unpin_default: bool) -> Result<Command, String
     let mut pinned: Option<bool> = Some(!unpin_default);
     let mut json_out = false;
 
-    for arg in args {
-        match arg.as_str() {
+    let (args, words) = after_dashes(args);
+    for (i, arg) in args.iter().enumerate() {
+        match flag(arg, i, words) {
             "--help" | "-h" => return Ok(Command::Help(HelpTopic::Tab)),
             "--json" => json_out = true,
             "--unpin" if !unpin_default => pinned = Some(false),
@@ -1731,7 +1809,7 @@ fn parse_tab_pin(args: &[String], unpin_default: bool) -> Result<Command, String
                     "unknown flag '{other}' for '{CLI} tab {verb}'. Usage: {usage}"
                 ));
             }
-            other => {
+            _ => {
                 if session_id.is_some() {
                     let usage = if unpin_default {
                         concat!(crate::names::cli!(), " tab unpin <id> [--json]")
@@ -1742,10 +1820,10 @@ fn parse_tab_pin(args: &[String], unpin_default: bool) -> Result<Command, String
                         )
                     };
                     return Err(format!(
-                        "unexpected argument '{other}' for '{CLI} tab {verb}'. Usage: {usage}"
+                        "unexpected argument '{arg}' for '{CLI} tab {verb}'. Usage: {usage}"
                     ));
                 }
-                session_id = Some(parse_session_id(other, verb)?);
+                session_id = Some(parse_session_id(arg, verb)?);
             }
         }
     }
@@ -1791,10 +1869,11 @@ fn parse_tab_move(args: &[String]) -> Result<Command, String> {
     let mut target: Option<usize> = None;
     let mut json_out = false;
     let mut i = 0;
+    let (args, words) = after_dashes(args);
 
     while i < args.len() {
         let arg = args[i].as_str();
-        match arg {
+        match flag(arg, i, words) {
             "--help" | "-h" => return Ok(Command::Help(HelpTopic::Tab)),
             "--json" => {
                 json_out = true;
@@ -1824,10 +1903,10 @@ fn parse_tab_move(args: &[String]) -> Result<Command, String> {
                         "specify only one of --left, --right, or --to. Usage: {USAGE}"
                     ));
                 }
-                let raw = take_value(args, &mut i, "--to")?;
+                let raw = take_value(&args, &mut i, "--to")?;
                 target = Some(parse_non_negative_index(&raw, "--to")?);
             }
-            _ if arg.starts_with("--to=") => {
+            _ if flag(arg, i, words).starts_with("--to=") => {
                 if delta.is_some() || target.is_some() {
                     return Err(format!(
                         "specify only one of --left, --right, or --to. Usage: {USAGE}"
@@ -1841,13 +1920,13 @@ fn parse_tab_move(args: &[String]) -> Result<Command, String> {
                     "unknown flag '{other}' for '{CLI} tab move'. Usage: {USAGE}"
                 ));
             }
-            other => {
+            _ => {
                 if session_id.is_some() {
                     return Err(format!(
-                        "unexpected argument '{other}' for '{CLI} tab move'. Usage: {USAGE}"
+                        "unexpected argument '{arg}' for '{CLI} tab move'. Usage: {USAGE}"
                     ));
                 }
-                session_id = Some(parse_session_id(other, "move")?);
+                session_id = Some(parse_session_id(arg, "move")?);
                 i += 1;
             }
         }
@@ -1960,20 +2039,21 @@ fn parse_tab_read(args: &[String]) -> Result<Command, String> {
     let mut lines: Option<usize> = None;
     let mut json_out = false;
     let mut i = 0;
+    let (args, words) = after_dashes(args);
 
     while i < args.len() {
         let arg = args[i].as_str();
-        match arg {
+        match flag(arg, i, words) {
             "--help" | "-h" => return Ok(Command::Help(HelpTopic::Tab)),
             "--json" => {
                 json_out = true;
                 i += 1;
             }
             "--lines" | "-n" => {
-                let raw = take_value(args, &mut i, arg)?;
+                let raw = take_value(&args, &mut i, arg)?;
                 lines = Some(parse_lines(&raw)?);
             }
-            _ if arg.starts_with("--lines=") => {
+            _ if flag(arg, i, words).starts_with("--lines=") => {
                 lines = Some(parse_lines(&arg["--lines=".len()..])?);
                 i += 1;
             }
@@ -1982,13 +2062,13 @@ fn parse_tab_read(args: &[String]) -> Result<Command, String> {
                     "unknown flag '{other}' for '{CLI} tab read'. Usage: {CLI} tab read <id> [--lines <n>] [--json]"
                 ));
             }
-            other => {
+            _ => {
                 if session_id.is_some() {
                     return Err(format!(
-                        "unexpected argument '{other}' for '{CLI} tab read'. Usage: {CLI} tab read <id> [--lines <n>] [--json]"
+                        "unexpected argument '{arg}' for '{CLI} tab read'. Usage: {CLI} tab read <id> [--lines <n>] [--json]"
                     ));
                 }
-                session_id = Some(parse_session_id(other, "read")?);
+                session_id = Some(parse_session_id(arg, "read")?);
                 i += 1;
             }
         }
@@ -2222,8 +2302,9 @@ fn parse_config(args: &[String]) -> Result<Command, String> {
 fn parse_tab_auto_nudge(args: &[String], default_ws: Option<&str>) -> Result<Command, String> {
     let mut pos = Vec::new();
     let mut json_out = false;
-    for arg in args {
-        if arg == "--json" {
+    let (args, words) = after_dashes(args);
+    for (i, arg) in args.iter().enumerate() {
+        if flag(arg, i, words) == "--json" {
             json_out = true;
         } else {
             pos.push(arg.clone());
@@ -2254,18 +2335,25 @@ fn parse_tab_wait(args: &[String], default_ws: Option<&str>) -> Result<Command, 
     let mut target: Option<String> = None;
     let mut json_out = false;
     let mut i = 0;
+    let (args, words) = after_dashes(args);
     while i < args.len() {
-        match args[i].as_str() {
+        match flag(&args[i], i, words) {
             "--json" => {
                 json_out = true;
                 i += 1;
             }
             "--states" | "--timeout" => {
                 let flag = args[i].as_str();
-                let _ = take_value(args, &mut i, flag)?;
+                let _ = take_value(&args, &mut i, flag)?;
             }
             other if !other.starts_with('-') => {
-                target = Some(other.to_owned());
+                if target.is_some() {
+                    return Err(format!(
+                        "unexpected argument '{}' for '{CLI} tab wait'.",
+                        args[i]
+                    ));
+                }
+                target = Some(args[i].clone());
                 i += 1;
             }
             other => {
@@ -2303,10 +2391,13 @@ fn parse_msg(args: &[String], default_ws: Option<&str>) -> Result<Command, Strin
             let mut pos = Vec::new();
             let mut json_out = false;
             let mut when_idle = false;
+            let mut end_of_flags = false;
             for arg in rest {
                 match arg.as_str() {
                     "--json" => json_out = true,
                     "--when-idle" => when_idle = true,
+                    // Before a name that reads as a flag.
+                    "--" if pos.is_empty() && !end_of_flags => end_of_flags = true,
                     _ => pos.push(arg.clone()),
                 }
             }
@@ -2453,6 +2544,7 @@ fn format_human_result<W: Write>(method: &str, result: &Value, out: &mut W) {
         "tab.open" => format_tab_open(result, out),
         "tab.focus" => format_tab_action("Focused", result, out),
         "tab.pin" => format_tab_pin(result, out),
+        "tab.rename" => format_tab_status(result, out),
         "tab.move" => format_tab_move(result, out),
         "tab.sort" => format_tab_sort(result, out),
         "tab.close" => format_tab_action("Closed", result, out),
@@ -3083,10 +3175,11 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " tab list [--ws <ws>] [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--worktree <name>]\n"),
             "                  [--branch <br>] [--base <ref>] [--cmd <cmd>]\n",
-            "                  [--reuse] [--bg] [--json]\n",
+            "                  [--session-name <name>] [--reuse] [--bg] [--json]\n",
             concat!("  ", crate::names::cli!(), " tab focus <id> [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab pin <id> [--unpin | --toggle] [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab unpin <id> [--json]\n"),
+            concat!("  ", crate::names::cli!(), " tab rename <tab> <name> [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab move <id> (--left | --right | --to <index>) [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab sort [--ws <ws>] <manual|status|name|recent> [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab close <id> [--force] [--json]\n"),
@@ -3148,10 +3241,11 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " tab list [--ws <ws>] [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--worktree <name>]\n"),
             "                  [--branch <br>] [--base <ref>] [--cmd <cmd>]\n",
-            "                  [--reuse] [--bg] [--json]\n",
+            "                  [--session-name <name>] [--reuse] [--bg] [--json]\n",
             concat!("  ", crate::names::cli!(), " tab focus <id> [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab pin <id> [--unpin | --toggle] [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab unpin <id> [--json]\n"),
+            concat!("  ", crate::names::cli!(), " tab rename <tab> <name> [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab move <id> (--left | --right | --to <index>) [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab sort [--ws <ws>] <manual|status|name|recent> [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab close <id> [--force] [--json]\n"),

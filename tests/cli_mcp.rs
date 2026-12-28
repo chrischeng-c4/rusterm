@@ -181,9 +181,21 @@ fn agent_help_is_offline_and_documents_the_launch_brief() {
         "rusterm tab open",
         "rusterm msg send",
         "rusterm help agent",
+        // How an agent asks the user in the window (#469).
+        "rusterm ask",
     ] {
         assert!(brief.contains(command), "missing {command}");
     }
+    for said in [
+        "rusterm_ask_user",
+        "AskUserQuestion",
+        "ask your own way",
+        "approves nothing",
+    ] {
+        assert!(brief.contains(said), "missing {said}");
+    }
+    // It goes into every conversation.
+    assert!(brief.len() <= 1500, "{} bytes", brief.len());
     for example in [
         "rusterm ws create",
         "--cmd 'claude --name",
@@ -957,7 +969,7 @@ fn mcp_handshake_tools_list_and_calls_against_mock_socket() {
     // 4. tools/list completeness
     assert_eq!(responses[3]["id"], json!(3));
     let tools = responses[3]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 29);
+    assert_eq!(tools.len(), 30);
     let expected_names = [
         "rusterm_list_profiles",
         "rusterm_new_worktree",
@@ -973,6 +985,7 @@ fn mcp_handshake_tools_list_and_calls_against_mock_socket() {
         "rusterm_list_tabs",
         "rusterm_open_tab",
         "rusterm_focus_tab",
+        "rusterm_rename_tab",
         "rusterm_pin_tab",
         "rusterm_move_tab",
         "rusterm_sort_tabs",

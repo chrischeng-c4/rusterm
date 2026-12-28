@@ -976,9 +976,7 @@ pub(crate) fn save_ids_at(
         if tab["claude_session_id"] != claude.id.as_str() {
             keep_the_replaced(tab, claude);
             tab["claude_session_id"] = claude.id.clone().into();
-            if let Some(name) = &claude.name {
-                tab["session_name"] = name.clone().into();
-            }
+            crate::pane_name::apply_saved(tab, claude);
             changed = true;
         }
     }
@@ -1185,6 +1183,7 @@ mod tests {
             id: id.to_owned(),
             name: name.map(str::to_owned),
             resumed: None,
+            derived: false,
         }
     }
 

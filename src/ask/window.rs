@@ -2,7 +2,7 @@
 //! question belongs to the terminal that asked (`session_id`). It lives only
 //! here and only while its caller is connected.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
@@ -32,6 +32,8 @@ pub(crate) struct Asks {
     /// What a tab says of the questions whose callers left, with their texts
     /// to copy.
     pub notices: HashMap<SessionId, Vec<String>>,
+    /// The tabs whose notice is of a question that went back to the agent.
+    pub went_back: HashSet<SessionId>,
     /// What a tab says of the answer that was just sent.
     pub answered: HashMap<SessionId, (u64, String)>,
     count: u64,
@@ -116,7 +118,14 @@ impl Waiting {
 impl Asks {
     /// Keeps the text of a question whose caller left, and of those before
     /// it, as many as a tab can have waiting.
-    fn keep(&mut self, one: &Waiting) {
+    fn keep(&mut self, one: &Waiting, back: bool) {
+        // The notice says of all its questions that they went back, or of
+        // none.
+        if back && !self.notices.contains_key(&one.session) {
+            self.went_back.insert(one.session);
+        } else if !back {
+            self.went_back.remove(&one.session);
+        }
         let texts = self.notices.entry(one.session).or_default();
         texts.push(one.copy());
         let over = texts.len().saturating_sub(OF_A_TAB);
@@ -151,7 +160,15 @@ impl Asks {
     /// one went without an answer.
     pub(crate) fn panels(&self) -> Vec<SessionId> {
         let waiting = self.waiting.iter().map(|one| one.session);
-        let mut all: Vec<_> = waiting.chain(self.notices.keys().copied()).collect();
+        let mut all: Vec<_> = waiting
+            .chain(
+                // A question that went back is one of the agent's own screen.
+                self.notices
+                    .keys()
+                    .filter(|id| !self.went_back.contains(id))
+                    .copied(),
+            )
+            .collect();
         all.sort_unstable();
         all.dedup();
         all
@@ -284,7 +301,11 @@ fn check(shared: Shared, params: &Value) -> Result<Checked, String> {
             _ => Err("Unknown originating session"),
         }
     })?;
-    let questions = super::parse(&json!({ "questions": params["questions"] }))?;
+    let request = json!({ "questions": params["questions"] });
+    let questions = match params[super::HOOK] == true {
+        true => super::parse_hook(&request)?,
+        false => super::parse(&request)?,
+    };
     shared.0.with(|h| {
         let of_tab = h.asks.waiting.iter().filter(|one| one.session == id);
         if of_tab.count() >= OF_A_TAB {
@@ -309,6 +330,7 @@ pub(crate) fn left(shared: Shared, sessions: &Rc<Sessions>, params: &Value) {
     {
         return;
     }
+    let back = params["back"] == true;
     let mut next = None;
     shared.1.update(|h| {
         let Some(at) = h.asks.waiting.iter().position(|one| one.token == token) else {
@@ -319,7 +341,7 @@ pub(crate) fn left(shared: Shared, sessions: &Rc<Sessions>, params: &Value) {
             .of(h.asks.waiting[at].session)
             .is_some_and(|one| one.token == token);
         let one = h.asks.waiting.remove(at);
-        h.asks.keep(&one);
+        h.asks.keep(&one, back);
         if shown {
             next = h.asks.freshen(one.session).map(|line| (one.session, line));
         }
@@ -517,5 +539,7 @@ mod tests {
         assert_eq!(asks.waiting[0].fresh, line);
         asks.waiting[0].fresh = None;
         assert!(asks.shown_mut(7, "b").is_some());
+        // The one that is gone takes nothing, also when the other one is old.
+        assert!(asks.shown_mut(7, "a").is_none());
     }
 }

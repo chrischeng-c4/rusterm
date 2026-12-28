@@ -221,6 +221,8 @@ struct SessionState {
     asked: bool,
     last_exit: Option<ExitStatus>,
     last_notified_at: Option<Instant>,
+    /// When a question of the tab was last notified.
+    question_notified_at: Option<Instant>,
     sign_in: SignIn,
 }
 
@@ -299,6 +301,7 @@ impl NotificationTracker {
             asked: false,
             last_exit: None,
             last_notified_at: None,
+            question_notified_at: None,
             sign_in: SignIn::None,
         });
         let mut previous = entry.last_status;
@@ -355,18 +358,26 @@ impl NotificationTracker {
         if is_active_tab && self.window_focused {
             return None;
         }
-        if entry
-            .last_notified_at
-            .is_some_and(|at| now.saturating_duration_since(at) < MIN_NOTIFY_INTERVAL)
-        {
+        // A question comes through: another notice before it would say
+        // something that is not true any more. Between questions the limit
+        // stays.
+        let question = status_changed && current == Status::Waiting && session.asking;
+        let last = match question {
+            true => entry.question_notified_at,
+            false => entry.last_notified_at,
+        };
+        if last.is_some_and(|at| now.saturating_duration_since(at) < MIN_NOTIFY_INTERVAL) {
             return None;
         }
         entry.last_notified_at = Some(now);
+        if question {
+            entry.question_notified_at = Some(now);
+        }
 
         if failed_exit && !status_changed {
             let title = format!(
                 "{} ({}) · Exited",
-                sanitize(session.name()),
+                sanitize(session.display_name()),
                 session.program.label()
             );
             let body = match current_exit {
@@ -387,7 +398,7 @@ impl NotificationTracker {
         };
         let title = format!(
             "{} ({}) · {reason}",
-            sanitize(session.name()),
+            sanitize(session.display_name()),
             session.program.label()
         );
         // The text of a question stays in the window: a notification is kept.
@@ -480,6 +491,29 @@ mod tests {
             .expect("a hidden tab with a question notifies");
         assert_eq!(n.title, "auth-service (agy) · needs an answer");
         assert_eq!(n.body, "A question is waiting in the window");
+    }
+
+    /// A question is what the user has to know of at once (review of #474).
+    #[test]
+    fn a_question_soon_after_another_notice_is_notified() {
+        let mut tracker = NotificationTracker::default();
+        let t0 = Instant::now();
+        let done = session(Status::Done, None, None);
+        assert!(tracker.check(2, false, &done, t0).is_some());
+        let mut asking = session(Status::Waiting, None, None);
+        asking.asking = true;
+        let n = tracker
+            .check(2, false, &asking, t0 + Duration::from_secs(1))
+            .expect("a question comes through");
+        assert_eq!(n.title, "auth-service (agy) · needs an answer");
+
+        // Between questions the limit stays, and for the others it does too.
+        let idle = session(Status::Idle, None, None);
+        let at = t0 + Duration::from_secs(2);
+        assert!(tracker.check(2, false, &idle, at).is_none());
+        assert!(tracker.check(2, false, &asking, at).is_none());
+        assert!(tracker.check(2, false, &idle, at).is_none());
+        assert!(tracker.check(2, false, &done, at).is_none());
     }
 
     #[test]

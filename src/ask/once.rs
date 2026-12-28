@@ -7,7 +7,7 @@
 
 use std::sync::Mutex;
 
-use surface::{MeasuredGroupLayout, Node, Rect, Role, TextMeasurer};
+use surface::{MeasuredGroupLayout, Node, Rect, Role, Style, TextMeasurer};
 use surface_app::View;
 
 use crate::view::V;
@@ -60,5 +60,14 @@ pub(super) fn once(text: Node) -> V {
     let group = Node::new(Role::Group, "")
         .measured_group(Once::default())
         .shrink_to_fit_width();
+    View::new(group).children([View::new(text)])
+}
+
+/// The same, which keeps its one line: a row with little room does not make it
+/// narrower.
+pub(super) fn whole(text: Node) -> V {
+    let group = Node::new(Role::Group, "")
+        .measured_group(Once::default())
+        .styled(Style::default().shrink(0.));
     View::new(group).children([View::new(text)])
 }

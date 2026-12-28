@@ -317,6 +317,7 @@ fn tool_to_rpc_method(tool_name: &str) -> Option<&'static str> {
         "rusterm_open_tab" => Some("tab.open"),
         "rusterm_focus_tab" => Some("tab.focus"),
         "rusterm_pin_tab" => Some("tab.pin"),
+        "rusterm_rename_tab" => Some("tab.rename"),
         "rusterm_move_tab" => Some("tab.move"),
         "rusterm_sort_tabs" => Some("tab.sort"),
         "rusterm_close_tab" => Some("tab.close"),
@@ -392,6 +393,12 @@ fn validate_tool_args(tool_name: &str, args: &Map<String, Value>) -> Result<(), 
                 if !force.is_null() && !force.is_boolean() {
                     return Err(format!("'force' for {tool_name} must be a boolean."));
                 }
+            }
+        }
+        "rusterm_rename_tab" => {
+            require_tab(args, "session_id", tool_name)?;
+            if !args.get("session_name").is_some_and(Value::is_string) {
+                return Err(format!("{tool_name} requires a string 'session_name'."));
             }
         }
         "rusterm_pin_tab" => {
@@ -552,7 +559,7 @@ pub fn tool_definitions() -> Value {
                     "agent": {"type": "string", "enum": crate::new_work::AGENTS},
                     "model": {"type": "string"},
                     "effort": {"type": "string", "enum": crate::effort::LEVELS, "description": "How much the agent thinks."},
-                    "session_name": {"type": "string", "description": "Only for claude."},
+                    "session_name": {"type": "string", "description": "Name of the new tab; claude gets it too."},
                     "prompt": {"type": "string", "description": "The first task: goal, files, what done means."},
                     "prompt_file": {"type": "string", "description": "Absolute path of a file with the first task, instead of 'prompt'."},
                     "background": {"type": "boolean", "description": "Do not focus the new tab."}
@@ -714,6 +721,10 @@ pub fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Initial shell command to send to the tab after its PTY starts."
                     },
+                    "session_name": {
+                        "type": "string",
+                        "description": "Name of the tab. It is not typed into the program in it."
+                    },
                     "focus": {
                         "type": "boolean",
                         "description": "Whether to focus the opened tab and workspace (default: true)."
@@ -739,6 +750,23 @@ pub fn tool_definitions() -> Value {
                     }
                 },
                 "required": ["session_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "rusterm_rename_tab",
+            "description": "Give a tab a new name, by its session_id or tab id. Nothing is typed into the program in it, and Claude Code keeps the name of its conversation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": ["integer", "string"],
+                        "minimum": 0,
+                        "description": concat!("Numeric ", crate::names::app!(), " session_id, or the tab id (UUID), of the tab to rename.")
+                    },
+                    "session_name": {"type": "string"}
+                },
+                "required": ["session_id", "session_name"],
                 "additionalProperties": false
             }
         },

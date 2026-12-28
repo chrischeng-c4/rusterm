@@ -212,7 +212,7 @@ rusterm tab open --worktree wt-probe --branch feat/probe --base main
 
 ## Agent 的提問
 
-Agent 需要您做選擇時，可用 MCP 工具 `rusterm_ask_user` 或指令 `rusterm ask`，在該分頁的終端機下方顯示 1 到 4 個選擇題。分頁會標示為等待中，⌘J 可跳到問題；回答只送回發問的程式，不會打進終端機。這只用來做選擇，不是授權。詳見[提問規格](docs/ask-user.md)。
+Agent 需要您做選擇時，可用 MCP 工具 `rusterm_ask_user` 或指令 `rusterm ask`，在該分頁的終端機下方顯示 1 到 4 個選擇題。分頁會標示為等待中，⌘J 可跳到問題；回答只送回發問的程式，不會打進終端機。Claude Code 自己的提問工具（`AskUserQuestion`）也會顯示在同一處。這只用來做選擇，不是授權。詳見[提問規格](docs/ask-user.md)。
 
 ## 從 Claude Code 執行互動指令
 
@@ -233,7 +233,7 @@ Rusterm 在分頁裡的 agent 啟動時提供[啟動提示](docs/agent-context.m
 
 ## 一個指令開始新工作
 
-`rusterm wt new <name> --prompt "…"` 會從最新的 `origin/main` 開新的 worktree 和分支、在裡面開一個分頁，並啟動帶著第一個任務的 Claude Code。資料夾或分支已經存在時會停下，不沿用舊的。`--model` 和 `--effort`（`low`、`medium`、`high`、`xhigh`、`max`）交給 Claude Code。`--agent agy` 改為啟動 Antigravity CLI（不收 `--session-name`）。MCP 工具 `rusterm_new_worktree` 做同一件事。詳見[新工作](docs/new-work.md)。
+`rusterm wt new <name> --prompt "…"` 會從最新的 `origin/main` 開新的 worktree 和分支、在裡面開一個分頁，並啟動帶著第一個任務的 Claude Code。資料夾或分支已經存在時會停下，不沿用舊的。`--model` 和 `--effort`（`low`、`medium`、`high`、`xhigh`、`max`）交給 Claude Code。`--agent agy` 改為啟動 Antigravity CLI。每個分頁可以有一個名稱（`--session-name`，之後用 `rusterm tab rename` 修改），詳見[名稱](docs/pane-names.md)。MCP 工具 `rusterm_new_worktree` 做同一件事。詳見[新工作](docs/new-work.md)。
 
 App 設定的 **Rusterm Skills and Startup Text**（預設 On）讓 Rusterm 分頁裡的 Claude Code 有 `/rusterm:new-wt` skill（需 Claude Code 2.1.280 以上）和關於 Rusterm 分頁的啟動文字，不用手動安裝。Off 就是一般終端機。變更只影響之後開的分頁。
 

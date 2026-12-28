@@ -221,14 +221,7 @@ fn check(request: &Request) -> Result<Checked, String> {
         }
     }
     if let Some(name) = &request.session_name {
-        if agent == AGY {
-            return Err(format!(
-                "{AGY} has no session name; leave out --session-name."
-            ));
-        }
-        if name.trim().is_empty() || start_claude::clean(name) != *name {
-            return Err(format!("{name:?} is not a valid session name."));
-        }
+        crate::pane_name::checked(name)?;
     }
     let prompt = match (&request.prompt, &request.prompt_file) {
         (Some(_), Some(_)) => return Err("give --prompt or --prompt-file, not both.".into()),
@@ -468,7 +461,8 @@ fn session_name(listed: &Value, workspace: &str, request: &Request) -> String {
         .session_name
         .clone()
         .unwrap_or_else(|| format!("{workspace}:{}", request.name));
-    start_claude::propose(Some(&wanted), None, workspace, "", None, &others).name
+    let name = start_claude::propose(Some(&wanted), None, workspace, "", None, &others).name;
+    name.trim().to_owned()
 }
 
 /// `text` as one word of a shell line.
@@ -609,14 +603,14 @@ pub(crate) fn start(
     }
     let tabs = ask(&env.socket, "tab.list", json!({}), patience);
     let tabs = tabs.map_err(|failed| failed.explained(in_repo))?;
-    // `agy` has no name for a session, and gets every value in one word with
-    // its flag, so none is read as another argument.
-    let (session_name, mut args) = if checked.agent == AGY {
-        (String::new(), vec!["--no-server".to_owned()])
+    // The name is that of the pane, whatever runs in it. Only `claude` takes
+    // it too. Every value of `agy` is one word with its flag, so none is read
+    // as another argument.
+    let mut session_name = session_name(&tabs, &workspace.name, request);
+    let mut args = if checked.agent == AGY {
+        vec!["--no-server".to_owned()]
     } else {
-        let name = session_name(&tabs, &workspace.name, request);
-        let args = vec![format!("--name={name}")];
-        (name, args)
+        vec![format!("--name={session_name}")]
     };
     if let Some(model) = &request.model {
         args.push(format!("--model={model}"));
@@ -643,11 +637,16 @@ pub(crate) fn start(
     let mut tab = None;
     let started = (|| {
         let worktree = fs::canonicalize(&target).map_err(|e| e.to_string())?;
-        let mut params = json!({"workspace": workspace.selector, "cwd": worktree, "cmd": line});
+        let mut params = json!({"workspace": workspace.selector, "cwd": worktree, "cmd": line,
+            "session_name": session_name});
         if request.background {
             params["focus"] = json!(false);
         }
         let opened = ask(&env.socket, "tab.open", params, patience)?;
+        // An older window does not know the name: then only `claude` has it.
+        if checked.agent == AGY && opened["session_name"].as_str().is_none() {
+            session_name.clear();
+        }
         let session_id = opened["session_id"]
             .as_u64()
             .ok_or("the app opened no tab")?;
