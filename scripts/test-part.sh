@@ -34,16 +34,17 @@ cd "$(dirname "$0")/.."
 # file in tests/, so a new file needs no change here. When the parts need
 # clearly different times on CI, move a file. The slowest come first, so that
 # none of them starts last.
-part_1="start_on_show message_draft control_starts move_in daemon_reopen window_redraws hive daemon_stop new_work ask_user new_tabs restart_attach"
+part_1="start_on_show message_draft bundle_rush control_starts daemon_reopen hive ask_user new_tabs control_waits"
 
-# The unit tests and these use the processor or the disk, so they get slower
-# beside each other instead of faster: one of them at a time. The others mostly
-# wait. The runner has three cores.
+# These use the processor or the disk, so they get slower beside each other
+# instead of faster: one of them at a time. The others mostly wait. The runner
+# has three cores.
 heavy="move_in rush_pair bundle_rush bundle_names bundle_folders beside_old_app"
 
-# These fail when what they wait for comes a second or two late, so they run
-# after the others, one at a time.
-alone="control_waits new_tabs quick_tabs rename_standin small_waits start_disk"
+# These and the unit tests run after the others, with nothing beside them: they
+# fail when what they wait for comes a second or two late. The unit tests have
+# many tests of that kind.
+alone="ask_user control_waits daemon_find_clear late_answer link_open_failed links live new_tabs quick_tabs rename_standin run_button seen small_waits start_disk window_redraws window_waits workspace"
 
 list=""
 if [[ "${1:-}" == "--list" ]]; then
@@ -79,9 +80,9 @@ one_by_one=()
 together=()
 later=()
 for target in "${targets[@]}"; do
-    if [[ " $alone " == *" ${target#--test } "* ]]; then
+    if [[ "$target" == --lib || " $alone " == *" ${target#--test } "* ]]; then
         later+=("$target")
-    elif [[ "$target" == --lib || " $heavy " == *" ${target#--test } "* ]]; then
+    elif [[ " $heavy " == *" ${target#--test } "* ]]; then
         one_by_one+=("$target")
     else
         together+=("$target")

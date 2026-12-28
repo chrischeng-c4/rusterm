@@ -39,11 +39,12 @@ On `main` a run that has started goes on to its end. Only one run waits behind i
 
 A part builds all its targets first (`cargo test --no-run`) and then runs several test files at the same time, each with its own `cargo test --test <name>` (#487). The runner has three cores:
 
-- One **heavy** file at a time: the unit tests of the library and the files in `heavy` of the script. They use the processor or the disk, and beside each other they get slower, not faster (measured on the runner: `bundle_rush` took 61 s alone and 162 s among three others).
+- One **heavy** file at a time: the files in `heavy` of the script. They use the processor or the disk, and beside each other they get slower, not faster (measured on the runner: `bundle_rush` took 61 s alone and 162 s among three others).
 - Beside it two other files, which mostly wait (`RUSTERM_TEST_JOBS`).
+- After them, with nothing beside them: the unit tests of the library and the files in `alone`. Their tests say that something did not wait, or has happened after a short time, and fail when the runner is a second or two late.
 
 - Each file is still one program with the threads of libtest. A lock or a `OnceLock` inside a file keeps its meaning. It does **not** keep two files apart: a new test must not use a fixed folder, socket or port that another file uses too. Put the process id in the name.
-- A file in the list `alone` of the script runs after the others, one at a time: `control_waits`, `new_tabs`, `quick_tabs`, `rename_standin`, `small_waits`, `start_disk`. Their tests say that something did not wait, and fail when it is a second or two late. Add a file with such a limit to the list, and to `ALONE` in `tests/ci_parts.rs`.
+- A new test with a limit of a second or two puts its file into `alone`, and into `ALONE` in `tests/ci_parts.rs`. A long limit and a loop that looks until it is true are better: then the file runs beside others.
 - The output of a file is printed in one piece when the file ends, so the order in the log changes from run to run. A failed file is named again at the end: `failed: --test <name>`.
 - Part 1 has the unit tests, the doc tests and the files in `part_1`; part 2 has every other file. So a new file runs without a change. `tests/ci_parts.rs` compares the targets of the two parts with those of Cargo, and lets the script pass nothing to cargo that would choose among the tests of a target.
 - The tests are built with `CARGO_PROFILE_TEST_DEBUG=line-tables-only`: a backtrace still has the file and the line.
@@ -52,7 +53,7 @@ On your own computer, `cargo test --workspace --locked` runs the same tests, one
 
 ## The build cache
 
-`lint` and the test parts keep the built dependencies (`Swatinem/rust-cache`). Only a run on `main` saves them (`save-if`): a cache of a pull request had the same key as the one of `main`, 2.9 GB of the 10 GB of the repository, and GitHub throws entries away when it is full. The price: a pull request that changes `Cargo.lock`, the toolchain or a `CARGO_…` variable of the workflow builds the dependencies again on each run, until `main` has it.
+`lint` and the test parts keep the built dependencies (`Swatinem/rust-cache`). Only a run on `main` saves them (`save-if`): a cache of a pull request had the same key as the one of `main`, 2.9 GB of the 10 GB of the repository, and GitHub throws entries away when it is full. The price: a pull request that changes `Cargo.lock`, the toolchain or a `CARGO_…` variable of the workflow builds the dependencies again on each run, until `main` has it. After the merge of such a change the first run on `main` still builds them all, and saves the new cache.
 
 ## The full tests by hand
 
