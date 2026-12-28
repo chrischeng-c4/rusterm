@@ -320,18 +320,19 @@ impl Rusterm {
         let mut notes = Vec::new();
         let mut later = Vec::new();
         let mut agys = Vec::new();
-        let mut guards = std::collections::HashMap::new();
+        let mut boths = Vec::new();
         for desk in &self.profiles {
             let binding = desk.profile.binding();
             let mut guard = None;
             for tab in desk.workspaces.iter().flat_map(|w| &w.sessions) {
                 let agy = tab.waiting_agy().filter(|_| !tab.asked_agy());
                 if let Some(id) = agy.filter(|_| tab.live.is_some() && !tab.runs_its_own()) {
-                    let looked = (&places, &binding);
-                    if crate::resume_once::agy_first(tab, looked, self.holders_gone, &mut guards) {
-                        agys.push((tab.tab_id.clone(), id.to_owned()));
-                        continue;
+                    // With one of each, which comes first is in the transcripts.
+                    match tab.has_claude_conversation() {
+                        true => boths.push((tab.clone(), binding.clone())),
+                        false => agys.push((tab.tab_id.clone(), id.to_owned())),
                     }
+                    continue;
                 }
                 let waits = tab.waiting_claude_session_id.as_ref();
                 let Some(id) = waits
@@ -367,6 +368,9 @@ impl Rusterm {
         }
         for (tab, id) in agys {
             self.check_agy_first(&tab, &id);
+        }
+        for (tab, binding) in boths {
+            self.check_both_first(tab, places.clone(), binding);
         }
     }
 

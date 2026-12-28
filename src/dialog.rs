@@ -1528,11 +1528,20 @@ pub(crate) fn restart_ask(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
         action(move || stop_check::confirm(state, &sessions))
     });
     let unsaved = ask.unsaved.as_deref();
+    // Asked of the tabs as they are now: no look is needed for it.
+    let agy_lost = app.agy_lost(
+        &|live| sessions.live(live).is_some_and(|l| l.agy_nothing_sent()),
+        &|live| sessions.live(live).is_some_and(|l| l.agy_there()),
+    );
+    let agy_zh = stop_check::agy_line_zh(&agy_lost);
     Some(match ask.stop {
-        Stop::Quit => quit_check_dialog(app, ask, &cancel, confirm),
+        Stop::Quit => quit_check_dialog(app, ask, agy_zh, &cancel, confirm),
         Stop::Update { tabs } => crate::daemon_upgrade::stop_dialog(
             Some(tabs),
-            Some(app.saved_counts()),
+            Some(crate::daemon_upgrade::Saved {
+                agy_lost,
+                ..app.saved_counts()
+            }),
             match (stop_check::line_en(&ask.check), unsaved) {
                 (line, None) => line,
                 (line, Some(reason)) => {
@@ -1547,7 +1556,9 @@ pub(crate) fn restart_ask(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
             cancel(),
             confirm,
         ),
-        Stop::WouldEnd(ending) => would_end_dialog(app, ending, &ask.check, &cancel, confirm),
+        Stop::WouldEnd(ending) => {
+            would_end_dialog(app, ending, &ask.check, agy_zh, &cancel, confirm)
+        }
     })
 }
 
@@ -1641,6 +1652,7 @@ fn question(
 fn quit_check_dialog(
     app: &Rusterm,
     ask: &crate::stop_check::Ask,
+    agy: Option<String>,
     cancel: &dyn Fn() -> weave_desktop::Action,
     confirm: Option<weave_desktop::Action>,
 ) -> V {
@@ -1663,6 +1675,9 @@ fn quit_check_dialog(
     } else {
         if let Some((line, color)) = crate::stop_check::line_zh(&ask.check) {
             children.push(medium(&line, 13., color));
+        }
+        if let Some(line) = agy {
+            children.push(medium(&line, 13., WAITING));
         }
         if let Some(reason) = ask.unsaved.as_deref() {
             children.push(medium(&crate::stop_check::unsaved_zh(reason), 13., WAITING));
@@ -1693,6 +1708,7 @@ fn would_end_dialog(
     app: &Rusterm,
     ending: crate::restart_claude::WouldEnd,
     check: &crate::stop_check::Check,
+    agy: Option<String>,
     cancel: &dyn Fn() -> weave_desktop::Action,
     confirm: Option<weave_desktop::Action>,
 ) -> V {
@@ -1763,6 +1779,9 @@ fn would_end_dialog(
     let mut children = vec![headline, supporting, list, note];
     if let Some((line, color)) = crate::stop_check::line_zh(check) {
         children.push(medium(&line, 13., color));
+    }
+    if let Some(line) = agy {
+        children.push(medium(&line, 13., WAITING));
     }
     children.push(inline(
         8.,

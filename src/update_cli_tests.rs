@@ -265,3 +265,45 @@ fn after_a_cut_update_was_finished_something_was_changed() {
     let text = why(&Stop::Network, &setup(), &Options::default(), true);
     assert!(text.starts_with("No new version was installed: "), "{text}");
 }
+
+#[test]
+fn only_an_agy_tab_that_will_not_come_back_is_named() {
+    let list = json!({ "tabs": [
+        { "name": "comes back", "program": "agy", "agy_comes_back": true },
+        { "name": "does not", "program": "agy", "agy_comes_back": false },
+        // A window of an older version does not say.
+        { "name": "unsaid", "program": "agy" },
+        { "name": "claude", "program": "claude" },
+        // A stopped one leaves its tab a shell.
+        { "name": "stopped", "program": "shell", "agy_comes_back": false },
+        { "name": "shell", "program": "shell", "agy_comes_back": null },
+    ] });
+    let named = super::agy_tabs(&list).unwrap();
+    assert_eq!(named, ["does not", "unsaid", "stopped"]);
+}
+
+#[test]
+fn tabs_that_cannot_be_listed_may_not_resume() {
+    let report = Report {
+        version: "0.9.2".into(),
+        kept: "/kept/Rusterm.app".into(),
+        signed: true,
+        next: Next::StopAll,
+        agy_tabs: None,
+        link: Linked::Foreign,
+        rush: Rushed::Foreign,
+        rush_previous: None,
+        asks_again: false,
+        agy_profile: None,
+        warning: None,
+        old_rush_daemon: false,
+        opens_old: None,
+    };
+    let mut out = Vec::new();
+    report_lines(&report, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("Tabs that run agy may not resume their conversation."),
+        "{text}"
+    );
+}

@@ -1374,6 +1374,9 @@ pub struct Rusterm {
     /// The conversations that a tab resumes just now.
     pub(crate) typed: resume_notice::Typed,
     pub(crate) notice_tx: Option<resume_notice::Answers>,
+    /// The tabs with a conversation of Claude Code and one of `agy` that take
+    /// the one of `agy`, as the last question of "Stop all" asked.
+    pub(crate) agy_taken: std::collections::HashSet<String>,
     /// The tabs whose conversation is asked about.
     pub(crate) looks: resume_look::Looks,
     /// The custom profiles that were seen signed in.
@@ -1510,6 +1513,7 @@ impl Rusterm {
             two_tabs_hidden: Default::default(),
             typed: Default::default(),
             notice_tx: None,
+            agy_taken: Default::default(),
             looks: Default::default(),
             signed_in: Default::default(),
             resume_tx: None,
@@ -7043,6 +7047,14 @@ fn tab_info_json(
         false => status,
     };
     let (auto_nudge_effective, auto_nudge_source) = rusterm.resolve_auto_nudge(ws_idx, tab_idx);
+    let live = session.live.and_then(|id| sessions.live(id));
+    let unsent = live.as_ref().is_some_and(|l| l.agy_nothing_sent());
+    let behind = program == Program::Shell && live.is_some_and(|l| l.agy_there());
+    // `null` for a tab without `agy`.
+    let agy_comes_back = match program {
+        Program::Agy => Some(session.runs_agy() || unsent),
+        _ => behind.then(|| session.kept_agy().is_some() || unsent),
+    };
     Some(serde_json::json!({
         "session_id": session.live,
         "profile_id":rusterm.profile.id,
@@ -7057,6 +7069,7 @@ fn tab_info_json(
         "path": path.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "branch": branch,
         "program": program.label(),
+        "agy_comes_back": agy_comes_back,
         "status": if session.not_started() { "not_started" } else { status_str(status) },
         "task_summary": task_summary,
         "claude_session_id": claude_session_id,
