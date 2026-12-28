@@ -983,6 +983,22 @@ fn two_calls(window: &mut Window, caller: &Caller) -> (Child, Child) {
     (first, second)
 }
 
+/// The keys of a user who means the question that has just gone.
+fn answer_late(window: &mut Window) {
+    window.key(Key::Character("1".into()), Modifiers::default());
+    window.key(Key::Enter, Modifiers::default());
+}
+
+/// Types `text` into what has the keyboard.
+fn types(window: &mut Window, text: &str) {
+    window
+        .harness
+        .runtime_mut()
+        .dispatch(surface_app::Event::Text(text.into()))
+        .expect("the text is taken");
+    window.harness.draw();
+}
+
 #[test]
 fn a_replaced_question_gets_no_key_and_no_click_that_was_meant_for_the_other() {
     let mut window = Window::open();
@@ -990,29 +1006,48 @@ fn a_replaced_question_gets_no_key_and_no_click_that_was_meant_for_the_other() {
     window.harness.draw();
     let terminal = window.focused();
     let (mut first, mut second) = two_calls(&mut window, &caller);
+    window.until("the prompt", |w| w.has("ask-panel"));
+    let screen = window.screen(&caller);
     window.key(Key::Character("j".into()), command_j());
-    assert!(window.focused().unwrap_or_default().starts_with("ask-"));
+    assert!(window
+        .focused()
+        .unwrap_or_default()
+        .starts_with("ask-option"));
 
     first.kill().unwrap();
     first.wait().unwrap();
     window.until("the next question", |w| {
         w.texts().contains("And the old one?")
     });
-    window.harness.settle(Duration::from_millis(50), LIMIT);
-    window.harness.draw();
+    let_pass(&mut window, Duration::from_millis(100));
     // A click at once does nothing, on a choice or on Close.
     let _ = window.harness.runtime_mut().activate("ask-close");
     window.harness.draw();
     assert!(window.has("ask-panel"));
-    assert_eq!(
-        window.focused(),
-        terminal,
-        "the keyboard is in the terminal"
-    );
-    window.key(Key::Character("1".into()), Modifiers::default());
-    window.key(Key::Enter, Modifiers::default());
-    let_pass(&mut window, Duration::from_millis(600));
+    // The keyboard is in the area of the panel, on no choice and no button.
+    assert_eq!(window.focused().as_deref(), Some("ask-notice"));
+    answer_late(&mut window);
+    types(&mut window, "1");
+    let_pass(&mut window, Duration::from_secs(2));
+    assert_eq!(window.focused().as_deref(), Some("ask-notice"));
+    answer_late(&mut window);
+    types(&mut window, "1");
+    let_pass(&mut window, Duration::from_millis(300));
     assert!(second.try_wait().unwrap().is_none(), "nothing was answered");
+    assert_eq!(
+        window.screen(&caller),
+        screen,
+        "nothing reached the terminal"
+    );
+
+    window.key(Key::Character("j".into()), command_j());
+    let on = window.focused().unwrap_or_default();
+    assert!(on.starts_with("ask-option"), "to the next question: {on}");
+    window.key(Key::Escape, Modifiers::default());
+    assert_eq!(window.focused(), terminal);
+    types(&mut window, "x");
+    window.until("x in the terminal", |w| w.focused().is_some());
+    wait_for_screen(&mut window, &caller, "x");
 
     window.press("ask-option-1");
     window.press("ask-send");
@@ -1020,6 +1055,57 @@ fn a_replaced_question_gets_no_key_and_no_click_that_was_meant_for_the_other() {
         window.answer_of(second)["answers"][0]["chosen"],
         json!(["Stay"])
     );
+}
+
+fn wait_for_screen(window: &mut Window, caller: &Caller, text: &str) {
+    let deadline = Instant::now() + LIMIT;
+    while !window.screen(caller).contains(text) {
+        assert!(Instant::now() < deadline, "{}", window.screen(caller));
+        window.harness.take_wake(Duration::from_millis(20));
+        window.harness.draw();
+    }
+}
+
+#[test]
+fn the_keyboard_stays_at_the_notice_of_the_last_question_until_it_is_closed() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    window.harness.draw();
+    let terminal = window.focused();
+    let mut asked = caller.ask(&[], &login());
+    window.shows("ask-panel");
+    let screen = window.screen(&caller);
+    window.key(Key::Character("j".into()), command_j());
+    asked.kill().unwrap();
+    asked.wait().unwrap();
+    window.shows("ask-notice");
+    window.gone("ask-panel");
+    window.harness.settle(Duration::from_millis(50), LIMIT);
+    assert_eq!(window.focused().as_deref(), Some("ask-notice"));
+    answer_late(&mut window);
+    types(&mut window, "1");
+    let_pass(&mut window, Duration::from_millis(300));
+    assert_eq!(window.screen(&caller), screen);
+    window.press("ask-notice-dismiss");
+    window.gone("ask-notice");
+    window.harness.settle(Duration::from_millis(50), LIMIT);
+    assert_eq!(window.focused(), terminal);
+}
+
+#[test]
+fn a_question_that_goes_leaves_the_keyboard_of_the_terminal_alone() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    window.harness.draw();
+    let terminal = window.focused();
+    let (mut first, mut second) = two_calls(&mut window, &caller);
+    first.kill().unwrap();
+    first.wait().unwrap();
+    window.shows("ask-notice");
+    window.harness.settle(Duration::from_millis(50), LIMIT);
+    assert_eq!(window.focused(), terminal);
+    second.kill().unwrap();
+    second.wait().unwrap();
 }
 
 #[test]
@@ -1270,4 +1356,96 @@ fn long_texts_wrap_and_every_control_stays_in_the_window() {
     assert!(row.height > 55., "{row:?}");
     window.press("ask-close");
     window.answer_of(asked);
+}
+
+/// The id of what scrolls in the panel.
+fn scroller(window: &Window) -> String {
+    let dom = window.harness.runtime().snapshot().dom;
+    let node = dom
+        .nodes
+        .iter()
+        .find(|node| node.name() == "The question and its answers")
+        .expect("what scrolls");
+    node.stable_id().expect("an id").to_owned()
+}
+
+/// Whether the node `id` is wholly in the part of the panel that is seen.
+fn in_view(window: &Window, id: &str) -> bool {
+    let runtime = window.harness.runtime();
+    let bounds = |id: &str| {
+        let node = runtime.dom().by_id(id).unwrap_or_else(|| panic!("no {id}"));
+        runtime.computed().expect("a layout").nodes[node.index()].bounds
+    };
+    let scroller = scroller(window);
+    let offset = runtime
+        .scroll_metrics(&scroller)
+        .expect("it scrolls")
+        .offset
+        .1;
+    let (seen, at) = (bounds(&scroller), bounds(id));
+    let top = at.y - offset;
+    top >= seen.y - 1. && top + at.height <= seen.y + seen.height + 1.
+}
+
+#[test]
+fn the_choice_with_the_keyboard_is_scrolled_into_view() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    window.harness.resize(900., 600.);
+    let asked = caller.ask(
+        &[],
+        &call(&[question(
+            "Way",
+            "Which way?",
+            &["One", "Two", "Three", "Four"],
+        )]),
+    );
+    window.shows("ask-panel");
+    window.key(Key::Character("j".into()), command_j());
+    assert!(!in_view(&window, "ask-option-3"), "the window is small");
+    window.key(Key::Character("4".into()), Modifiers::default());
+    assert_eq!(window.focused().as_deref(), Some("ask-option-3"));
+    assert!(in_view(&window, "ask-option-3"));
+    window.key(Key::Character("1".into()), Modifiers::default());
+    assert_eq!(window.focused().as_deref(), Some("ask-option-0"));
+    assert!(in_view(&window, "ask-option-0"));
+    window.key(Key::ArrowDown, Modifiers::default());
+    window.key(Key::ArrowDown, Modifiers::default());
+    window.key(Key::ArrowDown, Modifiers::default());
+    assert_eq!(window.focused().as_deref(), Some("ask-option-3"));
+    assert!(in_view(&window, "ask-option-3"));
+    window.press("ask-close");
+    window.answer_of(asked);
+}
+
+#[test]
+fn a_small_window_gives_the_panel_more_and_keeps_six_rows_of_the_terminal() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let text = "Which of these ways? ".repeat(14);
+    let (mut first, second) = (
+        caller.ask(&[], &call(&[question("A", &text, &["Keep", "Move"])])),
+        caller.ask(&[], &call(&[question("B", &text, &["Delete", "Stay"])])),
+    );
+    window.shows("ask-panel");
+    let grid = format!("terminal-grid-{}", caller.session);
+    // The default size of the font has lines of this height.
+    let rows = 6. * 17.;
+    let height = |window: &mut Window, id: &str| {
+        let bounds = measured(window, (900., 600.));
+        bounds(window, id).height
+    };
+    // 60 % of what the terminal and the panel share at 600.
+    let panel = height(&mut window, "ask-panel");
+    assert!((250. ..=290.).contains(&panel), "{panel}");
+    assert!(height(&mut window, &grid) >= rows);
+
+    // With a notice above the panel the rows stay too.
+    let_pass(&mut window, Duration::from_millis(600));
+    first.kill().unwrap();
+    first.wait().unwrap();
+    window.shows("ask-notice");
+    assert!(height(&mut window, &grid) >= rows);
+    window.press("ask-close");
+    window.answer_of(second);
 }
