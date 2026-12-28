@@ -1,4 +1,4 @@
-# CI stages: linux and files -> lint -> test -> gate.
+# CI stages: linux and files -> lint and test -> gate.
 # See docs/ci.md, and https://github.com/faberline/aw/blob/main/docs/standards/ci.md.
 # A ruleset requires only the check "gate". Keep that name, and its conditions.
 name: ci
@@ -85,8 +85,9 @@ jobs:
   # Two parts at the same time (#260). One job for all tests came to its limit.
   test-workspace:
     name: "test: workspace (${{ matrix.part }} of 2)"
-    needs: [lint]
-    if: ${{ !cancelled() && needs.lint.result == 'success' }}
+    # Beside clippy, not after it (#487): the same condition as `lint`.
+    needs: [linux, files]
+    if: ${{ !cancelled() && needs.linux.result == 'success' && !(github.event_name == 'pull_request' && github.event.pull_request.draft) && needs.files.outputs.documents != 'yes' }}
     strategy:
       # A failure in one part does not hide a failure in the other.
       fail-fast: false
