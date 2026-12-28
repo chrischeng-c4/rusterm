@@ -154,6 +154,69 @@ fn a_program_that_prints_late_is_named() {
     assert!(ms(&line, "program") >= 250, "{line}");
 }
 
+/// A window on a tab that runs `script`, after one key press of Enter.
+fn late_by(tag: &str, script: &str) -> Value {
+    let mut window = Recorded::with(tag, |client| {
+        let request = SpawnSessionRequest::from_options("w".into(), sh(script), false);
+        client.spawn_session(request).expect("a tab");
+    });
+    wait(&mut window.app.harness, "the program", |h| {
+        grid(h, 0).contains("ready")
+    });
+    window.forget();
+    window.enter();
+    window.line("key to picture", 0)
+}
+
+#[test]
+fn a_key_that_the_program_has_not_read_is_named() {
+    let script = "stty raw -echo; echo ready; sleep 0.6; head -c1 >/dev/null; echo late; sleep 30";
+    let line = late_by("unread", script);
+    assert_eq!(line["was"], "not read", "{line}");
+}
+
+#[test]
+fn a_program_that_sleeps_on_a_key_is_named_idle() {
+    let script = "stty -echo; echo ready; read x; sleep 0.6; echo late; sleep 30";
+    let line = late_by("idle", script);
+    assert_eq!(line["was"], "idle", "{line}");
+    assert!(ms(&line, "looked") >= 300, "{line}");
+    assert!(ms(&line, "waited") < 100, "{line}");
+    // Enter has no echo of its own.
+    assert_eq!(line["echo"], false, "{line}");
+}
+
+#[test]
+fn a_program_that_works_on_a_key_is_named() {
+    let script = "stty -echo; echo ready; read x; \
+        /usr/bin/perl -e 'alarm 1; 1 while 1'; echo late; sleep 30";
+    let line = late_by("works", script);
+    // A machine that is busy may let it wait more than it runs.
+    let was = line["was"].as_str().unwrap_or_default();
+    assert!(was == "ran" || was == "waited", "{line}");
+    assert!(ms(&line, "ran") >= 100, "{line}");
+}
+
+/// Typed text is echoed by its nature, and a line says nothing of it.
+#[test]
+fn a_late_text_is_not_marked_as_without_echo() {
+    let mut window = Recorded::with("text", |client| {
+        let request =
+            SpawnSessionRequest::from_options("w".into(), sh("echo ready; exec cat"), false);
+        client.spawn_session(request).expect("a tab");
+    });
+    wait(&mut window.app.harness, "the program", |h| {
+        grid(h, 0).contains("ready")
+    });
+    window.forget();
+    window.app.daemon.hold(&["snapshot"], LATE);
+    window.types("x");
+    let line = window.line("key to picture", 0);
+    assert!(line.get("echo").is_none(), "{line}");
+    // The program printed at once: nothing was asked.
+    assert!(line.get("was").is_none(), "{line}");
+}
+
 #[test]
 fn a_window_that_draws_late_is_named() {
     let mut window = Recorded::open("window");
