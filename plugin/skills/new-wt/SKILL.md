@@ -4,15 +4,17 @@ description: Start a separate piece of work in a new git worktree, a new Rusterm
 argument-hint: "[task]"
 ---
 
-Use this for a task that stands on its own and may run beside this session. For a quick question or a small edit, do it here or with a subagent.
+Use this only when authorized or requested by the user for a task that stands on its own and may run beside this session. For a quick question or a small edit, do it here or with a subagent.
 
 1. Choose a short name, for example `fix-login`. It becomes the worktree and the branch, and both must be new.
-2. Choose an agent (`--agent claude|agy|codex`, default `claude`), a model and an effort for the task. For example: Haiku 5.5 `medium` for most work, Sonnet 5.6 `medium` for work that needs judgment, Opus 5.6 `low` for the few hard tasks. The levels are `low`, `medium`, `high`, `xhigh`, `max` (for `claude` and `agy`; omit `--effort` for `codex`).
+2. Preserve the user's requested `--agent` (`claude`, `agy` or `codex`); pass `--agent` explicitly so you do not start `claude` by mistake when another agent was requested. Choose a model and (for `claude` and `agy` only) an effort: `low`, `medium`, `high`, `xhigh`, `max`. For example: Haiku 5.5 `medium` for most work, Sonnet 5.6 `medium` for work that needs judgment, Opus 5.6 `low` for the few hard tasks. Omit `--effort` for `codex`.
 3. Write the first task into a file. The new session sees nothing of this conversation, so give the goal, the files to read, the limits, and what "done" means.
-4. Start it:
+4. Start it (follows the workspace's `worktree_layout`; do not create an agent-private worktree or switch to `--print` mode):
 
 ```sh
-rusterm wt new <name> --model <model> --effort <level> --prompt-file <file> --bg
+rusterm wt new <name> --agent claude --model <model> --effort <level> --prompt-file <file> --bg
+rusterm wt new <name> --agent agy --model <model> --effort <level> --prompt-file <file> --bg
+rusterm wt new <name> --agent codex --model <model> --prompt-file <file> --bg
 ```
 
 Add `--ws <ws>` for another workspace, `--base <ref>` to start somewhere else than the latest `origin/main`.

@@ -89,15 +89,39 @@ fn shell_single_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// Encodes `text` as a TOML 1.0 basic string (`"..."`), escaping quotes,
+/// backslashes, C0 controls (`U+0000..=U+001F`), and `U+007F` (DEL), which
+/// JSON allows unescaped but TOML 1.0 forbids.
+fn toml_basic_string(text: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str(r#"\""#),
+            '\\' => out.push_str(r"\\"),
+            '\u{0008}' => out.push_str(r"\b"),
+            '\u{000C}' => out.push_str(r"\f"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            c if (c as u32) <= 0x1F || c == '\u{007F}' => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Builds the `-c` TOML assignment that wires the Codex `SessionStart` hook.
 fn codex_hook_config(script_path: &str) -> io::Result<String> {
     if script_path.contains('\0') {
         return Err(io::Error::other("the hook path contains a NUL byte"));
     }
     let command = format!("sh {} codex", shell_single_quote(script_path));
-    // Every JSON string produced by `serde_json::to_string` is a valid TOML
-    // 1.0 basic string, preserving quotes, backslashes, spaces and controls.
-    let toml_command = serde_json::to_string(&command).map_err(io::Error::other)?;
+    let toml_command = toml_basic_string(&command);
     Ok(format!(
         "hooks.SessionStart=[{{hooks=[{{type=\"command\",command={toml_command}}}]}}]"
     ))

@@ -3215,15 +3215,30 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "Only a status summary is returned. Enter secrets in the new terminal, never in arguments.\n",
             "Closing the tab cancels the command (exit 130).\n",
         ),
-        HelpTopic::Worktree => concat!(
-            "Usage: ",
-            crate::new_work::usage!(),
-            "\n\n",
-            "Make a new worktree on a new branch, open a tab in it and start an agent there.\n",
-            "Without --base, main is fetched from origin and the branch starts at origin/main;\n",
-            "a repository without a remote uses its local main. A folder or branch that exists\n",
-            "is an error. The task is passed to the agent as one argument.\n",
-        ),
+        HelpTopic::Worktree => {
+            static TEXT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                let raw = include_str!("../plugin/skills/new-wt/SKILL.md");
+                let skill = raw
+                    .strip_prefix("---\n")
+                    .and_then(|rest| rest.split_once("\n---\n"))
+                    .map_or(raw, |(_, body)| body)
+                    .trim();
+                format!(
+                    concat!(
+                        "Usage: ",
+                        crate::new_work::usage!(),
+                        "\n\n",
+                        "Make a new worktree on a new branch, open a tab in it and start an agent there.\n",
+                        "Without --base, main is fetched from origin and the branch starts at origin/main;\n",
+                        "a repository without a remote uses its local main. A folder or branch that exists\n",
+                        "is an error. The task is passed to the agent as one argument.\n\n",
+                        "{}\n",
+                    ),
+                    skill
+                )
+            });
+            TEXT.as_str()
+        }
         HelpTopic::Workspace => concat!(
             "USAGE:\n",
             concat!("  ", crate::names::cli!(), " ws list [--json]\n"),

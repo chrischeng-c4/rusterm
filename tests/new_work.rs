@@ -1854,7 +1854,8 @@ fn help_wt_exposes_embedded_skill_offline_for_all_agents() {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let line = words(&["rusterm", "help", "wt"]);
-    let code = rusterm::cli::run_with_io(&line, Path::new("/nonexistent"), None, &mut out, &mut err);
+    let code =
+        rusterm::cli::run_with_io(&line, Path::new("/nonexistent"), None, &mut out, &mut err);
     assert_eq!(code, Some(0));
     let help = String::from_utf8(out).unwrap();
     assert!(
