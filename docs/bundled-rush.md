@@ -19,7 +19,7 @@
 
 分頁、shim 與 `rush --daemon` 不直接指向 app 內的檔案，而是指向它的副本：
 
-    ~/Library/Application Support/<通道>/rush/bin/<rush commit>-<程式內容 sha256 前 12 碼>/rush
+    ~/.<通道>/rush/bin/<rush commit>-<程式內容 sha256 前 12 碼>/rush
 
 視窗啟動時從 `Contents/Helpers/rush` 複製一次，之後同一個程序的分頁都用這一份，不再讀 app 內的檔案。所以執行中更新或移動 app，舊視窗的新分頁仍用它自己的配對，更新後的 rush 要等 Rusterm 重新啟動才使用。啟動時複製失敗，下次開分頁再試。同一資料夾寫 `rush.sha`。資料夾名含內容的雜湊，所以同一個 commit 但簽章不同的程式有各自的資料夾，**既有的副本永遠不會被取代**。每次開分頁前：
 
@@ -60,7 +60,7 @@
 
 shim 資料夾加上 `rush` 連結，指向分頁使用的同一份程式。Rush 啟動時固定把 `RUSH_SHIM_DIR` 放在 `PATH` 第一位（即使 login shell 之後又前置 `~/.local/bin`），所以分頁裡的 `rush` 就是分頁的 shell，Rush 不需要修改。開新分頁後 shim 指向最新的版本，與現在原地升版時一樣。
 
-尋找 `PATH` 上的 `rush` 時略過 rusterm 兩個通道的 shim 資料夾，避免 shim 指向自己。只依位置（`~/Library/Application Support/<通道>/rush/shims`）辨認；使用者自己的資料夾即使有 `rush-agent` 也不略過。
+尋找 `PATH` 上的 `rush` 時略過 rusterm 兩個通道的 shim 資料夾，避免 shim 指向自己。只依位置（`~/.<通道>/rush/shims`，以及 0.9.2 以前的 `~/Library/Application Support/<通道>/rush/shims`）辨認；使用者自己的資料夾即使有 `rush-agent` 也不略過。
 
 ## `rusterm` 指令
 

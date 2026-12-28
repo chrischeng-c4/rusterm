@@ -145,11 +145,51 @@ This rests on an internal layout of `agy`, which a later version can change. The
 id is kept while `agy` runs and cannot be read; it is forgotten when `agy` ends, as
 for Claude Code. A closed tab keeps it, to be reopened.
 
+**Where the id is saved** ([#412](https://github.com/chrischeng-c4/rusterm/issues/412)):
+in a field of the tab of its own, `other_agent: {kind, session_id}`, never in the
+fields of Claude Code, which an older version types into `claude --resume`. An
+older version ignores the field and drops it at its next save, so only this id is
+lost. `kind` is a text, so that another agent fits.
+
+**When it is read and forgotten.** The scan looks at the processes on the terminal
+of each tab that `rustermd` runs, at its own interval and off the drawing thread.
+The `agy` in the foreground counts, and the lock that it holds, or that the
+program that it started itself holds. An `agy` that the agent runs comes through a
+shell and does not count. The id is taken only while the tab reports
+`antigravity`. It is kept while no single id can be read, and while `agy` is
+stopped or in the background. It is forgotten when no `agy` has been on the
+terminal for 2 seconds, so that a stop, which ends `agy` a moment before its
+shell, forgets nothing; and when another `agy` comes to the front that has no
+conversation yet. The end of the shell forgets nothing. A tab that got a new
+shell keeps its id until an `agy` is seen there (`waits` in the field). An
+`agy` without a conversation that reports there was started by the person: the
+id of the tab goes then, so that nothing resumes it later. A stopped `agy` that
+a second one had replaced has its id again when that one has ended. A shape of
+the field that a later version writes is left out, and the file loads.
+
+A limit: which process an id was read from is known only to the window that read
+it. After a restart of the window, another `agy` without a conversation that was
+started meanwhile leaves the old id until it has one.
+
 **Rusterm itself will refuse to open one conversation twice**, because `agy` does
 not.
 
 **Rusterm does not mark a folder as trusted.** A new worktree shows the trust
 dialog of `agy`, the tab is shown as waiting, and the user answers it.
+
+## The sandbox and the Rush shell
+
+The macOS sandbox of `agy` 1.6.x denies reading `~/Library/Application Support`
+by default, unless a rule of the user allows it. Up to Rusterm 0.9.2 the shims
+of the Rush shell were there, so no command ran. They are in `~/.<channel>/rush`
+now ([rush-runtime.md](rush-runtime.md),
+[#456](https://github.com/chrischeng-c4/rusterm/issues/456)).
+
+**An `agy` tab that was opened before the update has to be opened again.** Its
+environment names the old folder.
+The folder is chosen by `rustermd`: while the one from before the update runs
+(“Restart Rusterm” replaces only the window), new tabs get the old folder too.
+Quit with “Stop all” once.
 
 ## Sign-in report at the start
 
