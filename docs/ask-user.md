@@ -109,6 +109,28 @@ The design is the page "Next: Questions of agents (#466)" of the canvas [Rusterm
 - With the panel the terminal is shorter: its size changes once when the panel appears and once when it goes.
 - A question that waits costs no turn of the window and no timer.
 
+## The question tool of Claude Code
+
+Issue [#469](https://github.com/chrischeng-c4/rusterm/issues/469). When Claude Code calls its own `AskUserQuestion`, the question is shown in the window as one of `rusterm ask`, and the answer goes back to Claude Code through its hook. Claude Code then shows no screen of its own.
+
+The plugin of Rusterm ([start-hook.md](start-hook.md)) has a `PreToolUse` hook with the matcher `AskUserQuestion`. Its script, `hooks/ask`, runs `ask-hook claude` of the program that `RUSTERM_ASK_HOOK` names, only in a tab of Rusterm with the integration on. A tab has that variable from the window that opened it, so a tab that was opened before the update has to be opened again. No setting of the user is written, and the user's own hooks run beside it.
+
+The hook allows one tool, and looks at the name of the tool itself. For anything else it prints nothing and ends with 0, whatever goes wrong. Claude Code then does what it does without the hook, so it shows its own screen:
+
+| The hook says nothing when |
+|---|
+| the tool is not `AskUserQuestion`, or its input cannot be read |
+| the input has a field that the window does not show (`preview`, or one that is new), or breaks a rule of [the question](#the-question), or has two questions of the same text |
+| no window of Rusterm takes the question: it is closed, older, or refuses it |
+| the user closes the question, or the tab is closed |
+| 590 seconds are over. The hook has 600, and the panel then says that the question went back to the agent |
+
+The answer is `updatedInput` with the input as it came and `answers`: the text of each question, as Claude Code wrote it, with the chosen labels as Claude Code wrote them. Several are joined with commas. An own answer stands alone, or behind the choices of a question with several.
+
+`header` is the name of the question; two equal names get a number. `metadata` is not shown and goes back as it came.
+
+Limits: while the hook waits, Claude Code shows no question, so the answer is given in the window. Interrupting Claude Code ends the wait. The 590 seconds do not count while the Mac sleeps.
+
 ## Time limits of the agents
 
 What the documentation and the source say, read on 2026-12-28. No agent was run, so nothing in the table is measured.
