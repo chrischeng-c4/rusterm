@@ -312,3 +312,39 @@ fn a_failed_doc_test_fails_part_1_and_the_tests_still_run() {
     assert_eq!(run.output.status.code(), Some(101), "{}", run.text());
     assert_eq!(run.runs(), sorted(listed("1")));
 }
+
+/// A name with a typing error would be left out without a word: the file would
+/// run beside others, or stay in part 2.
+#[test]
+fn every_name_in_the_lists_of_the_script_is_a_test_file() {
+    let script = std::fs::read_to_string(root().join("scripts/test-part.sh")).unwrap();
+    let list = |name: &str| -> Vec<String> {
+        let start = format!("\n{name}=\"");
+        let rest = script.split_once(&start).expect(name).1;
+        let names = rest.split_once('"').expect(name).0;
+        names.split_whitespace().map(str::to_owned).collect()
+    };
+    for name in list("part_1").into_iter().chain(list("alone")) {
+        let file = root().join("tests").join(format!("{name}.rs"));
+        assert!(file.is_file(), "scripts/test-part.sh names {name}");
+    }
+    assert_eq!(sorted(list("alone")), ALONE);
+}
+
+/// The next split needs the times, without reading the whole log (#487).
+#[test]
+fn a_part_ends_with_its_times() {
+    let run = run_part_with_fake_cargo("times", "2", &[], false);
+    let text = run.text();
+    let table = text.split_once("== times of part 2 ==").expect(&text).1;
+    let lines: Vec<&str> = table.trim().lines().collect();
+    assert!(lines[0].ends_with("s  build"), "{table}");
+    assert!(lines[1].ends_with("s  the whole part"), "{table}");
+    let slowest = &lines[2..];
+    assert_eq!(slowest.len(), 10, "{table}");
+    for line in slowest {
+        let (seconds, target) = line.trim().split_once("s  ").expect(line);
+        seconds.parse::<u32>().expect(line);
+        assert!(listed("2").contains(&target.to_owned()), "{line}");
+    }
+}
