@@ -482,3 +482,19 @@ fn an_agy_without_a_lock_has_nothing_sent_only_without_a_server() {
     let two = [lock(A), lock(B)];
     assert!(!unsent(Fake::agy(&two).started_with("--no-server")));
 }
+
+#[test]
+fn an_agy_that_is_not_in_front_is_seen_to_be_there() {
+    let there = |system: Fake| {
+        let mut seen = Seen::default();
+        see(&mut seen, &system);
+        seen.agy_there()
+    };
+    // The shell is in front again.
+    assert!(there(Fake::with(
+        SHELL,
+        vec![process(200, SHELL, 200, "agy")]
+    )));
+    assert!(there(Fake::agy(&[])));
+    assert!(!there(Fake::with(SHELL, Vec::new())));
+}

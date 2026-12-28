@@ -58,6 +58,16 @@ fn a_tab_that_does_not_wait_any_more_gets_none() {
 }
 
 #[test]
+fn a_tab_in_which_claude_runs_by_now_gets_none() {
+    let _home = Home::new();
+    let mut tab = waits(7);
+    tab.claude_session_id = Some("x".to_owned());
+    let mut shown = rusterm(vec![tab]);
+    answer(&mut shown, 7);
+    assert!(noted(&shown).is_none());
+}
+
+#[test]
 fn an_answer_about_an_earlier_shell_makes_none() {
     let _home = Home::new();
     let mut shown = rusterm(vec![waits(8)]);

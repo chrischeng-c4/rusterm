@@ -224,7 +224,11 @@ impl Rusterm {
 
     /// The tabs whose `agy` conversation will not come back. `unsent` says of
     /// a running shell that its `agy` has no conversation yet.
-    pub(crate) fn agy_lost(&self, unsent: &dyn Fn(SessionId) -> bool) -> Vec<String> {
+    pub(crate) fn agy_lost(
+        &self,
+        unsent: &dyn Fn(SessionId) -> bool,
+        _there: &dyn Fn(SessionId) -> bool,
+    ) -> Vec<String> {
         sessions_of(self)
             .filter(|(_, s)| s.exit.is_none() && s.program == Program::Agy && !s.runs_agy())
             .filter(|(_, s)| s.live.is_some_and(|live| !unsent(live)))

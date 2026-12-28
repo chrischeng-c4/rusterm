@@ -111,7 +111,7 @@ fn only_an_agy_whose_conversation_is_not_known_is_lost() {
         ended,
         claude,
     ]);
-    let lost = shown.agy_lost(&|live| live == 5);
+    let lost = shown.agy_lost(&|live| live == 5, &|_| false);
     assert_eq!(lost, names(&["no id", "old id"]));
 }
 
@@ -268,4 +268,61 @@ fn the_list_of_tabs_says_which_agy_comes_back() {
         tab["agy_comes_back"].as_bool()
     };
     assert_eq!((comes_back(0), comes_back(1)), (Some(false), Some(true)));
+}
+
+/// One that is stopped or in the background leaves its tab a shell.
+#[test]
+fn an_agy_that_is_not_in_front_is_lost_too() {
+    let shell = |name: &str, live, id| {
+        let mut tab = agy(name, live, id);
+        tab.program = Program::Shell;
+        tab
+    };
+    let mut claude = shell("claude", 4, None);
+    claude.program = Program::Claude;
+    let shown = rusterm(vec![
+        shell("stopped", 1, None),
+        shell("kept", 2, Some(A)),
+        shell("plain", 3, None),
+        claude,
+    ]);
+    let lost = shown.agy_lost(&|_| false, &|live| live != 3);
+    assert_eq!(lost, names(&["stopped"]));
+}
+
+#[test]
+fn a_conversation_that_two_tabs_have_is_counted_once() {
+    let home = Home::new();
+    said(&home, A, 60);
+    let tabs = vec![agy("one", 1, Some(A)), agy("two", 2, Some(A))];
+    assert_eq!(
+        rusterm(tabs.clone()).agy_lost(&|_| false, &|_| true),
+        names(&[])
+    );
+    assert_eq!(counts(tabs), (1, 1, 1));
+    let kept = json!({ "other_agent": { "kind": "agy", "session_id": A } });
+    let file = home.root.join("tabs.json");
+    let saved = json!({ "workspaces": [{ "tabs": [kept.clone()] }],
+        "inactive": [{ "workspaces": [{ "tabs": [kept] }] }] });
+    fs::write(&file, saved.to_string()).unwrap();
+    let saved = crate::daemon_upgrade::saved_tabs(&file).unwrap();
+    assert_eq!((saved.resumable, saved.others, saved.agy), (1, 1, 1));
+}
+
+#[test]
+fn a_name_with_a_line_break_stays_on_its_line() {
+    let odd = names(&["a\nb\u{7}c\u{2028}d"]);
+    let missing = super::Missing {
+        names: odd.clone(),
+        doubt: false,
+    };
+    for line in [
+        agy_line_en(&odd),
+        agy_line_zh(&odd),
+        crate::restart_claude::missing_line(&missing),
+        super::missing_line_zh(&missing),
+    ] {
+        let line = line.unwrap();
+        assert!(line.contains("a b c d"), "{line:?}");
+    }
 }

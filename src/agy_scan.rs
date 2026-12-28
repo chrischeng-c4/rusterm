@@ -125,6 +125,11 @@ impl Seen {
         (self.look, self.unsent) = (Look::Running, true);
     }
 
+    /// Whether an `agy` is on the terminal, in front or not.
+    pub(crate) fn agy_there(&self) -> bool {
+        false
+    }
+
     /// Looks at the terminal of `shell`. What cannot be told changes nothing.
     /// Returns whether the window has to hear of it.
     pub(crate) fn see(&mut self, shell: u32, system: &dyn Processes, data: &Path) -> bool {

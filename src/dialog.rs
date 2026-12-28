@@ -1529,7 +1529,10 @@ pub(crate) fn restart_ask(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     });
     let unsaved = ask.unsaved.as_deref();
     // Asked of the tabs as they are now: no look is needed for it.
-    let agy_lost = app.agy_lost(&|live| sessions.live(live).is_some_and(|l| l.agy_nothing_sent()));
+    let agy_lost = app.agy_lost(
+        &|live| sessions.live(live).is_some_and(|l| l.agy_nothing_sent()),
+        &|_| false,
+    );
     let agy_zh = stop_check::agy_line_zh(&agy_lost);
     Some(match ask.stop {
         Stop::Quit => quit_check_dialog(app, ask, agy_zh, &cancel, confirm),

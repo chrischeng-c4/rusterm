@@ -274,9 +274,12 @@ fn only_an_agy_tab_that_will_not_come_back_is_named() {
         // A window of an older version does not say.
         { "name": "unsaid", "program": "agy" },
         { "name": "claude", "program": "claude" },
+        // A stopped one leaves its tab a shell.
+        { "name": "stopped", "program": "shell", "agy_comes_back": false },
+        { "name": "shell", "program": "shell", "agy_comes_back": null },
     ] });
     let named = super::agy_tabs(&list).unwrap();
-    assert_eq!(named, ["does not", "unsaid"]);
+    assert_eq!(named, ["does not", "unsaid", "stopped"]);
 }
 
 #[test]
