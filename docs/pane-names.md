@@ -61,6 +61,14 @@ New code asks for a name by `session_id`. A split view then needs no second chan
 
 A tab in `workspaces.json` keeps `session_name` and two fields that an older version ignores and leaves out at its next save: `named_here` and `claude_name` (the conversation and its name, as last seen). After an older window saved the file, a new one treats the name as one that came from Claude Code.
 
-## Not there yet
+## In the window
 
-No control in the window changes a name; it is drawn on the design canvas first.
+A double click on the name in the tab strip makes it a text field in its place, with the whole name selected. Enter or a click elsewhere keeps the new name, Esc the old one, and the keyboard goes back to the terminal. A single click selects the tab as before. While the field is open nothing reaches the terminal.
+
+Tab settings has a field **Name** above the feature flags. The name is kept on Enter and on Close; Esc closes and keeps the old one.
+
+- Left empty, the tab shows its folder again. A later `/rename` in Claude Code gives it a name again.
+- A field that was not changed changes nothing, so a name that arrived while it was open stays.
+- A name that another tab has is allowed. Tab settings says so: commands by name will not pick one of the two.
+- A name that is not allowed (see above) is not taken; the old one stays.
+- The edit ends when its tab is closed or another tab is shown.
