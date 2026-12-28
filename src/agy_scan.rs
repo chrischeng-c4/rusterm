@@ -77,6 +77,17 @@ const GONE_AFTER: Duration = Duration::from_secs(2);
 pub(crate) type Slot = Arc<Mutex<Seen>>;
 
 impl Seen {
+    /// The line that starts an `agy` goes to the tab at `now`: what was seen
+    /// before is of no use any more.
+    pub(crate) fn typed(&mut self, _now: Instant) {}
+
+    /// Writes back what a look at a copy of the slot found. Returns whether it
+    /// was taken.
+    pub(crate) fn keep(&mut self, looked: Seen) -> bool {
+        *self = looked;
+        true
+    }
+
     /// Looks at the terminal of `shell`. What cannot be told changes nothing.
     /// Returns whether the window has to hear of it.
     pub(crate) fn see(&mut self, shell: u32, system: &dyn Processes, data: &Path) -> bool {

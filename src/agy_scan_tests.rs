@@ -146,6 +146,55 @@ fn a_tab_that_holds_an_id_hears_that_no_agy_is_there() {
 }
 
 #[test]
+fn after_the_line_is_typed_a_missing_agy_is_no_news_until_it_takes_too_long() {
+    let mut seen = Seen::default();
+    let none = Fake::with(SHELL, Vec::new());
+    let start = Instant::now();
+    let at = |secs| start + Duration::from_secs(secs);
+    seen.see_at(at(0), SHELL, &none, Path::new(DATA));
+    seen.see_at(at(4), SHELL, &none, Path::new(DATA));
+    seen.typed(at(5));
+    assert_eq!(seen.look, Look::Unknown);
+    // The shell has not started it yet.
+    for secs in [6, 10, 20] {
+        assert!(!seen.see_at(at(secs), SHELL, &none, Path::new(DATA)));
+        assert_eq!(seen.look, Look::Unknown, "{secs}");
+    }
+    // None came.
+    seen.see_at(at(40), SHELL, &none, Path::new(DATA));
+    assert!(seen.see_at(at(43), SHELL, &none, Path::new(DATA)));
+    assert_eq!(seen.look, Look::Gone);
+}
+
+#[test]
+fn a_typed_agy_that_was_there_and_ended_is_gone_as_any_other() {
+    let mut seen = Seen::default();
+    let none = Fake::with(SHELL, Vec::new());
+    let start = Instant::now();
+    let at = |secs| start + Duration::from_secs(secs);
+    seen.typed(at(0));
+    seen.see_at(at(1), SHELL, &Fake::agy(&[]), Path::new(DATA));
+    seen.see_at(at(2), SHELL, &none, Path::new(DATA));
+    assert!(seen.see_at(at(5), SHELL, &none, Path::new(DATA)));
+    assert_eq!(seen.look, Look::Gone);
+}
+
+#[test]
+fn a_look_that_began_before_the_typing_is_not_written_back() {
+    let mut slot = Seen::default();
+    let mut old = slot.clone();
+    old.see(SHELL, &Fake::agy(&[lock(A)]), Path::new(DATA));
+    slot.typed(Instant::now());
+    assert!(!slot.keep(old));
+    assert_eq!(slot.look, Look::Unknown);
+    // What the window says of the tab meanwhile stays.
+    let looked = slot.clone();
+    slot.held = true;
+    assert!(slot.keep(looked));
+    assert!(slot.held);
+}
+
+#[test]
 fn without_an_agy_on_the_terminal_the_conversation_has_ended() {
     let mut seen = Seen::default();
     let none = Fake::with(SHELL, Vec::new());
