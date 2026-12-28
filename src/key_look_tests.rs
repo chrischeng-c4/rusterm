@@ -191,12 +191,29 @@ fn a_job_that_is_not_listed_in_full_gives_nothing() {
 #[test]
 fn a_program_that_is_held_back_has_its_wait_counted() {
     let script = "echo ready; read x; exec taskpolicy -b /bin/sh -c 'while :; do :; done'";
-    let (_, found) = looked(script);
-    assert!(found.ran > Duration::ZERO, "it ran");
+    let terminal = start(script);
+    terminal.write(b"x\r").expect("write");
+    sleep(ms(100));
+    let before = sample(terminal.pid()).expect("a sample");
+    let began = Instant::now();
     // Only a Mac with slow processors holds it back while nothing else runs. A
     // virtual one has one kind of processor.
-    if processor_kinds() > 1 {
-        assert!(found.waited >= ms(5), "waited {:?}", found.waited);
+    let held_back = processor_kinds() > 1;
+    // Held back and beside other tests it may not run at all for a while, so
+    // the look goes on until it has (#487).
+    loop {
+        sleep(ms(600));
+        let after = sample(terminal.pid()).expect("a sample");
+        let found = verdict(&before, &after, began.elapsed()).expect("a verdict");
+        if found.ran > Duration::ZERO && (!held_back || found.waited >= ms(5)) {
+            break;
+        }
+        assert!(
+            began.elapsed() < ms(30_000),
+            "ran {:?}, waited {:?}",
+            found.ran,
+            found.waited
+        );
     }
 }
 
