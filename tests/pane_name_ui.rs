@@ -343,25 +343,199 @@ fn a_double_click_on_an_x_closes_one_tab() {
     assert_eq!(count(&mut app), tabs - 1);
 }
 
+/// The field is modal: the first press outside of it keeps the name and does
+/// nothing else.
 #[test]
-fn a_press_elsewhere_keeps_the_name_and_does_its_own_work() {
+fn a_press_elsewhere_keeps_the_name_and_does_nothing_else() {
     let mut app = open_tabs("name-ui-elsewhere", &["third-pane"]);
+    command(&mut app.harness, "i", false);
     click(&mut app, "session-1", 1);
+    app.settle();
+    let targets = [
+        "title-bar",
+        "workspace-list",
+        "status-bar",
+        "inspector-pane",
+        "workspace-filter",
+        "tab-count",
+        "the terminal",
+        "session-0",
+        "close-1",
+        "new-session",
+    ];
+    for (n, target) in targets.into_iter().enumerate() {
+        let tabs = count(&mut app);
+        edit(&mut app);
+        let name = format!("kept-{n}");
+        type_text(&mut app, &name);
+        if target == "the terminal" {
+            press_at(&mut app, (500., 400.), 1);
+        } else {
+            click(&mut app, target, 1);
+        }
+        assert!(!has(&app, FIELD), "{target}: the field is drawn");
+        app.settle();
+        assert_eq!(name_of(&mut app, 1), name.as_str(), "{target}");
+        assert_eq!(count(&mut app), tabs, "{target}");
+        assert!(has(&app, "close-1"), "{target} showed another tab");
+        assert!(!has(&app, "tab-list"), "{target} opened the list");
+        terminal_has_keys(&mut app);
+    }
+}
+
+/// The field has the keyboard, or it is not drawn. Nothing that is typed while
+/// it is drawn reaches the terminal.
+fn no_key_passes_the_field(app: &mut App, after: &str) {
+    app.settle();
+    if !has(app, FIELD) {
+        return;
+    }
+    let focused = app.harness.runtime().focused().map(str::to_owned);
+    assert_eq!(focused.as_deref(), Some(FIELD), "after {after}");
+    type_text(app, "secretq");
+    key(app, Key::Enter);
+    app.settle();
+    let grid = grid(&app.harness, 1);
+    assert!(!grid.contains("secretq"), "after {after}: {grid}");
+}
+
+#[test]
+fn no_key_reaches_the_terminal_while_the_field_is_drawn() {
+    let mut app = open_tabs("name-ui-keys", &[]);
+    click(&mut app, "session-1", 1);
+    for letter in [",", "p"] {
+        edit(&mut app);
+        command(&mut app.harness, letter, false);
+        app.settle();
+        key(&mut app, Key::Escape);
+        no_key_passes_the_field(&mut app, &format!("Command+{letter}"));
+        key(&mut app, Key::Escape);
+        app.settle();
+    }
+
     edit(&mut app);
-    type_text(&mut app, "kept");
-    click(&mut app, "session-2", 1);
+    let (x, y, w, h) = bounds(&app, "session-0");
+    for phase in [PointerPhase::Down, PointerPhase::Up] {
+        let input = PointerInput {
+            phase,
+            button: Some(PointerButton::Secondary),
+            position: (x + w / 2., y + h / 2.),
+            bounds: Default::default(),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        };
+        app.harness
+            .runtime_mut()
+            .dispatch_pointer_input(input)
+            .expect("a pointer");
+        app.harness.draw();
+    }
+    app.settle();
+    key(&mut app, Key::Escape);
+    no_key_passes_the_field(&mut app, "a right click");
+    key(&mut app, Key::Escape);
+    app.settle();
+
+    edit(&mut app);
+    let question = serde_json::json!({"questions": [{
+        "name": "Login",
+        "question": "Which sign-in?",
+        "options": [
+            {"label": "Google", "description": "About Google."},
+            {"label": "Email", "description": "About Email."}
+        ]
+    }]});
+    let mut asked = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .alone()
+        .env("RUSTERM_SOCKET", &app.control)
+        .env("RUSTERM_SESSION_ID", "1")
+        .arg("ask")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the command");
+    let input = asked.stdin.take().expect("its input");
+    std::io::Write::write_all(&mut { input }, question.to_string().as_bytes()).expect("asked");
+    wait(&mut app.harness, "the question", |h| {
+        h.runtime().dom().by_id("ask-panel").is_some()
+    });
+    no_key_passes_the_field(&mut app, "a question");
+    let _ = asked.kill();
+    let _ = asked.wait();
+}
+
+#[test]
+fn tab_and_shift_command_arrows_work_in_the_field() {
+    let mut app = open("name-ui-tab-key");
+    edit(&mut app);
+    type_text(&mut app, "abc");
+    let mods = Modifiers {
+        meta: true,
+        shift: true,
+        ..Modifiers::default()
+    };
+    let press = KeyPress::new(Key::ArrowLeft, mods);
+    app.harness.runtime_mut().key(&press).expect("a key");
+    app.harness.draw();
+    type_text(&mut app, "z");
+    key(&mut app, Key::Tab);
     app.settle();
     assert!(!has(&app, FIELD));
-    assert!(has(&app, "close-2"), "one click selects the other tab");
-    assert_eq!(name_of(&mut app, 1), "kept");
+    assert_eq!(name_of(&mut app, 1), "z");
+}
 
-    click(&mut app, "session-1", 1);
+#[test]
+fn a_tab_that_is_left_keeps_what_the_field_held() {
+    let mut app = open("name-ui-left");
     edit(&mut app);
-    type_text(&mut app, "  padded ");
-    press_at(&mut app, (700., 400.), 1);
-    assert!(!has(&app, FIELD), "a press on the terminal");
-    assert_eq!(name_of(&mut app, 1), "padded");
-    terminal_has_keys(&mut app);
+    type_text(&mut app, "left");
+    let asked = app.begin("tab.focus", serde_json::json!({"target": "0"}));
+    app.end(&asked).expect("focused");
+    app.settle();
+    assert!(!has(&app, FIELD));
+    assert_eq!(name_of(&mut app, 1), "left");
+    click(&mut app, "session-1", 1);
+    app.settle();
+    assert!(!has(&app, FIELD), "the edit does not come back");
+}
+
+#[test]
+fn tab_settings_of_a_closed_tab_goes_with_it() {
+    let mut app = open("name-ui-closed");
+    command(&mut app.harness, "i", false);
+    click(&mut app, "info-auto-nudge", 1);
+    wait(&mut app.harness, "the dialog", |h| {
+        h.runtime().focused() == Some(SETTING)
+    });
+    let asked = app.begin(
+        "tab.close",
+        serde_json::json!({"target": "1", "force": true}),
+    );
+    app.end(&asked).expect("closed");
+    app.settle();
+    assert!(!has(&app, "tab-settings-dialog"));
+}
+
+#[test]
+fn a_double_click_beside_the_name_opens_no_field_and_closes_nothing() {
+    let mut app = open_tabs("name-ui-beside", &["third-pane"]);
+    click(&mut app, "session-0", 1);
+    app.settle();
+    let tabs = count(&mut app);
+    for part in ["the icon", "the padding"] {
+        let (x, y, w, h) = match part {
+            "the icon" => bounds(&app, "session-1-status"),
+            _ => bounds(&app, "session-1"),
+        };
+        let dx = if part == "the icon" { w / 2. } else { 3. };
+        press_at(&mut app, (x + dx, y + h / 2.), 1);
+        press_at(&mut app, (x + dx, y + h / 2.), 2);
+        assert!(!has(&app, FIELD), "{part}");
+        assert_eq!(count(&mut app), tabs, "{part}");
+        click(&mut app, "session-0", 1);
+        app.settle();
+    }
 }
 
 #[test]
