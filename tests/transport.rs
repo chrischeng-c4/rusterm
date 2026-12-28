@@ -164,6 +164,7 @@ fn snapshot_and_program_status_roundtrip_json() {
             message: Some("Proceed with migration?".to_owned()),
             progress: Some(75),
             subtasks: 2,
+            job: None,
         };
         let encoded = serde_json::to_string(&status).expect("serialize status");
         let parsed: ProgramStatus = serde_json::from_str(&encoded).expect("deserialize status");

@@ -5,8 +5,8 @@
 //! Claude Code has a way of its own: a draft is put aside there.
 
 use super::{
-    agy, asks, letters, look, may_arrive, note_work, remember, until_now, Course, Draft, For,
-    Message, Tab, Why, BEFORE_ENTER, ENTER, QUIET, SHOWS,
+    agy, asks, codex, letters, look, may_arrive, note_work, remember, until_now, Course, Draft,
+    For, Message, Tab, Why, BEFORE_ENTER, ENTER, QUIET, SHOWS,
 };
 use crate::input;
 use crate::input_box::Content;
@@ -22,16 +22,23 @@ pub(crate) struct Agent {
     pub(crate) program: Program,
     /// The names that its process can have, to know it before its first report.
     pub(crate) names: &'static [&'static [u8]],
+    /// The programs that can start it and stay in front, as `node` for an
+    /// install with npm.
+    pub(crate) wrappers: &'static [&'static [u8]],
     /// What is in the box. `None` when nobody can tell.
     pub(crate) read: fn(&Snapshot) -> Option<Content>,
-    /// Whether the box holds this message and nothing else, also when the agent
-    /// shows a mark for a long paste.
-    pub(crate) holds: fn(&Content, &str) -> bool,
-    /// An Enter right behind a backslash only makes a new line.
-    pub(crate) blank_after_backslash: bool,
+    /// Whether the box holds this pasted text and nothing else, also when the
+    /// agent shows a mark for a long paste.
+    pub(crate) holds: fn(&Snapshot, &str) -> bool,
+    /// Why a message cannot be typed as it is.
+    pub(crate) refuses: fn(&str) -> Option<Why>,
+    /// What is pasted for a message.
+    pub(crate) pasted: fn(&str) -> String,
+    /// What else on the screen stops the Enter.
+    pub(crate) hindrance: fn(&Snapshot) -> Option<Why>,
 }
 
-pub(crate) const AGENTS: &[Agent] = &[agy::AGY];
+pub(crate) const AGENTS: &[Agent] = &[agy::AGY, codex::CODEX];
 
 impl Agent {
     /// Whether the report of this look is its own.
@@ -51,12 +58,53 @@ pub(crate) fn of(agents: &'static [Agent], now: &Now) -> Option<&'static Agent> 
 /// tells before the first report, where a question can be on the screen.
 pub(crate) fn in_front(agents: &'static [Agent], shell: Option<u32>) -> Option<&'static Agent> {
     let front = shell.and_then(process).map(|shell| shell.e_tpgid);
-    let front = front.and_then(process)?;
-    let letters = front.pbi_name.iter().take_while(|&&c| c != 0);
-    let name: Vec<u8> = letters.map(|&c: &c_char| c as u8).collect();
-    agents
-        .iter()
-        .find(|agent| agent.names.contains(&name.as_slice()))
+    let group = front?;
+    let name = name(group)?;
+    let is = |agent: &&Agent, name: &[u8]| agent.names.contains(&name);
+    agents.iter().find(|agent| is(agent, &name)).or_else(|| {
+        let below = |agent: &&Agent| {
+            let wraps = agent.wrappers.contains(&name.as_slice());
+            let mut names = wraps.then(|| members(group)).into_iter().flatten();
+            names.any(|member| self::name(member).is_some_and(|name| is(agent, &name)))
+        };
+        agents.iter().find(below)
+    })
+}
+
+/// Whether the one of [`in_front`] is known only as a program below a wrapper.
+pub(crate) fn wrapped(agents: &'static [Agent], shell: Option<u32>) -> bool {
+    let front = shell.and_then(process).map(|shell| shell.e_tpgid);
+    let leader = front.and_then(name);
+    in_front(agents, shell).is_some_and(|agent| {
+        let named = |leader: &Vec<u8>| agent.names.contains(&leader.as_slice());
+        !leader.as_ref().is_some_and(named)
+    })
+}
+
+/// The job that has the terminal of this shell, as a report names its sender:
+/// 0 for the shell itself.
+pub(crate) fn front_job(shell: Option<u32>) -> Option<u32> {
+    let shell = shell.and_then(process)?;
+    let group = shell.e_tpgid;
+    (group != 0).then_some(if group == shell.pbi_pgid { 0 } else { group })
+}
+
+fn name(pid: u32) -> Option<Vec<u8>> {
+    let process = process(pid)?;
+    let letters = process.pbi_name.iter().take_while(|&&c| c != 0);
+    Some(letters.map(|&c: &c_char| c as u8).collect())
+}
+
+/// The processes of a group.
+fn members(group: u32) -> Vec<u32> {
+    let mut members = [0 as libc::pid_t; 256];
+    let size = size_of_val(&members) as c_int;
+    // SAFETY: the size given is that of the buffer.
+    let count =
+        unsafe { libc::proc_listpgrppids(group as libc::pid_t, members.as_mut_ptr().cast(), size) };
+    let count = usize::try_from(count).unwrap_or(0).min(members.len());
+    let members = members[..count].iter();
+    members.filter_map(|&pid| u32::try_from(pid).ok()).collect()
 }
 
 fn process(pid: u32) -> Option<libc::proc_bsdinfo> {
@@ -103,6 +151,9 @@ pub(super) fn attempt(
     if text.trim().is_empty() {
         return Ok(Err(Why::NoText));
     }
+    if let Some(why) = (agent.refuses)(text) {
+        return Ok(Err(why));
+    }
     if first.screen.scroll_offset > 0 {
         tab.to_bottom();
     }
@@ -120,14 +171,12 @@ pub(super) fn attempt(
         return Ok(Err(Why::Gone));
     }
     course.typed = true;
-    let blank = agent.blank_after_backslash && text.ends_with('\\');
-    let end = if blank { " " } else { "" };
-    let text = &format!("{text}{end}");
+    let text = &(agent.pasted)(text);
     let pasted = tab.write(&input::paste(text, true));
     course.written = pasted.as_ref().map_or_else(may_arrive, |()| true);
     pasted?;
     let writes = now.typed + 1;
-    let shown = |now: &Now| read(agent, now).is_some_and(|found| (agent.holds)(&found, text));
+    let shown = |now: &Now| read(agent, now).is_some() && (agent.holds)(&now.screen, text);
     let end = tab.now() + SHOWS;
     let (seen, mut now) = until_now(tab, SHOWS, |now, _, _| shown(now))?;
     let mut ready = false;
@@ -143,6 +192,9 @@ pub(super) fn attempt(
     }
     if asks(&now) {
         return Ok(Err(Why::QuestionBehind));
+    }
+    if let Some(why) = (agent.hindrance)(&now.screen) {
+        return Ok(Err(why));
     }
     if !shown(&now) {
         let unread = !takes_paste(agent, &now) || tab.at_prompt();
@@ -201,4 +253,15 @@ pub(crate) fn same_text(seen: &str, text: &str) -> bool {
         at.map(|at| own.swap_remove(at)).is_none()
     });
     !added && seen == whole
+}
+
+/// Whether the end of `text` is what `seen` shows, of a box that shows no more.
+pub(crate) fn ends_text(seen: &str, text: &str) -> bool {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let ((seen, symbols), (whole, mut own)) = (letters(seen), letters(&text));
+    let added = symbols.iter().any(|symbol| {
+        let at = own.iter().position(|c| c == symbol);
+        at.map(|at| own.swap_remove(at)).is_none()
+    });
+    !added && !seen.is_empty() && whole.ends_with(&seen)
 }
