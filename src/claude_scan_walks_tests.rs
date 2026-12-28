@@ -8,6 +8,9 @@ use std::sync::atomic::AtomicI64;
 use super::tests::{info, listed, scratch, slot, value};
 use super::*;
 
+/// How long a test looks for what must happen.
+const LIMIT: Duration = Duration::from_secs(30);
+
 /// The sessions folder, with a transcript beside it for `a` and for `b`.
 struct World {
     base: PathBuf,
@@ -141,35 +144,34 @@ fn a_new_process_is_seen_after_the_period_while_others_work() {
     let period = Duration::from_millis(400);
     world.scanner.rewalk = period;
     world.file(201, "b");
+    // The period counts from the walk of the first scan.
+    let first = Instant::now();
     world.scanner.scan();
     assert_eq!(value(&world.b), None);
     world.running.lock().unwrap().push((201, 200));
     let began = Instant::now();
-    let mut rounds = 0;
     while value(&world.b).is_none() {
-        assert!(began.elapsed() < period * 10, "the wakes push it back");
+        assert!(began.elapsed() < LIMIT, "the wakes push it back");
         world.say("a", r#"{"type":"assistant"}"#);
         world.scanner.scan();
-        rounds += 1;
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(rounds > 3, "seen too early to say anything: {rounds}");
+    assert!(first.elapsed() >= period, "seen before the period");
     assert_eq!(world.scanner.walks(), 2);
 }
 
 /// Asks as the timer does, with no wake, while the agent of `a` goes on, until
-/// `done`. That has to be after the period and not before.
-fn seen_by_the_timer(world: &World, period: Duration, done: impl Fn() -> bool) {
+/// `done`. That has to be a period after `walked`, just before the last walk,
+/// and not before.
+fn seen_by_the_timer(world: &World, period: Duration, walked: Instant, done: impl Fn() -> bool) {
     let began = Instant::now();
-    let mut rounds = 0;
     while !done() {
-        assert!(began.elapsed() < period * 10, "only a wake would see it");
+        assert!(began.elapsed() < LIMIT, "only a wake would see it");
         world.say("a", r#"{"type":"assistant"}"#);
         world.scanner.periodic();
-        rounds += 1;
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(rounds > 3, "seen too early to say anything: {rounds}");
+    assert!(walked.elapsed() >= period, "seen before the period");
 }
 
 /// The wake of the tab came before the process was there, and none comes
@@ -180,10 +182,11 @@ fn a_new_process_is_seen_by_the_timer_while_others_work() {
     let period = Duration::from_millis(400);
     world.scanner.rewalk = period;
     world.file(201, "b");
+    let first = Instant::now();
     world.scanner.scan();
     assert_eq!(value(&world.b), None);
     world.running.lock().unwrap().push((201, 200));
-    seen_by_the_timer(&world, period, || value(&world.b).is_some());
+    seen_by_the_timer(&world, period, first, || value(&world.b).is_some());
     assert_eq!(world.scanner.walks(), 2);
 }
 
@@ -196,9 +199,10 @@ fn a_process_that_left_a_tree_is_seen_by_the_timer_while_others_work() {
     world.scanner.rewalk = period;
     world.file(201, "b");
     world.running.lock().unwrap().push((201, 200));
+    let first = Instant::now();
     world.scanner.scan();
     assert_eq!(value(&world.b), Some(info("b", None)));
     world.running.lock().unwrap().retain(|&(pid, _)| pid != 201);
-    seen_by_the_timer(&world, period, || value(&world.b).is_none());
+    seen_by_the_timer(&world, period, first, || value(&world.b).is_none());
     assert_eq!(world.scanner.walks(), 2);
 }

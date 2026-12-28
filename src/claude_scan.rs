@@ -1566,13 +1566,15 @@ mod tests {
         let (tx, rx) = mpsc::channel();
 
         let began = Instant::now();
-        scanner.scan_within(Duration::from_millis(200), move |outcome| {
+        // The limit is long, so that a caller that waited for it is told apart
+        // from a thread that was late (#487).
+        scanner.scan_within(Duration::from_secs(3), move |outcome| {
             tx.send(outcome).unwrap();
         });
-        assert!(began.elapsed() < Duration::from_millis(100));
-        hanging.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(began.elapsed() < Duration::from_secs(2));
+        hanging.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)),
+            rx.recv_timeout(Duration::from_secs(30)),
             Ok(ScanOutcome::TimedOut)
         );
 

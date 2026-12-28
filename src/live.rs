@@ -4621,11 +4621,22 @@ mod tests {
             }]
         );
 
-        let started = Instant::now();
-        live.run_bang_command("echo claude_ok");
+        // A command that waited on this thread would take 55 ms each time. A
+        // late thread does not do so every time, so the fastest counts (#487).
+        let mut fastest = Duration::MAX;
+        for _ in 0..10 {
+            assert!(live.is_claude_code());
+            let started = Instant::now();
+            live.run_bang_command("echo claude_ok");
+            fastest = fastest.min(started.elapsed());
+            if fastest < Duration::from_millis(30) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
         assert!(
-            started.elapsed() < Duration::from_millis(30),
-            "run_bang_command must not block the UI thread"
+            fastest < Duration::from_millis(30),
+            "run_bang_command must not block the UI thread: {fastest:?}"
         );
         wait_text(&live, &rx, "!^[[200~echo claude_ok^[[201~^M");
     }
