@@ -129,8 +129,22 @@ fn a_program_that_sleeps_is_found() {
 #[test]
 fn a_program_that_works_is_found_also_as_a_job_of_a_shell() {
     let script = "set -m; echo ready; read x; /bin/sh -c 'while :; do :; done'";
-    let (_, found) = looked(script);
-    assert!(found.ran >= ms(100), "ran {:?}", found.ran);
+    let terminal = start(script);
+    terminal.write(b"x\r").expect("write");
+    sleep(ms(100));
+    let before = sample(terminal.pid()).expect("a sample");
+    let began = Instant::now();
+    // How soon it has used this much depends on what else the Mac does, so
+    // the look goes on until it has (#487).
+    loop {
+        sleep(ms(100));
+        let after = sample(terminal.pid()).expect("a sample");
+        let found = verdict(&before, &after, began.elapsed()).expect("a verdict");
+        if found.ran >= ms(100) {
+            break;
+        }
+        assert!(began.elapsed() < ms(30_000), "ran {:?}", found.ran);
+    }
 }
 
 #[test]
