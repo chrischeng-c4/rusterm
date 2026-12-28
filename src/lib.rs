@@ -499,7 +499,7 @@ fn apply_saved_tab_settings(session: &mut Session, saved: &SavedTab) {
         .former_name
         .clone()
         .or_else(|| session.session_name.clone());
-    session.named_here = saved.named_in_rusterm && session.session_name.is_some();
+    session.named_here = saved.named_here && session.session_name.is_some();
     session.claude_name.clone_from(&saved.claude_name);
     session.features = saved.features;
     session.efforts = effort::listed(&saved.claude_efforts, None);
@@ -2513,7 +2513,7 @@ impl Rusterm {
                 .former_name
                 .clone()
                 .filter(|former| session.session_name.as_ref() != Some(former)),
-            named_in_rusterm: session.named_here,
+            named_here: session.named_here,
             // It only tells a `/rename` from the name that Rusterm gave.
             claude_name: session.claude_name.clone().filter(|_| session.named_here),
             last_status: session
@@ -2611,7 +2611,7 @@ impl Rusterm {
                     own_waits: false,
                     session_name: None,
                     former_name: None,
-                    named_in_rusterm: false,
+                    named_here: false,
                     claude_name: None,
                     last_status: None,
                     task_summary: None,
@@ -8613,7 +8613,7 @@ mod tests {
                             own_waits: false,
                             session_name: None,
                             former_name: None,
-                            named_in_rusterm: false,
+                            named_here: false,
                             claude_name: None,
                             last_status: None,
                             task_summary: None,
@@ -8633,7 +8633,7 @@ mod tests {
                             own_waits: false,
                             session_name: None,
                             former_name: None,
-                            named_in_rusterm: false,
+                            named_here: false,
                             claude_name: None,
                             last_status: None,
                             task_summary: None,
@@ -9438,7 +9438,7 @@ mod tests {
                             own_waits: false,
                             session_name: None,
                             former_name: None,
-                            named_in_rusterm: false,
+                            named_here: false,
                             claude_name: None,
                             last_status: None,
                             task_summary: None,
@@ -9458,7 +9458,7 @@ mod tests {
                             own_waits: false,
                             session_name: None,
                             former_name: None,
-                            named_in_rusterm: false,
+                            named_here: false,
                             claude_name: None,
                             last_status: None,
                             task_summary: None,
@@ -9478,7 +9478,7 @@ mod tests {
                             own_waits: false,
                             session_name: None,
                             former_name: None,
-                            named_in_rusterm: false,
+                            named_here: false,
                             claude_name: None,
                             last_status: None,
                             task_summary: None,
@@ -9533,7 +9533,7 @@ mod tests {
                             own_waits: false,
                             session_name: Some("  qa:console  ".to_owned()),
                             former_name: None,
-                            named_in_rusterm: false,
+                            named_here: false,
                             claude_name: None,
                             last_status: Some("waiting".to_owned()),
                             task_summary: Some("Approve migration".to_owned()),
@@ -9553,7 +9553,7 @@ mod tests {
                             own_waits: false,
                             session_name: Some("   ".to_owned()),
                             former_name: None,
-                            named_in_rusterm: false,
+                            named_here: false,
                             claude_name: None,
                             last_status: Some("done".to_owned()),
                             task_summary: None,

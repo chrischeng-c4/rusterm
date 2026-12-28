@@ -59,7 +59,7 @@ New code asks for a name by `session_id`. A split view then needs no second chan
 
 ## In the file
 
-A tab in `workspaces.json` keeps `session_name` and two fields that an older version ignores and leaves out at its next save: `named_in_rusterm` and `claude_name` (the conversation and its name, as last seen). After an older window saved the file, a new one treats the name as one that came from Claude Code.
+A tab in `workspaces.json` keeps `session_name` and two fields that an older version ignores and leaves out at its next save: `named_here` and `claude_name` (the conversation and its name, as last seen). After an older window saved the file, a new one treats the name as one that came from Claude Code.
 
 ## Not there yet
 

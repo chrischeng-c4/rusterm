@@ -129,7 +129,7 @@ pub(crate) fn apply_saved(tab: &mut Value, claude: &ClaudeSessionInfo) {
     let seen = serde_json::from_value::<ClaudeName>(tab["claude_name"].clone()).ok();
     let (name, seen) = follow(
         tab["session_name"].as_str(),
-        tab["named_in_rusterm"] == true,
+        tab["named_here"] == true,
         false,
         seen.as_ref(),
         &claude.id,
@@ -138,7 +138,7 @@ pub(crate) fn apply_saved(tab: &mut Value, claude: &ClaudeSessionInfo) {
     if let Some(name) = name {
         tab["session_name"] = name.into();
     }
-    if tab["named_in_rusterm"] != true {
+    if tab["named_here"] != true {
         return;
     }
     if let Ok(seen) = serde_json::to_value(seen) {

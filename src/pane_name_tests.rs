@@ -143,7 +143,7 @@ fn what_a_name_may_not_be() {
 
 #[test]
 fn the_scan_keeps_a_pane_name_too() {
-    let mut tab = json!({"session_name": "mine", "named_in_rusterm": true,
+    let mut tab = json!({"session_name": "mine", "named_here": true,
         "claude_name": {"conversation": "one", "name": "old"}});
     apply_saved(&mut tab, &claude("two", Some("other")));
     assert_eq!(tab["session_name"], "mine");

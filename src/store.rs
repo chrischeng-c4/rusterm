@@ -248,7 +248,7 @@ pub(crate) struct SavedTab {
     /// Rusterm gave `session_name` (#471). An older version ignores this and
     /// the next field, and leaves them out at its next save.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub named_in_rusterm: bool,
+    pub named_here: bool,
     /// The name that Claude Code last showed in the tab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_name: Option<crate::pane_name::ClaudeName>,
@@ -582,7 +582,7 @@ mod tests {
                         resume_pending: false,
                         own_waits: false,
                         session_name: None,
-                        named_in_rusterm: false,
+                        named_here: false,
                         claude_name: None,
                         former_name: None,
                         last_status: None,

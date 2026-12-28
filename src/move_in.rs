@@ -3023,7 +3023,7 @@ fn blank_like(proto: &SavedTab) -> SavedTab {
     tab.other_agent = None;
     tab.session_name = None;
     tab.former_name = None;
-    tab.named_in_rusterm = false;
+    tab.named_here = false;
     tab.claude_name = None;
     tab.last_status = None;
     tab.task_summary = None;
@@ -3312,7 +3312,7 @@ fn merge_desk(mine: &mut SavedDesk, theirs: &SavedDesk, newer: bool) {
 /// The name of `from`, with what says where it came from.
 fn take_name(to: &mut SavedTab, from: &SavedTab) {
     to.session_name.clone_from(&from.session_name);
-    to.named_in_rusterm = from.named_in_rusterm;
+    to.named_here = from.named_here;
     to.claude_name.clone_from(&from.claude_name);
 }
 
@@ -3468,7 +3468,7 @@ fn add_tab(
         own_waits: false,
         session_name: None,
         former_name: None,
-        named_in_rusterm: false,
+        named_here: false,
         claude_name: None,
         last_status: None,
         task_summary: None,
