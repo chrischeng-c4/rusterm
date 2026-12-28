@@ -3982,6 +3982,8 @@ fn window(
         });
         let (gone_tx, gone_rx) = cx.channel::<Vec<SessionId>>();
         cx.receive(gone_rx, move |gone| {
+            let _part = part("question whose tab is gone");
+            redraws::arrived("question");
             ask::window::close_orphans((state, set_state), gone);
             ask::window::take_news((state, set_state))
                 .into_iter()
@@ -3999,6 +4001,8 @@ fn window(
         let (answered_tx, answered_rx) = cx.channel::<(SessionId, u64)>();
         sessions.hear_answered(answered_tx);
         cx.receive(answered_rx, move |line| {
+            let _part = part("time of a question");
+            redraws::arrived("question");
             ask::window::time_is_over((state, set_state), line);
         });
         let ctl_sessions = Rc::clone(&sessions);

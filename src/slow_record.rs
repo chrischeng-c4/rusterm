@@ -646,7 +646,7 @@ macro_rules! methods {
 
 /// The methods that the window answers. The text of a request is from outside.
 const METHODS: &[(&str, &str)] = methods!(
-    "app.restart" "config.auto_nudge" "msg.history" "msg.send" "profile.current"
+    "app.restart" "ask.left" "ask.user" "config.auto_nudge" "msg.history" "msg.send" "profile.current"
     "profile.list" "profile.select" "tab.auto_nudge" "tab.close" "tab.closed"
     "tab.focus" "tab.list" "tab.move" "tab.open" "tab.pin" "tab.read" "tab.reopen"
     "tab.send" "tab.sort" "tab.status" "tab.wait" "tty.run" "workspace.create"
