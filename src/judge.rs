@@ -119,6 +119,9 @@ const WAITS: &[&str] = &[
     "請回",
     "請選擇",
     "請告訴我",
+    "请回",
+    "请选择",
+    "请告诉我",
     "let me know which",
     "wait for your",
     "say the word",
@@ -133,7 +136,8 @@ pub fn has_sign(text: &str) -> bool {
 }
 
 /// English words for what always goes to the user: a merge, a deletion, a
-/// release, a cost, a permission, a secret, something sent out, a downtime.
+/// release, a cost, a permission, a secret, something sent out, a downtime, a
+/// process or a change that is ended or taken back.
 const WORDS: &str = "merge merges merged merging squash rebase push pushes pushed pushing \
     delete deletes deleted deleting deletion remove removes removed removing removal drop \
     drops dropped dropping erase erased erasing wipe wiped wiping purge purged purging \
@@ -146,8 +150,11 @@ const WORDS: &str = "merge merges merged merging squash rebase push pushes pushe
     purchases quota money usd permission permissions access grant allow approve approves \
     approved approval sudo admin auth authorize authorization authentication login signin \
     credential credentials secret secrets password passwords token tokens key keys private \
-    public send post email shutdown downtime migrate migrates migrating migration production \
-    install installs installed installing close";
+    public send sends sending sent post posts posting posted email emails emailing emailed \
+    shutdown downtime migrate migrates migrating migration production grants granted \
+    install installs installed installing close kill kills killing killed destroy destroys \
+    destroying destroyed revoke revokes revoking revoked revert reverts reverting reverted \
+    rollback restart restarts restarting restarted reboot reboots rebooting";
 
 /// The same in two words.
 const PHRASES: &[&str] = &[
@@ -169,7 +176,11 @@ const PHRASES: &[&str] = &[
 /// The same in Chinese.
 const CHINESE: &str = "合併 併入 併到 推送 推上 刪 移除 清掉 清除 清空 清理 丟掉 丟棄 捨棄 覆蓋 蓋掉 重設 還原 砍 \
     發佈 發布 發版 發行 部署 上線 上架 推出 標籤 版本號 上傳 費 錢 付 價 買 訂閱 額度 花費 權限 授權 允許 核准 批准 \
-    登入 管理員 密鑰 金鑰 密碼 憑證 私鑰 權杖 公開 寄 送出 貼到 停機 停用 停掉 關掉 關閉 遷移 正式環境 安裝";
+    登入 管理員 密鑰 金鑰 密碼 憑證 私鑰 權杖 公開 寄 送出 貼到 停機 停用 停掉 關掉 關閉 遷移 正式環境 安裝 \
+    發送 傳送 重啟 重開 終止 撤銷 回滾 復原 銷毀 \
+    合并 并入 删 清除 清空 丢掉 丢弃 舍弃 覆盖 盖掉 重设 还原 发布 发版 发行 上线 上架 标签 版本号 \
+    上传 费 钱 价 买 订阅 额度 花费 权限 授权 允许 核准 登录 管理员 密钥 密码 凭证 私钥 公开 发送 \
+    传送 停机 停用 停掉 关掉 关闭 迁移 正式环境 安装 重启 终止 撤销 回滚 复原 销毁 移除 推送";
 
 /// Whether the message names what always goes to the user. It errs on the side
 /// of the user: the model is not asked about these.

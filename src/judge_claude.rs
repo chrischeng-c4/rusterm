@@ -131,6 +131,9 @@ impl HaikuJudge {
 
 impl Judge for HaikuJudge {
     fn judge(&self, message: &str, binding: &Binding) -> Result<Verdict, JudgeFailure> {
+        if routed_by_settings(binding) {
+            return Err(JudgeFailure::Failed);
+        }
         let cwd = self.folder.join("empty");
         std::fs::create_dir_all(&cwd).map_err(|_| JudgeFailure::Failed)?;
         let _slot = self.slot()?;
@@ -154,6 +157,24 @@ impl Judge for HaikuJudge {
         })?;
         verdict(&output)
     }
+}
+
+/// Whether the settings of the login say where Claude Code sends its requests,
+/// or how it signs them. The call reads no settings, so it would take another
+/// way than the tab: the message could leave a gateway of the user out.
+fn routed_by_settings(binding: &Binding) -> bool {
+    let Some(file) = binding.directory().map(|dir| dir.join("settings.json")) else {
+        return false;
+    };
+    let settings: serde_json::Value = std::fs::read(file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    settings.get("apiKeyHelper").is_some()
+        || settings["env"].as_object().is_some_and(|env| {
+            env.keys()
+                .any(|name| name.starts_with("ANTHROPIC_") || name.starts_with("CLAUDE_CODE_USE_"))
+        })
 }
 
 fn verdict(output: &process::Output) -> Result<Verdict, JudgeFailure> {

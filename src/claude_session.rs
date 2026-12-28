@@ -1507,6 +1507,17 @@ pub fn find_latest_assistant_turn_for_session(
     extract_latest_assistant_turn_from_file(&path)
 }
 
+/// The latest assistant turn of the conversation `session_id` and of no other.
+pub fn assistant_turn_of(
+    projects_dir: &Path,
+    cwd: &Path,
+    session_id: &str,
+) -> Option<AssistantTurn> {
+    let dir = projects_dir.join(encode_project_dir(cwd));
+    let id = Some(session_id).filter(|id| is_valid_session_id(id))?;
+    extract_latest_assistant_turn_from_file(&dir.join(format!("{id}.jsonl")))
+}
+
 /// Reverse-scans a Claude Code `.jsonl` transcript file and extracts the latest
 /// `type == "assistant"` record, starting with a 256 KiB tail seek so large
 /// transcripts are not loaded completely into memory.

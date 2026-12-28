@@ -600,12 +600,19 @@ impl AutoNudgeEngine {
     }
 
     pub fn set_judge(&mut self, settings: JudgeSettings) {
+        if settings.judge != self.judge.judge {
+            // What the judge of before still answers does not count.
+            for state in self.sessions.values_mut() {
+                state.asked = None;
+            }
+        }
         self.judge = settings;
     }
 
     /// Like [`Self::evaluate_due`], but a judge that is chosen is asked first.
-    /// `from_screen` says that the text was not read from the transcript: such
-    /// a text is never sent out.
+    /// `not_its_own` says that the text is not known to be from the transcript
+    /// of this tab (from the screen, or the newest one of the folder): such a
+    /// text is never sent out.
     #[allow(clippy::too_many_arguments)]
     pub fn due(
         &mut self,
@@ -615,9 +622,9 @@ impl AutoNudgeEngine {
         block_kind: Option<BlockKind>,
         user_input_seq: u64,
         turn: Option<&AssistantTurn>,
-        from_screen: bool,
+        not_its_own: bool,
     ) -> Due {
-        if self.judge.judge == JudgeChoice::Rules || from_screen {
+        if self.judge.judge == JudgeChoice::Rules || not_its_own {
             let line = self.evaluate_due(session_id, now, state, block_kind, user_input_seq, turn);
             return line.map_or(Due::Nothing, |(prompt, reason)| {
                 Due::Send(Line {
@@ -796,7 +803,7 @@ type BeforeDue = Arc<Mutex<Option<Box<dyn FnMut(u64) + Send>>>>;
 type SharedJudge = Arc<Mutex<Arc<dyn Judge>>>;
 
 /// Types `line` when the input box is empty, and says so to the window.
-fn type_line(state: &DaemonState, id: u64, line: &Line, debounce_ms: u64, notice: Option<Notice>) {
+fn type_line(state: &DaemonState, id: u64, line: &Line, debounce_ms: u64) {
     let Some(transport) = state.get_transport(id) else {
         return;
     };
@@ -804,8 +811,7 @@ fn type_line(state: &DaemonState, id: u64, line: &Line, debounce_ms: u64, notice
     let screen = transport.snapshot();
     let empty = input_box::read(&screen).is_some_and(|b| b.content == Content::Empty);
     if empty && transport.send_control_input(&line.prompt, true).is_ok() {
-        let reason = notice.map_or_else(|| line.reason.clone(), |notice| notice.reason());
-        state.notify_auto_nudge_fired(id, reason, debounce_ms);
+        state.notify_auto_nudge_fired(id, line.reason.clone(), debounce_ms);
     }
 }
 
@@ -847,14 +853,13 @@ fn ask_judge(
             transport.user_input_seq(),
             answer,
         );
-        let failed = judged.failed.map(Notice::Failed);
-        match judged.line {
-            Some(line) => type_line(&state, id, &line, debounce_ms, failed),
-            None => {
-                if let Some(failed) = failed {
-                    state.notify_auto_nudge_fired(id, failed.reason(), debounce_ms);
-                }
-            }
+        if let Some(line) = judged.line {
+            type_line(&state, id, &line, debounce_ms);
+        }
+        // After the line, whose notice this one takes the place of. Also when
+        // nothing could be typed: it comes only once.
+        if let Some(why) = judged.failed {
+            state.notify_auto_nudge_fired(id, Notice::Failed(why).reason(), debounce_ms);
         }
     };
     // Without a thread the question stays unanswered, which types nothing.
@@ -1039,27 +1044,29 @@ fn attach(
                     .zip(sessions)
                     .and_then(|(pid, dir)| claude_session::for_process_tree_in(pid, &dir))
                     .map(|s| s.id);
-                let turn = match &projects_dir {
-                    Some(base) => claude_session::find_latest_assistant_turn_for_session(
-                        base,
-                        &info.folder,
-                        claude_sid.as_deref(),
-                    ),
-                    None => info
-                        .binding
-                        .directory()
-                        .map(|d| d.join("projects"))
-                        .and_then(|base| {
-                            claude_session::find_latest_assistant_turn_for_session(
-                                &base,
-                                &info.folder,
-                                claude_sid.as_deref(),
-                            )
-                        }),
+                let projects = match &projects_dir {
+                    Some(projects) => Some(projects.clone()),
+                    None => info.binding.directory().map(|dir| dir.join("projects")),
                 };
-                let from_screen = turn.is_none();
-                let turn =
-                    turn.or_else(|| claude_session::from_tail_lines(&transport.tail_lines(40)));
+                // Only the transcript of this tab may be sent out, or be what
+                // the rules outside the model look at. Two tabs can share a
+                // folder, and then the newest file there can be the other one.
+                let own = projects
+                    .as_ref()
+                    .zip(claude_sid.as_deref())
+                    .and_then(|(base, id)| {
+                        claude_session::assistant_turn_of(base, &info.folder, id)
+                    });
+                let not_its_own = own.is_none();
+                let turn = own
+                    .or_else(|| {
+                        claude_session::find_latest_assistant_turn_for_session(
+                            projects.as_ref()?,
+                            &info.folder,
+                            claude_sid.as_deref(),
+                        )
+                    })
+                    .or_else(|| claude_session::from_tail_lines(&transport.tail_lines(40)));
 
                 let debounce_ms = config.debounce.as_millis() as u64;
                 let due = locked(&worker_engine).due(
@@ -1069,11 +1076,11 @@ fn attach(
                     current_block_kind,
                     current_input_seq,
                     turn.as_ref(),
-                    from_screen,
+                    not_its_own,
                 );
                 match due {
                     Due::Nothing => {}
-                    Due::Send(line) => type_line(&state, due_id, &line, debounce_ms, None),
+                    Due::Send(line) => type_line(&state, due_id, &line, debounce_ms),
                     Due::Ask(ticket) => ask_judge(
                         Arc::clone(&state),
                         Arc::clone(&worker_engine),

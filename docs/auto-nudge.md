@@ -159,7 +159,8 @@ Only a message in which the rules see a sign of a question causes a call.
    alone** or **no question**.
 4. The rules outside the model check a "decide it alone". A message that names a
    merge, a push, a deletion, a release or deployment, a cost, a permission or
-   access, a secret, something sent out or a downtime is **never** answered with
+   access, a secret, something sent out, a downtime or something that is stopped or
+   taken back (kill, restart, revert), in English or in Chinese of both scripts, is **never** answered with
    "decide it yourself": it counts as *you are needed*. The word lists are in
    `src/judge.rs`. They look at the whole message, not only at the part that the
    model got, and they err on the side of the user.
@@ -173,8 +174,8 @@ Only a message in which the rules see a sign of a question causes a call.
 
 The line to the agent is written the same way as the nudge: only into an empty input
 box, not after a key of the user, and at most one line between two inputs of the
-user. A key, a new turn, a question of the agent or the switch turned off while the
-model thinks: the answer is dropped. The same message is never judged twice.
+user. A key, a new turn, a question of the agent, the switch turned off or another
+judge chosen while the model thinks: the answer is dropped. The same message is never judged twice.
 
 ### When the judge does not answer
 
@@ -187,7 +188,12 @@ When two calls already run on the Mac, the rules decide at once, without a notic
 
 - What the model gets: the instruction, and the **last message of the agent, its
   last 2000 characters**, as a JSON string on standard input. A message that was
-  read from the screen (no transcript) is never sent: the rules decide.
+  read from the screen, or from a transcript that is not known to be the one of
+  this tab (two tabs can share a folder), is never sent: the rules decide.
+- When the settings file of the login has an `apiKeyHelper`, or sets an
+  `ANTHROPIC_*` or `CLAUDE_CODE_USE_*` variable, no call is made: the call reads no
+  settings, so it would go around the gateway that the tab uses. The rules decide,
+  and the notice says that the call failed.
 - The `claude` of the profile of the tab, found as Rusterm finds it for a tab, with
   the login of that profile. No key is needed and no shell is in between.
 - `-p --model claude-haiku-5-5 --effort low --tools "" --strict-mcp-config
