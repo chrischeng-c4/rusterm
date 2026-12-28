@@ -398,11 +398,13 @@ fn a_tab_that_comes_back_has_the_id_that_was_read_while_it_was_closed() {
     desk.pump(Duration::from_secs(3));
     let list = desk.call("tab.list", json!({}));
     let session = list["tabs"][0]["session_id"].clone();
-    desk.call("tab.close", json!({ "session_id": session, "force": true }));
+    let closed = desk.call("tab.close", json!({ "session_id": session }));
+    assert_eq!(closed["parked"], true, "{closed}");
     std::fs::write(&go, "").unwrap();
     desk.pump(Duration::from_secs(8));
     assert_eq!(desk.saved(), [None]);
-    desk.call("tab.reopen", json!({}));
+    let back = desk.call("tab.reopen", json!({}));
+    assert_eq!(back["revived_live"], true, "{back}");
     let id = desk.id(0);
     desk.wait("the id", |d| d.saved() == [Some(id.clone()), None]);
 }
