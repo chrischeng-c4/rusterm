@@ -151,8 +151,8 @@ folder could fail. Nothing was written to the settings of an agent.
 
 ## What Rusterm tells Rush
 
-A specification for Rush. Nothing of it needs a change in a released Rusterm:
-without the variable Rush behaves as before.
+A specification for Rush ([rush#366](https://github.com/chrischeng-c4/rush/issues/366)). Nothing of it needs a change in a released Rusterm:
+without the variable Rush behaves as before. Until Rush implements `rush#366`, typed `agy` and `codex` commands do not receive `RUSTERM_AGENT_ARGS`; see [agent-launch.md](agent-launch.md) for the shared launch boundaries.
 
 Rusterm starts no `agy` or `codex` that the user types, so Rush adds the
 arguments that bring the hook in. Which arguments, and which command lines get
@@ -299,7 +299,7 @@ From `agy --help` of 1.6.4 and `codex --help` of 0.180.0. `codex` comes with
 [#441](https://github.com/chrischeng-c4/rusterm/issues/441) and
 [#444](https://github.com/chrischeng-c4/rusterm/issues/444).
 
-**`agy`**, `task` false.
+**`agy`**, `task` false. (Note: `wt new --agent agy` and `agy` resume pass `--no-server` themselves; whether typed `agy` should also add `--no-server` in `args` is an open point in [agent-launch.md](agent-launch.md#open-questions-and-gaps-to-confirm-before-tdd), because moving `--no-server` out of `flags` would affect lines that already include `--no-server`.)
 
 - `flags`: `-c`, `--continue`, `--dangerously-skip-permissions`, `--new-project`,
   `--no-server`, `--remote-control`, `--sandbox`.
