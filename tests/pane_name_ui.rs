@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 use support::slow_app::{command, empty_home, wait, App};
-use surface_app::{Key, KeyPress, Modifiers, PointerButton, PointerInput, PointerPhase};
+use surface_app::{
+    Event, ImeEvent, Key, KeyPress, Modifiers, PointerButton, PointerInput, PointerPhase,
+};
 
 const FIELD: &str = "tab-name-field";
 const SETTING: &str = "tab-settings-name";
@@ -15,6 +17,7 @@ fn open(tag: &str) -> App {
     empty_home();
     let mut app = App::open(tag);
     app.second_tab();
+    app.harness.resize(1400., 700.);
     app.settle();
     app
 }
@@ -43,22 +46,30 @@ fn click(app: &mut App, id: &str, count: u8) {
                     0
                 },
             })
-            .expect("a pointer");
+            .unwrap_or_else(|e| panic!("{e:?} at {id} {count} {phase:?} {position:?}"));
         app.harness.draw();
     }
 }
 
 fn key(app: &mut App, key: Key) {
-    let press = KeyPress::new(key, Modifiers::default());
-    app.harness.runtime_mut().key(&press).expect("a key");
+    let runtime = app.harness.runtime_mut();
+    // As the host sends them.
+    if key == Key::Escape {
+        runtime.dispatch(Event::Cancel).expect("cancel");
+    } else if key == Key::Backspace {
+        runtime.dispatch(Event::Backspace).expect("backspace");
+    } else {
+        let press = KeyPress::new(key, Modifiers::default());
+        runtime.key(&press).expect("a key");
+    }
     app.harness.draw();
 }
 
 /// Types over what is selected.
 fn type_text(app: &mut App, text: &str) {
-    for c in text.chars() {
-        key(app, Key::Character(c.to_string()));
-    }
+    let typed = Event::Text(text.to_owned());
+    app.harness.runtime_mut().dispatch(typed).expect("text");
+    app.harness.draw();
 }
 
 fn name_of(app: &mut App, index: usize) -> Value {
@@ -185,4 +196,32 @@ fn tab_settings_has_the_name_and_warns_of_a_name_that_is_taken() {
     key(&mut app, Key::Escape);
     assert!(!has(&app, "tab-settings-dialog"));
     assert_eq!(name_of(&mut app, 1), "web");
+}
+
+#[test]
+fn composed_text_is_typed_and_its_enter_does_not_end_the_edit() {
+    let mut app = open("name-ui-composed");
+    edit(&mut app);
+    let ime = |app: &mut App, event: ImeEvent| {
+        let id = FIELD.to_owned();
+        let event = Event::ImeFor { id, event };
+        app.harness.runtime_mut().dispatch(event).expect("ime");
+        app.harness.draw();
+    };
+    ime(
+        &mut app,
+        ImeEvent::Preedit {
+            text: "ㄍㄨㄥ".to_owned(),
+            selection: None,
+        },
+    );
+    key(&mut app, Key::Enter);
+    assert!(
+        has(&app, FIELD),
+        "the Enter of the composition ended the edit"
+    );
+    ime(&mut app, ImeEvent::Commit("工作".to_owned()));
+    key(&mut app, Key::Enter);
+    assert!(!has(&app, FIELD));
+    assert_eq!(name_of(&mut app, 1), "工作");
 }

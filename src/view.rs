@@ -1851,6 +1851,26 @@ fn title_max(name: &str, max_cols: usize) -> String {
     name.to_owned()
 }
 
+/// The name of a tab of the strip, or the field that edits it.
+fn tab_name(
+    app: &Rusterm,
+    index: usize,
+    selected: bool,
+    shown: &str,
+    session: &Session,
+    state: Shared,
+    ui: &Ui,
+) -> V {
+    if let Some(edit) = app.name_edit_in(false).filter(|_| selected) {
+        return crate::name_edit::strip_field(edit, state, ui);
+    }
+    let name = Node::new(Role::Group, "")
+        .id(format!("session-name-{index}"))
+        .styled(Style::row().align(Align::Center));
+    let name = View::new(name).children([medium(shown, 12.5, name_ink(session, ON_SURFACE))]);
+    crate::name_edit::on_double_click(name, state, ui, index)
+}
+
 fn tab(
     app: &Rusterm,
     index: usize,
@@ -1877,14 +1897,22 @@ fn tab(
                 pin_color,
             ),
             symbol(&format!("session-{index}-agent"), agent_sym, agent_color),
-            medium(&title_max(display, 14), 12.5, name_ink(session, ON_SURFACE)),
+            tab_name(
+                app,
+                index,
+                selected,
+                &title_max(display, 14),
+                session,
+                state,
+                ui,
+            ),
         ]
     } else {
         vec![
             pad(8.),
             icon(&format!("session-{index}-status"), art, color),
             symbol(&format!("session-{index}-agent"), agent_sym, agent_color),
-            medium(&title(display), 12.5, name_ink(session, ON_SURFACE)),
+            tab_name(app, index, selected, &title(display), session, state, ui),
         ]
     };
     if session.status == Status::Failed {

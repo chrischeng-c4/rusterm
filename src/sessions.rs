@@ -1684,6 +1684,13 @@ impl Sessions {
         }
     }
 
+    /// Selects the first `bytes` of the text of node `id`.
+    pub(crate) fn select_text(&self, id: &str, bytes: usize) {
+        if let Some(queue) = &*self.queue.borrow() {
+            queue.set_text_selection(id, 0, bytes);
+        }
+    }
+
     /// Moves the text caret of node `id` to the end of its value.
     pub fn move_caret_to_end(&self, id: &str) {
         if let Some(queue) = &*self.queue.borrow() {

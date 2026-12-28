@@ -66,6 +66,23 @@ fn a_rename_to_the_name_of_the_pane_is_remembered() {
 }
 
 #[test]
+fn a_name_that_was_taken_away_stays_away_until_a_rename() {
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    seen(&mut shown, "one", Some("old"));
+    let id = shown.workspaces[0].sessions[0].tab_id().to_owned();
+    shown.clear_name(&id);
+    seen(&mut shown, "one", Some("old"));
+    assert_eq!(name(&shown), None);
+    let saved = serde_json::from_value(serde_json::to_value(shown.saved()).unwrap()).unwrap();
+    let mut again = Rusterm::restored(&saved, |path| path.display().to_string());
+    again.workspaces[0].sessions[0].live = Some(1);
+    seen(&mut again, "one", Some("old"));
+    assert_eq!(name(&again), None);
+    seen(&mut again, "one", Some("renamed"));
+    assert_eq!(name(&again), Some("renamed"));
+}
+
+#[test]
 fn a_named_pane_keeps_its_name_in_another_conversation_and_after_claude() {
     let mut shown = window(vec![pane(1, "/x/a")]);
     shown.name_pane(1, "mine").unwrap();
