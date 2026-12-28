@@ -1809,30 +1809,56 @@ mod tests {
         use crate::sys_metrics::SysMetricsSampler;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
-        let count = Arc::new(AtomicUsize::new(0));
-        let seen = Arc::clone(&count);
-        let sampler = SysMetricsSampler::start(move |_| {
-            seen.fetch_add(1, Ordering::SeqCst);
-        })
-        .expect("sampler");
-        sampler.set_process_roots(vec![TabRoot {
-            tab_id: "tab-live".to_owned(),
-            pid: std::process::id(),
-        }]);
-        std::thread::sleep(Duration::from_millis(300));
-        let before = count.load(Ordering::SeqCst);
-        sampler.set_process_detail(Some("tab-live".to_owned()));
-        std::thread::sleep(Duration::from_millis(400));
-        assert!(count.load(Ordering::SeqCst) > before, "no wake on detail");
-        let me = sampler
-            .processes()
-            .into_iter()
-            .flat_map(|t| t.rows)
-            .find(|r| r.pid == std::process::id())
-            .expect("self");
-        assert!(!me.command.is_empty());
+        let limit = Duration::from_secs(30);
+        // Without the wake, the detail would come with the next tick, two
+        // seconds after the last one. A Mac that is late is not late every
+        // time, so a few samplers are tried (#487).
+        let mut fastest = Duration::MAX;
+        for _ in 0..5 {
+            let count = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&count);
+            let sampler = SysMetricsSampler::start(move |_| {
+                seen.fetch_add(1, Ordering::SeqCst);
+            })
+            .expect("sampler");
+            sampler.set_process_roots(vec![TabRoot {
+                tab_id: "tab-live".to_owned(),
+                pid: std::process::id(),
+            }]);
+            let started = Instant::now();
+            while count.load(Ordering::SeqCst) == 0 {
+                assert!(started.elapsed() < limit, "no first tick");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let before = count.load(Ordering::SeqCst);
+            let asked = Instant::now();
+            sampler.set_process_detail(Some("tab-live".to_owned()));
+            let me = loop {
+                let woken = count.load(Ordering::SeqCst) > before;
+                let me = sampler
+                    .processes()
+                    .into_iter()
+                    .flat_map(|t| t.rows)
+                    .find(|r| r.pid == std::process::id() && !r.command.is_empty());
+                if let Some(me) = me.filter(|_| woken) {
+                    break me;
+                }
+                assert!(asked.elapsed() < limit, "no wake on detail");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert!(!me.command.is_empty());
+            fastest = fastest.min(asked.elapsed());
+            if fastest < Duration::from_millis(1200) {
+                break;
+            }
+        }
+        assert!(
+            fastest < Duration::from_millis(1200),
+            "the detail came with a tick, not at once: {fastest:?}"
+        );
     }
 
     /// Item D: the cost of one tick with the detail on, for a tab with 30 processes.

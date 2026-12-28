@@ -1146,7 +1146,7 @@ mod tests {
             looks,
             server,
         };
-        assert!(told.wakes_in(500) > 0, "the first answer");
+        assert!(told.woken() > 0, "the first answer");
         (client, readers, tab, told)
     }
 
@@ -1157,6 +1157,13 @@ mod tests {
     }
 
     impl Told {
+        /// The first wake, however late, and those that follow it (#487).
+        fn woken(&self) -> usize {
+            let limit = Duration::from_secs(30);
+            self.wakes.recv_timeout(limit).expect("a wake");
+            1 + self.wakes_in(500)
+        }
+
         /// The wakes until none has come for `quiet` ms.
         fn wakes_in(&self, quiet: u64) -> usize {
             let quiet = Duration::from_millis(quiet);
@@ -1190,7 +1197,7 @@ mod tests {
         reports(&client, tab.id, "blocked");
         assert_eq!(told.wakes_in(300), 0);
         tab.sync_state().unwrap();
-        assert!(told.wakes_in(500) > 0);
+        assert!(told.woken() > 0);
         tab.sync_state().unwrap();
         assert_eq!(told.wakes_in(500), 0, "nothing changed");
         told.server.shutdown();
@@ -1207,14 +1214,19 @@ mod tests {
         let info = client.spawn_session(request).unwrap();
         let other =
             WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
-        assert!(told.wakes_in(500) > 0);
+        assert!(told.woken() > 0);
         readers.shared.lost.store(true, Ordering::Release);
         // Only this one has a question. Nobody says anything of the other.
         readers.mark(tab.id);
-        let end = Duration::from_millis(500);
-        let mut heard: Vec<_> = std::iter::from_fn(|| told.wakes.recv_timeout(end).ok()).collect();
+        let mut heard = Vec::new();
+        while heard.len() < 2 {
+            let limit = Duration::from_secs(30);
+            let id = told.wakes.recv_timeout(limit).expect("a wake of each tab");
+            if !heard.contains(&id) {
+                heard.push(id);
+            }
+        }
         heard.sort_unstable();
-        heard.dedup();
         assert_eq!(heard, [tab.id, other.id]);
         told.server.shutdown();
     }
@@ -1245,6 +1257,8 @@ mod tests {
             });
         };
         report("working", 1);
+        let limit = Duration::from_secs(30);
+        told.recv_timeout(limit).expect("a new state");
         while told.recv_timeout(Duration::from_millis(500)).is_ok() {}
         let start = Instant::now();
         report("working", 2);
@@ -1260,7 +1274,9 @@ mod tests {
         // The window has them, so nothing is due. A new state does not wait.
         assert!(told.recv_timeout(Duration::from_millis(500)).is_err());
         report("blocked", 4);
-        assert!(told.recv_timeout(Duration::from_millis(500)).is_ok());
+        // Below DETAILS_WAIT, and long enough for a late thread (#487).
+        let soon = DETAILS_WAIT - Duration::from_secs(2);
+        assert!(told.recv_timeout(soon).is_ok());
         while told.recv_timeout(Duration::from_millis(500)).is_ok() {}
         // Nor do they wait once the tab is shown, also when no screen is due.
         report("blocked", 5);
@@ -1271,7 +1287,7 @@ mod tests {
         drop(work);
         assert!(told.recv_timeout(Duration::from_millis(500)).is_err());
         tab.set_shown(true);
-        assert!(told.recv_timeout(Duration::from_millis(500)).is_ok());
+        assert!(told.recv_timeout(soon).is_ok());
         server.shutdown();
     }
 

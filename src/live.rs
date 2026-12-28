@@ -4362,6 +4362,7 @@ mod tests {
     #[test]
     fn a_long_search_makes_the_next_one_wait_longer() {
         let (held, live) = held(FILLING);
+        let started = Instant::now();
         live.set_search("needle");
         std::thread::sleep(Duration::from_millis(300));
         let answered = Instant::now();
@@ -4372,8 +4373,14 @@ mod tests {
         if answered.elapsed() < Duration::from_millis(500) {
             assert_eq!(asked(&held), 0);
         }
-        std::thread::sleep(Duration::from_millis(700));
-        live.refresh();
+        // How long the search took depends on how late the sleep ends, so the
+        // next one is looked for until it starts (#487).
+        while asked(&held) == 0 {
+            assert!(answered.elapsed() < Duration::from_secs(30), "no search");
+            std::thread::sleep(Duration::from_millis(20));
+            live.refresh();
+        }
+        assert!(started.elapsed() >= Duration::from_millis(900));
         assert_eq!(asked(&held), 1);
         live.end();
     }
@@ -4625,11 +4632,22 @@ mod tests {
             }]
         );
 
-        let started = Instant::now();
-        live.run_bang_command("echo claude_ok");
+        // A command that waited on this thread would take 55 ms each time. A
+        // late thread does not do so every time, so the fastest counts (#487).
+        let mut fastest = Duration::MAX;
+        for _ in 0..10 {
+            assert!(live.is_claude_code());
+            let started = Instant::now();
+            live.run_bang_command("echo claude_ok");
+            fastest = fastest.min(started.elapsed());
+            if fastest < Duration::from_millis(30) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
         assert!(
-            started.elapsed() < Duration::from_millis(30),
-            "run_bang_command must not block the UI thread"
+            fastest < Duration::from_millis(30),
+            "run_bang_command must not block the UI thread: {fastest:?}"
         );
         wait_text(&live, &rx, "!^[[200~echo claude_ok^[[201~^M");
     }
