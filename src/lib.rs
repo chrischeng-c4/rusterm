@@ -15,6 +15,9 @@ use crate::strip::StripController;
 #[cfg(test)]
 extern crate self as rusterm;
 
+mod agy_scan;
+#[cfg(test)]
+mod agy_tab_tests;
 mod app_rush;
 pub mod auth;
 use crate::tab_id::TabRef;
@@ -94,6 +97,7 @@ pub mod old_install;
 pub mod old_rush;
 pub mod open_files;
 mod opening;
+mod other_agent;
 pub mod peer;
 mod picker;
 mod profile_view;
@@ -564,14 +568,60 @@ fn saved_tab_session(saved: &SavedTab, folder: String) -> Session {
         .further_waiting_session_ids
         .clone_from(&saved.further_waiting_session_ids);
     session.tidy_waiting();
+    let agent = saved.other_agent.clone();
+    session.other_agent = agent.filter(other_agent::AgentSession::is_well_formed);
     session.restored_status_pending = session.status != Status::Idle
         || session.task_summary.is_some()
         || session.claude_session_id.is_some();
     session
 }
 
+impl Session {
+    /// Takes what a look at the processes of the tab said of its `agy`.
+    pub(crate) fn see_agent(
+        &mut self,
+        exit: Option<ExitStatus>,
+        report: Option<&ProgramStatus>,
+        look: &agy_scan::Look,
+    ) {
+        // The end of the shell is no end of what ran in it.
+        if exit.is_some() {
+            return;
+        }
+        let held = self.other_agent.as_ref();
+        let ours = held.is_none_or(|held| held.kind == other_agent::AGY);
+        let app = report.and_then(|report| report.app.as_deref());
+        match look {
+            agy_scan::Look::Conversation(id) if Program::from_app(app) == Program::Agy => {
+                self.other_agent = Some(other_agent::AgentSession::agy(id));
+            }
+            agy_scan::Look::Stopped(id) if ours => {
+                self.other_agent = Some(other_agent::AgentSession::agy(id));
+            }
+            // Used by the person in the new shell, and not on the one that the
+            // tab came back with.
+            agy_scan::Look::Running
+                if ours
+                    && Program::from_app(app) == Program::Agy
+                    && held.is_some_and(|held| held.waits) =>
+            {
+                self.other_agent = None;
+            }
+            agy_scan::Look::Fresh if ours => self.other_agent = None,
+            agy_scan::Look::Gone if ours && !held.is_some_and(|held| held.waits) => {
+                self.other_agent = None;
+            }
+            _ => {}
+        }
+    }
+}
+
 fn apply_started_session(slot: &mut Session, started: Session) {
     slot.live = started.live;
+    // No `agy` is in a new shell yet.
+    if let Some(agent) = &mut slot.other_agent {
+        agent.waits = true;
+    }
     slot.folder = started.folder;
     slot.path = started.path;
     slot.branch = started.branch;
@@ -788,6 +838,8 @@ pub struct Session {
     pub waiting_claude_session_id: Option<String>,
     /// More such conversations, behind that one, the newest first (#289).
     pub further_waiting_session_ids: Vec<String>,
+    /// The conversation of another agent than Claude Code (#412).
+    pub other_agent: Option<other_agent::AgentSession>,
     /// The tab's own conversation was not resumed, and not seen since, while
     /// it waits for another one too. For this run.
     own_waits: bool,
@@ -857,6 +909,7 @@ impl Session {
             claude_session_id: None,
             waiting_claude_session_id: None,
             further_waiting_session_ids: Vec::new(),
+            other_agent: None,
             own_waits: false,
             taken_up_early: None,
             counted_resume: None,
@@ -2108,6 +2161,13 @@ impl Rusterm {
         for tab in rusterm.all_tabs_mut() {
             if let Some(id) = tab.live {
                 sessions.name_terminal(id, &tab.tab_id);
+                let agent = tab.other_agent.as_ref();
+                if let (Some(live), true) = (sessions.live(id), agent.is_some_and(|a| !a.waits)) {
+                    let slot = live.agy_slot();
+                    slot.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .held = true;
+                }
             }
         }
         rusterm.daemon_connected = true;
@@ -2181,6 +2241,7 @@ impl Rusterm {
                 attached.waiting_claude_session_id = tab.waiting_claude_session_id.take();
                 attached.further_waiting_session_ids =
                     std::mem::take(&mut tab.further_waiting_session_ids);
+                attached.other_agent = tab.other_agent.take();
                 attached.resume_pending = tab.resume_pending;
                 attached.own_waits = tab.own_waits;
                 attached.efforts = std::mem::take(&mut tab.efforts);
@@ -2236,6 +2297,7 @@ impl Rusterm {
                         let mut attached = attached;
                         attached.features = tab.features;
                         attached.pinned = tab.pinned;
+                        attached.other_agent = tab.other_agent.take();
                         *tab = attached;
                         continue;
                     }
@@ -2417,6 +2479,7 @@ impl Rusterm {
             claude_session_id: session.claude_session_id.clone(),
             waiting_claude_session_id: session.waiting_claude_session_id.clone(),
             further_waiting_session_ids: session.further_waiting_session_ids.clone(),
+            other_agent: session.other_agent.clone(),
             resume_pending: session.resume_pending,
             own_waits: session.own_waits,
             session_name: session.session_name.clone(),
@@ -2515,6 +2578,7 @@ impl Rusterm {
                     claude_session_id: None,
                     waiting_claude_session_id: None,
                     further_waiting_session_ids: Vec::new(),
+                    other_agent: None,
                     resume_pending: false,
                     own_waits: false,
                     session_name: None,
@@ -2769,6 +2833,19 @@ impl Rusterm {
             } else if name_changed && ws.tab_sort != SortOrder::Manual {
                 ws.apply_tab_sort();
             }
+        }
+    }
+
+    /// What the scan says of the `agy` of the tab `id`.
+    fn agy_seen(
+        &mut self,
+        id: SessionId,
+        exit: Option<ExitStatus>,
+        report: Option<&ProgramStatus>,
+        look: &agy_scan::Look,
+    ) {
+        if let Some((workspace, tab)) = find_session_location(self, id) {
+            self.workspaces[workspace].sessions[tab].see_agent(exit, report, look);
         }
     }
 
@@ -4249,12 +4326,15 @@ pub(crate) fn apply_claude((state, set_state): Shared, sessions: &Rc<Sessions>, 
     };
     let (exit, report) = live.program_status();
     let claude = live.claude_session();
-    let keep = sessions.daemon_unreachable()
-        || state.with(|h| h.quit_confirmed)
-        || sessions.claude_unknown(id);
+    let agy = live.agy_look();
+    let lost = sessions.daemon_unreachable() || state.with(|h| h.quit_confirmed);
+    let keep = lost || sessions.claude_unknown(id);
     set_state.update(|rusterm| {
         rusterm.in_owner(id, |h| {
             h.session_changed(id, exit, report.as_ref(), claude.as_ref(), keep);
+            if !lost {
+                h.agy_seen(id, exit, report.as_ref(), &agy);
+            }
         });
     });
 }
@@ -5169,6 +5249,10 @@ pub(crate) fn restore_closed_tab(
             s.waiting_claude_session_id = kept.waiting_claude_session_id;
             s.further_waiting_session_ids = kept.further_waiting_session_ids;
             s.resume_pending = kept.resume_pending;
+            s.other_agent = kept.other_agent.map(|agent| other_agent::AgentSession {
+                waits: true,
+                ..agent
+            });
             s.own_waits = kept.own_waits;
             s.efforts = kept.efforts;
             let held_id = [&s.claude_session_id, &s.waiting_claude_session_id]
@@ -5719,9 +5803,14 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
             if let Some(session) = rusterm.live_session(id) {
                 let pinned = session.pinned;
                 let features = session.features;
+                let agent = session.other_agent.take();
                 *session = next;
                 session.pinned = pinned;
                 session.features = features;
+                session.other_agent = agent.map(|agent| other_agent::AgentSession {
+                    waits: true,
+                    ..agent
+                });
             }
         });
     })
@@ -8466,6 +8555,7 @@ mod tests {
                             claude_session_id: None,
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
+                            other_agent: None,
                             resume_pending: false,
                             own_waits: false,
                             session_name: None,
@@ -8483,6 +8573,7 @@ mod tests {
                             claude_session_id: None,
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
+                            other_agent: None,
                             resume_pending: false,
                             own_waits: false,
                             session_name: None,
@@ -9285,6 +9376,7 @@ mod tests {
                             claude_session_id: None,
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
+                            other_agent: None,
                             resume_pending: false,
                             own_waits: false,
                             session_name: None,
@@ -9302,6 +9394,7 @@ mod tests {
                             claude_session_id: None,
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
+                            other_agent: None,
                             resume_pending: false,
                             own_waits: false,
                             session_name: None,
@@ -9319,6 +9412,7 @@ mod tests {
                             claude_session_id: None,
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
+                            other_agent: None,
                             resume_pending: false,
                             own_waits: false,
                             session_name: None,
@@ -9371,6 +9465,7 @@ mod tests {
                             claude_session_id: Some("uuid-1111-aaaa".to_owned()),
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
+                            other_agent: None,
                             resume_pending: false,
                             own_waits: false,
                             session_name: Some("  qa:console  ".to_owned()),
@@ -9388,6 +9483,7 @@ mod tests {
                             claude_session_id: Some("bad; rm -rf /".to_owned()),
                             waiting_claude_session_id: None,
                             further_waiting_session_ids: Vec::new(),
+                            other_agent: None,
                             resume_pending: false,
                             own_waits: false,
                             session_name: Some("   ".to_owned()),
@@ -9713,6 +9809,10 @@ mod tests {
                             "session_name": "Build room",
                             "last_status": "waiting",
                             "task_summary": "Checking the build",
+                            "other_agent": {
+                                "kind": "agy",
+                                "session_id": "11111111-2222-3333-4444-555555555555"
+                            },
                             "features": { "auto_nudge": "off" }
                         },
                         {

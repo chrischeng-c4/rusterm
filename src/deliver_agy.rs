@@ -8,8 +8,7 @@ use crate::Program;
 
 pub(crate) const AGY: Agent = Agent {
     program: Program::Agy,
-    // The second is what the `agy` of Homebrew starts.
-    names: &[b"agy", b"antigravity"],
+    names: crate::agy_scan::NAMES,
     wrappers: &[],
     read,
     holds,
