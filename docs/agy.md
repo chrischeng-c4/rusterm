@@ -207,13 +207,18 @@ before the command does not count, and for 30 seconds after it no `agy` on the
 terminal is no end of one, as long as none was there.
 
 A window that attaches to a shell that ran on says why an `agy` tab waits, with
-the same notices; it types nothing by itself.
+the same notices; it types nothing by itself. A tab whose typed command showed no
+`agy` in those 30 seconds says it then. The check reads files and processes, so
+it runs off the thread that draws, and the notice comes with its answer.
 
 Two tabs in which one `agy` conversation runs say so, as for Claude Code
 ([restart-window.md](restart-window.md#a-conversation-in-two-tabs-291)).
 
 Limits: a window that ends between the new shell of a tab and the command types
-nothing into that shell by itself later, and the id stays. Two installations
+nothing into that shell by itself later, and the id stays. An `agy` that the typed
+command starts only after those 30 seconds is taken for one that the person
+started: the id of the tab goes when it reports without its lock, and it is lost
+if that `agy` ends before the lock. Two installations
 (Rusterm and Rusterm Preview) that check the same conversation before either
 `agy` holds its lock can both type the command. When the conversation of `agy`
 was used last and cannot be resumed, the conversation of Claude Code is not

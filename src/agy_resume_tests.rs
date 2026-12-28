@@ -583,7 +583,11 @@ fn a_window_that_attaches_asks_about_an_agy_off_its_own_thread() {
     });
     let tab = left(&home, &sessions, false);
     let id = tab.tab_id.clone();
-    let noted = || state.0.with(|h| h.notice(&id).map(|notice| notice.state.clone()));
+    let noted = || {
+        state
+            .0
+            .with(|h| h.notice(&id).map(|notice| notice.state.clone()))
+    };
     state.1.update(|h| {
         h.workspaces[0].sessions = vec![tab];
         h.sort_out_saved_tabs(&sessions);
@@ -614,7 +618,9 @@ fn a_typed_agy_that_never_came_is_said_in_the_window_that_attached() {
     let slot = sessions.live(live).unwrap().agy_slot();
     slot.lock().unwrap().look = crate::agy_scan::Look::Gone;
     crate::apply_claude(state, &sessions, live);
-    let noted = state.0.with(|h| h.notice(&id).map(|notice| notice.state.clone()));
+    let noted = state
+        .0
+        .with(|h| h.notice(&id).map(|notice| notice.state.clone()));
     assert_eq!(noted, Some(State::Free));
 }
 

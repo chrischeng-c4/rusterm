@@ -366,11 +366,7 @@ impl Rusterm {
             self.check_first(&tab, &id, sessions);
         }
         for (tab, id) in agys {
-            let state = match crate::agy_resume::holder(self, &tab, &id) {
-                Some(_) => crate::resume_notice::State::Elsewhere,
-                None => crate::agy_resume::check(places.home.as_deref(), &id),
-            };
-            self.note_agy(&tab, &id, state);
+            self.check_agy_first(&tab, &id);
         }
     }
 

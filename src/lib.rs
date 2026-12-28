@@ -2858,8 +2858,18 @@ impl Rusterm {
         report: Option<&ProgramStatus>,
         look: &agy_scan::Look,
     ) {
-        if let Some((workspace, tab)) = find_session_location(self, id) {
-            self.workspaces[workspace].sessions[tab].see_agent(exit, report, look);
+        let Some((workspace, tab)) = find_session_location(self, id) else {
+            return;
+        };
+        let tab = &mut self.workspaces[workspace].sessions[tab];
+        let asked = tab.asked_agy();
+        tab.see_agent(exit, report, look);
+        // The line was typed and no `agy` came: the tab says why it waits.
+        if asked && !tab.asked_agy() && *look == agy_scan::Look::Gone {
+            if let Some(waits) = tab.waiting_agy() {
+                let (tab_id, waits) = (tab.tab_id.clone(), waits.to_owned());
+                self.check_agy_first(&tab_id, &waits);
+            }
         }
     }
 

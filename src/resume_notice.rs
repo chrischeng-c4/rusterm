@@ -271,6 +271,8 @@ impl Typed {
 pub(crate) enum Kind {
     /// A check of a conversation that has no notice yet.
     First,
+    /// The same for a conversation of `agy`.
+    FirstAgy,
     /// Types nothing.
     Check,
     /// "Resume" of the notice.
@@ -529,6 +531,43 @@ impl Rusterm {
         self.ask(Kind::First, tab_id, id, sessions);
     }
 
+    /// The same for `agy`. Asking takes a while when a lock is there, so it is
+    /// done off this thread too.
+    pub(crate) fn check_agy_first(&mut self, tab_id: &str, id: &str) {
+        let live = self.tab(tab_id).and_then(|(_, tab)| tab.live);
+        let (home, tab_id, id) = (Places::current().home, tab_id.to_owned(), id.to_owned());
+        self.off_this_thread(move || {
+            let outcome = match crate::agy_resume::check(home.as_deref(), &id) {
+                State::Free => Outcome::Free,
+                state => Outcome::Refused(state),
+            };
+            Told {
+                kind: Kind::FirstAgy,
+                tab_id,
+                id,
+                live,
+                outcome,
+            }
+        });
+    }
+
+    /// The answer of [`Self::check_agy_first`].
+    fn agy_first_told(&mut self, tab_id: &str, id: &str, state: State) {
+        let waits = self.tab(tab_id).is_some_and(|(_, tab)| {
+            tab.waiting_agy() == Some(id) && !tab.asked_agy() && !tab.runs_its_own()
+        });
+        let noted = self.notices.get(tab_id);
+        if !waits || noted.is_some_and(|notice| notice.agy && notice.id == id) {
+            return;
+        }
+        // Another tab may have been given it while it was asked about.
+        let state = match crate::agy_resume::holder(self, tab_id, id) {
+            Some(_) => State::Elsewhere,
+            None => state,
+        };
+        self.note_agy(tab_id, id, state);
+    }
+
     /// Copies the command of the notice. One that names a conversation is made
     /// again first, off this thread: it can have gone on under another id
     /// since (#281).
@@ -769,6 +808,16 @@ impl Rusterm {
             live,
             outcome,
         } = told;
+        if kind == Kind::FirstAgy {
+            let state = match outcome {
+                Outcome::Refused(state) => state,
+                _ => State::Free,
+            };
+            if tab.live == live {
+                self.agy_first_told(&tab_id, &id, state);
+            }
+            return;
+        }
         // A line that is not typed now never will be.
         let dropped = pressed && matches!(outcome, Outcome::Ready(_));
         // The shell was started again since.
