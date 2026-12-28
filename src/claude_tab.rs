@@ -30,12 +30,13 @@ pub(crate) const PLUGIN_DIRS: &str = "CLAUDE_CODE_PLUGIN_DIRS";
 const FOLDER: &str = "claude-plugin";
 
 /// The files of the plugin, as this build carries them.
-fn plugin_files() -> [(&'static str, String); 5] {
+fn plugin_files() -> [(&'static str, String); 6] {
     [
         (
             ".claude-plugin/plugin.json",
             include_str!("../plugin/.claude-plugin/plugin.json").to_owned(),
         ),
+        ("hooks/ask", include_str!("../plugin/hooks/ask").to_owned()),
         ("hooks/claude.json", start_hook::output("claude")),
         ("hooks/hooks.json", start_hook::HOOKS.to_owned()),
         ("hooks/start", start_hook::SCRIPT.to_owned()),
@@ -422,6 +423,7 @@ mod tests {
         assert_eq!(folder, data.join("claude-plugin"));
         let expected = [
             ".claude-plugin/plugin.json",
+            "hooks/ask",
             "hooks/claude.json",
             "hooks/hooks.json",
             "hooks/start",
@@ -437,7 +439,7 @@ mod tests {
         fs::write(&manifest, "old").unwrap();
         write_plugin(&data).unwrap();
         assert_ne!(fs::read_to_string(&manifest).unwrap(), "old");
-        assert_eq!(files(&data).len(), 5, "no temporary folder stays");
+        assert_eq!(files(&data).len(), 6, "no temporary folder stays");
         fs::remove_dir_all(data).unwrap();
     }
 

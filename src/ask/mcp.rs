@@ -68,7 +68,8 @@ impl Calls {
         self.lock().insert(key.clone(), cancel.clone());
         let calls = self.clone();
         scope.spawn(move || {
-            let ask = || client::ask(&socket, &input, patience, None, &cancel);
+            let asker = client::Asker::Command;
+            let ask = || client::ask(&socket, &input, patience, None, &cancel, asker);
             let answer = match token.is_null() {
                 true => ask(),
                 false => with_progress(

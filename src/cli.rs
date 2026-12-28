@@ -134,6 +134,8 @@ pub struct RpcCall {
 pub enum Command {
     /// `ask [--timeout SECONDS]`.
     Ask(Option<std::time::Duration>),
+    /// The hook of an agent's own question tool (#469), with what follows it.
+    AskHook(Vec<String>),
     Help(HelpTopic),
     Pipeline(Vec<String>),
     Tty(Vec<String>),
@@ -270,6 +272,9 @@ fn execute_parsed<W: Write, E: Write>(
             }
         },
         Ok(Command::Mcp) => crate::mcp::run_stdio(),
+        Ok(Command::AskHook(args)) => {
+            crate::ask::hook::run(socket, &args, &mut io::stdin().lock(), stdout)
+        }
         Ok(Command::Ask(take)) => {
             crate::ask::run_cli(socket, take, &mut std::io::stdin().lock(), stdout, stderr)
         }
@@ -628,6 +633,7 @@ pub fn parse_command(
         }),
         "mcp" => Some(parse_mcp(rest)),
         "ask" => Some(parse_ask(rest)),
+        "ask-hook" => Some(Ok(Command::AskHook(rest.to_vec()))),
         "profile" => Some(parse_profile(rest)),
         "config" => Some(parse_config(rest)),
         "msg" => Some(parse_msg(rest, default_ws)),

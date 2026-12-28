@@ -466,6 +466,7 @@ impl ClaudeSetup {
             crate::context_usage::launch_settings(&exe, Some(&user))
         });
         claude_tab::connect(options, settings, self.on);
+        crate::ask::hook::offer(options, self.on);
     }
 }
 
