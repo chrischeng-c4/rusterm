@@ -5567,7 +5567,7 @@ pub(crate) fn open_app_settings((_, set_state): Shared, _ui: &Ui) -> Action {
             rusterm.workspace_menu = None;
             rusterm.workspace_sort_menu = false;
             rusterm.picker = None;
-            rusterm.tab_settings_open = false;
+            rusterm.shut_tab_settings();
             rusterm.hive = None;
             rusterm.judge_settings = false;
             if !rusterm.app_settings_open {
@@ -5649,11 +5649,7 @@ pub(crate) fn open_tab_settings(state: Shared, ui: &Ui) -> Action {
 
 /// Closes the Tab Settings dialog and returns focus to the terminal.
 pub(crate) fn close_tab_settings((state, set_state): Shared, ui: &Ui) {
-    set_state.update(|rusterm| {
-        rusterm.keep_name();
-        rusterm.tab_settings_open = false;
-        rusterm.drop_name_edit();
-    });
+    set_state.update(Rusterm::shut_tab_settings);
     if let Some(sessions) = ui {
         sessions.focus(state.with(Rusterm::shown_live));
     }

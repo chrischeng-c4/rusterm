@@ -21,8 +21,9 @@ use crate::{Rusterm, Session, Shared, Ui};
 pub(crate) const FIELD: &str = "tab-name-field";
 /// The field in Tab settings.
 pub(crate) const SETTING: &str = "tab-settings-name";
-/// How far apart the two presses of a double click can be.
-const NEAR: f32 = 4.;
+/// The radius within which the host counts a press as the second of a double
+/// click (`surface-platform`).
+const DOUBLE_CLICK: f32 = 5.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NameEdit {
@@ -145,6 +146,15 @@ impl Rusterm {
         if self.name_edit.as_ref().is_some_and(|edit| !edit.settings) {
             self.keep_name();
             self.name_edit = None;
+        }
+    }
+
+    /// Closes Tab settings and keeps what its field holds.
+    pub(crate) fn shut_tab_settings(&mut self) {
+        if self.tab_settings_open {
+            self.keep_name();
+            self.tab_settings_open = false;
+            self.drop_name_edit();
         }
     }
 
@@ -301,17 +311,21 @@ pub(crate) fn on_tab_press(
             *presses.first.borrow_mut() = Some((part, input.position));
             return None;
         }
-        let (first, at) = presses.first.borrow().clone()?;
-        let (x, y) = input.position;
-        // A press that no tab saw can be between the two.
-        if (x - at.0).abs() > NEAR || (y - at.1).abs() > NEAR {
-            return None;
-        }
+        // A press that no tab saw can be between the two, so the first one
+        // has to be where this one is.
+        let first = presses.first.borrow().clone();
+        let first = first.and_then(|(part, at)| {
+            let (x, y) = input.position;
+            ((x - at.0).hypot(y - at.1) <= DOUBLE_CLICK).then_some(part)
+        });
         match first {
-            First::Name(first) if input.click_count == 2 => Some(edit_tab(state, &ui, &first)),
-            First::Name(_) | First::Tab => Some(action(|| {})),
-            First::Close if on_x => Some(action(|| {})),
-            First::Close => None,
+            Some(First::Name(first)) if input.click_count == 2 => {
+                Some(edit_tab(state, &ui, &first))
+            }
+            // Wherever it lands, it closes nothing.
+            _ if on_x => Some(action(|| {})),
+            Some(First::Name(_) | First::Tab) => Some(action(|| {})),
+            _ => None,
         }
     })
 }
