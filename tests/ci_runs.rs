@@ -961,9 +961,11 @@ fn the_macos_jobs_run_only_when_they_are_needed() {
     );
     assert!(job(&all, "lint").contains(lint));
     assert!(job(&all, "lint").contains("    needs: [linux, files]\n"));
+    // The tests run beside clippy, not after it (#487), and under the same
+    // condition: a red `linux` job still starts no macOS job.
     let tests = job(&all, "test-workspace");
-    assert!(tests.contains("    needs: [lint]\n"));
-    assert!(tests.contains("    if: ${{ !cancelled() && needs.lint.result == 'success' }}\n"));
+    assert!(tests.contains("    needs: [linux, files]\n"));
+    assert!(tests.contains(lint));
     for name in ["linux", "files", "gate"] {
         let job = job(&all, name);
         assert!(job.contains("    runs-on: ubuntu-latest\n"), "{name}");
@@ -1003,6 +1005,17 @@ fn the_linux_jobs_do_what_the_documents_say() {
     assert!(!files.contains("ref:") && !files.contains("base.sha"));
 }
 
+/// A cache of a pull request has the key of the one of `main`, and GitHub
+/// throws entries away when all of them together pass 10 GB (#487).
+#[test]
+fn only_a_run_on_main_saves_the_build_cache() {
+    let all = workflow("ci.yml");
+    let save = "          save-if: ${{ github.ref == 'refs/heads/main' }}\n";
+    for name in ["lint", "test-workspace"] {
+        assert!(job(&all, name).contains(save), "{name}");
+    }
+}
+
 #[test]
 fn ci_only_reads_and_no_value_goes_into_a_shell_line() {
     let all = workflow("ci.yml");
@@ -1025,7 +1038,7 @@ fn ci_only_reads_and_no_value_goes_into_a_shell_line() {
             let key = line.trim_start().split(':').next().unwrap();
             // The part of the tests is a number from this file.
             let part = line == "      - run: ./scripts/test-part.sh ${{ matrix.part }}";
-            let value = ["group", "cancel-in-progress", "name", "if", "documents"].contains(&key)
+            let value = ["group", "cancel-in-progress", "name", "if", "documents", "save-if"].contains(&key)
                 || key.bytes().all(|b| b.is_ascii_uppercase() || b == b'_');
             assert!(part || value, "an expression outside a plain value: {line}");
         }
