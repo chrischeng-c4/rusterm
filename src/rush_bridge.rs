@@ -2138,3 +2138,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "rush_place_tests.rs"]
+mod place_tests;

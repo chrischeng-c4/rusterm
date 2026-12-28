@@ -308,6 +308,10 @@ fn check_commit(bundle: &Path, commit: &str) -> io::Result<()> {
     ))
 }
 
+/// Lets the first copy in `bin` know the one in `former`, where the copies were
+/// before (#456).
+pub(crate) fn carry_over(_former: &Path, _bin: &Path) {}
+
 /// The rush for a new tab, from the app this program runs in. `None` outside
 /// an app, or when the copy cannot be made (the reason goes to stderr).
 pub(crate) fn current() -> Option<PathBuf> {
