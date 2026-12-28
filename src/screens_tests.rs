@@ -44,7 +44,40 @@ const ALSO_NARROW: &[&str] = &[
 
 /// Surface parts that cannot name a family: a part of the id or role of a
 /// finding, and why (chrischeng-c4/surface#674). Filled after the update.
-const CANNOT_NAME: &[(&str, &str)] = &[];
+const CANNOT_NAME: &[(&str, &str)] = &[
+    ("-above-label ", "the label of a text field of Surface"),
+    ("-floating-label ", "the label of a text field of Surface"),
+    ("-inline-label ", "the label of a text field of Surface"),
+    ("-heading Heading", "the heading of a dialog of Surface"),
+    ("-dialog-actions:", "a button of a dialog of Surface"),
+    ("browse-workspace-folder-label ", "a button of Surface"),
+    ("use-key-label ", "a button of Surface"),
+    ("use-oauth-label ", "a button of Surface"),
+    ("start-again-label ", "a button of Surface"),
+    ("quick-tab-worktree-create-label ", "a button of Surface"),
+    ("-on-label ", "a segmented button of Surface"),
+    ("-off-label ", "a segmented button of Surface"),
+    ("-inherit-label ", "a segmented button of Surface"),
+    ("ws-grouped-label ", "a segmented button of Surface"),
+    ("ws-alongside-label ", "a segmented button of Surface"),
+    ("tab-sort-", "a segmented button of Surface"),
+    ("workspace-sort-", "a menu of Surface"),
+    ("tab-menu-", "a menu of Surface"),
+    ("workspace-menu-", "a menu of Surface"),
+    ("-message Status", "a banner of Surface"),
+];
+
+/// The parts of Surface that can name a family, and the one that the artboards
+/// have there: an id, or with a `-` in front the end of one.
+const NAMED_PARTS: &[(&str, &str)] = &[
+    ("-dialog-supporting", crate::look::UI_FONT_FAMILY),
+    ("workspace-folder", crate::look::FONT_FAMILY),
+    ("workspace-name", crate::look::UI_FONT_FAMILY),
+    ("quick-tab-worktree-input", crate::look::FONT_FAMILY),
+    ("go-to-tab-input", crate::look::UI_FONT_FAMILY),
+    ("profile-name", crate::look::UI_FONT_FAMILY),
+    ("copy-filter", crate::look::UI_FONT_FAMILY),
+];
 
 /// What each shell of a scene runs: it prints, then waits for input.
 const SCRIPT: &str = "printf '%s\\r\\n' 'Rusterm 終端機 pictures' '$ cargo test  -> ok'; \
@@ -344,6 +377,19 @@ fn main_window() -> Vec<Scene> {
             "new-tab-picker",
             &["#quick-tab-picker-dialog"],
             |_, _| {},
+            |state, ui| open_quick_tab_picker(state, ui)(),
+        ),
+        // In a repository the picker has a field for a new worktree.
+        acted(
+            "new-tab-picker-worktree",
+            &["#quick-tab-worktree-input"],
+            |app, _| {
+                let repo = folder().join("repo");
+                let mut git = std::process::Command::new("git");
+                git.args(["init", "-q"]).arg(&repo).alone();
+                assert!(git.status().expect("git").success());
+                app.workspaces[0].folder = Some(repo);
+            },
             |state, ui| open_quick_tab_picker(state, ui)(),
         ),
     ]
@@ -951,6 +997,32 @@ impl Win {
     }
 }
 
+impl Win {
+    /// The parts of [`NAMED_PARTS`] on this screen with another family, and
+    /// which parts are there.
+    fn other_family(&self, seen: &mut BTreeSet<&'static str>) -> Vec<String> {
+        let dom = self.runtime.dom();
+        let mut found = Vec::new();
+        for (id, _) in self.nodes() {
+            let node = dom.get(id).expect("a node");
+            let Some(name) = node.stable_id() else {
+                continue;
+            };
+            let part = NAMED_PARTS
+                .iter()
+                .find(|(part, _)| name == *part || (part.starts_with('-') && name.ends_with(part)));
+            if let Some((part, family)) = part {
+                seen.insert(part);
+                let have = &node.style().font_family;
+                if *have != FontFamily::Named((*family).to_owned()) {
+                    found.push(format!("{name}: {have:?}, not {family}"));
+                }
+            }
+        }
+        found
+    }
+}
+
 /// The fonts that `main.rs` adds.
 fn add_fonts(text: &mut TextSystem) {
     for font in crate::fonts() {
@@ -966,10 +1038,13 @@ fn every_text_names_a_family() {
     let mut text = TextSystem::default();
     add_fonts(&mut text);
     let mut found = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for scene in scenes() {
         let ran = catch_unwind(AssertUnwindSafe(|| {
             let (win, list) = Win::open(&scene, &mut text);
-            win.without_family(&list)
+            let mut all = win.without_family(&list);
+            all.extend(win.other_family(&mut seen));
+            all
         }));
         match ran {
             Ok(all) => found.extend(
@@ -982,10 +1057,15 @@ fn every_text_names_a_family() {
             }
         }
     }
+    for (part, _) in NAMED_PARTS {
+        if !seen.contains(part) {
+            found.insert(format!("{part}: on no screen"));
+        }
+    }
     let found: Vec<_> = found.into_iter().collect();
     assert!(
         found.is_empty(),
-        "{} texts name no family:\n{}",
+        "{} texts without their family:\n{}",
         found.len(),
         found.join("\n")
     );
