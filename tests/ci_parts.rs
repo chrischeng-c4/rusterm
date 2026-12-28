@@ -128,6 +128,12 @@ for ((i = 1; i < ${#args[@]}; i++)); do
         --no-run) build=1 ;;
         --doc|--lib|--bins) runs+=("${args[$i]}") ;;
         --test) i=$((i + 1)); runs+=("--test ${args[$i]}") ;;
+        --) i=$((i + 1))
+            # Only the number of threads: nothing that chooses among tests.
+            [[ $((i + 1)) -eq ${#args[@]} && "${args[$i]}" == --test-threads=* ]] ||
+                echo "other -- ${args[*]:$i}" >> "$FAKE_CARGO_LOG"
+            echo "threads ${args[$i]#--test-threads=} ${runs[*]}" >> "$FAKE_CARGO_LOG.threads"
+            break ;;
         *) echo "other ${args[$i]}" >> "$FAKE_CARGO_LOG" ;;
     esac
 done
@@ -171,6 +177,8 @@ const ALONE: [&str; 6] = [
 struct PartRun {
     output: Output,
     log: Vec<String>,
+    /// The runs that were given a number of test threads.
+    threads: Vec<String>,
 }
 
 impl PartRun {
@@ -223,13 +231,17 @@ fn run_part_with_fake_cargo(label: &str, part: &str, fail: &[&str], meet: bool) 
         .env_remove("RUSTERM_TEST_JOBS")
         .output()
         .expect("scripts/test-part.sh starts");
-    let log = std::fs::read_to_string(&log)
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let lines = |file: &str| -> Vec<String> {
+        let text = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
+        text.lines().map(str::to_owned).collect()
+    };
+    let (log, threads) = (lines("runs.txt"), lines("runs.txt.threads"));
     let _ = std::fs::remove_dir_all(&dir);
-    PartRun { output, log }
+    PartRun {
+        output,
+        log,
+        threads,
+    }
 }
 
 #[test]
@@ -347,4 +359,12 @@ fn a_part_ends_with_its_times() {
         seconds.parse::<u32>().expect(line);
         assert!(listed("2").contains(&target.to_owned()), "{line}");
     }
+}
+
+/// The unit tests are one program and take the longest. They mostly wait, so
+/// they get more threads than the runner has cores (#487). No other target does.
+#[test]
+fn only_the_unit_tests_get_more_threads() {
+    let run = run_part_with_fake_cargo("threads", "1", &[], false);
+    assert_eq!(run.threads, ["threads 6 --lib"], "{}", run.text());
 }
