@@ -524,5 +524,7 @@ mod tests {
         assert_eq!(asks.waiting[0].fresh, line);
         asks.waiting[0].fresh = None;
         assert!(asks.shown_mut(7, "b").is_some());
+        // The one that is gone takes nothing, also when the other one is old.
+        assert!(asks.shown_mut(7, "a").is_none());
     }
 }

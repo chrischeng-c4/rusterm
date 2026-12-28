@@ -173,6 +173,17 @@ mod tests {
 
     use super::*;
 
+    /// The program gives the question back before Claude Code ends its hook,
+    /// which would lose the line in the panel.
+    #[test]
+    fn the_program_ends_before_the_limit_of_the_hook() {
+        let hooks: Value = serde_json::from_str(crate::start_hook::HOOKS).unwrap();
+        let limit = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"]
+            .as_u64()
+            .expect("a limit");
+        assert!(TAKE.as_secs() + 10 <= limit, "{TAKE:?} of {limit} s");
+    }
+
     #[test]
     fn a_tab_gets_the_program_of_the_hook_only_with_the_integration() {
         let offered = |on| {

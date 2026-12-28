@@ -1721,28 +1721,42 @@ fn the_scroll_bar_lies_over_no_text_of_a_question() {
 fn the_header_of_long_names_stays_one_line() {
     let mut window = Window::open();
     let caller = window.caller();
-    let one = |n: usize| question(&format!("WWWWWWW of the web {n}"), "Why?", &["One", "Two"]);
-    let asked = caller.ask(&[], &call(&[one(1), one(2), one(3), one(4)]));
-    window.shows("ask-panel");
-    for size in [(1200., 800.), (1000., 700.), (900., 600.)] {
-        let bounds = measured(&mut window, size);
-        for id in ["ask-title", "ask-by"] {
-            let at = bounds(&window, id);
-            assert!(at.height <= 20., "{size:?} {id} wraps: {at:?}");
-        }
-        // The names are cut, not pushed out of the line.
-        let fold = bounds(&window, "ask-fold");
-        for n in 0..4 {
-            let at = bounds(&window, &format!("ask-tab-{n}"));
-            let name = bounds(&window, &format!("ask-tab-{n}-name"));
-            assert!(name.height <= 20., "{size:?} name {n}: {name:?}");
-            if at.y < fold.y + fold.height {
-                assert!(at.x + at.width <= fold.x, "{size:?} name {n}: {at:?}");
+    // 12 characters and 20, the most.
+    for name in ["Sign-in web ", "WWWWWWW of the web "] {
+        let one = |n: usize| question(&format!("{name}{n}"), "Why?", &["One", "Two"]);
+        let asked = caller.ask(&[], &call(&[one(1), one(2), one(3), one(4)]));
+        window.shows("ask-panel");
+        for size in [(1200., 800.), (1000., 700.), (900., 600.)] {
+            let bounds = measured(&mut window, size);
+            for id in ["ask-title", "ask-by"] {
+                let at = bounds(&window, id);
+                assert!(at.height <= 20., "{size:?} {id} wraps: {at:?}");
+            }
+            // The names are cut, not pushed out of the line.
+            let fold = bounds(&window, "ask-fold");
+            for n in 0..4 {
+                let at = bounds(&window, &format!("ask-tab-{n}"));
+                let name = bounds(&window, &format!("ask-tab-{n}-name"));
+                assert!(name.height <= 20., "{size:?} name {n}: {name:?}");
+                if at.y < fold.y + fold.height {
+                    assert!(at.x + at.width <= fold.x, "{size:?} name {n}: {at:?}");
+                }
+                assert!(
+                    name.x + name.width <= at.x + at.width,
+                    "{size:?} name {n} is cut by its tab: {name:?} in {at:?}"
+                );
+                let number = bounds(&window, &format!("ask-tab-{n}-number"));
+                assert!(
+                    number.width >= 6. && number.height <= 20.,
+                    "{size:?} number {n}: {number:?}"
+                );
             }
         }
+        window.press("ask-close");
+        window.answer_of(asked);
+        window.gone("ask-panel");
+        window.harness.resize(1200., 800.);
     }
-    window.press("ask-close");
-    window.answer_of(asked);
 }
 
 /// What Claude Code gives its `PreToolUse` hook (#469).
@@ -2175,4 +2189,141 @@ fn gpu_renderer() -> surface_wgpu::Renderer {
         let _ = renderer.text.add_font_file(path);
     }
     renderer
+}
+
+/// A question of Claude Code can be longer than one that an agent writes for
+/// `rusterm ask`.
+#[test]
+fn the_hook_takes_longer_texts_than_the_command() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let text = |length: usize| {
+        "Which way? "
+            .chars()
+            .cycle()
+            .take(length)
+            .collect::<String>()
+    };
+    let with = |question: usize, about: usize| {
+        let mut input = tea();
+        input["questions"][0]["question"] = json!(text(question));
+        input["questions"][0]["options"][0]["description"] = json!(text(about));
+        hook_input("AskUserQuestion", input).to_string()
+    };
+    for (question, about) in [(601, 10), (10, 301)] {
+        let hook = caller.hook(&[], &with(question, about));
+        says_nothing(&mut window, hook, "too long");
+    }
+    let hook = caller.hook(&[], &with(600, 300));
+    window.shows("ask-panel");
+    if let Some(folder) = std::env::var_os("RUSTERM_TEST_PICTURES") {
+        window.harness.resize(900., 600.);
+        window.harness.settle(Duration::from_millis(100), LIMIT);
+        let file = PathBuf::from(folder).join("long-question-900.bmp");
+        picture(&mut window, (900., 600.), &file);
+    }
+    window.press("ask-option-0");
+    window.press("ask-send");
+    window.answer_of(hook);
+
+    let labels = [option("One"), option("Two")];
+    let long = json!({"name": "A", "question": text(301), "options": labels});
+    let asked = caller.ask(&[], &call(&[long]));
+    let (code, _, err) = window.end_of(asked);
+    assert_eq!(code, 1, "{err}");
+}
+
+/// Auto-Ask may look at a tab again when its question went back to the agent,
+/// which asks on its own screen then (#468).
+#[test]
+fn a_question_that_went_back_is_no_panel_for_rustermd() {
+    let (daemon, socket, asking) = daemon_that_hears("back");
+    let mut window = Window::on(Arc::new(rusterm::notify::NoopNotifier), socket);
+    let caller = window.caller();
+    hears(&mut window, &asking, &[]);
+    let hook = caller.hook(
+        &["--timeout", "3"],
+        &hook_input("AskUserQuestion", tea()).to_string(),
+    );
+    hears(&mut window, &asking, &[caller.session]);
+    says_nothing(&mut window, hook, "late");
+    window.shows("ask-notice");
+    hears(&mut window, &asking, &[]);
+    daemon.shutdown();
+}
+
+/// Of two questions in one notice, one went back and one did not: the notice
+/// says what is true for both.
+#[test]
+fn a_notice_of_two_questions_says_went_back_only_when_both_did() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let mut first = caller.ask(&[], &login());
+    window.shows("ask-panel");
+    let hook = caller.hook(
+        &["--timeout", "2"],
+        &hook_input("AskUserQuestion", tea()).to_string(),
+    );
+    says_nothing(&mut window, hook, "late");
+    window.shows("ask-notice");
+    first.kill().expect("the caller ends");
+    first.wait().expect("the caller ends");
+    window.until("the question", |w| !w.has("ask-panel"));
+    let said = window.texts();
+    assert!(said.contains("no longer waits"), "{said}");
+    assert!(!said.contains("went back to the agent"), "{said}");
+}
+
+/// Claude Code ends its hook with a signal to the script. The program that it
+/// started must not stay and wait.
+#[test]
+fn a_signal_to_the_script_ends_the_program_that_asks() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = PathBuf::from(format!("/tmp/rt-ask-signal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let stand_in = folder.join("stand-in");
+    let id_file = folder.join("id");
+    let text = format!(
+        "#!/bin/sh\necho $$ > '{}'\nexec /bin/sleep 30\n",
+        id_file.display()
+    );
+    std::fs::write(&stand_in, text).unwrap();
+    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin/hooks/ask");
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        let _ = std::fs::remove_file(&id_file);
+        let mut command = Command::new("/bin/sh");
+        command.alone();
+        command
+            .arg(&script)
+            .env("RUSTERM_SESSION_ID", "7")
+            .env("RUSTERM_SOCKET", "/tmp/made-up.sock")
+            .env("RUSTERM_ASK_HOOK", &stand_in);
+        let mut run = start(&mut command, "{}");
+        let deadline = Instant::now() + LIMIT;
+        let id = loop {
+            let written = std::fs::read_to_string(&id_file).unwrap_or_default();
+            if let Ok(id) = written.trim().parse::<libc::pid_t>() {
+                break id;
+            }
+            assert!(Instant::now() < deadline, "the program did not start");
+            thread::sleep(Duration::from_millis(10));
+        };
+        // To the script alone.
+        // SAFETY: the id of a child of this test.
+        unsafe { libc::kill(run.id() as libc::pid_t, signal) };
+        run.wait().expect("the script");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // SAFETY: signal 0 only asks whether the process is there.
+        while unsafe { libc::kill(id, 0) } == 0 {
+            if Instant::now() > deadline {
+                // SAFETY: the stand-in of this test.
+                unsafe { libc::kill(id, libc::SIGKILL) };
+                panic!("signal {signal}: the program still runs");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&folder);
 }
