@@ -157,21 +157,33 @@ done
 exit $status
 "##;
 
-/// These files fail when what they wait for comes only a second or two late, so
-/// no other file runs beside them.
-const ALONE: [&str; 6] = [
-    "control_waits",
-    "new_tabs",
-    "quick_tabs",
-    "rename_standin",
-    "small_waits",
-    "start_disk",
+/// No other target runs beside these. The files fail when what they wait for
+/// comes only a second or two late. The unit tests have many of that kind, and
+/// alone they run as they did when everything ran one after the other.
+const ALONE: [&str; 18] = [
+    "--lib",
+    "--test ask_user",
+    "--test control_waits",
+    "--test daemon_find_clear",
+    "--test late_answer",
+    "--test link_open_failed",
+    "--test links",
+    "--test live",
+    "--test new_tabs",
+    "--test quick_tabs",
+    "--test rename_standin",
+    "--test run_button",
+    "--test seen",
+    "--test small_waits",
+    "--test start_disk",
+    "--test window_redraws",
+    "--test window_waits",
+    "--test workspace",
 ];
 
 /// These use the processor or the disk, so they get slower beside each other
 /// instead of faster: one of them at a time.
-const HEAVY: [&str; 7] = [
-    "--lib",
+const HEAVY: [&str; 6] = [
     "--test beside_old_app",
     "--test bundle_folders",
     "--test bundle_names",
@@ -267,12 +279,12 @@ fn a_file_that_measures_time_runs_alone() {
     for part in PARTS {
         let run = run_part_with_fake_cargo(&format!("alone-{part}"), part, &[], false);
         for name in ALONE {
-            let start = format!("start --test {name}");
+            let start = format!("start {name}");
             let Some(at) = run.log.iter().position(|line| *line == start) else {
                 continue;
             };
             seen += 1;
-            assert_eq!(run.log[at + 1], format!("end --test {name}"), "{name}");
+            assert_eq!(run.log[at + 1], format!("end {name}"), "{name}");
             // Nothing that started before it still runs.
             let before = &run.log[..at];
             let count = |word: &str| before.iter().filter(|l| l.starts_with(word)).count();
@@ -341,9 +353,10 @@ fn every_name_in_the_lists_of_the_script_is_a_test_file() {
         let file = root().join("tests").join(format!("{name}.rs"));
         assert!(file.is_file(), "scripts/test-part.sh names {name}");
     }
-    assert_eq!(sorted(list("alone")), ALONE);
+    let alone = list("alone").into_iter().map(|n| format!("--test {n}"));
+    assert_eq!(sorted(alone.collect()), ALONE[1..]);
     let heavy = list("heavy").into_iter().map(|n| format!("--test {n}"));
-    assert_eq!(sorted(heavy.collect()), HEAVY[1..]);
+    assert_eq!(sorted(heavy.collect()), HEAVY);
 }
 
 /// The next split needs the times, without reading the whole log (#487).
