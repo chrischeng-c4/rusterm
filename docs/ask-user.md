@@ -96,7 +96,7 @@ Restarting Rusterm replaces the window, so a question that waits is lost there, 
 
 ## In the window
 
-The design is the page "Next: Questions of agents (#466)" of the canvas [Rusterm Design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy).
+The design is the artboards `Next-question-*` on the page "Current: Telemetry and agents" of the canvas [Rusterm Design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy).
 
 - One place only: below the terminal of the tab that asked. The Inspector shows only the state of its own tab, never a list.
 - Several calls of one tab are shown one after the other, the oldest first.
