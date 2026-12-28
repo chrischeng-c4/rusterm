@@ -28,10 +28,13 @@ macOS 的 Unix socket 路徑上限是 104 bytes（含結尾的 NUL）。`<daemon
 
 ### 各 agent 的 sandbox
 
-| Agent | sandbox 能否禁止讀家目錄的某個資料夾 |
-|---|---|
-| `agy` | 預設禁讀 `~/Library/Application Support`（來自它的 changelog）；使用者可以用規則放行。 |
-| Codex、Claude Code | 對 `~/.rusterm` 與 Application Support 的行為未實測。 |
+| Agent | 依據 | 讀取範圍 |
+|---|---|---|
+| `agy` | 它的 changelog | 預設禁讀 `~/Library/Application Support`；使用者可以用規則放行。 |
+| Claude Code | [官方文件](https://code.claude.com/docs/en/sandboxing) | 預設可讀家目錄，可以用 deny 規則禁讀指定路徑。Application Support 與 `~/.rusterm` 沒有提到。 |
+| Codex | [官方文件](https://learn.chatgpt.com/docs/permissions) | 可以把指定路徑設為 `deny`。預設能讀什麼沒有說明。 |
+
+Claude Code 與 Codex 的行為都沒有實測。
 
 使用者若另外設定禁讀整個家目錄的規則，這裡的 shims 也一樣不能執行。
 
