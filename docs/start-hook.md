@@ -329,8 +329,9 @@ plan in [agent-launch.md](agent-launch.md#joint-verification-plan-with-rush-rush
   duplicate `--no-daemon` and still gets the `SessionStart` hook).
 - `more`: `args: ["-c", "hooks.SessionStart=[{hooks=[{type=\"command\",command=<TOML string>}]}]"]`,
   `unless: ["hooks"]`. The command is `sh '<shell-quoted script>' codex`, escaped
-  for both POSIX `sh` single-quoting and TOML basic string syntax so spaces,
-  quotes and special characters in the data folder path survive both parsers.
+  for both POSIX `sh` single-quoting and TOML 1.0 basic string syntax (including
+  `U+007F` as `\u007F`) so spaces, quotes and special characters in the data
+  folder path survive both parsers.
 - `flags`: `--no-daemon`, `--oss`, `--strict-config`, `--approve-for-me`,
   `--dangerously-bypass-approvals-and-sandbox`, `--dangerously-bypass-hook-trust`,
   `--worktree`, `--search`, `--no-alt-screen`.
