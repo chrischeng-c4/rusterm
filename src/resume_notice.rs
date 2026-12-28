@@ -1199,3 +1199,7 @@ pub(crate) type Answers = Sender<Told>;
 #[cfg(test)]
 #[path = "resume_notice_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "agy_notice_tests.rs"]
+mod agy_tests;

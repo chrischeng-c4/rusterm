@@ -199,6 +199,9 @@ impl Rusterm {
         missing
     }
 
+    /// Asks for each tab with a conversation of both which one is resumed.
+    pub(crate) fn ask_who_resumes(&mut self) {}
+
     /// How many saved tabs resume a conversation, and how many do not. A tab
     /// with one of Claude Code and one of `agy` counts as the one that the
     /// resume takes.

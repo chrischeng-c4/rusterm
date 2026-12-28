@@ -71,11 +71,21 @@ fn a_tab_with_both_counts_as_the_one_that_the_resume_takes() {
         tab.live = Some(1);
         tab
     };
+    let asked = || {
+        let mut shown = rusterm(vec![both()]);
+        // Without a window the answer is there at once.
+        shown.ask_who_resumes();
+        let saved = shown.saved_counts();
+        (saved.resumable, saved.others, saved.agy)
+    };
     age(&home.said("x"), 600);
     said(&home, A, 60);
-    assert_eq!(counts(vec![both()]), (1, 0, 1), "agy was used last");
+    assert_eq!(asked(), (1, 0, 1), "agy was used last");
     said(&home, A, 6000);
-    assert_eq!(counts(vec![both()]), (1, 0, 0), "Claude was used last");
+    assert_eq!(asked(), (1, 0, 0), "Claude was used last");
+    // Drawing the question reads no transcript: it has asked before.
+    said(&home, A, 60);
+    assert_eq!(counts(vec![both()]), (1, 0, 0), "not asked yet");
 }
 
 #[test]
