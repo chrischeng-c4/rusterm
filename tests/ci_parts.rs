@@ -137,7 +137,11 @@ if [[ $build == 1 ]]; then
     exit 0
 fi
 # A run that died while it printed leaves the folder that says so.
-[[ -z "$FAKE_CARGO_STALE_LOCK" ]] || mkdir "$TMPDIR"/test-part.*/printing 2>/dev/null
+if [[ -n "$FAKE_CARGO_STALE_LOCK" ]]; then
+    for logs in "$TMPDIR"/test-part.*; do
+        [[ ! -d "$logs" ]] || mkdir "$logs/printing" 2>/dev/null
+    done
+fi
 status=0
 for run in "${runs[@]}"; do
     echo "start $run" >> "$FAKE_CARGO_LOG"
