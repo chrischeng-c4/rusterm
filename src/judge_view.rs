@@ -49,7 +49,9 @@ pub(crate) fn notice(notice: &AutoNudgeNotice, state: Shared, ui: &Ui) -> Strip 
             let why = match why {
                 JudgeFailure::Timeout => "it took longer than 5 seconds",
                 JudgeFailure::SignedOut => "the login has ended",
-                JudgeFailure::Failed | JudgeFailure::Busy => "the call failed",
+                JudgeFailure::Failed | JudgeFailure::Busy | JudgeFailure::Gateway => {
+                    "the call failed"
+                }
             };
             (
                 format!("Claude Haiku did not answer: {why}. The rules decide until it works."),

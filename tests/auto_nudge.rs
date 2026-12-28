@@ -29,7 +29,7 @@ fn temp_sock(label: &str) -> PathBuf {
 
 fn temp_projects_dir(label: &str) -> PathBuf {
     let dir = PathBuf::from(format!(
-        "/tmp/rusterm-claude-proj-{label}-{}",
+        "/tmp/rusterm-claude-proj-{label}-{}/projects",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -48,7 +48,7 @@ fn write_claude_turn(projects_dir: &Path, cwd: &Path, uuid: &str, text: &str) {
             "content": [{ "type": "text", "text": text }]
         }
     });
-    std::fs::write(dir.join("active.jsonl"), format!("{line}\n")).unwrap();
+    std::fs::write(dir.join(format!("{uuid}.jsonl")), format!("{line}\n")).unwrap();
 }
 
 /// What each tab is seen to do. Call it after `attach_auto_nudge`: the engine
@@ -68,6 +68,15 @@ fn watch_states(daemon: &DaemonServer) -> Receiver<(u64, State)> {
     states
 }
 
+/// Says that the conversation of the tab with the process `pid` is `session`,
+/// as Claude Code does in the folder beside `projects`.
+fn owns(projects: &Path, pid: u32, session: &str) {
+    let dir = projects.with_file_name("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = serde_json::json!({ "pid": pid, "sessionId": session });
+    std::fs::write(dir.join(format!("{pid}.json")), file.to_string()).unwrap();
+}
+
 /// Starts a tab whose `script` calls [`told`]. It is told to work, and to be
 /// done only when it was seen at work: a late reader takes both reports at once,
 /// and then no turn has ended. When this returns, the end of the turn was seen.
@@ -76,6 +85,7 @@ fn start_turn(
     states: &Receiver<(u64, State)>,
     cwd: &Path,
     go: &Path,
+    session: &str,
     script: &str,
 ) -> u64 {
     let mut opts = SpawnOptions::new("/bin/sh", cwd)
@@ -84,7 +94,9 @@ fn start_turn(
         .env("GO", go);
     opts.alone();
     let req = SpawnSessionRequest::from_options("devops".into(), opts, false);
-    let id = daemon.state().spawn_session(req).unwrap().id;
+    let tab = daemon.state().spawn_session(req).unwrap();
+    let id = tab.id;
+    owns(&go.with_file_name("projects"), tab.pid.unwrap(), session);
     std::fs::write(go, "").unwrap();
     is_seen(states, id, State::Working);
     std::fs::write(go.with_extension("done"), "").unwrap();
@@ -136,7 +148,14 @@ fn working_to_done_with_plain_text_question_auto_nudges_real_pty_after_debounce(
         "{} IFS= read -r line; echo \"NUDGED:$line\"; sleep 5",
         turn_ends("")
     );
-    let id = start_turn(&daemon, &states, &cwd, &projects.join("go"), &script);
+    let id = start_turn(
+        &daemon,
+        &states,
+        &cwd,
+        &projects.join("go"),
+        "turn-ask-1",
+        &script,
+    );
     let transport = daemon.state().get_transport(id).unwrap();
 
     let deadline = Instant::now() + PATIENCE;
@@ -191,8 +210,16 @@ fn a_draft_in_the_input_box_is_not_nudged() {
     };
     let handle = attach_auto_nudge(daemon.state().clone(), config);
     let states = watch_states(&daemon);
-    let start =
-        |go: &str, script: String| start_turn(&daemon, &states, &cwd, &projects.join(go), &script);
+    let start = |go: &str, script: String| {
+        start_turn(
+            &daemon,
+            &states,
+            &cwd,
+            &projects.join(go),
+            "turn-draft-1",
+            &script,
+        )
+    };
     let text = |id| {
         let tab = daemon.state().get_transport(id).unwrap();
         tab.tail_lines(40).join("\n")
@@ -266,7 +293,10 @@ fn user_input_during_debounce_cancels_pending_nudge() {
         told("$GO"),
         told("$GO.done")
     );
-    let start = |go: &str| start_turn(&daemon, &states, &cwd, &projects.join(go), &script);
+    let start = |go: &str| {
+        let go = projects.join(go);
+        start_turn(&daemon, &states, &cwd, &go, "turn-cancel-1", &script)
+    };
     let answer = |id| {
         let transport = daemon.state().get_transport(id).unwrap();
         transport.write_user(b"A\r").unwrap();

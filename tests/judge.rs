@@ -467,8 +467,21 @@ fn the_call_uses_the_login_of_the_profile() {
     assert!(env.lines().any(|line| line == wanted), "{env}");
 }
 
+/// A profile of its own, whose settings file holds `settings`.
+fn profile_with(number: u32, settings: &str) -> Binding {
+    let binding = Binding {
+        profile_id: format!("{number:032x}"),
+        auth_source: AuthSource::OAuth,
+    };
+    let config = binding.directory().unwrap();
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("settings.json"), settings).unwrap();
+    binding
+}
+
 /// The settings of the user can send Claude Code through a gateway. The call
-/// reads no settings, so it would go around it.
+/// reads no settings, so it would go around it. When they cannot be read, that
+/// is not known.
 #[test]
 fn settings_that_say_where_claude_goes_keep_the_message_here() {
     let stand_in = StandIn::new("routed", KEEPS_WHAT_IT_GOT);
@@ -476,20 +489,48 @@ fn settings_that_say_where_claude_goes_keep_the_message_here() {
         r#"{"apiKeyHelper":"/bin/key"}"#,
         r#"{"env":{"ANTHROPIC_BASE_URL":"https://gateway.example"}}"#,
         r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}"#,
+        r#"{"env":{"HTTP_PROXY":"http://proxy.example"}}"#,
+        r#"{"env":{"HTTPS_PROXY":"http://proxy.example"}}"#,
+        r#"{"env":{"all_proxy":"socks5://proxy.example"}}"#,
+        "not json",
+        r#"{"env":"a text"}"#,
     ]
     .into_iter()
     .enumerate()
     {
-        let binding = Binding {
-            profile_id: format!("{number:032x}"),
-            auth_source: AuthSource::OAuth,
-        };
-        let config = binding.directory().unwrap();
-        fs::create_dir_all(&config).unwrap();
-        fs::write(config.join("settings.json"), settings).unwrap();
+        let binding = profile_with(number as u32, settings);
         let got = stand_in.judge().judge(ASKS, &binding);
-        assert_eq!(got, Err(JudgeFailure::Failed), "{settings}");
+        assert_eq!(got, Err(JudgeFailure::Gateway), "{settings}");
         assert_eq!(stand_in.read("stdin"), "", "{settings}");
+    }
+    let unread = profile_with(90, "{}");
+    let file = unread.directory().unwrap().join("settings.json");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    let got = stand_in.judge().judge(ASKS, &unread);
+    assert_eq!(
+        got,
+        Err(JudgeFailure::Gateway),
+        "a file that cannot be read"
+    );
+    let plain = profile_with(91, r#"{"env":{"EDITOR":"vi"},"model":"opus"}"#);
+    assert_eq!(stand_in.judge().judge(ASKS, &plain), Ok(Verdict::Alone));
+}
+
+#[test]
+fn managed_settings_count_too() {
+    let stand_in = StandIn::new("managed", KEEPS_WHAT_IT_GOT);
+    let proxy = r#"{"env":{"HTTPS_PROXY":"http://proxy.example"}}"#;
+    for (name, file) in [
+        ("file", "managed-settings.json"),
+        ("folder", "managed-settings.d/10-proxy.json"),
+    ] {
+        let managed = stand_in.dir.join(name);
+        fs::create_dir_all(managed.join("managed-settings.d")).unwrap();
+        fs::write(managed.join(file), proxy).unwrap();
+        let judge = stand_in.judge().with_managed(managed);
+        let got = judge.judge(ASKS, &Binding::default());
+        assert_eq!(got, Err(JudgeFailure::Gateway), "{file}");
+        assert_eq!(stand_in.read("stdin"), "", "{file}");
     }
 }
 
@@ -668,7 +709,12 @@ impl Desk {
     /// `draft` stands in the input box. Without `known`, nothing says which
     /// conversation is the one of this tab.
     fn tab_with(&self, name: &str, text: &str, draft: &str, known: bool) -> u64 {
-        let cwd = self.dir.join(name);
+        self.tab_in(name, name, text, draft, known)
+    }
+
+    /// [`Self::tab_with`], in the folder `folder`.
+    fn tab_in(&self, folder: &str, name: &str, text: &str, draft: &str, known: bool) -> u64 {
+        let cwd = self.dir.join(folder);
         fs::create_dir_all(&cwd).unwrap();
         write_turn(&self.dir.join("projects"), &cwd, name, text);
         let go = self.dir.join(format!("go-{name}"));
@@ -863,11 +909,54 @@ fn the_settings_are_saved_only_when_they_are_not_the_default() {
 }
 
 /// Two tabs can share a folder. The newest transcript there is then not known
-/// to be the one of the tab, so it is neither sent out nor trusted.
+/// to be the one of the tab: neither the judge nor the rules may take it.
 #[test]
-fn a_transcript_that_is_not_known_to_be_the_tabs_is_not_judged() {
-    let desk = Desk::new("whose");
-    let id = desk.tab_with("one", ASKS, "", false);
+fn the_message_of_another_tab_in_the_folder_is_never_looked_at() {
+    for settings in [HAIKU, JudgeSettings::default()] {
+        let desk = Desk::new(match settings.judge {
+            JudgeChoice::Haiku => "whose-h",
+            JudgeChoice::Rules => "whose-r",
+        });
+        desk.daemon.state().set_judge(settings);
+        // The newest transcript of the folder is the one of the other tab.
+        write_turn(
+            &desk.dir.join("projects"),
+            &desk.dir.join("shared"),
+            "theirs",
+            ASKS,
+        );
+        let mine = desk.tab_in("shared", "mine", "改好了。", "", false);
+        write_turn(
+            &desk.dir.join("projects"),
+            &desk.dir.join("shared"),
+            "theirs",
+            ASKS,
+        );
+        // One worker: what was due for the first tab is done when a later
+        // one gets its line.
+        let later = desk.tab("later", "要選哪個？請回「A」");
+        if settings.judge == JudgeChoice::Haiku {
+            assert_eq!(
+                desk.asked.recv_timeout(PATIENCE).unwrap(),
+                "要選哪個？請回「A」"
+            );
+            desk.answer.send(Ok(Verdict::Needed)).unwrap();
+        }
+        desk.shows(later, "AskUserQuestion");
+        assert!(!desk.text(mine).contains("Please"), "{}", desk.text(mine));
+        assert!(desk.asked.try_recv().is_err(), "nothing else was sent out");
+    }
+}
+
+/// The settings of a project can name a gateway too.
+#[test]
+fn a_project_that_names_a_gateway_is_not_judged() {
+    let desk = Desk::new("project");
+    let config = desk.dir.join("one/.claude");
+    fs::create_dir_all(&config).unwrap();
+    let env = r#"{"env":{"ANTHROPIC_BASE_URL":"https://gateway.example"}}"#;
+    fs::write(config.join("settings.local.json"), env).unwrap();
+    let id = desk.tab("one", ASKS);
     desk.shows(id, "AskUserQuestion");
     assert!(desk.asked.try_recv().is_err(), "nothing was sent out");
 }
@@ -881,4 +970,29 @@ fn a_failure_is_told_also_when_nothing_can_be_typed() {
     let (tab, reason) = desk.notices.recv_timeout(PATIENCE).expect("a notice");
     assert_eq!(tab, id);
     assert_eq!(Notice::of(&reason), Notice::Failed(JudgeFailure::SignedOut));
+}
+
+#[test]
+fn the_dialog_says_why_a_gateway_keeps_the_rules() {
+    let sentence = "Your Claude settings use a gateway; the rules decide";
+    for (number, settings, said) in [
+        (
+            95,
+            r#"{"env":{"HTTPS_PROXY":"http://proxy.example"}}"#,
+            true,
+        ),
+        (96, "{}", false),
+    ] {
+        let binding = profile_with(number, settings);
+        let session = Session::new("~/dev/rusterm", None, Program::Claude, Status::Done);
+        let mut rusterm = Rusterm::new(vec![Workspace::new("devops", vec![session])]);
+        rusterm.profile.id = binding.profile_id;
+        rusterm.profile.source = binding.auth_source;
+        let mut ui = Runtime::new(rusterm::app(|| {}, rusterm)).expect("valid view");
+        ui.set_viewport(1280., 800.).unwrap();
+        ui.activate("app-settings-button").unwrap();
+        ui.activate("app-auto-judge-more").unwrap();
+        let dialog = names!(ui, "judge-dialog");
+        assert_eq!(dialog.contains(sentence), said, "{settings}: {dialog}");
+    }
 }

@@ -42,6 +42,11 @@ impl HaikuJudge {
         )
     }
 
+    /// Takes the place of the folder of the managed settings.
+    pub fn with_managed(self, _folder: PathBuf) -> Self {
+        self
+    }
+
     pub fn with_limit(mut self, limit: Duration) -> Self {
         self.limit = limit;
         self

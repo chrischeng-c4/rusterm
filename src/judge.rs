@@ -63,6 +63,9 @@ pub enum JudgeFailure {
     Failed,
     /// Two calls run already. No notice.
     Busy,
+    /// The settings may send Claude Code elsewhere. No call and no notice:
+    /// the settings row says it.
+    Gateway,
 }
 
 /// The interface of every judge.
@@ -92,7 +95,7 @@ impl Notice {
                 let why = match why {
                     JudgeFailure::Timeout => "timeout",
                     JudgeFailure::SignedOut => "signed_out",
-                    JudgeFailure::Failed | JudgeFailure::Busy => "failed",
+                    JudgeFailure::Failed | JudgeFailure::Busy | JudgeFailure::Gateway => "failed",
                 };
                 format!("{FAILED}{why}")
             }
