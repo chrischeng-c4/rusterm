@@ -8179,6 +8179,38 @@ fn msg_hub() -> &'static std::sync::Mutex<MessageHub> {
     MSG_HUB.get_or_init(|| std::sync::Mutex::new(MessageHub::default()))
 }
 
+/// Resolves the current displayable `session_name` of `session_id` within the
+/// current profile, matching what `tab_info_json` (`tab list`) reports.
+fn sender_tab_name(
+    rusterm: &Rusterm,
+    sessions: &Sessions,
+    session_id: SessionId,
+) -> Option<String> {
+    let (ws_idx, tab_idx) = find_session_location(rusterm, session_id)?;
+    let session = rusterm.workspaces.get(ws_idx)?.sessions.get(tab_idx)?;
+    let raw = if let Some(live) = session
+        .live
+        .filter(|_| session.tty_parent.is_none())
+        .and_then(|id| sessions.live(id))
+    {
+        let live_exit = live.exit();
+        let report = live.status();
+        let detected_claude = live.claude_session();
+        resolved_claude(
+            session,
+            live_exit.is_some(),
+            report
+                .as_ref()
+                .map(|r| r.app.as_deref() == Some("claude-code")),
+            detected_claude.as_ref(),
+        )
+        .name
+    } else {
+        session.session_name.clone()
+    };
+    raw.as_deref().and_then(pane_name::clean_sender_label)
+}
+
 fn rpc_msg_send(
     (state, set_state): Shared,
     sessions: &Rc<Sessions>,
@@ -8199,13 +8231,16 @@ fn rpc_msg_send(
     let from_session_id = params
         .get("from_session_id")
         .and_then(serde_json::Value::as_u64);
-    let from_label = params
+    let explicit_label = params
         .get("from_label")
         .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(crate::names::CLI)
-        .to_owned();
+        .and_then(pane_name::clean_sender_label);
+    let from_label = explicit_label
+        .or_else(|| {
+            let sid = from_session_id?;
+            state.with(|rusterm| sender_tab_name(rusterm, sessions, sid))
+        })
+        .unwrap_or_else(|| crate::names::CLI.to_owned());
     let caller_ws = params
         .get("caller_workspace")
         .and_then(serde_json::Value::as_str)

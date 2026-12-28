@@ -86,6 +86,14 @@ fn looks_like_another(name: &str) -> bool {
     })
 }
 
+/// Cleans a sender label so it stays on one line with no control characters
+/// or direction marks, returning `None` when nothing remains.
+pub(crate) fn clean_sender_label(raw: &str) -> Option<String> {
+    let cleaned = crate::start_claude::clean(raw);
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 /// `raw` as a pane can be named, or why not.
 pub(crate) fn checked(raw: &str) -> Result<String, String> {
     let limit = crate::start_claude::NAME_LIMIT;
