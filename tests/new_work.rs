@@ -113,6 +113,12 @@ struct AppState {
     lost: bool,
     /// The window does not know `session_name`.
     older: bool,
+    /// Optional HOME used by the mock window when resolving relative `cwd`
+    /// for a workspace without a `folder`.
+    home_override: Option<PathBuf>,
+    /// If set, calling `workspace.list` flips selection to this workspace index
+    /// (exposes any TOCTOU race between `workspace.list` and `tab.open`).
+    select_after_list: Option<usize>,
     children: Vec<Arc<Mutex<Child>>>,
 }
 
@@ -165,55 +171,141 @@ impl App {
                 let mut state = seen.lock().unwrap();
                 state.requests.push(request.clone());
                 let params = &request["params"];
-                let result = match request["method"].as_str().unwrap() {
-                    "workspace.list" => json!({ "workspaces": state.workspaces }),
-                    "tab.list" => json!({ "tabs": state.tabs }),
-                    "tab.open" if state.lost => continue,
-                    "tab.open" => {
-                        if state.run_line {
-                            if let Some(cmd) = params["cmd"].as_str() {
-                                let mut shell = Command::new("/bin/sh");
-                                shell
-                                    .args(["-c", cmd])
-                                    .current_dir(params["cwd"].as_str().expect("a folder"))
-                                    .alone()
-                                    .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-                                    .env("HOME", &home)
-                                    .env("OUT", &out)
-                                    // So that a coverage run sees the program of the line.
-                                    .envs(
-                                        std::env::var_os("LLVM_PROFILE_FILE")
-                                            .map(|v| ("LLVM_PROFILE_FILE", v)),
-                                    )
-                                    .envs(state.tab_env.clone())
-                                    .stdin(Stdio::null())
-                                    .stdout(Stdio::null())
-                                    .stderr(Stdio::null());
-                                let child = Arc::new(Mutex::new(shell.spawn().expect("sh")));
-                                state.children.push(Arc::clone(&child));
-                                // Reaped as a shell reaps its program.
-                                thread::spawn(move || loop {
-                                    if !matches!(child.lock().unwrap().try_wait(), Ok(None)) {
-                                        break;
-                                    }
-                                    thread::sleep(Duration::from_millis(10));
-                                });
+                let reply = match request["method"].as_str().unwrap() {
+                    "workspace.list" => {
+                        let listed = json!({ "workspaces": state.workspaces });
+                        if let Some(next) = state.select_after_list {
+                            for (i, ws) in state.workspaces.iter_mut().enumerate() {
+                                ws["selected"] = json!(i == next);
                             }
                         }
-                        let name = (!state.older).then(|| params["session_name"].clone());
-                        let mut reply = json!({
-                            "session_id": 7,
-                            "workspace": "ws",
-                            "reused": false,
-                            "session_name": name,
-                        });
-                        if let Some(cwd) = params["cwd"].as_str() {
-                            reply["path"] = json!(cwd);
+                        json!({"id": request["id"], "ok": true, "result": listed})
+                    }
+                    "tab.list" => {
+                        json!({"id": request["id"], "ok": true, "result": { "tabs": state.tabs }})
+                    }
+                    "tab.open" if state.lost => continue,
+                    "tab.open" => {
+                        let resolved_ws: Result<Option<&Value>, String> =
+                            match params.get("workspace") {
+                                None | Some(Value::Null) => Ok(state
+                                    .workspaces
+                                    .iter()
+                                    .find(|w| w["selected"] == true)
+                                    .or_else(|| state.workspaces.first())),
+                                Some(Value::Number(idx)) => idx
+                                    .as_u64()
+                                    .and_then(|i| state.workspaces.get(i as usize))
+                                    .map(Some)
+                                    .ok_or_else(|| format!("workspace not found: {idx}")),
+                                Some(Value::String(name)) => state
+                                    .workspaces
+                                    .iter()
+                                    .find(|w| w["name"] == name.as_str())
+                                    .or_else(|| {
+                                        name.parse::<usize>()
+                                            .ok()
+                                            .and_then(|i| state.workspaces.get(i))
+                                    })
+                                    .map(Some)
+                                    .ok_or_else(|| format!("workspace not found: {name:?}")),
+                                Some(_) => Err("invalid workspace selector".into()),
+                            };
+                        let win_home = state.home_override.as_deref().unwrap_or(&home);
+                        let resolved: Result<(String, PathBuf), String> =
+                            resolved_ws.and_then(|ws| {
+                                let ws_name = ws
+                                    .and_then(|w| w["name"].as_str())
+                                    .unwrap_or("ws")
+                                    .to_owned();
+                                let ws_folder = ws
+                                    .and_then(|w| w["folder"].as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(PathBuf::from);
+                                let base = ws_folder.as_deref().or(Some(win_home));
+                                let cwd = match params["cwd"].as_str() {
+                                    Some(raw) => {
+                                        let trimmed = raw.trim();
+                                        let expanded = if trimmed == "~" {
+                                            win_home.to_path_buf()
+                                        } else if let Some(rest) = trimmed.strip_prefix("~/") {
+                                            win_home.join(rest.trim_start_matches('/'))
+                                        } else if trimmed.starts_with('/') {
+                                            PathBuf::from(trimmed)
+                                        } else if let Some(b) = base {
+                                            b.join(trimmed)
+                                        } else {
+                                            return Err(format!("no base for {trimmed:?}"));
+                                        };
+                                        let meta = fs::metadata(&expanded)
+                                            .map_err(|e| format!("cannot access {expanded:?}: {e}"))?;
+                                        if !meta.is_dir() {
+                                            return Err(format!("{expanded:?} is not a directory"));
+                                        }
+                                        fs::canonicalize(&expanded)
+                                            .map_err(|e| format!("cannot resolve {expanded:?}: {e}"))?
+                                    }
+                                    None => base
+                                        .map(|b| fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf()))
+                                        .unwrap_or_else(|| win_home.to_path_buf()),
+                                };
+                                Ok((ws_name, cwd))
+                            });
+                        match resolved {
+                            Ok((ws_name, cwd)) => {
+                                if state.run_line {
+                                    if let Some(cmd) = params["cmd"].as_str() {
+                                        let mut shell = Command::new("/bin/sh");
+                                        shell
+                                            .args(["-c", cmd])
+                                            .current_dir(&cwd)
+                                            .alone()
+                                            .env(
+                                                "PATH",
+                                                format!("{}:/usr/bin:/bin", bin.display()),
+                                            )
+                                            .env("HOME", &home)
+                                            .env("OUT", &out)
+                                            // So that a coverage run sees the program of the line.
+                                            .envs(
+                                                std::env::var_os("LLVM_PROFILE_FILE")
+                                                    .map(|v| ("LLVM_PROFILE_FILE", v)),
+                                            )
+                                            .envs(state.tab_env.clone())
+                                            .stdin(Stdio::null())
+                                            .stdout(Stdio::null())
+                                            .stderr(Stdio::null());
+                                        let child =
+                                            Arc::new(Mutex::new(shell.spawn().expect("sh")));
+                                        state.children.push(Arc::clone(&child));
+                                        // Reaped as a shell reaps its program.
+                                        thread::spawn(move || loop {
+                                            if !matches!(child.lock().unwrap().try_wait(), Ok(None))
+                                            {
+                                                break;
+                                            }
+                                            thread::sleep(Duration::from_millis(10));
+                                        });
+                                    }
+                                }
+                                let name =
+                                    (!state.older).then(|| params["session_name"].clone());
+                                let mut result = json!({
+                                    "session_id": 7,
+                                    "workspace": ws_name,
+                                    "path": cwd,
+                                    "reused": false,
+                                    "session_name": name,
+                                });
+                                if let Some(auth) = params["auth_source"].as_str() {
+                                    result["auth_source"] = json!(auth);
+                                }
+                                json!({"id": request["id"], "ok": true, "result": result})
+                            }
+                            Err(err) => {
+                                json!({"id": request["id"], "ok": false, "error": err, "outcome": "not_done"})
+                            }
                         }
-                        if let Some(auth) = params["auth_source"].as_str() {
-                            reply["auth_source"] = json!(auth);
-                        }
-                        reply
                     }
                     "tab.status" => {
                         let now = if state.states.len() > 1 {
@@ -221,11 +313,10 @@ impl App {
                         } else {
                             state.states.first().copied().unwrap_or("idle")
                         };
-                        json!({ "session_id": 7, "program": state.program, "status": now })
+                        json!({"id": request["id"], "ok": true, "result": { "session_id": 7, "program": state.program, "status": now }})
                     }
                     other => panic!("unexpected method {other}"),
                 };
-                let reply = json!({"id": request["id"], "ok": true, "result": result});
                 let _ = writeln!(stream, "{reply}");
             }
         });
@@ -2651,8 +2742,8 @@ fn tab_open_agent_resolves_relative_cwd_against_target_workspace_not_caller() {
     .unwrap();
     assert!(out.status.success(), "{out:?}");
     let expected = fs::canonicalize(ws_dir.join("shared")).unwrap();
-    let opened = world.app.opened().expect("tab.open");
-    assert_eq!(opened["cwd"], json!(expected));
+    let made: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(made["path"], json!(expected));
     let actual_cwd = fs::read_to_string(world.dir.join("out/cwd")).unwrap();
     assert_eq!(Path::new(actual_cwd.trim()), expected);
     assert_eq!(world.args(), ["--no-daemon", "--", "check"]);
@@ -2695,8 +2786,12 @@ fn tab_open_agent_resolves_relative_cwd_against_target_workspace_not_caller() {
     let out = child.wait_with_output().unwrap();
     let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(answer["result"]["isError"], false, "{answer:?}");
+    let made2: Value =
+        serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     let expected2 = fs::canonicalize(ws2.join("shared")).unwrap();
-    assert_eq!(mcp_world.app.opened().unwrap()["cwd"], json!(expected2));
+    assert_eq!(made2["path"], json!(expected2));
+    let actual_cwd2 = fs::read_to_string(mcp_world.dir.join("out/cwd")).unwrap();
+    assert_eq!(Path::new(actual_cwd2.trim()), expected2);
     assert_eq!(mcp_world.args(), ["--no-daemon", "--", "mcp-check"]);
 }
 
@@ -2865,4 +2960,197 @@ fn tab_open_agent_reports_immediate_exit_and_mcp_unknown_outcome() {
         answer["result"]["structuredContent"]["outcome"], "unknown",
         "{answer:?}"
     );
+}
+
+/// (#494) Integer workspace `1` selects index 1, never a workspace named `"1"`.
+#[test]
+fn tab_open_agent_integer_workspace_beats_same_named_workspace() {
+    let world = World::new();
+    let named_one = world.dir.join("ws-named-1");
+    let index_one = world.dir.join("ws-index-1");
+    fs::create_dir_all(named_one.join("sub")).unwrap();
+    fs::create_dir_all(index_one.join("sub")).unwrap();
+    let ws0 = json!({"index": 0, "name": "1", "folder": named_one, "selected": true, "worktree_layout": "grouped"});
+    let ws1 = json!({"index": 1, "name": "real-one", "folder": index_one, "selected": false, "worktree_layout": "grouped"});
+    world.app.set(|s| {
+        s.workspaces = vec![ws0, ws1];
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
+
+    // CLI `--ws 1` sends integer `1` directly to `tab.open` (no workspace.list).
+    let out = program(
+        &world,
+        &[
+            "tab", "open", "--ws", "1", "--cwd", "sub", "--agent", "codex", "--json",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let expected = fs::canonicalize(index_one.join("sub")).unwrap();
+    let made: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(made["workspace"], "real-one");
+    assert_eq!(made["path"], json!(expected));
+    let actual_cwd = fs::read_to_string(world.dir.join("out/cwd")).unwrap();
+    assert_eq!(Path::new(actual_cwd.trim()), expected);
+    assert!(
+        !world.app.methods().iter().any(|m| m == "workspace.list"),
+        "must not issue extra workspace.list: {:?}",
+        world.app.methods()
+    );
+
+    // MCP `workspace: 1` selects index 1 too.
+    let mcp_world = World::new();
+    let n1 = mcp_world.dir.join("ws-named-1");
+    let i1 = mcp_world.dir.join("ws-index-1");
+    fs::create_dir_all(n1.join("sub")).unwrap();
+    fs::create_dir_all(i1.join("sub")).unwrap();
+    let ws0 = json!({"index": 0, "name": "1", "folder": n1, "selected": true, "worktree_layout": "grouped"});
+    let ws1 = json!({"index": 1, "name": "real-one", "folder": i1, "selected": false, "worktree_layout": "grouped"});
+    mcp_world.app.set(|s| {
+        s.workspaces = vec![ws0, ws1];
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
+    let mut child = program(&mcp_world, &["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "rusterm_open_tab",
+            "arguments": {"workspace": 1, "cwd": "sub", "agent": "codex"}
+        }
+    });
+    writeln!(stdin, "{call}").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["result"]["isError"], false, "{answer:?}");
+    let made: Value =
+        serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let expected2 = fs::canonicalize(i1.join("sub")).unwrap();
+    assert_eq!(made["workspace"], "real-one");
+    assert_eq!(made["path"], json!(expected2));
+    let actual_cwd = fs::read_to_string(mcp_world.dir.join("out/cwd")).unwrap();
+    assert_eq!(Path::new(actual_cwd.trim()), expected2);
+    assert!(
+        !mcp_world.app.methods().iter().any(|m| m == "workspace.list"),
+        "{:?}",
+        mcp_world.app.methods()
+    );
+}
+
+/// (#494) Relative `cwd` without `--ws` does not call `workspace.list` before
+/// `tab.open`, so a focus/sort change cannot race between two RPCs.
+#[test]
+fn tab_open_agent_relative_cwd_avoids_workspace_list_focus_race() {
+    let world = World::new();
+    let ws_a = world.dir.join("ws-a");
+    let ws_b = world.dir.join("ws-b");
+    fs::create_dir_all(ws_a.join("sub")).unwrap();
+    fs::create_dir_all(ws_b.join("sub")).unwrap();
+    let w0 = json!({"index": 0, "name": "ws-a", "folder": ws_a, "selected": true, "worktree_layout": "grouped"});
+    let w1 = json!({"index": 1, "name": "ws-b", "folder": ws_b, "selected": false, "worktree_layout": "grouped"});
+    world.app.set(|s| {
+        s.workspaces = vec![w0, w1];
+        s.select_after_list = Some(1);
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
+    let out = program(
+        &world,
+        &["tab", "open", "--cwd", "sub", "--agent", "codex", "--json"],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let expected = fs::canonicalize(ws_a.join("sub")).unwrap();
+    let actual_cwd = fs::read_to_string(world.dir.join("out/cwd")).unwrap();
+    assert_eq!(Path::new(actual_cwd.trim()), expected);
+    assert!(
+        !world.app.methods().iter().any(|m| m == "workspace.list"),
+        "{:?}",
+        world.app.methods()
+    );
+}
+
+/// (#494) When the target workspace has no `folder`, relative `cwd` falls back
+/// to the window's `HOME` (matching `shell_commands.rs:193`), instead of failing.
+#[test]
+fn tab_open_agent_relative_cwd_falls_back_to_home_when_workspace_has_no_folder() {
+    let world = World::new();
+    let win_home = world.dir.join("win-home");
+    fs::create_dir_all(win_home.join("sub")).unwrap();
+    let ws_no_folder = json!({"index": 0, "name": "ws", "selected": true});
+    world.app.set(|s| {
+        s.workspaces = vec![ws_no_folder];
+        s.home_override = Some(win_home.clone());
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
+    let out = program(
+        &world,
+        &["tab", "open", "--cwd", "sub", "--agent", "codex", "--json"],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let expected = fs::canonicalize(win_home.join("sub")).unwrap();
+    let made: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(made["path"], json!(expected));
+    let actual_cwd = fs::read_to_string(world.dir.join("out/cwd")).unwrap();
+    assert_eq!(Path::new(actual_cwd.trim()), expected);
+}
+
+/// (#494) Timeout path with short `Env.launch_limit`: does not retry `tab.open`
+/// and removes the launch dir so a late `wt exec` starts nothing.
+#[test]
+fn tab_open_agent_timeout_does_not_retry_and_cleans_launch_dir() {
+    let world = World::new();
+    let plain = world.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    world.app.set(|s| s.run_line = false);
+    let mut env = world.env();
+    env.launch_limit = Duration::from_millis(500);
+    let req = new_work::TabOpenRequest {
+        cwd: plain.to_str().unwrap().into(),
+        agent: "codex".into(),
+        ..new_work::TabOpenRequest::default()
+    };
+    let err = new_work::open_in_folder(&req, &env).expect_err("timed out");
+    assert!(
+        err.contains("did not start") && err.contains("#7") && err.contains("Folder untouched"),
+        "{err}"
+    );
+    let opens = world
+        .app
+        .methods()
+        .into_iter()
+        .filter(|m| m == "tab.open")
+        .count();
+    assert_eq!(opens, 1, "must not retry tab.open automatically");
+    let late_line = world.app.opened().unwrap()["cmd"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let late = Command::new("/bin/sh")
+        .args(["-c", &late_line])
+        .alone()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", world.dir.join("bin").display()),
+        )
+        .env("OUT", world.dir.join("out"))
+        .env("HOME", world.dir.join("home"))
+        .output()
+        .unwrap();
+    assert!(!late.status.success());
+    assert!(!world.dir.join("out/args").exists());
 }
