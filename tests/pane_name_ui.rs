@@ -544,6 +544,86 @@ fn a_double_click_beside_the_name_opens_no_field_and_closes_nothing() {
     }
 }
 
+/// The host counts a second press within 5 points as a double click. Wherever
+/// it lands, it reaches no x.
+#[test]
+fn a_second_press_a_little_beside_the_first_closes_nothing() {
+    let mut app = open_tabs("name-ui-offset", &["third-pane"]);
+    for (dx, dy) in [(4.5, 0.), (5., 0.), (-4.5, 0.), (0., 4.5), (3.5, 3.5)] {
+        for part in 0..20 {
+            click(&mut app, "session-0", 1);
+            app.settle();
+            let tabs = count(&mut app);
+            let (x, y, w, h) = bounds(&app, "session-name-1");
+            let at = (x + w * part as f32 / 20., y + h / 2.);
+            press_at(&mut app, at, 1);
+            press_at(&mut app, (at.0 + dx, at.1 + dy), 2);
+            assert_eq!(count(&mut app), tabs, "{dx},{dy} at {part}/20");
+            if has(&app, FIELD) {
+                key(&mut app, Key::Escape);
+                app.settle();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_double_click_in_the_field_is_for_its_text() {
+    let mut app = open("name-ui-inside");
+    click(&mut app, "session-1", 1);
+    app.settle();
+    let (x, y, w, h) = bounds(&app, "session-name-1");
+    let at = (x + w / 2., y + h / 2.);
+    press_at(&mut app, at, 1);
+    press_at(&mut app, at, 2);
+    type_text(&mut app, "word");
+    press_at(&mut app, at, 1);
+    press_at(&mut app, at, 2);
+    // The word is selected, so typing takes its place.
+    type_text(&mut app, "other");
+    key(&mut app, Key::Enter);
+    assert_eq!(name_of(&mut app, 1), "other");
+}
+
+#[test]
+fn a_press_elsewhere_first_drops_composed_text_and_then_ends_the_edit() {
+    let mut app = open("name-ui-preedit");
+    edit(&mut app);
+    type_text(&mut app, "base");
+    let event = ImeEvent::Preedit {
+        text: "ㄍㄨㄥ".to_owned(),
+        selection: None,
+    };
+    let id = FIELD.to_owned();
+    let event = Event::ImeFor { id, event };
+    app.harness.runtime_mut().dispatch(event).expect("ime");
+    app.harness.draw();
+    press_at(&mut app, (500., 400.), 1);
+    // Surface takes the first press to drop the composition, and the app does
+    // not see it.
+    assert!(has(&app, FIELD));
+    assert_eq!(app.harness.runtime().focused(), Some(FIELD));
+    press_at(&mut app, (500., 400.), 1);
+    assert!(!has(&app, FIELD), "the field is drawn");
+    assert_eq!(name_of(&mut app, 1), "base");
+    terminal_has_keys(&mut app);
+}
+
+#[test]
+fn app_settings_over_tab_settings_keeps_the_typed_name() {
+    let mut app = open("name-ui-over");
+    command(&mut app.harness, "i", false);
+    click(&mut app, "info-auto-nudge", 1);
+    wait(&mut app.harness, "the dialog", |h| {
+        h.runtime().focused() == Some(SETTING)
+    });
+    type_text(&mut app, "typed");
+    command(&mut app.harness, ",", false);
+    app.settle();
+    assert!(!has(&app, "tab-settings-dialog"));
+    assert_eq!(name_of(&mut app, 1), "typed");
+}
+
 #[test]
 fn a_field_shows_the_start_of_its_name_also_after_a_long_one() {
     let mut app = open("name-ui-scroll");
