@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::other_agent::AgentSession;
-use crate::resume_guard::tests::{age, first, open, rusterm, tab, Home};
+use crate::resume_guard::tests::{age, first, open, open_with, rusterm, tab, Home};
 use crate::resume_notice::State;
 use crate::sessions::Sessions;
 use crate::{ClosedTab, Rusterm, Session};
@@ -528,10 +528,8 @@ fn a_new_shell_has_not_been_asked() {
     assert!(!tab.other_agent.as_ref().unwrap().asked);
 }
 
-/// A tab whose shell ran on while no window looked.
-fn attached(home: &Home, asked: bool) -> (Rusterm, Window) {
-    let (bin, _) = fakes(home);
-    let (harness, _, sessions) = open(rusterm(Vec::new()), Some(bin));
+/// A tab whose shell ran on while no window looked, as it was saved.
+fn left(home: &Home, sessions: &Sessions, asked: bool) -> Session {
     let mut tab = sessions.open(Some(&home.root), Some("home"));
     // As the tab was saved after the line.
     if asked {
@@ -542,7 +540,13 @@ fn attached(home: &Home, asked: bool) -> (Rusterm, Window) {
         asked,
         ..AgentSession::agy(A)
     });
-    let mut shown = rusterm(vec![tab]);
+    tab
+}
+
+fn attached(home: &Home, asked: bool) -> (Rusterm, Window) {
+    let (bin, _) = fakes(home);
+    let (harness, _, sessions) = open(rusterm(Vec::new()), Some(bin));
+    let mut shown = rusterm(vec![left(home, &sessions, asked)]);
     shown.resume_every_tab(&sessions);
     (shown, (harness, sessions))
 }
@@ -563,6 +567,55 @@ fn a_window_that_attaches_says_nothing_while_the_typed_agy_comes() {
     let tab = &shown.workspaces[0].sessions[0];
     assert!(shown.notice(&tab.tab_id).is_none());
     assert!(tab.runs_agy());
+}
+
+/// Asking takes a while when a lock is there: the first picture does not wait
+/// for it.
+#[test]
+fn a_window_that_attaches_asks_about_an_agy_off_its_own_thread() {
+    let home = Home::new();
+    said(&home, A, 120);
+    let (bin, _) = fakes(&home);
+    let (mut harness, state, sessions) = open_with(rusterm(Vec::new()), Some(bin), |cx, state| {
+        let (tx, answers) = cx.channel();
+        state.1.update(|h| h.notice_tx = Some(tx));
+        cx.receive(answers, move |told| state.1.update(|h| h.told(told)));
+    });
+    let tab = left(&home, &sessions, false);
+    let id = tab.tab_id.clone();
+    let noted = || state.0.with(|h| h.notice(&id).map(|notice| notice.state.clone()));
+    state.1.update(|h| {
+        h.workspaces[0].sessions = vec![tab];
+        h.sort_out_saved_tabs(&sessions);
+    });
+    assert_eq!(noted(), None);
+    let until = Instant::now() + Duration::from_secs(60);
+    while noted().is_none() {
+        assert!(Instant::now() < until, "no notice");
+        harness.settle(Duration::from_millis(50), Duration::from_secs(5));
+    }
+    assert_eq!(noted(), Some(State::Free));
+}
+
+#[test]
+fn a_typed_agy_that_never_came_is_said_in_the_window_that_attached() {
+    let home = Home::new();
+    said(&home, A, 120);
+    let (bin, _) = fakes(&home);
+    let (_harness, state, sessions) = open(rusterm(Vec::new()), Some(bin));
+    let tab = left(&home, &sessions, true);
+    let (id, live) = (tab.tab_id.clone(), tab.live.unwrap());
+    state.1.update(|h| {
+        h.workspaces[0].sessions = vec![tab];
+        h.sort_out_saved_tabs(&sessions);
+    });
+    assert!(state.0.with(|h| h.notice(&id).is_none()));
+    // What the scan says when the time for the `agy` is over.
+    let slot = sessions.live(live).unwrap().agy_slot();
+    slot.lock().unwrap().look = crate::agy_scan::Look::Gone;
+    crate::apply_claude(state, &sessions, live);
+    let noted = state.0.with(|h| h.notice(&id).map(|notice| notice.state.clone()));
+    assert_eq!(noted, Some(State::Free));
 }
 
 #[test]

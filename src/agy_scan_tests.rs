@@ -188,6 +188,7 @@ fn a_look_that_began_before_the_typing_is_not_written_back() {
     assert!(!slot.keep(old));
     assert_eq!(slot.look, Look::Unknown);
     // What the window says of the tab meanwhile stays.
+    slot.held = false;
     let looked = slot.clone();
     slot.held = true;
     assert!(slot.keep(looked));
