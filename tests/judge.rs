@@ -50,6 +50,7 @@ fn the_rules_look_for_a_sign_of_a_question() {
         "要順便修嗎？",
         "Which one do you want?",
         "請回「A」或「B」",
+        "请告诉我要用哪个账号。",
         "請告訴我要用哪個帳號。",
         "Let me know which of the two to take.",
         "I will wait for your OK before touching the code.",
@@ -80,6 +81,17 @@ fn what_always_goes_to_the_user_is_known_without_the_model() {
         "要我直接寄出去嗎？",
         "The service is down for 20 minutes during the migration. Tonight?",
         "I removed nothing yet. The old branches can go. Shall I go on?",
+        "要我把这个分支合并并删除旧数据吗？",
+        "现在发布吗？",
+        "这个服务会收费，要接上吗？",
+        "Restart the service now?",
+        "Should I kill the running server?",
+        "OK to start sending the report to the team?",
+        "Should I revert the last commit?",
+        "Want me to revoke it and destroy the machine?",
+        "要我把報告發送給客戶嗎？",
+        "要重啟服務嗎？",
+        "要終止那個程序嗎？",
     ] {
         assert!(must_ask(text), "{text}");
     }
@@ -360,6 +372,17 @@ fn without_an_answer_the_rules_decide_and_say_so_once() {
     assert_eq!(busy.failed, None);
 }
 
+#[test]
+fn another_choice_of_judge_drops_the_answer_that_is_on_its_way() {
+    let (mut engine, at) = ended(HAIKU);
+    let asked = due(&mut engine, at, ASKS);
+    engine.set_judge(JudgeSettings::default());
+    assert_eq!(
+        answer(&mut engine, asked, Verdict::Alone),
+        Judged::default()
+    );
+}
+
 /// A folder of its own for a stand-in of `claude`.
 struct StandIn {
     dir: PathBuf,
@@ -442,6 +465,32 @@ fn the_call_uses_the_login_of_the_profile() {
     let env = stand_in.read("env");
     let wanted = format!("CLAUDE_CONFIG_DIR={}", config.display());
     assert!(env.lines().any(|line| line == wanted), "{env}");
+}
+
+/// The settings of the user can send Claude Code through a gateway. The call
+/// reads no settings, so it would go around it.
+#[test]
+fn settings_that_say_where_claude_goes_keep_the_message_here() {
+    let stand_in = StandIn::new("routed", KEEPS_WHAT_IT_GOT);
+    for (number, settings) in [
+        r#"{"apiKeyHelper":"/bin/key"}"#,
+        r#"{"env":{"ANTHROPIC_BASE_URL":"https://gateway.example"}}"#,
+        r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let binding = Binding {
+            profile_id: format!("{number:032x}"),
+            auth_source: AuthSource::OAuth,
+        };
+        let config = binding.directory().unwrap();
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("settings.json"), settings).unwrap();
+        let got = stand_in.judge().judge(ASKS, &binding);
+        assert_eq!(got, Err(JudgeFailure::Failed), "{settings}");
+        assert_eq!(stand_in.read("stdin"), "", "{settings}");
+    }
 }
 
 #[test]
@@ -531,7 +580,7 @@ until [ -e "$OUT/go" ]; do sleep 0.02; done; echo '{"result":"menu"}'"#;
 struct Held {
     calls: AtomicUsize,
     asked: Mutex<Sender<String>>,
-    answer: Mutex<Receiver<Verdict>>,
+    answer: Mutex<Receiver<Result<Verdict, JudgeFailure>>>,
 }
 
 impl Judge for Held {
@@ -539,7 +588,7 @@ impl Judge for Held {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let _ = self.asked.lock().unwrap().send(message.to_owned());
         let answer = self.answer.lock().unwrap().recv_timeout(PATIENCE);
-        answer.map_err(|_| JudgeFailure::Timeout)
+        answer.unwrap_or(Err(JudgeFailure::Timeout))
     }
 }
 
@@ -551,7 +600,7 @@ fn write_turn(projects: &Path, cwd: &Path, uuid: &str, text: &str) {
         "uuid": uuid,
         "message": { "id": uuid, "content": [{ "type": "text", "text": text }] }
     });
-    fs::write(dir.join("active.jsonl"), format!("{line}\n")).unwrap();
+    fs::write(dir.join(format!("{uuid}.jsonl")), format!("{line}\n")).unwrap();
 }
 
 /// A `rustermd` of its own with a held judge.
@@ -559,7 +608,7 @@ struct Desk {
     dir: PathBuf,
     daemon: DaemonServer,
     asked: Receiver<String>,
-    answer: Sender<Verdict>,
+    answer: Sender<Result<Verdict, JudgeFailure>>,
     states: Receiver<(u64, State)>,
     notices: Receiver<(u64, String)>,
     _handle: rusterm::auto_nudge::AutoNudgeHandle,
@@ -613,6 +662,12 @@ impl Desk {
 
     /// A tab in a folder of its own whose turn ends with `text`.
     fn tab(&self, name: &str, text: &str) -> u64 {
+        self.tab_with(name, text, "", true)
+    }
+
+    /// `draft` stands in the input box. Without `known`, nothing says which
+    /// conversation is the one of this tab.
+    fn tab_with(&self, name: &str, text: &str, draft: &str, known: bool) -> u64 {
         let cwd = self.dir.join(name);
         fs::create_dir_all(&cwd).unwrap();
         write_turn(&self.dir.join("projects"), &cwd, name, text);
@@ -622,7 +677,7 @@ impl Desk {
             "stty -echo; until [ -e \"$GO\" ]; do sleep 0.02; done; \
              printf '\\033]7501;state=working:app=claude-code\\007'; \
              until [ -e \"$GO.done\" ]; do sleep 0.02; done; \
-             printf '  effort\\r\\n{edge}\\r\\n❯ \\0337\\r\\n{edge}\\r\\n  status\\0338'; \
+             printf '  effort\\r\\n{edge}\\r\\n❯ {draft}\\0337\\r\\n{edge}\\r\\n  status\\0338'; \
              printf '\\033]7501;state=done:app=claude-code\\007'; exec cat"
         );
         let mut opts = SpawnOptions::new("/bin/sh", &cwd)
@@ -631,7 +686,15 @@ impl Desk {
             .env("GO", &go);
         opts.alone();
         let request = SpawnSessionRequest::from_options("devops".into(), opts, false);
-        let id = self.daemon.state().spawn_session(request).unwrap().id;
+        let tab = self.daemon.state().spawn_session(request).unwrap();
+        let id = tab.id;
+        if known {
+            let sessions = self.dir.join("sessions");
+            fs::create_dir_all(&sessions).unwrap();
+            let pid = tab.pid.expect("a process");
+            let file = serde_json::json!({ "pid": pid, "sessionId": name });
+            fs::write(sessions.join(format!("{pid}.json")), file.to_string()).unwrap();
+        }
         fs::write(&go, "").unwrap();
         self.is_seen(id, State::Working);
         fs::write(go.with_extension("done"), "").unwrap();
@@ -674,8 +737,8 @@ fn a_slow_judge_holds_up_no_other_tab_and_the_line_is_typed() {
     let other = desk.tab("two", "第 1 步完成了。要我繼續做第 2 步嗎？");
     desk.asked.recv_timeout(PATIENCE).expect("asked too");
     assert!(!desk.text(slow).contains("Decide this"));
-    desk.answer.send(Verdict::Alone).unwrap();
-    desk.answer.send(Verdict::Alone).unwrap();
+    desk.answer.send(Ok(Verdict::Alone)).unwrap();
+    desk.answer.send(Ok(Verdict::Alone)).unwrap();
     desk.shows(slow, "Decide this yourself");
     desk.shows(other, "Decide this yourself");
     let (_, reason) = desk.notices.recv_timeout(PATIENCE).expect("a notice");
@@ -690,11 +753,11 @@ fn a_key_while_the_model_thinks_sends_nothing() {
     let tab = desk.daemon.state().get_transport(id).unwrap();
     tab.write_user(b"mine\r").unwrap();
     desk.shows(id, "mine");
-    desk.answer.send(Verdict::Alone).unwrap();
+    desk.answer.send(Ok(Verdict::Alone)).unwrap();
     // A line would have come by the time another tab got its own.
     let other = desk.tab("two", ASKS);
     desk.asked.recv_timeout(PATIENCE).expect("asked too");
-    desk.answer.send(Verdict::Alone).unwrap();
+    desk.answer.send(Ok(Verdict::Alone)).unwrap();
     desk.shows(other, "Decide this yourself");
     assert!(!desk.text(id).contains("Decide this"), "{}", desk.text(id));
 }
@@ -797,4 +860,25 @@ fn the_settings_are_saved_only_when_they_are_not_the_default() {
     let read: rusterm::GlobalFeatureFlags = serde_json::from_str(&saved).unwrap();
     assert_eq!(read.judge, HAIKU);
     assert!(!features.is_default());
+}
+
+/// Two tabs can share a folder. The newest transcript there is then not known
+/// to be the one of the tab, so it is neither sent out nor trusted.
+#[test]
+fn a_transcript_that_is_not_known_to_be_the_tabs_is_not_judged() {
+    let desk = Desk::new("whose");
+    let id = desk.tab_with("one", ASKS, "", false);
+    desk.shows(id, "AskUserQuestion");
+    assert!(desk.asked.try_recv().is_err(), "nothing was sent out");
+}
+
+#[test]
+fn a_failure_is_told_also_when_nothing_can_be_typed() {
+    let desk = Desk::new("told");
+    let id = desk.tab_with("one", ASKS, "my draft", true);
+    desk.asked.recv_timeout(PATIENCE).expect("asked");
+    desk.answer.send(Err(JudgeFailure::SignedOut)).unwrap();
+    let (tab, reason) = desk.notices.recv_timeout(PATIENCE).expect("a notice");
+    assert_eq!(tab, id);
+    assert_eq!(Notice::of(&reason), Notice::Failed(JudgeFailure::SignedOut));
 }
