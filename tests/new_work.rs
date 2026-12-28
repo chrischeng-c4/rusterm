@@ -2159,7 +2159,14 @@ fn tab_open_agent_starts_all_three_in_plain_and_worktree_dirs_without_calling_gi
     let linked = world.dir.join("linked-wt");
     git(
         &world.main,
-        &["worktree", "add", "-q", "-b", "linked", linked.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            linked.to_str().unwrap(),
+        ],
     );
     let head_before = git(&linked, &["rev-parse", "HEAD"]);
     world.app.set(|s| {
@@ -2172,7 +2179,15 @@ fn tab_open_agent_starts_all_three_in_plain_and_worktree_dirs_without_calling_gi
     });
     let out = program(
         &world,
-        &["tab", "open", "--cwd", linked.to_str().unwrap(), "--agent", "codex", "--json"],
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            linked.to_str().unwrap(),
+            "--agent",
+            "codex",
+            "--json",
+        ],
     )
     .output()
     .unwrap();
@@ -2255,10 +2270,20 @@ fn tab_open_agent_rejects_missing_or_invalid_cwd_and_conflicts_before_rpc() {
         (&["tab", "open", "--cwd", "", "--agent", "codex"], "cwd"),
         (&["tab", "open", "--cwd", "   ", "--agent", "codex"], "cwd"),
         (
-            &["tab", "open", "--cwd", "/nonexistent/rusterm-494", "--agent", "codex"],
+            &[
+                "tab",
+                "open",
+                "--cwd",
+                "/nonexistent/rusterm-494",
+                "--agent",
+                "codex",
+            ],
             "cwd",
         ),
-        (&["tab", "open", "--cwd", f, "--agent", "codex"], "directory"),
+        (
+            &["tab", "open", "--cwd", f, "--agent", "codex"],
+            "directory",
+        ),
         (
             &["tab", "open", "--cwd", p, "--agent", "codex", "--cmd", "ls"],
             "--cmd",
@@ -2268,20 +2293,35 @@ fn tab_open_agent_rejects_missing_or_invalid_cwd_and_conflicts_before_rpc() {
             "--reuse",
         ),
         (
-            &["tab", "open", "--cwd", p, "--agent", "codex", "--worktree", "wt"],
+            &[
+                "tab",
+                "open",
+                "--cwd",
+                p,
+                "--agent",
+                "codex",
+                "--worktree",
+                "wt",
+            ],
             "--worktree",
         ),
         (
-            &["tab", "open", "--cwd", p, "--agent", "codex", "--branch", "b"],
+            &[
+                "tab", "open", "--cwd", p, "--agent", "codex", "--branch", "b",
+            ],
             "--branch",
         ),
         (
-            &["tab", "open", "--cwd", p, "--agent", "codex", "--base", "main"],
+            &[
+                "tab", "open", "--cwd", p, "--agent", "codex", "--base", "main",
+            ],
             "--base",
         ),
         (&["tab", "open", "--cwd", p, "--agent", "other"], "codex"),
         (
-            &["tab", "open", "--cwd", p, "--agent", "codex", "--effort", "medium"],
+            &[
+                "tab", "open", "--cwd", p, "--agent", "codex", "--effort", "medium",
+            ],
             "effort",
         ),
         (&["tab", "open", "--cwd", p, "--model", "gpt-5"], "--agent"),
@@ -2311,31 +2351,25 @@ fn tab_open_agent_rejects_missing_or_invalid_cwd_and_conflicts_before_rpc() {
     assert!(world.app.methods().is_empty(), "{:?}", world.app.methods());
 }
 
-/// (#494) Waiting, failure, missing executable, and unknown outcome reporting.
+/// (#494) Waiting, timeout, failure, missing executable, and unknown outcome reporting.
 #[test]
 fn tab_open_agent_reports_waiting_failure_missing_bin_and_unknown() {
     // Waiting at trust prompt -> waits_for_user: true, no input sent.
     let waiting = World::new();
     let plain = waiting.dir.join("plain");
     fs::create_dir_all(&plain).unwrap();
-    codex_app(&waiting, vec!["waiting"]);
-    let out = program(
-        &waiting,
-        &[
-            "tab",
-            "open",
-            "--cwd",
-            plain.to_str().unwrap(),
-            "--agent",
-            "codex",
-            "--json",
-        ],
-    )
-    .output()
-    .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let made: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(made["waits_for_user"], true);
+    codex_app(&waiting, vec!["idle", "waiting"]);
+    let mut env = waiting.env();
+    env.settle = Duration::from_millis(600);
+    let req = new_work::TabOpenRequest {
+        cwd: plain.to_str().unwrap().into(),
+        agent: "codex".into(),
+        ..new_work::TabOpenRequest::default()
+    };
+    let made = new_work::open_in_folder(&req, &env).expect("started");
+    assert!(made.waits);
+    assert_eq!(made.json()["waits_for_user"], true);
+    assert!(made.text().contains("waits for you"), "{}", made.text());
     assert!(
         !waiting
             .app
@@ -2346,6 +2380,38 @@ fn tab_open_agent_reports_waiting_failure_missing_bin_and_unknown() {
         waiting.app.methods()
     );
 
+    // Timeout when tab never runs the line -> error naming tab, launch dir cleaned.
+    let timed_out = World::new();
+    let plain = timed_out.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    timed_out.app.set(|s| s.run_line = false);
+    let mut env = timed_out.env();
+    env.launch_limit = Duration::from_millis(500);
+    let req = new_work::TabOpenRequest {
+        cwd: plain.to_str().unwrap().into(),
+        agent: "codex".into(),
+        ..new_work::TabOpenRequest::default()
+    };
+    let err = new_work::open_in_folder(&req, &env).expect_err("timed out");
+    assert!(err.contains("did not start") && err.contains("#7"), "{err}");
+    let late_line = timed_out.app.opened().unwrap()["cmd"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let late = Command::new("/bin/sh")
+        .args(["-c", &late_line])
+        .alone()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", timed_out.dir.join("bin").display()),
+        )
+        .env("OUT", timed_out.dir.join("out"))
+        .env("HOME", timed_out.dir.join("home"))
+        .output()
+        .unwrap();
+    assert!(!late.status.success());
+    assert!(!timed_out.dir.join("out/args").exists());
+
     // Reported failure -> exit 1 naming tab, folder stays intact.
     let failed = World::new();
     let plain = failed.dir.join("plain");
@@ -2353,13 +2419,23 @@ fn tab_open_agent_reports_waiting_failure_missing_bin_and_unknown() {
     codex_app(&failed, vec!["failed"]);
     let out = program(
         &failed,
-        &["tab", "open", "--cwd", plain.to_str().unwrap(), "--agent", "codex"],
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            plain.to_str().unwrap(),
+            "--agent",
+            "codex",
+        ],
     )
     .output()
     .unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("codex reported a failure") && err.contains("#7"), "{err}");
+    assert!(
+        err.contains("codex reported a failure") && err.contains("#7"),
+        "{err}"
+    );
     assert!(plain.is_dir());
 
     // Missing executable -> exit 1 naming missing binary and tab.
@@ -2369,13 +2445,23 @@ fn tab_open_agent_reports_waiting_failure_missing_bin_and_unknown() {
     fs::remove_file(missing.dir.join("bin/codex")).unwrap();
     let out = program(
         &missing,
-        &["tab", "open", "--cwd", plain.to_str().unwrap(), "--agent", "codex"],
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            plain.to_str().unwrap(),
+            "--agent",
+            "codex",
+        ],
     )
     .output()
     .unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("codex is not installed") && err.contains("#7"), "{err}");
+    assert!(
+        err.contains("codex is not installed") && err.contains("#7"),
+        "{err}"
+    );
 
     // Lost tab.open -> exit 3 with outcome: unknown.
     let lost = World::new();
@@ -2488,16 +2574,12 @@ fn mcp_open_tab_with_agent_matches_cli_and_preserves_plain_open_tab() {
         world.args(),
         ["--no-daemon", "--model=gpt-5", "--", "-p\nline2"]
     );
-    for idx in 1..=6 {
+    for (idx, answer) in answers[1..=6].iter().enumerate() {
+        let case = idx + 1;
+        assert_eq!(answer["result"]["isError"], true, "case {case}: {answer:?}");
         assert_eq!(
-            answers[idx]["result"]["isError"], true,
-            "case {idx}: {:?}",
-            answers[idx]
-        );
-        assert_eq!(
-            answers[idx]["result"]["structuredContent"]["outcome"], "not_done",
-            "case {idx}: {:?}",
-            answers[idx]
+            answer["result"]["structuredContent"]["outcome"], "not_done",
+            "case {case}: {answer:?}"
         );
     }
     assert_eq!(answers[7]["result"]["isError"], false, "{:?}", answers[7]);
@@ -2511,23 +2593,12 @@ fn help_guide_brief_and_skill_cover_tab_open_agent_and_model_scope() {
     let line = words(&["rusterm", "help", "tab"]);
     rusterm::cli::run_with_io(&line, Path::new("/nonexistent"), None, &mut out, &mut err);
     let tab_help = String::from_utf8(out).unwrap();
-    assert!(
-        tab_help.contains("--agent claude|agy|codex"),
-        "{tab_help}"
-    );
+    assert!(tab_help.contains("--agent claude|agy|codex"), "{tab_help}");
 
     // Ordinary `tab open` without `--agent` stays a normal RPC.
     let parsed = rusterm::cli::parse_command(
         &words(&[
-            "rusterm",
-            "tab",
-            "open",
-            "--cwd",
-            "/tmp",
-            "--cmd",
-            "echo hi",
-            "--reuse",
-            "--bg",
+            "rusterm", "tab", "open", "--cwd", "/tmp", "--cmd", "echo hi", "--reuse", "--bg",
             "--json",
         ]),
         None,

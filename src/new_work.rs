@@ -92,13 +92,15 @@ impl Agent {
 
     fn build_args(
         self,
-        session_name: &str,
+        session_name: Option<&str>,
         model: Option<&str>,
         effort: Option<&str>,
         prompt: Option<String>,
     ) -> Vec<String> {
         let mut args = match self {
-            Self::Claude => vec![format!("--name={session_name}")],
+            Self::Claude => session_name
+                .map(|name| vec![format!("--name={name}")])
+                .unwrap_or_default(),
             Self::Agy => vec!["--no-server".to_owned()],
             Self::Codex => vec!["--no-daemon".to_owned()],
         };
@@ -257,6 +259,52 @@ struct Checked {
     prompt: Option<String>,
 }
 
+/// Pure validation shared by `wt new` and `tab open --agent`.
+fn check_agent_options(
+    agent_name: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    session_name: Option<&str>,
+    prompt: Option<&str>,
+    prompt_file: Option<&Path>,
+) -> Result<(Agent, Option<String>), String> {
+    let agent = Agent::parse(agent_name).ok_or_else(|| {
+        format!(
+            "unknown agent {agent_name:?}. Supported: {}.",
+            AGENTS.join(", ")
+        )
+    })?;
+    if let Some(model) = model {
+        if model.is_empty() || model.starts_with('-') || model.contains(char::is_control) {
+            return Err(format!("{model:?} is not a valid model."));
+        }
+    }
+    if let Some(effort) = effort {
+        if !agent.supports_effort() {
+            return Err(format!("{} does not support --effort.", agent.name()));
+        }
+        if crate::effort::level(effort).is_none() {
+            let levels = crate::effort::LEVELS.join(", ");
+            return Err(format!(
+                "{effort:?} is not an effort. Give one of: {levels}."
+            ));
+        }
+    }
+    if let Some(name) = session_name {
+        crate::pane_name::checked(name)?;
+    }
+    let prompt = match (prompt, prompt_file) {
+        (Some(_), Some(_)) => return Err("give --prompt or --prompt-file, not both.".into()),
+        (Some(text), None) => Some(text.to_owned()),
+        (None, Some(file)) => Some(read_prompt(file)?),
+        (None, None) => None,
+    };
+    if let Some(prompt) = &prompt {
+        check_prompt(agent, prompt)?;
+    }
+    Ok((agent, prompt))
+}
+
 fn check(request: &Request) -> Result<Checked, String> {
     let agent_name = request.agent.as_deref().unwrap_or(AGENTS[0]);
     let agent = Agent::parse(agent_name).ok_or_else(|| {
@@ -274,34 +322,14 @@ fn check(request: &Request) -> Result<Checked, String> {
     if let Some(base) = &request.base {
         discover::validate_git_ref("base", base)?;
     }
-    if let Some(model) = &request.model {
-        if model.is_empty() || model.starts_with('-') || model.contains(char::is_control) {
-            return Err(format!("{model:?} is not a valid model."));
-        }
-    }
-    if let Some(effort) = &request.effort {
-        if !agent.supports_effort() {
-            return Err(format!("{} does not support --effort.", agent.name()));
-        }
-        if crate::effort::level(effort).is_none() {
-            let levels = crate::effort::LEVELS.join(", ");
-            return Err(format!(
-                "{effort:?} is not an effort. Give one of: {levels}."
-            ));
-        }
-    }
-    if let Some(name) = &request.session_name {
-        crate::pane_name::checked(name)?;
-    }
-    let prompt = match (&request.prompt, &request.prompt_file) {
-        (Some(_), Some(_)) => return Err("give --prompt or --prompt-file, not both.".into()),
-        (Some(text), None) => Some(text.clone()),
-        (None, Some(file)) => Some(read_prompt(file)?),
-        (None, None) => None,
-    };
-    if let Some(prompt) = &prompt {
-        check_prompt(agent, prompt)?;
-    }
+    let (_, prompt) = check_agent_options(
+        agent.name(),
+        request.model.as_deref(),
+        request.effort.as_deref(),
+        request.session_name.as_deref(),
+        request.prompt.as_deref(),
+        request.prompt_file.as_deref(),
+    )?;
     let valid = Command::new("git")
         .args(["check-ref-format", &format!("refs/heads/{branch}")])
         .status()
@@ -701,7 +729,7 @@ pub(crate) fn start(
     // it on its command line too.
     let mut session_name = session_name(&tabs, &workspace.name, request);
     let args = checked.agent.build_args(
-        &session_name,
+        Some(&session_name),
         request.model.as_deref(),
         request.effort.as_deref(),
         checked.prompt,
@@ -892,6 +920,255 @@ pub fn request_from_tool(args: &Map<String, Value>) -> Result<Request, String> {
     }
     if request.name.is_empty() {
         return Err("'name' is required.".into());
+    }
+    Ok(request)
+}
+
+/// What `rusterm tab open --cwd <dir> --agent <agent>` (#494) asks for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TabOpenRequest {
+    pub cwd: String,
+    pub agent: String,
+    pub workspace: Option<Value>,
+    pub auth_source: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub session_name: Option<String>,
+    pub prompt: Option<String>,
+    pub prompt_file: Option<PathBuf>,
+    pub focus: Option<bool>,
+}
+
+/// The opened tab and agent state returned by [`start_in_folder`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenedAgentTab {
+    pub tab: Value,
+    pub agent: String,
+    pub cwd: PathBuf,
+    pub session_id: u64,
+    pub workspace: String,
+    pub session_name: String,
+    pub waits: bool,
+}
+
+impl OpenedAgentTab {
+    pub fn text(&self) -> String {
+        let mut text = format!(
+            "Started {} in existing folder.\n  folder      {}\n  tab         #{} in '{}'\n",
+            self.agent,
+            self.cwd.display(),
+            self.session_id,
+            self.workspace,
+        );
+        if !self.session_name.is_empty() {
+            text.push_str(&format!("  session     {}\n", self.session_name));
+        }
+        if self.waits {
+            text.push_str(&format!(
+                "The tab waits for you: {} asks something before it goes on.\n",
+                self.agent
+            ));
+        }
+        text
+    }
+
+    pub fn json(&self) -> Value {
+        let mut out = self.tab.clone();
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("agent".into(), json!(self.agent));
+            if self.waits {
+                obj.insert("waits_for_user".into(), json!(true));
+            }
+        }
+        out
+    }
+}
+
+/// Validates and canonicalizes an existing directory for `tab open --agent`.
+/// Never falls back to `$HOME`, the workspace folder, or the current directory.
+fn resolve_existing_cwd(raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err("missing or empty --cwd: give an existing directory.".into());
+    }
+    let path = if raw == "~" || raw.starts_with("~/") {
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| format!("cannot expand '~' in cwd {raw:?}: HOME is not set."))?;
+        let rest = raw.strip_prefix("~/").unwrap_or("");
+        if rest.is_empty() {
+            PathBuf::from(home)
+        } else {
+            PathBuf::from(home).join(rest)
+        }
+    } else {
+        PathBuf::from(raw)
+    };
+    let meta = fs::metadata(&path).map_err(|e| format!("cwd {raw:?} is not accessible: {e}"))?;
+    if !meta.is_dir() {
+        return Err(format!("cwd {raw:?} is not a directory."));
+    }
+    fs::canonicalize(&path).map_err(|e| format!("cwd {raw:?} is not accessible: {e}"))
+}
+
+/// Starts an interactive agent in an existing folder (#494).
+pub fn open_in_folder(request: &TabOpenRequest, env: &Env) -> Result<OpenedAgentTab, String> {
+    start_in_folder(request, env, &mut Patience::default()).map_err(|failed| failed.to_string())
+}
+
+/// Starts an interactive agent in an existing folder via `tab.open` + `wt exec`
+/// (#494), without calling `git` or creating any folder/branch/worktree.
+pub(crate) fn start_in_folder(
+    request: &TabOpenRequest,
+    env: &Env,
+    patience: &mut Patience,
+) -> Result<OpenedAgentTab, Failed> {
+    if let Some(source) = &request.auth_source {
+        if !matches!(source.as_str(), "native" | "oauth" | "api_key") {
+            return Err("Use native, oauth or api_key".into());
+        }
+    }
+    let cwd = resolve_existing_cwd(&request.cwd)?;
+    let (agent, prompt) = check_agent_options(
+        &request.agent,
+        request.model.as_deref(),
+        request.effort.as_deref(),
+        request.session_name.as_deref(),
+        request.prompt.as_deref(),
+        request.prompt_file.as_deref(),
+    )?;
+    let args = agent.build_args(
+        request.session_name.as_deref(),
+        request.model.as_deref(),
+        request.effort.as_deref(),
+        prompt,
+    );
+    let launch = Launch::new(&env.temp, agent, &args)?;
+    let line = format!(
+        "{} {GROUP} {EXEC} {}",
+        quoted(&env.exe)?,
+        quoted(&launch.0)?
+    );
+    let mut params = Map::new();
+    if let Some(ws) = &request.workspace {
+        params.insert("workspace".into(), ws.clone());
+    }
+    params.insert("cwd".into(), json!(cwd));
+    params.insert("cmd".into(), json!(line));
+    if let Some(source) = &request.auth_source {
+        params.insert("auth_source".into(), json!(source));
+    }
+    if let Some(name) = &request.session_name {
+        params.insert("session_name".into(), json!(name));
+    }
+    if request.focus == Some(false) {
+        params.insert("focus".into(), json!(false));
+    }
+
+    let mut tab = None;
+    let started = (|| {
+        let opened = ask(&env.socket, "tab.open", Value::Object(params), patience)?;
+        let session_id = opened["session_id"]
+            .as_u64()
+            .ok_or("the app opened no tab")?;
+        tab = Some(session_id);
+        let waits = wait_for_agent(env, &launch, session_id, agent)?;
+        Ok::<_, Failed>((opened, session_id, waits))
+    })();
+    let (opened, session_id, waits) = started.map_err(|failed| {
+        let tab_note = match (tab, failed.outcome) {
+            (Some(id), _) => format!("tab #{id}"),
+            (None, Outcome::NotDone) => "no tab".to_owned(),
+            (None, Outcome::Unknown) => {
+                format!("and maybe a tab, with or without {}", agent.name())
+            }
+        };
+        failed.explained(|why| format!("{why}\nFolder untouched ({}): {tab_note}.", cwd.display()))
+    })?;
+    let workspace = opened["workspace"].as_str().unwrap_or_default().to_owned();
+    let session_name = opened["session_name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    Ok(OpenedAgentTab {
+        tab: opened,
+        agent: agent.name().to_owned(),
+        cwd,
+        session_id,
+        workspace,
+        session_name,
+        waits,
+    })
+}
+
+/// Parses MCP `rusterm_open_tab` arguments when an agent launch is requested
+/// (#494).
+pub fn tab_open_from_tool(args: &Map<String, Value>) -> Result<TabOpenRequest, String> {
+    let mut request = TabOpenRequest::default();
+    let mut has_cwd = false;
+    let mut has_agent = false;
+    for (key, value) in args {
+        if value.is_null() {
+            continue;
+        }
+        match key.as_str() {
+            "workspace" => {
+                if !value.is_string() && value.as_u64().is_none() {
+                    return Err(
+                        "'workspace' must be a workspace name (string) or 0-based index (integer)."
+                            .into(),
+                    );
+                }
+                request.workspace = Some(value.clone());
+            }
+            "focus" => {
+                let focus = value.as_bool().ok_or("'focus' must be a boolean.")?;
+                request.focus = Some(focus);
+            }
+            "reuse_existing" => {
+                let reuse = value
+                    .as_bool()
+                    .ok_or("'reuse_existing' must be a boolean.")?;
+                if reuse {
+                    return Err("'reuse_existing' cannot be combined with 'agent'.".into());
+                }
+            }
+            "cmd" | "worktree" | "branch" | "base" => {
+                return Err(format!("'{key}' cannot be combined with 'agent'."));
+            }
+            "cwd" | "agent" | "auth_source" | "model" | "effort" | "session_name" | "prompt"
+            | "prompt_file" => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| format!("'{key}' must be a string."))?
+                    .to_owned();
+                match key.as_str() {
+                    "cwd" => {
+                        has_cwd = true;
+                        request.cwd = text;
+                    }
+                    "agent" => {
+                        has_agent = true;
+                        request.agent = text;
+                    }
+                    "auth_source" => request.auth_source = Some(text),
+                    "model" => request.model = Some(text),
+                    "effort" => request.effort = Some(text),
+                    "session_name" => request.session_name = Some(text),
+                    "prompt" => request.prompt = Some(text),
+                    "prompt_file" => request.prompt_file = Some(text.into()),
+                    _ => unreachable!(),
+                }
+            }
+            _ => return Err(format!("unknown argument '{key}'.")),
+        }
+    }
+    if !has_agent {
+        return Err(
+            "'agent' is required when using 'model', 'effort', 'prompt', or 'prompt_file'.".into(),
+        );
+    }
+    if !has_cwd || request.cwd.trim().is_empty() {
+        return Err("'cwd' is required when starting an agent.".into());
     }
     Ok(request)
 }

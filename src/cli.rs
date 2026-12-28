@@ -155,6 +155,11 @@ pub enum Command {
         request: crate::new_work::Request,
         json: bool,
     },
+    /// Open a fresh tab in an existing folder with an interactive agent (#494).
+    OpenAgentTab {
+        request: crate::new_work::TabOpenRequest,
+        json: bool,
+    },
     /// The line of the new tab: becomes the agent.
     StartAgent(PathBuf),
     Rpc(RpcCall),
@@ -279,6 +284,9 @@ fn execute_parsed<W: Write, E: Write>(
             crate::ask::run_cli(socket, take, &mut std::io::stdin().lock(), stdout, stderr)
         }
         Ok(Command::NewWork { request, json }) => new_work(&request, json, socket, stdout, stderr),
+        Ok(Command::OpenAgentTab { request, json }) => {
+            open_agent_tab(&request, json, socket, stdout, stderr)
+        }
         Ok(Command::StartAgent(dir)) => crate::new_work::exec(&dir),
         Ok(Command::MoveIn { yes }) => move_in(yes, stdout, stderr),
         Ok(Command::MoveBack) => move_back(stdout, stderr),
@@ -335,6 +343,31 @@ fn new_work<W: Write, E: Write>(
             0
         }
         Err(why) => failed(&format!("{CLI} {GROUP} {VERB}"), &why, json, stdout, stderr),
+    }
+}
+
+fn open_agent_tab<W: Write, E: Write>(
+    request: &crate::new_work::TabOpenRequest,
+    json: bool,
+    socket: &Path,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> i32 {
+    use crate::new_work::{start_in_folder, Env};
+    let done = Env::current().map_err(Failed::from).and_then(|mut env| {
+        env.socket = socket.to_owned();
+        ask_and_say(stderr, |patience| start_in_folder(request, &env, patience))
+    });
+    match done {
+        Ok(done) if json => {
+            write_pretty_fallback(&done.json(), stdout);
+            0
+        }
+        Ok(done) => {
+            let _ = write!(stdout, "{}", done.text());
+            0
+        }
+        Err(why) => failed(&format!("{CLI} tab open"), &why, json, stdout, stderr),
     }
 }
 
@@ -1483,6 +1516,11 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
     let mut base: Option<String> = None;
     let mut cmd: Option<String> = None;
     let mut name: Option<String> = None;
+    let mut agent: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut prompt: Option<String> = None;
+    let mut prompt_file: Option<PathBuf> = None;
     let mut reuse = false;
     let mut bg = false;
     let mut json_out = false;
@@ -1533,6 +1571,21 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
             "--cmd" => {
                 cmd = Some(take_value(args, &mut i, "--cmd")?);
             }
+            "--agent" => {
+                agent = Some(take_value(args, &mut i, "--agent")?);
+            }
+            "--model" => {
+                model = Some(take_value(args, &mut i, "--model")?);
+            }
+            "--effort" => {
+                effort = Some(take_value(args, &mut i, "--effort")?);
+            }
+            "--prompt" => {
+                prompt = Some(take_value(args, &mut i, "--prompt")?);
+            }
+            "--prompt-file" => {
+                prompt_file = Some(take_value(args, &mut i, "--prompt-file")?.into());
+            }
             _ if arg.starts_with("--ws=") => {
                 let value = arg["--ws=".len()..].to_owned();
                 if value.is_empty() {
@@ -1569,6 +1622,26 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
                 cmd = Some(arg["--cmd=".len()..].to_owned());
                 i += 1;
             }
+            _ if arg.starts_with("--agent=") => {
+                agent = Some(arg["--agent=".len()..].to_owned());
+                i += 1;
+            }
+            _ if arg.starts_with("--model=") => {
+                model = Some(arg["--model=".len()..].to_owned());
+                i += 1;
+            }
+            _ if arg.starts_with("--effort=") => {
+                effort = Some(arg["--effort=".len()..].to_owned());
+                i += 1;
+            }
+            _ if arg.starts_with("--prompt=") => {
+                prompt = Some(arg["--prompt=".len()..].to_owned());
+                i += 1;
+            }
+            _ if arg.starts_with("--prompt-file=") => {
+                prompt_file = Some(arg["--prompt-file=".len()..].into());
+                i += 1;
+            }
             "--session-name" => name = Some(take_value(args, &mut i, arg)?),
             _ if arg.starts_with("--session-name=") => {
                 name = Some(arg["--session-name=".len()..].to_owned());
@@ -1576,13 +1649,52 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
             }
             other => {
                 return Err(format!(
-                    "unexpected argument '{other}' for '{CLI} tab open'. Usage: {CLI} tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>] [--session-name <name>] [--reuse] [--bg] [--json]"
+                    "unexpected argument '{other}' for '{CLI} tab open'. Usage: {CLI} tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--agent claude|agy|codex] [--model <model>] [--effort <level>] [--prompt <text> | --prompt-file <file>] [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>] [--session-name <name>] [--reuse] [--bg] [--json]"
                 ));
             }
         }
     }
 
     let resolved_ws = workspace.or_else(|| default_ws.map(str::to_owned));
+    if let Some(agent) = agent {
+        if cmd.is_some() {
+            return Err("--cmd cannot be combined with --agent.".into());
+        }
+        if reuse {
+            return Err("--reuse cannot be combined with --agent.".into());
+        }
+        if worktree.is_some() {
+            return Err("--worktree cannot be combined with --agent.".into());
+        }
+        if branch.is_some() {
+            return Err("--branch cannot be combined with --agent.".into());
+        }
+        if base.is_some() {
+            return Err("--base cannot be combined with --agent.".into());
+        }
+        let cwd = cwd
+            .filter(|dir| !dir.trim().is_empty())
+            .ok_or_else(|| "missing required --cwd <dir> for --agent.".to_owned())?;
+        return Ok(Command::OpenAgentTab {
+            request: crate::new_work::TabOpenRequest {
+                cwd,
+                agent,
+                workspace: resolved_ws.map(|ws| workspace_param(&ws)),
+                auth_source,
+                model,
+                effort,
+                session_name: name,
+                prompt,
+                prompt_file,
+                focus: bg.then_some(false),
+            },
+            json: json_out,
+        });
+    }
+    if model.is_some() || effort.is_some() || prompt.is_some() || prompt_file.is_some() {
+        return Err("--model, --effort, --prompt and --prompt-file require --agent.".into());
+    }
+
     let mut params = Map::new();
     if let Some(ws) = resolved_ws {
         params.insert("workspace".to_owned(), workspace_param(&ws));
@@ -3173,8 +3285,10 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " ws discover [workspace] [--json]\n\n"),
             "TAB COMMANDS:\n",
             concat!("  ", crate::names::cli!(), " tab list [--ws <ws>] [--json]\n"),
-            concat!("  ", crate::names::cli!(), " tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--worktree <name>]\n"),
-            "                  [--branch <br>] [--base <ref>] [--cmd <cmd>]\n",
+            concat!("  ", crate::names::cli!(), " tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key]\n"),
+            "                  [--agent claude|agy|codex] [--model <model>] [--effort <level>]\n",
+            "                  [--prompt <text> | --prompt-file <file>]\n",
+            "                  [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>]\n",
             "                  [--session-name <name>] [--reuse] [--bg] [--json]\n",
             concat!("  ", crate::names::cli!(), " tab focus <id> [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab pin <id> [--unpin | --toggle] [--json]\n"),
@@ -3254,8 +3368,10 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::Tab => concat!(
             "USAGE:\n",
             concat!("  ", crate::names::cli!(), " tab list [--ws <ws>] [--json]\n"),
-            concat!("  ", crate::names::cli!(), " tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--worktree <name>]\n"),
-            "                  [--branch <br>] [--base <ref>] [--cmd <cmd>]\n",
+            concat!("  ", crate::names::cli!(), " tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key]\n"),
+            "                  [--agent claude|agy|codex] [--model <model>] [--effort <level>]\n",
+            "                  [--prompt <text> | --prompt-file <file>]\n",
+            "                  [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>]\n",
             "                  [--session-name <name>] [--reuse] [--bg] [--json]\n",
             concat!("  ", crate::names::cli!(), " tab focus <id> [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab pin <id> [--unpin | --toggle] [--json]\n"),

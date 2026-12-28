@@ -4,12 +4,12 @@ description: Start a separate piece of work in a new git worktree, a new Rusterm
 argument-hint: "[task]"
 ---
 
-Use this only when authorized or requested by the user for a task that stands on its own and may run beside this session. For a quick question or a small edit, do it here or with a subagent.
+Use this only when authorized or requested by the user for a task that stands on its own and may run beside this session. For a quick question or a small edit, do it here or with a subagent. To start an interactive agent in a folder that already exists (without creating a new worktree), use `rusterm tab open --cwd <dir> --agent claude|agy|codex` instead.
 
 1. Choose a short name, for example `fix-login`. It becomes the worktree and the branch, and both must be new.
-2. Preserve the user's requested `--agent` (`claude`, `agy` or `codex`); pass `--agent` explicitly so you do not start `claude` by mistake when another agent was requested. Choose a model and (for `claude` and `agy` only) an effort: `low`, `medium`, `high`, `xhigh`, `max`. For example: Haiku 5.5 `medium` for most work, Sonnet 5.6 `medium` for work that needs judgment, Opus 5.6 `low` for the few hard tasks. Omit `--effort` for `codex`.
+2. Preserve the user's requested `--agent` (`claude`, `agy` or `codex`); pass `--agent` explicitly so you do not start `claude` by mistake when another agent was requested. `--model` and `--effort` are optional — omit them unless the user specified them (Haiku/Sonnet/Opus examples apply to Claude only; `--effort` levels `low`, `medium`, `high`, `xhigh`, `max` apply to `claude` and `agy` only, and `codex` refuses `--effort`).
 3. Write the first task into a file. The new session sees nothing of this conversation, so give the goal, the files to read, the limits, and what "done" means.
-4. Start it (follows the workspace's `worktree_layout`; do not create an agent-private worktree or switch to `--print` mode):
+4. Pick one of the three commands below matching the requested agent (follows the workspace's `worktree_layout`; do not create an agent-private worktree or switch to `--print` mode):
 
 ```sh
 rusterm wt new <name> --agent claude --model <model> --effort <level> --prompt-file <file> --bg
