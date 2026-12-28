@@ -2621,3 +2621,260 @@ fn help_guide_brief_and_skill_cover_tab_open_agent_and_model_scope() {
         "SKILL.md should state to run one of the three examples: {skill}"
     );
 }
+
+/// (#494) Relative `cwd` resolves against target `workspace.folder` (matching
+/// `tab.open`), never the caller's process directory.
+#[test]
+fn tab_open_agent_resolves_relative_cwd_against_target_workspace_not_caller() {
+    let world = World::new();
+    let caller_dir = world.dir.join("caller");
+    let ws_dir = world.dir.join("target-ws");
+    fs::create_dir_all(caller_dir.join("shared")).unwrap();
+    fs::create_dir_all(ws_dir.join("shared")).unwrap();
+    let ws = workspace("ws", &ws_dir, "grouped");
+    world.app.set(|s| {
+        s.workspaces = vec![ws];
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
+
+    // CLI from `caller_dir` asking for relative `shared` in workspace `ws`.
+    let out = program(
+        &world,
+        &[
+            "tab",
+            "open",
+            "--ws",
+            "ws",
+            "--cwd",
+            "shared",
+            "--agent",
+            "codex",
+            "--prompt",
+            "check",
+            "--json",
+        ],
+    )
+    .current_dir(&caller_dir)
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let expected = fs::canonicalize(ws_dir.join("shared")).unwrap();
+    let opened = world.app.opened().expect("tab.open");
+    assert_eq!(opened["cwd"], json!(expected));
+    let actual_cwd = fs::read_to_string(world.dir.join("out/cwd")).unwrap();
+    assert_eq!(Path::new(actual_cwd.trim()), expected);
+    assert_eq!(world.args(), ["--no-daemon", "--", "check"]);
+
+    // MCP from `caller_dir` asking for relative `shared` in workspace `ws`.
+    let mcp_world = World::new();
+    let caller2 = mcp_world.dir.join("caller");
+    let ws2 = mcp_world.dir.join("target-ws");
+    fs::create_dir_all(caller2.join("shared")).unwrap();
+    fs::create_dir_all(ws2.join("shared")).unwrap();
+    let ws_entry = workspace("ws", &ws2, "grouped");
+    mcp_world.app.set(|s| {
+        s.workspaces = vec![ws_entry];
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
+    let mut child = program(&mcp_world, &["mcp"])
+        .current_dir(&caller2)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "rusterm_open_tab",
+            "arguments": {
+                "workspace": "ws",
+                "cwd": "shared",
+                "agent": "codex",
+                "prompt": "mcp-check"
+            }
+        }
+    });
+    writeln!(stdin, "{call}").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["result"]["isError"], false, "{answer:?}");
+    let expected2 = fs::canonicalize(ws2.join("shared")).unwrap();
+    assert_eq!(mcp_world.app.opened().unwrap()["cwd"], json!(expected2));
+    assert_eq!(mcp_world.args(), ["--no-daemon", "--", "mcp-check"]);
+}
+
+/// (#494) Raw or symlink-resolved paths with trailing whitespace are rejected
+/// before opening a tab so `tab.open` cannot trim them into a sibling folder.
+#[test]
+fn tab_open_agent_rejects_trailing_whitespace_dir_and_symlink_target() {
+    let world = World::new();
+    let plain = world.dir.join("dir");
+    let spaced = world.dir.join("dir ");
+    let link = world.dir.join("link-to-spaced");
+    fs::create_dir_all(&plain).unwrap();
+    fs::create_dir_all(&spaced).unwrap();
+    symlink(&spaced, &link).unwrap();
+
+    for path in [&spaced, &link] {
+        let out = program(
+            &world,
+            &[
+                "tab",
+                "open",
+                "--cwd",
+                path.to_str().unwrap(),
+                "--agent",
+                "codex",
+            ],
+        )
+        .output()
+        .unwrap();
+        assert!(!out.status.success(), "{path:?}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr).to_lowercase();
+        assert!(err.contains("whitespace"), "{path:?}: {err}");
+    }
+
+    // Same via MCP for both raw trailing-space path and symlink to it.
+    let mut child = program(&world, &["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (id, path) in [&spaced, &link].into_iter().enumerate() {
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "rusterm_open_tab",
+                "arguments": {"cwd": path, "agent": "codex"}
+            }
+        });
+        writeln!(stdin, "{call}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let answers: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    for answer in &answers {
+        assert_eq!(answer["result"]["isError"], true, "{answer:?}");
+        assert_eq!(
+            answer["result"]["structuredContent"]["outcome"], "not_done",
+            "{answer:?}"
+        );
+    }
+    assert_eq!(world.app.opened(), None);
+}
+
+/// (#494) `~//tmp` must stay under `HOME` (matching `expand_dir_path`), never
+/// drop `HOME` and open `/tmp`.
+#[test]
+fn tab_open_agent_tilde_double_slash_stays_under_home_never_tmp() {
+    let world = World::new();
+    let empty_home = world.dir.join("empty-home");
+    fs::create_dir_all(&empty_home).unwrap();
+
+    let out = program(
+        &world,
+        &["tab", "open", "--cwd", "~//tmp", "--agent", "codex"],
+    )
+    .env("HOME", &empty_home)
+    .output()
+    .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(world.app.opened(), None);
+
+    let mut child = program(&world, &["mcp"])
+        .env("HOME", &empty_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "rusterm_open_tab",
+            "arguments": {"cwd": "~//tmp", "agent": "codex"}
+        }
+    });
+    writeln!(stdin, "{call}").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["result"]["isError"], true, "{answer:?}");
+    assert_eq!(
+        answer["result"]["structuredContent"]["outcome"],
+        "not_done"
+    );
+    assert_eq!(world.app.opened(), None);
+}
+
+/// (#494) Immediate exit on CLI and unknown outcome on MCP `rusterm_open_tab`.
+#[test]
+fn tab_open_agent_reports_immediate_exit_and_mcp_unknown_outcome() {
+    // Immediate exit -> exit 1 naming agent and tab, folder untouched.
+    let exits = World::new();
+    let plain = exits.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    script(&exits.dir.join("bin/codex"), "exit 2");
+    let out = program(
+        &exits,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            plain.to_str().unwrap(),
+            "--agent",
+            "codex",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("codex ended") && err.contains("#7"), "{err}");
+    assert!(plain.is_dir());
+
+    // Lost tab.open via MCP -> isError: true with outcome: unknown.
+    let lost = World::new();
+    let plain = lost.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    lost.app.set(|s| s.lost = true);
+    let mut child = program(&lost, &["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "rusterm_open_tab",
+            "arguments": {"cwd": plain, "agent": "codex"}
+        }
+    });
+    writeln!(stdin, "{call}").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["result"]["isError"], true, "{answer:?}");
+    assert_eq!(
+        answer["result"]["structuredContent"]["outcome"], "unknown",
+        "{answer:?}"
+    );
+}
