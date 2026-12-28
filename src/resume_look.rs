@@ -550,6 +550,7 @@ fn decide(
         tab.former_name.clone_from(&next.name);
     }
     tab.session_name = next.name;
+    tab.claude_name = next.seen;
     Outcome {
         notice_is_over: notice_is_over || taken_up && notice.is_some(),
         wants_sign_in,
@@ -633,6 +634,8 @@ fn copy_conversation(from: Session, to: &mut Session) {
     to.counted_resume = from.counted_resume;
     to.session_name = from.session_name;
     to.former_name = from.former_name;
+    to.named_here = from.named_here;
+    to.claude_name = from.claude_name;
     to.resume_pending = from.resume_pending;
     to.changes = from.changes;
 }
@@ -690,6 +693,9 @@ impl Rusterm {
                 &tab.session_name,
                 tab.resume_pending,
             )
+            // A `/rename` to the name that the pane has shows nothing, and is
+            // still to be remembered.
+            || tab.named_here && next.seen != tab.claude_name
             || tab.counted_resume.as_ref() != claude.and_then(|info| info.resumed.as_ref())
             || self.is_signed_in(&self.profile.id) && links.shows_waiting(tab, claude)
             || (tab.further_waiting_session_ids.iter()).any(|id| links.shows(tab, id, claude))

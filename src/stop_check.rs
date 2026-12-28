@@ -159,7 +159,9 @@ impl Rusterm {
                 },
             };
             session.claude_session_id = own.as_ref().map(|info| info.id.clone());
-            session.session_name = own.and_then(|info| info.name);
+            if !session.named_here {
+                session.session_name = own.and_then(|info| info.name);
+            }
         }
     }
 

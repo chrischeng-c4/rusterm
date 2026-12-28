@@ -280,10 +280,20 @@ fn start(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> V {
         medium("Start Claude", 13., color),
     ]);
     let typed = line.clone();
+    // A pane that Rusterm named keeps its name over another conversation, so
+    // another name that is typed here has to reach the pane too.
+    let renames = edited.and_then(|name| crate::pane_name::checked(name).ok());
+    let tab = session.tab_id.clone();
+    let named = session.is_named();
     let button = typing(
         button,
         off.is_some(),
-        move || typed.clone(),
+        move || {
+            if let (true, Some(_), Some(name)) = (named, &typed, &renames) {
+                state.1.update(|rusterm| rusterm.rename_named(&tab, name));
+            }
+            typed.clone()
+        },
         session,
         app,
         ui,

@@ -4,9 +4,6 @@ use super::{apply_saved, checked};
 use crate::claude_session::ClaudeSessionInfo;
 use crate::{locate, Program, Rusterm, Session, Status, Workspace};
 
-#[path = "../tests/support/home.rs"]
-mod home;
-
 fn claude(id: &str, name: Option<&str>) -> ClaudeSessionInfo {
     ClaudeSessionInfo {
         id: id.to_owned(),
@@ -52,6 +49,20 @@ fn the_latest_change_counts() {
     shown.name_pane(1, "mine again").unwrap();
     seen(&mut shown, "one", Some("renamed"));
     assert_eq!(name(&shown), Some("mine again"));
+}
+
+#[test]
+fn a_rename_to_the_name_of_the_pane_is_remembered() {
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    seen(&mut shown, "one", Some("old"));
+    shown.name_pane(1, "mine").unwrap();
+    let same = claude("one", Some("mine"));
+    assert!(shown.is_outdated(1, None, None, Some(&same)));
+    seen(&mut shown, "one", Some("mine"));
+    assert!(!shown.is_outdated(1, None, None, Some(&same)));
+    shown.name_pane(1, "later").unwrap();
+    seen(&mut shown, "one", Some("mine"));
+    assert_eq!(name(&shown), Some("later"));
 }
 
 #[test]

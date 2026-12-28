@@ -28,6 +28,13 @@ fn the_command_line_takes_names_that_start_with_a_dash() {
     let (_, params) = parsed(&["tab", "open", "--session-name", "-x"]).unwrap();
     assert_eq!(params["session_name"], "-x");
     assert!(parsed(&["tab", "rename", "3"]).is_err());
+    let (_, params) = parsed(&["msg", "send", "--", "-x", "text"]).unwrap();
+    assert_eq!(params["to"], "-x");
+    assert_eq!(params["message"], "text");
+    let (_, params) = parsed(&["msg", "send", "dev", "--", "text"]).unwrap();
+    assert_eq!(params["message"], "-- text");
+    let (_, params) = parsed(&["tab", "status", "--", "-x"]).unwrap();
+    assert_eq!(params["target"], "-x");
 }
 
 #[test]
@@ -73,6 +80,19 @@ fn a_tab_is_named_at_its_start_and_renamed_and_found() {
     let refused = app.begin("tab.open", json!({"session_name": "a\rb"}));
     assert!(app.end(&refused).is_err());
     assert_eq!(app.ask("tab.list")["tabs"].as_array().unwrap().len(), 2);
+
+    // The name of a reused tab changes too, and a closed one comes back with it.
+    let again = app.call(
+        "tab.open",
+        json!({"reuse_existing": true, "session_name": "-build", "focus": false}),
+    );
+    assert_eq!(again["session_name"], "-build");
+    app.call("tab.close", json!({"target": "-build", "force": true}));
+    app.settle();
+    app.ask("tab.reopen");
+    app.settle();
+    let status = app.call("tab.status", json!({"target": "-build"}));
+    assert_eq!(status["session_name"], "-build");
 
     // Two with one name: nothing is typed.
     app.call(

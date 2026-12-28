@@ -245,6 +245,13 @@ pub(crate) struct SavedTab {
     /// The last session name the tab had, also after its Claude Code ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub former_name: Option<String>,
+    /// Rusterm gave `session_name` (#471). An older version ignores this and
+    /// the next field, and leaves them out at its next save.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named_in_rusterm: bool,
+    /// The name that Claude Code last showed in the tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_name: Option<crate::pane_name::ClaudeName>,
     /// Last known tab status (`"running"` / `"waiting"` / `"done"` / `"failed"` / `"idle"`).
     #[serde(default, alias = "status", skip_serializing_if = "Option::is_none")]
     pub last_status: Option<String>,
@@ -575,6 +582,8 @@ mod tests {
                         resume_pending: false,
                         own_waits: false,
                         session_name: None,
+                        named_in_rusterm: false,
+                        claude_name: None,
                         former_name: None,
                         last_status: None,
                         task_summary: None,

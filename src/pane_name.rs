@@ -1,24 +1,150 @@
 //! The name of a pane (#471): `docs/pane-names.md`.
+//!
+//! A pane is what has the `session_id`. Its name is `Session::session_name`.
+//! It comes from Rusterm (`named_here`) or from the Claude Code in it, and the
+//! latest change counts. Nothing here reads a time: what Claude Code last
+//! showed is kept, and another name than that is a change.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::claude_session::ClaudeSessionInfo;
-use crate::{Rusterm, SessionId};
+use crate::tab_id::TabRef;
+use crate::{Rusterm, SessionId, SortOrder};
+
+/// The name that Claude Code last showed in a pane, and for which conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ClaudeName {
+    pub(crate) conversation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+}
+
+/// What a pane has after the conversation `id` was seen in it with the name
+/// `found`: its name, and what was seen. `here` says that Rusterm named it,
+/// `own` that it held this conversation before.
+pub(crate) fn follow(
+    current: Option<&str>,
+    here: bool,
+    own: bool,
+    seen: Option<&ClaudeName>,
+    id: &str,
+    found: Option<&str>,
+) -> (Option<String>, Option<ClaudeName>) {
+    let found = found
+        .map(crate::start_claude::clean)
+        .filter(|name| !name.trim().is_empty());
+    let current = current.map(str::to_owned);
+    let now = || ClaudeName {
+        conversation: id.to_owned(),
+        name: found.clone(),
+    };
+    match seen.filter(|seen| seen.conversation == id) {
+        Some(before) => match &found {
+            // Claude Code does not say its name. That is no change.
+            None => (current.filter(|_| here || own), Some(before.clone())),
+            Some(_) if before.name == found && here => (current, Some(before.clone())),
+            // Another name in the same conversation: a `/rename`.
+            Some(_) => (found.clone(), Some(now())),
+        },
+        // Another conversation changes no name that Rusterm gave.
+        None if here => (current, Some(now())),
+        None => (found.clone().or(current.filter(|_| own)), Some(now())),
+    }
+}
 
 /// `raw` as a pane can be named, or why not.
 pub(crate) fn checked(raw: &str) -> Result<String, String> {
-    Ok(raw.to_owned())
+    let limit = crate::start_claude::NAME_LIMIT;
+    let why = if raw.trim().is_empty() {
+        "it is empty"
+    } else if raw.len() > limit {
+        return Err(format!("the name is longer than {limit} bytes."));
+    } else if crate::start_claude::clean(raw) != raw {
+        "it holds a control character or a direction mark"
+    } else if raw.trim() != raw {
+        "it starts or ends with a space"
+    } else if TabRef::parse(raw).is_some() || raw.parse::<f64>().is_ok() {
+        "it reads as the number or the id of a tab"
+    } else if raw == "@all" {
+        "@all means every tab"
+    } else {
+        return Ok(raw.to_owned());
+    };
+    Err(format!("{raw:?} is not a valid session name: {why}."))
 }
 
 impl Rusterm {
+    /// Gives the pane at this place the name `name`, which was [`checked`].
+    pub(crate) fn name_pane_at(&mut self, ws_idx: usize, tab_idx: usize, name: &str) {
+        let Some(ws) = self.workspaces.get_mut(ws_idx) else {
+            return;
+        };
+        let Some(pane) = ws.sessions.get_mut(tab_idx) else {
+            return;
+        };
+        pane.session_name = Some(name.to_owned());
+        pane.former_name = Some(name.to_owned());
+        pane.named_here = true;
+        if ws.tab_sort != SortOrder::Manual {
+            ws.apply_tab_sort();
+        }
+    }
+
+    /// Names the pane of the tab `tab_id` anew.
+    pub(crate) fn rename_named(&mut self, tab_id: &str, name: &str) {
+        let place = self.workspaces.iter().enumerate().find_map(|(w, ws)| {
+            let t = ws.sessions.iter().position(|pane| pane.tab_id == tab_id)?;
+            Some((w, t))
+        });
+        if let Some((ws_idx, tab_idx)) = place {
+            self.name_pane_at(ws_idx, tab_idx, name);
+        }
+    }
+
     /// Gives the pane `id` the name `name`.
-    pub(crate) fn name_pane(&mut self, _id: SessionId, _name: &str) -> Result<(), String> {
+    #[cfg(test)]
+    pub(crate) fn name_pane(&mut self, id: SessionId, name: &str) -> Result<(), String> {
+        let name = checked(name)?;
+        let (ws_idx, tab_idx) = crate::find_session_location(self, id)
+            .ok_or_else(|| format!("session {id} not found"))?;
+        self.name_pane_at(ws_idx, tab_idx, &name);
         Ok(())
+    }
+
+    /// The workspace of the pane `id`, when another pane has its name: a
+    /// notification has to say which of them it is.
+    pub(crate) fn workspace_of_a_shared_name(&self, id: SessionId) -> Option<&str> {
+        let (ws_idx, tab_idx) = crate::find_session_location(self, id)?;
+        let ws = &self.workspaces[ws_idx];
+        let name = ws.sessions[tab_idx].session_name.as_deref()?;
+        let panes = self.workspaces.iter().flat_map(|w| &w.sessions);
+        let shared = panes.filter(|pane| pane.display_name() == name).count() > 1;
+        shared.then_some(ws.name.as_str())
     }
 }
 
 /// What a saved tab takes of the name of `claude`, which runs in it.
-pub(crate) fn apply_saved(_tab: &mut Value, _claude: &ClaudeSessionInfo) {}
+pub(crate) fn apply_saved(tab: &mut Value, claude: &ClaudeSessionInfo) {
+    let seen = serde_json::from_value::<ClaudeName>(tab["claude_name"].clone()).ok();
+    let (name, seen) = follow(
+        tab["session_name"].as_str(),
+        tab["named_in_rusterm"] == true,
+        false,
+        seen.as_ref(),
+        &claude.id,
+        claude.name.as_deref(),
+    );
+    if let Some(name) = name {
+        tab["session_name"] = name.into();
+    }
+    if tab["named_in_rusterm"] != true {
+        return;
+    }
+    if let Ok(seen) = serde_json::to_value(seen) {
+        tab["claude_name"] = seen;
+    }
+}
 
 #[cfg(test)]
 #[path = "pane_name_tests.rs"]

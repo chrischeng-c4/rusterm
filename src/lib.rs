@@ -499,6 +499,8 @@ fn apply_saved_tab_settings(session: &mut Session, saved: &SavedTab) {
         .former_name
         .clone()
         .or_else(|| session.session_name.clone());
+    session.named_here = saved.named_in_rusterm && session.session_name.is_some();
+    session.claude_name.clone_from(&saved.claude_name);
     session.features = saved.features;
     session.efforts = effort::listed(&saved.claude_efforts, None);
 }
@@ -679,6 +681,8 @@ fn restart_status_clock(session: &mut Session, next: &SessionUpdate, now: Instan
 pub(crate) struct HeldClaude {
     pub(crate) id: Option<String>,
     pub(crate) name: Option<String>,
+    /// What Claude Code was last seen to call itself in the pane.
+    pub(crate) seen: Option<pane_name::ClaudeName>,
     pub(crate) resume_pending: bool,
 }
 
@@ -691,10 +695,18 @@ pub(crate) fn resolved_claude(
 ) -> HeldClaude {
     if let Some(info) = detected {
         let own = session.claude_session_id.as_deref() == Some(info.id.as_str());
-        let kept = session.session_name.as_ref().filter(|_| own);
+        let (name, seen) = pane_name::follow(
+            session.session_name.as_deref(),
+            session.named_here,
+            own,
+            session.claude_name.as_ref(),
+            &info.id,
+            info.name.as_deref(),
+        );
         return HeldClaude {
             id: Some(info.id.clone()),
-            name: info.name.as_ref().or(kept).cloned(),
+            name,
+            seen,
             resume_pending: false,
         };
     }
@@ -705,7 +717,10 @@ pub(crate) fn resolved_claude(
         id: session.claude_session_id.clone().filter(|_| stays),
         // Only a conversation that the tab held can have ended: a look also
         // tells a tab that never had one that no Claude runs there.
-        name: (session.session_name.clone()).filter(|_| stays || !ended && !had_one),
+        // A name that Rusterm gave is the pane's, whatever runs in it.
+        name: (session.session_name.clone())
+            .filter(|_| session.named_here || stays || !ended && !had_one),
+        seen: session.claude_name.clone(),
         resume_pending,
     }
 }
@@ -854,6 +869,9 @@ pub struct Session {
     pub session_name: Option<String>,
     /// The last session name the tab had, for Start Claude.
     former_name: Option<String>,
+    /// Rusterm named the pane, so the name stays with it (`pane_name.rs`).
+    named_here: bool,
+    claude_name: Option<pane_name::ClaudeName>,
     /// The last known effort of each conversation that the tab holds (#384).
     efforts: effort::Efforts,
     /// Only temporary interactive PTYs have a parent. Never persist them.
@@ -914,6 +932,8 @@ impl Session {
             changes: Default::default(),
             session_name: None,
             former_name: None,
+            named_here: false,
+            claude_name: None,
             efforts: Default::default(),
             tty_parent: None,
             resume_pending: false,
@@ -930,6 +950,11 @@ impl Session {
     /// The id of the tab that stays the same across restarts.
     pub fn tab_id(&self) -> &str {
         &self.tab_id
+    }
+
+    /// Whether Rusterm named the pane (`pane_name.rs`).
+    pub(crate) fn is_named(&self) -> bool {
+        self.named_here
     }
 
     /// The tab title: the last part of the folder path.
@@ -2245,6 +2270,8 @@ impl Rusterm {
                 attached.efforts = std::mem::take(&mut tab.efforts);
                 attached.session_name = tab.session_name.take();
                 attached.former_name = tab.former_name.take();
+                attached.named_here = tab.named_here;
+                attached.claude_name = tab.claude_name.take();
                 *tab = attached;
             }
         }
@@ -2486,6 +2513,9 @@ impl Rusterm {
                 .former_name
                 .clone()
                 .filter(|former| session.session_name.as_ref() != Some(former)),
+            named_in_rusterm: session.named_here,
+            // It only tells a `/rename` from the name that Rusterm gave.
+            claude_name: session.claude_name.clone().filter(|_| session.named_here),
             last_status: session
                 .parked_status
                 .or(Some(session.status).filter(|status| *status != Status::Idle))
@@ -2581,6 +2611,8 @@ impl Rusterm {
                     own_waits: false,
                     session_name: None,
                     former_name: None,
+                    named_in_rusterm: false,
+                    claude_name: None,
                     last_status: None,
                     task_summary: None,
                     claude_efforts: Default::default(),
@@ -3950,6 +3982,7 @@ fn window(
                         let background = active != rusterm.profile_index;
                         let name = rusterm.profile.name.clone();
                         let is_active = !background && rusterm.shown_live() == Some(id);
+                        let which = rusterm.workspace_of_a_shared_name(id).map(str::to_owned);
                         if let Some(session) = rusterm.live_session(id) {
                             let mut tracker = notify_tracker.borrow_mut();
                             if notify::os_notifications_enabled() {
@@ -3958,6 +3991,9 @@ fn window(
                             pending =
                                 tracker.check(id, is_active, session, std::time::Instant::now());
                             if let Some(n) = &mut pending {
+                                if let Some(which) = which {
+                                    n.body = format!("{which} · {}", n.body);
+                                }
                                 if background {
                                     n.title = format!("{APP} · {name}");
                                     n.body = format!("Session · {}", session.status.label());
@@ -5242,6 +5278,8 @@ pub(crate) fn restore_closed_tab(
             .map(str::to_owned);
         if let (Some(sessions), Some(mut s)) = (ui, started) {
             s.session_name = saved_name;
+            s.named_here = entry.session.named_here;
+            s.claude_name.clone_from(&entry.session.claude_name);
             s.features = entry.session.features;
             s.claude_session_id = kept.claude_session_id;
             s.waiting_claude_session_id = kept.waiting_claude_session_id;
@@ -6641,6 +6679,7 @@ fn answer_control(
         "tab.list" => rpc_tab_list(shared.0, sessions, params),
         "tab.focus" => rpc_tab_focus(shared, sessions, params),
         "tab.pin" => rpc_tab_pin(shared, sessions, params),
+        "tab.rename" => rpc_tab_rename(shared, sessions, params),
         "tab.move" => rpc_tab_move(shared, sessions, params),
         "tab.sort" => rpc_tab_sort(shared, sessions, params),
         "tab.closed" => rpc_tab_closed(shared.0, sessions),
@@ -6727,6 +6766,7 @@ fn resolve_tab_refs(
                     | "tab.focus"
                     | "tab.close"
                     | "tab.pin"
+                    | "tab.rename"
                     | "tab.move"
                     | "tab.auto_nudge"
             ) =>
@@ -7537,6 +7577,22 @@ fn rpc_tab_pin(
     tab_json(state, sessions, &tab_id)
 }
 
+/// Names a pane. Nothing is typed into what runs in it.
+fn rpc_tab_rename(
+    (state, set_state): Shared,
+    sessions: &Rc<Sessions>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let name = params
+        .get("session_name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing required parameter 'session_name'")?;
+    let name = pane_name::checked(name)?;
+    let (ws_idx, tab_idx, tab_id) = located_tab(state, sessions, params)?;
+    set_state.update(|rusterm| rusterm.name_pane_at(ws_idx, tab_idx, &name));
+    tab_json(state, sessions, &tab_id)
+}
+
 fn rpc_tab_close(
     (state, set_state): Shared,
     sessions: &Rc<Sessions>,
@@ -7796,13 +7852,12 @@ fn locate(
     };
     let mut matches: Vec<(usize, usize, Option<SessionId>, String)> = Vec::new();
     for (ws_idx, ws) in rusterm.workspaces.iter().enumerate() {
-        if let Some(filter) = ws_filter {
-            if ws.name != filter {
-                continue;
-            }
-        }
+        let in_scope = ws_filter.is_none_or(|filter| ws.name == filter);
         for (tab_idx, tab) in ws.sessions.iter().enumerate() {
-            if tab.name() == tab_name || tab.display_name() == tab_name {
+            // A whole name finds its pane in any workspace.
+            if tab.session_name.as_deref() == Some(target)
+                || in_scope && (tab.name() == tab_name || tab.display_name() == tab_name)
+            {
                 let name = format!("{}:{}", ws.name, tab.display_name());
                 let named = match tab.live {
                     Some(id) => format!("{name} (#{id})"),
@@ -8558,6 +8613,8 @@ mod tests {
                             own_waits: false,
                             session_name: None,
                             former_name: None,
+                            named_in_rusterm: false,
+                            claude_name: None,
                             last_status: None,
                             task_summary: None,
                             claude_efforts: Default::default(),
@@ -8576,6 +8633,8 @@ mod tests {
                             own_waits: false,
                             session_name: None,
                             former_name: None,
+                            named_in_rusterm: false,
+                            claude_name: None,
                             last_status: None,
                             task_summary: None,
                             claude_efforts: Default::default(),
@@ -9379,6 +9438,8 @@ mod tests {
                             own_waits: false,
                             session_name: None,
                             former_name: None,
+                            named_in_rusterm: false,
+                            claude_name: None,
                             last_status: None,
                             task_summary: None,
                             claude_efforts: Default::default(),
@@ -9397,6 +9458,8 @@ mod tests {
                             own_waits: false,
                             session_name: None,
                             former_name: None,
+                            named_in_rusterm: false,
+                            claude_name: None,
                             last_status: None,
                             task_summary: None,
                             claude_efforts: Default::default(),
@@ -9415,6 +9478,8 @@ mod tests {
                             own_waits: false,
                             session_name: None,
                             former_name: None,
+                            named_in_rusterm: false,
+                            claude_name: None,
                             last_status: None,
                             task_summary: None,
                             claude_efforts: Default::default(),
@@ -9468,6 +9533,8 @@ mod tests {
                             own_waits: false,
                             session_name: Some("  qa:console  ".to_owned()),
                             former_name: None,
+                            named_in_rusterm: false,
+                            claude_name: None,
                             last_status: Some("waiting".to_owned()),
                             task_summary: Some("Approve migration".to_owned()),
                             claude_efforts: Default::default(),
@@ -9486,6 +9553,8 @@ mod tests {
                             own_waits: false,
                             session_name: Some("   ".to_owned()),
                             former_name: None,
+                            named_in_rusterm: false,
+                            claude_name: None,
                             last_status: Some("done".to_owned()),
                             task_summary: None,
                             claude_efforts: Default::default(),

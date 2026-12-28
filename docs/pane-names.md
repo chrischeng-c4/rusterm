@@ -12,6 +12,7 @@ A **pane** is one terminal in a tab (the word of iTerm2 and tmux). Today a tab h
 | `rusterm tab open --session-name <name>` | the new tab, also with `--reuse` |
 | `rusterm tab rename <tab> <name>` (MCP `rusterm_rename_tab`) | a tab that is open |
 | `/rename` in Claude Code | the pane it runs in |
+| Another name typed in the Start Claude field of the Inspector | a pane that Rusterm named, when Start is pressed |
 
 Claude Code still gets the name at its start (`claude --name=<name>`, in `wt new`). Nothing is ever typed into an agent to change a name. So a name set with `tab rename` does **not** change the name that Claude Code keeps for its conversation, and `claude` outside of Rusterm still shows the old one. When the two differ, Rusterm shows the latest.
 
@@ -38,7 +39,7 @@ At most 128 bytes, no control characters, no line or direction marks, no space a
 
 `tab send`, `msg send` and the other commands that take a `<tab>` accept the whole name, also one with a `:` in it, and still accept `<workspace>:<folder>`. When two panes answer, the command stops, lists both with their `session_id` and types nothing. It never picks one.
 
-A name that reads as a flag goes after `--`: `rusterm msg send -- -x "text"`.
+A name that reads as a flag goes after `--` in `msg send`, `tab send` and `tab status`: `rusterm msg send -- -x "text"`.
 
 ## Where the name is shown
 

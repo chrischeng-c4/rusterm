@@ -744,6 +744,7 @@ fn parse_tab(args: &[String], default_ws: Option<&str>) -> Result<Command, Strin
         "focus" => parse_tab_id_only(rest, "tab.focus", "focus"),
         "pin" => parse_tab_pin(rest, false),
         "unpin" => parse_tab_pin(rest, true),
+        "rename" => parse_tab_rename(rest),
         "move" => parse_tab_move(rest),
         "sort" => parse_tab_sort(rest, default_ws),
         "close" => parse_tab_close(rest),
@@ -1446,6 +1447,7 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
     let mut branch: Option<String> = None;
     let mut base: Option<String> = None;
     let mut cmd: Option<String> = None;
+    let mut name: Option<String> = None;
     let mut reuse = false;
     let mut bg = false;
     let mut json_out = false;
@@ -1532,9 +1534,14 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
                 cmd = Some(arg["--cmd=".len()..].to_owned());
                 i += 1;
             }
+            "--session-name" => name = Some(take_value(args, &mut i, arg)?),
+            _ if arg.starts_with("--session-name=") => {
+                name = Some(arg["--session-name=".len()..].to_owned());
+                i += 1;
+            }
             other => {
                 return Err(format!(
-                    "unexpected argument '{other}' for '{CLI} tab open'. Usage: {CLI} tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>] [--reuse] [--bg] [--json]"
+                    "unexpected argument '{other}' for '{CLI} tab open'. Usage: {CLI} tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>] [--session-name <name>] [--reuse] [--bg] [--json]"
                 ));
             }
         }
@@ -1566,6 +1573,9 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
     if let Some(cmd) = cmd {
         params.insert("cmd".to_owned(), Value::String(cmd));
     }
+    if let Some(name) = name {
+        params.insert("session_name".to_owned(), Value::String(name));
+    }
     if bg {
         params.insert("focus".to_owned(), Value::Bool(false));
     }
@@ -1580,15 +1590,57 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
     }))
 }
 
+/// `tab rename <tab> <name>`. The word after the tab is the name, whatever it
+/// looks like.
+fn parse_tab_rename(args: &[String]) -> Result<Command, String> {
+    let usage = || {
+        concat!(
+            "Usage: ",
+            crate::names::cli!(),
+            " tab rename <tab> <name> [--json]"
+        )
+        .to_owned()
+    };
+    let mut tab = None;
+    let mut name = None;
+    let mut json_out = false;
+    let mut end_of_flags = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" if name.is_some() || !end_of_flags => json_out = true,
+            "--help" | "-h" if tab.is_none() && !end_of_flags => {
+                return Ok(Command::Help(HelpTopic::Tab))
+            }
+            "--" if tab.is_none() && !end_of_flags => end_of_flags = true,
+            other if tab.is_none() => tab = Some(parse_session_id(other, "rename")?),
+            other if name.is_none() => name = Some(other.to_owned()),
+            _ => return Err(usage()),
+        }
+    }
+    let (Some((key, id)), Some(name)) = (tab, name) else {
+        return Err(usage());
+    };
+    let mut params = Map::new();
+    params.insert(key.to_owned(), id);
+    params.insert("session_name".to_owned(), Value::String(name));
+    Ok(Command::Rpc(RpcCall {
+        method: "tab.rename",
+        params: Value::Object(params),
+        json: json_out,
+    }))
+}
+
 fn parse_tab_id_only(args: &[String], method: &'static str, verb: &str) -> Result<Command, String> {
     let mut session_id: Option<(&str, Value)> = None;
     let mut json_out = false;
 
+    let mut end_of_flags = false;
     for arg in args {
         match arg.as_str() {
-            "--help" | "-h" => return Ok(Command::Help(HelpTopic::Tab)),
-            "--json" => json_out = true,
-            other if other.starts_with('-') => {
+            "--help" | "-h" if !end_of_flags => return Ok(Command::Help(HelpTopic::Tab)),
+            "--json" if !end_of_flags => json_out = true,
+            "--" if !end_of_flags => end_of_flags = true,
+            other if other.starts_with('-') && !end_of_flags => {
                 return Err(format!(
                     "unknown flag '{other}' for '{CLI} tab {verb}'. Usage: {CLI} tab {verb} <id> [--json]"
                 ));
@@ -2274,10 +2326,13 @@ fn parse_msg(args: &[String], default_ws: Option<&str>) -> Result<Command, Strin
             let mut pos = Vec::new();
             let mut json_out = false;
             let mut when_idle = false;
+            let mut end_of_flags = false;
             for arg in rest {
                 match arg.as_str() {
                     "--json" => json_out = true,
                     "--when-idle" => when_idle = true,
+                    // Before a name that reads as a flag.
+                    "--" if pos.is_empty() && !end_of_flags => end_of_flags = true,
                     _ => pos.push(arg.clone()),
                 }
             }
@@ -2424,6 +2479,7 @@ fn format_human_result<W: Write>(method: &str, result: &Value, out: &mut W) {
         "tab.open" => format_tab_open(result, out),
         "tab.focus" => format_tab_action("Focused", result, out),
         "tab.pin" => format_tab_pin(result, out),
+        "tab.rename" => format_tab_status(result, out),
         "tab.move" => format_tab_move(result, out),
         "tab.sort" => format_tab_sort(result, out),
         "tab.close" => format_tab_action("Closed", result, out),
@@ -3042,10 +3098,11 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " tab list [--ws <ws>] [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--worktree <name>]\n"),
             "                  [--branch <br>] [--base <ref>] [--cmd <cmd>]\n",
-            "                  [--reuse] [--bg] [--json]\n",
+            "                  [--session-name <name>] [--reuse] [--bg] [--json]\n",
             concat!("  ", crate::names::cli!(), " tab focus <id> [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab pin <id> [--unpin | --toggle] [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab unpin <id> [--json]\n"),
+            concat!("  ", crate::names::cli!(), " tab rename <tab> <name> [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab move <id> (--left | --right | --to <index>) [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab sort [--ws <ws>] <manual|status|name|recent> [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab close <id> [--force] [--json]\n"),
@@ -3107,10 +3164,11 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " tab list [--ws <ws>] [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--worktree <name>]\n"),
             "                  [--branch <br>] [--base <ref>] [--cmd <cmd>]\n",
-            "                  [--reuse] [--bg] [--json]\n",
+            "                  [--session-name <name>] [--reuse] [--bg] [--json]\n",
             concat!("  ", crate::names::cli!(), " tab focus <id> [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab pin <id> [--unpin | --toggle] [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab unpin <id> [--json]\n"),
+            concat!("  ", crate::names::cli!(), " tab rename <tab> <name> [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab move <id> (--left | --right | --to <index>) [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab sort [--ws <ws>] <manual|status|name|recent> [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab close <id> [--force] [--json]\n"),

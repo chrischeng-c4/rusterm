@@ -356,7 +356,7 @@ impl NotificationTracker {
         if failed_exit && !status_changed {
             let title = format!(
                 "{} ({}) · Exited",
-                sanitize(session.name()),
+                sanitize(session.display_name()),
                 session.program.label()
             );
             let body = match current_exit {
@@ -376,7 +376,7 @@ impl NotificationTracker {
         };
         let title = format!(
             "{} ({}) · {reason}",
-            sanitize(session.name()),
+            sanitize(session.display_name()),
             session.program.label()
         );
         let body = session
