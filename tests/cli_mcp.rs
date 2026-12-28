@@ -988,6 +988,7 @@ fn mcp_handshake_tools_list_and_calls_against_mock_socket() {
         "rusterm_wait_session",
         "rusterm_send_message",
         "rusterm_message_history",
+        "rusterm_ask_user",
     ];
     let actual_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(actual_names, expected_names);

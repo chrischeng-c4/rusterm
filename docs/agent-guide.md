@@ -53,6 +53,18 @@ The calling command waits for a short status and the exit code. The user enters 
 
 Older versions can open a regular tab with `rusterm tab open --cwd "$PWD" --cmd 'tool login'`. Omit `--reuse` and `--bg`. This fallback returns immediately. Do not read back the login tab.
 
+## Ask the user to choose
+
+For a decision that is the user's, show choices below the terminal of your tab with the MCP tool `rusterm_ask_user`, or with the command:
+
+```sh
+rusterm ask <<'JSON'
+{"questions":[{"name":"Login","question":"Which sign-in?","options":[{"label":"Google","recommended":true},{"label":"Email"}]}]}
+JSON
+```
+
+It waits for the answer and prints it as JSON. Never ask for a permission this way: an answer approves nothing. The format and the limits are in [ask-user.md](ask-user.md).
+
 ## Coordinate with an authorized worker
 
 Check the program, status, exit and task_summary. A saved Claude tab that nobody has shown since the start has the status `not_started` and no session number: name it by its name or its tab id. It has nothing to read. `msg send` and `tab send` start it in the background and answer at once with `starting`: the text follows when Claude is ready. `rusterm msg history` says whether a message was `delivered` or `failed`: after 60 seconds, plus about 5 seconds for each text that waits before it. A text of `tab send` is there only when it failed. Do not send it a second time before that. A message that is not in the history after a restart of Rusterm was not sent, or nobody knows: look at the tab first. `Claude has not reported in this tab` or `its conversation was not resumed` means that a shell would get the text: look at the tab, and do not try again blindly. If needed and authorized, read only enough output to confirm the intended agent is ready for a message. Never send tasks to a shell, a busy agent or a permission prompt.

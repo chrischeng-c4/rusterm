@@ -273,7 +273,7 @@ impl Rusterm {
         workspaces.flat_map(|w| &w.sessions).any(|tab| {
             tab.live.is_some()
                 && tab.exit.is_none()
-                && tab.status == Status::Running
+                && tab.shown_status() == Status::Running
                 && !tab.restored_status_pending
                 // Its status says only that it is there: it can wait for a
                 // password, or for the browser of a sign-in.
