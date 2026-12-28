@@ -3,8 +3,12 @@
 mod support;
 
 use rusterm::cli::{parse_command, Command};
+use rusterm::Launch;
 use serde_json::{json, Value};
-use support::slow_app::{empty_home, App};
+use support::slow_app::{empty_home, wait, App};
+use surface_app::{EditKey, Event};
+use surface_platform::Clipboard;
+use weave_desktop::testing::Harness;
 
 fn parsed(items: &[&str]) -> Result<(&'static str, Value), String> {
     let mut argv = vec!["rusterm".to_owned()];
@@ -119,4 +123,90 @@ fn a_tab_is_named_at_its_start_and_renamed_and_found() {
         let read = app.call("tab.read", json!({"session_id": tab["session_id"]}));
         assert!(!read.to_string().contains("typed-by-name"), "{read}");
     }
+}
+
+#[test]
+fn every_tab_command_takes_a_name_with_a_dash_after_two_dashes() {
+    let commands: [&[&str]; 11] = [
+        &["focus"],
+        &["status"],
+        &["pin"],
+        &["unpin"],
+        &["close"],
+        &["read"],
+        &["move", "--left"],
+        &["auto-nudge"],
+        &["wait"],
+        &["send"],
+        &["rename"],
+    ];
+    for command in commands {
+        let after: &[&str] = match command[0] {
+            "auto-nudge" => &["on"],
+            "send" => &["text"],
+            "rename" => &["new"],
+            _ => &[],
+        };
+        let mut argv = vec!["tab"];
+        argv.extend(command);
+        argv.extend(["--", "-x"]);
+        argv.extend(after);
+        let (_, params) = parsed(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        assert_eq!(params["target"], "-x", "{argv:?}");
+    }
+    let (_, params) = parsed(&["tab", "rename", "3", "--", "-x"]).unwrap();
+    assert_eq!(params["session_name"], "-x");
+    assert_eq!(params["session_id"], 3);
+}
+
+/// A shell at its prompt, as rush marks it.
+const AT_PROMPT: &str = "stty raw -echo; \
+    printf 'ready\\r\\n$ \\033]133;B\\007\\033[?2004h'; exec cat >/dev/null";
+
+#[test]
+fn start_claude_refuses_a_bad_name_and_names_a_renamed_pane() {
+    const BUTTON: &str = "inspector-start-claude";
+    empty_home();
+    let launch = || {
+        Ok(Launch {
+            options: support::sh(AT_PROMPT),
+            fallback: false,
+        })
+    };
+    let mut app = App::launching("name-start", Clipboard::memory(), None, launch, |_| {});
+    app.call(
+        "tab.rename",
+        json!({"session_id": 0, "session_name": "mine"}),
+    );
+    app.harness.resize(1400., 800.);
+    app.harness
+        .runtime_mut()
+        .activate("inspector-toggle-btn")
+        .unwrap();
+    let said = |h: &Harness| {
+        let dom = h.runtime().dom();
+        let node = dom.by_id(BUTTON)?;
+        Some(dom.get(node).ok()?.name().to_owned())
+    };
+    wait(&mut app.harness, "the button", |h| {
+        said(h).as_deref() == Some("Start Claude")
+    });
+    for (typed, allowed) in [("12", false), ("other", true)] {
+        let runtime = app.harness.runtime_mut();
+        runtime.activate("inspector-session-name").unwrap();
+        let select = Event::Edit {
+            key: EditKey::SelectAll,
+            extend: false,
+            by_word: false,
+        };
+        runtime.dispatch(select).unwrap();
+        runtime.dispatch(Event::Text(typed.to_owned())).unwrap();
+        app.harness.draw();
+        let button = said(&app.harness).unwrap();
+        assert_eq!(button == "Start Claude", allowed, "{typed}: {button}");
+    }
+    app.harness.runtime_mut().activate(BUTTON).unwrap();
+    app.harness.draw();
+    app.settle();
+    assert_eq!(app.ask("tab.list")["tabs"][0]["session_name"], "other");
 }

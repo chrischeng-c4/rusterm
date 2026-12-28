@@ -179,3 +179,58 @@ fn a_whole_name_finds_its_pane_in_any_workspace() {
         assert_eq!(found, Ok((1, 0, Some(2))), "{target}");
     }
 }
+
+/// As the session file of Claude Code says it, when nobody gave a name.
+fn made_up(shown: &mut Rusterm, id: &str, name: &str) {
+    let info = json!({"id": id, "name": name, "derived": true});
+    let info: ClaudeSessionInfo = serde_json::from_value(info).unwrap();
+    shown.session_changed(1, None, None, Some(&info), false);
+}
+
+#[test]
+fn a_derived_name_only_fills_an_empty_name() {
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    made_up(&mut shown, "one", "main-1a");
+    assert_eq!(name(&shown), Some("main-1a"));
+    shown.name_pane(1, "mine").unwrap();
+    shown.session_changed(1, None, None, None, false);
+    made_up(&mut shown, "one", "main-9f");
+    assert_eq!(name(&shown), Some("mine"));
+    made_up(&mut shown, "two", "main-33");
+    assert_eq!(name(&shown), Some("mine"));
+    // A `/rename` still counts, and stays over the next made up name.
+    seen(&mut shown, "two", Some("renamed"));
+    assert_eq!(name(&shown), Some("renamed"));
+    made_up(&mut shown, "three", "main-44");
+    assert_eq!(name(&shown), Some("renamed"));
+
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    seen(&mut shown, "one", Some("by-rename"));
+    made_up(&mut shown, "one", "main-1a");
+    made_up(&mut shown, "two", "main-2b");
+    assert_eq!(name(&shown), Some("by-rename"));
+}
+
+#[test]
+fn a_saved_tab_keeps_its_name_over_a_derived_one() {
+    let info = json!({"id": "one", "name": "main-9f", "derived": true});
+    let info: ClaudeSessionInfo = serde_json::from_value(info).unwrap();
+    let mut tab = json!({"session_name": "mine", "named_here": true,
+        "claude_name": {"conversation": "one", "name": "main-1a"}});
+    apply_saved(&mut tab, &info);
+    assert_eq!(tab["session_name"], "mine");
+    let mut tab = json!({});
+    apply_saved(&mut tab, &info);
+    assert_eq!(tab["session_name"], "main-9f");
+}
+
+#[test]
+fn a_name_that_looks_like_another_is_refused() {
+    for hidden in ['\u{200b}', '\u{200c}', '\u{2060}', '\u{feff}', '\u{ad}'] {
+        assert!(checked(&format!("de{hidden}v")).is_err(), "{hidden:?}");
+    }
+    assert!(checked("de\u{200d}v").is_err());
+    assert!(checked("dev\u{200d}").is_err());
+    // It holds the signs of one picture together.
+    assert!(checked("\u{1f468}\u{200d}\u{1f469}").is_ok());
+}

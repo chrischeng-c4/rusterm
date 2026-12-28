@@ -1713,6 +1713,25 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_claude_made_up_is_marked_as_derived() {
+        let dir = scratch("name-source");
+        for (source, derived) in [
+            (r#","nameSource":"derived""#, true),
+            (r#","nameSource":"user""#, false),
+            (r#","nameSource":"later""#, false),
+            (r#","nameSource":7"#, false),
+            ("", false),
+        ] {
+            let file = format!(r#"{{"sessionId":"one","name":"main-1a"{source}}}"#);
+            fs::write(dir.join("101.json"), file).unwrap();
+            let read = read_session_in(&dir, &[101]).expect(source);
+            let said = serde_json::to_value(read).unwrap();
+            assert_eq!(said["derived"] == true, derived, "{source}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn read_session_in_parses_name_trims_whitespace_and_ignores_empty() {
         let dir = scratch("name");
         fs::write(
