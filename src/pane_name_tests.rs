@@ -390,3 +390,13 @@ fn the_name_field_is_for_tabs_that_are_not_private_and_counts_as_a_dialog() {
     app.selected = 0;
     assert!(!app.has_dialog_open());
 }
+
+#[test]
+fn tab_settings_of_a_tab_that_is_gone_does_not_count_as_open() {
+    let tab = crate::Session::new("~/a", None, crate::Program::Shell, crate::Status::Idle);
+    let mut app = crate::Rusterm::new(vec![crate::Workspace::new("home", vec![tab])]);
+    app.tab_settings_open = true;
+    app.tab_settings_for = Some("gone".to_owned());
+    app.end_lost_name_edit();
+    assert!(!app.has_dialog_open());
+}
