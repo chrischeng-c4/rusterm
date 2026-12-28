@@ -8208,7 +8208,12 @@ fn sender_tab_name(
     } else {
         session.session_name.clone()
     };
-    raw.as_deref().and_then(pane_name::clean_sender_label)
+    raw.as_deref()
+        .map(crate::start_claude::clean)
+        .and_then(|cleaned| {
+            let trimmed = cleaned.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
 }
 
 fn rpc_msg_send(
