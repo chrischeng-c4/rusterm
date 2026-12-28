@@ -551,6 +551,8 @@ pub(crate) struct Live {
     claude_session: Arc<Mutex<Option<ClaudeSessionInfo>>>,
     /// What the scan has seen of an `agy` in this tab (#412).
     agy: crate::agy_scan::Slot,
+    /// What of it the tab took last.
+    agy_taken: RefCell<crate::agy_scan::Taken>,
     transport: Arc<dyn SessionTransport>,
     shown: RefCell<Shown>,
     drag: PointDragSession,
@@ -764,6 +766,7 @@ impl Live {
             branch,
             claude_session: Arc::new(Mutex::new(None)),
             agy: Default::default(),
+            agy_taken: Default::default(),
             transport,
             shown,
             drag: PointDragSession::new(),
@@ -957,6 +960,14 @@ impl Live {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .agy_there()
+    }
+
+    /// What the scan says of the `agy` of this tab, when that or the program
+    /// that reports has changed since this was last asked (#412).
+    pub(crate) fn agy_news(&self, app: Option<&str>) -> Option<crate::agy_scan::Look> {
+        let look = self.agy_look();
+        let mut taken = self.agy_taken.borrow_mut();
+        crate::agy_scan::is_news(&mut taken, &look, app).then_some(look)
     }
 
     pub(crate) fn agy_slot(&self) -> crate::agy_scan::Slot {

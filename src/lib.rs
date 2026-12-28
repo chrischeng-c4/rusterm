@@ -2952,6 +2952,10 @@ impl Rusterm {
         report: Option<&ProgramStatus>,
         look: &agy_scan::Look,
     ) {
+        // A stop that was confirmed ends `agy`: that forgets nothing.
+        if self.quit_confirmed {
+            return;
+        }
         let Some((workspace, tab)) = find_session_location(self, id) else {
             return;
         };
@@ -4108,6 +4112,7 @@ fn window(
                     notify_sink.send(&notification);
                 }
             }
+            take_agy((state, set_state), &live, id);
             if state.with(|rusterm| rusterm.is_starting(id)) {
                 while_starting((state, set_state), &woken_sessions, |_| {});
             }
@@ -4474,6 +4479,17 @@ pub(crate) fn end_window((_, set_state): Shared, sessions: &Sessions) {
     set_state.update(Rusterm::log_lost_texts);
     sessions.drop_all_kept(typed_ahead::WINDOW_ENDED);
     sessions.close_window();
+}
+
+/// The `agy` of the tab, when the scan says something else of it (#412).
+fn take_agy((_, set_state): Shared, live: &live::Live, id: SessionId) {
+    let (exit, report) = live.program_status();
+    let app = report.as_ref().and_then(|report| report.app.as_deref());
+    if let Some(look) = live.agy_news(app) {
+        set_state.update(|rusterm| {
+            rusterm.in_owner(id, |h| h.agy_seen(id, exit, report.as_ref(), &look));
+        });
+    }
 }
 
 /// Takes what no wake has brought yet, before the state is saved for good.
@@ -5523,6 +5539,11 @@ pub(crate) fn restore_closed_tab(
         if let Some(sessions) = ui {
             sessions.show(state.with(Rusterm::shown_live));
         }
+    }
+    // A closed tab hears no wake: what the scan read meanwhile is taken here.
+    let back = ui.as_ref().zip(session_id.filter(|_| revived_live));
+    if let Some((live, id)) = back.and_then(|(sessions, id)| Some((sessions.live(id)?, id))) {
+        take_agy((state, set_state), &live, id);
     }
 
     ReopenedTab {

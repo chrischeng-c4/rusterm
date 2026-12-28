@@ -1332,10 +1332,18 @@ fn failed(
 /// Stands in the terminal area until the first screen of a tab that starts.
 fn starting(session: &Session, state: Shared, ui: &Ui) -> V {
     let mut lines = vec![text("Starting this tab…", 14., ON_SURFACE)];
-    if session.claude_session_id.is_some() {
-        let what = "Its saved Claude conversation is resumed.";
-        lines.push(text(what, 12., ON_SURFACE_VARIANT));
-    }
+    // With one of each, which is resumed is known only once the files of both
+    // were looked at.
+    let waits_for_agy = session.waiting_agy().is_some();
+    let checked = session.starting.is_some_and(|start| start.checked);
+    let agy = session.asked_agy() || waits_for_agy && !session.has_claude_conversation();
+    let claude = session.claude_session_id.is_some() && (!waits_for_agy || checked);
+    let what = match () {
+        () if agy => Some("Its saved agy conversation is resumed."),
+        () if claude => Some("Its saved Claude conversation is resumed."),
+        () => None,
+    };
+    lines.extend(what.map(|what| text(what, 12., ON_SURFACE_VARIANT)));
     let middle = Style::column().gap(4.).align(Align::Center);
     let pane = pane_style().align(Align::Center).justify(Align::Center);
     let mut children = vec![group("", middle, lines)];

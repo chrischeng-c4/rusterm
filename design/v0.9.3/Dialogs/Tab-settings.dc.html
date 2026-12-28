@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tab settings dialog</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Plus+Jakarta+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+*,::before,::after{box-sizing:border-box;border:0 solid #e5e7eb}
+h1,h2,h3,h4,h5,h6,p,figure,blockquote,dl,dd,pre{margin:0;font-size:inherit;font-weight:inherit}
+button,input,select,textarea{font:inherit;color:inherit;margin:0;letter-spacing:inherit}
+button{background:transparent;padding:0;cursor:pointer;text-align:inherit}
+ul,ol{list-style:none;margin:0;padding:0}a{color:inherit;text-decoration:inherit}
+img,svg,video{display:block;max-width:100%}kbd,code,pre{font-family:ui-monospace,monospace;font-size:1em}
+
+:root{--surface-lowest:#0a0f12;--surface-low:#0e1417;--surface-container:#151c20;--surface-high:#1e262b;--dialog-surface:#24262b;--on-surface:#e2e8ec;--on-surface-variant:#94a3b8;--secondary-container:#233b4d;--on-secondary-container:#8ed0ff;--amber:#ffb95f;--green:#4ee6aa;--red:#ffb4ab}
+.hover\:bg-surface-container-high:hover{background-color:var(--surface-high)!important}
+.selection\:bg-primary\/25 *::selection{background-color:rgb(56 189 248 / 0.25)!important}
+.selection\:bg-primary\/25::selection{background-color:rgb(56 189 248 / 0.25)!important}
+.hover\:opacity-90:hover{opacity:0.9!important}
+.focus-visible\:outline:focus-visible{outline-style:solid!important}
+</style>
+</helmet>
+<div style="line-height:1.5;display:flex;flex-direction:column;overflow:hidden;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;font-family:'Plus Jakarta Sans', sans-serif;background-color:var(--surface-low);color:var(--on-surface);width:1280px;height:1024px;position:relative;box-sizing:border-box">
+
+<header style="top:0px;display:flex;height:3rem;width:100%;flex-shrink:0;align-items:center;justify-content:space-between;padding-left:1rem;padding-right:1rem;background-color:var(--surface-low)">
+<div style="display:flex;align-items:center;gap:0.75rem">
+<div style="display:flex;height:1.5rem;width:1.5rem;align-items:center;justify-content:center;border-radius:0.375rem;background-color:var(--secondary-container);color:var(--on-secondary-container)">
+<span style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;user-select:none;font-size: 16px" class="material-symbols-outlined">terminal</span>
+</div>
+<span style="font-size:0.875rem;line-height:1.25rem;font-weight:500;letter-spacing:-0.025em;color:var(--on-surface)">Rusterm</span>
+</div>
+<div style="display:flex;align-items:center;gap:0.25rem">
+<button type="button" class="hover:bg-surface-container-high focus-visible:outline" style="display:flex;height:2rem;align-items:center;gap:0.375rem;border-radius:9999px;padding-left:0.625rem;padding-right:0.625rem;font-size:0.75rem;line-height:1rem;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1));transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms">
+<span style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;user-select:none;font-size: 18px" class="material-symbols-outlined">play_arrow</span>
+<span style="font-weight:500">2</span>
+</button>
+<button style="display:flex;height:2rem;align-items:center;gap:0.375rem;border-radius:9999px;padding-left:0.625rem;padding-right:0.625rem;font-size:0.75rem;line-height:1rem;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;color:var(--on-surface-variant);color: var(--amber)" type="button" class="hover:bg-surface-container-high focus-visible:outline">
+<span style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;user-select:none;font-size: 18px" class="material-symbols-outlined">hourglass_empty</span>
+<span style="font-weight:500">1</span>
+</button>
+<button style="display:flex;height:2rem;align-items:center;gap:0.375rem;border-radius:9999px;padding-left:0.625rem;padding-right:0.625rem;font-size:0.75rem;line-height:1rem;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;color:var(--on-surface-variant);color: var(--green)" type="button" class="hover:bg-surface-container-high focus-visible:outline">
+<span style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;user-select:none;font-size: 18px" class="material-symbols-outlined">check_circle</span>
+<span style="font-weight:500">1</span>
+</button>
+</div>
+</header>
+<div style="display:flex;min-height:0px;flex:1 1 0%">
+<aside style="display:flex;height:100%;width:16rem;flex-shrink:0;flex-direction:column;justify-content:space-between;padding-left:0.75rem;padding-right:0.75rem;padding-top:0.75rem;padding-bottom:0.75rem;background-color:var(--surface-low)">
+<div style="display:flex;flex-direction:column;gap:1rem">
+<div style="padding-left:0.75rem;padding-right:0.75rem;padding-top:0.25rem">
+<div style="font-size:0.875rem;line-height:1.25rem;font-weight:500;color:var(--on-surface)">Workspaces</div>
+<div style="margin-top:0.125rem;font-size:0.75rem;line-height:1rem;color:var(--on-surface-variant)">4 active sessions</div>
+</div>
+<nav style="display:flex;flex-direction:column;gap:0.25rem">
+<a href="#" class="focus-visible:outline" style="display:flex;align-items:center;gap:0.75rem;border-radius:9999px;padding-left:1rem;padding-right:1rem;padding-top:0.5rem;padding-bottom:0.5rem;font-size:0.875rem;line-height:1.25rem;font-weight:500;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;background-color:var(--secondary-container);color:var(--on-secondary-container)">
+<span class="material-symbols-outlined" style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;user-select:none">terminal</span>
+<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Rusterm Core</span>
+</a>
+<a href="#" class="hover:bg-surface-container-high focus-visible:outline" style="display:flex;align-items:center;gap:0.75rem;border-radius:9999px;padding-left:1rem;padding-right:1rem;padding-top:0.5rem;padding-bottom:0.5rem;font-size:0.875rem;line-height:1.25rem;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;color:var(--on-surface-variant)">
+<span class="material-symbols-outlined" style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;user-select:none">dns</span>
+<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">API Gateway</span>
+</a>
+<a href="#" class="hover:bg-surface-container-high focus-visible:outline" style="display:flex;align-items:center;gap:0.75rem;border-radius:9999px;padding-left:1rem;padding-right:1rem;padding-top:0.5rem;padding-bottom:0.5rem;font-size:0.875rem;line-height:1.25rem;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;color:var(--on-surface-variant)">
+<span class="material-symbols-outlined" style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;user-select:none">security</span>
+<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Auth Service</span>
+</a>
+<a href="#" class="hover:bg-surface-container-high focus-visible:outline" style="display:flex;align-items:center;gap:0.75rem;border-radius:9999px;padding-left:1rem;padding-right:1rem;padding-top:0.5rem;padding-bottom:0.5rem;font-size:0.875rem;line-height:1.25rem;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;color:var(--on-surface-variant)">
+<span class="material-symbols-outlined" style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;user-select:none">description</span>
+<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Docs Engine</span>
+</a>
+</nav>
+<div style="padding-left:0.25rem;padding-right:0.25rem;padding-top:0.25rem">
+<button type="button" style="display:flex;height:2.25rem;width:100%;align-items:center;justify-content:center;gap:0.5rem;border-radius:9999px;font-size:0.75rem;line-height:1rem;font-weight:500;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;background-color:var(--surface-high);color:var(--on-surface)">
+<span style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;user-select:none;font-size: 18px" class="material-symbols-outlined">add</span>
+<span>New Workspace</span>
+</button>
+</div>
+</div>
+<div style="padding-top:0.5rem">
+<a href="#" class="hover:bg-surface-container-high focus-visible:outline" style="display:flex;align-items:center;gap:0.75rem;border-radius:9999px;padding-left:1rem;padding-right:1rem;padding-top:0.5rem;padding-bottom:0.5rem;font-size:0.875rem;line-height:1.25rem;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;color:var(--on-surface-variant)">
+<span class="material-symbols-outlined" style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;user-select:none">settings</span>
+<span>Settings</span>
+</a>
+</div>
+</aside>
+<main style="display:flex;min-width:0px;flex:1 1 0%;flex-direction:column;padding-bottom:0.5rem;padding-right:0.5rem">
+<div style="display:flex;height:2.5rem;flex-shrink:0;align-items:center;gap:0.25rem;padding-left:0.5rem;padding-right:0.5rem">
+<button type="button" style="position:relative;display:flex;height:2rem;align-items:center;gap:0.5rem;border-radius:1rem;padding-left:0.875rem;padding-right:0.875rem;font-size:0.75rem;line-height:1rem;font-weight:500;background-color:var(--surface-container);color:var(--on-surface)">
+<span style="height:0.375rem;width:0.375rem;border-radius:9999px;--tw-bg-opacity:1;background-color:rgb(56 189 248 / var(--tw-bg-opacity, 1))"></span>
+<span style="font-family:'JetBrains Mono', monospace">rusterm · main · Claude</span>
+<span style="position:absolute;bottom:0px;left:0.75rem;right:0.75rem;height:3px;border-radius:9999px;--tw-bg-opacity:1;background-color:rgb(56 189 248 / var(--tw-bg-opacity, 1))"></span>
+</button>
+<button type="button" class="hover:bg-surface-container-high" style="display:flex;height:2rem;align-items:center;gap:0.5rem;border-radius:1rem;padding-left:0.875rem;padding-right:0.875rem;font-size:0.75rem;line-height:1rem;font-weight:500;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;color:var(--on-surface-variant)">
+<span style="height:0.375rem;width:0.375rem;border-radius:9999px;background-color: var(--amber)"></span>
+<span style="font-family:'JetBrains Mono', monospace">api · dev · Codex</span>
+</button>
+<button type="button" class="hover:bg-surface-container-high" style="display:flex;height:2rem;align-items:center;gap:0.5rem;border-radius:1rem;padding-left:0.875rem;padding-right:0.875rem;font-size:0.75rem;line-height:1rem;font-weight:500;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;color:var(--on-surface-variant)">
+<span style="height:0.375rem;width:0.375rem;border-radius:9999px;background-color: var(--green)"></span>
+<span style="font-family:'JetBrains Mono', monospace">auth · fix · Claude</span>
+</button>
+</div>
+<div style="display:flex;height:2.25rem;flex-shrink:0;align-items:center;justify-content:space-between;padding-left:0.75rem;padding-right:0.75rem">
+<div style="display:flex;align-items:center;gap:0.5rem;font-size:0.75rem;line-height:1rem;font-family:'JetBrains Mono', monospace;color:var(--on-surface-variant)">
+<span>~/faberline/rusterm</span>
+<span>·</span>
+<span style="color:var(--on-surface)">main</span>
+</div>
+<button aria-label="Tab settings" id="openSettingsBtn" type="button" class="hover:bg-surface-container-high" style="display:flex;height:2rem;width:2rem;align-items:center;justify-content:center;border-radius:9999px;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;background-color:var(--secondary-container);color:var(--on-secondary-container)">
+<span style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;user-select:none;font-size: 18px" class="material-symbols-outlined">tune</span>
+</button>
+</div>
+<section style="display:flex;flex:1 1 0%;flex-direction:column;justify-content:space-between;overflow:hidden;border-radius:1rem;padding:1.25rem;font-size:13px;line-height:1.25rem;font-family:'JetBrains Mono', monospace;background-color:var(--surface-lowest)">
+<div style="color:var(--on-surface-variant)">
+<div style="color:var(--on-surface)">
+<span style="--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1))">❯</span> claude "Refactor tab settings modal to support feature flags"
+          </div>
+<div style="--tw-space-y-reverse:0;margin-top:calc(0.625rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.625rem * var(--tw-space-y-reverse));padding-left:0.75rem">
+<div><span style="color: #8ed0ff">Read</span> src/components/TabSettingsModal.tsx</div>
+<div style="--tw-space-y-reverse:0;margin-top:calc(0.25rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.25rem * var(--tw-space-y-reverse))"><span style="color: #8ed0ff">Read</span> src/state/featureFlags.ts</div>
+<div style="--tw-space-y-reverse:0;margin-top:calc(0.25rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.25rem * var(--tw-space-y-reverse));padding-top:0.25rem;color:var(--on-surface)">Updating feature flag segmented control and workspace inheritance...</div>
+</div>
+<div style="margin-top:calc(0.625rem * calc(1 - var(--tw-space-y-reverse)));--tw-space-y-reverse:0;margin-bottom:calc(0.625rem * var(--tw-space-y-reverse));overflow:hidden;border-radius:0.5rem;font-size:0.75rem;line-height:1rem">
+<div style="background-color:rgb(239 68 68 / 0.1);padding-left:0.75rem;padding-right:0.75rem;padding-top:0.25rem;padding-bottom:0.25rem;color: #ffb4ab">- &lt;Toggle checked={autoAskNudge} onChange={setAutoAskNudge} /&gt;</div>
+<div style="background-color:rgb(16 185 129 / 0.1);padding-left:0.75rem;padding-right:0.75rem;padding-top:0.25rem;padding-bottom:0.25rem;color: #7ddba3">+ &lt;SegmentedControl options={['Inherit', 'On', 'Off']} value={flagState} /&gt;</div>
+</div>
+</div>
+<div style="display:flex;align-items:center;gap:0.5rem;padding-top:1rem;color:var(--on-surface)">
+<span style="--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1))">❯</span>
+<span style="display:inline-block;height:1rem;width:0.5rem;--tw-bg-opacity:1;background-color:rgb(56 189 248 / var(--tw-bg-opacity, 1))"></span>
+</div>
+</section>
+</main>
+</div>
+<div id="modalBackdrop" style="position:absolute;inset:0px;z-index:50;display:flex;align-items:center;justify-content:center;background-color:rgb(0 0 0 / 0.6);padding:1rem">
+<div aria-labelledby="tabSettingsTitle" aria-modal="true" role="dialog" style="display:flex;width:460px;max-width:100%;flex-direction:column;gap:1.5rem;border-radius:1rem;padding:1.5rem;background-color:var(--dialog-surface)">
+<div style="display:flex;flex-direction:column;gap:0.5rem">
+<h2 id="tabSettingsTitle" style="font-size:1.125rem;line-height:1.75rem;font-weight:600;letter-spacing:-0.025em;color:var(--on-surface)">Tab settings</h2>
+<div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem">
+<span style="display:inline-flex;align-items:center;border-radius:0.375rem;padding-left:0.625rem;padding-right:0.625rem;padding-top:0.25rem;padding-bottom:0.25rem;font-size:0.75rem;line-height:1rem;font-weight:500;font-family:'JetBrains Mono', monospace;background-color:var(--surface-high);color:var(--on-surface)">rusterm · main · Claude</span>
+<span style="font-size:0.75rem;line-height:1rem;font-family:'JetBrains Mono', monospace;color:var(--on-surface-variant)">~/faberline/rusterm</span>
+</div>
+</div>
+<div style="display:flex;flex-direction:column;gap:0.75rem">
+<h3 style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;color:var(--on-surface-variant)">Feature flags</h3>
+<div style="display:flex;flex-direction:column;border-radius:1rem;padding-left:1rem;padding-right:1rem">
+<div style="display:flex;align-items:center;justify-content:space-between;gap:1rem;padding-top:0.875rem;padding-bottom:0.875rem">
+<div style="display:flex;min-width:0px;flex-direction:column;gap:0.125rem">
+<span style="font-size:0.875rem;line-height:1.25rem;font-weight:500;color:var(--on-surface)">Auto-Ask Nudge</span>
+<span style="font-size:0.75rem;line-height:1.625;color:var(--on-surface-variant)">Inherits Workspace (Off) · Nudge Claude Code to use AskUserQuestion</span>
+</div>
+<div aria-label="Auto-Ask Nudge" role="radiogroup" style="display:inline-flex;flex-shrink:0;align-items:center;border-radius:9999px;padding:0.125rem;background-color:var(--surface-low)">
+<button aria-checked="true" data-flag-option="Inherit" type="button" style="height:1.75rem;border-radius:9999px;padding-left:0.75rem;padding-right:0.75rem;font-size:0.75rem;line-height:1rem;font-weight:500;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;background-color:var(--secondary-container);color:var(--on-secondary-container)">Inherit</button>
+<button aria-checked="false" data-flag-option="On" type="button" style="height:1.75rem;border-radius:9999px;padding-left:0.75rem;padding-right:0.75rem;font-size:0.75rem;line-height:1rem;font-weight:500;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;color:var(--on-surface-variant)">On</button>
+<button aria-checked="false" data-flag-option="Off" type="button" style="height:1.75rem;border-radius:9999px;padding-left:0.75rem;padding-right:0.75rem;font-size:0.75rem;line-height:1rem;font-weight:500;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;color:var(--on-surface-variant)">Off</button>
+</div>
+</div>
+</div>
+</div>
+<div style="display:flex;align-items:center;justify-content:flex-end;padding-top:0.25rem">
+<button id="closeModalBtn" style="height:2.25rem;border-radius:9999px;padding-left:1.25rem;padding-right:1.25rem;font-size:0.875rem;line-height:1.25rem;font-weight:500;transition-property:opacity;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;background-color: #8ed0ff; color: #0a1922" type="button" class="hover:opacity-90">Close</button>
+</div>
+</div>
+</div>
+
+
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":1024}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

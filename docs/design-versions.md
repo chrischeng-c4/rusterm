@@ -62,6 +62,7 @@ Both were taken on 2026-12-22 while #227 was open, so both have the differences 
 | `design/v0.9.0/` | `1798199336-3794` | 77 artboards and `canvas.json` |
 | `design/v0.9.1/` | `1798353980-7685` | no folder: release 0.9.1 changes no screen. The 77 Current artboards have the same sha256 as in `design/v0.9.0/` (checked on 2026-12-27 with `list_files`), and the names are the same. `canvas.json` differs only by Next pages (agy, two tabs), which are not built yet |
 | `design/v0.9.2/` | `1798368719-2b07` | no folder: release 0.9.2 changes no screen. The 77 Current artboards have the same sha256 as in `design/v0.9.0/` (checked on 2026-12-27 with `list_files`), and the names are the same. `canvas.json` differs only by Next pages, which are not built yet |
+| `design/v0.9.3/` | `1798448489-0b95` | 87 artboards and `canvas.json` |
 
 `design/v0.8.1/` has the differences that #227 lists and, not listed there yet, these of the three artboards of a tab that has not started (#217, `Next-resume-*`), compared with `e902aa3`:
 
@@ -77,6 +78,8 @@ Both were taken on 2026-12-22 while #227 was open, so both have the differences 
 - `Next-start-without-answer` (#352): built in #368 and #381, moved to "Current: App lifecycle". #381 compares the three pictures with the artboard; no difference is known.
 - `Next-ime-composition` (#225, built in #339) and `Terminal-links` (#116 and #117, built in #282 and #286): both on "Current: Shell states" with their Next names. #380 says that ⌘ shows no link under composed text. That was not compared with the artboard.
 - `Next-profile-shortcuts` (#218, built in #220) and `Next-context-*` (built in 0.8.1) are on Current pages under their Next names. The names stay until a later change.
+
+`design/v0.9.3/` was taken from the canvas version `1798448489-0b95`, on 2026-12-28. Its 87 artboards are the ones on a "Current: …" page: 77 are the same files as in `design/v0.9.0/` (same sha256 as the canvas gave), and ten were read from the canvas, of two tabs with one conversation (#291), agy (#412) and the questions of agents (#466, #469), under their Next names. #227 is open, so this one is an exception too. `Next-pane-name` is not in it: the change of a name in the window is not in 0.9.3.
 
 Check before the snapshot: no built screen is on a Next page. The one Next page with screens is "Next: Fold quiet tabs (#279)", and #279 is open. Three Next pages are empty now, because their screens are built: "Next: Terminal links (#116, #117)", "Next 0.8.1: Text being composed (#225)" and "Next: The first picture without an answer (#352)". Their names are out of date; no artboard was moved for this release.
 

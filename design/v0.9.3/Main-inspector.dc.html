@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Main window with inspector</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Roboto+Flex:opsz,wght@8..144,400;8..144,500;8..144,600&amp;display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+*,::before,::after{box-sizing:border-box;border:0 solid #e5e7eb}
+h1,h2,h3,h4,h5,h6,p,figure,blockquote,dl,dd,pre{margin:0;font-size:inherit;font-weight:inherit}
+button,input,select,textarea{font:inherit;color:inherit;margin:0;letter-spacing:inherit}
+button{background:transparent;padding:0;cursor:pointer;text-align:inherit}
+ul,ol{list-style:none;margin:0;padding:0}a{color:inherit;text-decoration:inherit}
+img,svg,video{display:block;max-width:100%}kbd,code,pre{font-family:ui-monospace,monospace;font-size:1em}
+*,::before,::after{--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000}
+:root{--md-surface-container-lowest:#091116;--md-surface-container-low:#121d24;--md-surface-container:#17242c;--md-surface-container-high:#1f2e38;--md-secondary-container:#1e3a4a;--md-on-secondary-container:#cde7f5;--md-on-surface:#e1e9ee;--md-on-surface-variant:#9aaab5;--md-outline:#586974;--md-amber:#FFB95F;--md-amber-container:#332410;--md-green:#4EE6AA;--md-term-green:#7DDBA3;--md-term-red:#FFB4AB;--md-term-yellow:#F2C36B;--md-term-blue:#8ED0FF;--md-term-cyan:#7FD8DC}
+.hover-surface-high:hover{background-color:var(--md-surface-container-high)!important}
+.focus-ring:focus-visible{outline:3px solid var(--md-outline)!important;outline-offset:-3px!important}
+.term-selection::selection{background-color:rgba(56, 189, 248, 0.24)!important}
+.no-scrollbar::-webkit-scrollbar{display:none!important}
+.focus\:ring-0:focus{--tw-ring-offset-shadow:var(--tw-ring-inset) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color)!important;--tw-ring-shadow:var(--tw-ring-inset) 0 0 0 calc(0px + var(--tw-ring-offset-width)) var(--tw-ring-color)!important;box-shadow:var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow, 0 0 #0000)!important}
+</style>
+</helmet>
+<div style="font-family:'Roboto Flex', sans-serif;background-color:#070d11;color:var(--md-on-surface);padding:1rem;-webkit-font-smoothing:antialiased;display:flex;align-items:center;justify-content:center;width:1280px;height:1024px;position:relative;box-sizing:border-box;overflow:hidden">
+
+<div style="background-color:var(--md-surface-container-low);display:flex;height:800px;width:1280px;user-select:none;flex-direction:column;overflow:hidden;border-radius:1.5rem">
+<header style="background-color:var(--md-surface-container-low);display:flex;height:3rem;flex-shrink:0;align-items:center;justify-content:space-between;padding-left:1rem;padding-right:1rem">
+<div style="display:flex;min-width:0px;align-items:center;gap:1rem">
+<div style="display:flex;flex-shrink:0;align-items:center;gap:0.5rem">
+<span style="background-color:#ff5f57;display:inline-block;height:0.75rem;width:0.75rem;border-radius:9999px"></span>
+<span style="background-color:#febc2e;display:inline-block;height:0.75rem;width:0.75rem;border-radius:9999px"></span>
+<span style="background-color:#28c840;display:inline-block;height:0.75rem;width:0.75rem;border-radius:9999px"></span>
+</div>
+<span style="color:var(--md-on-surface);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;font-weight:500;line-height:1.25rem">checkout-platform</span>
+</div>
+<div style="display:flex;flex-shrink:0;align-items:center;gap:0.5rem">
+<div style="background-color:var(--md-surface-container-high);color:var(--md-amber);display:flex;height:1.75rem;align-items:center;gap:0.375rem;border-radius:9999px;padding-left:0.625rem;padding-right:0.625rem;font-size:11px;font-weight:500;line-height:1rem">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;font-size: 15px" class="material-symbols-outlined">hourglass_empty</span>
+<span>2 waiting</span>
+</div>
+<div style="background-color:var(--md-surface-container-high);display:flex;height:1.75rem;align-items:center;gap:0.375rem;border-radius:9999px;padding-left:0.625rem;padding-right:0.625rem;font-size:11px;font-weight:500;line-height:1rem;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1))">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;font-size: 15px" class="material-symbols-outlined">play_arrow</span>
+<span>4 running</span>
+</div>
+<div style="background-color:var(--md-surface-container-high);color:var(--md-green);display:flex;height:1.75rem;align-items:center;gap:0.375rem;border-radius:9999px;padding-left:0.625rem;padding-right:0.625rem;font-size:11px;font-weight:500;line-height:1rem">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;font-size: 15px" class="material-symbols-outlined">check_circle</span>
+<span>2 done</span>
+</div>
+</div>
+</header>
+<div style="display:flex;min-height:0px;flex:1 1 0%">
+<aside style="background-color:var(--md-surface-container-low);display:flex;width:264px;flex-shrink:0;flex-direction:column;justify-content:space-between;padding-left:0.75rem;padding-right:0.75rem;padding-top:0.5rem;padding-bottom:0.5rem">
+<div style="display:flex;min-height:0px;flex-direction:column;gap:0.625rem">
+<button type="button" class="hover-surface-high focus-ring" style="background-color:var(--md-surface-container-high);color:var(--md-on-surface);display:flex;height:2.25rem;align-items:center;justify-content:space-between;border-radius:9999px;padding-left:0.75rem;padding-right:0.75rem;font-size:13px;font-weight:500;line-height:18px;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms">
+<span style="display:flex;align-items:center;gap:0.5rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;color:var(--md-on-surface-variant);font-size: 18px" class="material-symbols-outlined">work</span>
+<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Work</span>
+</span>
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;color:var(--md-on-surface-variant);font-size: 18px" class="material-symbols-outlined">keyboard_arrow_down</span>
+</button>
+<div style="background-color:var(--md-surface-container);color:var(--md-on-surface-variant);display:flex;height:2.25rem;align-items:center;gap:0.5rem;border-radius:9999px;padding-left:0.75rem;padding-right:0.75rem">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;font-size: 18px" class="material-symbols-outlined">search</span>
+<input placeholder="Filter workspaces" type="text" class="focus:ring-0" style="color:var(--md-on-surface);appearance:none;background-color:transparent;border-color:#6b7280;border-width:1px;border-radius:0px;padding-top:0.5rem;padding-right:0.75rem;padding-bottom:0.5rem;padding-left:0.75rem;font-size:13px;line-height:18px;--tw-shadow:0 0 #0000;width:100%;border-style:none;padding:0px">
+</div>
+<nav class="no-scrollbar" style="-ms-overflow-style:none;scrollbar-width:none;margin-top:0.25rem;display:flex;flex-direction:column;gap:0.25rem;overflow-y:auto">
+<button type="button" class="focus-ring" style="background-color:var(--md-secondary-container);color:var(--md-on-secondary-container);display:flex;height:50px;align-items:center;justify-content:space-between;border-radius:9999px;padding-left:0.875rem;padding-right:0.875rem;text-align:left;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms">
+<div style="min-width:0px;padding-right:0.5rem">
+<div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:500;line-height:18px">checkout-platform</div>
+<div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;line-height:1rem;opacity:0.8">3 sessions</div>
+</div>
+<div style="display:flex;flex-shrink:0;align-items:center;gap:0.375rem;font-size:11px;font-weight:500;line-height:1rem">
+<span style="color:var(--md-amber);display:flex;align-items:center;gap:0.125rem">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;font-size: 13px" class="material-symbols-outlined">hourglass_empty</span>1
+                </span>
+<span style="display:flex;align-items:center;gap:0.125rem;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1))">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;font-size: 13px" class="material-symbols-outlined">play_arrow</span>1
+                </span>
+<span style="color:var(--md-green);display:flex;align-items:center;gap:0.125rem">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;font-size: 13px" class="material-symbols-outlined">check_circle</span>1
+                </span>
+</div>
+</button>
+<button type="button" class="hover-surface-high focus-ring" style="color:var(--md-on-surface-variant);display:flex;height:50px;align-items:center;justify-content:space-between;border-radius:9999px;padding-left:0.875rem;padding-right:0.875rem;text-align:left;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms">
+<div style="min-width:0px;padding-right:0.5rem">
+<div style="color:var(--md-on-surface);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:500;line-height:18px">data-pipeline</div>
+<div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;line-height:1rem">2 sessions</div>
+</div>
+<div style="display:flex;flex-shrink:0;align-items:center;gap:0.375rem;font-size:11px;font-weight:500;line-height:1rem">
+<span style="display:flex;align-items:center;gap:0.125rem;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1))">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;font-size: 13px" class="material-symbols-outlined">play_arrow</span>2
+                </span>
+</div>
+</button>
+<button type="button" class="hover-surface-high focus-ring" style="color:var(--md-on-surface-variant);display:flex;height:50px;align-items:center;justify-content:space-between;border-radius:9999px;padding-left:0.875rem;padding-right:0.875rem;text-align:left;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms">
+<div style="min-width:0px;padding-right:0.5rem">
+<div style="color:var(--md-on-surface);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:500;line-height:18px">rusterm</div>
+<div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;line-height:1rem">2 sessions</div>
+</div>
+<div style="display:flex;flex-shrink:0;align-items:center;gap:0.375rem;font-size:11px;font-weight:500;line-height:1rem">
+<span style="color:var(--md-amber);display:flex;align-items:center;gap:0.125rem">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;font-size: 13px" class="material-symbols-outlined">hourglass_empty</span>1
+                </span>
+<span style="color:var(--md-green);display:flex;align-items:center;gap:0.125rem">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;font-size: 13px" class="material-symbols-outlined">check_circle</span>1
+                </span>
+</div>
+</button>
+<button type="button" class="hover-surface-high focus-ring" style="color:var(--md-on-surface-variant);display:flex;height:50px;align-items:center;justify-content:space-between;border-radius:9999px;padding-left:0.875rem;padding-right:0.875rem;text-align:left;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms">
+<div style="min-width:0px;padding-right:0.5rem">
+<div style="color:var(--md-on-surface);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:500;line-height:18px">rush</div>
+<div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;line-height:1rem">1 session</div>
+</div>
+<div style="display:flex;flex-shrink:0;align-items:center;gap:0.375rem;font-size:11px;font-weight:500;line-height:1rem">
+<span style="display:flex;align-items:center;gap:0.125rem;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1))">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;font-size: 13px" class="material-symbols-outlined">play_arrow</span>1
+                </span>
+</div>
+</button>
+<button type="button" class="hover-surface-high focus-ring" style="color:var(--md-on-surface-variant);display:flex;height:50px;align-items:center;justify-content:space-between;border-radius:9999px;padding-left:0.875rem;padding-right:0.875rem;text-align:left;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms">
+<div style="min-width:0px;padding-right:0.5rem">
+<div style="color:var(--md-on-surface);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:500;line-height:18px">weave</div>
+<div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;line-height:1rem">0 sessions</div>
+</div>
+<div style="color:var(--md-outline);display:flex;flex-shrink:0;align-items:center;gap:0.375rem;font-size:11px;font-weight:500;line-height:1rem">
+<span>idle</span>
+</div>
+</button>
+</nav>
+</div>
+<button type="button" class="hover-surface-high focus-ring" style="color:var(--md-on-surface-variant);display:flex;height:2.5rem;align-items:center;gap:0.75rem;border-radius:9999px;padding-left:0.875rem;padding-right:0.875rem;font-size:13px;font-weight:500;line-height:18px;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;font-size: 20px" class="material-symbols-outlined">settings</span>
+<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Settings</span>
+</button>
+</aside>
+<main style="display:flex;min-width:0px;flex:1 1 0%;flex-direction:column;padding-bottom:0.5rem;padding-right:0.5rem">
+<div style="display:flex;height:2.5rem;flex-shrink:0;align-items:center;gap:0.25rem;padding-left:0.25rem;padding-right:0.25rem">
+<button type="button" class="hover-surface-high focus-ring" style="color:var(--md-on-surface-variant);display:flex;height:2.5rem;align-items:center;gap:0.5rem;border-top-left-radius:1rem;border-top-right-radius:1rem;padding-left:0.875rem;padding-right:0.875rem;font-size:13px;line-height:18px;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;color:var(--md-green);font-size: 16px" class="material-symbols-outlined">check_circle</span>
+<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">api-gateway</span>
+</button>
+<button type="button" class="focus-ring" style="color:var(--md-on-surface);position:relative;display:flex;height:2.5rem;align-items:center;gap:0.5rem;padding-left:0.875rem;padding-right:0.875rem;font-size:13px;font-weight:500;line-height:18px">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;color:var(--md-amber);font-size: 16px" class="material-symbols-outlined">hourglass_empty</span>
+<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">web-checkout</span>
+<span style="position:absolute;bottom:0px;left:0.75rem;right:0.75rem;height:3px;border-radius:9999px;--tw-bg-opacity:1;background-color:rgb(56 189 248 / var(--tw-bg-opacity, 1))"></span>
+</button>
+<button type="button" class="hover-surface-high focus-ring" style="color:var(--md-on-surface-variant);display:flex;height:2.5rem;align-items:center;gap:0.5rem;border-top-left-radius:1rem;border-top-right-radius:1rem;padding-left:0.875rem;padding-right:0.875rem;font-size:13px;line-height:18px;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1));font-size: 16px" class="material-symbols-outlined">play_arrow</span>
+<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">payments-worker</span>
+</button>
+<button aria-label="New tab" type="button" class="hover-surface-high focus-ring" style="color:var(--md-on-surface-variant);margin-left:0.25rem;display:flex;height:2rem;width:2rem;align-items:center;justify-content:center;border-radius:9999px;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;font-size: 18px" class="material-symbols-outlined">add</span>
+</button>
+</div>
+<div style="display:flex;min-height:0px;flex:1 1 0%;gap:0.5rem">
+<section style="display:flex;min-width:0px;flex:1 1 0%;flex-direction:column">
+<div style="display:flex;height:2.25rem;flex-shrink:0;align-items:center;justify-content:space-between;padding-left:0.5rem;padding-right:0.5rem">
+<div style="display:flex;min-width:0px;align-items:center;gap:0.625rem">
+<span style="font-family:'JetBrains Mono', monospace;color:var(--md-on-surface-variant);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:1rem">~/dev/checkout-platform/web-checkout</span>
+<span style="background-color:var(--md-surface-container-high);color:var(--md-on-surface);display:flex;height:1.5rem;flex-shrink:0;align-items:center;gap:0.375rem;border-radius:9999px;padding-left:0.625rem;padding-right:0.625rem;font-size:11px;font-weight:500;line-height:1rem">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1));font-size: 14px" class="material-symbols-outlined">call_split</span>
+<span>fix/cart-total</span>
+</span>
+</div>
+<button aria-label="Toggle Inspector" id="inspector-toggle-btn" type="button" class="focus-ring" style="background-color:var(--md-secondary-container);color:var(--md-on-secondary-container);display:flex;height:2rem;width:2rem;flex-shrink:0;align-items:center;justify-content:center;border-radius:9999px;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;font-size: 18px" class="material-symbols-outlined">dashboard</span>
+</button>
+</div>
+<div class="no-scrollbar term-selection" style="font-family:'JetBrains Mono', monospace;background-color:var(--md-surface-container-lowest);color:var(--md-on-surface);-ms-overflow-style:none;scrollbar-width:none;flex:1 1 0%;overflow-y:auto;border-radius:1rem;padding:1.25rem;font-size:13px;line-height:1.25rem">
+<div style="display:flex;flex-direction:column;gap:0.75rem">
+<div style="display:flex;align-items:flex-start;gap:0.5rem">
+<span style="flex-shrink:0;font-weight:500;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1))">&gt;</span>
+<span style="color:var(--md-on-surface)">Fix rounding drift in cart totals across multi-currency line items and push the branch.</span>
+</div>
+<div style="color:var(--md-on-surface-variant);display:flex;flex-direction:column;gap:0.25rem;padding-left:1rem">
+<div><span style="color:var(--md-term-cyan)">Read</span> src/cart/totals.ts, src/cart/currency.ts</div>
+<div><span style="color:var(--md-term-cyan)">Edit</span> src/cart/totals.ts — Switched subtotal accumulation to integer minor units before tax rounding.</div>
+<div><span style="color:var(--md-term-cyan)">Edit</span> src/cart/totals.test.ts — Added regression cases for EUR/JPY/USD split-cent carts.</div>
+</div>
+<div style="margin-top:0.25rem;display:flex;flex-direction:column;gap:0.25rem;padding-left:1rem">
+<div style="color:var(--md-term-green);font-weight:500">PASS src/cart/totals.test.ts (18/18 tests)</div>
+<div style="color:var(--md-on-surface-variant)">All 42 workspace checks passed in 1.84s.</div>
+</div>
+<div style="background-color:var(--md-surface-container-high);margin-top:0.75rem;display:flex;flex-direction:column;gap:0.5rem;border-radius:1rem;padding:0.875rem">
+<div style="color:var(--md-term-yellow);font-weight:500">Allow git push origin fix/cart-total?</div>
+<div style="display:flex;flex-direction:column;gap:0.25rem;padding-left:0.25rem">
+<div style="display:flex;align-items:center;gap:0.5rem">
+<span style="font-weight:500;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1))">1. Yes</span>
+<span style="display:inline-block;height:1rem;width:0.5rem;--tw-bg-opacity:1;background-color:rgb(56 189 248 / var(--tw-bg-opacity, 1));vertical-align:middle"></span>
+</div>
+<div style="color:var(--md-on-surface-variant)">2. No</div>
+</div>
+</div>
+</div>
+</div>
+</section>
+<aside id="inspector-pane" class="no-scrollbar" style="background-color:var(--md-surface-container);-ms-overflow-style:none;scrollbar-width:none;display:flex;width:320px;flex-shrink:0;flex-direction:column;gap:1rem;overflow-y:auto;border-radius:1rem;padding:1rem">
+<div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem">
+<div style="display:flex;min-width:0px;align-items:center;gap:0.625rem">
+<div style="background-color:var(--md-surface-container-high);display:flex;height:2rem;width:2rem;flex-shrink:0;align-items:center;justify-content:center;border-radius:9999px;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1))">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;font-size: 18px" class="material-symbols-outlined">terminal</span>
+</div>
+<div style="min-width:0px">
+<div style="color:var(--md-on-surface);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;font-weight:500;line-height:1.25rem">web-checkout</div>
+<div style="color:var(--md-on-surface-variant);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;line-height:1rem">Claude Code</div>
+</div>
+</div>
+<button aria-label="Close Inspector" id="inspector-close-btn" type="button" class="hover-surface-high focus-ring" style="color:var(--md-on-surface-variant);display:flex;height:2rem;width:2rem;flex-shrink:0;align-items:center;justify-content:center;border-radius:9999px;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;font-size: 18px" class="material-symbols-outlined">close</span>
+</button>
+</div>
+<div style="background-color:var(--md-amber-container);display:flex;flex-direction:column;gap:0.375rem;border-radius:1rem;padding:0.75rem">
+<div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem">
+<div style="color:var(--md-amber);display:flex;align-items:center;gap:0.375rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:500;line-height:18px">
+<span style="font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;user-select:none;font-size: 16px" class="material-symbols-outlined">hourglass_empty</span>
+<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Waiting for permission</span>
+</div>
+<span style="color:var(--md-amber);flex-shrink:0;font-size:11px;line-height:1rem">3 min</span>
+</div>
+<div style="font-family:'JetBrains Mono', monospace;color:var(--md-on-surface);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:1rem">git push origin fix/cart-total</div>
+</div>
+<div style="display:flex;align-items:center;gap:1rem;border-bottom-width:1px;border-color:transparent">
+<button id="tab-overview" type="button" class="focus-ring" style="color:var(--md-on-surface);position:relative;padding-bottom:0.5rem;font-size:13px;font-weight:500;line-height:18px">
+<span>Overview</span>
+<span style="position:absolute;bottom:0px;left:0px;right:0px;height:3px;border-radius:9999px;--tw-bg-opacity:1;background-color:rgb(56 189 248 / var(--tw-bg-opacity, 1))"></span>
+</button>
+<button id="tab-session" type="button" class="focus-ring" style="color:var(--md-on-surface-variant);position:relative;padding-bottom:0.5rem;font-size:13px;line-height:18px">
+<span>Session</span>
+</button>
+</div>
+<div id="overview-content" style="display:flex;flex-direction:column;gap:1.25rem">
+<div style="display:flex;flex-direction:column;gap:0.5rem">
+<div style="color:var(--md-on-surface-variant);font-size:11px;font-weight:500;line-height:1rem;letter-spacing:0.025em">TASK</div>
+<div style="color:var(--md-on-surface);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:18px">Fix rounding drift in cart totals</div>
+<div style="display:flex;align-items:center;gap:0.625rem">
+<div style="background-color:var(--md-surface-container-high);height:0.375rem;flex:1 1 0%;overflow:hidden;border-radius:9999px">
+<div style="height:100%;border-radius:9999px;--tw-bg-opacity:1;background-color:rgb(56 189 248 / var(--tw-bg-opacity, 1));width: 72%"></div>
+</div>
+<span style="color:var(--md-on-surface-variant);flex-shrink:0;font-size:11px;line-height:1rem">72%</span>
+</div>
+</div>
+<div style="display:flex;flex-direction:column;gap:0.375rem">
+<div style="color:var(--md-on-surface-variant);font-size:11px;font-weight:500;line-height:1rem;letter-spacing:0.025em">SUBTASKS</div>
+<div style="color:var(--md-on-surface);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:18px">2 running</div>
+</div>
+<div style="display:flex;flex-direction:column;gap:0.375rem">
+<div style="color:var(--md-on-surface-variant);font-size:11px;font-weight:500;line-height:1rem;letter-spacing:0.025em">CHANGES</div>
+<div style="color:var(--md-on-surface);display:flex;align-items:center;gap:0.5rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:18px">
+<span>5 files</span>
+<span style="color:var(--md-term-green);font-weight:500">+120</span>
+<span style="color:var(--md-term-red);font-weight:500">-34</span>
+</div>
+</div>
+<div style="display:flex;flex-direction:column;gap:0.375rem">
+<div style="color:var(--md-on-surface-variant);font-size:11px;font-weight:500;line-height:1rem;letter-spacing:0.025em">RESOURCES</div>
+<div style="color:var(--md-on-surface-variant);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:18px">14 processes, 142% CPU, 1.8 GB</div>
+</div>
+</div>
+<div id="session-content" style="display:none;flex-direction:column;gap:1rem">
+<div style="display:flex;flex-direction:column;gap:0.375rem">
+<div style="color:var(--md-on-surface-variant);font-size:11px;font-weight:500;line-height:1rem;letter-spacing:0.025em">AGENT</div>
+<div style="color:var(--md-on-surface);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:18px">Claude Code v1.0.24</div>
+</div>
+<div style="display:flex;flex-direction:column;gap:0.375rem">
+<div style="color:var(--md-on-surface-variant);font-size:11px;font-weight:500;line-height:1rem;letter-spacing:0.025em">BRANCH</div>
+<div style="font-family:'JetBrains Mono', monospace;color:var(--md-on-surface);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:1rem">fix/cart-total</div>
+</div>
+</div>
+</aside>
+</div>
+</main>
+</div>
+<footer style="background-color:var(--md-surface-container-low);color:var(--md-on-surface-variant);display:flex;height:2rem;flex-shrink:0;align-items:center;gap:1.25rem;padding-left:1rem;padding-right:1rem;font-size:11px;line-height:1rem">
+<div style="display:flex;align-items:center;gap:0.375rem">
+<kbd style="background-color:var(--md-surface-container-high);color:var(--md-on-surface);border-radius:0.5rem;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;font-family:ui-sans-serif, system-ui, sans-serif, &quot;Apple Color Emoji&quot;, &quot;Segoe UI Emoji&quot;, &quot;Segoe UI Symbol&quot;, &quot;Noto Color Emoji&quot;;font-size:11px;line-height:1">⌘T</kbd>
+<span>New tab</span>
+</div>
+<div style="display:flex;align-items:center;gap:0.375rem">
+<kbd style="background-color:var(--md-surface-container-high);color:var(--md-on-surface);border-radius:0.5rem;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;font-family:ui-sans-serif, system-ui, sans-serif, &quot;Apple Color Emoji&quot;, &quot;Segoe UI Emoji&quot;, &quot;Segoe UI Symbol&quot;, &quot;Noto Color Emoji&quot;;font-size:11px;line-height:1">⌘← →</kbd>
+<span>Switch tab</span>
+</div>
+<div style="display:flex;align-items:center;gap:0.375rem">
+<kbd style="background-color:var(--md-surface-container-high);color:var(--md-on-surface);border-radius:0.5rem;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;font-family:ui-sans-serif, system-ui, sans-serif, &quot;Apple Color Emoji&quot;, &quot;Segoe UI Emoji&quot;, &quot;Segoe UI Symbol&quot;, &quot;Noto Color Emoji&quot;;font-size:11px;line-height:1">⌘P</kbd>
+<span>Go to tab</span>
+</div>
+<div style="display:flex;align-items:center;gap:0.375rem">
+<kbd style="background-color:var(--md-surface-container-high);color:var(--md-on-surface);border-radius:0.5rem;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;font-family:ui-sans-serif, system-ui, sans-serif, &quot;Apple Color Emoji&quot;, &quot;Segoe UI Emoji&quot;, &quot;Segoe UI Symbol&quot;, &quot;Noto Color Emoji&quot;;font-size:11px;line-height:1">⌘1-9</kbd>
+<span>Workspace</span>
+</div>
+<div style="display:flex;align-items:center;gap:0.375rem">
+<kbd style="background-color:var(--md-surface-container-high);color:var(--md-on-surface);border-radius:0.5rem;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;font-family:ui-sans-serif, system-ui, sans-serif, &quot;Apple Color Emoji&quot;, &quot;Segoe UI Emoji&quot;, &quot;Segoe UI Symbol&quot;, &quot;Noto Color Emoji&quot;;font-size:11px;line-height:1">⌘J</kbd>
+<span>Next waiting</span>
+</div>
+<div style="display:flex;align-items:center;gap:0.375rem">
+<kbd style="background-color:var(--md-surface-container-high);color:var(--md-on-surface);border-radius:0.5rem;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;font-family:ui-sans-serif, system-ui, sans-serif, &quot;Apple Color Emoji&quot;, &quot;Segoe UI Emoji&quot;, &quot;Segoe UI Symbol&quot;, &quot;Noto Color Emoji&quot;;font-size:11px;line-height:1">⌘F</kbd>
+<span>Find</span>
+</div>
+<div style="display:flex;align-items:center;gap:0.375rem">
+<kbd style="background-color:var(--md-surface-container-high);color:var(--md-on-surface);border-radius:0.5rem;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;font-family:ui-sans-serif, system-ui, sans-serif, &quot;Apple Color Emoji&quot;, &quot;Segoe UI Emoji&quot;, &quot;Segoe UI Symbol&quot;, &quot;Noto Color Emoji&quot;;font-size:11px;line-height:1">⌘I</kbd>
+<span>Inspector</span>
+</div>
+</footer>
+</div>
+
+
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":1024}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

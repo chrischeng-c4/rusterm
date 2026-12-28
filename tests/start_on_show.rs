@@ -644,6 +644,62 @@ fn a_tab_that_starts_later_is_resumed_with_its_effort() {
     desk.wait("the resume line", |d| d.typed(1).starts_with(&line(1)));
 }
 
+/// A saved `agy` tab with the number `n`, and its conversation as `agy` keeps it.
+fn agy(n: usize) -> Value {
+    let id = conversation(n);
+    let dir = home().join(".gemini/antigravity-cli/conversations");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{id}.db")), "made up").unwrap();
+    json!({
+        "tab_id": tab_id(n),
+        "folder": home(),
+        "other_agent": { "kind": "agy", "session_id": id },
+        "session_name": format!("tab-{n}"),
+    })
+}
+
+/// #412: the first look of an `agy` tab says what Claude Code's says, and takes
+/// no keys either.
+#[test]
+fn an_agy_tab_that_starts_says_that_its_conversation_is_resumed() {
+    let line = format!("agy --no-server --conversation {}\n", conversation(0));
+    let state = saved(vec![workspace("home", 1, vec![agy(0), claude(1)])]);
+    let mut desk = Desk::open(&state);
+    desk.only([1]);
+    desk.daemon
+        .hold(&["spawn_session"], Duration::from_secs(60));
+    desk.press("session-0");
+    let texts = desk.texts();
+    assert!(texts.contains("Starting this tab…"), "{texts}");
+    assert!(
+        texts.contains("Its saved agy conversation is resumed."),
+        "{texts}"
+    );
+    assert!(!texts.contains("saved Claude conversation"), "{texts}");
+    desk.key(Key::Enter);
+    desk.daemon.release();
+    desk.wait("the resume", |d| d.typed(0) == line);
+    desk.draw_for(A_WHILE);
+    assert_eq!(desk.typed(0), line);
+}
+
+/// Which of the two is resumed is known only after the look at their files.
+#[test]
+fn a_tab_with_both_conversations_names_none_before_one_is_taken() {
+    let mut both = agy(0);
+    both["claude_session_id"] = json!(conversation(2));
+    let state = saved(vec![workspace("home", 1, vec![both, claude(1)])]);
+    let mut desk = Desk::open(&state);
+    desk.only([1]);
+    desk.daemon
+        .hold(&["spawn_session"], Duration::from_secs(60));
+    desk.press("session-0");
+    let texts = desk.texts();
+    assert!(texts.contains("Starting this tab…"), "{texts}");
+    assert!(!texts.contains("conversation is resumed."), "{texts}");
+    desk.daemon.release();
+}
+
 #[test]
 fn showing_a_tab_starts_it_once_and_the_window_does_not_wait() {
     let mut desk = Desk::open(&one_workspace(3, 0));

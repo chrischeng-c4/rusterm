@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Update notice: all tabs must stop</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Roboto+Flex:opsz,wght@8..144,400;8..144,500;8..144,600&amp;display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+*,::before,::after{box-sizing:border-box;border:0 solid #e5e7eb}
+button{font:inherit;color:inherit;background:transparent;border:0;margin:0;padding:0;cursor:pointer}
+.ms{font-family:'Material Symbols Outlined';font-variation-settings:'FILL' 0,'wght' 400,'GRAD' 0,'opsz' 20;line-height:1;user-select:none;display:inline-block}
+</style>
+</helmet>
+<div style="font-family:'Roboto Flex',sans-serif;background:#070d11;color:#e1e9ee;width:1280px;height:1024px;box-sizing:border-box;overflow:hidden;position:relative;display:flex;align-items:center;justify-content:center">
+<div role="application" aria-label="Rusterm window" style="position:relative;width:1280px;height:800px;border-radius:12px;overflow:hidden;background:#121d24;display:flex;flex-direction:column">
+<div style="height:38px;flex-shrink:0;display:flex;align-items:center;background:#0b1419;position:relative">
+<div style="position:absolute;left:14px;top:13px;display:flex;gap:8px;align-items:center"><span style="width:12px;height:12px;border-radius:9999px;background:#ff5f57"></span><span style="width:12px;height:12px;border-radius:9999px;background:#febc2e"></span><span style="width:12px;height:12px;border-radius:9999px;background:#28c840"></span></div>
+<span style="position:absolute;left:0;right:0;text-align:center;font-size:13px;color:#9aaab5">Rusterm — rusterm</span>
+</div>
+<div style="flex:1;display:flex;min-height:0">
+<div role="navigation" aria-label="Workspaces" style="width:220px;flex-shrink:0;background:#0b1419;padding:14px 10px;display:flex;flex-direction:column;gap:4px">
+<span style="font-size:11px;color:#5d6b75;padding:0 8px 6px;letter-spacing:0.04em">WORKSPACES</span>
+<div style="height:32px;display:flex;align-items:center;gap:8px;padding:0 10px;border-radius:8px;background:#1e3a4a;font-size:13px"><span class="ms" aria-hidden="true" style="font-size:18px;color:#cde7f5">folder</span>rusterm</div>
+<div style="height:32px;display:flex;align-items:center;gap:8px;padding:0 10px;border-radius:8px;font-size:13px;color:#9aaab5"><span class="ms" aria-hidden="true" style="font-size:18px">folder</span>rush</div>
+<div style="height:32px;display:flex;align-items:center;gap:8px;padding:0 10px;border-radius:8px;font-size:13px;color:#9aaab5"><span class="ms" aria-hidden="true" style="font-size:18px">folder</span>ember</div>
+</div>
+<div style="flex:1;display:flex;flex-direction:column;min-width:0">
+<div role="tablist" aria-label="Tabs" style="height:36px;flex-shrink:0;display:flex;align-items:flex-end;gap:2px;padding:0 8px;background:#0b1419">
+<div role="tab" aria-selected="true" style="height:32px;display:flex;align-items:center;gap:8px;padding:0 14px;border-radius:8px 8px 0 0;background:#070d11;font-size:13px">claude · restart <span class="ms" aria-hidden="true" style="font-size:14px;color:#5d6b75">close</span></div>
+<div role="tab" style="height:30px;display:flex;align-items:center;padding:0 14px;font-size:13px;color:#9aaab5">zsh</div>
+<div role="tab" style="height:30px;display:flex;align-items:center;padding:0 14px;font-size:13px;color:#9aaab5">cargo test</div>
+</div>
+<div role="status" aria-label="Update notice: all tabs must stop" style="height:40px;flex-shrink:0;display:flex;align-items:center;gap:10px;padding:0 12px 0 16px;background:#4a2320;font-size:13px">
+<span class="ms" aria-hidden="true" style="font-size:18px;color:#FFB4AB">warning</span>
+<span style="flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><b style="font-weight:500">Rusterm 0.7.2 needs a newer rustermd.</b> <span style="color:#e8c4bf">All 9 tabs must stop before it can update. Nothing stops until you confirm.</span></span>
+<button type="button" style="height:28px;padding:0 12px;border-radius:14px;color:#e8c4bf;font-size:13px;font-weight:500">Later</button>
+<button type="button" style="height:28px;padding:0 14px;border-radius:14px;background:#FFB4AB;color:#3a0b07;font-size:13px;font-weight:500">Stop all and update…</button>
+</div>
+<div role="region" aria-label="Terminal" style="flex:1;min-height:0;background:#070d11;padding:14px 18px;font-family:'JetBrains Mono',monospace;font-size:13px;line-height:20px;color:#c9d4da;white-space:pre">~/faberlines/rusterm-wt/restart <span style="color:#8ed0ff">git:(feat/restart-window)</span>
+$ git status --short
+~/faberlines/rusterm-wt/restart <span style="color:#8ed0ff">git:(feat/restart-window)</span>
+$ <span style="display:inline-block;width:8px;height:16px;background:#c9d4da;vertical-align:middle"></span></div>
+</div>
+</div>
+</div>
+<div style="position:absolute;left:0;right:0;bottom:24px;display:flex;justify-content:center"><span style="font-family:'JetBrains Mono',monospace;font-size:12px;color:#9aaab5">Protocol change · one line under the tab strip · “Later” hides it for this build only · the button opens the existing confirmation</span></div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":1024}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>
