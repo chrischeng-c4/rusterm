@@ -342,6 +342,7 @@ fn the_agy_that_was_typed_keeps_the_id_until_its_lock_is_there() {
         message: None,
         progress: None,
         subtasks: 0,
+        job: None,
     };
     let home = Home::new();
     said(&home, A, 120);
