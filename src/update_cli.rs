@@ -355,8 +355,11 @@ fn agy_tabs(list: &Value) -> Option<Vec<String>> {
     let tabs = list["tabs"].as_array()?;
     Some(
         tabs.iter()
-            // A window of an older version does not say that it comes back.
-            .filter(|tab| tab["program"] == "agy" && tab["agy_comes_back"] != true)
+            // A window of an older version does not say whether it comes back.
+            .filter(|tab| match tab["agy_comes_back"].as_bool() {
+                Some(comes_back) => !comes_back,
+                None => tab["program"] == "agy",
+            })
             .filter_map(|tab| tab["name"].as_str().map(str::to_owned))
             .collect(),
     )

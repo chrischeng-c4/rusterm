@@ -15,6 +15,7 @@ use crate::resume_guard::tests::{age, rusterm, tab, Home};
 use crate::{Program, Session};
 
 const A: &str = "11111111-2222-3333-4444-555555555555";
+const B: &str = "66666666-7777-8888-9999-aaaaaaaaaaaa";
 
 fn agent(id: &str, waits: bool) -> AgentSession {
     AgentSession {
@@ -214,12 +215,14 @@ fn the_count_of_the_saved_file_knows_agy() {
     let home = Home::new();
     age(&home.said("x"), 600);
     said(&home, A, 60);
+    said(&home, B, 60);
     let agy = json!({ "kind": "agy", "session_id": A });
+    let other = json!({ "kind": "agy", "session_id": B });
     let file = home.root.join("tabs.json");
     let saved = json!({ "workspaces": [{ "tabs": [
         { "claude_session_id": "x" },
         { "other_agent": agy },
-        { "waiting_claude_session_id": "x", "other_agent": agy },
+        { "waiting_claude_session_id": "x", "other_agent": other },
         {},
     ] }] });
     fs::write(&file, saved.to_string()).unwrap();

@@ -118,6 +118,8 @@ pub(crate) fn saved_tabs(file: &Path) -> Option<Saved> {
     let places = crate::resume_guard::Places::current();
     let mut guards = std::collections::HashMap::new();
     let mut counts = Saved::default();
+    // One conversation is resumed in one tab only.
+    let mut counted = std::collections::HashSet::new();
     for desk in desks {
         let profile = desk["profile"]["id"]
             .as_str()
@@ -140,8 +142,9 @@ pub(crate) fn saved_tabs(file: &Path) -> Option<Saved> {
                 let of = (&places, profile);
                 crate::resume_once::agy_used_last(agy, &claude, of, None, &mut guards)
             });
-            counts.agy += usize::from(takes_agy);
-            match claude.is_empty() && agy.is_none() {
+            let again = takes_agy && !agy.is_some_and(|agy| counted.insert(agy.to_owned()));
+            counts.agy += usize::from(takes_agy && !again);
+            match claude.is_empty() && agy.is_none() || again {
                 true => counts.others += 1,
                 false => counts.resumable += 1,
             }

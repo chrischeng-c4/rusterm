@@ -682,7 +682,10 @@ pub(crate) fn agy_lost_saved(
         let seen = look(pid);
         let app = session.status.as_ref().and_then(|s| s.app.as_deref());
         let in_front = !matches!(seen.look, agy_scan::Look::Unknown | agy_scan::Look::Gone);
-        let is_agy = in_front || crate::Program::from_app(app) == crate::Program::Agy;
+        let app = crate::Program::from_app(app);
+        // One that is stopped or in the background leaves its tab a shell.
+        let behind = seen.agy_there() && app == crate::Program::Shell;
+        let is_agy = in_front || behind || app == crate::Program::Agy;
         if !is_agy || seen.nothing_sent() {
             continue;
         }

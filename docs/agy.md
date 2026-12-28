@@ -236,7 +236,13 @@ with a conversation of both counts as the one that the resume takes. The window 
 a new build that meets an older `rustermd` looks at each terminal once and reads
 the ids from the saved file.
 
-Limits: an id whose `conversations/<id>.db` is gone is still counted as saved. As
+An `agy` that is stopped or in the background, in a tab that shows a shell, is
+named too when the tab keeps no id of it. A conversation that two tabs have is
+counted once.
+
+Limits: a first prompt that is sent just before the stop is confirmed, and a typed
+`agy --no-server -c` before its lock shows, can be taken for an `agy` with no
+conversation. An id whose `conversations/<id>.db` is gone is still counted as saved. As
 for Claude Code, the question of a restart names also the tabs that do not end.
 
 **Rusterm itself will refuse to open one conversation twice**, because `agy` does

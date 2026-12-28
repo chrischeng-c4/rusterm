@@ -1531,7 +1531,7 @@ pub(crate) fn restart_ask(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     // Asked of the tabs as they are now: no look is needed for it.
     let agy_lost = app.agy_lost(
         &|live| sessions.live(live).is_some_and(|l| l.agy_nothing_sent()),
-        &|_| false,
+        &|live| sessions.live(live).is_some_and(|l| l.agy_there()),
     );
     let agy_zh = stop_check::agy_line_zh(&agy_lost);
     Some(match ask.stop {

@@ -130,7 +130,7 @@
 
 另外：
 
-- 需要全部停止時，列出對話不會自動接回的 `agy` 分頁（#412）：`tab.list` 的 `agy_comes_back` 不是 `true` 的那些。有存到 id 的、以及確定還沒送出任何訊息的不列；舊版視窗沒有這個欄位，全部列出。只看得到目前 profile 的分頁，所以說明看的是哪一個 profile；全部停止會結束所有 profile 的分頁。問不到視窗時說無法列出。
+- 需要全部停止時，列出對話不會自動接回的 `agy` 分頁（#412）：`tab.list` 的 `agy_comes_back` 是 `false` 的那些（沒有 `agy` 的分頁是 `null`）。有存到 id 的、以及確定還沒送出任何訊息的不列；舊版視窗沒有這個欄位，全部列出。只看得到目前 profile 的分頁，所以說明看的是哪一個 profile；全部停止會結束所有 profile 的分頁。問不到視窗時說無法列出。
 - Rush daemon 仍是舊版時（#406），說明並指向 [rush-upgrade.md](rush-upgrade.md#從-091-或更早的-daemon-第一次切換)。指令不對它送 signal。
 
 ## 在某一步中斷或失敗時

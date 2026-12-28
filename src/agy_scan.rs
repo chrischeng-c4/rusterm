@@ -75,6 +75,8 @@ pub(crate) struct Seen {
     from: Option<(u32, u64, String)>,
     /// Since when no `agy` is on the terminal.
     gone_since: Option<Instant>,
+    /// An `agy` is on the terminal, in front or not.
+    there: bool,
     /// The `agy` in front holds no lock, and was started without a server.
     unsent: bool,
 }
@@ -127,7 +129,7 @@ impl Seen {
 
     /// Whether an `agy` is on the terminal, in front or not.
     pub(crate) fn agy_there(&self) -> bool {
-        false
+        self.there
     }
 
     /// Looks at the terminal of `shell`. What cannot be told changes nothing.
@@ -164,6 +166,7 @@ impl Seen {
         let terminal = system.terminal(shell)?;
         self.unsent = false;
         let agys: Vec<&Process> = terminal.all.iter().filter(|p| is_agy(p)).collect();
+        self.there = !agys.is_empty();
         if agys.is_empty() {
             let coming = |at| now.saturating_duration_since(at) < COMES_WITHIN;
             if self.typed.is_some_and(coming) {

@@ -6960,7 +6960,13 @@ fn tab_info_json(
 
     let (auto_nudge_effective, auto_nudge_source) = rusterm.resolve_auto_nudge(ws_idx, tab_idx);
     let live = session.live.and_then(|id| sessions.live(id));
-    let agy_comes_back = session.runs_agy() || live.is_some_and(|l| l.agy_nothing_sent());
+    let unsent = live.as_ref().is_some_and(|l| l.agy_nothing_sent());
+    let behind = program == Program::Shell && live.is_some_and(|l| l.agy_there());
+    // `null` for a tab without `agy`.
+    let agy_comes_back = match program {
+        Program::Agy => Some(session.runs_agy() || unsent),
+        _ => behind.then(|| session.kept_agy().is_some() || unsent),
+    };
     Some(serde_json::json!({
         "session_id": session.live,
         "profile_id":rusterm.profile.id,
@@ -6975,7 +6981,7 @@ fn tab_info_json(
         "path": path.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "branch": branch,
         "program": program.label(),
-        "agy_comes_back": program == Program::Agy && agy_comes_back,
+        "agy_comes_back": agy_comes_back,
         "status": if session.not_started() { "not_started" } else { status_str(status) },
         "task_summary": task_summary,
         "claude_session_id": claude_session_id,

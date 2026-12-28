@@ -946,6 +946,14 @@ impl Live {
             .nothing_sent()
     }
 
+    /// Whether an `agy` is on the terminal of the tab, in front or not.
+    pub(crate) fn agy_there(&self) -> bool {
+        self.agy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .agy_there()
+    }
+
     pub(crate) fn agy_slot(&self) -> crate::agy_scan::Slot {
         Arc::clone(&self.agy)
     }
