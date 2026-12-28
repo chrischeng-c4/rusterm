@@ -482,6 +482,29 @@ mod tests {
         assert_eq!(n.body, "A question is waiting in the window");
     }
 
+    /// A question is what the user has to know of at once (review of #474).
+    #[test]
+    fn a_question_soon_after_another_notice_is_notified() {
+        let mut tracker = NotificationTracker::default();
+        let t0 = Instant::now();
+        let done = session(Status::Done, None, None);
+        assert!(tracker.check(2, false, &done, t0).is_some());
+        let mut asking = session(Status::Waiting, None, None);
+        asking.asking = true;
+        let n = tracker
+            .check(2, false, &asking, t0 + Duration::from_secs(1))
+            .expect("a question comes through");
+        assert_eq!(n.title, "auth-service (agy) · needs an answer");
+
+        // Between questions the limit stays, and for the others it does too.
+        let idle = session(Status::Idle, None, None);
+        let at = t0 + Duration::from_secs(2);
+        assert!(tracker.check(2, false, &idle, at).is_none());
+        assert!(tracker.check(2, false, &asking, at).is_none());
+        assert!(tracker.check(2, false, &idle, at).is_none());
+        assert!(tracker.check(2, false, &done, at).is_none());
+    }
+
     #[test]
     fn unfocused_window_notifies_even_for_active_tab() {
         let mut tracker = NotificationTracker::default();

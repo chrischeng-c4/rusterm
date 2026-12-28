@@ -1684,3 +1684,58 @@ fn the_notification_of_a_profile_behind_says_that_its_tab_waits() {
     asked.kill().expect("the caller ends");
     asked.wait().expect("the caller ends");
 }
+
+/// The thumb of the scroll bar is 10 px wide and lies at the right edge of what
+/// scrolls (review of #474).
+#[test]
+fn the_scroll_bar_lies_over_no_text_of_a_question() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let text = "Which of these ways should the sign-in take? ".repeat(6);
+    let about = "It keeps the accounts that exist and needs a second screen. ".repeat(3);
+    let options: Vec<_> = (1..=4)
+        .map(|n| json!({"label": format!("Way {n}"), "description": about}))
+        .collect();
+    let one = json!({"name": "Way", "question": text, "options": options});
+    let asked = caller.ask(&[], &call(&[one]));
+    window.shows("ask-panel");
+    let bounds = measured(&mut window, (1200., 800.));
+    let area = bounds(&window, &scroller(&window));
+    for id in ["ask-question", "ask-option-3"] {
+        let at = bounds(&window, id);
+        assert!(
+            at.x + at.width <= area.x + area.width - 10.,
+            "{id}: {at:?} in {area:?}"
+        );
+    }
+    window.press("ask-close");
+    window.answer_of(asked);
+}
+
+#[test]
+fn the_header_of_long_names_stays_one_line() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let one = |n: usize| question(&format!("WWWWWWW of the web {n}"), "Why?", &["One", "Two"]);
+    let asked = caller.ask(&[], &call(&[one(1), one(2), one(3), one(4)]));
+    window.shows("ask-panel");
+    for size in [(1200., 800.), (1000., 700.), (900., 600.)] {
+        let bounds = measured(&mut window, size);
+        for id in ["ask-title", "ask-by"] {
+            let at = bounds(&window, id);
+            assert!(at.height <= 20., "{size:?} {id} wraps: {at:?}");
+        }
+        // The names are cut, not pushed out of the line.
+        let fold = bounds(&window, "ask-fold");
+        for n in 0..4 {
+            let at = bounds(&window, &format!("ask-tab-{n}"));
+            let name = bounds(&window, &format!("ask-tab-{n}-name"));
+            assert!(name.height <= 20., "{size:?} name {n}: {name:?}");
+            if at.y < fold.y + fold.height {
+                assert!(at.x + at.width <= fold.x, "{size:?} name {n}: {at:?}");
+            }
+        }
+    }
+    window.press("ask-close");
+    window.answer_of(asked);
+}

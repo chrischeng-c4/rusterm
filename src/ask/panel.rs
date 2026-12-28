@@ -178,12 +178,14 @@ fn wrapped(content: &str, style: Style) -> V {
 /// One line. A text node with `text` alone loses the foot of its letters at
 /// these sizes, so this has spans.
 fn label(content: &str, size: f32, color: Color, weight: u16) -> V {
+    once(line_of(content, size, color, weight))
+}
+
+fn line_of(content: &str, size: f32, color: Color, weight: u16) -> Node {
     let style = type_style(size, color, UI_FONT_FAMILY).font_weight(weight);
-    once(
-        Node::new(Role::Text, content)
-            .text_spans(vec![TextSpan::new(content)])
-            .styled(style),
-    )
+    Node::new(Role::Text, content)
+        .text_spans(vec![TextSpan::new(content)])
+        .styled(style)
 }
 
 /// One line that takes the room of its row, and is cut with "…".
@@ -324,8 +326,16 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
     // own.
     let inline = count > 1 && !narrow(app);
     let mut about = vec![
-        medium(&title, 13., ON_SURFACE),
-        plain_line(&format!("{}, {}", one.program.label(), ago(one))),
+        once(line_of(&title, 13., ON_SURFACE, 500).id("ask-title")),
+        once(
+            line_of(
+                &format!("{}, {}", one.program.label(), ago(one)),
+                12.,
+                ON_SURFACE_VARIANT,
+                400,
+            )
+            .id("ask-by"),
+        ),
         group("", Style::default().grow(1.), []),
     ];
     if inline {
@@ -424,7 +434,9 @@ fn name_of(one: &Waiting, n: usize, of: &Of, shares: bool) -> V {
                 true => View::new(
                     one_line(&question.name, 12., color, 500).id(format!("ask-tab-{n}-name")),
                 ),
-                false => medium(&question.name, 12., color),
+                false => once(
+                    line_of(&question.name, 12., color, 500).id(format!("ask-tab-{n}-name")),
+                ),
             },
             pad(6.),
         ])
