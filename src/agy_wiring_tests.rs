@@ -188,4 +188,11 @@ fn a_tab_that_comes_back_with_an_id_is_told_when_its_agy_is_gone() {
         ..AgentSession::agy(A)
     };
     assert!(!attached_again("waits", Some(waits)));
+    // One whose line was typed is told when its `agy` does not come.
+    let asked = AgentSession {
+        waits: true,
+        asked: true,
+        ..AgentSession::agy(A)
+    };
+    assert!(attached_again("asked", Some(asked)));
 }

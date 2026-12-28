@@ -15,6 +15,7 @@ use crate::strip::StripController;
 #[cfg(test)]
 extern crate self as rusterm;
 
+mod agy_resume;
 mod agy_scan;
 #[cfg(test)]
 mod agy_tab_tests;
@@ -588,6 +589,13 @@ impl Session {
         if exit.is_some() {
             return;
         }
+        // The `agy` that Rusterm started is there: its end, or a lock that
+        // does not come, forgets nothing.
+        if matches!(look, agy_scan::Look::Conversation(_) | agy_scan::Look::Gone) {
+            if let Some(agent) = &mut self.other_agent {
+                agent.asked = false;
+            }
+        }
         let held = self.other_agent.as_ref();
         let ours = held.is_none_or(|held| held.kind == other_agent::AGY);
         let app = report.and_then(|report| report.app.as_deref());
@@ -602,6 +610,7 @@ impl Session {
             // tab came back with.
             agy_scan::Look::Running
                 if ours
+                    && !held.is_some_and(|held| held.asked)
                     && Program::from_app(app) == Program::Agy
                     && held.is_some_and(|held| held.waits) =>
             {
@@ -621,6 +630,7 @@ fn apply_started_session(slot: &mut Session, started: Session) {
     // No `agy` is in a new shell yet.
     if let Some(agent) = &mut slot.other_agent {
         agent.waits = true;
+        agent.asked = false;
     }
     slot.folder = started.folder;
     slot.path = started.path;
@@ -2162,11 +2172,18 @@ impl Rusterm {
             if let Some(id) = tab.live {
                 sessions.name_terminal(id, &tab.tab_id);
                 let agent = tab.other_agent.as_ref();
-                if let (Some(live), true) = (sessions.live(id), agent.is_some_and(|a| !a.waits)) {
+                let live = sessions.live(id).filter(|_| agent.is_some());
+                if let Some((live, agent)) = live.zip(agent) {
                     let slot = live.agy_slot();
-                    slot.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .held = true;
+                    let mut seen = slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if agent.asked {
+                        // Its `agy` may be on the way still.
+                        seen.typed(std::time::Instant::now());
+                    } else if !agent.waits {
+                        seen.held = true;
+                    }
                 }
             }
         }
@@ -2844,8 +2861,18 @@ impl Rusterm {
         report: Option<&ProgramStatus>,
         look: &agy_scan::Look,
     ) {
-        if let Some((workspace, tab)) = find_session_location(self, id) {
-            self.workspaces[workspace].sessions[tab].see_agent(exit, report, look);
+        let Some((workspace, tab)) = find_session_location(self, id) else {
+            return;
+        };
+        let tab = &mut self.workspaces[workspace].sessions[tab];
+        let asked = tab.asked_agy();
+        tab.see_agent(exit, report, look);
+        // The line was typed and no `agy` came: the tab says why it waits.
+        if asked && !tab.asked_agy() && *look == agy_scan::Look::Gone {
+            if let Some(waits) = tab.waiting_agy() {
+                let (tab_id, waits) = (tab.tab_id.clone(), waits.to_owned());
+                self.check_agy_first(&tab_id, &waits);
+            }
         }
     }
 
@@ -5251,6 +5278,7 @@ pub(crate) fn restore_closed_tab(
             s.resume_pending = kept.resume_pending;
             s.other_agent = kept.other_agent.map(|agent| other_agent::AgentSession {
                 waits: true,
+                asked: false,
                 ..agent
             });
             s.own_waits = kept.own_waits;
@@ -5258,11 +5286,13 @@ pub(crate) fn restore_closed_tab(
             let held_id = [&s.claude_session_id, &s.waiting_claude_session_id]
                 .iter()
                 .any(|id| id.is_some());
-            if held_id {
+            if held_id || s.waiting_agy().is_some() {
                 // Kept while it is asked about, off this thread.
-                s.program = Program::Claude;
-                s.resume_pending = true;
-                s.restored_status_pending = true;
+                if held_id {
+                    s.program = Program::Claude;
+                    s.resume_pending = true;
+                    s.restored_status_pending = true;
+                }
                 if let Some((id, live)) = s
                     .live
                     .and_then(|id| sessions.live(id).map(|live| (id, live)))
@@ -5809,6 +5839,7 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
                 session.features = features;
                 session.other_agent = agent.map(|agent| other_agent::AgentSession {
                     waits: true,
+                    asked: false,
                     ..agent
                 });
             }
