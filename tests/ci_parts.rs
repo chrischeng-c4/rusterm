@@ -136,6 +136,8 @@ if [[ $build == 1 ]]; then
     [[ " $FAKE_CARGO_FAIL " != *" build "* ]] || exit 101
     exit 0
 fi
+# A run that died while it printed leaves the folder that says so.
+[[ -z "$FAKE_CARGO_STALE_LOCK" ]] || mkdir "$TMPDIR"/test-part.*/printing 2>/dev/null
 status=0
 for run in "${runs[@]}"; do
     echo "start $run" >> "$FAKE_CARGO_LOG"
@@ -402,4 +404,65 @@ fn heavy_files_run_one_at_a_time_and_at_most_three_runs_go_on() {
         }
     }
     assert_eq!(seen, i32::try_from(HEAVY.len()).unwrap());
+}
+
+/// The output of a file comes when it ends, so a hung one would be unknown when
+/// the job reaches its time limit.
+#[test]
+fn each_file_is_named_when_it_starts() {
+    let run = run_part_with_fake_cargo("starts", "2", &[], false);
+    let text = run.text();
+    for target in listed("2") {
+        let start = text.find(&format!("start {target}\n"));
+        let output = text.find(&format!("output of {target}\n"));
+        assert!(start.is_some() && start < output, "{target}: {text}");
+    }
+}
+
+/// A run that dies while it prints must not keep the others waiting until the
+/// job reaches its time limit.
+#[test]
+fn a_print_lock_that_is_left_behind_is_not_waited_for_for_ever() {
+    let dir = std::env::temp_dir().join(format!("ci-parts-{}-stale", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cargo = dir.join("cargo");
+    std::fs::write(&cargo, FAKE_CARGO).unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut child = Command::new(root().join("scripts/test-part.sh"))
+        .arg("1")
+        .env("PATH", path)
+        .env("TMPDIR", &dir)
+        .env("FAKE_CARGO_LOG", dir.join("runs.txt"))
+        .env("FAKE_CARGO_FAIL", "")
+        .env("FAKE_CARGO_MEET", "")
+        .env("FAKE_CARGO_STALE_LOCK", "1")
+        .env("RUSTERM_PRINT_WAIT", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("scripts/test-part.sh starts");
+    let began = std::time::Instant::now();
+    let mut late = false;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        // Without an end of the wait, take the folders away so the test ends.
+        if began.elapsed() > std::time::Duration::from_secs(60) {
+            late = true;
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let _ = std::fs::remove_dir(entry.path().join("printing"));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!late, "it waited for the lock");
+    assert!(status.success(), "{status:?}");
 }
