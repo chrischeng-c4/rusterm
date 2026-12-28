@@ -18,6 +18,8 @@ pub(crate) struct Used {
     pub(crate) ran: Duration,
     /// Its time on a processor or in the line for one.
     pub(crate) ready: Duration,
+    /// When it began, on the clock of [`Sample::taken`].
+    pub(crate) born: Duration,
 }
 
 /// The job in the front of a terminal at one moment.
@@ -25,6 +27,8 @@ pub(crate) struct Sample {
     pub(crate) members: Vec<Used>,
     /// Bytes that were typed and that nobody has read.
     pub(crate) unread: usize,
+    /// When the look began, since the start of the Mac.
+    pub(crate) taken: Duration,
 }
 
 pub(crate) struct Verdict {
@@ -70,7 +74,27 @@ pub(crate) fn sample(program: u32) -> Option<Sample> {
             Err(_) => return None,
         }
     }
-    (!members.is_empty()).then_some(Sample { members, unread })
+    let taken = Duration::ZERO;
+    (!members.is_empty()).then_some(Sample {
+        members,
+        unread,
+        taken,
+    })
+}
+
+/// The processes of the group, when all of them fit into `most`.
+pub(crate) fn listed(group: libc::pid_t, most: usize) -> Option<Vec<libc::pid_t>> {
+    let mut found = vec![0 as libc::pid_t; most];
+    // SAFETY: the size given is that of the buffer.
+    let count = unsafe {
+        libc::proc_listpgrppids(
+            group,
+            found.as_mut_ptr().cast(),
+            std::mem::size_of_val(found.as_slice()) as libc::c_int,
+        )
+    };
+    found.truncate(usize::try_from(count).unwrap_or(0).min(most));
+    Some(found)
 }
 
 fn bsd_info(pid: libc::pid_t) -> Option<libc::proc_bsdinfo> {
@@ -152,6 +176,7 @@ fn used(pid: libc::pid_t, (numer, denom): (u64, u64)) -> io::Result<Used> {
         pid,
         ran: time(info.ri_user_time.saturating_add(info.ri_system_time)),
         ready: time(info.ri_runnable_time),
+        born: Duration::ZERO,
     })
 }
 

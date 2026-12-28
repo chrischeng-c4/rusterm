@@ -111,6 +111,9 @@ struct Shared {
     hidden: fn() -> bool,
     #[cfg(test)]
     open: Arc<AtomicU64>,
+    /// How many first looks the writer keeps.
+    #[cfg(test)]
+    kept: Arc<AtomicU64>,
 }
 
 /// Has the records that this thread starts from now on ask `locked` whether
@@ -152,6 +155,8 @@ impl Record {
         });
         #[cfg(test)]
         let open = Arc::<AtomicU64>::default();
+        #[cfg(test)]
+        let kept = Arc::<AtomicU64>::default();
         let writer = Writer {
             file,
             locked,
@@ -163,6 +168,8 @@ impl Record {
             looks: Vec::new(),
             #[cfg(test)]
             open: Arc::clone(&open),
+            #[cfg(test)]
+            kept: Arc::clone(&kept),
         };
         let started = std::thread::Builder::new()
             .name("slow-record".into())
@@ -179,6 +186,8 @@ impl Record {
             hidden,
             #[cfg(test)]
             open,
+            #[cfg(test)]
+            kept,
         })))
     }
 
@@ -222,6 +231,11 @@ impl Record {
             #[cfg(test)]
             self.0.open.fetch_sub(1, Ordering::AcqRel);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn looks_for_test(&self) -> u64 {
+        self.0.kept.load(Ordering::Acquire)
     }
 
     /// A line as each other one, without waiting until something is late.
@@ -347,6 +361,8 @@ struct Writer {
     looks: Vec<Look>,
     #[cfg(test)]
     open: Arc<AtomicU64>,
+    #[cfg(test)]
+    kept: Arc<AtomicU64>,
 }
 
 impl Writer {
@@ -355,6 +371,8 @@ impl Writer {
         // When the lock is asked for next while the window has turns.
         let mut looks_at = Instant::now() + LOOKS;
         loop {
+            #[cfg(test)]
+            self.kept.store(self.looks.len() as u64, Ordering::Release);
             let now = Instant::now();
             let awake = !self.turns.asleep.load(Ordering::SeqCst);
             let due = self.watched.iter().map(|watch| watch.due);

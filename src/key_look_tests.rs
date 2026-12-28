@@ -2,7 +2,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use crate::home::Alone as _;
-use crate::key_look::{sample, verdict, Sample, Used, Verdict};
+use crate::key_look::{listed, sample, verdict, Sample, Used, Verdict};
 use crate::terminal::{SpawnOptions, Terminal};
 
 const fn ms(n: u64) -> Duration {
@@ -14,10 +14,12 @@ fn job(unread: usize, members: &[(i32, u64, u64)]) -> Sample {
         pid,
         ran: ms(ran),
         ready: ms(ready),
+        born: ms(1),
     });
     Sample {
         members: members.collect(),
         unread,
+        taken: ms(0),
     }
 }
 
@@ -71,6 +73,16 @@ fn the_programs_of_a_job_are_added_up() {
     assert_eq!((found.ran, found.waited), (ms(250), ms(10)));
 }
 
+/// One that was there at the first look and was not seen then, as a job that
+/// was stopped: what it used before is not known.
+#[test]
+fn an_older_process_that_was_not_seen_gives_no_verdict() {
+    let mut before = job(0, &[(5, 0, 0)]);
+    before.taken = ms(10);
+    let after = job(0, &[(5, 0, 0), (6, 1000, 1000)]);
+    assert!(verdict(&before, &after, ms(400)).is_none());
+}
+
 fn start(script: &str) -> Terminal {
     let mut options = SpawnOptions::new("/bin/sh", "/").args(["-c", script]);
     options
@@ -119,6 +131,45 @@ fn a_program_that_works_is_found_also_as_a_job_of_a_shell() {
     let script = "set -m; echo ready; read x; /bin/sh -c 'while :; do :; done'";
     let (_, found) = looked(script);
     assert!(found.ran >= ms(100), "ran {:?}", found.ran);
+}
+
+#[test]
+fn a_job_that_comes_to_the_front_again_gives_no_verdict() {
+    // It works while it is behind, and the shell brings it to the front later.
+    let script = "set -m; /usr/bin/perl -e 'my $e = time + 2; 1 while time < $e; sleep 30' & \
+        sleep 3; echo ready; read x; sleep 0.4; fg";
+    let terminal = start(script);
+    terminal.write(b"x\r").expect("write");
+    sleep(ms(100));
+    let before = sample(terminal.pid()).expect("a sample");
+    let began = Instant::now();
+    sleep(ms(600));
+    let after = sample(terminal.pid()).expect("a sample");
+    assert!(after.members.len() > 1, "the job is in front again");
+    let found = verdict(&before, &after, began.elapsed());
+    let found = found.map(|v| (v.was, v.ran));
+    assert_eq!(found, None);
+}
+
+/// A shell is the leader of its own group, so it is listed there too.
+#[test]
+fn the_program_is_counted_once() {
+    let terminal = start("echo ready; sleep 30; :");
+    let found = sample(terminal.pid()).expect("a sample");
+    let program = terminal.pid() as i32;
+    let times = found.members.iter().filter(|m| m.pid == program).count();
+    assert_eq!(times, 1);
+}
+
+/// A list that is cut off, or that there is none of, is not the job.
+#[test]
+fn a_job_that_is_not_listed_in_full_gives_nothing() {
+    let terminal = start("echo ready; sleep 30; :");
+    let group = terminal.pid() as i32;
+    assert!(listed(group, 16).is_some_and(|all| all.len() > 1));
+    assert_eq!(listed(group, 1), None);
+    // Above the largest id of a process.
+    assert_eq!(listed(1_000_000, 16), None);
 }
 
 /// macOS itself holds back a program of the background class: it gets the two
