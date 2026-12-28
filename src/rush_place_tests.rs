@@ -214,3 +214,78 @@ fn a_new_tab_drops_the_old_folder_from_its_path() {
 
     assert_eq!(options.env, [("PATH".into(), OsString::from("/usr/bin"))]);
 }
+
+/// What stands in the way below a made-up home: a file, or a link to a folder
+/// of the user.
+fn block(home: &Path, at: &str, link: bool) -> PathBuf {
+    let path = home.join(at);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let elsewhere = home.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    if link {
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    } else {
+        fs::write(&path, "").unwrap();
+    }
+    elsewhere
+}
+
+#[test]
+fn a_new_folder_that_cannot_be_used_leaves_the_former_one_and_says_why() {
+    let channel = crate::instance_name();
+    let hidden = format!(".{channel}");
+    let places = [
+        hidden.clone(),
+        format!("{hidden}/rush"),
+        format!("{hidden}/rush/shims"),
+    ];
+    for (n, at) in places.iter().enumerate() {
+        for link in [false, true] {
+            let home = Home::new(&format!("blocked-{n}-{link}"));
+            let elsewhere = block(&home.0, at, link);
+
+            let dirs = RushDirs::for_home(&home.0).usable();
+
+            let old = old_root(&home.0, channel);
+            assert_eq!(dirs.root, old, "{at} {link}");
+            assert_eq!(dirs.daemon, old);
+            assert_eq!(dirs.former, None);
+            let what = if link { "a link" } else { "not a folder" };
+            assert_eq!(
+                dirs.problem,
+                Some(format!("Old shim folder · ~/{at} is {what}"))
+            );
+            let rush = copy_into(&dirs.root.join("bin"), COMMIT_ONE, 1);
+            let shims = setup_shims(&dirs.root, &rush).unwrap();
+            assert_eq!(fs::read_link(shims.join("zsh")).unwrap(), rush);
+            assert_eq!(fs::read_dir(elsewhere).unwrap().count(), 0);
+        }
+    }
+}
+
+#[test]
+fn a_new_folder_that_can_be_used_is_kept_and_nothing_is_made_by_looking() {
+    let home = Home::new("usable");
+    let dirs = RushDirs::for_home(&home.0);
+
+    assert_eq!(dirs.clone().usable(), dirs);
+
+    assert_eq!(fs::read_dir(&home.0).unwrap().count(), 0);
+}
+
+#[test]
+fn the_state_of_the_daemon_says_why_the_former_folder_is_used() {
+    let home = Home::new("says");
+    let rush = copy_into(&home.0.join("bin"), COMMIT_ONE, 1);
+    let mut dirs = RushDirs::under(home.0.join("rt"));
+    dirs.problem = Some("Old shim folder · made up".into());
+    let (sent, seen) = std::sync::mpsc::channel();
+
+    let _bridge = RushBridge::start_with(rush, dirs, REPAIR_INTERVAL, move |snapshot| {
+        let _ = sent.send(snapshot.sync_state);
+    })
+    .unwrap();
+
+    let state = seen.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(state, "Old shim folder · made up");
+}

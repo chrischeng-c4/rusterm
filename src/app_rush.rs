@@ -308,6 +308,21 @@ fn check_commit(bundle: &Path, commit: &str) -> io::Result<()> {
     ))
 }
 
+/// The copy of the rush of the app `exe` for the folders `dirs`.
+fn of_app(
+    resolver: &Resolver,
+    exe: &Path,
+    dirs: &crate::rush_bridge::RushDirs,
+    commit: &str,
+    legacy: Option<&Path>,
+) -> io::Result<Option<PathBuf>> {
+    let bin = dirs.root.join("bin");
+    if let Some(former) = dirs.former.as_ref().filter(|_| in_bundle(exe).is_some()) {
+        carry_over(&former.join("bin"), &bin);
+    }
+    resolver.current(exe, &bin, commit, legacy)
+}
+
 /// Lets the first copy in `bin` know the current one in `former`, where the
 /// copies were up to 0.9.2: the daemon can still run it, and the handover to the
 /// new version compares with it (#456). The copies in `former` stay.
@@ -335,11 +350,7 @@ pub(crate) fn current() -> Option<PathBuf> {
     let commit = option_env!(crate::names::var!("RUSH_SHA"))?;
     let dirs = crate::rush_bridge::default_dirs()?;
     let legacy = std::env::var_os("HOME").map(|home| Path::new(&home).join(".local/bin"));
-    let bin = dirs.root.join("bin");
-    if let Some(former) = dirs.former.filter(|_| in_bundle(&exe).is_some()) {
-        carry_over(&former.join("bin"), &bin);
-    }
-    match THIS.current(&exe, &bin, commit, legacy.as_deref()) {
+    match of_app(&THIS, &exe, &dirs, commit, legacy.as_deref()) {
         Ok(copy) => copy,
         Err(error) => {
             eprintln!(
@@ -767,6 +778,26 @@ mod tests {
             None => fs::remove_file(sha).unwrap(),
         }
         scratch.file(&format!("{name}/Contents/MacOS/rusterm"), b"app")
+    }
+
+    #[test]
+    fn the_first_copy_of_an_updated_app_knows_the_one_of_the_former_folder() {
+        let scratch = Scratch::new("first-new");
+        let dirs = crate::rush_bridge::RushDirs::for_home(&scratch.0);
+        let former = dirs.former.as_ref().unwrap().join("bin");
+        let source = scratch.file("old/rush", &program(COMMIT, "old"));
+        let old = install_copy(&source, &former, COMMIT, None).unwrap();
+        let exe = app(&scratch, "Rusterm.app", Some(OTHER), &program(OTHER, "new"));
+
+        let copy = of_app(&Resolver::new(), &exe, &dirs, OTHER, None)
+            .unwrap()
+            .unwrap();
+
+        assert!(copy.starts_with(dirs.root.join("bin")));
+        assert_eq!(
+            copy.with_extension("previous").canonicalize().unwrap(),
+            old.canonicalize().unwrap()
+        );
     }
 
     fn folders(bin: &Path) -> usize {

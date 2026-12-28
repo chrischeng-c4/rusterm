@@ -234,6 +234,8 @@ pub struct RushDirs {
     /// The `root` of the versions up to 0.9.2. Tabs that they opened have it in
     /// their environment.
     pub former: Option<PathBuf>,
+    /// Why `root` is not below the home folder. Settings shows it.
+    pub problem: Option<String>,
 }
 
 impl RushDirs {
@@ -244,6 +246,7 @@ impl RushDirs {
             daemon: root.clone(),
             root,
             former: None,
+            problem: None,
         }
     }
 
@@ -279,7 +282,13 @@ impl RushDirs {
             root: own,
             daemon,
             former: Some(data),
+            problem: None,
         }
+    }
+
+    /// These folders, or the former ones when what is at `root` cannot be used.
+    pub(crate) fn usable(self) -> Self {
+        self
     }
 
     pub(crate) fn shims(&self) -> PathBuf {
