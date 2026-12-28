@@ -9,6 +9,7 @@ use surface_app::{CursorStyle, Key, KeyPress, Modifiers, View};
 use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action};
 
+use super::once::once;
 use super::window::{act, Act, Waiting};
 use crate::live::SessionId;
 use crate::look::{
@@ -168,7 +169,7 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
 
 /// Text that takes as many lines as it needs.
 fn wrapped(content: &str, style: Style) -> V {
-    View::new(
+    once(
         Node::new(Role::Text, content)
             .text_spans(vec![TextSpan::new(content)])
             .styled(style)
@@ -180,7 +181,7 @@ fn wrapped(content: &str, style: Style) -> V {
 /// these sizes, so this has spans.
 fn label(content: &str, size: f32, color: Color, weight: u16) -> V {
     let style = type_style(size, color, UI_FONT_FAMILY).font_weight(weight);
-    View::new(
+    once(
         Node::new(Role::Text, content)
             .text_spans(vec![TextSpan::new(content)])
             .styled(style),
@@ -471,7 +472,7 @@ fn question(app: &Rusterm, one: &Waiting, of: &Of) -> (Vec<V>, V) {
         .text_spans(vec![TextSpan::new(question.text.as_str())])
         .styled(type_style(16., ON_SURFACE, UI_FONT_FAMILY).font_weight(500))
         .shrink_to_fit_width();
-    let mut head = vec![View::new(asks)];
+    let mut head = vec![once(asks)];
     if question.multiple {
         head.push(plain("Choose one or more.", 12., ON_SURFACE_VARIANT));
     }

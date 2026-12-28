@@ -7,6 +7,7 @@
 pub(crate) mod client;
 pub(crate) mod held;
 pub(crate) mod mcp;
+mod once;
 pub(crate) mod panel;
 pub(crate) mod window;
 
