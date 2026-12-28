@@ -63,6 +63,10 @@ pub(crate) struct Seen {
     /// The tab came back to the window with the id of a conversation: that no
     /// `agy` is there is news also when none was seen.
     pub held: bool,
+    /// Since when the line that starts an `agy` is typed, and none was seen.
+    typed: Option<Instant>,
+    /// Counts those lines: a look that began before one is of no use.
+    lines: u64,
     /// The process that the id was read from, and the id.
     from: Option<(u32, u64, String)>,
     /// Since when no `agy` is on the terminal.
@@ -73,10 +77,36 @@ pub(crate) struct Seen {
 /// `agy` a moment before its shell, and that is no end of the conversation.
 const GONE_AFTER: Duration = Duration::from_secs(2);
 
+/// How long a typed line may take until its `agy` is on the terminal.
+const COMES_WITHIN: Duration = Duration::from_secs(30);
+
 /// Shared by the thread that looks and the window.
 pub(crate) type Slot = Arc<Mutex<Seen>>;
 
 impl Seen {
+    /// The line that starts an `agy` goes to the tab at `now`: what was seen
+    /// before is of no use any more.
+    pub(crate) fn typed(&mut self, now: Instant) {
+        *self = Self {
+            held: true,
+            typed: Some(now),
+            lines: self.lines + 1,
+            ..Self::default()
+        };
+    }
+
+    /// Writes back what a look at a copy of the slot found. Returns whether it
+    /// was taken.
+    pub(crate) fn keep(&mut self, looked: Seen) -> bool {
+        if looked.lines != self.lines {
+            return false;
+        }
+        let held = self.held;
+        *self = looked;
+        self.held |= held;
+        true
+    }
+
     /// Looks at the terminal of `shell`. What cannot be told changes nothing.
     /// Returns whether the window has to hear of it.
     pub(crate) fn see(&mut self, shell: u32, system: &dyn Processes, data: &Path) -> bool {
@@ -111,6 +141,10 @@ impl Seen {
         let terminal = system.terminal(shell)?;
         let agys: Vec<&Process> = terminal.all.iter().filter(|p| is_agy(p)).collect();
         if agys.is_empty() {
+            let coming = |at| now.saturating_duration_since(at) < COMES_WITHIN;
+            if self.typed.is_some_and(coming) {
+                return None;
+            }
             let since = *self.gone_since.get_or_insert(now);
             if now.saturating_duration_since(since) < GONE_AFTER {
                 return None;
@@ -119,6 +153,7 @@ impl Seen {
             return Some(Look::Gone);
         }
         self.gone_since = None;
+        self.typed = None;
         // Stopped ones, and those in the background, keep what they had. So
         // does one below another `agy`, which is not the one of the tab.
         let below = |p: &&Process| agys.iter().any(|a| is_below(&terminal.all, p, a.pid));
