@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use crate::claude_session::{self, AssistantTurn};
 use crate::daemon::{DaemonEvent, DaemonState};
 use crate::input_box::{self, Content};
+use crate::judge::{Judge, JudgeFailure, JudgeSettings, Verdict};
 use crate::terminal::{BlockKind, State};
 use crate::Program;
 
@@ -299,6 +300,37 @@ fn has_binary_confirmation_question(text: &str) -> bool {
     en_confirm.iter().any(|p| last_lower.contains(p))
 }
 
+/// A line that is due to be typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Line {
+    pub prompt: String,
+    pub reason: String,
+}
+
+/// A question that the judge was asked about, until its answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ticket {
+    pub session_id: u64,
+    /// The message of the agent.
+    pub text: String,
+}
+
+/// What a due nudge needs next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Due {
+    Nothing,
+    Send(Line),
+    Ask(Ticket),
+}
+
+/// What follows from the answer of the judge.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Judged {
+    pub line: Option<Line>,
+    /// A failure that the user has not heard of yet.
+    pub failed: Option<JudgeFailure>,
+}
+
 #[derive(Clone, Debug)]
 struct PendingNudge {
     scheduled_at: Instant,
@@ -450,6 +482,37 @@ impl AutoNudgeEngine {
                 input_seq_at_schedule: user_input_seq,
             });
         }
+    }
+
+    pub fn set_judge(&mut self, _settings: JudgeSettings) {}
+
+    /// Like [`Self::evaluate_due`], but a judge that is chosen is asked first.
+    /// `from_screen` says that the text was not read from the transcript: such
+    /// a text is never sent out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn due(
+        &mut self,
+        _session_id: u64,
+        _now: Instant,
+        _state: State,
+        _block_kind: Option<BlockKind>,
+        _user_input_seq: u64,
+        _turn: Option<&AssistantTurn>,
+        _from_screen: bool,
+    ) -> Due {
+        Due::Nothing
+    }
+
+    /// The answer for `ticket`, with the tab as it is now.
+    pub fn judged(
+        &mut self,
+        _ticket: &Ticket,
+        _state: State,
+        _block_kind: Option<BlockKind>,
+        _user_input_seq: u64,
+        _answer: Result<Verdict, JudgeFailure>,
+    ) -> Judged {
+        Judged::default()
     }
 
     /// Cancels and forgets all state for a closed tab.
@@ -609,6 +672,9 @@ impl AutoNudgeHandle {
     pub fn nudge_count(&self, session_id: u64) -> u64 {
         locked(&self.engine).nudge_count(session_id)
     }
+
+    /// Takes the place of Claude Haiku.
+    pub fn judge_with(&self, _judge: Arc<dyn Judge>) {}
 
     /// For tests: `gate` gets the session on the worker when its nudge is due,
     /// before anything about it is read.

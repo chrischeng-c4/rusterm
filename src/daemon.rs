@@ -1294,6 +1294,9 @@ impl DaemonState {
         self.emit_event(DaemonEvent::AutoNudgeConfigChanged { global, sessions });
     }
 
+    /// Sets who judges before Auto-Ask (#468).
+    pub fn set_judge(&self, _settings: crate::judge::JudgeSettings) {}
+
     /// Broadcasts that an Auto-Ask nudge fired for `id` so attached GUIs can
     /// render the inline notice strip.
     pub fn notify_auto_nudge_fired(&self, id: SessionId, reason: String, debounce_ms: u64) {

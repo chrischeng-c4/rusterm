@@ -80,6 +80,12 @@ pub struct GlobalFeatureFlags {
     /// Auto-nudge Claude Code to use `AskUserQuestion` on plain-text questions.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_nudge: bool,
+    /// Who judges before Auto-Ask (#468).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::judge::JudgeSettings::is_default"
+    )]
+    pub judge: crate::judge::JudgeSettings,
 }
 
 impl GlobalFeatureFlags {

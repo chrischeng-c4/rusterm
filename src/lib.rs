@@ -71,6 +71,8 @@ use quick_tabs::{
 mod inspector;
 #[cfg(test)]
 mod inspector_tests;
+pub mod judge;
+pub mod judge_claude;
 mod link_box;
 mod link_files;
 pub(crate) mod links;
