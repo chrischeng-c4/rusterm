@@ -531,6 +531,10 @@ pub(crate) fn input_node(session: SessionId) -> String {
     NodeIds::new(session).input
 }
 
+/// See [`Live::agy_news`]: the typed lines, the look, the program that reports
+/// and whether the shell has ended.
+type AgyNews = (u64, crate::agy_scan::Look, Option<String>, bool);
+
 pub(crate) struct Live {
     session_id: SessionId,
     ids: NodeIds,
@@ -551,6 +555,8 @@ pub(crate) struct Live {
     claude_session: Arc<Mutex<Option<ClaudeSessionInfo>>>,
     /// What the scan has seen of an `agy` in this tab (#412).
     agy: crate::agy_scan::Slot,
+    /// What of it the tab took last.
+    agy_taken: RefCell<AgyNews>,
     transport: Arc<dyn SessionTransport>,
     shown: RefCell<Shown>,
     drag: PointDragSession,
@@ -764,6 +770,7 @@ impl Live {
             branch,
             claude_session: Arc::new(Mutex::new(None)),
             agy: Default::default(),
+            agy_taken: Default::default(),
             transport,
             shown,
             drag: PointDragSession::new(),
@@ -957,6 +964,21 @@ impl Live {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .agy_there()
+    }
+
+    /// What the scan says of the `agy` of this tab, when that or the program
+    /// that reports has changed since this was last asked (#412).
+    pub(crate) fn agy_news(&self, app: Option<&str>, ended: bool) -> Option<crate::agy_scan::Look> {
+        let (lines, look) = {
+            let seen = self.agy.lock().unwrap_or_else(PoisonError::into_inner);
+            (seen.lines(), seen.look.clone())
+        };
+        let news = (lines, look, app.map(str::to_owned), ended);
+        let mut taken = self.agy_taken.borrow_mut();
+        (*taken != news).then(|| {
+            *taken = news;
+            taken.1.clone()
+        })
     }
 
     pub(crate) fn agy_slot(&self) -> crate::agy_scan::Slot {

@@ -4054,6 +4054,15 @@ fn window(
                     notify_sink.send(&notification);
                 }
             }
+            // The `agy` of the tab, when the scan says something else of it.
+            let lost = woken_sessions.daemon_unreachable() || state.with(|h| h.quit_confirmed);
+            let app = report.as_ref().and_then(|report| report.app.as_deref());
+            let agy = (!lost).then(|| live.agy_news(app, exit.is_some()));
+            if let Some(agy) = agy.flatten() {
+                set_state.update(|rusterm| {
+                    rusterm.in_owner(id, |h| h.agy_seen(id, exit, report.as_ref(), &agy));
+                });
+            }
             if state.with(|rusterm| rusterm.is_starting(id)) {
                 while_starting((state, set_state), &woken_sessions, |_| {});
             }

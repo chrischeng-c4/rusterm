@@ -5,15 +5,17 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use rusterm::daemon::{DaemonServer, DaemonState, SpawnSessionRequest};
 use rusterm::daemon_client::DaemonClient;
+use rusterm::terminal::SpawnOptions;
 use rusterm::Launch;
 use serde_json::{json, Value};
+use support::home::Alone;
 use support::sh;
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
@@ -30,14 +32,16 @@ fn stand_in() {
     let _held = std::env::var_os("LOCK").map(|path| std::fs::File::create(path).unwrap());
     print!("\x1b]7501;state=idle:app=antigravity\x1b\\");
     std::io::Write::flush(&mut std::io::stdout()).unwrap();
-    if std::env::var_os("STOP").is_some() {
-        // As Ctrl+Z does.
-        // SAFETY: stops this process until it is continued.
-        unsafe { libc::raise(libc::SIGSTOP) };
-    }
-    let end = std::env::var_os("END").map(PathBuf::from);
+    let file = |name| std::env::var_os(name).map(PathBuf::from);
+    let (mut stop, end) = (file("STOP"), file("END"));
     let until = Instant::now() + Duration::from_secs(180);
     while Instant::now() < until && !end.as_ref().is_some_and(|end| end.exists()) {
+        if stop.as_ref().is_some_and(|stop| stop.exists()) {
+            stop = None;
+            // As Ctrl+Z does.
+            // SAFETY: stops this process until it is continued.
+            unsafe { libc::raise(libc::SIGSTOP) };
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -119,8 +123,12 @@ impl Desk {
 
     /// Starts a shell of the tab `n` in `rustermd`, as an earlier window did.
     fn shell(&self, n: usize, script: &str) {
+        self.start(n, sh(script));
+    }
+
+    fn start(&self, n: usize, options: SpawnOptions) {
         let client = DaemonClient::connect(&self.socket).expect("connect");
-        let options = sh(script).env("RUSTERM_TAB_ID", &self.tab(n));
+        let options = options.env("RUSTERM_TAB_ID", &self.tab(n));
         let request = SpawnSessionRequest::from_options("home".into(), options, false);
         client.spawn_session(request).expect("a tab");
     }
@@ -219,9 +227,10 @@ impl Desk {
         tabs.map(|tab| tab["agy_comes_back"].as_bool()).collect()
     }
 
-    fn texts(&self) -> String {
+    /// The text of the question before a stop.
+    fn question(&self) -> String {
         let dom = self.window.as_ref().unwrap().runtime().dom();
-        let mut left = vec![dom.by_id("window").unwrap()];
+        let mut left = vec![dom.by_id("quit-dialog").expect("the question")];
         let mut texts = String::new();
         while let Some(node) = left.pop() {
             let data = dom.get(node).unwrap();
@@ -236,7 +245,7 @@ impl Desk {
     fn stop_all(&mut self) -> String {
         assert!(!self.window().runtime_mut().request_close().expect("close"));
         self.window().draw();
-        let question = self.texts();
+        let question = self.question();
         let stop = "quit-stop-all";
         self.window()
             .runtime_mut()
@@ -269,6 +278,7 @@ fn the_conversation_of_a_running_agy_comes_back_after_all_was_stopped() {
     desk.wait("the ids in the file", |d| d.saved() == want);
     assert_eq!(desk.comes_back(), [Some(true), Some(true)]);
     let question = desk.stop_all();
+    assert!(question.contains("Rusterm"), "{question}");
     assert!(!question.contains("tab-0"), "{question}");
     assert!(!question.contains("tab-1"), "{question}");
     assert_eq!(desk.saved(), want);
@@ -311,23 +321,23 @@ fn an_agy_that_has_ended_is_forgotten() {
 #[test]
 fn a_stopped_agy_and_a_second_one_are_told_apart() {
     let mut desk = Desk::new();
-    let go = desk.base.join("go");
+    let stop = desk.base.join("stop");
     let end = format!("END='{}'", desk.end().display());
-    // `set -m`: the shell gets its terminal back when its `agy` stops.
-    let first = desk.agy(Some(0), "STOP=1");
+    let first = desk.agy(Some(0), &format!("STOP='{}'", stop.display()));
     let second = desk.agy(None, &end);
-    let script = format!(
-        "set -m; {first}; while [ ! -e '{}' ]; do sleep 0.1; done; {second}; read x",
-        go.display()
-    );
-    desk.shell(0, &script);
+    // Unlike `sh`, zsh gets its terminal back when its `agy` stops.
+    let script = format!("setopt monitor; {first}; {second}; read x");
+    let mut zsh = SpawnOptions::new("/bin/zsh", "/")
+        .args(["-f", "-i", "-c", &script])
+        .env("PATH", "/usr/bin:/bin")
+        .env("HISTFILE", "/dev/null");
+    zsh.alone();
+    desk.start(0, zsh);
     desk.save(vec![desk.saved_tab(0)]);
     desk.open("read x");
     let id = desk.id(0);
-    desk.wait("the id of the stopped one", |d| {
-        d.saved() == [Some(id.clone())]
-    });
-    std::fs::write(&go, "").unwrap();
+    desk.wait("the id", |d| d.saved() == [Some(id.clone())]);
+    std::fs::write(&stop, "").unwrap();
     desk.wait("the second one", |d| d.saved() == [None]);
     std::fs::write(desk.end(), "").unwrap();
     desk.wait("the first one again", |d| d.saved() == [Some(id.clone())]);

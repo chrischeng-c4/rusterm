@@ -103,6 +103,11 @@ impl Seen {
         };
     }
 
+    /// How many lines that start an `agy` were typed.
+    pub(crate) fn lines(&self) -> u64 {
+        self.lines
+    }
+
     /// Writes back what a look at a copy of the slot found. Returns whether it
     /// was taken.
     pub(crate) fn keep(&mut self, looked: Seen) -> bool {
