@@ -19,9 +19,9 @@ if [[ "${1:-}" == "--one" ]]; then
     file="$logs/${target// /_}"
     status=0
     SECONDS=0
-    # shellcheck disable=SC2086 # "--test NAME" is two arguments.
     threads=()
     [[ "$target" != --lib ]] || threads=(-- "--test-threads=${RUSTERM_LIB_TEST_THREADS:-6}")
+    # shellcheck disable=SC2086 # "--test NAME" is two arguments.
     cargo test --workspace --locked --no-fail-fast $target ${threads[@]+"${threads[@]}"} \
         >"$file.log" 2>&1 || status=$?
     echo "$status" >"$file.status"
