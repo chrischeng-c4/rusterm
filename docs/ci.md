@@ -27,7 +27,7 @@ A draft cannot be merged, and a push to it brings no check with the name `gate`.
 - `lint`: clippy. `test`: all tests, in two parts (`scripts/test-part.sh`, see below). Both start when `linux` and `files` are done; the tests do not wait for clippy (#487). A red `linux` job starts neither.
 - The last job decides (`scripts/ci-gate.sh`).
 
-A full run takes about 11 to 13 minutes and uses about 25 minutes of macOS, `dmg` about 8 more. The Linux jobs take less than a minute. Before the change of #487 it took 18 to 22 minutes and about 34 minutes of macOS (three runs on `main`, 2026-12-28). The first full run after it took 12 and a half minutes, with no build cache yet; a part builds about 80 seconds faster once `main` has saved one.
+A full run takes about 12 to 15 minutes without a build cache and uses about 25 minutes of macOS, `dmg` about 8 more. The time with a cache is taken from the first runs after #487. The Linux jobs take less than a minute. Before the change of #487 it took 18 to 22 minutes and about 34 minutes of macOS (three runs on `main`, 2026-12-28). A part builds about 80 seconds faster once `main` has saved a cache.
 
 When a draft becomes ready while its run goes on, the new run replaces it. A run by hand and the run of a pull request do not cancel each other.
 
@@ -45,7 +45,7 @@ A part builds all its targets first (`cargo test --no-run`) and then runs severa
 
 - Each file is still one program with the threads of libtest. A lock or a `OnceLock` inside a file keeps its meaning. It does **not** keep two files apart: a new test must not use a fixed folder, socket or port that another file uses too. Put the process id in the name.
 - A new test with a limit of a second or two puts its file into `alone`, and into `ALONE` in `tests/ci_parts.rs`. A long limit and a loop that looks until it is true are better: then the file runs beside others.
-- The output of a file is printed in one piece when the file ends, so the order in the log changes from run to run. A failed file is named again at the end: `failed: --test <name>`.
+- A file is named when it starts (`start --test <name>`). The output of a file is printed in one piece when the file ends, so the order in the log changes from run to run. A failed file is named again at the end: `failed: --test <name>`.
 - Part 1 has the unit tests, the doc tests and the files in `part_1`; part 2 has every other file. So a new file runs without a change. `tests/ci_parts.rs` compares the targets of the two parts with those of Cargo, and lets the script pass nothing to cargo that would choose among the tests of a target.
 - The tests are built with `CARGO_PROFILE_TEST_DEBUG=line-tables-only`: a backtrace still has the file and the line.
 
@@ -65,7 +65,7 @@ A part builds all its targets first (`cargo test --no-run`) and then runs severa
 
 - Each file is still one program with the threads of libtest. A lock or a `OnceLock` inside a file keeps its meaning. It does **not** keep two files apart: a new test must not use a fixed folder, socket or port that another file uses too. Put the process id in the name.
 - A new test with a limit of a second or two puts its file into `alone`, and into `ALONE` in `tests/ci_parts.rs`. A long limit and a loop that looks until it is true are better: then the file runs beside others.
-- The output of a file is printed in one piece when the file ends, so the order in the log changes from run to run. A failed file is named again at the end: `failed: --test <name>`.
+- A file is named when it starts (`start --test <name>`). The output of a file is printed in one piece when the file ends, so the order in the log changes from run to run. A failed file is named again at the end: `failed: --test <name>`.
 - Part 1 has the unit tests, the doc tests and the files in `part_1`; part 2 has every other file. So a new file runs without a change. `tests/ci_parts.rs` compares the targets of the two parts with those of Cargo, and lets the script pass nothing to cargo that would choose among the tests of a target.
 - The tests are built with `CARGO_PROFILE_TEST_DEBUG=line-tables-only`: a backtrace still has the file and the line.
 
