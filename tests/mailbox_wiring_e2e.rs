@@ -454,6 +454,102 @@ fn tab_a_cli_send_and_tab_b_mcp_list_read_show_route_through_real_server() {
     ch_b.stop();
 }
 
+fn is_caller_rejection_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    let is_unimplemented = lower.contains("unknown argument")
+        || lower.contains("unknown subcommand")
+        || lower.contains("unknown method")
+        || lower.contains("unknown tool")
+        || lower.contains("not implemented");
+    if is_unimplemented {
+        return false;
+    }
+    lower.contains("forbidden")
+        || lower.contains("caller")
+        || lower.contains("identity")
+        || lower.contains("peer")
+        || lower.contains("verified")
+        || lower.contains("untrusted")
+        || lower.contains("not allowed")
+}
+
+#[test]
+fn tab_b_mcp_stdio_lists_seven_mail_tools_and_accepts_verified_tab_call() {
+    let temp = TempDir::new("mcp-independent");
+    let store_file = temp.0.join("workspaces.json");
+    let mut win = ControlWindow::open(&temp, Some(store_file));
+    let ((_sid_a, _id_a, ch_a), (_sid_b, _id_b, mut ch_b)) =
+        open_two_synthetic_tabs(&mut win, &temp);
+
+    let tabs_before = win.rpc_ok("tab.list", json!({}));
+
+    let mcp_cmd = format!(
+        "RUSTERM_SOCKET={} {} mcp",
+        sh_quote(&win.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+    );
+    let mcp_input = format!(
+        "{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rusterm_mail_list","arguments":{"limit":10}}}),
+    );
+    let mcp_res = ch_b.run_in_tab(&mut win, &mcp_cmd, mcp_input.as_bytes());
+    assert_eq!(
+        mcp_res.exit_code, 0,
+        "Tab B MCP stdio must exit 0; stderr='{}'",
+        mcp_res.stderr
+    );
+    let lines: Vec<Value> = mcp_res
+        .stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid MCP JSON-RPC line"))
+        .collect();
+    assert_eq!(lines.len(), 2, "expected 2 MCP responses, got {lines:?}");
+
+    let tools = lines[0]["result"]["tools"]
+        .as_array()
+        .expect("tools/list array");
+    for expected in [
+        "rusterm_mail_send",
+        "rusterm_mail_list",
+        "rusterm_mail_read",
+        "rusterm_mail_show",
+        "rusterm_mail_status",
+        "rusterm_mail_reply",
+        "rusterm_mail_withdraw",
+    ] {
+        assert!(
+            tools.iter().any(|t| t["name"] == expected),
+            "MCP tools/list missing {expected}"
+        );
+    }
+
+    assert_ne!(
+        lines[1]["result"]["isError"], true,
+        "verified Tab B rusterm_mail_list call must succeed: {}",
+        lines[1]
+    );
+    let list_payload = lines[1]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("list response text");
+    let parsed: Value = serde_json::from_str(list_payload).expect("valid list JSON payload");
+    assert!(
+        parsed.is_object(),
+        "expected structured mail list response, got {parsed}"
+    );
+
+    let tabs_after = win.rpc_ok("tab.list", json!({}));
+    assert_eq!(
+        tabs_before["tabs"].as_array().unwrap().len(),
+        tabs_after["tabs"].as_array().unwrap().len()
+    );
+    assert_eq!(tabs_before["focused"], tabs_after["focused"]);
+
+    ch_a.stop();
+    ch_b.stop();
+}
+
 #[test]
 fn controller_self_claimed_caller_id_cannot_send_or_read_mail() {
     let temp = TempDir::new("spoof-reject");
@@ -481,14 +577,16 @@ fn controller_self_claimed_caller_id_cannot_send_or_read_mail() {
         .write_all(b"spoofed-from-controller")
         .expect("write spoof body");
     let out = child.wait_with_output().expect("wait spoof CLI");
+    let cli_stdout = String::from_utf8_lossy(&out.stdout);
+    let cli_stderr = String::from_utf8_lossy(&out.stderr);
+    let cli_combined = format!("{cli_stdout}\n{cli_stderr}");
     assert!(
-        !out.status.success(),
-        "controller-spoofed CLI mail send must be refused; stdout='{}' stderr='{}'",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        !out.status.success() && is_caller_rejection_message(&cli_combined),
+        "controller-spoofed CLI mail send must fail with identifiable Forbidden/caller rejection (not unknown argument/subcommand); stdout='{cli_stdout}' stderr='{cli_stderr}'"
     );
 
-    // Raw RPC mail.send carrying a forged `_caller` from outside any tab PTY must also fail.
+    // Raw RPC mail.send carrying a forged `_caller` from outside any tab PTY must also fail
+    // with an identifiable Forbidden/caller rejection (not unknown method).
     let rpc_res = win.rpc(
         "mail.send",
         json!({
@@ -501,10 +599,13 @@ fn controller_self_claimed_caller_id_cannot_send_or_read_mail() {
             }
         }),
     );
-    assert!(
-        rpc_res.is_err(),
-        "controller-forged RPC mail.send must be refused, got {rpc_res:?}"
-    );
+    match rpc_res {
+        Err(err) => assert!(
+            is_caller_rejection_message(&err),
+            "controller-forged RPC mail.send must fail with identifiable Forbidden/caller rejection (not unknown method), got '{err}'"
+        ),
+        Ok(val) => panic!("controller-forged RPC mail.send must be refused, got Ok({val})"),
+    }
 
     ch_a.stop();
     ch_b.stop();
