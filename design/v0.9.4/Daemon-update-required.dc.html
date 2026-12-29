@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Daemon update required</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Roboto+Flex:opsz,wght@8..144,400;8..144,500;8..144,600&amp;display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+*,::before,::after{box-sizing:border-box;border:0 solid #e5e7eb}
+button{font:inherit;color:inherit;background:transparent;border:0;margin:0;padding:0;cursor:pointer}
+.ms{font-family:'Material Symbols Outlined';font-variation-settings:'FILL' 0,'wght' 400,'GRAD' 0,'opsz' 20;line-height:1;user-select:none;display:inline-block}
+</style>
+</helmet>
+<div style="font-family:'Roboto Flex',sans-serif;background:#070d11;color:#e1e9ee;width:1280px;height:1024px;padding:16px 0;box-sizing:border-box;overflow:hidden;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;position:relative">
+<div style="position:relative;display:flex;align-items:center;justify-content:center;width:1280px;height:800px;flex-shrink:0;border-radius:24px;overflow:hidden;background:#121d24"><div  style="display:flex;flex-direction:row;gap:8px;align-items:center;position:absolute;left:16px;top:18px"><span style="width:12px;height:12px;border-radius:9999px;background:#ff5f57"></span><span style="width:12px;height:12px;border-radius:9999px;background:#febc2e"></span><span style="width:12px;height:12px;border-radius:9999px;background:#28c840"></span></div><div  style="display:flex;flex-direction:column;gap:18px;align-items:flex-start;width:600px"><div  style="display:flex;flex-direction:row;gap:0px;align-items:center;width:56px;height:56px;justify-content:center;border-radius:20px;background:#1e3a4a"><span class="ms" aria-hidden="true" style="font-size:28px;color:#cde7f5;">system_update_alt</span></div><span style="font-size:22px;line-height:31px;color:#e1e9ee;font-weight:500;">Rusterm needs a matching version of rustermd</span><span style="font-size:14px;line-height:20px;color:#9aaab5;font-weight:400;max-width:560px">Rusterm was updated, but the background service that runs your tabs (rustermd) is still the previous version. This window cannot show your tabs until the service is updated.</span><div  style="display:flex;flex-direction:column;gap:8px;align-items:flex-start;padding:14px 18px;border-radius:16px;background:#091116"><div  style="display:flex;flex-direction:row;gap:10px;align-items:center;"><span style="width:8px;height:8px;border-radius:9999px;background:#4EE6AA"></span><span style="font-size:13px;line-height:18px;color:#e1e9ee;font-weight:400;"><b style="font-weight:500">9 tabs are still running.</b> Closing this window does not stop them.</span></div><div  style="display:flex;flex-direction:row;gap:10px;align-items:center;"><span style="width:8px;height:8px;border-radius:9999px;background:#FFB95F"></span><span style="font-size:13px;line-height:18px;color:#e1e9ee;font-weight:400;">Updating stops all 9 tabs. Running commands and agent turns end.</span></div></div><div  style="display:flex;flex-direction:row;gap:10px;align-items:center;"><button type="button" style="display:flex;align-items:center;gap:6px;height:30px;border-radius:15px;padding:0 12px;background:#1e3a4a;color:#e1e9ee;font-size:12px;font-weight:500;white-space:nowrap;flex-shrink:0;height:36px;border-radius:18px;padding:0 18px">Close window</button><button type="button" style="display:flex;align-items:center;gap:6px;height:30px;border-radius:15px;padding:0 12px;background:#8ed0ff;color:#0b2538;font-size:12px;font-weight:500;white-space:nowrap;flex-shrink:0;height:36px;border-radius:18px;padding:0 18px">Stop all and update…</button></div><span style="font-size:12px;line-height:17px;color:#9aaab5;font-weight:400;max-width:560px">Afterwards Rusterm reopens your tabs. A Claude tab with a saved session ID runs “claude --resume”. Claude tabs without one, and all other tabs, reopen as plain shells in the same folder.</span></div></div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":1024}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

@@ -73,7 +73,7 @@ When the integration switch is on, `start_hook::agent_args` emits `RUSTERM_AGENT
 - `codex`: `args: ["--no-daemon"]`, `once_flags: ["--no-daemon"]`, `more: { args: ["-c", "hooks.SessionStart=[{hooks=[{type=\"command\",command=<TOML 1.0 basic string>}]}]"], unless: ["hooks"] }`, `commands: { resume, fork }`. The hook command is escaped for both POSIX `sh` single-quoting and TOML 1.0 basic strings (including `U+007F` as `\u007F`).
 - `wt exec` uses the same `once_flags` rule (`launch_args_for`), scanning only arguments before `--` so a task word such as `--no-daemon` is never mistaken for a flag.
 
-**Rush version requirement**: released **Rush 0.9.3** does not yet read `RUSTERM_AGENT_ARGS` or `RUSTERM_START_HOOK`. Typed `agy` and `codex` argument injection and nested-Rush `RUSTERM_START_HOOK` deduplication require an **unreleased Rush build with [rush#366](https://github.com/chrischeng-c4/rush/issues/366)**.
+**Rush version requirement**: paired **Rush 0.9.4** reads `RUSTERM_AGENT_ARGS` and `RUSTERM_START_HOOK` via [rush#366](https://github.com/chrischeng-c4/rush/issues/366). Typing `agy` or `codex` in a new integrated Rush tab adds the isolation flags and start hooks automatically. Nested interactive Rush also avoids duplicating `RUSTERM_START_HOOK`. Rush 0.9.3 and older do not add arguments from `RUSTERM_AGENT_ARGS`, even when Rusterm sets the variable. Already-open tabs keep their original environment. Open a new Rush tab in the updated window to get the new launch setup.
 
 ## Acceptance cases and verification
 
@@ -100,7 +100,7 @@ Verified **10/10 passed** with Rusterm `5ab173f3` (actual `start_hook::agent_arg
 ## Known limits and out-of-scope boundaries
 
 - **Stand-in verification only**: real `claude`, `agy`, `codex` binaries and the `Rusterm.app` GUI window were not launched during automated or joint PTY verification; first-run interactive trust/hook-approval prompts on real agents remain manual checks.
-- **Rush 0.9.3 vs. `rush#366`**: until a Rush release containing `rush#366` ships, typed `agy`/`codex` commands in a shell tab do not receive `RUSTERM_AGENT_ARGS`.
+- **Older Rush and open tabs**: Rush 0.9.3 and older do not add arguments from `RUSTERM_AGENT_ARGS`, and already-open tabs keep their original environment. See [Typed shell commands and Rush](#typed-shell-commands-and-rush-422-441-444-rush366) above.
 - **Non-Rush shells and full paths**: starting `agy` or `codex` by full path or from a non-Rush shell bypasses Rush and receives no `RUSTERM_AGENT_ARGS`.
 - **Trailing-whitespace directory paths in `tab open --agent`**: rejected before opening a tab so `tab.open`'s `raw.trim()` cannot silently open a sibling directory.
 - **Separate work**: Codex conversation resume (`#443`), Codex cross-tab messaging (`#442`), and the Inspector Start panel (`#75`) are tracked separately.

@@ -93,10 +93,12 @@ with no.
 | `rusterm msg send` run by the agent | asks for permission |
 | `blocked`, `kind=auth` at the start of a signed-in session | seen in one of four starts, for 0.9 s |
 
-An agent in `agy` gets the start text of Rusterm by a [hook](start-hook.md) (a typed
-`agy` needs a Rush that adds it), and its `rusterm msg send`
-asks for a permission: to answer a message, the user has to allow it once or set
-that in `agy`.
+An agent in `agy` gets the start text of Rusterm by a [hook](start-hook.md).
+With Rusterm 0.9.4 and Rush 0.9.4, typing `agy` in a new integrated tab applies
+it automatically. Older Rush versions do not add arguments from
+`RUSTERM_AGENT_ARGS`, and already-open tabs keep their original environment. Its
+`rusterm msg send` still asks for permission, so the user must allow it once or
+configure it in `agy`.
 
 Not measured: a window narrower than 40 columns, the box with more rows than it shows, a `\r` in a
 typed text, Enter on a text that starts with `/`, `!` or `@`, or ends with a
@@ -131,7 +133,7 @@ there.
 
 ## Decisions
 
-**Rusterm starts `agy` with `--no-server`**, for new work and for a resume, and puts `--no-server` (with `once_flags: ["--no-server"]`) in `RUSTERM_AGENT_ARGS` for typed `agy` once Rush implements [rush#366](https://github.com/chrischeng-c4/rush/issues/366) ([start-hook.md](start-hook.md), [agent-launch.md](agent-launch.md)). Then
+**Rusterm starts `agy` with `--no-server`** for `rusterm wt new`, `rusterm tab open --cwd <dir> --agent agy`, and resume. It also puts `--no-server` in `RUSTERM_AGENT_ARGS` with `once_flags: ["--no-server"]`. In a new integrated Rush 0.9.4 tab, typing `agy` adds it automatically via [rush#366](https://github.com/chrischeng-c4/rush/issues/366). Already-open tabs keep their original environment. See [start-hook.md](start-hook.md) and [agent-launch.md](agent-launch.md). Then
 the session is the process of the tab, which is the case that was measured.
 
 **Rusterm's hook is given at start** (#422, decided by the owner on 2026-12-27,
