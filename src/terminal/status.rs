@@ -1594,18 +1594,111 @@ mod tests {
 
     #[test]
     fn loop_status_snapshot_detects_pid_reuse_with_different_born_generation() {
-        let all = job_reports("state=done:app=agy", &[runs(42, 1_000)]);
+        // job_reports uses PGID/sender 7, so the leader member must also be 7.
+        let all = job_reports("state=done:app=agy", &[runs(7, 1_000)]);
         let matching = all
-            .loop_status_snapshot(Some((42, 1_000)))
-            .expect("loop_status_snapshot matching");
-        assert_eq!(matching.job_id, Some(42));
+            .loop_status_snapshot(Some((7, 1_000)))
+            .expect("loop_status_snapshot matching group leader");
+        assert_eq!(matching.job_id, Some(7));
         assert_eq!(matching.job_generation, Some(1_000));
 
-        // Same PID 42 with a different start timestamp (2_000) MUST NOT match 1_000.
-        let reused = all.loop_status_snapshot(Some((42, 2_000)));
+        // Same PGID 7 with a different start timestamp (2_000) MUST NOT match.
         assert!(
-            reused.is_none_or(|s| s.job_generation != Some(2_000)),
-            "PID reuse with a different born timestamp must not match expected generation"
+            all.loop_status_snapshot(Some((7, 2_000))).is_none(),
+            "same PGID with different born timestamp must be rejected"
+        );
+        // Different group (8) MUST NOT match group 7.
+        assert!(
+            all.loop_status_snapshot(Some((8, 1_000))).is_none(),
+            "cross-group lookup must be rejected"
+        );
+    }
+
+    #[test]
+    fn loop_status_snapshot_retains_non_holder_leader_and_rejects_missing_leader() {
+        struct LeaderAndHolder {
+            group: i32,
+            members: Vec<Member>,
+            holder_pid: i32,
+        }
+        impl Look for LeaderAndHolder {
+            fn group(&self) -> i32 {
+                self.group
+            }
+            fn there(&self, job: i32) -> bool {
+                job == self.group
+            }
+            fn members(&self, job: i32) -> Vec<Member> {
+                if job == self.group {
+                    self.members.clone()
+                } else {
+                    Vec::new()
+                }
+            }
+            fn holds_terminal(&self, pid: i32) -> bool {
+                pid == self.holder_pid
+            }
+        }
+
+        // Leader 7 (born 1_000) does NOT hold the terminal; holder 42 (born 2_000) does.
+        let mut with_leader = Records::default();
+        with_leader.apply(parsed("state=done:app=agy").unwrap(), Some(7));
+        with_leader.jobs(
+            SHELL,
+            &LeaderAndHolder {
+                group: 7,
+                members: vec![runs(7, 1_000), runs(42, 2_000)],
+                holder_pid: 42,
+            },
+        );
+        let snap = with_leader
+            .loop_status_snapshot(Some((7, 1_000)))
+            .expect("must retain leader (7, 1_000) even when only holder 42 holds the terminal");
+        assert_eq!(snap.job_id, Some(7));
+        assert_eq!(snap.job_generation, Some(1_000));
+        assert!(with_leader.loop_status_snapshot(Some((7, 9_999))).is_none());
+        assert!(with_leader.loop_status_snapshot(Some((8, 1_000))).is_none());
+
+        // Missing leader info (only holder 42 present) must fail closed for (7, 1_000).
+        let mut missing_leader = Records::default();
+        missing_leader.apply(parsed("state=done:app=agy").unwrap(), Some(7));
+        missing_leader.jobs(
+            SHELL,
+            &LeaderAndHolder {
+                group: 7,
+                members: vec![runs(42, 2_000)],
+                holder_pid: 42,
+            },
+        );
+        assert!(
+            missing_leader
+                .loop_status_snapshot(Some((7, 1_000)))
+                .is_none(),
+            "missing leader identity must fail closed"
+        );
+    }
+
+    #[test]
+    fn loop_status_snapshot_report_seq_tracks_selected_record_not_unrelated_subtask() {
+        let mut all = Records::default();
+        all.apply(parsed("state=working:app=agy").unwrap(), Some(7));
+        all.apply(parsed("state=done:app=agy").unwrap(), Some(7));
+        let done_snap = all
+            .loop_status_snapshot(None)
+            .expect("loop_status_snapshot implemented");
+        assert_eq!(done_snap.state, Some(State::Done));
+        let done_seq = done_snap.report_seq;
+
+        // An unrelated subtask report advances global `self.reports`,
+        // but must NOT advance the selected Done record's own report_seq.
+        all.apply(parsed("id=other:state=idle").unwrap(), Some(7));
+        let after_other = all
+            .loop_status_snapshot(None)
+            .expect("loop_status_snapshot after unrelated report");
+        assert_eq!(after_other.state, Some(State::Done));
+        assert_eq!(
+            after_other.report_seq, done_seq,
+            "unrelated record report must not make stale Done appear newer"
         );
     }
 }
