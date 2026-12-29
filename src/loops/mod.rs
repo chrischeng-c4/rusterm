@@ -137,6 +137,8 @@ pub struct LoopRecord {
     pub paused_individual: bool,
     pub paused_by_global: bool,
     pub pending_review: bool,
+    #[serde(default)]
+    pub last_delivered_report_seq: Option<u64>,
     pub attempts: Vec<DeliveryAttempt>,
 }
 
@@ -326,7 +328,14 @@ struct ActiveTicket {
     binding: LoopBinding,
     expected_job: JobIdentity,
     source: AttemptSource,
+    begin_report_seq: u64,
     invalidated_reason: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TabTurnBarrier {
+    delivered_job: Option<JobIdentity>,
+    delivered_report_seq: u64,
 }
 
 /// Pure in-memory scheduler & state machine driven by an injected fake clock.
@@ -336,6 +345,7 @@ pub struct LoopEngine {
     next_loop_seq: u64,
     next_attempt_id: u64,
     active_tickets: BTreeMap<u64, ActiveTicket>,
+    tab_barriers: BTreeMap<String, TabTurnBarrier>,
 }
 
 impl Default for LoopEngine {
@@ -345,6 +355,7 @@ impl Default for LoopEngine {
             next_loop_seq: 1,
             next_attempt_id: 1,
             active_tickets: BTreeMap::new(),
+            tab_barriers: BTreeMap::new(),
         }
     }
 }
@@ -388,6 +399,7 @@ impl LoopEngine {
             paused_individual: false,
             paused_by_global: false,
             pending_review: false,
+            last_delivered_report_seq: None,
             attempts: Vec::new(),
         };
         self.records.push(record.clone());
@@ -594,7 +606,11 @@ impl LoopEngine {
             .ok_or_else(|| LoopError::NotFound(loop_id.into()))?;
         let mut removed = self.records.remove(idx);
         clear_pending(&mut removed);
-        self.active_tickets.retain(|_, t| t.loop_id != loop_id);
+        for ticket in self.active_tickets.values_mut() {
+            if ticket.loop_id == loop_id && ticket.invalidated_reason.is_none() {
+                ticket.invalidated_reason = Some("投遞途中排程已移除，未送出 Enter");
+            }
+        }
         Ok(removed)
     }
 
@@ -665,8 +681,10 @@ impl LoopEngine {
         if self.records[idx].pending_review {
             return Err(LoopError::PendingReview);
         }
-        if matches!(source, AttemptSource::Scheduled | AttemptSource::Catchup)
-            && now_ms < self.records[idx].next_due_ms
+        if matches!(
+            source,
+            AttemptSource::Scheduled | AttemptSource::Catchup | AttemptSource::Restart
+        ) && now_ms < self.records[idx].next_due_ms
         {
             return Err(LoopError::StoreFailed(format!(
                 "loop not yet due: now={now_ms} < next_due={}",
@@ -725,6 +743,7 @@ impl LoopEngine {
                 binding,
                 expected_job: live_job,
                 source,
+                begin_report_seq: obs.report_seq,
                 invalidated_reason: None,
             },
         );
@@ -733,7 +752,8 @@ impl LoopEngine {
 
     /// Complete a delivery using the exact single-use [`DeliveryTicket`] minted
     /// by [`Self::begin_delivery`]. Callers cannot supply target or expected
-    /// job fields.
+    /// job fields. Thin wrapper for synthetic tests; production daemon code
+    /// must call [`Self::finish_delivery_with_confirm`].
     pub fn finish_delivery(
         &mut self,
         ticket: DeliveryTicket,
@@ -743,6 +763,35 @@ impl LoopEngine {
         now_ms: u64,
         store: &dyn LoopStore,
     ) -> Result<DeliveryOutcome, LoopError> {
+        self.finish_delivery_with_confirm(
+            ticket,
+            pre_enter,
+            paste_ok,
+            buffered_human_keys,
+            now_ms,
+            store,
+            || EnterConfirm::Confirmed,
+        )
+    }
+
+    /// Two-phase delivery completion with an injected Enter-confirmation
+    /// callback. The callback runs only after ticket, target, pause/edit/remove,
+    /// and pre-Enter checks pass, while the persisted store still holds
+    /// `InFlight`. `Delivered` is persisted only after `EnterConfirm::Confirmed`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_delivery_with_confirm<F>(
+        &mut self,
+        ticket: DeliveryTicket,
+        pre_enter: &PreEnterObservation,
+        paste_ok: bool,
+        buffered_human_keys: Vec<u8>,
+        now_ms: u64,
+        store: &dyn LoopStore,
+        confirm_enter: F,
+    ) -> Result<DeliveryOutcome, LoopError>
+    where
+        F: FnOnce() -> EnterConfirm,
+    {
         let active = self
             .active_tickets
             .remove(&ticket.attempt_id)
@@ -754,11 +803,23 @@ impl LoopEngine {
             return Err(LoopError::InvalidTicket);
         }
 
-        let idx = self
-            .records
-            .iter()
-            .position(|r| r.id == ticket.loop_id)
-            .ok_or_else(|| LoopError::NotFound(ticket.loop_id.clone()))?;
+        let Some(idx) = self.records.iter().position(|r| r.id == ticket.loop_id) else {
+            let reason = active
+                .invalidated_reason
+                .unwrap_or("投遞途中排程已移除或分頁已關閉，未送出 Enter");
+            return Ok(DeliveryOutcome {
+                attempt: DeliveryAttempt {
+                    attempt_id: ticket.attempt_id,
+                    at_ms: now_ms,
+                    source: ticket.source,
+                    outcome: AttemptOutcome::UnknownAfterCrash,
+                    reason: reason.into(),
+                },
+                sent_enter: false,
+                cleared_input: false,
+                returned_human_keys: buffered_human_keys,
+            });
+        };
 
         let fail_reason = active
             .invalidated_reason
@@ -774,12 +835,48 @@ impl LoopEngine {
             });
         }
 
+        let confirm = confirm_enter();
+        match confirm {
+            EnterConfirm::Confirmed => {}
+            EnterConfirm::NotSent => {
+                let attempt = self.mark_attempt_unknown(
+                    idx,
+                    ticket.attempt_id,
+                    now_ms,
+                    "未確認 Enter 送出，待人工確認",
+                );
+                let _ = store.save(&self.records);
+                return Ok(DeliveryOutcome {
+                    attempt,
+                    sent_enter: false,
+                    cleared_input: false,
+                    returned_human_keys: buffered_human_keys,
+                });
+            }
+            EnterConfirm::Unknown => {
+                let attempt = self.mark_attempt_unknown(
+                    idx,
+                    ticket.attempt_id,
+                    now_ms,
+                    "Enter 結果不明，待人工確認",
+                );
+                let _ = store.save(&self.records);
+                return Ok(DeliveryOutcome {
+                    attempt,
+                    sent_enter: false,
+                    cleared_input: false,
+                    returned_human_keys: buffered_human_keys,
+                });
+            }
+        }
+
         let mut staged = self.records.clone();
         let delivered_attempt = {
             let rec = &mut staged[idx];
             clear_pending(rec);
             rec.waiting_reason = None;
             rec.next_due_ms = now_ms.saturating_add(rec.interval_ms);
+            rec.last_delivered_report_seq = Some(active.begin_report_seq);
             let att = rec
                 .attempts
                 .iter_mut()
@@ -807,33 +904,19 @@ impl LoopEngine {
         }
 
         self.records = staged;
+        self.tab_barriers.insert(
+            active.binding.tab_id,
+            TabTurnBarrier {
+                delivered_job: Some(active.expected_job),
+                delivered_report_seq: active.begin_report_seq,
+            },
+        );
         Ok(DeliveryOutcome {
             attempt: delivered_attempt,
             sent_enter: true,
             cleared_input: false,
             returned_human_keys: buffered_human_keys,
         })
-    }
-
-    /// Two-phase delivery completion with an injected Enter-confirmation
-    /// callback. Stub only for Batch 3 RED tests.
-    #[allow(clippy::too_many_arguments)]
-    pub fn finish_delivery_with_confirm<F>(
-        &mut self,
-        _ticket: DeliveryTicket,
-        _pre_enter: &PreEnterObservation,
-        _paste_ok: bool,
-        _buffered_human_keys: Vec<u8>,
-        _now_ms: u64,
-        _store: &dyn LoopStore,
-        _confirm_enter: F,
-    ) -> Result<DeliveryOutcome, LoopError>
-    where
-        F: FnOnce() -> EnterConfirm,
-    {
-        Err(LoopError::Unimplemented(
-            "LoopEngine::finish_delivery_with_confirm",
-        ))
     }
 
     pub fn resolve_unknown(
@@ -884,8 +967,11 @@ impl LoopEngine {
             }
         }
         self.records = kept;
-        self.active_tickets
-            .retain(|_, t| t.binding.tab_id != tab_id);
+        for ticket in self.active_tickets.values_mut() {
+            if ticket.binding.tab_id == tab_id && ticket.invalidated_reason.is_none() {
+                ticket.invalidated_reason = Some("投遞途中分頁已關閉，未送出 Enter");
+            }
+        }
         closed
     }
 
@@ -903,6 +989,7 @@ impl LoopEngine {
     pub fn recover_after_restart(&mut self, mut records: Vec<LoopRecord>) -> Result<(), LoopError> {
         validate_loaded_records(&records).map_err(LoopError::StoreFailed)?;
         self.active_tickets.clear();
+        self.tab_barriers.clear();
         for rec in &mut records {
             let mut had_in_flight = false;
             for att in &mut rec.attempts {
@@ -915,6 +1002,20 @@ impl LoopEngine {
             if had_in_flight {
                 rec.pending_review = true;
                 rec.waiting_reason = Some("待查（不重送）".into());
+            } else if !is_paused(rec) && !rec.pending_review {
+                // Re-observe overdue loops after restart so blocked state from a
+                // previous process cannot permanently suppress wake-ups.
+                rec.waiting_reason = None;
+            }
+            if let Some(seq) = rec.last_delivered_report_seq {
+                let entry = self
+                    .tab_barriers
+                    .entry(rec.binding.tab_id.clone())
+                    .or_insert(TabTurnBarrier {
+                        delivered_job: None,
+                        delivered_report_seq: seq,
+                    });
+                entry.delivered_report_seq = entry.delivered_report_seq.max(seq);
             }
             self.bump_counters_for(rec);
         }
@@ -978,11 +1079,20 @@ impl LoopEngine {
             };
         }
 
-        // 4. Post-send completion barrier.
+        // 4. Post-send completion barrier (must see a newer report_seq after last delivery).
         if !obs.previous_turn_completed {
             return GateDecision::Wait {
                 reason: "等待前一輪完成".into(),
             };
+        }
+        if let Some(barrier) = self.tab_barriers.get(&rec.binding.tab_id) {
+            let same_or_unknown_job =
+                barrier.delivered_job.is_none() || obs.live_job == barrier.delivered_job;
+            if same_or_unknown_job && obs.report_seq <= barrier.delivered_report_seq {
+                return GateDecision::Wait {
+                    reason: "等待前一輪完成".into(),
+                };
+            }
         }
 
         // 5. Question state on source tab (including routed / folded / unverifiable).

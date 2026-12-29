@@ -625,15 +625,23 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
     );
 
     // 3. Same job_id with different generation mid-delivery -> UnknownAfterCrash.
-    // Previous finish was at 60_100, so next_due_ms is 120_100.
+    // Previous finish was at 60_100 (report_seq=1), so next_due_ms is 120_100
+    // and reusing report_seq=1 must remain blocked until a newer Working -> Done arrives.
+    assert!(matches!(
+        engine.evaluate_gate(&rec.id, &ready_obs("tab-1", "conv-1", job(100, 1))),
+        Ok(GateDecision::Wait { .. })
+    ));
+    let mut working_2 = ready_obs("tab-1", "conv-1", job(100, 1));
+    working_2.status = Some(AgentStatus::Working);
+    working_2.report_seq = 2;
+    assert!(matches!(
+        engine.evaluate_gate(&rec.id, &working_2),
+        Ok(GateDecision::Wait { .. })
+    ));
+    let mut done_3 = ready_obs("tab-1", "conv-1", job(100, 1));
+    done_3.report_seq = 3;
     let t_gen = engine
-        .begin_delivery(
-            &rec.id,
-            AttemptSource::Scheduled,
-            &ready_obs("tab-1", "conv-1", job(100, 1)),
-            120_100,
-            &store,
-        )
+        .begin_delivery(&rec.id, AttemptSource::Scheduled, &done_3, 120_100, &store)
         .expect("begin gen");
     let gen_out = engine
         .finish_delivery(
@@ -859,9 +867,25 @@ fn same_tab_serializes_two_due_loops_isolates_other_tab_and_avoids_busy_loop() {
         Ok(GateDecision::Wait { .. })
     ));
 
-    // After new work/completion report arrives, second loop (b) may proceed.
-    assert_eq!(
+    // Reusing the exact same Done (report_seq=1) even with previous_turn_completed=true
+    // MUST remain blocked until a newer Working -> Done arrives on the same job.
+    assert!(matches!(
         engine.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1))),
+        Ok(GateDecision::Wait { .. })
+    ));
+    let mut working_after_a = ready_obs("tab-1", "conv-1", job(5, 1));
+    working_after_a.status = Some(AgentStatus::Working);
+    working_after_a.report_seq = 2;
+    assert!(matches!(
+        engine.evaluate_gate(&b.id, &working_after_a),
+        Ok(GateDecision::Wait { .. })
+    ));
+
+    // After new work/completion report arrives, second loop (b) may proceed.
+    let mut done_after_a = ready_obs("tab-1", "conv-1", job(5, 1));
+    done_after_a.report_seq = 3;
+    assert_eq!(
+        engine.evaluate_gate(&b.id, &done_after_a),
         Ok(GateDecision::Allow {
             live_job: job(5, 1)
         })
