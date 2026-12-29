@@ -1850,6 +1850,18 @@ impl Sessions {
         }
     }
 
+    /// Returns keyboard focus to terminal `id` after an Enter-submitted ask panel,
+    /// ignoring any trailing auto-repeats of that same held Enter key.
+    pub(crate) fn focus_after_enter(&self, id: SessionId) {
+        if self.background_request.get() {
+            return;
+        }
+        if let Some(live) = self.live(id) {
+            live.ignore_next_enter_repeat();
+        }
+        self.focus(Some(id));
+    }
+
     /// Says which session the window shows.
     pub fn show(&self, visible: Option<SessionId>) {
         if self.background_request.get() {

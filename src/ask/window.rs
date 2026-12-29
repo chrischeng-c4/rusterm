@@ -2,13 +2,15 @@
 //! question belongs to the terminal that asked (`session_id`). It lives only
 //! here and only while its caller is connected.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use surface_app::AccessibilityPress;
+use weave_desktop::Action;
 
 use super::held::TOKEN;
 use super::Question;
@@ -48,6 +50,22 @@ pub(crate) struct Asks {
     pub news: Vec<SessionId>,
 }
 
+/// The question step and edit state that a panel control was drawn for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StepContext {
+    pub at: usize,
+    pub editing: bool,
+}
+
+/// Press leases scoped to one `(draft.at, draft.editing.is_some())` step.
+/// Replacing them on every step change makes Surface cancel any held pointer
+/// or Space press on controls that reuse the same role and stable ID.
+#[derive(Default)]
+struct StepPresses {
+    step: Option<StepContext>,
+    handles: HashMap<String, AccessibilityPress<Action>>,
+}
+
 pub(crate) struct Waiting {
     /// Names this question. Whatever the panel does carries it.
     pub token: String,
@@ -58,8 +76,10 @@ pub(crate) struct Waiting {
     pub draft: Draft,
     pub since: Instant,
     pub program: Program,
-    /// Most recent primary pointer-down position on a panel control.
-    pub last_pointer_pos: Cell<Option<(f32, f32)>>,
+    /// Most recent primary pointer-down `(control_id, position)` on a panel control.
+    pending_pointer: RefCell<Option<(String, (f32, f32))>>,
+    /// Per-step leased press handles for controls that share IDs across steps.
+    presses: RefCell<StepPresses>,
     reply: SyncSender<ControlResponse>,
     request: Value,
 }
@@ -93,6 +113,50 @@ pub(crate) struct Draft {
 }
 
 impl Waiting {
+    pub(crate) fn step_context(&self) -> StepContext {
+        StepContext {
+            at: self.draft.at,
+            editing: self.draft.editing.is_some(),
+        }
+    }
+
+    pub(crate) fn matches_step(&self, ctx: StepContext) -> bool {
+        self.step_context() == ctx
+    }
+
+    pub(crate) fn record_pending_pointer(&self, control_id: &str, pos: (f32, f32)) {
+        *self.pending_pointer.borrow_mut() = Some((control_id.to_owned(), pos));
+    }
+
+    pub(crate) fn clear_pending_pointer(&self) {
+        *self.pending_pointer.borrow_mut() = None;
+    }
+
+    fn take_pointer_for(&self, control_id: Option<&str>) -> Option<(f32, f32)> {
+        let recorded = self.pending_pointer.borrow_mut().take()?;
+        let id = control_id?;
+        (recorded.0 == id).then_some(recorded.1)
+    }
+
+    /// Returns a step-scoped press lease for `control_id`.
+    pub(crate) fn press_handle(
+        &self,
+        control_id: &str,
+        build: impl FnOnce() -> Action,
+    ) -> AccessibilityPress<Action> {
+        let step = self.step_context();
+        let mut presses = self.presses.borrow_mut();
+        if presses.step != Some(step) {
+            presses.step = Some(step);
+            presses.handles.clear();
+        }
+        presses
+            .handles
+            .entry(control_id.to_owned())
+            .or_insert_with(|| AccessibilityPress::new(build()))
+            .clone()
+    }
+
     /// Whether the question `at` has an answer.
     pub(crate) fn is_answered(&self, at: usize) -> bool {
         !self.draft.picks[at].is_empty() || !self.draft.own[at].trim().is_empty()
@@ -187,11 +251,20 @@ impl Asks {
         self.waiting.iter_mut().find(|one| one.session == session)
     }
 
-    /// The question `token`, when the terminal still shows it and it takes
-    /// what the user does.
-    fn shown_mut(&mut self, session: SessionId, token: &str) -> Option<&mut Waiting> {
+    /// The question `token`, when the terminal still shows it, it takes what
+    /// the user does, and (if provided) it is still on `step`.
+    fn shown_mut(
+        &mut self,
+        session: SessionId,
+        token: &str,
+        step: Option<StepContext>,
+    ) -> Option<&mut Waiting> {
         let one = self.of_mut(session)?;
-        Some(one).filter(|one| one.token == token && one.fresh.is_none())
+        Some(one).filter(|one| {
+            one.token == token
+                && one.fresh.is_none()
+                && step.is_none_or(|ctx| one.matches_step(ctx))
+        })
     }
 
     /// Another question of `session` came to the front.
@@ -314,7 +387,8 @@ pub(crate) fn take(shared: Shared, envelope: ControlEnvelope) {
                     },
                     since: Instant::now(),
                     program,
-                    last_pointer_pos: Cell::new(None),
+                    pending_pointer: RefCell::new(None),
+                    presses: RefCell::new(StepPresses::default()),
                     reply,
                     request: id,
                 });
@@ -426,6 +500,7 @@ pub(crate) enum Act {
     /// The Next / Answer / Send answers button.
     Go {
         from_key: bool,
+        from_enter: bool,
     },
     Back,
     /// ArrowLeft / ArrowRight question switch (-1 or +1), optionally recording
@@ -457,20 +532,21 @@ fn begin_edit_from_review(one: &mut Waiting, to: usize) {
     one.draft.enter_guard_until = None;
 }
 
-fn record_transition_click(one: &mut Waiting, from_key: bool) {
+fn record_transition_click(one: &mut Waiting, from_key: bool, pointer_control: Option<&str>) {
     if from_key {
+        one.clear_pending_pointer();
         one.draft.last_transition_click = None;
-    } else if let Some(pos) = one.last_pointer_pos.take() {
+    } else if let Some(pos) = one.take_pointer_for(pointer_control) {
         one.draft.last_transition_click = Some((Instant::now(), pos));
     } else {
         one.draft.last_transition_click = None;
     }
 }
 
-fn advance_from(one: &mut Waiting, from_key: bool) {
+fn advance_from(one: &mut Waiting, from_key: bool, pointer_control: Option<&str>) {
     let count = one.questions.len();
     let at = one.draft.at;
-    record_transition_click(one, from_key);
+    record_transition_click(one, from_key, pointer_control);
     one.draft.notice = None;
 
     if one.draft.editing.is_some() {
@@ -517,13 +593,16 @@ fn advance_from(one: &mut Waiting, from_key: bool) {
 }
 
 /// Does what the panel of the question `token` says. A question that is gone,
-/// or that has just come to the front, takes nothing. Returns `true` when the
-/// action applied (so callers only move focus when something happened).
+/// that has just come to the front, or whose step no longer matches `step`
+/// takes nothing. Returns `true` when the action applied (so callers only
+/// move focus when something happened).
 pub(crate) fn act(
     shared: Shared,
     sessions: &Rc<Sessions>,
     id: SessionId,
     token: &str,
+    step: Option<StepContext>,
+    pointer_control: Option<&str>,
     act: Act,
 ) -> bool {
     if matches!(act, Act::Noop) {
@@ -531,9 +610,10 @@ pub(crate) fn act(
     }
     let mut applied = false;
     let mut sent = None;
+    let mut submitted_by_enter = false;
     let mut next = None;
     shared.1.update(|h| {
-        let Some(one) = h.asks.shown_mut(id, token) else {
+        let Some(one) = h.asks.shown_mut(id, token, step) else {
             return;
         };
         let count = one.questions.len();
@@ -545,6 +625,7 @@ pub(crate) fn act(
                     return;
                 };
                 if option < question.options.len() {
+                    one.clear_pending_pointer();
                     one.draft.focus[at] = option;
                     one.draft.enter_guard_until = None;
                     applied = true;
@@ -557,6 +638,7 @@ pub(crate) fn act(
                 if option >= question.options.len() {
                     return;
                 }
+                one.clear_pending_pointer();
                 one.draft.focus[at] = option;
                 one.draft.enter_guard_until = None;
                 one.draft.notice = None;
@@ -586,11 +668,12 @@ pub(crate) fn act(
                 one.draft.own[at].clear();
                 one.draft.notice = None;
                 if count == 1 {
+                    record_transition_click(one, from_key, pointer_control);
                     // Keep explicit final confirmation on a single-question call
                     // even after a pointer click (focus moves to Answer).
                     one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
                 } else {
-                    advance_from(one, from_key);
+                    advance_from(one, from_key, pointer_control);
                 }
                 applied = true;
             }
@@ -608,9 +691,10 @@ pub(crate) fn act(
                 one.draft.picks[at].insert(option);
                 one.draft.notice = None;
                 if count == 1 {
+                    record_transition_click(one, true, None);
                     one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
                 } else {
-                    advance_from(one, true);
+                    advance_from(one, true, None);
                 }
                 applied = true;
             }
@@ -646,21 +730,23 @@ pub(crate) fn act(
                     one.draft.notice = None;
                     if count == 1 {
                         if (0..count).all(|i| one.is_answered(i)) {
+                            submitted_by_enter = true;
                             sent = Some(finish(h, id));
                             mark(h, id);
                         }
                     } else {
-                        advance_from(one, true);
+                        advance_from(one, true, None);
                     }
                     applied = true;
                 } else if count == 1 {
                     if (0..count).all(|i| one.is_answered(i)) {
+                        submitted_by_enter = true;
                         sent = Some(finish(h, id));
                         mark(h, id);
                         applied = true;
                     }
                 } else if one.is_answered(at) {
-                    advance_from(one, true);
+                    advance_from(one, true, None);
                     applied = true;
                 } else {
                     one.draft.notice =
@@ -668,16 +754,21 @@ pub(crate) fn act(
                     applied = true;
                 }
             }
-            Act::Go { from_key } if at == count || count == 1 => {
+            Act::Go {
+                from_key,
+                from_enter,
+            } if at == count || count == 1 => {
                 if from_key && one.enter_guarded() {
                     return;
                 }
                 if (0..count).all(|i| one.is_answered(i)) {
+                    submitted_by_enter = from_enter;
                     sent = Some(finish(h, id));
                     mark(h, id);
                     applied = true;
                 } else if at == count {
                     if let Some(missed) = (0..count).find(|&i| !one.is_answered(i)) {
+                        record_transition_click(one, from_key, pointer_control);
                         one.draft.at = missed;
                         one.draft.notice = Some(format!(
                             "Please answer \"{}\" first.",
@@ -687,12 +778,12 @@ pub(crate) fn act(
                     }
                 }
             }
-            Act::Go { from_key } => {
+            Act::Go { from_key, .. } => {
                 if from_key && one.enter_guarded() {
                     return;
                 }
                 if one.is_answered(at) {
-                    advance_from(one, from_key);
+                    advance_from(one, from_key, pointer_control);
                 } else {
                     one.draft.notice =
                         Some("Choose at least one option or write your own answer.".to_owned());
@@ -700,6 +791,7 @@ pub(crate) fn act(
                 applied = true;
             }
             Act::Back => {
+                record_transition_click(one, pointer_control.is_none(), pointer_control);
                 if let Some(backup) = one.draft.editing.take() {
                     one.draft.picks[backup.at] = backup.picks;
                     one.draft.own[backup.at] = backup.own;
@@ -727,12 +819,16 @@ pub(crate) fn act(
                     let next_at =
                         (at as isize + delta).clamp(0, count.saturating_sub(1) as isize) as usize;
                     if next_at != at {
+                        one.clear_pending_pointer();
+                        one.draft.last_transition_click = None;
                         one.draft.at = next_at;
                         one.draft.notice = None;
                         one.draft.enter_guard_until = None;
                         applied = true;
                     }
                 } else if at == count && delta < 0 {
+                    one.clear_pending_pointer();
+                    one.draft.last_transition_click = None;
                     one.draft.at = count.saturating_sub(1);
                     one.draft.notice = None;
                     one.draft.enter_guard_until = None;
@@ -743,6 +839,7 @@ pub(crate) fn act(
                 if one.draft.editing.is_some() {
                     return;
                 }
+                record_transition_click(one, pointer_control.is_none(), pointer_control);
                 if at == count {
                     begin_edit_from_review(one, to);
                 } else {
@@ -753,10 +850,12 @@ pub(crate) fn act(
                 applied = true;
             }
             Act::EditFromReview(to) => {
+                record_transition_click(one, pointer_control.is_none(), pointer_control);
                 begin_edit_from_review(one, to);
                 applied = true;
             }
             Act::CancelEdit => {
+                record_transition_click(one, pointer_control.is_none(), pointer_control);
                 if let Some(backup) = one.draft.editing.take() {
                     one.draft.picks[backup.at] = backup.picks;
                     one.draft.own[backup.at] = backup.own;
@@ -767,6 +866,7 @@ pub(crate) fn act(
                 applied = true;
             }
             Act::Fold(folded) => {
+                one.clear_pending_pointer();
                 one.draft.folded = folded;
                 applied = true;
             }
@@ -791,7 +891,11 @@ pub(crate) fn act(
     for id in take_news(shared) {
         sessions.wake(id);
     }
-    sessions.focus(Some(id));
+    if submitted_by_enter {
+        sessions.focus_after_enter(id);
+    } else {
+        sessions.focus(Some(id));
+    }
     if let Some(seq) = answered {
         sessions.after(id, seq, ANSWERED);
     }
@@ -876,7 +980,8 @@ mod tests {
             draft: Draft::default(),
             since: Instant::now(),
             program: Program::Claude,
-            last_pointer_pos: Cell::new(None),
+            pending_pointer: RefCell::new(None),
+            presses: RefCell::new(StepPresses::default()),
             reply: reply.clone(),
             request: Value::Null,
         };
@@ -884,16 +989,59 @@ mod tests {
             waiting: vec![waiting("a"), waiting("b")],
             ..Asks::default()
         };
-        assert!(asks.shown_mut(7, "a").is_some());
-        assert!(asks.shown_mut(7, "b").is_none());
+        assert!(asks.shown_mut(7, "a", None).is_some());
+        assert!(asks.shown_mut(7, "b", None).is_none());
         asks.waiting.remove(0);
         let line = asks.freshen(7);
-        assert!(asks.shown_mut(7, "a").is_none(), "it is gone");
-        assert!(asks.shown_mut(7, "b").is_none(), "it has just come");
+        assert!(asks.shown_mut(7, "a", None).is_none(), "it is gone");
+        assert!(
+            asks.shown_mut(7, "b", None).is_none(),
+            "it has just come"
+        );
         assert_eq!(asks.waiting[0].fresh, line);
         asks.waiting[0].fresh = None;
-        assert!(asks.shown_mut(7, "b").is_some());
+        assert!(asks.shown_mut(7, "b", None).is_some());
         // The one that is gone takes nothing, also when the other one is old.
-        assert!(asks.shown_mut(7, "a").is_none());
+        assert!(asks.shown_mut(7, "a", None).is_none());
+    }
+
+    #[test]
+    fn stale_step_action_does_not_modify_current_question() {
+        let (reply, _answers) = std::sync::mpsc::sync_channel(1);
+        let mut asks = Asks {
+            waiting: vec![Waiting {
+                token: "a".to_owned(),
+                fresh: None,
+                session: 7,
+                questions: Vec::new().into(),
+                draft: Draft {
+                    at: 1,
+                    ..Draft::default()
+                },
+                since: Instant::now(),
+                program: Program::Claude,
+                pending_pointer: RefCell::new(None),
+                presses: RefCell::new(StepPresses::default()),
+                reply,
+                request: Value::Null,
+            }],
+            ..Asks::default()
+        };
+        let q1 = StepContext {
+            at: 0,
+            editing: false,
+        };
+        let q2 = StepContext {
+            at: 1,
+            editing: false,
+        };
+        let q2_edit = StepContext {
+            at: 1,
+            editing: true,
+        };
+        assert!(asks.shown_mut(7, "a", Some(q1)).is_none());
+        assert!(asks.shown_mut(7, "a", Some(q2)).is_some());
+        assert!(asks.shown_mut(7, "a", Some(q2_edit)).is_none());
+        assert!(asks.shown_mut(7, "old", Some(q2)).is_none());
     }
 }

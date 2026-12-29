@@ -568,6 +568,8 @@ pub(crate) struct Live {
     /// The view was moved since the user typed. The screen that shows it can
     /// be late.
     moved: Cell<bool>,
+    /// Ignores held Enter auto-repeats right after submitting an ask panel via Enter.
+    ignore_enter_repeat: Cell<bool>,
 }
 
 fn rgb(color: Color) -> (u8, u8, u8) {
@@ -778,6 +780,7 @@ impl Live {
             waker: RefCell::new(None),
             copies: RefCell::default(),
             moved: Cell::new(false),
+            ignore_enter_repeat: Cell::new(false),
         })
     }
 
@@ -1722,8 +1725,19 @@ impl Live {
         );
     }
 
+    /// Ignores auto-repeated unmodified Enter presses until another key, text, or pointer down arrives.
+    pub(crate) fn ignore_next_enter_repeat(&self) {
+        self.ignore_enter_repeat.set(true);
+    }
+
     /// What a key press does, or `None` when it is not for the terminal.
     pub fn key(self: &Rc<Self>, press: &KeyPress) -> Option<Action> {
+        if self.ignore_enter_repeat.get() {
+            if press.repeat && press.key == Key::Enter && press.modifiers.is_empty() {
+                return Some(action(|| {}));
+            }
+            self.ignore_enter_repeat.set(false);
+        }
         let command = Modifiers {
             meta: true,
             ..Modifiers::default()
@@ -1783,6 +1797,7 @@ impl Live {
 
     /// Text that was typed or that an input method committed.
     pub fn text(&self, text: &str) {
+        self.ignore_enter_repeat.set(false);
         if !text.is_empty() {
             let _part = part("key");
             self.send_key(&input::paste(text, false), true);
@@ -1859,6 +1874,7 @@ impl Live {
     }
 
     fn pointer_down(&self, input: PointerInput) {
+        self.ignore_enter_repeat.set(false);
         self.shown.borrow_mut().past_edge = None;
         let (screen, pos, col, row, mouse_mode, sgr_mouse) = {
             let shown = self.shown.borrow();
