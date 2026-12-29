@@ -813,7 +813,7 @@ fn two_windows_with_distinct_store_files_isolate_their_mailbox_stores() {
     let mut win1 = ControlWindow::open(&temp1, Some(store1.clone()));
     let mut win2 = ControlWindow::open(&temp2, Some(store2));
 
-    let ((_sid_a1, _id_a1, mut ch_a1), (_sid_b1, id_b1, ch_b1)) =
+    let ((_sid_a1, _id_a1, mut ch_a1), (_sid_b1, id_b1, mut ch_b1)) =
         open_two_synthetic_tabs(&mut win1, &temp1);
     let ((_sid_a2, _id_a2, mut ch_a2), (_sid_b2, _id_b2, ch_b2)) =
         open_two_synthetic_tabs(&mut win2, &temp2);
@@ -868,6 +868,47 @@ fn two_windows_with_distinct_store_files_isolate_their_mailbox_stores() {
         "win2 status leaked win1 body"
     );
 
+    // Recipient cannot `show` an unread letter before claiming it with `read`.
+    let show_unread_cmd = format!(
+        "RUSTERM_SOCKET={} {} mail show {} --json",
+        sh_quote(&win1.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+        sh_quote(&msg_id),
+    );
+    let show_unread_res = ch_b1.run_in_tab(&mut win1, &show_unread_cmd, b"");
+    assert_ne!(
+        show_unread_res.exit_code, 0,
+        "win1 recipient must not show unread letter before read; stdout='{}' stderr='{}'",
+        show_unread_res.stdout, show_unread_res.stderr
+    );
+    assert!(
+        !show_unread_res.stdout.contains(canary) && !show_unread_res.stderr.contains(canary),
+        "unread show leaked win1 body"
+    );
+
+    // Claim the letter via real CLI `mail read --json --key` before closing win1.
+    let read_cmd = format!(
+        "RUSTERM_SOCKET={} {} mail read --limit 10 --key iso-read-1 --json",
+        sh_quote(&win1.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+    );
+    let read_res = ch_b1.run_in_tab(&mut win1, &read_cmd, b"");
+    assert_eq!(
+        read_res.exit_code, 0,
+        "win1 recipient mail read must succeed; stdout='{}' stderr='{}'",
+        read_res.stdout, read_res.stderr
+    );
+    let read_json: Value = serde_json::from_str(read_res.stdout.trim()).expect("read JSON");
+    assert_eq!(read_json["letters"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        read_json["letters"][0]["summary"]["message_id"].as_str(),
+        Some(msg_id.as_str())
+    );
+    assert!(
+        read_res.stdout.contains(canary),
+        "win1 mail read missing letter body"
+    );
+
     // Wait for Window 1 to persist `id_b1` into its own `workspaces.json` before reopening.
     let deadline = Instant::now() + PATIENCE;
     while !fs::read_to_string(&store1).is_ok_and(|text| text.contains(&id_b1)) {
@@ -892,9 +933,7 @@ fn two_windows_with_distinct_store_files_isolate_their_mailbox_stores() {
         .iter()
         .find(|t| t["tab_id"].as_str() == Some(id_b1.as_str()))
         .and_then(|t| t["session_id"].as_u64())
-        .unwrap_or_else(|| {
-            panic!("restored tab_id {id_b1} not live after reopen: {list_reopen}")
-        });
+        .unwrap_or_else(|| panic!("restored tab_id {id_b1} not live after reopen: {list_reopen}"));
     let mut ch_b1_reopen = TabSideChannel::new(&temp1, "tab-b-reopen");
     win1_reopen.rpc_ok(
         "tab.send",

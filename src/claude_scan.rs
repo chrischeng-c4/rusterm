@@ -1216,6 +1216,7 @@ mod tests {
             branch: None,
             fallback: None,
             pid: Some(pid),
+            spawn_pin: None,
             exit,
             status: None,
             user_input_seq: 0,

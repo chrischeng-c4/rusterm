@@ -1255,6 +1255,7 @@ pub(crate) fn listed(tab_id: Option<String>) -> DaemonStatus {
             branch: None,
             fallback: None,
             pid: None,
+            spawn_pin: None,
             exit: None,
             status: None,
             user_input_seq: 0,

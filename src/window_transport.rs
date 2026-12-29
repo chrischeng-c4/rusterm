@@ -797,7 +797,12 @@ impl WindowTransport {
         folder: Arc<Mutex<PathBuf>>,
         branch: Arc<Mutex<Option<String>>>,
     ) -> Self {
-        let direct = DaemonSessionTransport::unread(Arc::clone(client), info.id, info.pid);
+        let direct = DaemonSessionTransport::unread_with_pin(
+            Arc::clone(client),
+            info.id,
+            info.pid,
+            info.spawn_pin,
+        );
         let mirror = Arc::new(Mirror {
             screen: Mutex::new(direct.last_screen()),
             state: Mutex::new(State {
@@ -1006,6 +1011,10 @@ impl SessionTransport for WindowTransport {
 
     fn pid(&self) -> Option<u32> {
         lock(&self.mirror.state).pid
+    }
+
+    fn spawn_pin(&self) -> Option<(u32, i64)> {
+        self.direct.spawn_pin()
     }
 
     fn terminate(&self) {

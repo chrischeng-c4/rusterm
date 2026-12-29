@@ -201,6 +201,10 @@ pub struct SessionInfo {
     pub branch: Option<String>,
     pub fallback: Option<PathBuf>,
     pub pid: Option<u32>,
+    /// OS session leader `(pid, started_us)` pinned when the daemon spawned this
+    /// session. Older daemons omit it, in which case peer verification refuses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_pin: Option<(u32, i64)>,
     pub exit: Option<ExitStatus>,
     pub status: Option<ProgramStatus>,
     pub user_input_seq: u64,
@@ -638,6 +642,7 @@ impl ManagedSession {
                 .clone(),
             fallback: self.fallback.clone(),
             pid: self.transport.pid(),
+            spawn_pin: self.transport.spawn_pin(),
             exit,
             status,
             user_input_seq: self.transport.user_input_seq(),

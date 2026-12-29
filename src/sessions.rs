@@ -286,6 +286,9 @@ pub(crate) struct Sessions {
     font_size: Cell<f32>,
     /// Local Unix-domain-socket control plane server, when active.
     control_server: Option<ControlServer>,
+    /// Private sibling `mailbox` directory derived from this window's trusted
+    /// `workspaces.json` path (never from `HOME` or client RPC params).
+    mail_root: Option<PathBuf>,
     /// Optional connection to a `rustermd` background PTY daemon.
     daemon: Option<DaemonRuntime>,
     /// Why there is none although a `rustermd` was given: a thread for its
@@ -690,6 +693,7 @@ impl Sessions {
             tab_ids: RefCell::new(BTreeMap::new()),
             font_size: Cell::new(look::FONT_SIZE),
             control_server: None,
+            mail_root: None,
             daemon,
             no_threads,
             auto_nudge_notices,
@@ -722,6 +726,17 @@ impl Sessions {
         self.rush_dirs
             .as_ref()
             .map_or_else(|| PathBuf::from("/dev/null"), |dirs| dirs.daemon.clone())
+    }
+
+    /// Sets the trusted per-window private mailbox root derived from `workspaces.json`.
+    pub fn with_mail_root(mut self, root: Option<PathBuf>) -> Self {
+        self.mail_root = root;
+        self
+    }
+
+    /// Returns this window's trusted private mailbox root, if configured.
+    pub(crate) fn mail_root(&self) -> Option<&Path> {
+        self.mail_root.as_deref()
     }
 
     /// Set when the `rustermd` that was given is not connected. A window with

@@ -1493,6 +1493,7 @@ pub struct DaemonSessionTransport {
     id: SessionId,
     cached_snapshot: Mutex<Arc<Snapshot>>,
     cached_pid: Mutex<Option<u32>>,
+    spawn_pin: Option<(u32, i64)>,
     searches: Arc<Mutex<Searches>>,
 }
 
@@ -1532,17 +1533,25 @@ impl DaemonSessionTransport {
             id,
             cached_snapshot: Mutex::new(Arc::new(initial)),
             cached_pid: Mutex::new(initial_pid),
+            spawn_pin: None,
             searches: Arc::default(),
         }
     }
 
-    /// A tab about which nothing is asked yet.
-    pub(crate) fn unread(client: Arc<DaemonClient>, id: SessionId, pid: Option<u32>) -> Self {
+    /// A tab about which nothing is asked yet, retaining the daemon's pinned
+    /// OS session leader `(pid, started_us)` when provided.
+    pub(crate) fn unread_with_pin(
+        client: Arc<DaemonClient>,
+        id: SessionId,
+        pid: Option<u32>,
+        spawn_pin: Option<(u32, i64)>,
+    ) -> Self {
         Self {
             client,
             id,
             cached_snapshot: Mutex::new(Arc::new(empty_snapshot())),
             cached_pid: Mutex::new(pid),
+            spawn_pin,
             searches: Arc::default(),
         }
     }
@@ -1639,6 +1648,10 @@ impl SessionTransport for DaemonSessionTransport {
         let pid = self.client.program_status(self.id).ok().and_then(|r| r.pid);
         *cached = pid;
         pid
+    }
+
+    fn spawn_pin(&self) -> Option<(u32, i64)> {
+        self.spawn_pin
     }
 
     fn terminate(&self) {

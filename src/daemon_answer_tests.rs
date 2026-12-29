@@ -218,6 +218,7 @@ fn every_kind() -> Vec<DaemonResponse> {
         branch: None,
         fallback: None,
         pid: Some(1),
+        spawn_pin: None,
         exit: Some(ExitStatus::Signal(9)),
         status: None,
         user_input_seq: 3,
@@ -708,7 +709,7 @@ fn a_tab_shows_its_last_screen_until_a_good_one_comes() {
     let line = Arc::new(Mutex::new(screen_line(full())));
     serving(&socket, &line);
     let client = Arc::new(DaemonClient::connect(&socket).unwrap());
-    let tab = DaemonSessionTransport::unread(Arc::clone(&client), 7, None);
+    let tab = DaemonSessionTransport::unread_with_pin(Arc::clone(&client), 7, None, None);
     assert!(*tab.snapshot() == full());
     for (index, wrong) in of_a_wrong_size().into_iter().enumerate() {
         let shown = tab.snapshot();

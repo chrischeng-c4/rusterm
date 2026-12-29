@@ -3828,10 +3828,14 @@ fn window(
         if let Some(record) = &record {
             slow_record::watch(record);
         }
+        let mail_root = file
+            .as_ref()
+            .and_then(|f| f.parent().map(|p| p.join("mailbox")));
         let sessions = Rc::new(
             sessions
                 .with_folder_picker(pick_folder)
                 .with_control_server(control_server)
+                .with_mail_root(mail_root)
                 .with_record(record.as_ref())
                 .with_undo_grace(undo_grace),
         );
@@ -6987,18 +6991,6 @@ fn collect_mail_routes(shared: Shared) -> Vec<mailbox::rpc::RouteSnapshot> {
     })
 }
 
-fn mail_store_dir() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
-        PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join(instance_name())
-            .join("mailbox")
-    } else {
-        std::env::temp_dir().join(format!("{}-mailbox", instance_name()))
-    }
-}
-
 fn handle_mail_control(
     shared: Shared,
     sessions: &Rc<Sessions>,
@@ -7024,7 +7016,17 @@ fn handle_mail_control(
         return;
     }
 
-    let store = match mailbox::rpc::open_or_init_store(mail_store_dir(), &channel) {
+    // Mailbox root comes strictly from this window's trusted `workspaces.json`
+    // parent directory — never from `$HOME` or client-supplied paths.
+    let Some(store_dir) = sessions.mail_root().map(Path::to_path_buf) else {
+        let _ = envelope.reply.send(control::ControlResponse::err(
+            id,
+            "Forbidden: mailbox store root is unavailable without a trusted store file",
+        ));
+        return;
+    };
+
+    let store = match mailbox::rpc::open_or_init_store(store_dir, &channel) {
         Ok(s) => s,
         Err(err) => {
             let _ = envelope
