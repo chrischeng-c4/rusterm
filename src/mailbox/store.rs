@@ -252,12 +252,26 @@ struct SendKeyExpect<'a> {
     fingerprint: &'a str,
 }
 
+pub type CallerCheck<'a> = dyn Fn(&CallerIdentity) -> Result<(), MailboxError> + 'a;
+
+#[derive(Clone, Copy)]
+pub(crate) struct RequestCtx<'a> {
+    wait: &'a LockWait,
+    reverify: Option<&'a CallerCheck<'a>>,
+}
+
 pub struct ScopedMailboxStore<'a> {
     store: &'a MailboxStore,
     wait: LockWait,
+    reverify: Option<&'a CallerCheck<'a>>,
 }
 
-impl ScopedMailboxStore<'_> {
+impl<'a> ScopedMailboxStore<'a> {
+    pub fn with_caller_check(mut self, check: &'a CallerCheck<'a>) -> Self {
+        self.reverify = Some(check);
+        self
+    }
+
     pub fn send(
         &self,
         caller: &CallerIdentity,
@@ -266,8 +280,12 @@ impl ScopedMailboxStore<'_> {
         wants_answer: bool,
         key: Option<&str>,
     ) -> Result<SendResult, MailboxError> {
+        let ctx = RequestCtx {
+            wait: &self.wait,
+            reverify: self.reverify,
+        };
         self.store
-            .send_with_wait(&self.wait, caller, to, body_utf8, wants_answer, key)
+            .send_with_wait(ctx, caller, to, body_utf8, wants_answer, key)
     }
 
     pub fn reply(
@@ -278,14 +296,12 @@ impl ScopedMailboxStore<'_> {
         wants_answer: bool,
         key: Option<&str>,
     ) -> Result<ReplyResult, MailboxError> {
-        self.store.reply_with_wait(
-            &self.wait,
-            caller,
-            reply_to_id,
-            body_utf8,
-            wants_answer,
-            key,
-        )
+        let ctx = RequestCtx {
+            wait: &self.wait,
+            reverify: self.reverify,
+        };
+        self.store
+            .reply_with_wait(ctx, caller, reply_to_id, body_utf8, wants_answer, key)
     }
 
     pub fn status(
@@ -293,7 +309,8 @@ impl ScopedMailboxStore<'_> {
         caller: &CallerIdentity,
         message_id: &str,
     ) -> Result<StatusResult, MailboxError> {
-        self.store.status_with_wait(&self.wait, caller, message_id)
+        self.store
+            .status_with_wait(&self.wait, self.reverify, caller, message_id)
     }
 
     pub fn withdraw(
@@ -302,7 +319,7 @@ impl ScopedMailboxStore<'_> {
         message_id: &str,
     ) -> Result<WithdrawResult, MailboxError> {
         self.store
-            .withdraw_with_wait(&self.wait, caller, message_id)
+            .withdraw_with_wait(&self.wait, self.reverify, caller, message_id)
     }
 
     pub fn list(
@@ -311,7 +328,8 @@ impl ScopedMailboxStore<'_> {
         sent: bool,
         limit: Option<usize>,
     ) -> Result<Vec<LetterSummary>, MailboxError> {
-        self.store.list_with_wait(&self.wait, caller, sent, limit)
+        self.store
+            .list_with_wait(&self.wait, self.reverify, caller, sent, limit)
     }
 
     pub fn list_with_bell(
@@ -321,7 +339,7 @@ impl ScopedMailboxStore<'_> {
         limit: Option<usize>,
     ) -> Result<(Vec<LetterSummary>, Option<String>), MailboxError> {
         self.store
-            .list_with_wait_and_bell(&self.wait, caller, sent, limit)
+            .list_with_wait_and_bell(&self.wait, self.reverify, caller, sent, limit)
     }
 
     pub fn read(
@@ -330,7 +348,8 @@ impl ScopedMailboxStore<'_> {
         limit: Option<usize>,
         key: Option<&str>,
     ) -> Result<ReadBatchResult, MailboxError> {
-        self.store.read_with_wait(&self.wait, caller, limit, key)
+        self.store
+            .read_with_wait(&self.wait, self.reverify, caller, limit, key)
     }
 
     pub fn reopen(
@@ -338,11 +357,13 @@ impl ScopedMailboxStore<'_> {
         caller: &CallerIdentity,
         message_id: &str,
     ) -> Result<LetterView, MailboxError> {
-        self.store.reopen_with_wait(&self.wait, caller, message_id)
+        self.store
+            .reopen_with_wait(&self.wait, self.reverify, caller, message_id)
     }
 
     pub fn addresses(&self, caller: &CallerIdentity) -> Result<Vec<AddressInfo>, MailboxError> {
-        self.store.addresses_with_wait(&self.wait, caller)
+        self.store
+            .addresses_with_wait(&self.wait, self.reverify, caller)
     }
 }
 
@@ -401,11 +422,16 @@ impl MailboxStore {
         ScopedMailboxStore {
             store: self,
             wait: LockWait::with_timeout(self.config.lock_timeout).with_cancel(cancel),
+            reverify: None,
         }
     }
 
     pub fn with_request_wait(&self, wait: LockWait) -> ScopedMailboxStore<'_> {
-        ScopedMailboxStore { store: self, wait }
+        ScopedMailboxStore {
+            store: self,
+            wait,
+            reverify: None,
+        }
     }
 
     fn default_wait(&self) -> LockWait {
@@ -438,12 +464,15 @@ impl MailboxStore {
     where
         F: Fn(&mut dyn SqlEngine, i64) -> Result<T, MailboxError>,
     {
-        self.run_tx_reconcile_with_wait(&self.default_wait(), None, op_notify, op, |_| Ok(None))
+        self.run_tx_reconcile_with_wait(&self.default_wait(), None, None, op_notify, op, |_| {
+            Ok(None)
+        })
     }
 
     fn run_tx_with_wait<T, F>(
         &self,
         wait: &LockWait,
+        reverify: Option<&CallerCheck<'_>>,
         caller: &CallerIdentity,
         op_notify: impl Fn(&T) -> bool + Sync,
         op: F,
@@ -451,12 +480,13 @@ impl MailboxStore {
     where
         F: Fn(&mut dyn SqlEngine, i64) -> Result<T, MailboxError>,
     {
-        self.run_tx_reconcile_with_wait(wait, Some(caller), op_notify, op, |_| Ok(None))
+        self.run_tx_reconcile_with_wait(wait, reverify, Some(caller), op_notify, op, |_| Ok(None))
     }
 
     fn run_tx_reconcile_with_wait<T, F, R>(
         &self,
         wait: &LockWait,
+        reverify: Option<&CallerCheck<'_>>,
         retention_caller: Option<&CallerIdentity>,
         op_notify: impl Fn(&T) -> bool + Sync,
         op: F,
@@ -490,6 +520,11 @@ impl MailboxStore {
                         verify_mail_meta,
                         |engine, now_ms| {
                             *m_mail_err.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                            if let Some(check) = reverify {
+                                if let Err(err) = check(caller) {
+                                    return Err(map_and_stash_lossy(&m_mail_err, err));
+                                }
+                            }
                             if let Err(err) = self.verify_caller(engine, caller, true) {
                                 return Err(map_and_stash_lossy(&m_mail_err, err));
                             }
@@ -544,6 +579,11 @@ impl MailboxStore {
                 verify_mail_meta,
                 |engine, now_ms| {
                     *mail_err.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    if let (Some(check), Some(caller)) = (reverify, retention_caller) {
+                        if let Err(err) = check(caller) {
+                            return Err(map_and_stash_lossy(&mail_err, err));
+                        }
+                    }
                     let retention_changed =
                         enforce_retention(engine, now_ms, &self.config.retention, profile_scope)?;
                     match op(engine, now_ms) {
@@ -1087,19 +1127,17 @@ impl MailboxStore {
         wants_answer: bool,
         key: Option<&str>,
     ) -> Result<SendResult, MailboxError> {
-        self.send_with_wait(
-            &self.default_wait(),
-            caller,
-            to,
-            body_utf8,
-            wants_answer,
-            key,
-        )
+        let wait = self.default_wait();
+        let ctx = RequestCtx {
+            wait: &wait,
+            reverify: None,
+        };
+        self.send_with_wait(ctx, caller, to, body_utf8, wants_answer, key)
     }
 
     pub(crate) fn send_with_wait(
         &self,
-        wait: &LockWait,
+        ctx: RequestCtx<'_>,
         caller: &CallerIdentity,
         to: &str,
         body_utf8: &str,
@@ -1128,7 +1166,8 @@ impl MailboxStore {
             body_utf8.as_bytes(),
         );
         let (mut res, bell_warning) = self.run_tx_reconcile_with_wait(
-            wait,
+            ctx.wait,
+            ctx.reverify,
             Some(caller),
             |res: &SendResult| !res.deduplicated,
             |engine, now_ms| {
@@ -1276,19 +1315,17 @@ impl MailboxStore {
         wants_answer: bool,
         key: Option<&str>,
     ) -> Result<ReplyResult, MailboxError> {
-        self.reply_with_wait(
-            &self.default_wait(),
-            caller,
-            reply_to_id,
-            body_utf8,
-            wants_answer,
-            key,
-        )
+        let wait = self.default_wait();
+        let ctx = RequestCtx {
+            wait: &wait,
+            reverify: None,
+        };
+        self.reply_with_wait(ctx, caller, reply_to_id, body_utf8, wants_answer, key)
     }
 
     pub(crate) fn reply_with_wait(
         &self,
-        wait: &LockWait,
+        ctx: RequestCtx<'_>,
         caller: &CallerIdentity,
         reply_to_id: &str,
         body_utf8: &str,
@@ -1316,7 +1353,8 @@ impl MailboxStore {
             body_utf8.as_bytes(),
         );
         let (mut res, bell_warning) = self.run_tx_reconcile_with_wait(
-            wait,
+            ctx.wait,
+            ctx.reverify,
             Some(caller),
             |res: &ReplyResult| !res.deduplicated,
             |engine, now_ms| {
@@ -1498,12 +1536,13 @@ impl MailboxStore {
         caller: &CallerIdentity,
         message_id: &str,
     ) -> Result<StatusResult, MailboxError> {
-        self.status_with_wait(&self.default_wait(), caller, message_id)
+        self.status_with_wait(&self.default_wait(), None, caller, message_id)
     }
 
     pub(crate) fn status_with_wait(
         &self,
         wait: &LockWait,
+        reverify: Option<&CallerCheck<'_>>,
         caller: &CallerIdentity,
         message_id: &str,
     ) -> Result<StatusResult, MailboxError> {
@@ -1511,6 +1550,7 @@ impl MailboxStore {
         let norm_caller = normalize_tab_id(&caller.tab_id);
         let (mut res, bell_warning) = self.run_tx_with_wait(
             wait,
+            reverify,
             caller,
             |_| false,
             |engine, _| {
@@ -1538,12 +1578,13 @@ impl MailboxStore {
         caller: &CallerIdentity,
         message_id: &str,
     ) -> Result<WithdrawResult, MailboxError> {
-        self.withdraw_with_wait(&self.default_wait(), caller, message_id)
+        self.withdraw_with_wait(&self.default_wait(), None, caller, message_id)
     }
 
     pub(crate) fn withdraw_with_wait(
         &self,
         wait: &LockWait,
+        reverify: Option<&CallerCheck<'_>>,
         caller: &CallerIdentity,
         message_id: &str,
     ) -> Result<WithdrawResult, MailboxError> {
@@ -1551,6 +1592,7 @@ impl MailboxStore {
         let norm_caller = normalize_tab_id(&caller.tab_id);
         let (mut res, bell_warning) = self.run_tx_with_wait(
             wait,
+            reverify,
             caller,
             |res: &WithdrawResult| !res.already_withdrawn,
             |engine, now_ms| {
@@ -1615,23 +1657,25 @@ impl MailboxStore {
         sent: bool,
         limit: Option<usize>,
     ) -> Result<Vec<LetterSummary>, MailboxError> {
-        self.list_with_wait(&self.default_wait(), caller, sent, limit)
+        self.list_with_wait(&self.default_wait(), None, caller, sent, limit)
     }
 
     pub(crate) fn list_with_wait(
         &self,
         wait: &LockWait,
+        reverify: Option<&CallerCheck<'_>>,
         caller: &CallerIdentity,
         sent: bool,
         limit: Option<usize>,
     ) -> Result<Vec<LetterSummary>, MailboxError> {
-        self.list_with_wait_and_bell(wait, caller, sent, limit)
+        self.list_with_wait_and_bell(wait, reverify, caller, sent, limit)
             .map(|(letters, _)| letters)
     }
 
     pub(crate) fn list_with_wait_and_bell(
         &self,
         wait: &LockWait,
+        reverify: Option<&CallerCheck<'_>>,
         caller: &CallerIdentity,
         sent: bool,
         limit: Option<usize>,
@@ -1640,6 +1684,7 @@ impl MailboxStore {
         let norm_caller = normalize_tab_id(&caller.tab_id);
         self.run_tx_with_wait(
             wait,
+            reverify,
             caller,
             |_| false,
             |engine, _| {
@@ -1673,12 +1718,13 @@ impl MailboxStore {
         limit: Option<usize>,
         key: Option<&str>,
     ) -> Result<ReadBatchResult, MailboxError> {
-        self.read_with_wait(&self.default_wait(), caller, limit, key)
+        self.read_with_wait(&self.default_wait(), None, caller, limit, key)
     }
 
     pub(crate) fn read_with_wait(
         &self,
         wait: &LockWait,
+        reverify: Option<&CallerCheck<'_>>,
         caller: &CallerIdentity,
         limit: Option<usize>,
         key: Option<&str>,
@@ -1703,6 +1749,7 @@ impl MailboxStore {
 
         let (mut res, bell_warning) = self.run_tx_reconcile_with_wait(
             wait,
+            reverify,
             Some(caller),
             |res: &ReadBatchResult| !res.replayed && !res.letters.is_empty(),
             |engine, now_ms| {
@@ -1829,12 +1876,13 @@ impl MailboxStore {
         caller: &CallerIdentity,
         message_id: &str,
     ) -> Result<LetterView, MailboxError> {
-        self.reopen_with_wait(&self.default_wait(), caller, message_id)
+        self.reopen_with_wait(&self.default_wait(), None, caller, message_id)
     }
 
     pub(crate) fn reopen_with_wait(
         &self,
         wait: &LockWait,
+        reverify: Option<&CallerCheck<'_>>,
         caller: &CallerIdentity,
         message_id: &str,
     ) -> Result<LetterView, MailboxError> {
@@ -1842,6 +1890,7 @@ impl MailboxStore {
         let norm_caller = normalize_tab_id(&caller.tab_id);
         let (mut view, bell_warning) = self.run_tx_with_wait(
             wait,
+            reverify,
             caller,
             |_| false,
             |engine, _| {
@@ -1898,16 +1947,18 @@ impl MailboxStore {
     }
 
     pub fn addresses(&self, caller: &CallerIdentity) -> Result<Vec<AddressInfo>, MailboxError> {
-        self.addresses_with_wait(&self.default_wait(), caller)
+        self.addresses_with_wait(&self.default_wait(), None, caller)
     }
 
     pub(crate) fn addresses_with_wait(
         &self,
         wait: &LockWait,
+        reverify: Option<&CallerCheck<'_>>,
         caller: &CallerIdentity,
     ) -> Result<Vec<AddressInfo>, MailboxError> {
         let (addrs, _) = self.run_tx_with_wait(
             wait,
+            reverify,
             caller,
             |_| false,
             |engine, _| {

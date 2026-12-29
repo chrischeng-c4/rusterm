@@ -8,8 +8,6 @@
 
 #[path = "support/home.rs"]
 mod home;
-#[path = "support/rusterm_bin.rs"]
-mod rusterm_bin;
 
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;

@@ -1008,7 +1008,22 @@ pub fn execute_mail_command(
     if let Some(flag) = cancel {
         wait = wait.with_cancel(flag.clone());
     }
-    let scoped = store.with_request_wait(wait);
+    let caller_check = |expected: &CallerIdentity| -> Result<(), MailboxError> {
+        let live = caller_from_authority(store, authority)?;
+        if live.channel != expected.channel
+            || live.profile_id != expected.profile_id
+            || live.tab_id != expected.tab_id
+            || live.kind != expected.kind
+        {
+            return Err(MailboxError::Forbidden {
+                message: "caller identity changed while waiting for mailbox lock".into(),
+            });
+        }
+        Ok(())
+    };
+    let scoped = store
+        .with_request_wait(wait)
+        .with_caller_check(&caller_check);
     let result = match command {
         MailCommand::Send {
             to,

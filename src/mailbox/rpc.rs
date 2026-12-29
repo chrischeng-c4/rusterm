@@ -323,10 +323,10 @@ mod tests {
                     let _ = contended_tx.try_send(());
                 }
             }
-            LockTestPoint::AfterContendedFlockAcquired => {
-                if !after_once.swap(true, Ordering::SeqCst) {
-                    let _ = after_tx.try_send(());
-                }
+            LockTestPoint::AfterContendedFlockAcquired
+                if !after_once.swap(true, Ordering::SeqCst) =>
+            {
+                let _ = after_tx.try_send(());
             }
             _ => {}
         });
