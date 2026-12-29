@@ -369,6 +369,65 @@ fn a_conversation_that_moved_does_not_take_the_name() {
 }
 
 #[test]
+fn clean_sender_label_keeps_one_line_and_rejects_empty() {
+    assert_eq!(
+        super::clean_sender_label("  worker-1  ").as_deref(),
+        Some("worker-1")
+    );
+    assert_eq!(
+        super::clean_sender_label("a\nb\rc\x1b[31m\u{2028}d\u{202e}e").as_deref(),
+        Some("abc[31mde")
+    );
+    assert_eq!(super::clean_sender_label("\n\r\t\x1b"), None);
+    assert_eq!(super::clean_sender_label("   "), None);
+
+    // Explicit from_label longer than 128 bytes (including Traditional Chinese
+    // crossing the 128-byte boundary) must not be truncated.
+    let pad = "a".repeat(126);
+    let raw = format!("  {pad}繁體中文\n長標籤\u{202e}-tail  ");
+    let expected = format!("{pad}繁體中文長標籤-tail");
+    assert!(expected.len() > crate::start_claude::NAME_LIMIT);
+    assert_eq!(
+        super::clean_sender_label(&raw).as_deref(),
+        Some(expected.as_str())
+    );
+}
+
+#[test]
+fn sender_tab_name_is_scoped_to_current_profile_and_sanitized() {
+    let _home = Home::new();
+    let mut dirty = pane(10, "/x/a");
+    dirty.session_name = Some("tab\nbreak\r\x1b[31m\u{2028}end".to_owned());
+    let mut empty_ctrl = pane(11, "/x/b");
+    empty_ctrl.session_name = Some("\n\r\t".to_owned());
+    let unnamed = pane(12, "/x/c");
+    let mut other_profile_tab = pane(42, "/x/other");
+    other_profile_tab.session_name = Some("other-profile".to_owned());
+
+    let mut shown = window(vec![dirty, empty_ctrl, unnamed]);
+    // Put session 42 in a second profile; it must not be visible from the current profile.
+    shown.profiles.push(crate::ProfileState {
+        profile: crate::profiles::Profile {
+            id: "other".to_owned(),
+            name: "Other".to_owned(),
+            ..Default::default()
+        },
+        workspaces: vec![Workspace::new("other-ws", vec![other_profile_tab])],
+        ..Default::default()
+    });
+
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), None);
+    assert_eq!(
+        crate::sender_tab_name(&shown, &sessions, 10).as_deref(),
+        Some("tabbreak[31mend")
+    );
+    assert_eq!(crate::sender_tab_name(&shown, &sessions, 11), None);
+    assert_eq!(crate::sender_tab_name(&shown, &sessions, 12), None);
+    assert_eq!(crate::sender_tab_name(&shown, &sessions, 42), None);
+    assert_eq!(crate::sender_tab_name(&shown, &sessions, 999), None);
+}
+
+#[test]
 fn the_name_field_is_for_tabs_that_are_not_private_and_counts_as_a_dialog() {
     let tab = |temporary: bool| {
         let mut tab = crate::Session::new("~/a", None, crate::Program::Shell, crate::Status::Idle);

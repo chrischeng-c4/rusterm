@@ -209,9 +209,11 @@ git has 60 s for all its calls in one command, with its hooks and with the wait 
 
 In a script: `rusterm inside >/dev/null 2>&1 && …`. Where Rusterm is not installed the command is not found, which also counts as no.
 
-### New work (`wt new`)
+### New work (`wt new`) and existing-directory agent launch (`tab open --agent`)
 
 `rusterm wt new` and the MCP tool `rusterm_new_worktree` are not RPC methods. They run git in their own process and use `workspace.list`, `tab.list`, `tab.open` and `tab.status`. See [new-work.md](new-work.md).
+
+`rusterm tab open --cwd <dir> --agent claude|agy|codex` and `rusterm_open_tab` with `agent` (#494) use the same shared agent launch handoff (`wt exec`), `tab.open`, and `tab.status` without running git or creating a worktree. They require an existing `cwd` and refuse `--cmd`, `--reuse`, `--worktree`, `--branch`, and `--base`. See [agent-launch.md](agent-launch.md).
 
 ## 3. `~/.local/bin/rusterm` CLI & Workflows
 
@@ -234,9 +236,11 @@ rusterm ws sort <manual|status|name|recent> [--json]
 rusterm ws discover [workspace] [--json]
 
 rusterm tab list [--ws <ws>] [--json]
-rusterm tab open [--ws <ws>] [--auth-source native|oauth|api_key] [--cwd <dir>] [--worktree <name>]
-                [--branch <br>] [--base <ref>] [--cmd <cmd>]
-                [--reuse] [--bg] [--json]
+rusterm tab open [--ws <ws>] [--auth-source native|oauth|api_key] [--cwd <dir>]
+                [--agent claude|agy|codex] [--model <model>] [--effort <level>]
+                [--prompt <text> | --prompt-file <file>]
+                [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>]
+                [--session-name <name>] [--reuse] [--bg] [--json]
 rusterm tab focus <id> [--json]
 rusterm tab pin <id> [--unpin | --toggle] [--json]
 rusterm tab unpin <id> [--json]

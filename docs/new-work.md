@@ -1,12 +1,12 @@
 # New work: `rusterm wt new` and the skill `/rusterm:new-wt`
 
-Issues: #203, #413 (`agy`). Code: `src/new_work.rs`.
+Issues: #203, #413 (`agy`), #440 (`codex`). Code: `src/new_work.rs`. Shared launch rules and boundaries: [agent-launch.md](agent-launch.md).
 
 One command makes a new worktree on a new branch, opens a tab in it and starts an agent there.
 
 ```text
 rusterm wt new <name> [--ws <ws>] [--branch <br>] [--base <ref>]
-               [--agent claude|agy] [--model <model>] [--effort <level>]
+               [--agent claude|agy|codex] [--model <model>] [--effort <level>]
                [--session-name <name>]
                [--prompt <text> | --prompt-file <file>] [--bg] [--json]
 ```
@@ -70,7 +70,7 @@ Limits, checked before anything is made:
 
 ## The agent
 
-`claude` (the default) or `agy`, the [Antigravity CLI](#agy). The arguments of `claude` are `--name=<session name>`, `--model=<model>` and `--effort=<level>` when given, `--append-system-prompt <brief>`, then `--` and the task.
+`claude` (the default), `agy` (the [Antigravity CLI](#agy)), or `codex` (the [Codex CLI](#codex)). The arguments of `claude` are `--name=<session name>`, `--model=<model>` and `--effort=<level>` when given, `--append-system-prompt <brief>`, then `--` and the task.
 
 - **Effort** ([#383](https://github.com/chrischeng-c4/rusterm/issues/383)). `--effort <level>` says how much the new session thinks. The levels are those of Claude Code: `low`, `medium`, `high`, `xhigh`, `max` (one list, `src/effort.rs`). Another word is refused before anything is made. Without the option the line is as before, and Claude Code takes its own setting. A choice that works: Haiku 5.5 `medium` for most work, Sonnet 5.6 `medium` for work that needs judgment, Opus 5.6 `low` for the few hard tasks. The effort of a tab is [kept over a resume](restart-window.md#the-effort-of-a-resumed-conversation-384).
 - **Brief.** `wt exec` adds the [start text](agent-context.md) to the system prompt of this `claude`, once, and takes `RUSTERM_START_HOOK` away from it, so that the [start hook](start-hook.md) does not give it a second time. `RUSTERM_AGENT_CONTEXT=0` turns both off.
@@ -84,16 +84,27 @@ Its arguments are `--no-server`, `--model=<model>` and `--effort=<level>` when g
 
 - `--no-server` keeps the session in the tab: without it a user setting can attach `agy` to a shared server, and then the agent's commands would not have the environment of this tab. Only this mode was measured.
 - The levels of `--effort` are those of Claude Code. `agy` also knows `none`, which is not taken.
-- `--session-name` is refused: `agy` has no name for a session.
+- `--session-name` names the pane (as for `claude`); `agy` itself has no `--name` flag, so the name is not passed on its command line.
 - The [start text](start-hook.md) comes by the hook: `wt exec` adds the `agy` arguments of `RUSTERM_AGENT_ARGS` in front. It gets no skill.
 - Not measured: whether a task whose first line starts with `/` or `!` is read by `agy` as one of its commands.
 - A folder that `agy` does not know yet makes it ask whether to trust it. Rusterm does not answer and does not write that setting.
+
+### `codex`
+
+Its arguments are `--no-daemon`, `--model=<model>` when given, and `-- <task>` when a task is given. See [agent-launch.md](agent-launch.md) for the shared launch rules and boundaries.
+
+- `--no-daemon` keeps hooks and shell commands in this tab's environment instead of the shared `app-server` ([codex.md](codex.md#the-shared-server)).
+- `--effort` is refused before anything is made: `codex` has no `--effort` command-line flag.
+- `--` separates options from the task, so a task that starts with `-` or is a subcommand word such as `resume` stays one prompt argument, delivered once through `wt exec`.
+- `--session-name` names the pane only; `codex` gets no `--name` flag.
+- Like `agy`, `codex` reports its state: `running` or `done` ends the wait, `failed` ends with an error leaving the worktree, branch and tab in place, and `waiting` (for example a folder trust or permission prompt) returns with `waits_for_user` in `--json`. Rusterm never answers user permissions or passes hook/approval bypass flags.
+- The start brief for `codex` comes by the start hook ([#444](https://github.com/chrischeng-c4/rusterm/issues/444)): `wt exec` prepends `-c hooks.SessionStart=[...]` from `RUSTERM_AGENT_ARGS` once (skipping duplicate `--no-daemon` via `once_flags`, and omitted when `RUSTERM_AGENT_CONTEXT=0`). `wt exec` never passes Claude's `--append-system-prompt` or `--settings` to `codex`.
 
 ## When it returns
 
 It returns when the agent runs: the app sees `claude` in the tab, or the agent's process is still there after 5 seconds. A new folder can make Claude Code ask whether to trust it; the command cannot see that question, so look at the tab. After 60 seconds without an agent it gives up.
 
-`agy` reports its state, and says `waiting` for about a second at its start also when it is signed in. So for `agy` the command returns when it works, and else 15 seconds after the start. When it then waits, the answer says so (`waits_for_user` in `--json`): look at the tab. When it reports a failure, the command ends with an error that says so; the worktree and the tab stay.
+`agy` and `codex` report their state (`agy` says `waiting` for about a second at its start also when it is signed in, and `codex` can show a folder trust prompt after a couple of seconds). So for `agy` and `codex` the command returns when it works (`running` or `done`), and else 15 seconds after the start. When it then waits, the answer says so (`waits_for_user` in `--json`): look at the tab. When it reports a failure, the command ends with an error that says so; the worktree and the tab stay.
 
 An error after the worktree was made says what exists: the worktree, the branch and the tab. Nothing is removed.
 
@@ -124,4 +135,4 @@ Decided by the owner on 2026-12-22: **one switch** controls both the Rusterm ski
 
 ## Not in this
 
-Removing worktrees, Codex, a button in the app (#75).
+Removing worktrees, launching an agent in an existing directory without a new worktree, a button in the app (#75). Typed `agy`/`codex` argument injection in a shell tab requires [rush#366](https://github.com/chrischeng-c4/rush/issues/366) ([agent-launch.md](agent-launch.md)).

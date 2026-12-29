@@ -43,6 +43,8 @@ weave-surface = { git = "https://github.com/chrischeng-c4/weave", rev = "af34369
 # One test draws the pages of a start without a window. Surface has both.
 wgpu = { version = "24.0.5", default-features = false, features = ["metal"] }
 pollster = "0.4.0"
+# Same parser as [build-dependencies] to validate Codex `-c` TOML in tests.
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [build-dependencies]
 # Parse the lockfile at build time with the same parser already in Cargo.lock.

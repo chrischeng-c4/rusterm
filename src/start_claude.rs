@@ -30,7 +30,7 @@ pub const NAME_LIMIT: usize = 128;
 
 /// A character that a name may not hold: it could send the line early, act in
 /// the terminal or show the name as another.
-fn refused(c: char) -> bool {
+pub(crate) fn refused(c: char) -> bool {
     c.is_control()
         || matches!(
             c,

@@ -131,7 +131,7 @@ there.
 
 ## Decisions
 
-**Rusterm starts `agy` with `--no-server`**, for new work and for a resume. Then
+**Rusterm starts `agy` with `--no-server`**, for new work and for a resume, and puts `--no-server` (with `once_flags: ["--no-server"]`) in `RUSTERM_AGENT_ARGS` for typed `agy` once Rush implements [rush#366](https://github.com/chrischeng-c4/rush/issues/366) ([start-hook.md](start-hook.md), [agent-launch.md](agent-launch.md)). Then
 the session is the process of the tab, which is the case that was measured.
 
 **Rusterm's hook is given at start** (#422, decided by the owner on 2026-12-27,

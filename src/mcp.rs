@@ -209,6 +209,14 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
         }
     };
 
+    if tool_name == "rusterm_open_tab"
+        && ["agent", "model", "effort", "prompt", "prompt_file"]
+            .iter()
+            .any(|key| args_obj.get(*key).is_some_and(|v| !v.is_null()))
+    {
+        return jsonrpc_result(id, open_agent_tab(&args_obj, socket));
+    }
+
     if let Err(validation_err) = validate_tool_args(tool_name, &args_obj) {
         return jsonrpc_result(id, tool_error_result(&validation_err.into()));
     }
@@ -258,6 +266,27 @@ fn new_work(params: &Map<String, Value>, socket: &Path) -> Value {
         let mut env = crate::new_work::Env::current()?;
         env.socket = socket.to_owned();
         crate::new_work::start(&request, &env, &mut Patience::of_a_tool())
+    })();
+    match done {
+        Ok(done) => json!({
+            "content": [{"type": "text", "text": done.json().to_string()}],
+            "isError": false
+        }),
+        Err(err) => tool_error_result(&err),
+    }
+}
+
+/// `rusterm_open_tab` when launching an interactive agent in an existing folder (#494).
+fn open_agent_tab(args: &Map<String, Value>, socket: &Path) -> Value {
+    let done = (|| -> Result<_, Failed> {
+        let mut request = crate::new_work::tab_open_from_tool(args)?;
+        if request.workspace.is_none() {
+            request.workspace =
+                crate::cli::env_default_workspace().map(|ws| crate::cli::workspace_param(&ws));
+        }
+        let mut env = crate::new_work::Env::current()?;
+        env.socket = socket.to_owned();
+        crate::new_work::start_in_folder(&request, &env, &mut Patience::of_a_tool())
     })();
     match done {
         Ok(done) => json!({
@@ -542,13 +571,82 @@ fn workspace_selector_schema(description: &str) -> Value {
     })
 }
 
+fn open_tab_tool_schema() -> Value {
+    json!({
+        "name": "rusterm_open_tab",
+        "description": "Open a new terminal tab in a workspace, optionally starting an interactive agent (claude, agy or codex) in an existing folder, or creating/reusing a sibling git worktree and running an initial command.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "auth_source":{"type":"string","enum":["native","oauth","api_key"]},
+                "workspace": workspace_selector_schema("Target workspace name or 0-based index; defaults to the currently selected workspace."),
+                "cwd": {
+                    "type": "string",
+                    "description": "Working directory for the new tab (required when 'agent' is set; or base repository path when combined with 'worktree')."
+                },
+                "agent": {
+                    "type": "string",
+                    "enum": crate::new_work::AGENTS,
+                    "description": "Start this interactive agent in an existing 'cwd' using the shared launch rules. Cannot be combined with 'cmd', 'reuse_existing', 'worktree', 'branch', or 'base'."
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model when 'agent' is set."
+                },
+                "effort": {
+                    "type": "string",
+                    "enum": crate::effort::LEVELS,
+                    "description": "Optional effort when 'agent' is claude or agy (refused for codex)."
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Optional first task delivered once when 'agent' is set."
+                },
+                "prompt_file": {
+                    "type": "string",
+                    "description": "Optional path to a file with the first task, instead of 'prompt', when 'agent' is set."
+                },
+                "worktree": {
+                    "type": "string",
+                    "description": "Git worktree name to create or reuse using the workspace worktree_layout."
+                },
+                "branch": {
+                    "type": "string",
+                    "description": "Git branch name to check out or create for the sibling worktree."
+                },
+                "base": {
+                    "type": "string",
+                    "description": "Git base ref (branch, tag, or commit) when creating a new worktree branch."
+                },
+                "cmd": {
+                    "type": "string",
+                    "description": "Initial shell command to send to the tab after its PTY starts."
+                },
+                "session_name": {
+                    "type": "string",
+                    "description": "Name of the tab. It is not typed into the program in it."
+                },
+                "focus": {
+                    "type": "boolean",
+                    "description": "Whether to focus the opened tab and workspace (default: true)."
+                },
+                "reuse_existing": {
+                    "type": "boolean",
+                    "description": "If true, reuse an existing tab in the target workspace already in the same canonical cwd (default: false)."
+                }
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
 /// Returns the JSON Schema definitions for Rusterm MCP tools.
 pub fn tool_definitions() -> Value {
     let mut tools = json!([
         {"name":"rusterm_list_profiles","description":concat!("List ", crate::names::app!(), " profiles visible to the caller."),"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {
             "name": crate::new_work::TOOL,
-            "description": concat!("Start a separate piece of work: a new git worktree on a new branch from the latest origin/main, a new ", crate::names::app!(), " tab in it and Claude Code, or Antigravity CLI with agent agy, with a first task. Never reuses a folder or a branch. It returns when the agent runs."),
+            "description": concat!("Start a separate piece of work: a new git worktree on a new branch from the latest origin/main, a new ", crate::names::app!(), " tab in it and Claude Code, Antigravity CLI (agent agy), or Codex CLI (agent codex), with a first task. Never reuses a folder or a branch. It returns when the agent runs."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -558,7 +656,7 @@ pub fn tool_definitions() -> Value {
                     "base": {"type": "string", "description": "Start here instead; nothing is fetched."},
                     "agent": {"type": "string", "enum": crate::new_work::AGENTS},
                     "model": {"type": "string"},
-                    "effort": {"type": "string", "enum": crate::effort::LEVELS, "description": "How much the agent thinks."},
+                    "effort": {"type": "string", "enum": crate::effort::LEVELS, "description": "How much the agent thinks (claude and agy; refused for codex)."},
                     "session_name": {"type": "string", "description": "Name of the new tab; claude gets it too."},
                     "prompt": {"type": "string", "description": "The first task: goal, files, what done means."},
                     "prompt_file": {"type": "string", "description": "Absolute path of a file with the first task, instead of 'prompt'."},
@@ -693,50 +791,7 @@ pub fn tool_definitions() -> Value {
                 "additionalProperties": false
             }
         },
-        {
-            "name": "rusterm_open_tab",
-            "description": "Open a new terminal tab in a workspace, optionally creating or reusing a sibling git worktree and running an initial command.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "auth_source":{"type":"string","enum":["native","oauth","api_key"]},
-                    "workspace": workspace_selector_schema("Target workspace name or 0-based index; defaults to the currently selected workspace."),
-                    "cwd": {
-                        "type": "string",
-                        "description": "Working directory for the new tab (or base repository path when combined with 'worktree')."
-                    },
-                    "worktree": {
-                        "type": "string",
-                        "description": "Git worktree name to create or reuse using the workspace worktree_layout."
-                    },
-                    "branch": {
-                        "type": "string",
-                        "description": "Git branch name to check out or create for the sibling worktree."
-                    },
-                    "base": {
-                        "type": "string",
-                        "description": "Git base ref (branch, tag, or commit) when creating a new worktree branch."
-                    },
-                    "cmd": {
-                        "type": "string",
-                        "description": "Initial shell command to send to the tab after its PTY starts."
-                    },
-                    "session_name": {
-                        "type": "string",
-                        "description": "Name of the tab. It is not typed into the program in it."
-                    },
-                    "focus": {
-                        "type": "boolean",
-                        "description": "Whether to focus the opened tab and workspace (default: true)."
-                    },
-                    "reuse_existing": {
-                        "type": "boolean",
-                        "description": "If true, reuse an existing tab in the target workspace already in the same canonical cwd (default: false)."
-                    }
-                },
-                "additionalProperties": false
-            }
-        },
+        open_tab_tool_schema(),
         {
             "name": "rusterm_focus_tab",
             "description": "Focus a specific terminal tab by its session_id or tab id, switching workspaces if needed.",

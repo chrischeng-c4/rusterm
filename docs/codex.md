@@ -5,7 +5,7 @@ owner agreed to the order of work below on 2026-12-27 (epic
 [#439](https://github.com/chrischeng-c4/rusterm/issues/439)).
 
 Rusterm stays agnostic about agents. What `codex` and `agy` can share is built
-once ([agy.md](agy.md)).
+once ([agy.md](agy.md), [agent-launch.md](agent-launch.md)).
 
 ## Order of work
 
@@ -15,11 +15,11 @@ Each part is useful alone. Code starts after
 
 | Part | What the user gets |
 |---|---|
-| 1. New work ([#440](https://github.com/chrischeng-c4/rusterm/issues/440)) | `rusterm wt new --agent codex` |
-| 2. Typed `codex` ([#441](https://github.com/chrischeng-c4/rusterm/issues/441)) | A `codex` that the user types runs without the shared server |
+| 1. New work ([#440](https://github.com/chrischeng-c4/rusterm/issues/440)) | `rusterm wt new --agent codex` ([agent-launch.md](agent-launch.md), [new-work.md](new-work.md#codex)) |
+| 2. Typed `codex` ([#441](https://github.com/chrischeng-c4/rusterm/issues/441), Rusterm emits `RUSTERM_AGENT_ARGS`; typed shell requires [rush#366](https://github.com/chrischeng-c4/rush/issues/366)) | A `codex` that the user types runs without the shared server |
 | 3. State and messages ([#442](https://github.com/chrischeng-c4/rusterm/issues/442), after [#438](https://github.com/chrischeng-c4/rusterm/issues/438)) | Messages between tabs work |
 | 4. Resume ([#443](https://github.com/chrischeng-c4/rusterm/issues/443), with [#412](https://github.com/chrischeng-c4/rusterm/issues/412)) | A tab comes back to its conversation |
-| 5. Start text and skills ([#444](https://github.com/chrischeng-c4/rusterm/issues/444), after #422) | Codex knows that it runs in Rusterm |
+| 5. Start text and skills ([#444](https://github.com/chrischeng-c4/rusterm/issues/444), after #422; `wt new` wired in Rusterm, typed `codex` requires [rush#366](https://github.com/chrischeng-c4/rush/issues/366)) | Codex knows that it runs in Rusterm |
 
 Nothing here has a new screen. If a part gets one, it goes to Claude Design first.
 
