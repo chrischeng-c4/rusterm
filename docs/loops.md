@@ -96,7 +96,7 @@ A delivery is blocked (nothing typed) whenever **any** of the following holds:
 ### Serialization, post-send barrier, and no busy-looping
 
 - **Strict per-tab serialization**: multiple due loops and ordinary messages (`msg.send` / `tab.send`) targeting the same tab execute sequentially under one per-tab delivery queue/lock.
-- **Previous-turn completion barrier**: after a loop prompt is delivered, `rustermd` waits until the **previous turn is confirmed received and completed** (new trusted status report from the foreground agent) before permitting another loop delivery on that tab (preventing double delivery on a stale `Done`).
+- **Previous-turn completion barrier**: after a loop prompt is delivered, `rustermd` waits until the **previous turn is confirmed received and completed** (new trusted status report from the foreground agent) before permitting another loop delivery on that tab (preventing double delivery on a stale `Done`). The barrier's raw `report_seq` baseline is captured **at actual Enter confirmation time** (not pre-paste), and a `MarkSent` resolution persists the barrier across restarts so pre-restart `Working`/`Done` reports cannot be reused.
 - **No busy-looping**: overdue loops that are blocked sleep on the `Condvar` until a relevant state change or the next scheduled wakeup; they never spin or poll in a tight loop.
 
 ## 3. Approved mode: same-conversation loops (`#398`)
