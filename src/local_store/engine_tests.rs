@@ -13,7 +13,8 @@ use std::sync::Arc;
 use rusqlite::Connection;
 
 use super::{
-    integrity_check_copy, CopyCleanupFailGuard, CopyTestHookGuard, CopyTestPoint, StoreError,
+    integrity_check_copy, CopyCleanupFailGuard, CopyIoFaultGuard, CopyIoFaultKind,
+    CopyTestHookGuard, CopyTestPoint, StoreError,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -376,6 +377,85 @@ fn copy_cleanup_failure_must_return_error() {
     assert!(
         res.is_err(),
         "integrity_check_copy must report an error when removing its own copy fails, got {res:?}"
+    );
+    assert_eq!(fs::read(&src).expect("read src"), original_bytes);
+}
+
+#[test]
+fn partial_copy_failure_cleans_up_created_copy() {
+    let temp = TempDir::new("partial-copy-fail");
+    let src = temp.path().join("src.sqlite3");
+    let private_dir = temp.path().join("private-copy-dir");
+    fs::create_dir(&private_dir).expect("mkdir private-copy-dir");
+    fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let original_bytes = create_synthetic_db(&src);
+    let copy = private_dir.join("copy.sqlite3");
+
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fault = CopyIoFaultGuard::inject(CopyIoFaultKind::PartialCopy, hits.clone());
+    let res = integrity_check_copy(&src, &copy);
+    drop(fault);
+
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "partial copy fault must fire");
+    assert!(res.is_err(), "partial copy failure must return Err, got {res:?}");
+    assert!(
+        !copy.exists(),
+        "partial copy failure must clean up the newly created copy file"
+    );
+    assert_eq!(fs::read(&src).expect("read src"), original_bytes);
+}
+
+#[test]
+fn sync_failure_cleans_up_created_copy() {
+    let temp = TempDir::new("sync-fail");
+    let src = temp.path().join("src.sqlite3");
+    let private_dir = temp.path().join("private-copy-dir");
+    fs::create_dir(&private_dir).expect("mkdir private-copy-dir");
+    fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let original_bytes = create_synthetic_db(&src);
+    let copy = private_dir.join("copy.sqlite3");
+
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fault = CopyIoFaultGuard::inject(CopyIoFaultKind::SyncFail, hits.clone());
+    let res = integrity_check_copy(&src, &copy);
+    drop(fault);
+
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "sync fault must fire");
+    assert!(res.is_err(), "sync failure must return Err, got {res:?}");
+    assert!(
+        !copy.exists(),
+        "sync failure must clean up the newly created copy file"
+    );
+    assert_eq!(fs::read(&src).expect("read src"), original_bytes);
+}
+
+#[test]
+fn cleanup_metadata_non_not_found_error_must_be_reported() {
+    let temp = TempDir::new("cleanup-meta-err");
+    let src = temp.path().join("src.sqlite3");
+    let private_dir = temp.path().join("private-copy-dir");
+    fs::create_dir(&private_dir).expect("mkdir private-copy-dir");
+    fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let original_bytes = create_synthetic_db(&src);
+    let copy = private_dir.join("copy.sqlite3");
+
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fault = CopyIoFaultGuard::inject(CopyIoFaultKind::CleanupMetadataError, hits.clone());
+    let res = integrity_check_copy(&src, &copy);
+    drop(fault);
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "cleanup metadata fault must fire"
+    );
+    assert!(
+        copy.exists(),
+        "copy must not be blindly unlinked when metadata check fails"
+    );
+    assert!(
+        res.is_err(),
+        "non-NotFound cleanup metadata error must be reported, got {res:?}"
     );
     assert_eq!(fs::read(&src).expect("read src"), original_bytes);
 }

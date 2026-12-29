@@ -379,9 +379,98 @@ struct CopyCleanupFault {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CopyIoFaultKind {
+    PartialCopy,
+    SyncFail,
+    CleanupMetadataError,
+}
+
+#[cfg(test)]
+struct CopyIoFault {
+    kind: CopyIoFaultKind,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
 std::thread_local! {
     static COPY_TEST_HOOK: std::cell::RefCell<Option<std::sync::Arc<CopyTestHook>>> = const { std::cell::RefCell::new(None) };
     static COPY_CLEANUP_FAIL: std::cell::RefCell<Option<CopyCleanupFault>> = const { std::cell::RefCell::new(None) };
+    static COPY_IO_FAULT: std::cell::RefCell<Option<CopyIoFault>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct CopyIoFaultGuard(Option<CopyIoFault>);
+
+#[cfg(test)]
+impl CopyIoFaultGuard {
+    pub(super) fn inject(
+        kind: CopyIoFaultKind,
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        let fault = CopyIoFault { kind, hits };
+        let prev = COPY_IO_FAULT.with(|slot| slot.borrow_mut().replace(fault));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for CopyIoFaultGuard {
+    fn drop(&mut self) {
+        COPY_IO_FAULT.with(|slot| {
+            *slot.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+#[cfg(test)]
+fn take_io_fault_hit(target: CopyIoFaultKind) -> bool {
+    COPY_IO_FAULT.with(|slot| {
+        if let Some(ref fault) = *slot.borrow() {
+            if fault.kind == target {
+                fault.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn copy_db_bytes(src: &mut fs::File, dst: &mut fs::File) -> std::io::Result<u64> {
+    #[cfg(test)]
+    {
+        if take_io_fault_hit(CopyIoFaultKind::PartialCopy) {
+            use std::io::{Read, Write};
+            let mut prefix = [0u8; 16];
+            let n = src.read(&mut prefix)?;
+            dst.write_all(&prefix[..n])?;
+            return Err(std::io::Error::other("injected partial copy error"));
+        }
+    }
+    std::io::copy(src, dst)
+}
+
+fn sync_db_copy(dst: &fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        if take_io_fault_hit(CopyIoFaultKind::SyncFail) {
+            return Err(std::io::Error::other("injected sync_all error"));
+        }
+    }
+    dst.sync_all()
+}
+
+fn cleanup_symlink_metadata(path: &Path) -> std::io::Result<fs::Metadata> {
+    #[cfg(test)]
+    {
+        if take_io_fault_hit(CopyIoFaultKind::CleanupMetadataError) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected cleanup metadata error",
+            ));
+        }
+    }
+    fs::symlink_metadata(path)
 }
 
 #[cfg(test)]
@@ -580,7 +669,7 @@ pub fn integrity_check_copy(src: &Path, copy: &Path) -> Result<String, StoreErro
             }
             self.cleaned = true;
             let mut res = Ok(());
-            if let Ok(meta) = fs::symlink_metadata(self.path) {
+            if let Ok(meta) = cleanup_symlink_metadata(self.path) {
                 if meta.file_type().is_file()
                     && !meta.file_type().is_symlink()
                     && meta.dev() == self.dev
@@ -604,10 +693,9 @@ pub fn integrity_check_copy(src: &Path, copy: &Path) -> Result<String, StoreErro
         }
     }
 
-    std::io::copy(&mut src_file, &mut dst_file)
+    copy_db_bytes(&mut src_file, &mut dst_file)
         .map_err(|e| StoreError::Io(format!("copy database for integrity check: {e}")))?;
-    dst_file
-        .sync_all()
+    sync_db_copy(&dst_file)
         .map_err(|e| StoreError::Io(format!("sync integrity check copy: {e}")))?;
     drop(src_file);
     let mut cleanup = RemoveCreated {
