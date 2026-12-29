@@ -2966,4 +2966,446 @@ mod tests {
         assert_eq!(retry_val["message_id"].as_str(), Some(reply_id.as_str()));
         assert_eq!(retry_val["deduplicated"], json!(true));
     }
+
+    #[test]
+    fn transient_profile_absence_in_snapshot_must_not_permanently_deactivate_profile() {
+        const PROF_B: &str = "prof-tx-b";
+        const TAB_B1: &str = "00000000-0000-4000-8000-0000000000b1";
+        const TAB_B2: &str = "00000000-0000-4000-8000-0000000000b2";
+
+        let temp = OwnedTempDir::new("transient-profile-absence");
+        let store = init_store_pair(&temp);
+        store
+            .register_route(PROF_B, TAB_B1, "ws-b", "b-sender", Some(50))
+            .expect("register B1");
+        store
+            .register_route(PROF_B, TAB_B2, "ws-b", "b-recv", Some(60))
+            .expect("register B2");
+
+        let auth_b1 = LiveCallerAuthority {
+            resolve: || {
+                Ok(ActiveTabContext {
+                    channel: TEST_CHANNEL.to_owned(),
+                    profile_id: PROF_B.to_owned(),
+                    tab_id: TAB_B1.to_owned(),
+                    workspace: "ws-b".to_owned(),
+                    name: "b-sender".to_owned(),
+                    numeric_session_id: Some(50),
+                    open: true,
+                    temporary_tty: false,
+                })
+            },
+        };
+        let seeded_b = handle_mail_rpc(
+            &store,
+            "mail.send",
+            &json!({ "to": TAB_B2, "body": "synthetic-prof-b-secret", "key": "pb-seed-1" }),
+            &auth_b1,
+            None,
+        )
+        .expect("seed Profile B letter");
+        let b_msg_id = seeded_b["message_id"]
+            .as_str()
+            .expect("b message_id")
+            .to_owned();
+
+        let (sync_done_tx, sync_done_rx) = mpsc::sync_channel::<()>(4);
+        let worker_hook: Arc<HubTestHook> = Arc::new(move |pt| {
+            if pt == HubTestPoint::AfterDirtyCheckEmptyBeforeRecv {
+                let _ = sync_done_tx.try_send(());
+            }
+        });
+        let _worker_guard = HubTestHookGuard::install(worker_hook);
+        let hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
+
+        // Transient snapshot containing ONLY Profile A (NO explicit profile removal of B).
+        hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_B.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "recipient".to_owned(),
+                    numeric_session_id: Some(20),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![],
+        });
+        sync_done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("partial sync must finish");
+
+        // Snapshot later shows BOTH Profile A and Profile B again.
+        hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned(), PROF_B.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_B.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "recipient".to_owned(),
+                    numeric_session_id: Some(20),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: PROF_B.to_owned(),
+                    tab_id: TAB_B1.to_owned(),
+                    workspace: "ws-b".to_owned(),
+                    name: "b-sender".to_owned(),
+                    numeric_session_id: Some(50),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: PROF_B.to_owned(),
+                    tab_id: TAB_B2.to_owned(),
+                    workspace: "ws-b".to_owned(),
+                    name: "b-recv".to_owned(),
+                    numeric_session_id: Some(60),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![],
+        });
+        sync_done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("restored sync must finish");
+
+        // Profile B must still be able to see its own letter after transient absence.
+        let b_list = handle_mail_rpc(
+            &store,
+            "mail.list",
+            &json!({ "sent": true, "limit": 10 }),
+            &auth_b1,
+            None,
+        )
+        .expect("transient snapshot absence must NOT permanently deactivate Profile B");
+        assert!(
+            b_list["letters"]
+                .as_array()
+                .expect("letters array")
+                .iter()
+                .any(|l| l["message_id"].as_str() == Some(b_msg_id.as_str())),
+            "Profile B must still see its own letter: {b_list}"
+        );
+
+        // Profile A must never see Profile B's letter.
+        let auth_a = LiveCallerAuthority {
+            resolve: || Ok(tab_a_context()),
+        };
+        let a_status = handle_mail_rpc(
+            &store,
+            "mail.status",
+            &json!({ "message_id": b_msg_id }),
+            &auth_a,
+            None,
+        );
+        assert!(a_status.is_err(), "Profile A must not see Profile B letter");
+    }
+
+    #[test]
+    fn explicit_profile_deactivation_stays_closed_against_stale_snapshot() {
+        const PROF_B: &str = "prof-tx-del";
+        const TAB_B1: &str = "00000000-0000-4000-8000-0000000000b3";
+
+        let temp = OwnedTempDir::new("explicit-profile-deactivate");
+        let store = init_store_pair(&temp);
+        store
+            .register_route(PROF_B, TAB_B1, "ws-b", "b-tab", Some(51))
+            .expect("register B1");
+
+        // Explicit removal deactivates PROF_B permanently.
+        store
+            .deactivate_profile(PROF_B)
+            .expect("explicitly deactivate PROF_B");
+
+        // Stale snapshot still containing PROF_B must never resurrect it.
+        let wait = LockWait::with_timeout(WAIT_LIMIT);
+        store
+            .reconcile_lifecycle_with(&wait, || {
+                Some((
+                    vec![TEST_PROFILE.to_owned(), PROF_B.to_owned()],
+                    vec![LifecycleRoute {
+                        profile_id: PROF_B.to_owned(),
+                        tab_id: TAB_B1.to_owned(),
+                        workspace: "ws-b".to_owned(),
+                        name: "b-tab".to_owned(),
+                        numeric_session_id: Some(51),
+                        open: true,
+                    }],
+                ))
+            })
+            .expect("reconcile stale snapshot");
+
+        let caller_b = crate::mailbox::CallerIdentity {
+            channel: TEST_CHANNEL.to_owned(),
+            profile_id: PROF_B.to_owned(),
+            tab_id: TAB_B1.to_owned(),
+            kind: crate::mailbox::CallerKind::Tab,
+        };
+        let err = store
+            .addresses(&caller_b)
+            .expect_err("explicitly deactivated profile must stay inactive");
+        assert!(
+            matches!(err, MailboxError::Forbidden { .. }),
+            "expected Forbidden for deactivated profile, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn workspace_name_exact_match_precedence() {
+        const LITERAL_WS_NAME_ID: &str = "00000000-0000-4000-8000-0000000000c5";
+        const SCOPED_ID: &str = "00000000-0000-4000-8000-0000000000c6";
+
+        let temp = OwnedTempDir::new("ws-name-exact-precedence");
+        let store = init_store_pair(&temp);
+        store
+            .register_route(
+                TEST_PROFILE,
+                LITERAL_WS_NAME_ID,
+                "other",
+                "ws-1:worker",
+                Some(70),
+            )
+            .expect("register literal exact name");
+        store
+            .register_route(TEST_PROFILE, SCOPED_ID, "ws-1", "worker", Some(71))
+            .expect("register scoped workspace:name");
+
+        let pin_a = SpawnPin {
+            leader_pid: 4242,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let peer_a = PeerCred {
+            pid: 4242,
+            sid: 4242,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
+        let hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
+        hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: LITERAL_WS_NAME_ID.to_owned(),
+                    workspace: "other".to_owned(),
+                    name: "ws-1:worker".to_owned(),
+                    numeric_session_id: Some(70),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: SCOPED_ID.to_owned(),
+                    workspace: "ws-1".to_owned(),
+                    name: "worker".to_owned(),
+                    numeric_session_id: Some(71),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        });
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(701),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": "ws-1:worker",
+                    "body": "synthetic-exact-precedence",
+                    "key": "ws-exact-1",
+                }),
+            },
+            reply: tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let resp = rx.recv_timeout(WAIT_LIMIT).expect("exact precedence reply");
+        assert!(resp.ok, "exact name match must succeed: {resp:?}");
+        assert_eq!(
+            resp.result.as_ref().and_then(|v| v["to_tab_id"].as_str()),
+            Some(LITERAL_WS_NAME_ID),
+            "exact full name must take precedence over workspace:name"
+        );
+    }
+
+    #[test]
+    fn reply_after_sender_reopened_reflects_open_state_and_deduplicates() {
+        let temp = OwnedTempDir::new("reply-reopened-control");
+        let store = init_store_pair(&temp);
+
+        let pin_b = SpawnPin {
+            leader_pid: 5252,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let peer_b = PeerCred {
+            pid: 5252,
+            sid: 5252,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_b.pid).then_some(peer_b)));
+
+        let tab_b_ctx = || ActiveTabContext {
+            channel: TEST_CHANNEL.to_owned(),
+            profile_id: TEST_PROFILE.to_owned(),
+            tab_id: TAB_B.to_owned(),
+            workspace: "ws-tx".to_owned(),
+            name: "recipient".to_owned(),
+            numeric_session_id: Some(20),
+            open: true,
+            temporary_tty: false,
+        };
+
+        let auth_a = LiveCallerAuthority {
+            resolve: || Ok(tab_a_context()),
+        };
+        let sent = handle_mail_rpc(
+            &store,
+            "mail.send",
+            &json!({ "to": "recipient", "body": "synthetic-reopen-orig", "wants_answer": true }),
+            &auth_a,
+            None,
+        )
+        .expect("A send to B");
+        let orig_id = sent["message_id"].as_str().expect("orig id").to_owned();
+        let auth_b = LiveCallerAuthority {
+            resolve: || Ok(tab_b_ctx()),
+        };
+        handle_mail_rpc(&store, "mail.read", &json!({ "limit": 10 }), &auth_b, None)
+            .expect("B read letter");
+
+        let make_snap = |tab_a_open: bool| LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: tab_a_open,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_B.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "recipient".to_owned(),
+                    numeric_session_id: Some(20),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_b_ctx(), Some(pin_b))],
+        };
+
+        let (hook_tx, hook_rx) = mpsc::sync_channel::<()>(1);
+        let hook_once = Arc::new(AtomicBool::new(false));
+        let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(1);
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
+        let resume_for_hook = Arc::clone(&resume_rx);
+        let worker_hook: Arc<HubTestHook> = Arc::new(move |pt| {
+            if pt == HubTestPoint::AfterReconcileBeforeMailRpc
+                && !hook_once.swap(true, Ordering::SeqCst)
+            {
+                let _ = hook_tx.try_send(());
+                let rx = resume_for_hook
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                rx.recv_timeout(WAIT_LIMIT)
+                    .expect("resume worker after reopening A");
+            }
+        });
+        let _worker_guard = HubTestHookGuard::install(worker_hook);
+        let hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
+
+        // Start with original sender A closed.
+        hub.update_snapshot(make_snap(false));
+
+        let (rep_tx, rep_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(702),
+                method: "mail.reply".into(),
+                params: json!({
+                    "reply_to_id": orig_id,
+                    "body": "synthetic-reopen-reply",
+                    "key": "reply-reopen-1",
+                }),
+            },
+            reply: rep_tx,
+            tty_client: None,
+            peer_cred: Some(peer_b),
+            call: Call::default(),
+        });
+        hook_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must pause before reply tx");
+        // Reopen A with original TAB_A before the reply transaction runs.
+        hub.update_snapshot(make_snap(true));
+        resume_tx.send(()).expect("resume worker");
+
+        let rep = rep_rx.recv_timeout(WAIT_LIMIT).expect("reply result");
+        assert!(rep.ok, "reply after reopening A must succeed: {rep:?}");
+        let val = rep.result.expect("reply payload");
+        assert_eq!(val["to_tab_id"].as_str(), Some(TAB_A));
+        assert_eq!(
+            val["recipient_closed"],
+            json!(false),
+            "recipient_closed must reflect actual tx-time reopened state: {val}"
+        );
+        let reply_id = val["message_id"].as_str().expect("reply id").to_owned();
+
+        // Same-key reply retry must return original reply_id without duplicating.
+        let (retry_tx, retry_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(703),
+                method: "mail.reply".into(),
+                params: json!({
+                    "reply_to_id": orig_id,
+                    "body": "synthetic-reopen-reply",
+                    "key": "reply-reopen-1",
+                }),
+            },
+            reply: retry_tx,
+            tty_client: None,
+            peer_cred: Some(peer_b),
+            call: Call::default(),
+        });
+        let retry = retry_rx.recv_timeout(WAIT_LIMIT).expect("retry reply");
+        assert!(retry.ok, "same-key reply retry must succeed: {retry:?}");
+        let retry_val = retry.result.expect("retry payload");
+        assert_eq!(retry_val["message_id"].as_str(), Some(reply_id.as_str()));
+        assert_eq!(retry_val["deduplicated"], json!(true));
+    }
 }
