@@ -252,10 +252,9 @@ impl Waiting {
 }
 
 impl Asks {
-    /// Keeps the text of a question whose caller left, and of those before
-    /// it, as many as a tab can have waiting.
-    fn keep(&mut self, one: &Waiting, back: bool) {
-        let target = one.answering;
+    /// Keeps the text of a question whose caller left on `target`, and of
+    /// those before it, as many as a tab can have waiting.
+    fn keep_on(&mut self, target: SessionId, one: &Waiting, back: bool) {
         // The notice says of all its questions that they went back, or of
         // none.
         if back && !self.notices.contains_key(&target) {
@@ -267,6 +266,10 @@ impl Asks {
         texts.push(one.copy());
         let over = texts.len().saturating_sub(OF_A_TAB);
         texts.drain(..over);
+    }
+
+    fn keep(&mut self, one: &Waiting, back: bool) {
+        self.keep_on(one.answering, one, back);
     }
 
     /// The question that the terminal `session` shows now.
@@ -686,6 +689,7 @@ pub(crate) fn handle_dead_session(
 /// look at it again for what it shows.
 fn mark(app: &mut Rusterm, id: SessionId) {
     let asks = app.asks.of(id).is_some();
+    let forwarded_waiting = !asks && app.asks.forwarded_from(id).is_some();
     app.in_owner(id, |app| {
         let Some((ws, at)) = crate::find_session_location(app, id) else {
             return;
@@ -693,6 +697,7 @@ fn mark(app: &mut Rusterm, id: SessionId) {
         let tab = &mut app.workspaces[ws].sessions[at];
         let before = tab.shown_status();
         tab.asking = asks;
+        tab.forwarded_waiting = forwarded_waiting;
         if tab.shown_status() != before {
             let seq = app.next_activity_seq();
             app.moved_up(ws, at, seq);
@@ -928,7 +933,12 @@ pub(crate) fn left(shared: Shared, sessions: &Rc<Sessions>, params: &Value) {
         let one = h.asks.waiting.remove(at);
         let answering = one.answering;
         let origin = one.origin;
-        h.asks.keep(&one, back);
+        if back && origin != answering {
+            h.asks.keep_on(origin, &one, true);
+            h.asks.keep_on(answering, &one, false);
+        } else {
+            h.asks.keep_on(answering, &one, back);
+        }
         if shown && h.asks.of(answering).is_some() {
             h.asks.notice_locked.insert(answering);
             next = h.asks.freshen(answering).map(|line| (answering, line));

@@ -931,6 +931,10 @@ fn resolved_session_update(
 pub struct Session {
     /// A question of its agent waits in this window, so it waits for the user.
     pub(crate) asking: bool,
+    /// A question of this tab is currently answered in the workspace console
+    /// (not locally), so an agent-reported `Status::Waiting` must not be
+    /// double-counted (#499).
+    pub(crate) forwarded_waiting: bool,
     pub auth_source: AuthSource,
     /// The id that stays the same across restarts (`RUSTERM_TAB_ID`).
     tab_id: String,
@@ -1029,6 +1033,7 @@ impl Session {
     pub(crate) fn shown_status(&self) -> Status {
         match self.asking {
             true => Status::Waiting,
+            false if self.forwarded_waiting && self.status == Status::Waiting => Status::Running,
             false => self.status,
         }
     }
@@ -1038,6 +1043,7 @@ impl Session {
             auth_source: AuthSource::Native,
             tab_id: tab_id::new(),
             asking: false,
+            forwarded_waiting: false,
             folder: folder.to_owned(),
             branch: branch.map(str::to_owned),
             program,
@@ -2107,6 +2113,7 @@ impl Rusterm {
     fn push_closed_tab(&mut self, mut entry: ClosedTab) -> Option<SessionId> {
         // Its question goes with it, and it comes back without one.
         entry.session.asking = false;
+        entry.session.forwarded_waiting = false;
         let evicted = if self.closed_tabs.len() >= MAX_CLOSED_TABS {
             self.closed_tabs.remove(0).session.live
         } else {
@@ -7327,6 +7334,7 @@ fn tab_info_json(
     // A question that waits comes before what the program reports.
     let status = match session.asking {
         true => Status::Waiting,
+        false if session.forwarded_waiting && status == Status::Waiting => Status::Running,
         false => status,
     };
     let (auto_nudge_effective, auto_nudge_source) = rusterm.resolve_auto_nudge(ws_idx, tab_idx);

@@ -159,9 +159,10 @@ pub(crate) fn state_of(
         Some(ExitStatus::Signal(signal)) => (error, ERROR, format!("Exited by signal {signal}")),
         None => {
             let (icon, color) = status_look(session.shown_status());
-            let label = match session.asking {
-                true => "Waiting for your answer",
-                false => session.shown_status().label(),
+            let label = match (session.asking, session.forwarded_waiting) {
+                (true, _) => "Waiting for your answer",
+                (false, true) => "Waiting in console",
+                (false, false) => session.shown_status().label(),
             };
             (icon, color, label.to_owned())
         }

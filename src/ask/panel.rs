@@ -321,6 +321,9 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
     if let Some(returned_msg) = app.asks.returned.get(&id) {
         shown.push(returned_banner(returned_msg, &of));
     }
+    if let Some(fwd) = app.asks.forwarded_from(id) {
+        shown.push(forwarded_strip(app, fwd, &of));
+    }
     match waiting {
         Some(one) => {
             let panel = match one.draft.folded {
@@ -341,9 +344,7 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
             });
         }
         None => {
-            if let Some(fwd) = app.asks.forwarded_from(id) {
-                shown.push(forwarded_strip(app, fwd, &of));
-            } else if let Some(said) = app.asks.answered.get(&id) {
+            if let Some(said) = app.asks.answered.get(&id) {
                 shown.push(answered(&said.1));
             }
         }
@@ -562,17 +563,7 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
             "ask-title"
         },
     )));
-    if is_forwarded {
-        if let Some(next_q) = app.asks.next_after(of.id) {
-            let next_name = app
-                .session_display_name(next_q.origin)
-                .unwrap_or_else(|| "worker".to_owned());
-            about.push(whole(
-                line_of(&format!("Next: {next_name}"), 12., ON_SURFACE_VARIANT, 400)
-                    .id("ask-queue-next"),
-            ));
-        }
-    } else {
+    if !is_forwarded {
         about.push(whole(
             line_of(
                 &format!("{}, {}", one.program.label(), ago(one)),
@@ -582,6 +573,17 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
             )
             .id("ask-by"),
         ));
+    }
+    if let Some(next_q) = app.asks.next_after(of.id) {
+        if is_forwarded || next_q.origin != of.id {
+            let next_name = app
+                .session_display_name(next_q.origin)
+                .unwrap_or_else(|| "worker".to_owned());
+            about.push(whole(
+                line_of(&format!("Next: {next_name}"), 12., ON_SURFACE_VARIANT, 400)
+                    .id("ask-queue-next"),
+            ));
+        }
     }
     about.push(group("", Style::default().grow(1.), []));
     if inline {
@@ -1770,6 +1772,7 @@ fn left(copy: String, back: bool, locked: bool, of: &Of) -> V {
     let dismiss = action(move || {
         of_now.shared.1.update(|app| {
             app.asks.notices.remove(&id);
+            app.asks.went_back.remove(&id);
             app.asks.notice_locked.remove(&id);
         });
         of_now.sessions.focus(Some(id));
