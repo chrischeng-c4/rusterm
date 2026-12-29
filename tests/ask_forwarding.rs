@@ -2113,3 +2113,117 @@ fn console_cancel_notice_avoids_console_terminal_prompt_and_forward_confirm_bloc
         json!(["A"])
     );
 }
+
+#[test]
+fn cancel_and_forwarding_never_steal_focus_from_another_tab_or_terminal() {
+    let mut window = Window::open();
+    let console = window.first_caller();
+    let worker = window.open_tab(Some("auth-worker"), false);
+    let docs = window.open_tab(Some("docs"), false);
+    let console_term = format!("terminal-input-{}", console.session);
+    let docs_term = format!("terminal-input-{}", docs.session);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    // 1. Focus `docs` terminal; forwarding q1 to console must keep `docs` active & focused.
+    window.focus_tab(&docs);
+    focus_id(&mut window, &docs_term);
+    let mut q1 = worker.ask(&[], &call(&[question("F1", "Route q1?", &["A", "B"])]));
+    let deadline = Instant::now() + LIMIT;
+    while window.rpc("tab.status", json!({ "session_id": console.session }))["status"]
+        != json!("waiting")
+    {
+        assert!(Instant::now() < deadline, "q1 did not route to console");
+        window.harness.take_wake(Duration::from_millis(20));
+        window.harness.draw();
+    }
+    assert_eq!(
+        window.rpc("tab.status", json!({ "session_id": docs.session }))["active"],
+        json!(true)
+    );
+    assert_eq!(
+        window.focused().as_deref(),
+        Some(docs_term.as_str()),
+        "forwarding q1 must not steal focus from docs terminal"
+    );
+
+    // 2. Kill q1 while user stays in `docs` -> must keep `docs` active & focused.
+    q1.kill().unwrap();
+    q1.wait().unwrap();
+    let_pass(&mut window, Duration::from_millis(200));
+    assert_eq!(
+        window.rpc("tab.status", json!({ "session_id": docs.session }))["active"],
+        json!(true)
+    );
+    assert_eq!(
+        window.focused().as_deref(),
+        Some(docs_term.as_str()),
+        "cancelling q1 must not steal focus from docs terminal"
+    );
+
+    // 3. Focus console's own terminal (not the ask panel); asking & cancelling q2 must not steal focus.
+    window.focus_tab(&console);
+    window.press("ask-notice-dismiss");
+    focus_id(&mut window, &console_term);
+    let mut q2 = worker.ask(&[], &call(&[question("F2", "Route q2?", &["C", "D"])]));
+    window.until("q2 on console", |w| w.texts().contains("Route q2?"));
+    assert_eq!(
+        window.focused().as_deref(),
+        Some(console_term.as_str()),
+        "incoming forwarded q2 must not steal focus from console terminal"
+    );
+    q2.kill().unwrap();
+    q2.wait().unwrap();
+    window.shows("ask-notice");
+    assert_eq!(
+        window.focused().as_deref(),
+        Some(console_term.as_str()),
+        "cancelling q2 must not steal focus from console terminal to ask-notice"
+    );
+    window.press("ask-notice-dismiss");
+
+    // 4. Focus `docs` terminal again; switch console A -> B and unset B while user stays in `docs`.
+    let _console_b = window.open_tab(Some("console-b"), false);
+    window.focus_tab(&docs);
+    focus_id(&mut window, &docs_term);
+    let q3 = worker.ask(&[], &call(&[question("F3", "Route q3?", &["E", "F"])]));
+    let deadline = Instant::now() + LIMIT;
+    while window.rpc("tab.status", json!({ "session_id": console.session }))["status"]
+        != json!("waiting")
+    {
+        assert!(Instant::now() < deadline, "q3 did not route to console");
+        window.harness.take_wake(Duration::from_millis(20));
+        window.harness.draw();
+    }
+    window.open_tab_menu(3);
+    window.press("tab-menu-console");
+    window.harness.draw();
+    assert_eq!(
+        window.rpc("tab.status", json!({ "session_id": docs.session }))["active"],
+        json!(true)
+    );
+    assert_eq!(
+        window.focused().as_deref(),
+        Some(docs_term.as_str()),
+        "switching console must not steal focus from docs terminal"
+    );
+    window.open_tab_menu(3);
+    window.press("tab-menu-console");
+    window.harness.draw();
+    assert_eq!(
+        window.rpc("tab.status", json!({ "session_id": docs.session }))["active"],
+        json!(true)
+    );
+    assert_eq!(
+        window.focused().as_deref(),
+        Some(docs_term.as_str()),
+        "unsetting console must not steal focus from docs terminal"
+    );
+
+    // Clean up returned q3 on worker.
+    window.focus_tab(&worker);
+    let_pass(&mut window, Duration::from_millis(600));
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(window.answer_of(q3)["answers"][0]["chosen"], json!(["E"]));
+}
