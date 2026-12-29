@@ -1668,4 +1668,77 @@ mod tests {
         let new_gen = asks.of(2).unwrap().generation;
         assert!(asks.shown_mut_gen(2, "fwd-a", new_gen, None).is_some());
     }
+
+    fn live_tab(folder: &str, name: Option<&str>, id: SessionId) -> Session {
+        let mut s = Session::new(folder, None, Program::Shell, crate::Status::Idle);
+        s.session_name = name.map(str::to_owned);
+        s.live = Some(id);
+        s
+    }
+
+    #[test]
+    fn auto_console_does_not_guess_from_folder_named_console() {
+        let ws = crate::Workspace::new(
+            "proj",
+            vec![
+                live_tab("/tmp/worker", Some("worker"), 1),
+                live_tab("/tmp/console", None, 2),
+            ],
+        );
+        let mut app = Rusterm::new(vec![ws]);
+        assert_eq!(
+            app.resolve_workspace_console(0, 0),
+            crate::ConsoleResolution::None
+        );
+
+        app.profiles[0].workspaces[0].sessions[1].session_name = Some("console".to_owned());
+        assert_eq!(
+            app.resolve_workspace_console(0, 0),
+            crate::ConsoleResolution::Live(2)
+        );
+    }
+
+    #[test]
+    fn explicit_to_rejects_ambiguous_name_even_when_console_designated() {
+        let mut ws = crate::Workspace::new(
+            "proj",
+            vec![
+                live_tab("/tmp/w", Some("worker"), 1),
+                live_tab("/tmp/c1", Some("console"), 2),
+                live_tab("/tmp/c2", Some("console"), 3),
+            ],
+        );
+        let console_uuid = ws.sessions[1].tab_id.clone();
+        ws.console_tab_id = Some(console_uuid.clone());
+        let app = Rusterm::new(vec![ws]);
+
+        let err = resolve_ask_target(&app, 0, 0, 1, Some("console")).unwrap_err();
+        assert!(err.contains("ambiguous_target"), "{err}");
+        assert_eq!(resolve_ask_target(&app, 0, 0, 1, Some("2")), Ok(2));
+        assert_eq!(
+            resolve_ask_target(&app, 0, 0, 1, Some(&console_uuid)),
+            Ok(2)
+        );
+    }
+
+    #[test]
+    fn explicit_to_numeric_and_uuid_are_not_shadowed_by_console_name() {
+        let other_uuid = crate::tab_id::new();
+        let mut ws = crate::Workspace::new(
+            "proj",
+            vec![
+                live_tab("/tmp/w", Some("worker"), 1),
+                live_tab("/tmp/c", Some("999"), 2),
+            ],
+        );
+        ws.console_tab_id = Some(ws.sessions[1].tab_id.clone());
+        let mut app = Rusterm::new(vec![ws]);
+
+        let err = resolve_ask_target(&app, 0, 0, 1, Some("999")).unwrap_err();
+        assert!(!err.contains("ambiguous"), "{err}");
+
+        app.profiles[0].workspaces[0].sessions[1].session_name = Some(other_uuid.clone());
+        let err_uuid = resolve_ask_target(&app, 0, 0, 1, Some(&other_uuid)).unwrap_err();
+        assert!(!err_uuid.contains("ambiguous"), "{err_uuid}");
+    }
 }

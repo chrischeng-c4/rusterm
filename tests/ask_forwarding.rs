@@ -976,3 +976,97 @@ fn cross_profile_caller_is_refused_and_privacy_is_preserved() {
     assert!(!hist.contains("SuperSecretPrompt"), "{hist}");
     assert!(!hist.contains("OptA"), "{hist}");
 }
+
+#[test]
+fn folder_named_console_is_not_auto_console_and_to_precedence_prevents_shadowing_and_ambiguity() {
+    let dir = std::env::temp_dir().join(format!("rt-folder-console-{}", std::process::id()));
+    let console_dir = dir.join("console");
+    std::fs::create_dir_all(&console_dir).unwrap();
+
+    let mut window = Window::open();
+    let worker = window.first_caller();
+    // Open a tab whose folder basename is `console` without setting session_name.
+    let opened = window.rpc(
+        "tab.open",
+        json!({ "folder": console_dir.to_string_lossy(), "focus": false }),
+    );
+    let folder_tab_id = opened["session_id"].as_u64().expect("session_id");
+    let status = window.rpc("tab.status", json!({ "session_id": folder_tab_id }));
+    let folder_uuid = status["tab_id"].as_str().expect("tab_id").to_owned();
+
+    // Must NOT auto-route to the folder-named tab.
+    let local = worker.ask(
+        &[],
+        &call(&[question("Local", "Stay here?", &["Yes", "No"])]),
+    );
+    window.shows("ask-panel");
+    assert!(!window.has("ask-forwarded"));
+    assert!(!window.has("ask-source"));
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(local)["answers"][0]["chosen"],
+        json!(["Yes"])
+    );
+
+    // Designate tab 1 (`folder_tab_id`) as console, rename both tabs to `"console"`.
+    window.open_tab_menu(1);
+    window.press("tab-menu-console");
+    window.rpc(
+        "tab.rename",
+        json!({ "session_id": folder_tab_id, "session_name": "console" }),
+    );
+    window.rpc(
+        "tab.rename",
+        json!({ "session_id": worker.session, "session_name": "console" }),
+    );
+    // Ambiguous name must be rejected even though one of the two is designated console.
+    let amb = worker.ask(
+        &["--to", "console"],
+        &call(&[question("Amb", "Ambiguous?", &["A", "B"])]),
+    );
+    let (code, _, err) = window.end_of(amb);
+    assert_eq!(code, 1);
+    assert!(err.contains("ambiguous_target"), "{err}");
+
+    // UUID still succeeds unambiguously.
+    let by_uuid = worker.ask(
+        &["--to", &folder_uuid],
+        &call(&[question("Ok", "By uuid?", &["A", "B"])]),
+    );
+    window.shows("ask-forwarded");
+    window.rpc("tab.focus", json!({ "session_id": folder_tab_id }));
+    window.shows("ask-panel");
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(by_uuid)["answers"][0]["chosen"],
+        json!(["A"])
+    );
+
+    // Renaming console to another workspace's numeric session_id or UUID must NOT shadow ID/UUID matching.
+    let other_ws = window.open_workspace("shadow-check");
+    window.rpc(
+        "tab.rename",
+        json!({ "session_id": folder_tab_id, "session_name": other_ws.session.to_string() }),
+    );
+    let bad_num = worker.ask(
+        &["--to", &other_ws.session.to_string()],
+        &call(&[question("Num", "Bad num?", &["A", "B"])]),
+    );
+    let (code, _, err) = window.end_of(bad_num);
+    assert_eq!(code, 1, "expected numeric shadowing rejection: {err}");
+
+    window.rpc(
+        "tab.rename",
+        json!({ "session_id": folder_tab_id, "session_name": other_ws.tab_id }),
+    );
+    let bad_uuid = worker.ask(
+        &["--to", &other_ws.tab_id],
+        &call(&[question("Uuid", "Bad uuid?", &["A", "B"])]),
+    );
+    let (code, _, err) = window.end_of(bad_uuid);
+    assert_eq!(code, 1, "expected UUID shadowing rejection: {err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
