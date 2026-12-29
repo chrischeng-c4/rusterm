@@ -1273,3 +1273,261 @@ fn ultra_narrow_overlay_500x700_stays_unclipped_and_answers_and_returns() {
 fn ultra_narrow_overlay_320x640_stays_unclipped_and_answers_and_returns() {
     assert_ultra_narrow_overlay_reachable((320., 640.));
 }
+
+#[test]
+fn narrow_overlay_blocks_clicks_to_sidebar_controls_behind_panel() {
+    let size = (320., 640.);
+    let mut window = RealFontWindow::open(size);
+    let caller = window.first_caller();
+    let mut asked = caller.ask(&question(
+        "HitGuard",
+        "Overlay click shield?",
+        &["Alpha", "Beta"],
+    ));
+    window.shows("inspector-waiting-dot");
+
+    let is_same_or_descendant =
+        |dom: &surface::MicroDom, mut candidate: surface::NodeId, target: surface::NodeId| loop {
+            if candidate == target {
+                return true;
+            }
+            let Some(parent) = dom.get(candidate).expect("hit candidate").parent() else {
+                return false;
+            };
+            candidate = parent;
+        };
+
+    // Exact rounded-rect check matching `inspector-pane`'s `radius(16.)`.
+    let in_solid_rounded_rect = |x: f32, y: f32, r: surface::Rect, radius: f32| {
+        if x < r.x || x > r.x + r.width || y < r.y || y > r.y + r.height {
+            return false;
+        }
+        let left_cx = r.x + radius;
+        let right_cx = r.x + r.width - radius;
+        let top_cy = r.y + radius;
+        let bot_cy = r.y + r.height - radius;
+        if x < left_cx && y < top_cy {
+            (x - left_cx).hypot(y - top_cy) <= radius
+        } else if x > right_cx && y < top_cy {
+            (x - right_cx).hypot(y - top_cy) <= radius
+        } else if x < left_cx && y > bot_cy {
+            (x - left_cx).hypot(y - bot_cy) <= radius
+        } else if x > right_cx && y > bot_cy {
+            (x - right_cx).hypot(y - bot_cy) <= radius
+        } else {
+            true
+        }
+    };
+
+    // 1. Collect enabled, hittable interactive controls inside `#sidebar` while overlay is closed.
+    //    Prefer workspace buttons over settings so we verify no accidental workspace switch first.
+    let mut sidebar_controls: Vec<(String, surface::NodeId, surface::Rect)> = {
+        let dom = window.runtime.dom();
+        let layout = window.runtime.computed().expect("layout");
+        let sidebar = dom.by_id("sidebar").expect("sidebar");
+        let mut found = Vec::new();
+        let mut stack = vec![sidebar];
+        while let Some(cur) = stack.pop() {
+            let d = dom.get(cur).expect("sidebar descendant");
+            if d.role() == surface::Role::Button {
+                let b = layout.nodes[cur.index()].bounds;
+                if b.width > 4. && b.height > 4. {
+                    let cx = b.x + b.width * 0.5;
+                    let cy = b.y + b.height * 0.5;
+                    if layout
+                        .hit_test(dom, cx, cy)
+                        .is_some_and(|h| is_same_or_descendant(dom, h, cur))
+                    {
+                        found.push((d.stable_id().unwrap_or(d.name()).to_owned(), cur, b));
+                    }
+                }
+            }
+            stack.extend(dom.children(cur));
+        }
+        found
+    };
+    sidebar_controls.sort_by_key(|(label, _, _)| {
+        if label.starts_with("workspace-") {
+            0
+        } else {
+            1
+        }
+    });
+    assert!(
+        !sidebar_controls.is_empty(),
+        "expected at least one hittable interactive control in #sidebar before opening overlay"
+    );
+
+    // 2. Open the narrow overlay (at 320×640, x=16..312 overlaps `#sidebar` at x=0..264).
+    window.key(Key::Character("j".into()), meta());
+    window.shows("inspector-pane");
+    window.shows("ask-panel");
+    window.draw();
+
+    // 3. Dynamically find a point inside `inspector-pane`'s solid non-corner background
+    //    (radius=16 excluded, nearest overlap center preferred) that:
+    //    - overlaps a real `#sidebar` button behind it, and
+    //    - does NOT lie on any interactive control inside `inspector-pane`.
+    let (chosen_label, test_pt) = {
+        let dom = window.runtime.dom();
+        let layout = window.runtime.computed().expect("layout");
+        let pane = dom.by_id("inspector-pane").expect("inspector-pane");
+        let pane_bounds = layout.nodes[pane.index()].bounds;
+
+        let mut pane_controls = Vec::new();
+        let mut stack = vec![pane];
+        while let Some(cur) = stack.pop() {
+            let d = dom.get(cur).expect("pane descendant");
+            let id = d.stable_id().unwrap_or("");
+            let is_interactive = matches!(d.role(), surface::Role::Button | surface::Role::Tab)
+                || id == "ask-own"
+                || id == "inspector-session-name"
+                || id.starts_with("ask-option-")
+                || id.starts_with("ask-row-");
+            if is_interactive {
+                pane_controls.push(layout.nodes[cur.index()].bounds);
+            }
+            stack.extend(dom.children(cur));
+        }
+
+        let in_rect = |x: f32, y: f32, r: surface::Rect| {
+            x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height
+        };
+
+        let mut best: Option<(String, (f32, f32), f32, usize)> = None;
+        for (label, _, sb) in &sidebar_controls {
+            let priority = if label.starts_with("workspace-") {
+                0
+            } else {
+                1
+            };
+            let x0 = sb.x.max(pane_bounds.x) + 2.;
+            let x1 = (sb.x + sb.width).min(pane_bounds.x + pane_bounds.width) - 2.;
+            let y0 = sb.y.max(pane_bounds.y) + 2.;
+            let y1 = (sb.y + sb.height).min(pane_bounds.y + pane_bounds.height) - 2.;
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let cx = (x0 + x1) * 0.5;
+            let cy = (y0 + y1) * 0.5;
+            let steps = 12;
+            for iy in 0..=steps {
+                let py = y0 + (y1 - y0) * (iy as f32 / steps as f32);
+                for ix in 0..=steps {
+                    let px = x0 + (x1 - x0) * (ix as f32 / steps as f32);
+                    // Must sit inside the opaque rounded pane background (not transparent corner).
+                    if !in_solid_rounded_rect(px, py, pane_bounds, 16.) {
+                        continue;
+                    }
+                    if pane_controls.iter().any(|r| in_rect(px, py, *r)) {
+                        continue;
+                    }
+                    let dist = (px - cx).hypot(py - cy);
+                    let better = match &best {
+                        None => true,
+                        Some((_, _, best_dist, best_pri)) => {
+                            (priority, dist.to_bits()) < (*best_pri, best_dist.to_bits())
+                        }
+                    };
+                    if better {
+                        best = Some((label.clone(), (px, py), dist, priority));
+                    }
+                }
+            }
+        }
+        best.map(|(l, pt, _, _)| (l, pt)).unwrap_or_else(|| {
+            panic!(
+                "expected a solid non-corner overlap point between inspector-pane ({pane_bounds:?}, radius=16) and a #sidebar control ({sidebar_controls:?})"
+            )
+        })
+    };
+
+    // 4. Verify the closed-overlay positive control hits `#sidebar` at this exact point.
+    window.press("inspector-close-btn");
+    window.gone("inspector-pane");
+    window.draw();
+    {
+        let dom = window.runtime.dom();
+        let layout = window.runtime.computed().expect("layout");
+        let sidebar = dom.by_id("sidebar").expect("sidebar");
+        let hit = layout.hit_test(dom, test_pt.0, test_pt.1);
+        assert!(
+            hit.is_some_and(|h| is_same_or_descendant(dom, h, sidebar)),
+            "positive control failed before open: ({:.1},{:.1}) should hit #sidebar control {chosen_label:?}, got {hit:?}",
+            test_pt.0,
+            test_pt.1
+        );
+    }
+
+    // 5. Reopen overlay and verify BOTH hit_test AND real pointer down/up do not leak to `#sidebar`.
+    window.key(Key::Character("j".into()), meta());
+    window.shows("inspector-pane");
+    window.shows("ask-panel");
+    window.draw();
+    {
+        let dom = window.runtime.dom();
+        let layout = window.runtime.computed().expect("layout");
+        let sidebar = dom.by_id("sidebar").expect("sidebar");
+        let hit = layout.hit_test(dom, test_pt.0, test_pt.1);
+        let hit_desc = hit.map(|h| {
+            let hd = dom.get(h).expect("hit node");
+            format!(
+                "{h:?} id={} name={:?} role={:?}",
+                hd.stable_id().unwrap_or("-"),
+                hd.name(),
+                hd.role()
+            )
+        });
+        assert!(
+            hit.is_none_or(|h| !is_same_or_descendant(dom, h, sidebar)),
+            "narrow overlay solid background at ({:.1},{:.1}) leaked hit to #sidebar control {chosen_label:?}: hit={hit_desc:?}",
+            test_pt.0,
+            test_pt.1
+        );
+    }
+
+    let ws_before = window.rpc("workspace.list", json!({}))["workspaces"].clone();
+    window
+        .runtime
+        .dispatch(Event::PointerDown {
+            x: test_pt.0,
+            y: test_pt.1,
+        })
+        .expect("pointer down");
+    window
+        .runtime
+        .dispatch(Event::PointerUp {
+            x: test_pt.0,
+            y: test_pt.1,
+        })
+        .expect("pointer up");
+    window.draw();
+
+    assert!(
+        !window.has("app-settings-dialog"),
+        "clicking narrow overlay solid background at ({:.1},{:.1}) opened settings!",
+        test_pt.0,
+        test_pt.1
+    );
+    assert!(
+        !window.has("workspace-dialog"),
+        "clicking narrow overlay solid background at ({:.1},{:.1}) opened workspace dialog!",
+        test_pt.0,
+        test_pt.1
+    );
+    assert_eq!(
+        window.rpc("workspace.list", json!({}))["workspaces"],
+        ws_before,
+        "clicking narrow overlay solid background must not switch/change workspaces"
+    );
+    assert!(
+        window.has("inspector-pane") && window.has("ask-panel"),
+        "overlay and waiting question must stay intact"
+    );
+    assert!(
+        asked.try_wait().unwrap().is_none(),
+        "question must remain unanswered"
+    );
+    let _ = asked.kill();
+    let _ = asked.wait();
+}
