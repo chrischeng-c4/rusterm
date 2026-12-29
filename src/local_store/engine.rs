@@ -469,7 +469,7 @@ fn fire_copy_test_hook(point: CopyTestPoint) {
 /// untrusted processes cannot swap the path between identity check and open/unlink.
 pub fn integrity_check_copy(src: &Path, copy: &Path) -> Result<String, StoreError> {
     use std::fs::{File, OpenOptions};
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
     if src == copy {
         return Err(StoreError::InvalidInput(
@@ -477,6 +477,44 @@ pub fn integrity_check_copy(src: &Path, copy: &Path) -> Result<String, StoreErro
         ));
     }
     ensure_private_file(src)?;
+
+    // Require the copy's parent directory to be a real, non-symlink, current-user-owned
+    // `0700` directory without modifying its permissions.
+    let parent = copy
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            StoreError::InvalidInput(
+                "integrity check copy path must have a parent directory".into(),
+            )
+        })?;
+    let parent_meta = fs::symlink_metadata(parent).map_err(|e| {
+        StoreError::Io(format!(
+            "inspect integrity check copy parent directory: {e}"
+        ))
+    })?;
+    if parent_meta.file_type().is_symlink() {
+        return Err(StoreError::Forbidden(
+            "integrity check copy parent directory must not be a symlink".into(),
+        ));
+    }
+    if !parent_meta.file_type().is_dir() {
+        return Err(StoreError::Forbidden(
+            "integrity check copy parent must be a directory".into(),
+        ));
+    }
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    if parent_meta.uid() != uid {
+        return Err(StoreError::Forbidden(
+            "integrity check copy parent directory owned by another user".into(),
+        ));
+    }
+    if parent_meta.permissions().mode() & 0o777 != 0o700 {
+        return Err(StoreError::Forbidden(
+            "integrity check copy parent directory must have mode 0700".into(),
+        ));
+    }
 
     // Check symlink before `create_new` because on POSIX/macOS `O_CREAT | O_EXCL`
     // reports `EEXIST` for an existing symlink before `O_NOFOLLOW` reports `ELOOP`.
@@ -525,38 +563,60 @@ pub fn integrity_check_copy(src: &Path, copy: &Path) -> Result<String, StoreErro
     let created_dev = created_meta.dev();
     let created_ino = created_meta.ino();
 
-    // Only clean up the exact `(dev, ino)` regular file that this call created.
+    // Keep the created file descriptor open until cleanup completes so the OS
+    // cannot recycle its inode mid-check; clean up at most once and report any
+    // cleanup error on the normal return path.
     struct RemoveCreated<'a> {
         path: &'a Path,
         dev: u64,
         ino: u64,
+        _held_fd: Option<File>,
+        cleaned: bool,
     }
-    impl Drop for RemoveCreated<'_> {
-        fn drop(&mut self) {
+    impl RemoveCreated<'_> {
+        fn cleanup(&mut self) -> Result<(), StoreError> {
+            if self.cleaned {
+                return Ok(());
+            }
+            self.cleaned = true;
+            let mut res = Ok(());
             if let Ok(meta) = fs::symlink_metadata(self.path) {
                 if meta.file_type().is_file()
                     && !meta.file_type().is_symlink()
                     && meta.dev() == self.dev
                     && meta.ino() == self.ino
                 {
-                    let _ = remove_created_copy(self.path);
+                    if let Err(err) = remove_created_copy(self.path) {
+                        res = Err(StoreError::Io(format!(
+                            "remove integrity check copy: {err}"
+                        )));
+                    }
                 }
             }
+            // Release the held FD only after identity verification and unlink attempt.
+            drop(self._held_fd.take());
+            res
         }
     }
-    let _cleanup = RemoveCreated {
-        path: copy,
-        dev: created_dev,
-        ino: created_ino,
-    };
+    impl Drop for RemoveCreated<'_> {
+        fn drop(&mut self) {
+            let _ = self.cleanup();
+        }
+    }
 
     std::io::copy(&mut src_file, &mut dst_file)
         .map_err(|e| StoreError::Io(format!("copy database for integrity check: {e}")))?;
     dst_file
         .sync_all()
         .map_err(|e| StoreError::Io(format!("sync integrity check copy: {e}")))?;
-    drop(dst_file);
     drop(src_file);
+    let mut cleanup = RemoveCreated {
+        path: copy,
+        dev: created_dev,
+        ino: created_ino,
+        _held_fd: Some(dst_file),
+        cleaned: false,
+    };
 
     #[cfg(test)]
     fire_copy_test_hook(CopyTestPoint::AfterCopySyncedBeforeOpen);
@@ -598,5 +658,6 @@ pub fn integrity_check_copy(src: &Path, copy: &Path) -> Result<String, StoreErro
     #[cfg(test)]
     fire_copy_test_hook(CopyTestPoint::AfterCheckBeforeCleanup);
 
+    cleanup.cleanup()?;
     Ok(result)
 }

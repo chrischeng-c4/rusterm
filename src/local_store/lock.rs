@@ -104,7 +104,20 @@ impl Drop for ProcessPermit {
 fn process_lock_for(path: &Path) -> Arc<ProcessLockEntry> {
     static MAP: OnceLock<Mutex<HashMap<PathBuf, Arc<ProcessLockEntry>>>> = OnceLock::new();
     let map = MAP.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let key = path.canonicalize().unwrap_or_else(|_| {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            let canon_parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+                    .canonicalize()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+            } else {
+                parent.canonicalize().unwrap_or_else(|_| parent.to_owned())
+            };
+            canon_parent.join(name)
+        } else {
+            path.to_owned()
+        }
+    });
     let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     guard
         .entry(key)
