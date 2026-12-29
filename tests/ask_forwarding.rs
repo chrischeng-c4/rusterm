@@ -253,6 +253,21 @@ impl Window {
         self.until(id, |w| w.has(id));
     }
 
+    /// Explicitly opens the Tab Inspector (docked if wide, overlay if narrow),
+    /// waits for the Questions page tab to mount, and selects it. Never called
+    /// implicitly by wait helpers.
+    fn open_questions(&mut self) {
+        if !self.has("inspector-pane") {
+            self.press("inspector-toggle-btn");
+        }
+        self.shows("inspector-pane");
+        if !self.has("inspector-questions") {
+            self.shows("inspector-tab-questions");
+            self.press("inspector-tab-questions");
+        }
+        self.shows("inspector-questions");
+    }
+
     fn gone(&mut self, id: &str) {
         self.until(&format!("{id} stays"), |w| !w.has(id));
     }
@@ -421,7 +436,9 @@ fn cli_auto_routes_to_workspace_console_and_returns_exact_once_without_pty_input
         &call(&[question("Auth", "Pick sign-in?", &["Passkey", "Email"])]),
     );
 
-    // Console shows the question with pending count and source label, and NO re-forward button.
+    // Console shows waiting dot passively until Questions is opened; no re-forward button.
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     window.shows("ask-queue-count");
     window.shows("ask-source");
@@ -436,6 +453,7 @@ fn cli_auto_routes_to_workspace_console_and_returns_exact_once_without_pty_input
 
     // Worker tab shows compact read-only waiting strip and zero option controls.
     window.focus_tab(&worker);
+    window.open_questions();
     window.shows("ask-forwarded");
     assert!(
         !window.has("ask-option-0"),
@@ -469,6 +487,8 @@ fn multi_source_queue_and_dismiss_one_leave_other_sources_intact() {
         &[],
         &call(&[question("Login", "Auth method?", &["Google", "Email"])]),
     );
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.until("q1", |w| w.texts().contains("Auth method?"));
     let q2 = w2.ask(
         &[],
@@ -505,6 +525,8 @@ fn no_console_fallback_then_manual_forward_preserves_custom_text_and_esc_cancel(
         &[],
         &call(&[question("Scope", "Which scope?", &["Core", "All"])]),
     );
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     assert!(!window.has("ask-forward"));
     window.write_own("keep-my-draft");
@@ -515,6 +537,7 @@ fn no_console_fallback_then_manual_forward_preserves_custom_text_and_esc_cancel(
 
     // Back on worker: Forward to console button now appears.
     window.focus_tab(&worker);
+    window.open_questions();
     window.shows("ask-forward");
     window.press("ask-forward");
     window.shows("ask-forward-confirm");
@@ -532,6 +555,7 @@ fn no_console_fallback_then_manual_forward_preserves_custom_text_and_esc_cancel(
 
     // Answer from console preserving custom text.
     window.focus_tab(&other);
+    window.open_questions();
     window.shows("ask-panel");
     assert!(window.texts().contains("keep-my-draft"));
     window.press("ask-send");
@@ -554,6 +578,7 @@ fn console_close_returns_drafts_without_stealing_focus_from_another_open_tab() {
         &call(&[question("Sec", "Enable audit?", &["Yes", "No"])]),
     );
     window.focus_tab(&console);
+    window.open_questions();
     window.shows("ask-panel");
     window.write_own("keep-on-close");
 
@@ -581,6 +606,7 @@ fn console_close_returns_drafts_without_stealing_focus_from_another_open_tab() {
 
     // w1 has its question, return notice, and custom text back.
     window.focus_tab(&w1);
+    window.open_questions();
     window.shows("ask-returned");
     window.shows("ask-panel");
     assert!(window.texts().contains("keep-on-close"));
@@ -601,6 +627,8 @@ fn caller_cancel_locks_safe_notice_and_cmd_j_jumps_directly_to_next_queued_quest
     window.press("tab-menu-console");
 
     let mut q1 = w1.ask(&[], &call(&[question("First", "First q?", &["A", "B"])]));
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.until("q1", |w| w.texts().contains("First q?"));
     let mut q2 = w2.ask(&[], &call(&[question("Second", "Second q?", &["C", "D"])]));
     window.until("q2", |w| w.texts().contains("Pending 1 / 2"));
@@ -658,6 +686,8 @@ fn closing_queued_source_b_does_not_lock_currently_shown_source_a() {
     window.press("tab-menu-console");
 
     let qa = wa.ask(&[], &call(&[question("A", "Question A?", &["A1", "A2"])]));
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.until("qa shown", |w| w.texts().contains("Question A?"));
     let qb = wb.ask(&[], &call(&[question("B", "Question B?", &["B1", "B2"])]));
     window.until("qb queued", |w| w.texts().contains("Pending 1 / 2"));
@@ -696,6 +726,7 @@ fn console_close_return_guards_500ms_then_answers_exact_once() {
 
     let mut asked = wa.ask(&[], &call(&[question("Ret", "Return me?", &["Yes", "No"])]));
     window.focus_tab(&console);
+    window.open_questions();
     window.shows("ask-panel");
     window.write_own("exact-once-draft");
 
@@ -706,6 +737,7 @@ fn console_close_return_guards_500ms_then_answers_exact_once() {
         json!({ "session_id": console.session, "force": true }),
     );
     window.focus_tab(&wa);
+    window.open_questions();
     window.shows("ask-returned");
     window.shows("ask-panel");
     assert!(
@@ -807,6 +839,8 @@ fn explicit_to_rejects_non_console_and_cross_workspace_targets_and_mcp_supports_
         })
     )
     .unwrap();
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     window.press("ask-option-0");
     window.press("ask-send");
@@ -843,6 +877,8 @@ fn console_switch_migrates_forwarded_drafts_and_unset_returns_them() {
         &[],
         &call(&[question("Mig", "Migrate me?", &["Yes", "No"])]),
     );
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     window.write_own("migrated-draft");
 
@@ -855,6 +891,7 @@ fn console_switch_migrates_forwarded_drafts_and_unset_returns_them() {
     );
 
     window.focus_tab(&console_b);
+    window.open_questions();
     window.shows("ask-panel");
     assert!(window.texts().contains("migrated-draft"));
 
@@ -867,6 +904,7 @@ fn console_switch_migrates_forwarded_drafts_and_unset_returns_them() {
     );
 
     window.focus_tab(&worker);
+    window.open_questions();
     window.shows("ask-returned");
     window.shows("ask-panel");
     assert!(window.texts().contains("migrated-draft"));
@@ -889,6 +927,8 @@ fn ambiguous_console_stays_local_and_console_self_ask_has_no_waiting_strip() {
         &[],
         &call(&[question("Amb", "Stays local?", &["Yes", "No"])]),
     );
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     assert!(!window.has("ask-source"));
     assert!(!window.has("ask-forwarded"));
@@ -910,7 +950,10 @@ fn ambiguous_console_stays_local_and_console_self_ask_has_no_waiting_strip() {
     window.press("tab-menu-console");
     window.focus_tab(&c2);
     let self_q = c2.ask(&[], &call(&[question("Self", "Console own?", &["A", "B"])]));
-    window.shows("ask-panel");
+    // Inspector is already open on Questions here, so the waiting dot is hidden.
+    window.until("self_q shown", |w| {
+        w.has("ask-panel") && w.texts().contains("Console own?")
+    });
     assert!(!window.has("ask-source"));
     assert!(!window.has("ask-forwarded"));
     window.press("ask-option-0");
@@ -949,6 +992,8 @@ fn claude_code_hook_auto_routes_to_workspace_console() {
     let hook = start(cmd.args(["ask-hook", "claude"]), &hook_input.to_string());
 
     window.focus_tab(&console);
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     window.shows("ask-source");
     window.press("ask-option-1");
@@ -989,6 +1034,8 @@ fn cross_profile_caller_is_refused_and_privacy_is_preserved() {
             question("Q2", "SecondPrompt?", &["OptC", "OptD"]),
         ]),
     );
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     assert!(
         window.texts().contains("←→ Switch"),
@@ -1027,6 +1074,8 @@ fn folder_named_console_is_not_auto_console_and_to_precedence_prevents_shadowing
         &[],
         &call(&[question("Local", "Stay here?", &["Yes", "No"])]),
     );
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     assert!(!window.has("ask-forwarded"));
     assert!(!window.has("ask-source"));
@@ -1062,8 +1111,10 @@ fn folder_named_console_is_not_auto_console_and_to_precedence_prevents_shadowing
         &["--to", &folder_uuid],
         &call(&[question("Ok", "By uuid?", &["A", "B"])]),
     );
+    window.open_questions();
     window.shows("ask-forwarded");
     window.rpc("tab.focus", json!({ "session_id": folder_tab_id }));
+    window.open_questions();
     window.shows("ask-panel");
     window.press("ask-option-0");
     window.press("ask-send");
@@ -1186,6 +1237,8 @@ fn manual_forward_guards_source_front_change_blocks_held_enter_space_pty_leak_an
 
     // Local q1 and q2 before any console exists.
     let q1 = worker.ask(&[], &call(&[question("Q1", "First local?", &["A", "B"])]));
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.until("q1 shown", |w| w.texts().contains("First local?"));
     let q2 = worker.ask(&[], &call(&[question("Q2", "Second local?", &["C", "D"])]));
     window.until("q2 queued", |w| w.texts().contains("Pending 1 / 2"));
@@ -1266,6 +1319,7 @@ fn manual_forward_guards_source_front_change_blocks_held_enter_space_pty_leak_an
     // Unset console -> q1 & q2 return to worker; console's newly exposed local_c
     // must be guarded for 500ms before accepting interaction.
     window.focus_tab(&console);
+    window.open_questions();
     window.until("q1 on console", |w| w.texts().contains("First local?"));
     window.until("local_c queued behind q1 and q2", |w| {
         w.texts().contains("Pending 1 / 3")
@@ -1377,6 +1431,7 @@ fn hook_fallback_targets_origin_tab_and_clears_rustermd_panel_on_origin() {
 
     // Console must NOT tell the user to answer in console's terminal.
     window.focus_tab(&console);
+    window.open_questions();
     window.harness.draw();
     assert!(
         !window.texts().contains("went back to the agent"),
@@ -1386,6 +1441,7 @@ fn hook_fallback_targets_origin_tab_and_clears_rustermd_panel_on_origin() {
 
     // Origin tab gets the went-back notice and rustermd clears origin from panels.
     window.focus_tab(&worker);
+    window.open_questions();
     window.shows("ask-notice");
     assert!(
         window.texts().contains("went back to the agent"),
@@ -1394,6 +1450,7 @@ fn hook_fallback_targets_origin_tab_and_clears_rustermd_panel_on_origin() {
     );
     hears(&mut window, &asking, &[console.session]);
     window.focus_tab(&console);
+    window.open_questions();
     window.press("ask-notice-dismiss");
     hears(&mut window, &asking, &[]);
     daemon.shutdown();
@@ -1405,6 +1462,8 @@ fn worker_with_local_and_forwarded_shows_both_and_console_self_front_shows_next_
     let worker = window.first_caller();
     // Worker asks locally before any console exists.
     let local_q = worker.ask(&[], &call(&[question("Loc", "Local q?", &["A", "B"])]));
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.until("local_q shown", |w| w.texts().contains("Local q?"));
 
     // Designate tab 1 as console.
@@ -1521,6 +1580,8 @@ fn cli_timeout_auto_routed_removes_question_everywhere_and_notifies_console() {
         &call(&[question("Slow", "Will time out?", &["A", "B"])]),
     );
     window.focus_tab(&console);
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     window.shows("ask-source");
 
@@ -1598,6 +1659,8 @@ fn mcp_auto_routes_without_to_and_returns_exact_result() {
     mcp_in.flush().unwrap();
 
     window.focus_tab(&console);
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-source");
     window.until("mcp auto prompt", |w| {
         w.texts().contains("MCP auto question?")
@@ -1697,6 +1760,10 @@ fn console_queue_accepts_more_than_four_across_sources_while_origin_cap_is_four(
                 &["A", "B"],
             )]),
         );
+        if i == 0 {
+            window.shows("inspector-waiting-dot");
+            window.open_questions();
+        }
         let expected = format!("Pending 1 / {}", i + 1);
         window.until(&expected, |w| w.texts().contains(&expected));
         calls.push((format!("W1-{i}"), q));
@@ -1759,6 +1826,7 @@ fn auto_ask_blocks_both_origin_and_console_until_answered() {
     hears(&mut window, &asking, &[console.session, worker.session]);
 
     window.focus_tab(&console);
+    window.open_questions();
     window.shows("ask-panel");
     window.press("ask-option-0");
     window.press("ask-send");
@@ -1780,6 +1848,8 @@ fn console_last_question_cancel_keeps_notice_locked_until_cmd_j_jumps_and_clears
     window.press("tab-menu-console");
 
     let mut last_q = worker.ask(&[], &call(&[question("Last", "Last q?", &["A", "B"])]));
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.until("last_q shown on console", |w| w.texts().contains("Last q?"));
     let other_q = other.ask(&[], &call(&[question("Oth", "Other ws q?", &["X", "Y"])]));
     let deadline = Instant::now() + LIMIT;
@@ -1867,6 +1937,8 @@ fn console_a_and_b_both_cancel_then_cmd_j_leaves_future_question_unlocked() {
     window.press("tab-menu-console");
 
     let mut qa = wa.ask(&[], &call(&[question("QA", "Cancel A?", &["A1", "A2"])]));
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.until("qa shown", |w| w.texts().contains("Cancel A?"));
     let mut qb = wb.ask(&[], &call(&[question("QB", "Cancel B?", &["B1", "B2"])]));
     window.until("qb queued", |w| w.texts().contains("Pending 1 / 2"));
@@ -1949,6 +2021,8 @@ fn escape_on_notice_copy_and_dismiss_buttons_unlocks_safe_notice_without_clipboa
     window.press("tab-menu-console");
 
     let mut qa = wa.ask(&[], &call(&[question("QA", "Q A?", &["A1", "A2"])]));
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.until("qa shown", |w| w.texts().contains("Q A?"));
     let mut qb = wb.ask(&[], &call(&[question("QB", "Q B?", &["B1", "B2"])]));
     window.until("qb queued", |w| w.texts().contains("Pending 1 / 2"));
@@ -2010,6 +2084,8 @@ fn console_cancel_notice_avoids_console_terminal_prompt_and_forward_confirm_bloc
     // Part A: cancelled forwarded question on console must NOT tell user to type in console's terminal.
     let mut fwd = worker.ask(&[], &call(&[question("Fwd", "Cancel fwd?", &["A", "B"])]));
     window.focus_tab(&console);
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.until("fwd shown", |w| w.texts().contains("Cancel fwd?"));
     fwd.kill().unwrap();
     fwd.wait().unwrap();
@@ -2193,6 +2269,7 @@ fn cancel_and_forwarding_never_steal_focus_from_another_tab_or_terminal() {
 
     // 3. Focus console's own terminal (not the ask panel); asking & cancelling q2 must not steal focus.
     window.focus_tab(&console);
+    window.open_questions();
     window.press("ask-notice-dismiss");
     focus_id(&mut window, &console_term);
     let mut q2 = worker.ask(&[], &call(&[question("F2", "Route q2?", &["C", "D"])]));
@@ -2342,6 +2419,8 @@ fn designated_console_persists_across_reload_with_new_session_id_and_same_tab_id
         &call(&[question("Rel", "After reload?", &["Yes", "No"])]),
     );
     reloaded.rpc("tab.focus", json!({ "session_id": new_console_session }));
+    reloaded.shows("inspector-waiting-dot");
+    reloaded.open_questions();
     reloaded.shows("ask-panel");
     reloaded.shows("ask-source");
     reloaded.press("ask-option-0");
@@ -2368,6 +2447,7 @@ fn multi_source_mixed_self_ask_switches_to_busy_console_and_back_preserving_fifo
         &call(&[question("BOwn", "B local front?", &["B1", "B2"])]),
     );
     window.focus_tab(&console_b);
+    window.open_questions();
     window.until("q_b_own on B", |w| w.texts().contains("B local front?"));
 
     // Now designate Console A (tab 0) as the workspace console.
@@ -2601,6 +2681,8 @@ fn mcp_invalid_to_returns_is_error_and_mcp_cancel_or_queued_cli_timeout_preserve
     // 2. Front CLI q1 + queued CLI timeout q2 + queued MCP cancel q3 + queued CLI q4.
     let q1 = w1.ask(&[], &call(&[question("Q1", "Front q1?", &["A", "B"])]));
     window.focus_tab(&console);
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.until("q1 shown", |w| w.texts().contains("Front q1?"));
     let q2 = w2.ask(
         &["--timeout", "1"],
@@ -2856,6 +2938,7 @@ fn notifier_spy_privacy_store_isolation_and_native_permission_trust_passthrough(
 
     // Answer both with custom text; verify neither workspaces.json nor msg.history leaks Q/A.
     window.focus_tab(&console);
+    window.open_questions();
     window.shows("ask-panel");
     window.write_own("SecretOwn664");
     window.press("ask-send");
@@ -2939,6 +3022,8 @@ fn console_close_without_force_and_reopen_reusing_session_id_clears_cancel_lock_
         &call(&[question("Q1", "Reopen check one?", &["Yes", "No"])]),
     );
     window.focus_tab(&console);
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     hears(&mut window, &asking, &[console.session, worker_a.session]);
 
@@ -2967,7 +3052,10 @@ fn console_close_without_force_and_reopen_reusing_session_id_clears_cancel_lock_
         &[],
         &call(&[question("Q2", "After reopen?", &["Yes", "No"])]),
     );
-    window.shows("ask-panel");
+    // Inspector is already open on Questions here, so wait for Q2's prompt directly.
+    window.until("q2 shown after reopen", |w| {
+        w.has("ask-panel") && w.texts().contains("After reopen?")
+    });
     assert!(
         !window.has("ask-notice"),
         "new question after reopen must not be covered by stale cancel notice"
@@ -2983,6 +3071,7 @@ fn console_close_without_force_and_reopen_reusing_session_id_clears_cancel_lock_
         &call(&[question("Q3", "Front cancel?", &["Yes", "No"])]),
     );
     window.focus_tab(&console);
+    window.open_questions();
     window.shows("ask-panel");
     let q4 = worker_b.ask(
         &[],
@@ -2999,6 +3088,7 @@ fn console_close_without_force_and_reopen_reusing_session_id_clears_cancel_lock_
     hears(&mut window, &asking, &[worker_b.session]);
 
     window.focus_tab(&worker_b);
+    window.open_questions();
     window.shows("ask-returned");
     window.shows("ask-panel");
     let_pass(&mut window, Duration::from_millis(600));
@@ -3026,6 +3116,8 @@ fn workspace_close_and_process_exit_end_questions_without_stale_answer_or_daemon
         &call(&[question("ExitQ", "Origin exits?", &["Yes", "No"])]),
     );
     window.focus_tab(&console);
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     window.press("ask-option-0");
     window.rpc(
@@ -3121,8 +3213,10 @@ fn forwarded_origin_preserves_independent_permission_and_auth_waiting_visibility
 
     let q_perm = worker_perm.ask(&[], &call(&[question("P", "Perm ask?", &["Yes", "No"])]));
     window.focus_tab(&console);
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.until("q_perm front on console", |w| {
-        w.texts().contains("Perm ask?")
+        w.has("ask-panel") && w.texts().contains("Perm ask?")
     });
     let q_auth = worker_auth.ask(&[], &call(&[question("A", "Auth ask?", &["Yes", "No"])]));
     window.until("q_auth queued second on console", |w| {
@@ -3149,9 +3243,9 @@ fn forwarded_origin_preserves_independent_permission_and_auth_waiting_visibility
     assert_eq!(window.status(&worker_auth), "waiting");
     assert_eq!(window.status(&worker_plain), "running");
 
-    // Inspector visibility for each forwarded origin.
-    window.press("inspector-toggle-btn");
-    window.shows("inspector-pane");
+    // Inspector is already open on Questions from q_perm above; keep it open
+    // (pressing inspector-toggle-btn blindly would toggle it closed).
+    window.open_questions();
 
     window.focus_tab(&worker_perm);
     window.shows("inspector-status");

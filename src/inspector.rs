@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use surface::{Align, Color, Edges, Length, Node, Role, Style};
+use surface::{Align, Color, Edges, Insets, Length, Node, Role, Style};
 use surface_app::View;
 use surface_material::MaterialSymbol;
 use unicode_segmentation::UnicodeSegmentation;
@@ -51,6 +51,21 @@ const MIN_COLUMNS: f32 = 60.;
 const BESIDE: f32 = 264. + 8. + 16. + 32.;
 /// A cell of the terminal font is this share of the font size wide.
 const CELL: f32 = 0.6;
+
+/// Horizontal margin preserved beside the temporary narrow overlay Inspector.
+const OVERLAY_MARGIN: f32 = 24.;
+/// Width reserved for the compact Return button in narrow overlay mode.
+const RETURN_BUTTON_WIDTH: f32 = 60.;
+
+/// Panel width for the current window width: 320 px when docked, or clamped to
+/// leave a side margin when rendered as a narrow overlay.
+pub(crate) fn panel_width(window_width: f32, fits: bool) -> f32 {
+    if fits {
+        WIDTH
+    } else {
+        WIDTH.min((window_width - OVERLAY_MARGIN).max(0.))
+    }
+}
 
 /// Whether a window of `width` has room for the panel at this font size.
 pub(crate) fn fits(width: f32, font_size: f32) -> bool {
@@ -370,15 +385,14 @@ impl ChangesWorker {
     }
 }
 
-/// The button of the context row.
+/// The button of the context row. Always enabled so narrow windows can open
+/// the temporary right-side overlay Inspector (`⌘I`).
 pub(crate) fn toggle_button(app: &Rusterm, state: Shared, ui: &Ui) -> V {
-    let fits = app.inspector_fits();
-    let (fill, color) = if fits && app.inspector_open {
+    let shown = app.inspector_shown();
+    let (fill, color) = if shown {
         (SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER)
-    } else if fits {
-        (SURFACE, ON_SURFACE_VARIANT)
     } else {
-        (SURFACE_HIGH, crate::look::OUTLINE)
+        (SURFACE, ON_SURFACE_VARIANT)
     };
     let style = Style::row()
         .width(Length::Px(32.))
@@ -389,25 +403,39 @@ pub(crate) fn toggle_button(app: &Rusterm, state: Shared, ui: &Ui) -> V {
         .background(fill)
         .foreground(color)
         .state_layer(ON_SURFACE);
-    let name = if fits {
-        "Toggle Inspector"
-    } else {
-        "Inspector unavailable: terminal too narrow"
-    };
     let art = symbol("inspector-toggle-symbol", MaterialSymbol::Dashboard, color);
-    let button = V::new(
-        crate::look::focusable(Role::Button, name, style)
-            .id("inspector-toggle-btn")
-            .disabled(!fits),
-    )
-    .children([art]);
-    if fits {
-        button
-            .cursor(surface_app::CursorStyle::Pointer)
-            .on_press(toggle_inspector(state, ui))
-    } else {
-        button
+    let waiting = app
+        .current()
+        .and_then(crate::Workspace::current)
+        .is_some_and(|session| process_page::has_waiting_indicator(app, session));
+    let on_questions = shown && app.inspector_page == crate::process_page::InspectorPage::Questions;
+    let mut children = vec![art];
+    if waiting && !on_questions {
+        let dot = V::new(
+            Node::new(Role::Group, "")
+                .id("inspector-waiting-dot")
+                .styled(
+                    Style::default()
+                        .absolute(Insets {
+                            left: Length::Auto,
+                            right: Length::Px(4.),
+                            top: Length::Px(4.),
+                            bottom: Length::Auto,
+                        })
+                        .width(Length::Px(6.))
+                        .height(Length::Px(6.))
+                        .radius(3.)
+                        .background(WAITING),
+                ),
+        );
+        children.push(dot);
     }
+    V::new(
+        crate::look::focusable(Role::Button, "Toggle Inspector", style).id("inspector-toggle-btn"),
+    )
+    .children(children)
+    .cursor(surface_app::CursorStyle::Pointer)
+    .on_press(toggle_inspector(state, ui))
 }
 
 /// A named box, so that a test and a screen reader can find a part.
@@ -447,7 +475,14 @@ fn subtitle(session: &Session, tab: Option<&Tab>) -> String {
     }
 }
 
-fn header(session: &Session, tab: Option<&Tab>, state: Shared, ui: &Ui) -> V {
+fn header(
+    session: &Session,
+    tab: Option<&Tab>,
+    overlay: bool,
+    content_width: f32,
+    state: Shared,
+    ui: &Ui,
+) -> V {
     let (art, color) = agent_look(session.program);
     let circle = group(
         "",
@@ -465,9 +500,14 @@ fn header(session: &Session, tab: Option<&Tab>, state: Shared, ui: &Ui) -> V {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    // Beside the icon and the close button, and the mark of a session name.
-    let words_room = CONTENT - 2. * 32. - 2. * HEADER_GAP;
-    let room = words_room - if named.is_some() { 22. } else { 0. };
+    let return_reserve = if overlay {
+        RETURN_BUTTON_WIDTH + HEADER_GAP
+    } else {
+        0.
+    };
+    // Beside the icon, optional Return button, and the close button.
+    let words_room = (content_width - 2. * 32. - 2. * HEADER_GAP - return_reserve).max(0.);
+    let room = (words_room - if named.is_some() { 22. } else { 0. }).max(0.);
     let title = medium(&fitted(session.display_name(), room, 14.), 14., ON_SURFACE);
     let title = match named {
         Some(name) => inline(
@@ -479,7 +519,7 @@ fn header(session: &Session, tab: Option<&Tab>, state: Shared, ui: &Ui) -> V {
         ),
         None => part("inspector-title", session.name(), Style::row(), [title]),
     };
-    // The words give way, never the close button.
+    // The words give way, never the close or return buttons.
     let words = Node::new(Role::Group, "")
         .shrink_to_fit_width()
         .styled(Style::column().grow(1.).clip(true));
@@ -503,11 +543,31 @@ fn header(session: &Session, tab: Option<&Tab>, state: Shared, ui: &Ui) -> V {
         MaterialSymbol::Close,
     )
     .on_press(close_inspector(state, ui));
-    group(
-        "",
-        Style::row().gap(HEADER_GAP).align(Align::Center),
-        [circle, words, close],
-    )
+    let mut items = vec![circle, words];
+    if overlay {
+        let ret = V::new(
+            crate::look::focusable(
+                Role::Button,
+                "Return to terminal",
+                Style::row()
+                    .width(Length::Px(RETURN_BUTTON_WIDTH))
+                    .height(Length::Px(28.))
+                    .radius(14.)
+                    .align(Align::Center)
+                    .justify(Align::Center)
+                    .background(SECONDARY_CONTAINER)
+                    .foreground(ON_SECONDARY_CONTAINER)
+                    .state_layer(ON_SECONDARY_CONTAINER),
+            )
+            .id("inspector-return-btn"),
+        )
+        .children([medium("Return", 11., ON_SECONDARY_CONTAINER)])
+        .cursor(surface_app::CursorStyle::Pointer)
+        .on_press(close_inspector(state, ui));
+        items.push(ret);
+    }
+    items.push(close);
+    group("", Style::row().gap(HEADER_GAP).align(Align::Center), items)
 }
 
 /// The words, the icon and the colors of the status line.
@@ -804,14 +864,62 @@ fn auto_ask(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     group("", Style::row(), [pill, spacer()])
 }
 
+/// The Questions page body inside the Inspector (`docs/inspector-questions.md`).
+/// Mounts the live answering panel, read-only origin waiting card, and safe
+/// cancellation notice when present, or the quiet empty card otherwise.
+pub(crate) fn questions_page(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> V {
+    let children = if let Some(ask_parts) = crate::ask::panel::view(app, session, state, ui) {
+        ask_parts
+    } else {
+        let card = part(
+            "inspector-questions-card",
+            "No waiting question",
+            Style::column()
+                .gap(6.)
+                .padding(12.)
+                .radius(12.)
+                .background(SURFACE_HIGH),
+            [
+                medium("No waiting question", 13., ON_SURFACE),
+                text(
+                    "Questions from this tab will appear here.",
+                    12.,
+                    ON_SURFACE_VARIANT,
+                ),
+            ],
+        );
+        vec![card]
+    };
+    V::new(
+        Node::new(Role::Group, "Questions")
+            .id("inspector-questions")
+            .styled(Style::column().gap(10.).grow(1.).clip(true))
+            .shrink_to_fit_width()
+            .shrink_to_fit_height(),
+    )
+    .children(children)
+}
+
 /// The panel of `session`. A part without data is not there at all. The
-/// header stays; the parts below it scroll in a low window.
+/// header stays; the parts below it scroll in a low window. On the Questions
+/// page the panel mounts outside the outer scroll container so its header and
+/// footer stay pinned while only the question body scrolls.
 pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> V {
     let tab = tab_of(session, ui);
+    let overlay = !app.inspector_fits();
+    let width = panel_width(app.window.0, !overlay);
+    let content_width = (width - 2. * PADDING).max(0.);
     let head = group(
         "",
         Style::column().padding(PADDING).shrink(0.),
-        [header(session, tab.as_ref(), state, ui)],
+        [header(
+            session,
+            tab.as_ref(),
+            overlay,
+            content_width,
+            state,
+            ui,
+        )],
     );
     let mut parts = Vec::new();
     parts.extend(status_line(app, session));
@@ -826,37 +934,54 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
     if session.tty_parent.is_none() {
         parts.push(auto_ask(app, state, ui));
     }
-    process_page::pages(app, session, state, ui, below_status, &mut parts);
+    let mounted_questions = process_page::pages(app, session, state, ui, below_status, &mut parts);
     let below = Edges {
         left: PADDING,
         right: PADDING,
         bottom: PADDING,
         top: 0.,
     };
-    let content = group(
-        "",
-        Style::column().padding_edges(below).gap(PADDING).shrink(0.),
-        parts,
-    );
-    let body = Node::new(Role::Group, "Inspector parts")
-        .id("inspector-scroll")
-        .styled(Style::column().grow(1.).clip(true))
-        .shrink_to_fit_height();
-    let body = View::new(body)
-        .children([content])
-        .on_scroll_input(|_| None)
-        .vertical_touch_scroll()
-        .accessibility_scroll_pages();
+    let pane_children = if let Some((page_row, q_page)) = mounted_questions {
+        parts.push(page_row);
+        let top_block = group("", Style::column().gap(PADDING).shrink(0.), parts);
+        let wrap = Node::new(Role::Group, "")
+            .styled(
+                Style::column()
+                    .padding_edges(below)
+                    .gap(PADDING)
+                    .grow(1.)
+                    .clip(true),
+            )
+            .shrink_to_fit_width()
+            .shrink_to_fit_height();
+        vec![head, View::new(wrap).children([top_block, q_page])]
+    } else {
+        let content = group(
+            "",
+            Style::column().padding_edges(below).gap(PADDING).shrink(0.),
+            parts,
+        );
+        let body = Node::new(Role::Group, "Inspector parts")
+            .id("inspector-scroll")
+            .styled(Style::column().grow(1.).clip(true))
+            .shrink_to_fit_height();
+        let body = View::new(body)
+            .children([content])
+            .on_scroll_input(|_| None)
+            .vertical_touch_scroll()
+            .accessibility_scroll_pages();
+        vec![head, body]
+    };
     let pane = Node::new(Role::Group, "Inspector")
         .id("inspector-pane")
         .styled(
             Style::column()
-                .width(Length::Px(WIDTH))
+                .width(Length::Px(width))
                 .grow(1.)
                 .radius(16.)
                 .clip(true)
                 .background(DIALOG),
         )
         .shrink_to_fit_height();
-    View::new(pane).children([head, body])
+    View::new(pane).children(pane_children)
 }
