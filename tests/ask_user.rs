@@ -3095,6 +3095,23 @@ fn options_stack_vertically_on_wide_windows_with_compact_rows_and_shortcut_hints
                 o0.height < 56. && o1.height < 56. && o2.height < 56.,
                 "Short options must stay compact on wide windows: {o0:?}, {o1:?}, {o2:?}"
             );
+            let lbl = bounds(&window, "ask-option-0-label");
+            let desc = bounds(&window, "ask-option-0-desc");
+            assert!(
+                desc.x >= lbl.x + lbl.width - 1.,
+                "Wide short option description must sit beside its label: lbl={lbl:?}, desc={desc:?}"
+            );
+            assert!(
+                ((lbl.y + lbl.height / 2.) - (desc.y + desc.height / 2.)).abs() <= 4.,
+                "Wide short option label and description must share one row: lbl={lbl:?}, desc={desc:?}"
+            );
+        } else {
+            let lbl = bounds(&window, "ask-option-0-label");
+            let desc = bounds(&window, "ask-option-0-desc");
+            assert!(
+                desc.y >= lbl.y + lbl.height - 1.,
+                "Narrow short option description must wrap below its label: lbl={lbl:?}, desc={desc:?}"
+            );
         }
         assert_eq!(font_size(&window, "ask-question"), 15., "{size:?}");
         assert_eq!(font_size(&window, "ask-option-0-label"), 13., "{size:?}");
@@ -3147,6 +3164,357 @@ fn options_stack_vertically_on_wide_windows_with_compact_rows_and_shortcut_hints
     }
     window.press("ask-close");
     window.answer_of(asked_long);
+}
+
+#[test]
+fn modified_enter_and_space_do_not_bypass_guards_or_submit() {
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    let control = Modifiers {
+        control: true,
+        ..Modifiers::default()
+    };
+    let meta = Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    };
+    let send_all_modified = |window: &mut Window, include_meta: bool| {
+        let mut mods = vec![shift, alt, control];
+        if include_meta {
+            mods.push(meta);
+        }
+        for m in mods {
+            stroke_key(window, Key::Enter, None, m, false);
+            stroke_key(window, Key::Space, Some(" "), m, false);
+            release_key(window, Key::Space);
+        }
+    };
+
+    let mut window = Window::open();
+    let caller = window.caller();
+
+    // 1. Single-choice option: modified Enter/Space must not pick or advance.
+    let asked = caller.ask(&[], &three_questions());
+    window.shows("ask-panel");
+    window.key(Key::Character("j".into()), command_j());
+    assert_eq!(window.focused().as_deref(), Some("ask-option-0"));
+    stroke_key(&mut window, Key::Enter, None, shift, false);
+    stroke_key(&mut window, Key::Space, Some(" "), shift, false);
+    release_key(&mut window, Key::Space);
+    assert!(
+        window.texts().contains("Which tabs need notifications?"),
+        "Shift+Enter / Shift+Space on option must not pick or advance"
+    );
+    window.press("ask-close");
+    window.answer_of(asked);
+
+    // 2. Single-question Answer (ask-send): modified Enter/Space must not submit inside or after guard.
+    let asked = caller.ask(&[], &login());
+    window.shows("ask-panel");
+    window.press("ask-option-0");
+    assert_eq!(window.focused().as_deref(), Some("ask-send"));
+    send_all_modified(&mut window, true);
+    assert!(
+        window.has("ask-panel"),
+        "modified Enter/Space must not bypass single-question guard"
+    );
+    let_pass(&mut window, Duration::from_millis(250));
+    send_all_modified(&mut window, true);
+    assert!(
+        window.has("ask-panel"),
+        "modified Enter/Space must not submit single-question Answer after guard"
+    );
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    assert_eq!(
+        window.answer_of(asked)["answers"][0]["chosen"],
+        json!(["Google"])
+    );
+
+    // 3. Multi-question Review (ask-send): modified Enter/Space must not submit inside or after guard.
+    let asked = caller.ask(&[], &three_questions());
+    window.shows("ask-panel");
+    window.press("ask-option-0");
+    window.press("ask-option-0");
+    window.press("ask-send");
+    window.press("ask-option-0");
+    window.shows("ask-row-2");
+    assert_eq!(window.focused().as_deref(), Some("ask-send"));
+    send_all_modified(&mut window, false);
+    assert!(
+        window.has("ask-panel") && window.has("ask-row-2"),
+        "modified Enter/Space must not bypass Review guard"
+    );
+    let_pass(&mut window, Duration::from_millis(250));
+    send_all_modified(&mut window, false);
+    assert!(
+        window.has("ask-panel") && window.has("ask-row-2"),
+        "modified Enter/Space must not submit Review after guard"
+    );
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    assert_eq!(window.answer_of(asked)["result"], "answered");
+}
+
+#[test]
+fn held_enter_and_space_on_fold_close_and_send_do_not_leak_to_terminal() {
+    let wait_line = |window: &mut Window, caller: &Caller, want: &str| {
+        let deadline = Instant::now() + LIMIT;
+        while !window.screen(caller).lines().any(|l| l.trim() == want) {
+            assert!(
+                Instant::now() < deadline,
+                "missing {want}: {}",
+                window.screen(caller)
+            );
+            window.harness.take_wake(Duration::from_millis(20));
+            window.harness.draw();
+        }
+    };
+
+    let mut window = Window::open();
+    let caller = window.caller();
+    let term_id = format!("terminal-input-{}", caller.session);
+    window.rpc(
+        "tab.send",
+        json!({
+            "session_id": caller.session,
+            "text": "sh -c 'n=0; echo READY; while IFS= read -r line; do n=$((n+1)); echo \"LINE-$n:[$line]\"; done'",
+        }),
+    );
+    wait_line(&mut window, &caller, "READY");
+
+    // 1. Fold via held Enter -> trailing repeats must not reach terminal; normal Enter still works.
+    let asked = caller.ask(&[], &login());
+    window.shows("ask-panel");
+    focus_id(&mut window, "ask-fold");
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    window.shows("ask-open");
+    window.until("terminal focus after fold", |w| {
+        w.focused().as_deref() == Some(term_id.as_str())
+    });
+    for _ in 0..3 {
+        stroke_key(&mut window, Key::Enter, None, Modifiers::default(), true);
+    }
+    let_pass(&mut window, Duration::from_millis(250));
+    assert!(
+        !window.screen(&caller).contains("LINE-1:"),
+        "held Enter after ask-fold must not reach terminal: {}",
+        window.screen(&caller)
+    );
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    wait_line(&mut window, &caller, "LINE-1:[]");
+
+    // 2. Close via held Enter -> trailing repeats must not reach terminal; normal Enter still works.
+    window.press("ask-open");
+    window.shows("ask-close");
+    focus_id(&mut window, "ask-close");
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    assert_eq!(window.answer_of(asked), not_answered("dismissed"));
+    window.until("terminal focus after close", |w| {
+        w.focused().as_deref() == Some(term_id.as_str())
+    });
+    for _ in 0..3 {
+        stroke_key(&mut window, Key::Enter, None, Modifiers::default(), true);
+    }
+    let_pass(&mut window, Duration::from_millis(250));
+    assert!(
+        !window.screen(&caller).contains("LINE-2:"),
+        "held Enter after ask-close must not reach terminal: {}",
+        window.screen(&caller)
+    );
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    wait_line(&mut window, &caller, "LINE-2:[]");
+
+    // 3. Space on ask-fold and ask-close: acts only once on release, repeats never leak.
+    let asked = caller.ask(&[], &login());
+    window.shows("ask-fold");
+    focus_id(&mut window, "ask-fold");
+    stroke_key(
+        &mut window,
+        Key::Space,
+        Some(" "),
+        Modifiers::default(),
+        false,
+    );
+    for _ in 0..2 {
+        stroke_key(
+            &mut window,
+            Key::Space,
+            Some(" "),
+            Modifiers::default(),
+            true,
+        );
+    }
+    assert!(
+        window.has("ask-panel"),
+        "Space on ask-fold must not fold before release"
+    );
+    release_key(&mut window, Key::Space);
+    window.shows("ask-open");
+    window.until("terminal focus after Space fold", |w| {
+        w.focused().as_deref() == Some(term_id.as_str())
+    });
+
+    window.press("ask-open");
+    window.shows("ask-close");
+    focus_id(&mut window, "ask-close");
+    stroke_key(
+        &mut window,
+        Key::Space,
+        Some(" "),
+        Modifiers::default(),
+        false,
+    );
+    for _ in 0..2 {
+        stroke_key(
+            &mut window,
+            Key::Space,
+            Some(" "),
+            Modifiers::default(),
+            true,
+        );
+    }
+    assert!(
+        window.has("ask-panel"),
+        "Space on ask-close must not dismiss before release"
+    );
+    release_key(&mut window, Key::Space);
+    assert_eq!(window.answer_of(asked), not_answered("dismissed"));
+    window.until("terminal focus after Space close", |w| {
+        w.focused().as_deref() == Some(term_id.as_str())
+    });
+    stroke_key(
+        &mut window,
+        Key::Space,
+        Some(" "),
+        Modifiers::default(),
+        false,
+    );
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    wait_line(&mut window, &caller, "LINE-3:[ ]");
+
+    // 4. Held Space repeats right after submitting ask-send with Space must not leak spaces.
+    let asked = caller.ask(&[], &login());
+    window.shows("ask-panel");
+    window.press("ask-option-0");
+    assert_eq!(window.focused().as_deref(), Some("ask-send"));
+    let_pass(&mut window, Duration::from_millis(250));
+    stroke_key(
+        &mut window,
+        Key::Space,
+        Some(" "),
+        Modifiers::default(),
+        false,
+    );
+    window.answer_of(asked);
+    window.gone("ask-panel");
+    window.until("terminal focus after Space submit", |w| {
+        w.focused().as_deref() == Some(term_id.as_str())
+    });
+    for _ in 0..3 {
+        stroke_key(
+            &mut window,
+            Key::Space,
+            Some(" "),
+            Modifiers::default(),
+            true,
+        );
+    }
+    release_key(&mut window, Key::Space);
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    wait_line(&mut window, &caller, "LINE-4:[]");
+
+    // Normal terminal Space + Enter still works afterward.
+    stroke_key(
+        &mut window,
+        Key::Space,
+        Some(" "),
+        Modifiers::default(),
+        false,
+    );
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    wait_line(&mut window, &caller, "LINE-5:[ ]");
+}
+
+#[test]
+fn tab_entry_from_outside_options_remembers_focused_option() {
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+
+    // Wide (1200x800): tabs are inline in header before ask-close -> ask-option-0.
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &three_questions());
+    window.shows("ask-panel");
+
+    // Shift+Tab from ask-own on Q1 (no Back button) -> ask-option-2 -> remembered after tab switch.
+    focus_id(&mut window, "ask-own");
+    stroke_key(&mut window, Key::Tab, None, shift, false);
+    assert_eq!(window.focused().as_deref(), Some("ask-option-2"));
+    window.press("ask-tab-1");
+    window.press("ask-tab-0");
+    assert_eq!(
+        window.focused().as_deref(),
+        Some("ask-option-2"),
+        "Shift+Tab from ask-own to last option must be remembered"
+    );
+
+    // Tab from ask-close into ask-option-0 -> remembered after tab switch (replaces 2).
+    focus_id(&mut window, "ask-close");
+    stroke_key(&mut window, Key::Tab, None, Modifiers::default(), false);
+    assert_eq!(window.focused().as_deref(), Some("ask-option-0"));
+    window.press("ask-tab-1");
+    window.press("ask-tab-0");
+    assert_eq!(
+        window.focused().as_deref(),
+        Some("ask-option-0"),
+        "Tab from ask-close into option 0 must be remembered"
+    );
+
+    // On Q2 (has Back): Shift+Tab from ask-own -> ask-back -> ask-option-2 -> remembered.
+    window.press("ask-tab-1");
+    window.shows("ask-back");
+    focus_id(&mut window, "ask-own");
+    stroke_key(&mut window, Key::Tab, None, shift, false);
+    assert_eq!(window.focused().as_deref(), Some("ask-back"));
+    stroke_key(&mut window, Key::Tab, None, shift, false);
+    assert_eq!(window.focused().as_deref(), Some("ask-option-2"));
+    window.press("ask-tab-0");
+    window.press("ask-tab-1");
+    assert_eq!(
+        window.focused().as_deref(),
+        Some("ask-option-2"),
+        "Shift+Tab from ask-back into last option must be remembered"
+    );
+    window.press("ask-close");
+    window.answer_of(asked);
+
+    // Narrow (900x600): tabs sit in second row before ask-option-0.
+    window.harness.resize(900., 600.);
+    let asked = caller.ask(&[], &three_questions());
+    window.shows("ask-panel");
+    // Move remembered focus to option 2 first, then Tab from ask-tab-2 into ask-option-0.
+    focus_id(&mut window, "ask-own");
+    stroke_key(&mut window, Key::Tab, None, shift, false);
+    assert_eq!(window.focused().as_deref(), Some("ask-option-2"));
+    focus_id(&mut window, "ask-tab-2");
+    stroke_key(&mut window, Key::Tab, None, Modifiers::default(), false);
+    assert_eq!(window.focused().as_deref(), Some("ask-option-0"));
+    window.press("ask-tab-1");
+    window.press("ask-tab-0");
+    assert_eq!(
+        window.focused().as_deref(),
+        Some("ask-option-0"),
+        "Tab from narrow ask-tab-2 into option 0 must be remembered"
+    );
+    window.press("ask-close");
+    window.answer_of(asked);
 }
 
 fn stroke_key(
