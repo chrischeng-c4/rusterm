@@ -11,6 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const MAX_API_PAGE_SIZE: usize = 100;
+pub const MAX_API_PAGES: usize = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrFailure {

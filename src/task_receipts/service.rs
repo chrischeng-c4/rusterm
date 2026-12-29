@@ -4,7 +4,7 @@ use super::model::{
     strict_ids_equal, validate_hex_digest, validate_id, validate_text, AssignRequest,
     CallerContext, CallerRole, CheckedRevision, DecisionRecord, DeliveryRecord, ReceiptError,
     ReportKind, ReviewRequest, ReviewVerdict, SubmitReportRequest, TabBinding, TaskRecord,
-    TaskState,
+    TaskState, WorkerTargetContext,
 };
 use super::store::{IdempotencyEntry, IdempotencyRecord, ReceiptStore};
 use serde::Serialize;
@@ -110,6 +110,7 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
     pub fn assign_task(
         &self,
         caller: &CallerContext,
+        _target_worker: &WorkerTargetContext,
         req: AssignRequest,
     ) -> Result<TaskRecord, ReceiptError> {
         // Authenticate and authorize caller BEFORE any idempotency lookup.

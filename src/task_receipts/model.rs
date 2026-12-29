@@ -1,7 +1,8 @@
 //! Shared multi-agent task, evidence, review, and retention types (#503).
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 /// Maximum length for short single-line labels and summaries.
 pub const MAX_TEXT_LEN: usize = 512;
@@ -111,6 +112,16 @@ pub struct CallerContext {
     pub work_root: Option<PathBuf>,
 }
 
+/// Server-derived identity and working root of the target worker tab receiving an assignment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerTargetContext {
+    pub profile_id: String,
+    pub workspace_key: String,
+    pub tab_id: String,
+    /// Server-derived working root of the worker tab (never taken from the console caller).
+    pub work_root: Option<PathBuf>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrProvider {
@@ -198,6 +209,7 @@ pub struct CloseEligibilityToken {
     pub delivery_id: String,
     pub decision_id: String,
     pub reviewed_revision_key: String,
+    pub tab_receipt_digest: String,
     pub input_seq: u64,
 }
 
@@ -423,6 +435,21 @@ fn is_forbidden_char(ch: char) -> bool {
                 | '\u{202a}'..='\u{202e}'
                 | '\u{2066}'..='\u{2069}'
         )
+}
+
+/// Compares two working root directories for equality.
+/// (Stub intentionally preserves legacy empty==empty bug for RED regression.)
+pub fn work_roots_match(a: &Path, b: &Path) -> bool {
+    if a.as_os_str().is_empty() && b.as_os_str().is_empty() {
+        return true;
+    }
+    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
+        return false;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
 /// Unknown, empty, or missing identifiers MUST NEVER compare equal.

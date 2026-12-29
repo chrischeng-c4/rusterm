@@ -45,6 +45,7 @@ pub struct IdempotencyRecord {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StoreSnapshot {
     pub schema_version: u32,
+    pub store_revision: u64,
     /// Outer key: `profile_id`, inner key: `task_id`.
     pub tasks: BTreeMap<String, BTreeMap<String, TaskRecord>>,
     /// Outer key: `profile_id`, inner key: `assignment_id` -> `task_id`.
@@ -339,6 +340,7 @@ impl StoreSnapshot {
 pub trait ReceiptStore {
     fn health_check(&self) -> Result<(), ReceiptError>;
     fn validate_consistency(&self) -> Result<(), ReceiptError>;
+    fn read_consistent_snapshot(&self) -> Result<StoreSnapshot, ReceiptError>;
 
     /// Executes reads, checks, idempotency, and writes inside ONE atomic transaction.
     /// Returning `Err` rolls back any staged mutations.
@@ -466,6 +468,12 @@ impl ReceiptStore for MemoryStore {
     fn validate_consistency(&self) -> Result<(), ReceiptError> {
         let guard = self.healthy_guard()?;
         guard.snapshot.validate_consistency()
+    }
+
+    fn read_consistent_snapshot(&self) -> Result<StoreSnapshot, ReceiptError> {
+        let guard = self.healthy_guard()?;
+        guard.snapshot.validate_consistency()?;
+        Ok(guard.snapshot.clone())
     }
 
     fn with_write_tx<T, F>(&self, f: F) -> Result<T, ReceiptError>

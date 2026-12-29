@@ -217,7 +217,11 @@ pub struct CloseExecutionReport {
 /// Implementations check live state, full binding token, `input_seq`, and undo pool capacity
 /// and execute soft-close in ONE operation without yielding to external IO.
 pub trait TerminalOwnerGate {
-    fn check_and_soft_close(&self, expected: &EligibleTab) -> CloseGateResult;
+    fn check_and_soft_close(
+        &self,
+        expected: &EligibleTab,
+        verify_store_revision: &dyn Fn(&CloseEligibilityToken) -> Result<(), RetentionReason>,
+    ) -> CloseGateResult;
 }
 
 /// Isolated test double representing the terminal owner and 20-slot undo pool.
@@ -226,10 +230,13 @@ pub struct FakeTerminalOwner {
     inner: Mutex<FakeOwnerInner>,
 }
 
+type BeforeCommitHook = Box<dyn Fn(&str) + Send + Sync>;
+
 struct FakeOwnerInner {
     tabs: BTreeMap<String, LiveTabSnapshot>,
     undo_pool: Vec<UndoPoolEntry>,
     closed_tabs: Vec<String>,
+    before_commit_hook: Option<BeforeCommitHook>,
 }
 
 impl FakeTerminalOwner {
@@ -240,8 +247,14 @@ impl FakeTerminalOwner {
                 tabs: map,
                 undo_pool,
                 closed_tabs: Vec::new(),
+                before_commit_hook: None,
             }),
         }
+    }
+
+    pub fn set_before_commit_hook(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        let mut guard = self.inner.lock().expect("fake owner lock");
+        guard.before_commit_hook = Some(Box::new(hook));
     }
 
     pub fn mutate_tab(&self, tab_id: &str, f: impl FnOnce(&mut LiveTabSnapshot)) {
@@ -382,7 +395,20 @@ fn check_instance_matches(
 }
 
 impl TerminalOwnerGate for FakeTerminalOwner {
-    fn check_and_soft_close(&self, expected: &EligibleTab) -> CloseGateResult {
+    fn check_and_soft_close(
+        &self,
+        expected: &EligibleTab,
+        _verify_store_revision: &dyn Fn(&CloseEligibilityToken) -> Result<(), RetentionReason>,
+    ) -> CloseGateResult {
+        let hook = self
+            .inner
+            .lock()
+            .expect("fake owner lock")
+            .before_commit_hook
+            .take();
+        if let Some(h) = hook {
+            h(&expected.tab_id);
+        }
         let mut guard = self.inner.lock().expect("fake owner lock");
         let Some(live_tab) = guard.tabs.get(&expected.tab_id) else {
             return CloseGateResult::Skipped {
@@ -663,6 +689,7 @@ pub fn evaluate_candidates<S: ReceiptStore>(
                     delivery_id: delivery_id.clone(),
                     decision_id,
                     reviewed_revision_key: rev_key,
+                    tab_receipt_digest: String::new(),
                     input_seq: tab.input_seq,
                 };
                 eligible.push(EligibleTab {
@@ -753,7 +780,7 @@ pub fn execute_close_plan<S: ReceiptStore>(
         }
 
         // Phase B: single serialized terminal-owner final commit gate.
-        match gate.check_and_soft_close(candidate) {
+        match gate.check_and_soft_close(candidate, &|_| Ok(())) {
             CloseGateResult::SoftClosed { tab_id } => closed.push(tab_id),
             CloseGateResult::Skipped { tab_id, reasons } => skipped.push((tab_id, reasons)),
         }
