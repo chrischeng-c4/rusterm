@@ -516,6 +516,7 @@ enum HubTestPoint {
     AfterWorkerJobBeforeDirtyCheck,
     AfterDirtyCheckEmptyBeforeRecv,
     AfterReconcileBeforeMailRpc,
+    AfterPendingDeactCapturedBeforeReconcile,
 }
 
 #[cfg(test)]
@@ -651,7 +652,14 @@ impl LiveMailHub {
                             routes,
                         } => {
                             if !shared.is_sync_stale(gen) {
-                                run_sync_job(&shared, gen, profiles, routes);
+                                run_sync_job(
+                                    &shared,
+                                    gen,
+                                    profiles,
+                                    routes,
+                                    #[cfg(test)]
+                                    &worker_hook,
+                                );
                             }
                         }
                     }
@@ -661,7 +669,14 @@ impl LiveMailHub {
                     // channel is drained, preserving FIFO ordering for queued mail and
                     // preventing lost wakes or stale snapshot regression.
                     if let Some((gen, profiles, routes)) = shared.pending_lifecycle_to_flush() {
-                        run_sync_job(&shared, gen, profiles, routes);
+                        run_sync_job(
+                            &shared,
+                            gen,
+                            profiles,
+                            routes,
+                            #[cfg(test)]
+                            &worker_hook,
+                        );
                     }
                     #[cfg(test)]
                     fire_hub_hook(&worker_hook, HubTestPoint::AfterDirtyCheckEmptyBeforeRecv);
@@ -1100,7 +1115,13 @@ impl LiveMailHub {
     }
 }
 
-fn run_sync_job(shared: &HubShared, gen: u64, profiles: Vec<String>, routes: Vec<RouteSnapshot>) {
+fn run_sync_job(
+    shared: &HubShared,
+    gen: u64,
+    profiles: Vec<String>,
+    routes: Vec<RouteSnapshot>,
+    #[cfg(test)] worker_hook: &Option<Arc<HubTestHook>>,
+) {
     if !shared.is_current_authority() {
         return;
     }
@@ -1118,6 +1139,11 @@ fn run_sync_job(shared: &HubShared, gen: u64, profiles: Vec<String>, routes: Vec
     let wait = LockWait::with_timeout(store.config().lock_timeout);
     let pair = to_lifecycle_pair(&profiles, &routes);
     let pending_deact = pending_root_deactivations(shared.store_dir.as_deref());
+    #[cfg(test)]
+    fire_hub_hook(
+        worker_hook,
+        HubTestPoint::AfterPendingDeactCapturedBeforeReconcile,
+    );
     if store
         .reconcile_lifecycle_with(&wait, || {
             shared
@@ -3830,5 +3856,244 @@ mod tests {
             "pinned TAB_B must NEVER redirect to lookalike tab named 'tab-tx-b'"
         );
         assert_eq!(val["to_name_snapshot"].as_str(), Some("real-recipient"));
+    }
+
+    #[test]
+    fn superseded_hub_must_not_ack_pending_deactivation_when_snapshot_is_none() {
+        const PROF_B: &str = "prof-deact-race";
+        const TAB_B1: &str = "00000000-0000-4000-8000-0000000000e1";
+
+        let temp = OwnedTempDir::new("deact-superseded-ack");
+        let store = init_store_pair(&temp);
+        store
+            .register_route(PROF_B, TAB_B1, "ws-b", "b-tab", Some(55))
+            .expect("register PROF_B");
+
+        // Pre-register the exact same Arc<MailboxStore> so old_hub's worker does
+        // not block in `open_existing` before reaching AfterPendingDeactCapturedBeforeReconcile.
+        struct RegistryGuard(PathBuf);
+        impl Drop for RegistryGuard {
+            fn drop(&mut self) {
+                store_registry()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&self.0);
+            }
+        }
+        let store_dir = store.config().dir.clone();
+        store_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(store_dir.clone(), Arc::clone(&store));
+        let _reg_guard = RegistryGuard(store_dir.clone());
+        let warmed = open_or_init_store(store_dir, TEST_CHANNEL).expect("warm registry lookup");
+        assert!(
+            Arc::ptr_eq(&warmed, &store),
+            "registry must return the exact pre-registered store handle"
+        );
+
+        let (old_cap_tx, old_cap_rx) = mpsc::sync_channel::<()>(1);
+        let (old_done_tx, old_done_rx) = mpsc::sync_channel::<()>(1);
+        let old_cap_once = Arc::new(AtomicBool::new(false));
+        let old_hook: Arc<HubTestHook> = Arc::new(move |pt| match pt {
+            HubTestPoint::AfterPendingDeactCapturedBeforeReconcile
+                if !old_cap_once.swap(true, Ordering::SeqCst) =>
+            {
+                let _ = old_cap_tx.try_send(());
+            }
+            HubTestPoint::AfterDirtyCheckEmptyBeforeRecv => {
+                let _ = old_done_tx.try_send(());
+            }
+            _ => {}
+        });
+
+        let old_hub = {
+            let _old_guard = HubTestHookGuard::install(old_hook);
+            LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()))
+        };
+
+        // Hold mail.lock so old_hub captures pending_deact and then waits on the lock.
+        let lock_path = store.config().dir.join("mail.lock");
+        let lock_guard = FileLockGuard::lock_exclusive(&lock_path);
+
+        old_hub.deactivate_profile(PROF_B);
+        old_cap_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("old hub worker must capture pending_deact before takeover");
+
+        // A new hub takes over the exact same root before old_hub acquires mail.lock.
+        let (new_done_tx, new_done_rx) = mpsc::sync_channel::<()>(2);
+        let new_hook: Arc<HubTestHook> = Arc::new(move |pt| {
+            if pt == HubTestPoint::AfterDirtyCheckEmptyBeforeRecv {
+                let _ = new_done_tx.try_send(());
+            }
+        });
+        let new_hub = {
+            let _new_guard = HubTestHookGuard::install(new_hook);
+            LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()))
+        };
+
+        // Release mail.lock so old_hub's reconcile runs with snapshot() == None (returns Ok(false)).
+        drop(lock_guard);
+        old_done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("old hub worker must finish its skipped reconcile");
+
+        // Now new_hub sends a stale snapshot still containing PROF_B.
+        // Because old_hub never wrote PROF_B's deactivation, it must NOT have acked it.
+        new_hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned(), PROF_B.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: PROF_B.to_owned(),
+                    tab_id: TAB_B1.to_owned(),
+                    workspace: "ws-b".to_owned(),
+                    name: "b-tab".to_owned(),
+                    numeric_session_id: Some(55),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![],
+        });
+        new_done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("new hub worker must finish reconciling stale snapshot");
+
+        let caller_b = crate::mailbox::CallerIdentity {
+            channel: TEST_CHANNEL.to_owned(),
+            profile_id: PROF_B.to_owned(),
+            tab_id: TAB_B1.to_owned(),
+            kind: crate::mailbox::CallerKind::Tab,
+        };
+        let err = store.addresses(&caller_b).expect_err(
+            "superseded old_hub must not ack pending deactivation when snapshot() returned None",
+        );
+        assert!(
+            matches!(err, MailboxError::Forbidden { .. }),
+            "expected Forbidden for explicitly removed PROF_B, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_deactivation_retries_after_two_tx_failures_without_new_event() {
+        const PROF_B: &str = "prof-deact-retry";
+        const TAB_B1: &str = "00000000-0000-4000-8000-0000000000e2";
+
+        let temp = OwnedTempDir::new("deact-retry-after-fault");
+        let dir = temp.path().join("mailbox");
+        ensure_private_dir(&dir).expect("create private mailbox dir");
+        let config = MailboxConfig::new(dir.clone(), TEST_CHANNEL, EngineKind::Rsqlite);
+
+        let worker_tid: Arc<Mutex<Option<thread::ThreadId>>> = Arc::new(Mutex::new(None));
+        let worker_tid_for_hook = Arc::clone(&worker_tid);
+        let worker_tid_for_fault = Arc::clone(&worker_tid);
+
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_for_hook = Arc::clone(&attempts);
+        let (third_tx, third_rx) = mpsc::sync_channel::<()>(1);
+        let third_once = Arc::new(AtomicBool::new(false));
+        let fault: crate::mailbox::FaultHook = Arc::new(move |pt| {
+            if pt == crate::local_store::FaultPoint::MidTransactionBeforeCommit {
+                let is_worker = {
+                    let slot = worker_tid_for_fault
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    *slot == Some(thread::current().id())
+                };
+                if is_worker {
+                    let n = attempts_for_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n <= 2 {
+                        return Err(MailboxError::Io {
+                            message: format!("injected deactivation failure {n}"),
+                        });
+                    }
+                    if !third_once.swap(true, Ordering::SeqCst) {
+                        let _ = third_tx.try_send(());
+                    }
+                }
+            }
+            Ok(())
+        });
+
+        let store = Arc::new(
+            MailboxStore::init_new(config, Arc::new(SystemClock))
+                .expect("init mailbox store")
+                .with_fault_hook(fault),
+        );
+        store
+            .register_route(TEST_PROFILE, TAB_A, "ws-tx", "sender", Some(10))
+            .expect("register tab A");
+        store
+            .register_route(PROF_B, TAB_B1, "ws-b", "b-tab", Some(56))
+            .expect("register PROF_B");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            0,
+            "setup registrations must never count as worker deactivation attempts"
+        );
+
+        // Place the fault-injected store into the registry for this isolated dir.
+        store_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dir.clone(), Arc::clone(&store));
+
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(4);
+        let worker_hook: Arc<HubTestHook> = Arc::new(move |pt| match pt {
+            HubTestPoint::WorkerJobDequeued => {
+                let mut slot = worker_tid_for_hook
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *slot = Some(thread::current().id());
+            }
+            HubTestPoint::AfterDirtyCheckEmptyBeforeRecv => {
+                let _ = done_tx.try_send(());
+            }
+            _ => {}
+        });
+        let hub = {
+            let _worker_guard = HubTestHookGuard::install(worker_hook);
+            LiveMailHub::new(TEST_CHANNEL.into(), Some(dir.clone()))
+        };
+        hub.deactivate_profile(PROF_B);
+
+        // Wait strictly for the worker thread to reach its 3rd commit attempt
+        // WITHOUT running any test-thread store transactions that could consume
+        // the injected fault hook.
+        let got_third = third_rx.recv_timeout(WAIT_LIMIT);
+        let _ = done_rx.recv_timeout(Duration::from_millis(200));
+
+        // Clean up the temporary registry entry before OwnedTempDir drops.
+        store_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&dir);
+
+        assert!(
+            got_third.is_ok() && attempts.load(Ordering::SeqCst) >= 3,
+            "expected worker to retry to at least 3 attempts (2 injected failures + 1 retry) without new event, got {}",
+            attempts.load(Ordering::SeqCst)
+        );
+        let caller_b = crate::mailbox::CallerIdentity {
+            channel: TEST_CHANNEL.to_owned(),
+            profile_id: PROF_B.to_owned(),
+            tab_id: TAB_B1.to_owned(),
+            kind: crate::mailbox::CallerKind::Tab,
+        };
+        let err = store
+            .addresses(&caller_b)
+            .expect_err("PROF_B must be permanently deactivated after retry succeeds");
+        assert!(
+            matches!(err, MailboxError::Forbidden { .. }),
+            "expected Forbidden after deactivation retry, got: {err:?}"
+        );
     }
 }
