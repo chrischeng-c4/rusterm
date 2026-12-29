@@ -220,6 +220,9 @@ fn acquire_process_permit(
     #[cfg(test)]
     fire_test_hook(&hook, LockTestPoint::AfterPermitAcquiredBeforeCheck);
     wait.check_cancelled()?;
+    if clock_now() >= deadline {
+        return Err(StoreError::Busy("in-process store lock busy".into()));
+    }
     *held = true;
     drop(held);
     Ok(ProcessPermit { entry })
@@ -290,6 +293,18 @@ impl StoreLock {
         if rc == 0 {
             #[cfg(test)]
             fire_test_hook(&hook, LockTestPoint::AfterFastFlockAcquired);
+            if let Err(cancel_err) = wait.check_cancelled() {
+                unlock_flock(&file);
+                drop(file);
+                return Err(cancel_err);
+            }
+            if clock_now() >= deadline {
+                unlock_flock(&file);
+                drop(file);
+                return Err(StoreError::Busy(
+                    "store lock busy (deadline elapsed)".into(),
+                ));
+            }
             return Ok(Self {
                 file,
                 _permit: permit,
@@ -302,9 +317,10 @@ impl StoreLock {
         }
         drop(file);
 
-        // Contended path: use a kernel-queued blocking `flock(LOCK_EX)` on a helper thread
-        // so waiters are woken fairly without spinning/starving, while still honoring
-        // `deadline` and cooperative `CancelFlag`.
+        // Contended path: poll non-blocking `flock(LOCK_EX | LOCK_NB)` on a helper thread
+        // woken via Condvar so cancellation and deadline abort promptly and the helper
+        // thread + FD are joined and reclaimed before returning, even while the OS lock
+        // holder still holds the lock.
         let state = Arc::new((
             Mutex::new(FlockWaitState {
                 abandoned: false,
@@ -316,7 +332,7 @@ impl StoreLock {
         let path_bg = lock_path;
         #[cfg(test)]
         let hook_bg = hook.clone();
-        std::thread::Builder::new()
+        let helper = std::thread::Builder::new()
             .name("local-store-flock".into())
             .spawn(move || {
                 #[cfg(test)]
@@ -331,22 +347,53 @@ impl StoreLock {
                 fire_test_hook(&hook_bg, LockTestPoint::HelperSpawned);
                 #[cfg(test)]
                 let _exit = ExitNotifier(hook_bg);
-                let res = (|| -> Result<File, StoreError> {
-                    let f = open_lock_file(&path_bg)?;
-                    loop {
-                        // SAFETY: `f.as_raw_fd()` is a valid open descriptor owned by `f`.
-                        let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
-                        if rc == 0 {
-                            return Ok(f);
-                        }
-                        let e = std::io::Error::last_os_error();
-                        if e.raw_os_error() == Some(libc::EINTR) {
-                            continue;
-                        }
-                        return Err(StoreError::Io(format!("flock lock file: {e}")));
-                    }
-                })();
+
                 let (lock, cv) = &*state_bg;
+                let file = match open_lock_file(&path_bg) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        if !guard.abandoned {
+                            guard.result = Some(Err(err));
+                            cv.notify_one();
+                        }
+                        return;
+                    }
+                };
+
+                let mut backoff = Duration::from_millis(1);
+                let res = loop {
+                    {
+                        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        if guard.abandoned {
+                            return;
+                        }
+                    }
+                    // SAFETY: `file.as_raw_fd()` is a valid open descriptor owned by `file`.
+                    let rc =
+                        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                    if rc == 0 {
+                        break Ok(file);
+                    }
+                    let e = std::io::Error::last_os_error();
+                    if e.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    if e.raw_os_error() != Some(libc::EWOULDBLOCK)
+                        && e.raw_os_error() != Some(libc::EAGAIN)
+                    {
+                        break Err(StoreError::Io(format!("flock lock file: {e}")));
+                    }
+                    let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.abandoned {
+                        return;
+                    }
+                    let _ = cv
+                        .wait_timeout(guard, backoff)
+                        .unwrap_or_else(|p| p.into_inner());
+                    backoff = (backoff * 2).min(Duration::from_millis(10));
+                };
+
                 let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
                 if guard.abandoned {
                     if let Ok(f) = res {
@@ -362,24 +409,24 @@ impl StoreLock {
 
         let (lock, cv) = &*state;
         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        loop {
+        let outcome = loop {
             if let Some(res) = guard.result.take() {
                 drop(guard);
-                let file = res?;
-                #[cfg(test)]
-                fire_test_hook(&hook, LockTestPoint::AfterContendedFlockAcquired);
-                return Ok(Self {
-                    file,
-                    _permit: permit,
-                });
+                break res;
             }
             if let Err(cancel_err) = wait.check_cancelled() {
                 guard.abandoned = true;
+                cv.notify_all();
+                drop(guard);
+                let _ = helper.join();
                 return Err(cancel_err);
             }
             let now = clock_now();
             if now >= deadline {
                 guard.abandoned = true;
+                cv.notify_all();
+                drop(guard);
+                let _ = helper.join();
                 return Err(StoreError::Busy(
                     "store lock busy (deadline elapsed)".into(),
                 ));
@@ -389,7 +436,28 @@ impl StoreLock {
                 .wait_timeout(guard, slice)
                 .unwrap_or_else(|p| p.into_inner());
             guard = next;
+        };
+
+        let _ = helper.join();
+        let file = outcome?;
+        #[cfg(test)]
+        fire_test_hook(&hook, LockTestPoint::AfterContendedFlockAcquired);
+        if let Err(cancel_err) = wait.check_cancelled() {
+            unlock_flock(&file);
+            drop(file);
+            return Err(cancel_err);
         }
+        if clock_now() >= deadline {
+            unlock_flock(&file);
+            drop(file);
+            return Err(StoreError::Busy(
+                "store lock busy (deadline elapsed)".into(),
+            ));
+        }
+        Ok(Self {
+            file,
+            _permit: permit,
+        })
     }
 }
 
