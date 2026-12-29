@@ -1,11 +1,13 @@
 //! The question below the terminal, as the artboards "Next: Questions of
-//! agents" draw it. Every control has a name for a screen reader, and none
-//! takes the keyboard by itself.
+//! agents" and the 2026-12-29 interactive prototype draw it. Every control has
+//! a name for a screen reader, and none takes the keyboard by itself.
 
 use std::rc::Rc;
 
 use surface::{Align, Color, Length, Node, Role, Style, TextSpan, TextWrap};
-use surface_app::{CursorStyle, Key, KeyPress, Modifiers, View};
+use surface_app::{
+    CursorStyle, Key, KeyPress, Modifiers, PointerButton, PointerInput, PointerPhase, View,
+};
 use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action};
 
@@ -21,8 +23,12 @@ use crate::sessions::Sessions;
 use crate::view::{control, gap, group, icon_button, pad, symbol, type_style, V};
 use crate::{Rusterm, Session, Shared, Ui};
 
-/// Below this room for the panel the choices stand below each other.
+/// Below this room for the panel the option description wraps below its label.
 const NARROW: f32 = 640.;
+/// Short label+description character budget that fits cleanly on one wide row.
+const COMPACT_ROW_CHARS: usize = 56;
+/// Minimum height of each vertical option row.
+const OPTION_MIN_HEIGHT: f32 = 42.;
 /// What the sidebar and the Inspector take from the window.
 const SIDEBAR: f32 = 264.;
 /// What the window shows above and below the terminal and the panel.
@@ -58,7 +64,7 @@ impl Of {
         action(move || act(of.shared, &of.sessions, of.id, &of.token, what.clone()))
     }
 
-    /// The same, and the keyboard goes to the question that is shown then.
+    /// Runs `what` and moves keyboard focus to the target node of the active step.
     fn goes(&self, what: Act) -> Action {
         let of = self.clone();
         action(move || {
@@ -69,7 +75,63 @@ impl Of {
                 super::window::first_node(h).filter(|_| same)
             });
             if let Some(node) = node {
-                of.sessions.focus_node(node);
+                of.sessions.focus_node(&node);
+            }
+        })
+    }
+
+    /// Single-choice pick + advance (or focus Answer on a single-question call).
+    fn choose_and_go(&self, option: usize, from_key: bool, single_question: bool) -> Action {
+        let of = self.clone();
+        action(move || {
+            act(
+                of.shared,
+                &of.sessions,
+                of.id,
+                &of.token,
+                Act::ChooseAndGo { option, from_key },
+            );
+            let node = of.shared.0.with(|h| {
+                let same = h.asks.of(of.id).is_some_and(|one| *one.token == *of.token);
+                if !same {
+                    return None;
+                }
+                if single_question {
+                    Some("ask-send".to_owned())
+                } else {
+                    super::window::first_node(h)
+                }
+            });
+            if let Some(node) = node {
+                of.sessions.focus_node(&node);
+            }
+        })
+    }
+
+    /// Multi-choice Enter on a focused option: add without duplicating/clearing, then advance.
+    fn add_and_go(&self, option: usize, single_question: bool) -> Action {
+        let of = self.clone();
+        action(move || {
+            act(
+                of.shared,
+                &of.sessions,
+                of.id,
+                &of.token,
+                Act::AddAndGo { option },
+            );
+            let node = of.shared.0.with(|h| {
+                let same = h.asks.of(of.id).is_some_and(|one| *one.token == *of.token);
+                if !same {
+                    return None;
+                }
+                if single_question {
+                    Some("ask-send".to_owned())
+                } else {
+                    super::window::first_node(h)
+                }
+            });
+            if let Some(node) = node {
+                of.sessions.focus_node(&node);
             }
         })
     }
@@ -86,7 +148,23 @@ impl Of {
         })
     }
 
-    /// Picks the choice `option`, and puts the keyboard on it.
+    /// Focuses option `option` in the current question and clears any Enter guard.
+    fn focus_option(&self, option: usize) -> Action {
+        let of = self.clone();
+        action(move || {
+            act(
+                of.shared,
+                &of.sessions,
+                of.id,
+                &of.token,
+                Act::FocusOption(option),
+            );
+            let node = format!("ask-option-{option}");
+            of.sessions.focus_node(&node);
+        })
+    }
+
+    /// Toggles/picks the choice `option` and puts the keyboard on it.
     fn picks(&self, option: usize) -> Action {
         let of = self.clone();
         action(move || {
@@ -103,6 +181,28 @@ impl Of {
             act(of.shared, &of.sessions, of.id, &of.token, Act::Fold(true));
             of.sessions.focus(Some(of.id));
         })
+    }
+
+    /// Guards against rapid same-spot double-clicks across step transitions while
+    /// recording primary pointer-down coordinates for subsequent transitions.
+    fn pointer_guard(&self) -> impl Fn(PointerInput) -> Option<Action> + 'static {
+        let of = self.clone();
+        move |input| {
+            if input.phase != PointerPhase::Down || input.button != Some(PointerButton::Primary) {
+                return None;
+            }
+            let blocked = of.shared.0.with(|h| {
+                let Some(one) = h.asks.of(of.id).filter(|w| *w.token == *of.token) else {
+                    return false;
+                };
+                if one.is_same_spot_double_click(input.position, input.click_count) {
+                    return true;
+                }
+                one.last_pointer_pos.set(Some(input.position));
+                false
+            });
+            blocked.then(|| of.does(Act::Noop))
+        }
     }
 }
 
@@ -221,6 +321,7 @@ fn word(id: &str, name: &str, press: Action) -> V {
         style,
         [pad(10.), medium(name, 13., PRIMARY), pad(10.)],
     )
+    .suppress_repeated_activation()
     .on_press(press)
 }
 
@@ -265,7 +366,7 @@ fn body(one: &Waiting, parts: Vec<V>) -> V {
     let beside = Node::new(Role::Group, "")
         .styled(Style::row().shrink(0.))
         .shrink_to_fit_width();
-    let inside = View::new(beside).children([column(10., parts), pad(SCROLL_BAR)]);
+    let inside = View::new(beside).children([column(8., parts), pad(SCROLL_BAR)]);
     View::new(node)
         .children([inside])
         .on_scroll_input(|_| None)
@@ -309,7 +410,7 @@ fn frame_style(padding: f32) -> Style {
         .border(1., OUTLINE)
         .radius(14.)
         .padding(padding)
-        .gap(10.)
+        .gap(8.)
         .clip(true)
 }
 
@@ -331,7 +432,7 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
     let at = one.draft.at;
     let title = format!("{} asks", session.display_name());
     // With little room the names of several questions have a line of their
-    // own.
+    // own, always arranged horizontally.
     let inline = count > 1 && !narrow(app);
     let mut about = vec![
         whole(line_of(&title, 13., ON_SURFACE, 500).id("ask-title")),
@@ -368,11 +469,13 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
             32.,
             MaterialSymbol::KeyboardArrowDown,
         )
+        .suppress_repeated_activation()
         .on_press(of.folds())
-        .on_key(escape(of)),
+        .on_key(panel_escape(of)),
         icon_button("ask-close", "Do not answer", 32., MaterialSymbol::Close)
+            .suppress_repeated_activation()
             .on_press(of.does(Act::Dismiss))
-            .on_key(escape(of)),
+            .on_key(panel_escape(of)),
     ];
     let mut all = vec![group(
         "",
@@ -388,11 +491,11 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
         let style = Style::row().height(Length::Px(32.)).gap(4.).shrink(0.);
         all.push(group("", style, names));
     }
-    let (parts, buttons) = match at == count {
+    let (parts, buttons, shortcuts) = match at == count {
         true => list(one, of),
         false => question(app, one, of),
     };
-    all.extend([body(one, parts), buttons]);
+    all.extend([body(one, parts), buttons, shortcuts]);
     let name = format!("Question of the agent in {}", session.display_name());
     panel(app, name, all)
 }
@@ -403,14 +506,16 @@ fn plain_line(content: &str) -> V {
 }
 
 /// The name of the question `n` at the top. In a line of their own the names
-/// share it, and each is cut to what it gets.
+/// share it, and each is cut to what it gets. Locked while editing from review.
 fn name_of(one: &Waiting, n: usize, of: &Of, shares: bool) -> V {
     let question = &one.questions[n];
     let chosen = one.draft.at == n;
+    let locked = one.draft.editing.is_some();
     let done = one.is_answered(n) && !chosen;
-    let color = match chosen {
-        true => ON_SECONDARY_CONTAINER,
-        false => ON_SURFACE_VARIANT,
+    let color = match (chosen, locked) {
+        (true, _) => ON_SECONDARY_CONTAINER,
+        (false, true) => OUTLINE,
+        (false, false) => ON_SURFACE_VARIANT,
     };
     let mut style = Style::row()
         .height(Length::Px(32.))
@@ -431,6 +536,7 @@ fn name_of(one: &Waiting, n: usize, of: &Of, shares: bool) -> V {
     let node = focusable(Role::Tab, name, style)
         .id(format!("ask-tab-{n}"))
         .selected(chosen)
+        .disabled(locked)
         .shrink_to_fit_width();
     let mark = match done {
         true => symbol(&format!("ask-tab-{n}-done"), MaterialSymbol::Check, DONE),
@@ -439,73 +545,169 @@ fn name_of(one: &Waiting, n: usize, of: &Of, shares: bool) -> V {
             whole(line_of(&(n + 1).to_string(), 12., color, 500).id(format!("ask-tab-{n}-number")))
         }
     };
-    View::new(node)
-        .children([
-            pad(6.),
-            mark,
-            match shares {
-                true => View::new(
-                    one_line(&question.name, 12., color, 500).id(format!("ask-tab-{n}-name")),
-                ),
-                // As wide as its text, and cut when the row has less.
-                false => View::new(
-                    Node::new(Role::Text, question.name.as_str())
-                        .id(format!("ask-tab-{n}-name"))
-                        .text(question.name.as_str())
-                        .text_wrap(TextWrap::words().max_lines(1))
-                        .styled(
-                            type_style(12., color, UI_FONT_FAMILY)
-                                .font_weight(500)
-                                .height(Length::Px(18.))
-                                .shrink(1.),
-                        ),
-                ),
-            },
-            pad(6.),
-        ])
-        .cursor(CursorStyle::Pointer)
-        .on_press(of.goes(Act::At(n)))
-        .on_key(escape(of))
+    let view = View::new(node).children([
+        pad(6.),
+        mark,
+        match shares {
+            true => {
+                View::new(one_line(&question.name, 12., color, 500).id(format!("ask-tab-{n}-name")))
+            }
+            // As wide as its text, and cut when the row has less.
+            false => View::new(
+                Node::new(Role::Text, question.name.as_str())
+                    .id(format!("ask-tab-{n}-name"))
+                    .text(question.name.as_str())
+                    .text_wrap(TextWrap::words().max_lines(1))
+                    .styled(
+                        type_style(12., color, UI_FONT_FAMILY)
+                            .font_weight(500)
+                            .height(Length::Px(18.))
+                            .shrink(1.),
+                    ),
+            ),
+        },
+        pad(6.),
+    ]);
+    if locked {
+        view
+    } else {
+        view.cursor(CursorStyle::Pointer)
+            .suppress_repeated_activation()
+            .on_press(of.goes(Act::At(n)))
+            .on_key(panel_escape(of))
+    }
 }
 
 fn unmodified(press: &KeyPress) -> bool {
     press.modifiers == Modifiers::default()
 }
 
-fn escape(of: &Of) -> impl Fn(&KeyPress) -> Option<Action> + 'static {
+/// Escape returns focus to the terminal; held Enter repeats are absorbed inside the panel.
+fn panel_escape(of: &Of) -> impl Fn(&KeyPress) -> Option<Action> + 'static {
     let of = of.clone();
-    move |press| (press.key == Key::Escape && unmodified(press)).then(|| of.to_terminal())
+    move |press| {
+        if press.repeat && press.key == Key::Enter {
+            return Some(of.does(Act::Noop));
+        }
+        (press.key == Key::Escape && unmodified(press)).then(|| of.to_terminal())
+    }
 }
 
-/// The keys of a choice and of the button: the numbers pick, Enter goes on and
-/// the arrows move.
-fn choosing(
+/// Key handler for an option row:
+/// - Up/Down move within this question's options (never jumping questions)
+/// - Left/Right switch previous/next question (stopping at boundaries, locked during review edit)
+/// - 1..=options focus on single-choice, toggle on multi-choice
+/// - Space toggles on multi-choice, picks+advances on single-choice
+/// - Enter picks+advances on single-choice, adds+advances on multi-choice
+fn option_keys(
     of: &Of,
     here: usize,
     options: usize,
+    multiple: bool,
+    single_question: bool,
 ) -> impl Fn(&KeyPress) -> Option<Action> + 'static {
     let of = of.clone();
     move |press| {
+        if press.repeat && press.key == Key::Enter {
+            return Some(of.does(Act::Noop));
+        }
         if !unmodified(press) {
             return None;
         }
-        // The choices, then the own answer, then the button.
-        let node = |n: usize| match n {
-            n if n < options => format!("ask-option-{n}"),
-            n if n == options => "ask-own".to_owned(),
-            _ => "ask-send".to_owned(),
-        };
-        let stops = options + 2;
         match &press.key {
             Key::Escape => Some(of.to_terminal()),
-            Key::Enter => Some(of.goes(Act::Go)),
-            Key::ArrowDown | Key::ArrowRight => Some(of.to_node(node((here + 1) % stops))),
-            Key::ArrowUp | Key::ArrowLeft => Some(of.to_node(node((here + stops - 1) % stops))),
+            Key::ArrowDown => Some(of.focus_option((here + 1) % options)),
+            Key::ArrowUp => Some(of.focus_option((here + options - 1) % options)),
+            Key::ArrowLeft => {
+                if press.repeat {
+                    Some(of.does(Act::Noop))
+                } else {
+                    Some(of.goes(Act::Step(-1)))
+                }
+            }
+            Key::ArrowRight => {
+                if press.repeat {
+                    Some(of.does(Act::Noop))
+                } else {
+                    Some(of.goes(Act::Step(1)))
+                }
+            }
+            Key::Enter => {
+                if multiple {
+                    Some(of.add_and_go(here, single_question))
+                } else {
+                    Some(of.choose_and_go(here, true, single_question))
+                }
+            }
+            Key::Character(text) if text == " " => {
+                if press.repeat {
+                    return Some(of.does(Act::Noop));
+                }
+                if multiple {
+                    Some(of.picks(here))
+                } else {
+                    Some(of.choose_and_go(here, true, single_question))
+                }
+            }
             Key::Character(text) => {
                 let number: usize = text.parse().ok()?;
-                (1..=options)
-                    .contains(&number)
-                    .then(|| of.picks(number - 1))
+                if !(1..=options).contains(&number) {
+                    return None;
+                }
+                if press.repeat {
+                    return Some(of.does(Act::Noop));
+                }
+                if multiple {
+                    Some(of.picks(number - 1))
+                } else {
+                    Some(of.focus_option(number - 1))
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Key handler for the primary action button (`Next` / `Answer` / `Send answers`).
+fn send_keys(
+    of: &Of,
+    in_review: bool,
+    review_rows: usize,
+) -> impl Fn(&KeyPress) -> Option<Action> + 'static {
+    let of = of.clone();
+    move |press| {
+        if press.repeat && press.key == Key::Enter {
+            return Some(of.does(Act::Noop));
+        }
+        if !unmodified(press) {
+            return None;
+        }
+        match &press.key {
+            Key::Escape => Some(of.to_terminal()),
+            Key::Enter => Some(of.goes(Act::Go { from_key: true })),
+            Key::Character(text) if text == " " => {
+                if press.repeat {
+                    Some(of.does(Act::Noop))
+                } else {
+                    Some(of.goes(Act::Go { from_key: true }))
+                }
+            }
+            Key::ArrowUp if in_review && review_rows > 0 => {
+                Some(of.to_node(format!("ask-row-{}", review_rows - 1)))
+            }
+            Key::ArrowLeft => {
+                if press.repeat {
+                    Some(of.does(Act::Noop))
+                } else {
+                    Some(of.goes(Act::Step(-1)))
+                }
+            }
+            Key::ArrowRight if !in_review => {
+                if press.repeat {
+                    Some(of.does(Act::Noop))
+                } else {
+                    Some(of.goes(Act::Step(1)))
+                }
             }
             _ => None,
         }
@@ -521,52 +723,119 @@ fn narrow(app: &Rusterm) -> bool {
     app.window.0 - SIDEBAR - inspector < NARROW
 }
 
-/// The shown question with its choices, and the line of buttons.
-fn question(app: &Rusterm, one: &Waiting, of: &Of) -> (Vec<V>, V) {
+fn shortcut_line(text: &str) -> V {
+    group(
+        "",
+        Style::row()
+            .height(Length::Px(18.))
+            .align(Align::Center)
+            .shrink(0.),
+        [View::new(one_line(text, 11., ON_SURFACE_VARIANT, 400))],
+    )
+}
+
+/// The shown question with its choices, the line of buttons, and the shortcut hint.
+fn question(app: &Rusterm, one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
     let at = one.draft.at;
     let count = one.questions.len();
     let question = &one.questions[at];
     let options = question.options.len();
+    let editing = one.draft.editing.is_some();
+    let is_last = at + 1 == count;
+    let has_own = !one.draft.own[at].trim().is_empty();
+
     let asks = Node::new(Role::Text, question.text.as_str())
         .id("ask-question")
         .text_spans(vec![TextSpan::new(question.text.as_str())])
-        .styled(type_style(16., ON_SURFACE, UI_FONT_FAMILY).font_weight(500))
+        .styled(type_style(15., ON_SURFACE, UI_FONT_FAMILY).font_weight(500))
         .shrink_to_fit_width();
-    let mut head = vec![once(asks)];
-    if question.multiple {
-        head.push(plain("Choose one or more.", 12., ON_SURFACE_VARIANT));
-    }
-    let narrow = narrow(app);
-    let choices = (0..options).map(|n| choice(one, n, of, narrow));
-    let style = match narrow {
-        true => Style::column(),
-        false => Style::row(),
+    let hint = match (question.multiple, count == 1, editing, is_last) {
+        (false, true, _, _) => "Click or press Enter to pick, then confirm Answer.",
+        (false, false, true, _) => "Click or press Enter to update and return to review.",
+        (false, false, false, true) => "Click or press Enter to pick and review.",
+        (false, false, false, false) => "Click or press Enter to pick and continue.",
+        (true, true, _, _) => "Press Space or click to toggle. Enter picks this item to confirm.",
+        (true, false, true, _) => {
+            "Press Space or click to toggle. Enter picks this item and returns to review."
+        }
+        (true, false, false, _) => {
+            "Press Space or click to toggle. Enter picks this item and continues."
+        }
     };
+    let mut head = vec![once(asks), plain(hint, 12., ON_SURFACE_VARIANT)];
+    if let Some(notice) = &one.draft.notice {
+        head.push(plain(notice, 12., WAITING));
+    }
+
+    let is_narrow = narrow(app);
+    let choices = (0..options).map(|n| choice(one, n, of, is_narrow));
     let choices = View::new(
         Node::new(Role::Group, "Answers")
             .id("ask-answers")
-            .styled(style.gap(8.))
+            .styled(Style::column().gap(6.))
             .shrink_to_fit_width(),
     )
     .children(choices);
 
+    let show_send = count == 1 || question.multiple || has_own;
     let mut bottom = Vec::new();
-    if at > 0 {
+    if editing {
+        let cancel = word("ask-cancel", "Cancel", of.goes(Act::CancelEdit));
+        bottom.push(cancel.on_key(panel_escape(of)));
+    } else if at > 0 {
         let back = word("ask-back", "Back", of.goes(Act::Back));
-        bottom.push(back.on_key(escape(of)));
+        bottom.push(back.on_key(panel_escape(of)));
     }
-    bottom.push(own_field(one, of, options));
+    bottom.push(own_field(one, of, options, show_send));
     if question.multiple {
         let chosen = format!("{} chosen", one.draft.picks[at].len());
         bottom.push(plain_line(&chosen));
     }
-    let label = match count {
-        1 => "Answer",
-        _ => "Next",
+    if show_send {
+        let label = match (count == 1, editing, question.multiple) {
+            (true, _, _) => "Answer",
+            (false, true, true) => "Done",
+            (false, false, true) => "Next",
+            (false, true, false) => "Use",
+            (false, false, false) => "Use",
+        };
+        bottom.push(plain_line("Enter"));
+        bottom.push(send(one.is_answered(at), label, of, false, 0));
+    }
+
+    let shortcuts = match (question.multiple, count == 1, editing, is_last) {
+        (false, true, _, _) => {
+            format!("↑↓ Options · 1–{options} Focus · Enter Pick · Esc Terminal")
+        }
+        (false, false, true, _) => {
+            format!("↑↓ Options · 1–{options} Focus · Enter Return to review · Esc Terminal")
+        }
+        (false, false, false, true) => {
+            format!("↑↓ Options · ←→ Switch · 1–{options} Focus · Enter Review · Esc Terminal")
+        }
+        (false, false, false, false) => {
+            format!("↑↓ Options · ←→ Switch · 1–{options} Focus · Enter Pick & next · Esc Terminal")
+        }
+        (true, true, _, _) => {
+            format!("↑↓ Options · 1–{options} Toggle · Space Toggle · Enter Pick · Esc Terminal")
+        }
+        (true, false, true, _) => {
+            format!(
+                "↑↓ Options · 1–{options} Toggle · Space Toggle · Enter Return to review · Esc Terminal"
+            )
+        }
+        (true, false, false, _) => {
+            format!(
+                "↑↓ Options · ←→ Switch · 1–{options} Toggle · Space Toggle · Enter Pick & next · Esc Terminal"
+            )
+        }
     };
-    bottom.push(plain_line("Enter"));
-    bottom.push(send(one.is_answered(at), label, of, options));
-    (vec![stack(2., head), choices], buttons(bottom))
+
+    (
+        vec![stack(2., head), choices],
+        buttons(bottom),
+        shortcut_line(&shortcuts),
+    )
 }
 
 /// The line below what scrolls. It is always there in full.
@@ -579,7 +848,7 @@ fn buttons(parts: Vec<V>) -> V {
 }
 
 /// The filled button. It is off until there is an answer.
-fn send(ready: bool, label: &str, of: &Of, options: usize) -> V {
+fn send(ready: bool, label: &str, of: &Of, in_review: bool, review_rows: usize) -> V {
     let (fill, ink) = match ready {
         true => (PRIMARY, SURFACE_LOWEST),
         false => (SURFACE_HIGH, ON_SURFACE_VARIANT),
@@ -597,13 +866,15 @@ fn send(ready: bool, label: &str, of: &Of, options: usize) -> V {
     match ready {
         true => view
             .cursor(CursorStyle::Pointer)
-            .on_press(of.goes(Act::Go))
-            .on_key(choosing(of, options + 1, options)),
+            .suppress_repeated_activation()
+            .on_pointer_input(of.pointer_guard())
+            .on_press(of.goes(Act::Go { from_key: false }))
+            .on_key(send_keys(of, in_review, review_rows)),
         false => view,
     }
 }
 
-fn own_field(one: &Waiting, of: &Of, options: usize) -> V {
+fn own_field(one: &Waiting, of: &Of, options: usize, has_send: bool) -> V {
     let text = one.draft.own[one.draft.at].as_str();
     let style = type_style(13., ON_SURFACE, UI_FONT_FAMILY)
         .height(Length::Px(24.))
@@ -617,14 +888,18 @@ fn own_field(one: &Waiting, of: &Of, options: usize) -> V {
     let input = View::new(node)
         .on_input(move |text| typed.does(Act::Own(text.clone())))
         .on_key(move |press| {
+            if press.repeat && press.key == Key::Enter {
+                return Some(keys.does(Act::Noop));
+            }
             if !unmodified(press) {
                 return None;
             }
             match press.key {
                 Key::Escape => Some(keys.to_terminal()),
-                Key::Enter => Some(keys.goes(Act::Go)),
-                Key::ArrowUp => Some(keys.to_node(format!("ask-option-{}", options - 1))),
-                Key::ArrowDown => Some(keys.to_node("ask-send".to_owned())),
+                Key::Enter => Some(keys.goes(Act::Go { from_key: true })),
+                Key::ArrowUp => Some(keys.focus_option(options - 1)),
+                Key::ArrowDown if has_send => Some(keys.to_node("ask-send".to_owned())),
+                // ArrowLeft / ArrowRight stay with the text cursor.
                 _ => None,
             }
         })
@@ -647,7 +922,8 @@ fn own_field(one: &Waiting, of: &Of, options: usize) -> V {
     .children([pad(14.), input, pad(14.)])
 }
 
-fn choice(one: &Waiting, n: usize, of: &Of, narrow: bool) -> V {
+fn choice(one: &Waiting, n: usize, of: &Of, is_narrow: bool) -> V {
+    let count = one.questions.len();
     let question = &one.questions[one.draft.at];
     let choice = &question.options[n];
     let picked = one.draft.picks[one.draft.at].contains(&n);
@@ -655,35 +931,74 @@ fn choice(one: &Waiting, n: usize, of: &Of, narrow: bool) -> V {
         true => (SECONDARY_CONTAINER, PRIMARY, ON_SECONDARY_CONTAINER),
         false => (SURFACE_HIGH, OUTLINE, ON_SURFACE_VARIANT),
     };
-    let mut label = vec![column(
-        2.,
-        [wrapped(
-            &choice.label,
-            type_style(14., ON_SURFACE, UI_FONT_FAMILY).font_weight(500),
-        )],
-    )];
-    if choice.recommended {
-        label.push(chip("Recommended"));
-    }
-    let mut lines = vec![row(8., label)];
-    if let Some(description) = &choice.description {
-        lines.push(plain(description, 12., about));
-    }
+
+    let desc_chars = choice
+        .description
+        .as_deref()
+        .map_or(0, |d| d.chars().count());
+    let inline_row = !is_narrow && (choice.label.chars().count() + desc_chars <= COMPACT_ROW_CHARS);
+
+    let content = if inline_row {
+        let mut items = vec![label(&choice.label, 13., ON_SURFACE, 500)];
+        if choice.recommended {
+            items.push(chip("Recommended"));
+        }
+        if let Some(description) = &choice.description {
+            items.push(column(0., [plain(description, 12., about)]));
+        }
+        group(
+            "",
+            Style::row()
+                .grow(1.)
+                .width(Length::Px(0.))
+                .align(Align::Center)
+                .gap(8.),
+            items,
+        )
+    } else {
+        let mut title_row = vec![column(
+            2.,
+            [wrapped(
+                &choice.label,
+                type_style(13., ON_SURFACE, UI_FONT_FAMILY).font_weight(500),
+            )],
+        )];
+        if choice.recommended {
+            title_row.push(chip("Recommended"));
+        }
+        let mut lines = vec![row(8., title_row)];
+        if let Some(description) = &choice.description {
+            lines.push(plain(description, 12., about));
+        }
+        column(3., lines)
+    };
+
     let number = medium(&(n + 1).to_string(), 12., ON_SURFACE_VARIANT);
-    let mut parts = vec![pad(12.), number, pad(10.), column(4., lines)];
+    let mut parts = vec![pad(12.), number, pad(10.), content];
     if question.multiple {
         parts.push(pad(8.));
         parts.push(tick(n, picked));
+    } else {
+        if picked {
+            parts.push(pad(8.));
+            parts.push(symbol(
+                &format!("ask-option-{n}-picked"),
+                MaterialSymbol::Check,
+                PRIMARY,
+            ));
+        }
+        parts.push(pad(8.));
+        parts.push(medium("↵", 12., ON_SURFACE_VARIANT));
     }
     parts.push(pad(12.));
+
     let mut style = Style::row()
         .radius(12.)
         .border(1., line)
         .background(fill)
         .state_layer(ON_SURFACE);
-    if !narrow {
-        style = style.grow(1.).width(Length::Px(0.));
-    }
+    style.min_height = OPTION_MIN_HEIGHT;
+
     let mut name = choice.label.clone();
     if choice.recommended {
         name.push_str(", recommended");
@@ -698,17 +1013,43 @@ fn choice(one: &Waiting, n: usize, of: &Of, narrow: bool) -> V {
     };
     let node = focusable(role, name, style)
         .id(format!("ask-option-{n}"))
-        .checked(picked);
+        .checked(picked)
+        .shrink_to_fit_width();
+    let row_align = if inline_row {
+        Align::Center
+    } else {
+        Align::Start
+    };
     let inside = group(
         "",
-        Style::column().grow(1.).width(Length::Px(0.)),
-        [gap(10.), group("", Style::row(), parts), gap(10.)],
+        Style::column()
+            .grow(1.)
+            .width(Length::Px(0.))
+            .justify(Align::Center),
+        [
+            gap(8.),
+            group("", Style::row().align(row_align), parts),
+            gap(8.),
+        ],
     );
+    let press_action = if question.multiple || count == 1 {
+        of.picks(n)
+    } else {
+        of.choose_and_go(n, false, false)
+    };
     View::new(node)
         .children([inside])
         .cursor(CursorStyle::Pointer)
-        .on_press(of.does(Act::Pick(n)))
-        .on_key(choosing(of, n, question.options.len()))
+        .suppress_repeated_activation()
+        .on_pointer_input(of.pointer_guard())
+        .on_press(press_action)
+        .on_key(option_keys(
+            of,
+            n,
+            question.options.len(),
+            question.multiple,
+            count == 1,
+        ))
 }
 
 fn chip(text: &str) -> V {
@@ -738,7 +1079,7 @@ fn tick(n: usize, picked: bool) -> V {
 }
 
 /// All answers once more, before they are sent.
-fn list(one: &Waiting, of: &Of) -> (Vec<V>, V) {
+fn list(one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
     let count = one.questions.len();
     let title = format!("Send these {count} answers?");
     let rows = (0..count).map(|n| {
@@ -784,22 +1125,63 @@ fn list(one: &Waiting, of: &Of) -> (Vec<V>, V) {
                 gap(8.),
             ],
         );
+        let keys = of.clone();
         View::new(node)
             .children([inside])
             .cursor(CursorStyle::Pointer)
-            .on_press(of.goes(Act::At(n)))
-            .on_key(escape(of))
+            .suppress_repeated_activation()
+            .on_pointer_input(of.pointer_guard())
+            .on_press(of.goes(Act::EditFromReview(n)))
+            .on_key(move |press| {
+                if press.repeat && press.key == Key::Enter {
+                    return Some(keys.does(Act::Noop));
+                }
+                if !unmodified(press) {
+                    return None;
+                }
+                match &press.key {
+                    Key::Escape => Some(keys.to_terminal()),
+                    Key::ArrowDown => {
+                        if n + 1 < count {
+                            Some(keys.to_node(format!("ask-row-{}", n + 1)))
+                        } else {
+                            Some(keys.to_node("ask-send".to_owned()))
+                        }
+                    }
+                    Key::ArrowUp if n > 0 => Some(keys.to_node(format!("ask-row-{}", n - 1))),
+                    Key::ArrowLeft => {
+                        if press.repeat {
+                            Some(keys.does(Act::Noop))
+                        } else {
+                            Some(keys.goes(Act::Step(-1)))
+                        }
+                    }
+                    Key::Enter => Some(keys.goes(Act::EditFromReview(n))),
+                    _ => None,
+                }
+            })
     });
-    let back = word("ask-back", "Back", of.goes(Act::Back)).on_key(escape(of));
+    let back = word("ask-back", "Back", of.goes(Act::Back)).on_key(panel_escape(of));
     let ready = (0..count).all(|n| one.is_answered(n));
     let bottom = vec![
         back,
         group("", Style::default().grow(1.), []),
         plain_line("Enter"),
-        send(ready, "Send answers", of, 0),
+        send(ready, "Send answers", of, true, count),
     ];
-    let parts = vec![medium(&title, 16., ON_SURFACE), stack(6., rows)];
-    (parts, buttons(bottom))
+    let head = stack(
+        2.,
+        [
+            medium(&title, 15., ON_SURFACE),
+            plain("Click any row to change it.", 12., ON_SURFACE_VARIANT),
+        ],
+    );
+    let parts = vec![head, stack(6., rows)];
+    (
+        parts,
+        buttons(bottom),
+        shortcut_line("↑↓ Rows · ← Back · Enter Edit or send · Esc Terminal"),
+    )
 }
 
 /// The panel as one line. The question still waits.
@@ -815,7 +1197,7 @@ fn folded(one: &Waiting, of: &Of) -> V {
         [
             symbol("ask-symbol", MaterialSymbol::Help, WAITING),
             text,
-            open.on_key(escape(of)),
+            open.on_key(panel_escape(of)),
         ],
     );
     let node = Node::new(Role::Group, "A question waits");
@@ -890,14 +1272,15 @@ fn left(copy: String, back: bool, of: &Of) -> V {
             ON_SURFACE_VARIANT,
         )],
     )
+    .suppress_repeated_activation()
     .on_press(dismiss);
     let line = row(
         12.,
         [
             symbol("ask-notice-symbol", MaterialSymbol::Info, ON_SURFACE),
             lines,
-            copy.on_key(escape(of)),
-            close.on_key(escape(of)),
+            copy.on_key(panel_escape(of)),
+            close.on_key(panel_escape(of)),
         ],
     );
     // Keys do nothing here but Esc and Tab. It is no stop of Tab itself, so it

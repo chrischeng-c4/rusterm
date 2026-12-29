@@ -383,7 +383,10 @@ fn a_question_does_not_take_the_keyboard_and_command_j_goes_to_it() {
     // for explicit final confirmation on a single-question call.
     assert_eq!(window.focused().as_deref(), Some("ask-option-1"));
     window.key(Key::Enter, Modifiers::default());
-    assert!(window.has("ask-panel"), "single question confirms explicitly");
+    assert!(
+        window.has("ask-panel"),
+        "single question confirms explicitly"
+    );
     assert_eq!(window.focused().as_deref(), Some("ask-send"));
     let_pass(&mut window, Duration::from_millis(250));
     window.key(Key::Enter, Modifiers::default());
@@ -1442,7 +1445,7 @@ fn long_texts_wrap_and_every_control_stays_in_the_window() {
                 at.x >= panel.x && at.x + at.width <= panel.x + panel.width,
                 "{size:?}: choice {n} {at:?} in {panel:?}"
             );
-            assert!(at.height > 60., "the explanation wraps: {at:?}");
+            assert!(at.height > 48., "the explanation wraps: {at:?}");
         }
         let asks = bounds(&window, "ask-question");
         assert!(asks.height > 30., "the question wraps: {asks:?}");
@@ -2431,11 +2434,18 @@ fn arrow_up_down_moves_within_question_and_left_right_switches_questions_with_im
     assert!(window.texts().contains("Which tabs need notifications?"));
     assert!(window.texts().contains("Custom scope"));
     assert_eq!(window.focused().as_deref(), Some("ask-option-1"));
+    window.press("ask-close");
+    assert_eq!(window.answer_of(asked), not_answered("dismissed"));
 
-    // Clear Q1 own answer, then test ArrowRight + immediate Enter (0ms wait) on Q2!
-    write_own(&mut window, "");
-    window.key(Key::ArrowUp, Modifiers::default());
-    key_raw(&mut window, KeyPress::new(Key::ArrowRight, Modifiers::default()));
+    // Fresh call: test ArrowRight + immediate Enter (0ms wait) on Q2, ArrowDown + immediate Enter on Q3,
+    // and missing-answer jump-back to unanswered Q1!
+    let asked = caller.ask(&[], &three_questions());
+    window.shows("ask-panel");
+    window.key(Key::Character("j".into()), command_j());
+    key_raw(
+        &mut window,
+        KeyPress::new(Key::ArrowRight, Modifiers::default()),
+    );
     key_raw(&mut window, KeyPress::new(Key::Enter, Modifiers::default()));
     window.harness.settle(Duration::from_millis(50), LIMIT);
     window.harness.draw();
@@ -2445,16 +2455,20 @@ fn arrow_up_down_moves_within_question_and_left_right_switches_questions_with_im
     );
 
     // Immediately ArrowDown + Enter on Q3 -> picks option 1, sees Q1 is unanswered, jumps back to Q1!
-    key_raw(&mut window, KeyPress::new(Key::ArrowDown, Modifiers::default()));
+    key_raw(
+        &mut window,
+        KeyPress::new(Key::ArrowDown, Modifiers::default()),
+    );
     key_raw(&mut window, KeyPress::new(Key::Enter, Modifiers::default()));
     window.harness.settle(Duration::from_millis(50), LIMIT);
     window.harness.draw();
     assert!(
-        window.texts().contains("Which tabs need notifications?"),
+        !window.has("ask-row-0") && window.texts().contains("Which tabs need notifications?"),
         "Answering Q3 with Q1 missing must jump back to Q1"
     );
 
-    // Fill Q1 via Enter -> advances to Q2, then ArrowRight to Q3 -> Enter -> Review -> confirm!
+    // Wait past the post-Enter guard from Q3's Enter, then fill Q1 (option 0) -> ArrowRight to Q3 -> Enter -> Review!
+    let_pass(&mut window, Duration::from_millis(250));
     window.key(Key::Enter, Modifiers::default());
     window.key(Key::ArrowRight, Modifiers::default());
     window.key(Key::Enter, Modifiers::default());
@@ -2465,7 +2479,7 @@ fn arrow_up_down_moves_within_question_and_left_right_switches_questions_with_im
     assert_eq!(
         answer,
         answered(json!([
-            {"name": "Scope", "chosen": ["Pinned"], "own": null},
+            {"name": "Scope", "chosen": ["Background"], "own": null},
             {"name": "Timing", "chosen": ["Waiting"], "own": null},
             {"name": "Detail", "chosen": ["Event only"], "own": null},
         ]))
@@ -2662,7 +2676,10 @@ fn options_stack_vertically_on_wide_windows_with_compact_rows_and_shortcut_hints
         "Question tabs must stay horizontal: {t0:?}, {t1:?}"
     );
     let texts = window.texts();
-    assert!(texts.contains("Options") && texts.contains("Switch"), "{texts}");
+    assert!(
+        texts.contains("Options") && texts.contains("Switch"),
+        "{texts}"
+    );
 
     window.press("ask-close");
     window.answer_of(asked);
