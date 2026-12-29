@@ -629,7 +629,7 @@ pub fn integrity_check_copy(src: &Path, copy: &Path) -> Result<String, StoreErro
 
     let mut src_file = File::open(src)
         .map_err(|e| StoreError::Io(format!("open source database for integrity check: {e}")))?;
-    let mut dst_file = OpenOptions::new()
+    let dst_file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
@@ -652,14 +652,14 @@ pub fn integrity_check_copy(src: &Path, copy: &Path) -> Result<String, StoreErro
     let created_dev = created_meta.dev();
     let created_ino = created_meta.ino();
 
-    // Keep the created file descriptor open until cleanup completes so the OS
-    // cannot recycle its inode mid-check; clean up at most once and report any
-    // cleanup error on the normal return path.
+    // Register the cleanup guard immediately upon creating `dst_file` (BEFORE copy/sync)
+    // and keep the FD open until cleanup finishes so the OS cannot recycle its inode
+    // mid-check. Clean up at most once and surface non-NotFound cleanup errors.
     struct RemoveCreated<'a> {
         path: &'a Path,
         dev: u64,
         ino: u64,
-        _held_fd: Option<File>,
+        held_fd: Option<File>,
         cleaned: bool,
     }
     impl RemoveCreated<'_> {
@@ -668,22 +668,27 @@ pub fn integrity_check_copy(src: &Path, copy: &Path) -> Result<String, StoreErro
                 return Ok(());
             }
             self.cleaned = true;
-            let mut res = Ok(());
-            if let Ok(meta) = cleanup_symlink_metadata(self.path) {
-                if meta.file_type().is_file()
-                    && !meta.file_type().is_symlink()
-                    && meta.dev() == self.dev
-                    && meta.ino() == self.ino
-                {
-                    if let Err(err) = remove_created_copy(self.path) {
-                        res = Err(StoreError::Io(format!(
-                            "remove integrity check copy: {err}"
-                        )));
+            let res = match cleanup_symlink_metadata(self.path) {
+                Ok(meta) => {
+                    if meta.file_type().is_file()
+                        && !meta.file_type().is_symlink()
+                        && meta.dev() == self.dev
+                        && meta.ino() == self.ino
+                    {
+                        remove_created_copy(self.path).map_err(|err| {
+                            StoreError::Io(format!("remove integrity check copy: {err}"))
+                        })
+                    } else {
+                        Ok(())
                     }
                 }
-            }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(StoreError::Io(format!(
+                    "inspect integrity check copy during cleanup: {err}"
+                ))),
+            };
             // Release the held FD only after identity verification and unlink attempt.
-            drop(self._held_fd.take());
+            drop(self.held_fd.take());
             res
         }
     }
@@ -693,59 +698,77 @@ pub fn integrity_check_copy(src: &Path, copy: &Path) -> Result<String, StoreErro
         }
     }
 
-    copy_db_bytes(&mut src_file, &mut dst_file)
-        .map_err(|e| StoreError::Io(format!("copy database for integrity check: {e}")))?;
-    sync_db_copy(&dst_file)
-        .map_err(|e| StoreError::Io(format!("sync integrity check copy: {e}")))?;
-    drop(src_file);
     let mut cleanup = RemoveCreated {
         path: copy,
         dev: created_dev,
         ino: created_ino,
-        _held_fd: Some(dst_file),
+        held_fd: Some(dst_file),
         cleaned: false,
     };
 
-    #[cfg(test)]
-    fire_copy_test_hook(CopyTestPoint::AfterCopySyncedBeforeOpen);
+    let body_res = (|| -> Result<String, StoreError> {
+        {
+            let dst = cleanup
+                .held_fd
+                .as_mut()
+                .expect("created copy FD held until cleanup");
+            copy_db_bytes(&mut src_file, dst)
+                .map_err(|e| StoreError::Io(format!("copy database for integrity check: {e}")))?;
+            sync_db_copy(dst)
+                .map_err(|e| StoreError::Io(format!("sync integrity check copy: {e}")))?;
+        }
+        drop(src_file);
 
-    // Re-verify non-symlink and exact `(dev, ino)` identity before opening with rusqlite.
-    let verify_file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(copy)
-        .map_err(|e| {
-            if e.raw_os_error() == Some(libc::ELOOP) {
-                StoreError::Forbidden(
-                    "integrity check copy was replaced with a symlink before open".into(),
-                )
-            } else {
-                StoreError::Io(format!("re-open integrity check copy: {e}"))
-            }
+        #[cfg(test)]
+        fire_copy_test_hook(CopyTestPoint::AfterCopySyncedBeforeOpen);
+
+        // Re-verify non-symlink and exact `(dev, ino)` identity before opening with rusqlite.
+        let verify_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(copy)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    StoreError::Forbidden(
+                        "integrity check copy was replaced with a symlink before open".into(),
+                    )
+                } else {
+                    StoreError::Io(format!("re-open integrity check copy: {e}"))
+                }
+            })?;
+        let verify_meta = verify_file.metadata().map_err(|e| {
+            StoreError::Io(format!("inspect integrity check copy before open: {e}"))
         })?;
-    let verify_meta = verify_file
-        .metadata()
-        .map_err(|e| StoreError::Io(format!("inspect integrity check copy before open: {e}")))?;
-    if !verify_meta.file_type().is_file()
-        || verify_meta.dev() != created_dev
-        || verify_meta.ino() != created_ino
-    {
-        return Err(StoreError::Forbidden(
-            "integrity check copy was replaced before open".into(),
-        ));
+        if !verify_meta.file_type().is_file()
+            || verify_meta.dev() != created_dev
+            || verify_meta.ino() != created_ino
+        {
+            return Err(StoreError::Forbidden(
+                "integrity check copy was replaced before open".into(),
+            ));
+        }
+        drop(verify_file);
+
+        let conn = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(map_rusqlite_err)?;
+        let result: String = conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .map_err(map_rusqlite_err)?;
+        drop(conn);
+
+        #[cfg(test)]
+        fire_copy_test_hook(CopyTestPoint::AfterCheckBeforeCleanup);
+
+        Ok(result)
+    })();
+
+    let cleanup_res = cleanup.cleanup();
+    match (body_res, cleanup_res) {
+        (Ok(result), Ok(())) => Ok(result),
+        (Ok(_), Err(cleanup_err)) => Err(cleanup_err),
+        (Err(err), Ok(())) => Err(err),
+        (Err(err), Err(cleanup_err)) => Err(StoreError::Io(format!(
+            "{err}; cleanup also failed: {cleanup_err}"
+        ))),
     }
-    drop(verify_file);
-
-    let conn = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(map_rusqlite_err)?;
-    let result: String = conn
-        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-        .map_err(map_rusqlite_err)?;
-    drop(conn);
-
-    #[cfg(test)]
-    fire_copy_test_hook(CopyTestPoint::AfterCheckBeforeCleanup);
-
-    cleanup.cleanup()?;
-    Ok(result)
 }

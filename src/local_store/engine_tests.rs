@@ -396,8 +396,15 @@ fn partial_copy_failure_cleans_up_created_copy() {
     let res = integrity_check_copy(&src, &copy);
     drop(fault);
 
-    assert_eq!(hits.load(Ordering::SeqCst), 1, "partial copy fault must fire");
-    assert!(res.is_err(), "partial copy failure must return Err, got {res:?}");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "partial copy fault must fire"
+    );
+    assert!(
+        res.is_err(),
+        "partial copy failure must return Err, got {res:?}"
+    );
     assert!(
         !copy.exists(),
         "partial copy failure must clean up the newly created copy file"
