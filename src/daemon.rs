@@ -4022,4 +4022,293 @@ mod tests {
         let _keys = port.drain_buffered_human_keys();
         state.shutdown();
     }
+
+    /// Reusable synthetic TUI for lock tests: starts from a truly **empty**
+    /// Claude Code box inside an independent foreground process group (`set -m`),
+    /// disables PTY echo/canonical mode with a bounded 2.0s read timeout,
+    /// renders `❯ hello loop` ONLY after reading the exact 22-byte bracketed
+    /// paste (`\x1b[200~hello loop\x1b[201~`), and emits root `Working` plus
+    /// clears the box ONLY after reading a single Enter (`\r`, `0x0d`).
+    fn spawn_empty_claude_tui_in_daemon() -> (
+        Arc<DaemonState>,
+        SessionInfo,
+        crate::loops::TabObservation,
+    ) {
+        use crate::loops::{BoxState, LoopTabPort, QuestionState};
+
+        let state = Arc::new(DaemonState::new());
+        let edge = "─".repeat(80);
+        let inner = format!(
+            "stty -echo -icanon -isig -icrnl min 0 time 20 || {{ printf '\\033[2;1H\\033[K❯ STTY_FAILED\\033[2;14H'; exit 1; }}; \
+             printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ \\r\\n%s\\r\\nready\\033[2;3H' '{edge}' '{edge}'; \
+             got=$(dd bs=1 count=22 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
+             if [ \"$got\" = '1b5b3230307e68656c6c6f206c6f6f701b5b3230317e' ]; then \
+               printf '\\033[2;1H\\033[K❯ hello loop\\033[2;13H'; \
+               enter=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
+               if [ \"$enter\" = '0d' ]; then \
+                 printf '\\033]7501;state=working:app=claude-code\\007\\033[2;1H\\033[K❯ \\033[4;1H\\033[Kworking\\033[2;3H'; \
+               else \
+                 printf '\\033[2;1H\\033[K❯ ENTER_MISMATCH\\033[2;17H'; \
+               fi; \
+             else \
+               printf '\\033[2;1H\\033[K❯ PASTE_MISMATCH\\033[2;17H'; \
+             fi; \
+             exec /bin/cat"
+        );
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
+            "-c",
+            "set -m; /bin/sh -c \"$1\" rusterm-fg",
+            "rusterm-shell",
+            &inner,
+        ]);
+        options.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn empty synthetic claude tui");
+        let _ready = wait_for_responder_ready(&state, &info, true);
+        state.apply_asking_snapshot(Some(&[]));
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-lock-test".to_owned()))),
+        );
+        let port = state.loop_tab_port(info.id).expect("port");
+        let obs = port.observe();
+        assert_eq!(obs.question, QuestionState::None);
+        assert_eq!(obs.box_state, BoxState::Empty);
+        assert!(obs.live_job.is_some());
+        assert_eq!(obs.conversation_id.as_deref(), Some("conv-lock-test"));
+        (state, info, obs)
+    }
+
+    #[test]
+    fn managed_port_non_owner_cannot_confirm_or_release_owners_active_paste() {
+        use crate::loops::{EnterConfirm, LoopTabPort};
+
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        let port_a = state.loop_tab_port(info.id).expect("port A");
+        let port_b = state.loop_tab_port(info.id).expect("port B");
+
+        assert!(
+            !port_a
+                .pre_enter_observe("hello loop")
+                .pasted_text_matches_verbatim,
+            "fake TUI must stay empty before port A pastes"
+        );
+        port_a
+            .paste_only("hello loop")
+            .expect("port A acquires lock and pastes");
+        assert!(
+            port_a
+                .pre_enter_observe("hello loop")
+                .pasted_text_matches_verbatim,
+            "fake TUI must echo exact pasted text after port A pastes"
+        );
+
+        // Non-owner port B must NOT confirm/consume port A's active paste.
+        let (b_confirm, _b_seq) = port_b.confirm_and_submit_enter();
+        assert_eq!(
+            b_confirm,
+            EnterConfirm::NotSent,
+            "non-owner port B must not confirm or steal port A's active paste"
+        );
+
+        // Non-owner port B draining or dropping must NOT clear port A's active paste or lock.
+        let _ = port_b.drain_buffered_human_keys();
+        drop(port_b);
+
+        // While port A still holds the lock, SendControlInput must be rejected.
+        let ctrl_resp = dispatch_request(
+            &state,
+            DaemonRequest::SendControlInput {
+                id: info.id,
+                text: "clash".into(),
+                submit: true,
+            },
+        );
+        assert!(
+            matches!(ctrl_resp, DaemonResponse::Error { .. }),
+            "SendControlInput must be rejected while owner port A still holds lock"
+        );
+
+        // Only owner port A can still submit the single Enter and receive Confirmed.
+        let (a_confirm, a_seq) = port_a.confirm_and_submit_enter();
+        let after_obs = port_a.observe();
+        assert_eq!(after_obs.live_job, before.live_job);
+        assert_eq!(
+            a_confirm,
+            EnterConfirm::Confirmed,
+            "owner port A must retain active paste after non-owner B confirm/drain/drop"
+        );
+        assert!(a_seq > before.report_seq);
+        let _keys = port_a.drain_buffered_human_keys();
+        state.shutdown();
+    }
+
+    #[test]
+    fn managed_port_owner_only_empty_to_paste_to_enter_confirms_once() {
+        use crate::loops::{EnterConfirm, LoopTabPort};
+
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        let port_a = state.loop_tab_port(info.id).expect("port A");
+
+        assert!(
+            !port_a
+                .pre_enter_observe("hello loop")
+                .pasted_text_matches_verbatim,
+            "fake TUI must stay empty before port A pastes"
+        );
+        port_a
+            .paste_only("hello loop")
+            .expect("port A acquires lock and pastes");
+        assert!(
+            port_a
+                .pre_enter_observe("hello loop")
+                .pasted_text_matches_verbatim,
+            "fake TUI must echo exact pasted text after port A pastes"
+        );
+
+        let (a_confirm, a_seq) = port_a.confirm_and_submit_enter();
+        let after_obs = port_a.observe();
+        assert_eq!(after_obs.live_job, before.live_job);
+        assert_eq!(
+            a_confirm,
+            EnterConfirm::Confirmed,
+            "owner-only empty->paste->single Enter must confirm once"
+        );
+        assert!(a_seq > before.report_seq);
+        let _keys = port_a.drain_buffered_human_keys();
+        state.shutdown();
+    }
+
+    #[test]
+    fn managed_port_paste_only_rechecks_question_after_acquiring_lock() {
+        use crate::loops::LoopTabPort;
+
+        let (state, info, _obs) = spawn_empty_claude_tui_in_daemon();
+        let port = state.loop_tab_port(info.id).expect("port");
+
+        // New question arrives between observe() and paste_only().
+        state.apply_asking_snapshot(Some(&[info.id]));
+        assert!(
+            port.paste_only("blocked by question").is_err(),
+            "paste_only must re-check question_state under lock and refuse when asking"
+        );
+        let _ = port.drain_buffered_human_keys();
+        state.shutdown();
+    }
+
+    #[test]
+    fn managed_port_paste_only_rechecks_draft_after_acquiring_lock() {
+        use crate::loops::LoopTabPort;
+
+        let (state, info, _obs) = spawn_empty_claude_tui_in_daemon();
+        let port = state.loop_tab_port(info.id).expect("port");
+
+        // Half-written user draft arrives between observe() and paste_only().
+        let transport = state.get_transport(info.id).expect("transport");
+        transport.write_user(b"my draft").expect("user draft");
+        assert!(
+            port.paste_only("blocked by draft").is_err(),
+            "paste_only must re-check draft/half-written input under lock and refuse without clearing"
+        );
+        let _ = port.drain_buffered_human_keys();
+        state.shutdown();
+    }
+
+    #[test]
+    fn managed_port_buffers_human_keys_in_order_during_active_delivery() {
+        use crate::loops::LoopTabPort;
+
+        let (state, info, _obs) = spawn_empty_claude_tui_in_daemon();
+        let port = state.loop_tab_port(info.id).expect("port");
+
+        port.paste_only("hello loop").expect("paste ok");
+
+        // Real human keystrokes arriving while delivery lock is held must be
+        // buffered in exact arrival order and returned on drain.
+        let _ = dispatch_request(
+            &state,
+            DaemonRequest::WriteUser {
+                id: info.id,
+                bytes_b64: BASE64.encode(b"xy"),
+            },
+        );
+        let _ = dispatch_request(
+            &state,
+            DaemonRequest::WriteUser {
+                id: info.id,
+                bytes_b64: BASE64.encode(b"z"),
+            },
+        );
+        let drained = port.drain_buffered_human_keys();
+        assert_eq!(
+            drained, b"xyz",
+            "human keystrokes typed during active delivery must be preserved in order"
+        );
+        state.shutdown();
+    }
+
+    #[test]
+    fn managed_port_non_owner_drain_and_drop_keeps_owners_active_paste_and_lock() {
+        use crate::loops::{EnterConfirm, LoopTabPort};
+
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        let port_a = state.loop_tab_port(info.id).expect("port A");
+        let port_b = state.loop_tab_port(info.id).expect("port B");
+
+        assert!(
+            !port_a
+                .pre_enter_observe("hello loop")
+                .pasted_text_matches_verbatim,
+            "fake TUI must stay empty before port A pastes"
+        );
+        port_a
+            .paste_only("hello loop")
+            .expect("port A acquires lock and pastes");
+        assert!(
+            port_a
+                .pre_enter_observe("hello loop")
+                .pasted_text_matches_verbatim,
+            "fake TUI must echo exact pasted text after port A pastes"
+        );
+
+        // Non-owner port B does NOT call confirm; it only drains and drops.
+        // It must NOT release port A's lock, clear loop_delivery_active, or steal keys.
+        let b_keys = port_b.drain_buffered_human_keys();
+        assert!(
+            b_keys.is_empty(),
+            "non-owner port B must not drain keys belonging to owner port A"
+        );
+        drop(port_b);
+
+        let ctrl_resp = dispatch_request(
+            &state,
+            DaemonRequest::SendControlInput {
+                id: info.id,
+                text: "clash".into(),
+                submit: true,
+            },
+        );
+        assert!(
+            matches!(ctrl_resp, DaemonResponse::Error { .. }),
+            "SendControlInput must still be rejected while owner port A holds lock"
+        );
+
+        // Owner port A must still be able to submit the single Enter and confirm.
+        let (a_confirm, a_seq) = port_a.confirm_and_submit_enter();
+        let after_obs = port_a.observe();
+        assert_eq!(after_obs.live_job, before.live_job);
+        assert_eq!(
+            a_confirm,
+            EnterConfirm::Confirmed,
+            "owner port A must retain active paste after non-owner B drain and drop"
+        );
+        assert!(a_seq > before.report_seq);
+        let _keys = port_a.drain_buffered_human_keys();
+        state.shutdown();
+    }
 }
