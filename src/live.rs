@@ -51,6 +51,14 @@ const PINCH_STEP: f64 = 0.08;
 /// Maximum lines per edge auto-scroll tick during local drag selection.
 const MAX_EDGE_SCROLL_LINES: i32 = 5;
 
+/// Keys whose trailing auto-repeats may be absorbed right after returning focus
+/// from an ask panel back to its terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RepeatKey {
+    Enter,
+    Space,
+}
+
 /// Names a session for as long as it lives. It does not change when a tab
 /// moves.
 pub(crate) type SessionId = u64;
@@ -568,8 +576,8 @@ pub(crate) struct Live {
     /// The view was moved since the user typed. The screen that shows it can
     /// be late.
     moved: Cell<bool>,
-    /// Ignores held Enter auto-repeats right after submitting an ask panel via Enter.
-    ignore_enter_repeat: Cell<bool>,
+    /// Ignores held Enter/Space auto-repeats right after leaving an ask panel via that key.
+    ignore_key_repeat: Cell<Option<RepeatKey>>,
 }
 
 fn rgb(color: Color) -> (u8, u8, u8) {
@@ -780,7 +788,7 @@ impl Live {
             waker: RefCell::new(None),
             copies: RefCell::default(),
             moved: Cell::new(false),
-            ignore_enter_repeat: Cell::new(false),
+            ignore_key_repeat: Cell::new(None),
         })
     }
 
@@ -1725,18 +1733,22 @@ impl Live {
         );
     }
 
-    /// Ignores auto-repeated unmodified Enter presses until another key, text, or pointer down arrives.
-    pub(crate) fn ignore_next_enter_repeat(&self) {
-        self.ignore_enter_repeat.set(true);
+    /// Ignores auto-repeated unmodified `key` presses until another key, text, or pointer down arrives.
+    pub(crate) fn ignore_next_key_repeat(&self, key: RepeatKey) {
+        self.ignore_key_repeat.set(Some(key));
     }
 
     /// What a key press does, or `None` when it is not for the terminal.
     pub fn key(self: &Rc<Self>, press: &KeyPress) -> Option<Action> {
-        if self.ignore_enter_repeat.get() {
-            if press.repeat && press.key == Key::Enter && press.modifiers.is_empty() {
+        if let Some(key) = self.ignore_key_repeat.get() {
+            let matches = match key {
+                RepeatKey::Enter => press.key == Key::Enter,
+                RepeatKey::Space => press.key == Key::Space,
+            };
+            if press.repeat && matches && press.modifiers.is_empty() {
                 return Some(action(|| {}));
             }
-            self.ignore_enter_repeat.set(false);
+            self.ignore_key_repeat.set(None);
         }
         let command = Modifiers {
             meta: true,
@@ -1797,7 +1809,7 @@ impl Live {
 
     /// Text that was typed or that an input method committed.
     pub fn text(&self, text: &str) {
-        self.ignore_enter_repeat.set(false);
+        self.ignore_key_repeat.set(None);
         if !text.is_empty() {
             let _part = part("key");
             self.send_key(&input::paste(text, false), true);
@@ -1874,7 +1886,7 @@ impl Live {
     }
 
     fn pointer_down(&self, input: PointerInput) {
-        self.ignore_enter_repeat.set(false);
+        self.ignore_key_repeat.set(None);
         self.shown.borrow_mut().past_edge = None;
         let (screen, pos, col, row, mouse_mode, sgr_mouse) = {
             let shown = self.shown.borrow();

@@ -1850,14 +1850,14 @@ impl Sessions {
         }
     }
 
-    /// Returns keyboard focus to terminal `id` after an Enter-submitted ask panel,
-    /// ignoring any trailing auto-repeats of that same held Enter key.
-    pub(crate) fn focus_after_enter(&self, id: SessionId) {
+    /// Returns keyboard focus to terminal `id` after leaving an ask panel via `key`,
+    /// ignoring any trailing auto-repeats of that same held key.
+    pub(crate) fn focus_after_key(&self, id: SessionId, key: crate::live::RepeatKey) {
         if self.background_request.get() {
             return;
         }
         if let Some(live) = self.live(id) {
-            live.ignore_next_enter_repeat();
+            live.ignore_next_key_repeat(key);
         }
         self.focus(Some(id));
     }

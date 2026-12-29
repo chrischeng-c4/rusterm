@@ -15,7 +15,7 @@ use weave_desktop::Action;
 use super::held::TOKEN;
 use super::Question;
 use crate::control::{ControlEnvelope, ControlResponse};
-use crate::live::SessionId;
+use crate::live::{RepeatKey, SessionId};
 use crate::sessions::Sessions;
 use crate::{Program, Rusterm, Session, Shared};
 
@@ -500,7 +500,7 @@ pub(crate) enum Act {
     /// The Next / Answer / Send answers button.
     Go {
         from_key: bool,
-        from_enter: bool,
+        submit_key: Option<RepeatKey>,
     },
     Back,
     /// ArrowLeft / ArrowRight question switch (-1 or +1), optionally recording
@@ -516,7 +516,9 @@ pub(crate) enum Act {
     /// Cancel editing from review and restore the backup.
     CancelEdit,
     Fold(bool),
-    Dismiss,
+    Dismiss {
+        from_enter: bool,
+    },
 }
 
 fn begin_edit_from_review(one: &mut Waiting, to: usize) {
@@ -610,7 +612,7 @@ pub(crate) fn act(
     }
     let mut applied = false;
     let mut sent = None;
-    let mut submitted_by_enter = false;
+    let mut submitted_key = None;
     let mut next = None;
     shared.1.update(|h| {
         let Some(one) = h.asks.shown_mut(id, token, step) else {
@@ -730,7 +732,7 @@ pub(crate) fn act(
                     one.draft.notice = None;
                     if count == 1 {
                         if (0..count).all(|i| one.is_answered(i)) {
-                            submitted_by_enter = true;
+                            submitted_key = Some(RepeatKey::Enter);
                             sent = Some(finish(h, id));
                             mark(h, id);
                         }
@@ -740,7 +742,7 @@ pub(crate) fn act(
                     applied = true;
                 } else if count == 1 {
                     if (0..count).all(|i| one.is_answered(i)) {
-                        submitted_by_enter = true;
+                        submitted_key = Some(RepeatKey::Enter);
                         sent = Some(finish(h, id));
                         mark(h, id);
                         applied = true;
@@ -756,13 +758,13 @@ pub(crate) fn act(
             }
             Act::Go {
                 from_key,
-                from_enter,
+                submit_key,
             } if at == count || count == 1 => {
                 if from_key && one.enter_guarded() {
                     return;
                 }
                 if (0..count).all(|i| one.is_answered(i)) {
-                    submitted_by_enter = from_enter;
+                    submitted_key = submit_key;
                     sent = Some(finish(h, id));
                     mark(h, id);
                     applied = true;
@@ -870,11 +872,12 @@ pub(crate) fn act(
                 one.draft.folded = folded;
                 applied = true;
             }
-            Act::Dismiss => {
+            Act::Dismiss { from_enter } => {
                 let at = h.asks.waiting.iter().position(|one| one.session == id);
                 if let Some(at) = at {
                     let one = h.asks.waiting.remove(at);
                     one.send(super::not_answered("dismissed"));
+                    submitted_key = from_enter.then_some(RepeatKey::Enter);
                     sent = Some(None);
                     mark(h, id);
                     applied = true;
@@ -891,8 +894,8 @@ pub(crate) fn act(
     for id in take_news(shared) {
         sessions.wake(id);
     }
-    if submitted_by_enter {
-        sessions.focus_after_enter(id);
+    if let Some(key) = submitted_key {
+        sessions.focus_after_key(id, key);
     } else {
         sessions.focus(Some(id));
     }
