@@ -306,6 +306,26 @@ impl InProcessTransport {
         later(self)
     }
 
+    /// Records one accepted non-empty human `WriteUser` request immediately
+    /// when buffered under the per-tab loop delivery lock, keeping
+    /// `user_input_seq` contracts accurate before lock release.
+    pub(crate) fn record_buffered_user_input_seq(&self) {
+        self.user_input_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Replays one previously buffered (already `user_input_seq`-counted)
+    /// human input batch into the PTY FIFO while preserving per-batch
+    /// `half_written` tracking and avoiding duplicate sequence increments.
+    pub(crate) fn write_buffered_user_replay(&self, bytes: &[u8]) -> io::Result<()> {
+        self.terminal.write(bytes)?;
+        let status = self.terminal.program_status();
+        if status.is_none_or(|status| status.state != State::Blocked) {
+            let half = half_written_after(self.half_written.load(Ordering::Acquire), bytes);
+            self.half_written.store(half, Ordering::Release);
+        }
+        Ok(())
+    }
+
     fn write_now(&self, bytes: &[u8]) -> io::Result<()> {
         self.terminal.write(bytes)?;
         let status = self.terminal.program_status();

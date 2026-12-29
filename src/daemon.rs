@@ -12,7 +12,7 @@
 //! directly into `rustermd`.
 
 use crate::names::{CLI, DAEMON};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -604,19 +604,20 @@ pub enum DaemonEvent {
 pub(crate) type LoopConversationProducer =
     Arc<dyn Fn(Option<crate::loops::JobIdentity>) -> Option<String> + Send + Sync>;
 
+/// Safety bound for human keystrokes buffered while a per-tab delivery lock is held.
+const MAX_BUFFERED_HUMAN_KEYS: usize = 64 * 1024;
+/// Bounded retry window when replaying buffered human keys hits `WouldBlock`.
+const HUMAN_KEY_REPLAY_BUDGET: Duration = Duration::from_millis(50);
+
 /// Exclusive per-tab RAII delivery lock shared across loops and daemon deliveries.
-/// Automatically releases on drop (including error, abort, or disconnect).
+/// Automatically replays buffered human keys before releasing the lock on drop.
 pub(crate) struct LoopDeliveryGuard {
     session: Arc<ManagedSession>,
 }
 
 impl Drop for LoopDeliveryGuard {
     fn drop(&mut self) {
-        *self
-            .session
-            .loop_delivery_held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = false;
+        let _ = self.session.release_delivery_lock_and_replay();
     }
 }
 
@@ -649,7 +650,7 @@ impl ManagedLoopTabPort {
     }
 
     fn release_owned_lock(&self) -> Vec<u8> {
-        let mut held = self
+        let held = self
             .session
             .loop_delivery_held
             .lock()
@@ -667,15 +668,8 @@ impl ManagedLoopTabPort {
             .loop_delivery_active
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = false;
-        let keys = std::mem::take(
-            &mut *self
-                .session
-                .buffered_human_keys
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        *held = false;
-        keys
+        drop(owns);
+        self.session.replay_and_unlock_held(held)
     }
 
     fn verify_target_matches(
@@ -793,10 +787,7 @@ impl ManagedLoopTabPort {
                 .unwrap_or_else(PoisonError::into_inner) = true;
         }
         if let Err(err) = self.session.transport.loop_paste_only(text) {
-            let keys = self.release_owned_lock();
-            if !keys.is_empty() {
-                let _ = self.session.transport.write_user(&keys);
-            }
+            let _ = self.release_owned_lock();
             return Err(crate::loops::LoopError::StoreFailed(err.to_string()));
         }
         *self
@@ -932,10 +923,7 @@ impl ManagedLoopTabPort {
 
 impl Drop for ManagedLoopTabPort {
     fn drop(&mut self) {
-        let keys = self.release_owned_lock();
-        if !keys.is_empty() {
-            let _ = self.session.transport.write_user(&keys);
-        }
+        let _ = self.release_owned_lock();
     }
 }
 
@@ -1181,8 +1169,10 @@ struct ManagedSession {
     loop_delivery_active: Mutex<bool>,
     /// Exclusive per-tab delivery lock flag backed by RAII [`LoopDeliveryGuard`].
     loop_delivery_held: Mutex<bool>,
-    /// Human keystrokes buffered in arrival order while `loop_delivery_held` is true.
-    buffered_human_keys: Mutex<Vec<u8>>,
+    /// Human keystroke batches buffered in arrival order while `loop_delivery_held` is true.
+    /// Each accepted `WriteUser` chunk stays a separate batch so `half_written`
+    /// boundaries (e.g. `Ctrl+C`, `\r`) are preserved identically on replay.
+    buffered_human_keys: Mutex<VecDeque<Vec<u8>>>,
     transport: Arc<InProcessTransport>,
     /// Keeps per-session rate limiters alive until the session is closed.
     _output_limiter: Arc<wake::Limiter>,
@@ -1191,6 +1181,66 @@ struct ManagedSession {
 }
 
 impl ManagedSession {
+    /// Single shared replay-and-unlock path for both `ManagedLoopTabPort` and
+    /// `LoopDeliveryGuard`. Replays buffered human keys into the PTY FIFO
+    /// **while `loop_delivery_held` is still held** so no subsequent
+    /// `WriteUser` can overtake them, and releases the lock only after
+    /// replay completes (or a bounded `WouldBlock` budget expires while
+    /// retaining un-written bytes in order for the next `WriteUser`).
+    fn release_delivery_lock_and_replay(&self) -> Vec<u8> {
+        let held = self
+            .loop_delivery_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.replay_and_unlock_held(held)
+    }
+
+    fn replay_and_unlock_held(&self, mut held: MutexGuard<'_, bool>) -> Vec<u8> {
+        let mut replayed = Vec::new();
+        let deadline = Instant::now() + HUMAN_KEY_REPLAY_BUDGET;
+        loop {
+            let next_batch = self
+                .buffered_human_keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front();
+            let Some(batch) = next_batch else {
+                break;
+            };
+            match self.transport.write_buffered_user_replay(&batch) {
+                Ok(()) => {
+                    replayed.extend_from_slice(&batch);
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    self.buffered_human_keys
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push_front(batch);
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    thread::sleep((deadline - now).min(Duration::from_millis(5)));
+                }
+                Err(err) => {
+                    // Permanent write failure (e.g. BrokenPipe): never spin or log
+                    // raw human key bytes; clear remaining queue and log safe summary.
+                    self.buffered_human_keys
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clear();
+                    eprintln!(
+                        "rustermd: failed to replay buffered human keys after delivery (kind={:?})",
+                        err.kind()
+                    );
+                    break;
+                }
+            }
+        }
+        *held = false;
+        replayed
+    }
+
     fn info(&self) -> SessionInfo {
         let (exit, status) = self.transport.program_status();
         SessionInfo {
@@ -1856,7 +1906,7 @@ impl DaemonState {
             conversation_producer: Mutex::new(Some(default_producer)),
             loop_delivery_active: Mutex::new(false),
             loop_delivery_held: Mutex::new(false),
-            buffered_human_keys: Mutex::new(Vec::new()),
+            buffered_human_keys: Mutex::new(VecDeque::new()),
             transport,
             _output_limiter: output_limiter,
             _status_limiter: status_limiter,
@@ -2528,12 +2578,69 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if *held {
-                    session
+                    let mut q = session
+                        .buffered_human_keys
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let used: usize = q.iter().map(Vec::len).sum();
+                    if used.saturating_add(bytes.len()) > MAX_BUFFERED_HUMAN_KEYS {
+                        return DaemonResponse::Error {
+                            message: "buffered human key queue is full".into(),
+                        };
+                    }
+                    let non_empty = !bytes.is_empty();
+                    q.push_back(bytes);
+                    drop(q);
+                    if non_empty {
+                        session.transport.record_buffered_user_input_seq();
+                    }
+                    return DaemonResponse::Ok;
+                }
+                // If an earlier WouldBlock left un-replayed batches, flush them
+                // in exact order while holding `held` so new keys never overtake.
+                loop {
+                    let next_batch = session
                         .buffered_human_keys
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .extend_from_slice(&bytes);
-                    return DaemonResponse::Ok;
+                        .pop_front();
+                    let Some(batch) = next_batch else {
+                        break;
+                    };
+                    match session.transport.write_buffered_user_replay(&batch) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            let mut q = session
+                                .buffered_human_keys
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            q.push_front(batch);
+                            let used: usize = q.iter().map(Vec::len).sum();
+                            if used.saturating_add(bytes.len()) <= MAX_BUFFERED_HUMAN_KEYS {
+                                let non_empty = !bytes.is_empty();
+                                q.push_back(bytes);
+                                drop(q);
+                                if non_empty {
+                                    session.transport.record_buffered_user_input_seq();
+                                }
+                            }
+                            return DaemonResponse::Error {
+                                message:
+                                    "terminal input queue temporarily full; buffered keys retained"
+                                        .into(),
+                            };
+                        }
+                        Err(err) => {
+                            session
+                                .buffered_human_keys
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .clear();
+                            return DaemonResponse::Error {
+                                message: err.to_string(),
+                            };
+                        }
+                    }
                 }
             }
             match session.transport.write_user(&bytes) {
@@ -3783,7 +3890,7 @@ mod tests {
         let (state, s1) = spawn_cat_in_daemon();
         let transport = state.get_transport(s1.id).expect("transport");
         let seq_before = transport.user_input_seq();
-        let _guard = state
+        let guard = state
             .try_acquire_loop_delivery_lock(s1.id)
             .expect("lock s1");
 
@@ -3797,6 +3904,9 @@ mod tests {
             );
             assert!(matches!(resp, DaemonResponse::Ok));
         }
+        assert_eq!(transport.user_input_seq(), seq_before + 2);
+        drop(guard);
+        // Replaying buffered batches on unlock must NOT double-count user_input_seq.
         assert_eq!(transport.user_input_seq(), seq_before + 2);
         state.shutdown();
     }
