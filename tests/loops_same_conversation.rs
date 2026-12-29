@@ -624,12 +624,13 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
     );
 
     // 3. Same job_id with different generation mid-delivery -> UnknownAfterCrash.
+    // Previous finish was at 60_100, so next_due_ms is 120_100.
     let t_gen = engine
         .begin_delivery(
             &rec.id,
             AttemptSource::Scheduled,
             &ready_obs("tab-1", "conv-1", job(100, 1)),
-            120_000,
+            120_100,
             &store,
         )
         .expect("begin gen");
@@ -639,7 +640,7 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
             &pre_enter_ok("tab-1", "conv-1", job(100, 2)),
             true,
             b"held".to_vec(),
-            120_100,
+            120_200,
             &store,
         )
         .expect("finish gen");
