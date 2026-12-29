@@ -23,7 +23,7 @@ use super::peer::{
     match_unique_tab, peer_cred_matches_live, reject_self_claimed_caller_fields, PeerCred, SpawnPin,
 };
 use super::store::{LifecycleRoute, MailboxStore};
-use super::types::{MailboxConfig, MailboxError};
+use super::types::{MailboxConfig, MailboxError, RouteInfo, RouteState};
 
 /// Bounded FIFO queue capacity for the per-window background mail worker.
 /// Never uses `Newest`, so queued mail requests are never silently dropped.
@@ -155,7 +155,7 @@ struct ExpectedTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TargetResolution {
     Pinned(ExpectedTarget),
-    Ambiguous(String),
+    Ambiguous(String, Vec<RouteInfo>),
     NotFound(String),
 }
 
@@ -398,9 +398,10 @@ impl HubShared {
         };
         let target = match resolution {
             TargetResolution::Pinned(t) => t,
-            TargetResolution::Ambiguous(raw) => {
-                return Err(MailboxError::Forbidden {
-                    message: format!("destination '{raw}' was ambiguous at enqueue time"),
+            TargetResolution::Ambiguous(raw, candidates) => {
+                return Err(MailboxError::AmbiguousTarget {
+                    target: raw.clone(),
+                    candidates: candidates.clone(),
                 });
             }
             TargetResolution::NotFound(raw) => {
@@ -961,7 +962,18 @@ impl LiveMailHub {
             };
         }
         // Match exact `store.rs::resolve_destination` precedence: exact full name
-        // first, then `workspace:name`.
+        // first, then `workspace:name`. Only open routes inside `profile_id`
+        // compete (closed historical routes and other profiles are excluded).
+        let to_route_info = |r: &RouteSnapshot| RouteInfo {
+            tab_id: r.tab_id.clone(),
+            profile_id: r.profile_id.clone(),
+            workspace: r.workspace.clone(),
+            name: r.name.clone(),
+            numeric_session_id: r.numeric_session_id,
+            state: RouteState::Open,
+            rev: 0,
+            bell_warning: None,
+        };
         let exact: Vec<&RouteSnapshot> = inner
             .snapshot
             .routes
@@ -977,7 +989,8 @@ impl LiveMailHub {
                     addressed_workspace: None,
                 }))
             } else {
-                Some(TargetResolution::Ambiguous(raw_to.to_owned()))
+                let candidates = exact.into_iter().map(to_route_info).collect();
+                Some(TargetResolution::Ambiguous(raw_to.to_owned(), candidates))
             };
         }
         if let Some((ws, name)) = raw_to.split_once(':') {
@@ -997,7 +1010,10 @@ impl LiveMailHub {
                     addressed_name: Some(scoped[0].name.clone()),
                     addressed_workspace: Some(scoped[0].workspace.clone()),
                 })),
-                _ => Some(TargetResolution::Ambiguous(raw_to.to_owned())),
+                _ => {
+                    let candidates = scoped.into_iter().map(to_route_info).collect();
+                    Some(TargetResolution::Ambiguous(raw_to.to_owned(), candidates))
+                }
             };
         }
         Some(TargetResolution::NotFound(raw_to.to_owned()))
@@ -3673,7 +3689,10 @@ mod tests {
             "closed historical same-name tab must not compete with open target: {solo_resp:?}"
         );
         assert_eq!(
-            solo_resp.result.as_ref().and_then(|v| v["to_tab_id"].as_str()),
+            solo_resp
+                .result
+                .as_ref()
+                .and_then(|v| v["to_tab_id"].as_str()),
             Some(TAB_B)
         );
 
@@ -3694,7 +3713,9 @@ mod tests {
             peer_cred: Some(peer_a),
             call: Call::default(),
         });
-        let closed_resp = closed_rx.recv_timeout(WAIT_LIMIT).expect("closed uuid reply");
+        let closed_resp = closed_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("closed uuid reply");
         assert!(
             !closed_resp.ok,
             "send to closed UUID must be refused: {closed_resp:?}"
@@ -3723,8 +3744,91 @@ mod tests {
             "workspace:name should resolve uniquely when no exact full name matches: {ws_resp:?}"
         );
         assert_eq!(
-            ws_resp.result.as_ref().and_then(|v| v["to_tab_id"].as_str()),
+            ws_resp
+                .result
+                .as_ref()
+                .and_then(|v| v["to_tab_id"].as_str()),
             Some(TAB_B2)
         );
+    }
+
+    #[test]
+    fn pinned_non_uuid_tab_id_never_redirects_to_tab_with_matching_name() {
+        const LOOKALIKE_ID: &str = "00000000-0000-4000-8000-0000000000f9";
+        let temp = OwnedTempDir::new("pinned-id-only");
+        let store = init_store_pair(&temp);
+        store
+            .register_route(TEST_PROFILE, LOOKALIKE_ID, "ws-tx", TAB_B, Some(88))
+            .expect("register lookalike tab literally named tab-tx-b");
+
+        let pin_a = SpawnPin {
+            leader_pid: 4242,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let peer_a = PeerCred {
+            pid: 4242,
+            sid: 4242,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
+        let hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
+        hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_B.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "real-recipient".to_owned(),
+                    numeric_session_id: Some(20),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: LOOKALIKE_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: TAB_B.to_owned(),
+                    numeric_session_id: Some(88),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        });
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(901),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": "real-recipient",
+                    "body": "synthetic-id-only-body",
+                    "key": "pinned-id-only-1",
+                }),
+            },
+            reply: tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let resp = rx.recv_timeout(WAIT_LIMIT).expect("pinned id-only reply");
+        assert!(resp.ok, "send to real-recipient must succeed: {resp:?}");
+        let val = resp.result.expect("result payload");
+        assert_eq!(
+            val["to_tab_id"].as_str(),
+            Some(TAB_B),
+            "pinned TAB_B must NEVER redirect to lookalike tab named 'tab-tx-b'"
+        );
+        assert_eq!(val["to_name_snapshot"].as_str(), Some("real-recipient"));
     }
 }

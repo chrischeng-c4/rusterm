@@ -1454,7 +1454,7 @@ impl MailboxStore {
                     None => None,
                 };
                 let target = match pinned_tab_id.as_deref() {
-                    Some(tab_id) => resolve_destination(engine, &caller.profile_id, tab_id)?,
+                    Some(tab_id) => resolve_route_by_id(engine, &caller.profile_id, tab_id)?,
                     None => resolve_destination(engine, &caller.profile_id, &norm_to_raw)?,
                 };
                 if target.state != RouteState::Open {
@@ -2349,22 +2349,30 @@ fn load_route(engine: &mut dyn SqlEngine, tab_id: &str) -> Result<Option<RouteIn
     }
 }
 
+fn resolve_route_by_id(
+    engine: &mut dyn SqlEngine,
+    profile_id: &str,
+    tab_id: &str,
+) -> Result<RouteInfo, MailboxError> {
+    let normalized = normalize_tab_id(tab_id);
+    let route = load_route(engine, &normalized)?.ok_or_else(|| MailboxError::NotFound {
+        message: format!("unknown destination tab '{normalized}'"),
+    })?;
+    if route.profile_id != profile_id {
+        return Err(MailboxError::Forbidden {
+            message: "cross-profile messaging is disabled".into(),
+        });
+    }
+    Ok(route)
+}
+
 fn resolve_destination(
     engine: &mut dyn SqlEngine,
     profile_id: &str,
     target: &str,
 ) -> Result<RouteInfo, MailboxError> {
     if looks_like_uuid(target) {
-        let normalized = target.to_ascii_lowercase();
-        let route = load_route(engine, &normalized)?.ok_or_else(|| MailboxError::NotFound {
-            message: format!("unknown destination tab '{normalized}'"),
-        })?;
-        if route.profile_id != profile_id {
-            return Err(MailboxError::Forbidden {
-                message: "cross-profile messaging is disabled".into(),
-            });
-        }
-        return Ok(route);
+        return resolve_route_by_id(engine, profile_id, target);
     }
 
     let rows = engine.query(

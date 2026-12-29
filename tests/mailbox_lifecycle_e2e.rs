@@ -863,7 +863,7 @@ fn unstarted_known_tab_receives_mail_without_starting_or_changing_focus() {
     let temp = TempDir::new("unstarted-recv");
     let store_file = temp.0.join("workspaces.json");
     let mut win1 = ControlWindow::open(store_file.clone());
-    let (sid_a, id_a, mut ch_a) = open_named_tab(&mut win1, &temp, "a");
+    let (sid_a, id_a, ch_a) = open_named_tab(&mut win1, &temp, "a");
     let (_sid_b, id_b, ch_b) = open_named_tab(&mut win1, &temp, "b");
 
     // Select Tab A so that after reopen Tab A is live and Tab B stays unstarted (session_id: null).

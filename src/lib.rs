@@ -7008,12 +7008,12 @@ fn collect_mail_snapshot(
         active_profiles.push(profile_id.clone());
         for ws in &profile_slot.workspaces {
             for tab in &ws.sessions {
-                let is_open = tab.exit.is_none() && tab.tty_parent.is_none();
-                let route_name = tab
-                    .session_name
-                    .clone()
-                    .or_else(|| tab.live.map(|s| s.to_string()))
-                    .unwrap_or_else(|| tab.tab_id.clone());
+                // Temporary TTY tabs never participate in mailbox routes or callers.
+                if tab.tty_parent.is_some() {
+                    continue;
+                }
+                let is_open = tab.exit.is_none();
+                let route_name = tab.display_name().to_owned();
                 routes.push(mailbox::rpc::RouteSnapshot {
                     profile_id: profile_id.clone(),
                     tab_id: tab.tab_id.clone(),

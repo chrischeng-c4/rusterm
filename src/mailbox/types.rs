@@ -379,10 +379,15 @@ impl fmt::Display for MailboxError {
                 write!(f, "committed, but post-commit step failed: {cause}")
             }
             Self::AmbiguousTarget { target, candidates } => {
+                let list: Vec<String> = candidates
+                    .iter()
+                    .map(|c| format!("{}:{} ({})", c.workspace, c.name, c.tab_id))
+                    .collect();
                 write!(
                     f,
-                    "ambiguous target '{target}' ({} matches)",
-                    candidates.len()
+                    "ambiguous target '{target}' ({} matches: {})",
+                    candidates.len(),
+                    list.join(", ")
                 )
             }
             Self::QuotaExceeded { limit, message } => {
