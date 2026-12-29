@@ -765,3 +765,182 @@ fn shortcut_hint_fits_without_truncation_in_wide_inspector() {
 fn shortcut_hint_fits_without_truncation_in_short_narrow_overlay() {
     assert_shortcut_hint_untruncated((900., 600.));
 }
+
+fn assert_ultra_narrow_overlay_reachable(size: (f32, f32)) {
+    let mut window = Window::open(size);
+    let caller = window.first_caller();
+    let term_id = format!("terminal-input-{}", caller.session);
+
+    // Measure rendered PTY size before opening overlay (from status bar `{cols} × {rows}`).
+    window.harness.draw();
+    let pty_size = |w: &Window| -> String {
+        let raw = w.node_text("status-bar");
+        let tokens: Vec<&str> = raw.split_whitespace().collect();
+        tokens
+            .windows(3)
+            .rev()
+            .find(|win| win[1] == "×")
+            .map(|win| format!("{} {} {}", win[0], win[1], win[2]))
+            .unwrap_or_else(|| panic!("{size:?}: no cols × rows in status-bar: {raw:?}"))
+    };
+    let size_before = pty_size(&window);
+
+    let asked = caller.ask(&question(
+        "NarrowCheck",
+        "Proceed with deploy?",
+        &["Ship", "Hold"],
+    ));
+    window.shows("inspector-waiting-dot");
+    // Open the collapsed narrow overlay explicitly via ⌘J.
+    window.key(Key::Character("j".into()), meta());
+    window.shows("inspector-pane");
+    window.shows("ask-panel");
+
+    let mut fonts = surface_wgpu::TextSystem::default();
+    for font in rusterm::fonts() {
+        fonts.add_font(font);
+    }
+
+    let check_layout = |window: &mut Window, fonts: &mut surface_wgpu::TextSystem, check_send_hit: bool| {
+        let runtime = window.harness.runtime_mut();
+        runtime.set_viewport(size.0, size.1).expect("viewport");
+        for _ in 0..4 {
+            runtime
+                .render_extended(size.0, size.1, fonts)
+                .expect("frame");
+        }
+
+        let dom = runtime.dom();
+        let layout = runtime.computed().expect("layout");
+        let pane_node = dom.by_id("inspector-pane").expect("inspector-pane");
+        let panel_node = dom.by_id("ask-panel").expect("ask-panel");
+        let pane_bounds = layout.nodes[pane_node.index()].bounds;
+        let panel_bounds = layout.nodes[panel_node.index()].bounds;
+        let main_bounds = dom.by_id("main").map(|n| layout.nodes[n.index()].bounds);
+        let sidebar_bounds = dom.by_id("sidebar").map(|n| layout.nodes[n.index()].bounds);
+
+        // Intersect the viewport with every actual ancestor of `node` whose style sets `clip`.
+        // Does not assume `#main` is an ancestor, so a root/window-level overlay fix passes.
+        let effective_clip_for = |node: surface::NodeId| {
+            let (mut left, mut top, mut right, mut bottom) = (0.0_f32, 0.0_f32, size.0, size.1);
+            let mut cur = dom.get(node).expect("node").parent();
+            while let Some(anc) = cur {
+                let data = dom.get(anc).expect("ancestor");
+                if data.style().clip {
+                    let b = layout.nodes[anc.index()].bounds;
+                    left = left.max(b.x);
+                    top = top.max(b.y);
+                    right = right.min(b.x + b.width);
+                    bottom = bottom.min(b.y + b.height);
+                }
+                cur = data.parent();
+            }
+            (left, top, right, bottom)
+        };
+
+        let is_same_or_descendant = |mut candidate: surface::NodeId, target: surface::NodeId| loop {
+            if candidate == target {
+                return true;
+            }
+            let Some(parent) = dom.get(candidate).expect("hit candidate").parent() else {
+                return false;
+            };
+            candidate = parent;
+        };
+
+        let pane_clip = effective_clip_for(pane_node);
+        assert!(
+            pane_clip.2 > pane_clip.0 && pane_clip.3 > pane_clip.1,
+            "{size:?}: empty effective clip {pane_clip:?} (pane={pane_bounds:?}, main={main_bounds:?}, sidebar={sidebar_bounds:?})"
+        );
+
+        let check_inside = |label: &str, node: surface::NodeId| {
+            let at = layout.nodes[node.index()].bounds;
+            let (clip_left, clip_top, clip_right, clip_bottom) = effective_clip_for(node);
+            assert!(
+                at.width > 0.
+                    && at.height > 0.
+                    && at.x >= clip_left - 0.5
+                    && at.x + at.width <= clip_right + 0.5
+                    && at.y >= clip_top - 0.5
+                    && at.y + at.height <= clip_bottom + 0.5,
+                "{size:?}: {label} clipped outside ancestor clip/viewport: bounds={at:?}, clip=({clip_left:.1},{clip_top:.1})..({clip_right:.1},{clip_bottom:.1}), main={main_bounds:?}, sidebar={sidebar_bounds:?}, pane={pane_bounds:?}, panel={panel_bounds:?}"
+            );
+            at
+        };
+
+        check_inside("inspector-pane", pane_node);
+        check_inside("ask-panel", panel_node);
+
+        let question_node = dom
+            .by_id("ask-question")
+            .unwrap_or_else(|| panic!("{size:?}: no ask-question"));
+        check_inside("ask-question", question_node);
+
+        // Bounds check for every control (including ask-send while disabled),
+        // and hit_test only for enabled interactive controls.
+        for id in [
+            "inspector-close-btn",
+            "ask-option-0",
+            "ask-option-1",
+            "ask-fold",
+            "ask-close",
+            "ask-own",
+            "ask-send",
+        ] {
+            let node = dom.by_id(id).unwrap_or_else(|| panic!("{size:?}: no {id}"));
+            let at = check_inside(id, node);
+            let is_enabled = id != "ask-send" || check_send_hit;
+            if is_enabled {
+                let cx = at.x + at.width * 0.5;
+                let cy = at.y + at.height * 0.5;
+                let hit = layout.hit_test(dom, cx, cy);
+                assert!(
+                    hit.is_some_and(|h| is_same_or_descendant(h, node)),
+                    "{size:?}: {id} center ({cx:.1},{cy:.1}) hit {hit:?} instead of self/descendant (bounds={at:?})"
+                );
+            }
+        }
+    };
+
+    // Before selecting an option: verify all visible bounds and hit_test enabled controls.
+    check_layout(&mut window, &mut fonts, false);
+    assert_eq!(
+        pty_size(&window),
+        size_before,
+        "{size:?}: opening narrow overlay must not resize PTY"
+    );
+
+    // Select an option so `ask-send` becomes enabled, then verify `ask-send` hit_test too.
+    let_pass(&mut window, Duration::from_millis(260));
+    window.press("ask-option-0");
+    check_layout(&mut window, &mut fonts, true);
+
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(asked)["answers"][0]["chosen"],
+        json!(["Ship"])
+    );
+    window.press("inspector-close-btn");
+    window.gone("inspector-pane");
+    assert_eq!(
+        pty_size(&window),
+        size_before,
+        "{size:?}: closing narrow overlay must not resize PTY"
+    );
+    assert_eq!(
+        window.focused().as_deref(),
+        Some(term_id.as_str()),
+        "{size:?}: closing overlay must return focus to terminal"
+    );
+}
+
+#[test]
+fn ultra_narrow_overlay_500x700_stays_unclipped_and_answers_and_returns() {
+    assert_ultra_narrow_overlay_reachable((500., 700.));
+}
+
+#[test]
+fn ultra_narrow_overlay_320x640_stays_unclipped_and_answers_and_returns() {
+    assert_ultra_narrow_overlay_reachable((320., 640.));
+}
