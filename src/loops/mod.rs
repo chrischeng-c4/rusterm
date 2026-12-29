@@ -16,14 +16,53 @@ pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 
 /// Permanent 4-part binding for a same-conversation loop.
 ///
-/// The foreground `live_job` is NOT part of this permanent binding; it is
-/// checked per single delivery attempt from pre-paste through Enter.
+/// The foreground `live_job` (with generation) is NOT part of this permanent
+/// binding; it is checked per single delivery attempt from pre-paste through
+/// Enter.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LoopBinding {
     pub channel: String,
     pub profile: String,
     pub tab_id: String,
     pub conversation_id: String,
+}
+
+/// Foreground job identity with generation to catch PID/job reuse mid-delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct JobIdentity {
+    pub job_id: u32,
+    pub generation: u64,
+}
+
+/// Single-use opaque delivery ticket minted only after full gate pass and
+/// durable `InFlight` attempt persistence.
+///
+/// Private fields prevent callers from forging the target binding or expected
+/// job identity on `finish_delivery`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryTicket {
+    loop_id: String,
+    attempt_id: u64,
+    expected_job: JobIdentity,
+    source: AttemptSource,
+}
+
+impl DeliveryTicket {
+    pub fn loop_id(&self) -> &str {
+        &self.loop_id
+    }
+
+    pub fn attempt_id(&self) -> u64 {
+        self.attempt_id
+    }
+
+    pub fn expected_job(&self) -> JobIdentity {
+        self.expected_job
+    }
+
+    pub fn source(&self) -> AttemptSource {
+        self.source
+    }
 }
 
 /// Verified caller identity derived from peer/session context on the server.
@@ -139,10 +178,13 @@ pub struct TabObservation {
     pub tab_id: String,
     pub numeric_session_id: u64,
     pub conversation_id: Option<String>,
-    pub live_job: Option<u32>,
+    pub live_job: Option<JobIdentity>,
     pub tab_started: bool,
     pub trusted_foreground_agent: bool,
     pub status: Option<AgentStatus>,
+    /// True when any OSC 7501 record (including sub-tasks) is Working/Blocked,
+    /// so a stale Done can never mask active work or a prompt.
+    pub any_working_or_blocked: bool,
     /// True when `Idle` came from dismissing/acknowledging a `Done`/`Error` notice.
     pub status_from_ack: bool,
     pub bracketed_paste: bool,
@@ -162,7 +204,7 @@ pub struct PreEnterObservation {
     pub profile: String,
     pub tab_id: String,
     pub conversation_id: Option<String>,
-    pub live_job: Option<u32>,
+    pub live_job: Option<JobIdentity>,
     pub pasted_text_matches_verbatim: bool,
     pub new_prompt_or_menu_or_shell: bool,
 }
@@ -170,7 +212,7 @@ pub struct PreEnterObservation {
 /// Decision returned by the unified safety gate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GateDecision {
-    Allow { live_job: u32 },
+    Allow { live_job: JobIdentity },
     Wait { reason: String },
     Stop { reason: String },
 }
@@ -204,6 +246,8 @@ pub enum LoopError {
     Paused,
     PendingReview,
     BindingChanged,
+    InvalidTicket,
+    DuplicateAttempt,
     StoreFailed(String),
 }
 
@@ -317,28 +361,32 @@ impl LoopEngine {
         Err(LoopError::Unimplemented("LoopEngine::run_now"))
     }
 
-    pub fn commit_two_phase_delivery(
+    /// Run full safety gate, persist a unique `InFlight` attempt via `store`,
+    /// and only then mint a single-use [`DeliveryTicket`].
+    pub fn begin_delivery(
         &mut self,
         _loop_id: &str,
         _source: AttemptSource,
-        _expected_job: u32,
-        _pre_enter: &PreEnterObservation,
-        _buffered_human_keys: Vec<u8>,
-        _now_ms: u64,
-    ) -> Result<DeliveryOutcome, LoopError> {
-        Err(LoopError::Unimplemented(
-            "LoopEngine::commit_two_phase_delivery",
-        ))
-    }
-
-    pub fn begin_in_flight(
-        &mut self,
-        _loop_id: &str,
-        _source: AttemptSource,
+        _obs: &TabObservation,
         _now_ms: u64,
         _store: &dyn LoopStore,
-    ) -> Result<DeliveryAttempt, LoopError> {
-        Err(LoopError::Unimplemented("LoopEngine::begin_in_flight"))
+    ) -> Result<DeliveryTicket, LoopError> {
+        Err(LoopError::Unimplemented("LoopEngine::begin_delivery"))
+    }
+
+    /// Complete a delivery using the exact single-use [`DeliveryTicket`] minted
+    /// by [`Self::begin_delivery`]. Callers cannot supply target or expected
+    /// job fields.
+    pub fn finish_delivery(
+        &mut self,
+        _ticket: DeliveryTicket,
+        _pre_enter: &PreEnterObservation,
+        _paste_ok: bool,
+        _buffered_human_keys: Vec<u8>,
+        _now_ms: u64,
+        _store: &dyn LoopStore,
+    ) -> Result<DeliveryOutcome, LoopError> {
+        Err(LoopError::Unimplemented("LoopEngine::finish_delivery"))
     }
 
     pub fn resolve_unknown(
