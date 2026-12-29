@@ -1005,14 +1005,13 @@ fn send_keys(
 }
 
 fn shortcut_line(text: &str) -> V {
-    group(
-        "",
-        Style::row()
-            .height(Length::Px(18.))
-            .align(Align::Center)
-            .shrink(0.),
-        [View::new(one_line(text, 11., ON_SURFACE_VARIANT, 400))],
-    )
+    let style = type_style(11., ON_SURFACE_VARIANT, UI_FONT_FAMILY).font_weight(400);
+    let node = Node::new(Role::Text, text)
+        .text_spans(vec![TextSpan::new(text)])
+        .text_wrap(TextWrap::words())
+        .styled(style)
+        .shrink_to_fit_width();
+    stack(0., [once(node)])
 }
 
 fn guarded_word(
@@ -1625,6 +1624,10 @@ fn forwarded_strip(app: &Rusterm, fwd: &Waiting, of: &Of) -> V {
                             h.inspector_overlay_open = true;
                         }
                         h.inspector_page = crate::process_page::InspectorPage::Questions;
+                        let unlocked = super::window::unlock_notice(h, dest_id);
+                        if h.asks.of(dest_id).is_some() && !unlocked {
+                            super::window::arm_enter_guard(h, dest_id);
+                        }
                         node = super::window::first_node(h);
                     }
                 }
@@ -1773,6 +1776,9 @@ fn left(
             app.asks.went_back.remove(&id);
             app.asks.notice_origin.remove(&id);
             app.asks.notice_locked.remove(&id);
+            if !app.inspector_fits() {
+                app.inspector_overlay_open = false;
+            }
         });
         of_now.sessions.focus(Some(id));
     });

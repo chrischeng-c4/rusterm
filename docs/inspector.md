@@ -422,11 +422,11 @@ The reason for this structure is a bug in the re-attach path, which did not appl
 | Enter on "Start Claude" | Starts Claude (section 4) |
 | Close button | Closes the panel. Design id `inspector-close-btn`, label "Close Inspector" |
 
-Existing shortcuts are not changed. `Esc` is not used by the Inspector, because `Esc` belongs to the running program.
+Existing shortcuts are not changed. In wide docked mode when focus is in the terminal (outside `Questions` and narrow overlay mode), `Esc` is not used by the Inspector, because `Esc` belongs to the running program. For `Questions`, the narrow overlay, active confirmations, text editing, and IME composition, see section 6.2 below (priority: IME → confirmation → text edit → close overlay or return focus to the terminal).
 
 ### 6.2 Focus
 
-- Opening or closing the Inspector resizes the terminal and its PTY. Keyboard focus returns to the terminal (#63, criterion 4). Today the terminal already restores focus to `terminal-screen` (README).
+- In **wide docked** mode, opening or closing the Inspector resizes the terminal and its PTY. In **narrow overlay** mode (`< 60` columns, `#501`), opening or closing the temporary right-side overlay leaves the terminal width and PTY unchanged, and `Esc` inside the overlay follows IME → confirmation → text edit → close overlay. Keyboard focus returns to the terminal (#63, criterion 4). Today the terminal already restores focus to `terminal-screen` (README).
 - Focus is not moved into the Inspector when it opens, so typing still goes to the terminal. The session name field does not look focused unless it has keyboard focus. The artboards show it unfocused.
 
 ### 6.3 Ids

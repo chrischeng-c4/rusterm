@@ -254,12 +254,20 @@ fn open_page((_, set_state): Shared, ui: &Ui, page: InspectorPage) -> Action {
     let ui = ui.clone();
     action(move || {
         let mut shown = None;
+        let mut locked_notice = false;
         set_state.update(|rusterm| {
             rusterm.inspector_page = page;
             shown = rusterm.shown_live();
+            if page == InspectorPage::Questions {
+                locked_notice = shown.is_some_and(|id| rusterm.asks.notice_locked.contains(&id));
+            }
         });
         if let Some(sessions) = &ui {
-            sessions.focus(shown);
+            if locked_notice {
+                sessions.focus_node("ask-notice");
+            } else {
+                sessions.focus(shown);
+            }
         }
     })
 }
