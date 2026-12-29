@@ -24,8 +24,9 @@ The lower-level persistence primitives are isolated in `src/local_store/` so oth
 
 - **Private filesystem guards**: Enforces `0700` directories and `0600` regular files (including SQLite side files `-journal`, `-wal`, `-shm`), refuses symlinks and foreign owners, distinguishes `NotFound` from other metadata errors, propagates directory sync errors, and sets macOS backup exclusion.
 - **Pre-open compatibility marker**: Validated under lock before opening SQLite (`channel`, `engine`, `db_id`, `schema_version`, `min_writer_version`, `stage`). Refuses initialization over existing markers, databases, or side files, and refuses missing databases when `stage == ready`.
-- **Fair locking and per-request cancellation**: Fast-path non-blocking `flock` escalating under contention to a kernel-queued waiter monitored with a shared deadline and per-request `CancelFlag`. Cancellation and deadline must be checked **both while waiting and immediately upon acquiring the lock**; if cancelled or expired when the lock is obtained, the lock must be released immediately without executing the operation. No long-lived background waiters may be left behind after cancellation, timeout, or return.
+- **Fair locking and per-request cancellation**: Fast-path non-blocking `flock` escalating under contention to a kernel-queued waiter monitored with a shared deadline and per-request `CancelFlag`. Lock acceptance requires checking cancellation and deadline **both while waiting and immediately upon acquiring the lock**; if cancelled or expired when the lock is obtained, the lock must be released immediately without executing the operation. No long-lived background waiters may be left behind after cancellation, timeout, or return (waiter cleanup/reclamation is part of acceptance).
 - **Transaction recovery**: Bounded deadline- and cancel-aware retries for pre-commit `Busy` across open, table verification, metadata verification, `BEGIN`, operation, and `COMMIT`. Earlier transient `Busy` errors never mask the final outcome. After an uncertain commit, the store reopens and reconciles keyed requests under the same lock; any failure during reopen/reconciliation preserves `OutcomeUnknown`.
+- **Post-commit error semantics**: Errors occurring after a confirmed commit (such as post-commit permission checks, bell updates, or output failures) must preserve **"committed + reason"** so callers know the mutation is durable and why the follow-up step failed. Only when the commit state cannot be verified or reconciled may the result be reported as `unknown` (`OutcomeUnknown`).
 - **Atomic change signal (`bell`)**: Monotonic opaque counter written atomically (never truncated in place) after committed mutations; contains no letter content. Bell write failures are reported without reversing durable commits.
 
 ## 3. Identity, Addressing, and Schema
@@ -70,6 +71,8 @@ The lower-level persistence primitives are isolated in `src/local_store/` so oth
 | `mail reply <message-id> [--wants-answer] [--key <k>] [--json]` | `rusterm_mail_reply` | CLI: stdin only; MCP: JSON `body` | Never |
 | `mail withdraw <message-id> [--json]` | `rusterm_mail_withdraw` | None | Never |
 
+> **Note**: The `list` (`1..1000`) and `read` (`1..100`) limits above are currently **proposed** defaults pending final confirmation.
+
 - **Idempotency**:
   - `send` / `reply` with `--key` verify full caller identity, `profile_id`, target/`reply_to_id`, `wants_answer`, and payload fingerprint (when present). Matching retries return the original `message_id` without duplicating mail or extending retention; mismatches return `Conflict`/`Forbidden`.
   - `read` with `--key` requires an open caller in an active profile, verifies participant ownership, preserves exact batch order, reports explicit `body_status` (`available`, `purged`, or `metadata_removed`), propagates read/corrupt errors rather than skipping entries, and rejects scope/limit mismatches.
@@ -93,9 +96,9 @@ Approved retention rules enforced inside every transaction before returning data
 - **Redacted `Debug`**: `MailCommand`, `MailOutput`, `LetterView`, `ReadBatchResult`, `MailboxResponse`, and `MailMcpCallResult` redact body text (`<redacted N bytes>`) in `Debug` output.
 - **Escaping**: `--json` and MCP outputs JSON-escape control characters. Human-readable `read` and `show` escape control characters while preserving `\n` and `\t` in message bodies.
 - **Strict CLI/MCP parsing**: CLI `send`/`reply` accept UTF-8 body exclusively from non-TTY stdin (rejecting body flags, extra positional arguments, empty input, invalid UTF-8, and oversized input without echoing body bytes). Space-separated flags reject missing values when followed by another flag. MCP tool schemas set `additionalProperties: false` and reject self-claimed caller fields (`_caller`, `caller`, `from`, `from_tab_id`, `profile_id`, `channel`).
-- **Output failure handling**: When `stdout` serialization, write, or flush fails, mutating operations such as `send` or `read` may already have committed and must **not** unconditionally report `not_done`:
-  - If the commit is **known to have succeeded**, preserve outcome **`done`** and return a **non-zero exit code** reporting the output failure (without echoing body text).
-  - If the commit state is **unknown**, return outcome **`unknown`** (exit code `3`) and reconcile with the original idempotency key — never blindly re-send.
+- **Output failure handling**: When `stdout` serialization, write, or flush fails (or when a post-commit permission check fails), mutating operations such as `send` or `read` may already have committed and must **not** unconditionally report `not_done`:
+  - If the commit is **known to have succeeded**, preserve **"committed + reason"** (outcome **`done`** with the underlying failure reason, without echoing body text) and return a **non-zero exit code**.
+  - If the commit state cannot be reconciled and is **unknown**, return outcome **`unknown`** (`OutcomeUnknown`, exit code `3`) and reconcile with the original idempotency key — never blindly re-send.
 - **Exit codes** (aligned with Rusterm command outcomes):
   - `0` — `done` (command and output succeeded)
   - `1` — `not_done` (or non-zero output failure when paired with a known-committed `done` outcome)
