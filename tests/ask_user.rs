@@ -1428,6 +1428,10 @@ fn long_texts_wrap_and_every_control_stays_in_the_window() {
         let bounds = measured(&mut window, size);
         let panel = bounds(&window, "ask-panel");
         assert!(panel.height <= size.1 * 0.55, "{size:?}: {panel:?}");
+        assert!(
+            !window.has("ask-send"),
+            "{size:?}: multi-question single choice has no Next button before own text"
+        );
         for id in ["ask-fold", "ask-close", "ask-own"] {
             let at = bounds(&window, id);
             assert!(
@@ -1445,7 +1449,7 @@ fn long_texts_wrap_and_every_control_stays_in_the_window() {
                 at.x >= panel.x && at.x + at.width <= panel.x + panel.width,
                 "{size:?}: choice {n} {at:?} in {panel:?}"
             );
-            assert!(at.height > 48., "the explanation wraps: {at:?}");
+            assert!(at.height > 60., "the explanation wraps: {at:?}");
         }
         let asks = bounds(&window, "ask-question");
         assert!(asks.height > 30., "the question wraps: {asks:?}");
@@ -1471,6 +1475,35 @@ fn long_texts_wrap_and_every_control_stays_in_the_window() {
     assert!(row.height > 55., "{row:?}");
     window.press("ask-close");
     window.answer_of(asked);
+
+    // Long-text multi-choice question where Next (ask-send) is shown: verify
+    // the full 4-direction bounds check for every control including ask-send.
+    let mut multi = one(1);
+    multi["multiple"] = json!(true);
+    let asked_multi = caller.ask(&[], &call(&[multi, one(2)]));
+    window.shows("ask-send");
+    for size in [(900., 600.), (1200., 800.)] {
+        let bounds = measured(&mut window, size);
+        let panel = bounds(&window, "ask-panel");
+        assert!(panel.height <= size.1 * 0.55, "{size:?}: {panel:?}");
+        for id in ["ask-fold", "ask-close", "ask-own", "ask-send"] {
+            let at = bounds(&window, id);
+            assert!(
+                at.x >= panel.x
+                    && at.x + at.width <= panel.x + panel.width
+                    && at.y >= panel.y
+                    && at.y + at.height <= panel.y + panel.height
+                    && at.y + at.height <= size.1,
+                "{size:?} {id}: {at:?} in {panel:?}"
+            );
+        }
+        for n in 0..4 {
+            let at = bounds(&window, &format!("ask-option-{n}"));
+            assert!(at.height > 60., "{size:?}: choice {n} wraps: {at:?}");
+        }
+    }
+    window.press("ask-close");
+    window.answer_of(asked_multi);
 }
 
 /// The id of what scrolls in the panel.
@@ -2652,35 +2685,85 @@ fn same_spot_rapid_double_click_is_blocked_while_different_spot_works_immediatel
 
 #[test]
 fn options_stack_vertically_on_wide_windows_with_compact_rows_and_shortcut_hints() {
+    let font_size = |window: &Window, id: &str| {
+        let dom = window.harness.runtime().dom();
+        let node = dom.by_id(id).unwrap_or_else(|| panic!("no {id}"));
+        dom.get(node).expect("node").style().font_size
+    };
+
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &three_questions());
     window.shows("ask-panel");
 
-    let bounds = measured(&mut window, (1200., 800.));
-    let o0 = bounds(&window, "ask-option-0");
-    let o1 = bounds(&window, "ask-option-1");
-    let o2 = bounds(&window, "ask-option-2");
-    assert!(
-        o1.y >= o0.y + o0.height - 1. && o2.y >= o1.y + o1.height - 1.,
-        "Options must stack vertically on wide windows: {o0:?}, {o1:?}, {o2:?}"
-    );
-    assert!(
-        o0.height >= 42. && o1.height >= 42. && o2.height >= 42.,
-        "Each option row must be at least 42px tall: {o0:?}, {o1:?}, {o2:?}"
-    );
-    let t0 = bounds(&window, "ask-tab-0");
-    let t1 = bounds(&window, "ask-tab-1");
-    assert!(
-        (t0.y - t1.y).abs() < 2.,
-        "Question tabs must stay horizontal: {t0:?}, {t1:?}"
-    );
+    for size in [(1200., 800.), (900., 600.)] {
+        let bounds = measured(&mut window, size);
+        let o0 = bounds(&window, "ask-option-0");
+        let o1 = bounds(&window, "ask-option-1");
+        let o2 = bounds(&window, "ask-option-2");
+        assert!(
+            o1.y >= o0.y + o0.height - 1. && o2.y >= o1.y + o1.height - 1.,
+            "{size:?}: Options must stack vertically: {o0:?}, {o1:?}, {o2:?}"
+        );
+        assert!(
+            o0.height >= 42. && o1.height >= 42. && o2.height >= 42.,
+            "{size:?}: Each option row must be at least 42px tall: {o0:?}, {o1:?}, {o2:?}"
+        );
+        if size.0 >= 1200. {
+            assert!(
+                o0.height < 56. && o1.height < 56. && o2.height < 56.,
+                "Short options must stay compact on wide windows: {o0:?}, {o1:?}, {o2:?}"
+            );
+        }
+        assert_eq!(font_size(&window, "ask-question"), 15., "{size:?}");
+        assert_eq!(font_size(&window, "ask-option-0-label"), 13., "{size:?}");
+        assert_eq!(font_size(&window, "ask-option-0-desc"), 12., "{size:?}");
+        let t0 = bounds(&window, "ask-tab-0");
+        let t1 = bounds(&window, "ask-tab-1");
+        assert!(
+            (t0.y - t1.y).abs() < 2.,
+            "{size:?}: Question tabs must stay horizontal: {t0:?}, {t1:?}"
+        );
+    }
     let texts = window.texts();
     assert!(
         texts.contains("Options") && texts.contains("Switch"),
         "{texts}"
     );
-
     window.press("ask-close");
     window.answer_of(asked);
+
+    // Verify long descriptions genuinely wrap on both narrow and wide widths.
+    let long_desc = "It keeps the accounts that exist and needs a second screen for people who \
+                     sign in for the first time, which takes a few days more to build and test.";
+    let long_q = call(&[json!({
+        "name": "Way",
+        "question": "Which approach should we take?",
+        "options": [
+            {"label": "Way number 1 with a longer label", "description": long_desc},
+            {"label": "Way number 2 with a longer label", "description": long_desc},
+        ]
+    })]);
+    let asked_long = caller.ask(&[], &long_q);
+    window.shows("ask-panel");
+    for size in [(900., 600.), (1200., 800.)] {
+        let bounds = measured(&mut window, size);
+        let o0 = bounds(&window, "ask-option-0");
+        let o1 = bounds(&window, "ask-option-1");
+        let desc = bounds(&window, "ask-option-0-desc");
+        assert!(
+            o1.y >= o0.y + o0.height - 1.,
+            "{size:?}: Long options must stack vertically: {o0:?}, {o1:?}"
+        );
+        assert!(
+            o0.height > 60.,
+            "{size:?}: Long option must be taller than 60px: {o0:?}"
+        );
+        assert!(
+            desc.height > 24.,
+            "{size:?}: Long description must wrap to multiple lines: {desc:?}"
+        );
+    }
+    window.press("ask-close");
+    window.answer_of(asked_long);
 }
