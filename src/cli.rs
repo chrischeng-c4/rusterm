@@ -3673,3 +3673,49 @@ mod not_started_tests {
         assert!(text.contains("a question waits"), "{text}");
     }
 }
+
+#[cfg(test)]
+mod ask_forwarding_tests {
+    use super::*;
+
+    fn s(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_ask_accepts_to_and_timeout_in_either_order() {
+        assert_eq!(
+            parse_ask(&s(&[])),
+            Ok(Command::Ask {
+                timeout: None,
+                to: None,
+            })
+        );
+        assert_eq!(
+            parse_ask(&s(&["--to", "console"])),
+            Ok(Command::Ask {
+                timeout: None,
+                to: Some("console".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_ask(&s(&["--to=core:console", "--timeout", "15"])),
+            Ok(Command::Ask {
+                timeout: Some(std::time::Duration::from_secs(15)),
+                to: Some("core:console".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_ask(&s(&["--timeout", "30", "--to", "ops"])),
+            Ok(Command::Ask {
+                timeout: Some(std::time::Duration::from_secs(30)),
+                to: Some("ops".to_owned()),
+            })
+        );
+        assert!(parse_ask(&s(&["--to", ""])).is_err());
+        assert!(parse_ask(&s(&["--to"])).is_err());
+        assert!(parse_ask(&s(&["--to", "a", "--to", "b"])).is_err());
+        assert!(parse_ask(&s(&["--timeout", "0", "--to", "console"])).is_err());
+        assert!(parse_ask(&s(&["--unknown", "x"])).is_err());
+    }
+}

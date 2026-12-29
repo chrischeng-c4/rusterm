@@ -1044,4 +1044,103 @@ mod tests {
         assert!(asks.shown_mut(7, "a", Some(q2_edit)).is_none());
         assert!(asks.shown_mut(7, "old", Some(q2)).is_none());
     }
+
+    fn make_waiting(token: &str, origin: SessionId, answering: SessionId) -> Waiting {
+        let (reply, _rx) = std::sync::mpsc::sync_channel(1);
+        Waiting {
+            token: token.to_owned(),
+            generation: 1,
+            fresh: None,
+            origin,
+            answering,
+            questions: vec![Question {
+                name: "Q".to_owned(),
+                text: "Pick?".to_owned(),
+                multiple: false,
+                options: vec![
+                    super::super::Choice {
+                        label: "A".to_owned(),
+                        description: None,
+                        recommended: false,
+                    },
+                    super::super::Choice {
+                        label: "B".to_owned(),
+                        description: None,
+                        recommended: false,
+                    },
+                ],
+            }]
+            .into(),
+            draft: Draft {
+                at: 0,
+                picks: vec![BTreeSet::from([1])],
+                own: vec!["draft-note".to_owned()],
+                focus: vec![1],
+                ..Draft::default()
+            },
+            since: Instant::now(),
+            program: Program::Agy,
+            pending_pointer: RefCell::new(None),
+            presses: RefCell::new(StepPresses::default()),
+            reply,
+            request: Value::Null,
+        }
+    }
+
+    #[test]
+    fn centralized_console_queue_accepts_more_than_four_across_origins() {
+        let mut asks = Asks::default();
+        for n in 0..3 {
+            asks.waiting.push(make_waiting(&format!("a-{n}"), 10, 1));
+            asks.waiting.push(make_waiting(&format!("b-{n}"), 20, 1));
+        }
+        assert_eq!(asks.queue_len(1), 6);
+        assert_eq!(asks.origin_count(10), 3);
+        assert_eq!(asks.origin_count(20), 3);
+        assert_eq!(asks.queue_position(1, "a-0"), Some((1, 6)));
+        assert_eq!(asks.queue_position(1, "b-0"), Some((2, 6)));
+        assert_eq!(asks.next_after(1).map(|w| w.origin), Some(20));
+    }
+
+    #[test]
+    fn switch_and_unset_move_only_forwarded_requests_and_preserve_drafts() {
+        let mut asks = Asks::default();
+        // Console 1 has its own local question and two forwarded worker questions.
+        asks.waiting.push(make_waiting("local-1", 1, 1));
+        asks.waiting.push(make_waiting("fwd-a", 10, 1));
+        asks.waiting.push(make_waiting("fwd-b", 20, 1));
+
+        // Switching console from 1 -> 2 moves only fwd-a & fwd-b to 2, preserving drafts and generation bump.
+        let moved = asks.move_forwarded(1, 2);
+        assert_eq!(moved, vec![10, 20]);
+        assert_eq!(asks.queue_len(1), 1);
+        assert_eq!(asks.of(1).unwrap().token, "local-1");
+        assert_eq!(asks.queue_len(2), 2);
+        assert_eq!(asks.of(2).unwrap().token, "fwd-a");
+        assert_eq!(asks.of(2).unwrap().draft.own[0], "draft-note");
+        assert!(asks.of(2).unwrap().generation > 1);
+        assert!(asks.shown_mut(2, "fwd-a", None).is_none(), "fresh guard armed");
+
+        // Unsetting console 2 returns fwd-a & fwd-b back to their respective origins.
+        let returned = asks.return_forwarded(2, "Console unset");
+        assert_eq!(returned, vec![10, 20]);
+        assert_eq!(asks.queue_len(2), 0);
+        assert_eq!(asks.of(10).unwrap().token, "fwd-a");
+        assert_eq!(asks.of(10).unwrap().draft.own[0], "draft-note");
+        assert_eq!(asks.of(20).unwrap().token, "fwd-b");
+        assert_eq!(asks.returned.get(&10).map(String::as_str), Some("Console unset"));
+        assert_eq!(asks.returned.get(&20).map(String::as_str), Some("Console unset"));
+    }
+
+    #[test]
+    fn stale_generation_is_rejected_after_transfer() {
+        let mut asks = Asks::default();
+        asks.waiting.push(make_waiting("fwd-a", 10, 1));
+        let old_gen = asks.of(1).unwrap().generation;
+        asks.move_forwarded(1, 2);
+        asks.waiting[0].fresh = None;
+        assert!(asks.shown_mut_gen(2, "fwd-a", old_gen, None).is_none());
+        let new_gen = asks.of(2).unwrap().generation;
+        assert!(asks.shown_mut_gen(2, "fwd-a", new_gen, None).is_some());
+    }
 }

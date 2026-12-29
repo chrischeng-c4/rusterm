@@ -332,4 +332,38 @@ mod tests {
         let example: Value = serde_json::from_str(example).expect("JSON");
         super::parse(&example).expect("a question");
     }
+
+    #[test]
+    fn tool_definition_exposes_optional_to_field() {
+        let def = super::tool_definition();
+        let props = def["inputSchema"]["properties"].as_object().expect("props");
+        assert_eq!(props["to"]["type"], "string");
+        let req = def["inputSchema"]["required"].as_array().expect("required");
+        assert!(!req.iter().any(|v| v == "to"), "to must be optional");
+    }
+
+    #[test]
+    fn parse_allows_optional_to_and_rejects_bad_to() {
+        let mut ok = serde_json::json!({
+            "questions": [{
+                "name": "Q",
+                "question": "Pick one?",
+                "options": [{"label": "A"}, {"label": "B"}]
+            }],
+            "to": "console"
+        });
+        assert_eq!(super::parse_to(&ok).unwrap().as_deref(), Some("console"));
+        super::parse(&ok).expect("valid request with optional to");
+
+        ok["to"] = serde_json::json!("   ");
+        assert!(super::parse_to(&ok).is_err());
+        assert!(super::parse(&ok).is_err());
+
+        ok["to"] = serde_json::json!("bad\nline");
+        assert!(super::parse_to(&ok).is_err());
+
+        ok["extra"] = serde_json::json!(true);
+        ok["to"] = serde_json::json!("console");
+        assert!(super::parse(&ok).is_err());
+    }
 }

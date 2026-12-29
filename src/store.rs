@@ -1018,4 +1018,30 @@ mod tests {
         assert_eq!(load(&file), Loaded::Saved(saved(4)));
         fs::remove_dir_all(folder).unwrap();
     }
+
+    #[test]
+    fn workspace_console_tab_id_round_trips_and_defaults_to_none() {
+        let folder = scratch("console-tab-id");
+        let file = folder.join("workspaces.json");
+
+        // Omitted when unset so older versions ignore cleanly.
+        let unset = saved(0);
+        write(&file, &unset).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("console_tab_id"), "{text}");
+        assert_eq!(load(&file), Loaded::Saved(unset));
+
+        // Round-trips when set.
+        let mut with_console = saved(0);
+        with_console.workspaces[0].console_tab_id = Some("tab-uuid-console".to_owned());
+        write(&file, &with_console).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("\"console_tab_id\": \"tab-uuid-console\""),
+            "{text}"
+        );
+        assert_eq!(load(&file), Loaded::Saved(with_console));
+
+        fs::remove_dir_all(folder).unwrap();
+    }
 }
