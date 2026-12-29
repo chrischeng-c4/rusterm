@@ -132,8 +132,11 @@ pub struct RpcCall {
 /// Parsed CLI command.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
-    /// `ask [--timeout SECONDS]`.
-    Ask(Option<std::time::Duration>),
+    /// `ask [--timeout SECONDS] [--to <tab>]`.
+    Ask {
+        timeout: Option<std::time::Duration>,
+        to: Option<String>,
+    },
     /// The hook of an agent's own question tool (#469), with what follows it.
     AskHook(Vec<String>),
     Help(HelpTopic),
@@ -280,9 +283,14 @@ fn execute_parsed<W: Write, E: Write>(
         Ok(Command::AskHook(args)) => {
             crate::ask::hook::run(socket, &args, &mut io::stdin().lock(), stdout)
         }
-        Ok(Command::Ask(take)) => {
-            crate::ask::run_cli(socket, take, &mut std::io::stdin().lock(), stdout, stderr)
-        }
+        Ok(Command::Ask { timeout, to }) => crate::ask::run_cli(
+            socket,
+            timeout,
+            to,
+            &mut std::io::stdin().lock(),
+            stdout,
+            stderr,
+        ),
         Ok(Command::NewWork { request, json }) => new_work(&request, json, socket, stdout, stderr),
         Ok(Command::OpenAgentTab { request, json }) => {
             open_agent_tab(&request, json, socket, stdout, stderr)
@@ -746,17 +754,68 @@ fn parse_help(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_ask(args: &[String]) -> Result<Command, String> {
-    match args {
-        [] => Ok(Command::Ask(None)),
-        [help] if matches!(help.as_str(), "--help" | "-h") => Ok(Command::Help(HelpTopic::Ask)),
-        [flag, seconds] if flag == "--timeout" => match seconds.parse() {
-            Ok(seconds @ 1..=86_400) => {
-                Ok(Command::Ask(Some(std::time::Duration::from_secs(seconds))))
+    let usage = || help_text(HelpTopic::Ask).trim_end().to_owned();
+    let mut timeout = None;
+    let mut to = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "--help" | "-h") && args.len() == 1 {
+            return Ok(Command::Help(HelpTopic::Ask));
+        }
+        if arg == "--timeout" {
+            let Some(raw) = args.get(i + 1) else {
+                return Err("--timeout takes 1 to 86400 seconds".to_owned());
+            };
+            if timeout.is_some() {
+                return Err(usage());
             }
-            _ => Err("--timeout takes 1 to 86400 seconds".to_owned()),
-        },
-        _ => Err(help_text(HelpTopic::Ask).trim_end().to_owned()),
+            match raw.parse::<u64>() {
+                Ok(seconds @ 1..=86_400) => {
+                    timeout = Some(std::time::Duration::from_secs(seconds));
+                }
+                _ => return Err("--timeout takes 1 to 86400 seconds".to_owned()),
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(raw) = arg.strip_prefix("--timeout=") {
+            if timeout.is_some() {
+                return Err(usage());
+            }
+            match raw.parse::<u64>() {
+                Ok(seconds @ 1..=86_400) => {
+                    timeout = Some(std::time::Duration::from_secs(seconds));
+                }
+                _ => return Err("--timeout takes 1 to 86400 seconds".to_owned()),
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--to" {
+            let Some(raw) = args.get(i + 1) else {
+                return Err("--to takes a non-empty tab target".to_owned());
+            };
+            let trimmed = raw.trim();
+            if to.is_some() || trimmed.is_empty() {
+                return Err(usage());
+            }
+            to = Some(trimmed.to_owned());
+            i += 2;
+            continue;
+        }
+        if let Some(raw) = arg.strip_prefix("--to=") {
+            let trimmed = raw.trim();
+            if to.is_some() || trimmed.is_empty() {
+                return Err(usage());
+            }
+            to = Some(trimmed.to_owned());
+            i += 1;
+            continue;
+        }
+        return Err(usage());
     }
+    Ok(Command::Ask { timeout, to })
 }
 
 fn parse_mcp(args: &[String]) -> Result<Command, String> {
@@ -3231,7 +3290,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::Ask => concat!(
             "Usage: ",
             crate::names::cli!(),
-            " ask [--timeout SECONDS] < question.json\n\n",
+            " ask [--timeout SECONDS] [--to <tab>] < question.json\n\n",
             "Shows 1 to 4 questions of choices below the terminal of this tab, waits for the\n",
             "answer and writes it as JSON. It is never a permission.\n\n",
             "{\"questions\": [{\"name\": \"Login\", \"question\": \"Which sign-in?\",\n",

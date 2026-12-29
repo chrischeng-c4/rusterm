@@ -517,13 +517,114 @@ fn apply_saved_tab_settings(session: &mut Session, saved: &SavedTab) {
 }
 
 /// The settings of a workspace that the file keeps: its folder for new tabs,
-/// its pin, its tab sort and its Auto-Ask override.
+/// its pin, its tab sort, its Auto-Ask override and its designated console tab.
 fn apply_saved_workspace_settings(workspace: &mut Workspace, saved: &SavedWorkspace) {
     workspace.folder.clone_from(&saved.folder);
     workspace.pinned = saved.pinned;
     workspace.tab_sort = saved.tab_sort;
     workspace.worktree_layout = saved.worktree_layout;
     workspace.features = saved.features;
+    workspace.console_tab_id.clone_from(&saved.console_tab_id);
+}
+
+/// Result of resolving a workspace's console tab (#499).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConsoleResolution {
+    /// A unique live, non-TTY tab in the same workspace and profile.
+    Live(SessionId),
+    /// Two or more live tabs match `<workspace>:console` while unset.
+    Ambiguous,
+    /// Designated tab is closed, `not_started`, or a temporary TTY tab.
+    Unavailable,
+    /// No console is configured and no live `<workspace>:console` exists.
+    None,
+}
+
+impl ConsoleResolution {
+    pub(crate) fn live(self) -> Option<SessionId> {
+        match self {
+            Self::Live(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+impl Rusterm {
+    /// Resolves the console tab for `(profile_idx, ws_idx)` without guessing,
+    /// crossing workspaces/profiles, or starting any tab/program.
+    pub(crate) fn resolve_workspace_console(
+        &self,
+        profile_idx: usize,
+        ws_idx: usize,
+    ) -> ConsoleResolution {
+        let Some(ws) = self
+            .profiles
+            .get(profile_idx)
+            .and_then(|p| p.workspaces.get(ws_idx))
+        else {
+            return ConsoleResolution::None;
+        };
+        let is_eligible = |tab: &Session| {
+            tab.live
+                .filter(|_| tab.exit.is_none() && tab.tty_parent.is_none())
+        };
+        if let Some(target_id) = ws.console_tab_id.as_deref() {
+            return match ws.sessions.iter().find(|tab| tab.tab_id == target_id) {
+                Some(tab) => match is_eligible(tab) {
+                    Some(id) => ConsoleResolution::Live(id),
+                    None => ConsoleResolution::Unavailable,
+                },
+                None => ConsoleResolution::Unavailable,
+            };
+        }
+        let default_full = format!("{}:console", ws.name);
+        let matches: Vec<SessionId> = ws
+            .sessions
+            .iter()
+            .filter(|tab| {
+                tab.display_name() == "console"
+                    || tab.name() == "console"
+                    || tab.session_name.as_deref() == Some("console")
+                    || tab.session_name.as_deref() == Some(default_full.as_str())
+            })
+            .filter_map(is_eligible)
+            .collect();
+        match matches.as_slice() {
+            [id] => ConsoleResolution::Live(*id),
+            [] => ConsoleResolution::None,
+            _ => ConsoleResolution::Ambiguous,
+        }
+    }
+
+    /// Resolves the workspace console for the workspace owning live `session_id`.
+    pub(crate) fn workspace_console_for_session(&self, session_id: SessionId) -> ConsoleResolution {
+        let Some(profile_idx) = self.owner(session_id) else {
+            return ConsoleResolution::None;
+        };
+        let Some(ws_idx) = self.profiles[profile_idx].workspaces.iter().position(|ws| {
+            ws.sessions
+                .iter()
+                .any(|tab| tab.live == Some(session_id) && tab.exit.is_none())
+        }) else {
+            return ConsoleResolution::None;
+        };
+        self.resolve_workspace_console(profile_idx, ws_idx)
+    }
+
+    /// Returns `(console_session_id, console_display_name)` for the active
+    /// profile's workspace `ws_idx`, if a unique live console exists.
+    pub(crate) fn live_console_tab(&self, ws_idx: usize) -> Option<(SessionId, String)> {
+        let id = self
+            .resolve_workspace_console(self.profile_index, ws_idx)
+            .live()?;
+        let tab = self
+            .workspaces
+            .get(ws_idx)?
+            .sessions
+            .iter()
+            .find(|t| t.live == Some(id))?;
+        Some((id, tab.display_name().to_owned()))
+    }
 }
 
 /// The settings of the app that the file keeps: the global Auto-Ask setting,
@@ -1055,6 +1156,8 @@ pub struct Workspace {
     pub tab_sort: SortOrder,
     /// Per-workspace feature flag overrides (all default to `Inherit`).
     pub features: FeatureOverrides,
+    /// Stable `tab_id` of this workspace's designated console tab (#499).
+    pub console_tab_id: Option<String>,
     /// Monotonic sequence number of this workspace's most recent activity.
     pub last_active_seq: u64,
 }
@@ -1071,6 +1174,7 @@ impl Workspace {
             pinned: false,
             tab_sort: SortOrder::Manual,
             features: FeatureOverrides::default(),
+            console_tab_id: None,
             last_active_seq: 0,
         }
     }
@@ -2624,6 +2728,7 @@ impl Rusterm {
                 pinned: workspace.pinned,
                 tab_sort: workspace.tab_sort,
                 features: workspace.features,
+                console_tab_id: workspace.console_tab_id.clone(),
                 tabs,
             }
         };
@@ -8837,6 +8942,7 @@ mod tests {
                     pinned: false,
                     tab_sort: SortOrder::Manual,
                     features: FeatureOverrides::default(),
+                    console_tab_id: None,
                     tabs: vec![
                         SavedTab {
                             auth_source: Default::default(),
@@ -9662,6 +9768,7 @@ mod tests {
                     pinned: false,
                     tab_sort: SortOrder::Manual,
                     features: FeatureOverrides::default(),
+                    console_tab_id: None,
                     tabs: vec![
                         SavedTab {
                             auth_source: Default::default(),
@@ -9757,6 +9864,7 @@ mod tests {
                     pinned: false,
                     tab_sort: SortOrder::Manual,
                     features: FeatureOverrides::default(),
+                    console_tab_id: None,
                     tabs: vec![
                         SavedTab {
                             auth_source: Default::default(),

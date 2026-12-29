@@ -43,6 +43,13 @@ pub(crate) struct Asks {
     pub notices: HashMap<SessionId, Vec<String>>,
     /// The tabs whose notice is of a question that went back to the agent.
     pub went_back: HashSet<SessionId>,
+    /// Answering tabs where a caller cancelled while another question waits
+    /// behind it. Keyboard stays locked on the notice until `⌘J`, `Esc`, or
+    /// dismissing the notice.
+    pub notice_locked: HashSet<SessionId>,
+    /// Brief return notice shown on an origin tab when a console closes,
+    /// switches, or unsets and sends an unanswered question back (#499).
+    pub returned: HashMap<SessionId, String>,
     /// What a tab says of the answer that was just sent.
     pub answered: HashMap<SessionId, (u64, String)>,
     count: u64,
@@ -69,9 +76,14 @@ struct StepPresses {
 pub(crate) struct Waiting {
     /// Names this question. Whatever the panel does carries it.
     pub token: String,
+    /// Monotonic transfer generation; incremented on every ownership change (#499).
+    pub generation: u64,
     /// Set for a moment after it took the place of another one.
     pub fresh: Option<u64>,
-    pub session: SessionId,
+    /// The tab whose caller holds the open reply connection (immutable).
+    pub origin: SessionId,
+    /// The single tab currently allowed to answer or dismiss this request.
+    pub answering: SessionId,
     pub questions: Rc<[Question]>,
     pub draft: Draft,
     pub since: Instant,
@@ -113,6 +125,10 @@ pub(crate) struct Draft {
 }
 
 impl Waiting {
+    pub(crate) fn is_forwarded(&self) -> bool {
+        self.origin != self.answering
+    }
+
     pub(crate) fn step_context(&self) -> StepContext {
         StepContext {
             at: self.draft.at,
@@ -229,14 +245,15 @@ impl Asks {
     /// Keeps the text of a question whose caller left, and of those before
     /// it, as many as a tab can have waiting.
     fn keep(&mut self, one: &Waiting, back: bool) {
+        let target = one.answering;
         // The notice says of all its questions that they went back, or of
         // none.
-        if back && !self.notices.contains_key(&one.session) {
-            self.went_back.insert(one.session);
+        if back && !self.notices.contains_key(&target) {
+            self.went_back.insert(target);
         } else if !back {
-            self.went_back.remove(&one.session);
+            self.went_back.remove(&target);
         }
-        let texts = self.notices.entry(one.session).or_default();
+        let texts = self.notices.entry(target).or_default();
         texts.push(one.copy());
         let over = texts.len().saturating_sub(OF_A_TAB);
         texts.drain(..over);
@@ -244,11 +261,117 @@ impl Asks {
 
     /// The question that the terminal `session` shows now.
     pub(crate) fn of(&self, session: SessionId) -> Option<&Waiting> {
-        self.waiting.iter().find(|one| one.session == session)
+        self.waiting.iter().find(|one| one.answering == session)
     }
 
     fn of_mut(&mut self, session: SessionId) -> Option<&mut Waiting> {
-        self.waiting.iter_mut().find(|one| one.session == session)
+        self.waiting.iter_mut().find(|one| one.answering == session)
+    }
+
+    /// Number of queued questions currently assigned to `answering`.
+    pub(crate) fn queue_len(&self, answering: SessionId) -> usize {
+        self.waiting
+            .iter()
+            .filter(|one| one.answering == answering)
+            .count()
+    }
+
+    /// Number of active questions originated by `origin`.
+    pub(crate) fn origin_count(&self, origin: SessionId) -> usize {
+        self.waiting
+            .iter()
+            .filter(|one| one.origin == origin)
+            .count()
+    }
+
+    /// 1-based position `(pos, total)` of `token` in `answering`'s FIFO queue.
+    pub(crate) fn queue_position(&self, answering: SessionId, token: &str) -> Option<(usize, usize)> {
+        let mut total = 0;
+        let mut pos = None;
+        for one in self.waiting.iter().filter(|one| one.answering == answering) {
+            total += 1;
+            if one.token == token {
+                pos = Some(total);
+            }
+        }
+        pos.map(|p| (p, total))
+    }
+
+    /// The next queued question on `answering` after the currently shown one.
+    pub(crate) fn next_after(&self, answering: SessionId) -> Option<&Waiting> {
+        self.waiting
+            .iter()
+            .filter(|one| one.answering == answering)
+            .nth(1)
+    }
+
+    /// The first active question originated by `origin` currently answered elsewhere.
+    pub(crate) fn forwarded_from(&self, origin: SessionId) -> Option<&Waiting> {
+        self.waiting
+            .iter()
+            .find(|one| one.origin == origin && one.answering != origin)
+    }
+
+    /// Moves all forwarded requests (`origin != from`) currently on `from` to
+    /// the back of `to`'s FIFO queue, bumping generation and arming the fresh
+    /// guard. Local questions (`origin == from`) stay on `from`.
+    pub(crate) fn move_forwarded(&mut self, from: SessionId, to: SessionId) -> Vec<SessionId> {
+        if from == to {
+            return Vec::new();
+        }
+        let mut moved_origins = Vec::new();
+        let mut stayed = Vec::with_capacity(self.waiting.len());
+        let mut moved = Vec::new();
+        let prev = std::mem::take(&mut self.waiting);
+        for mut one in prev {
+            if one.answering == from && one.origin != from {
+                one.answering = to;
+                one.generation = one.generation.saturating_add(1);
+                one.clear_pending_pointer();
+                one.draft.last_transition_click = None;
+                one.draft.enter_guard_until = None;
+                moved_origins.push(one.origin);
+                moved.push(one);
+            } else {
+                stayed.push(one);
+            }
+        }
+        stayed.extend(moved);
+        self.waiting = stayed;
+        if !moved_origins.is_empty() {
+            let line = self.count + 1;
+            if let Some(front) = self.of_mut(to) {
+                front.fresh = Some(line);
+                self.count = line;
+            }
+        }
+        moved_origins
+    }
+
+    /// Returns all forwarded requests (`origin != from`) currently on `from`
+    /// back to their own `origin` tabs, preserving full drafts and custom text.
+    pub(crate) fn return_forwarded(&mut self, from: SessionId, reason: &str) -> Vec<SessionId> {
+        let mut returned_origins = Vec::new();
+        let mut fresh_targets = Vec::new();
+        for one in &mut self.waiting {
+            if one.answering == from && one.origin != from {
+                let origin = one.origin;
+                one.answering = origin;
+                one.generation = one.generation.saturating_add(1);
+                one.clear_pending_pointer();
+                one.draft.last_transition_click = None;
+                one.draft.enter_guard_until = None;
+                returned_origins.push(origin);
+                fresh_targets.push(origin);
+                self.returned.insert(origin, reason.to_owned());
+            }
+        }
+        fresh_targets.sort_unstable();
+        fresh_targets.dedup();
+        for target in fresh_targets {
+            let _ = self.freshen(target);
+        }
+        returned_origins
     }
 
     /// The question `token`, when the terminal still shows it, it takes what
@@ -259,9 +382,33 @@ impl Asks {
         token: &str,
         step: Option<StepContext>,
     ) -> Option<&mut Waiting> {
+        if self.notice_locked.contains(&session) {
+            return None;
+        }
         let one = self.of_mut(session)?;
         Some(one).filter(|one| {
             one.token == token
+                && one.fresh.is_none()
+                && step.is_none_or(|ctx| one.matches_step(ctx))
+        })
+    }
+
+    /// Like `shown_mut`, also verifying transfer `generation`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn shown_mut_gen(
+        &mut self,
+        session: SessionId,
+        token: &str,
+        generation: u64,
+        step: Option<StepContext>,
+    ) -> Option<&mut Waiting> {
+        if self.notice_locked.contains(&session) {
+            return None;
+        }
+        let one = self.of_mut(session)?;
+        Some(one).filter(|one| {
+            one.token == token
+                && one.generation == generation
                 && one.fresh.is_none()
                 && step.is_none_or(|ctx| one.matches_step(ctx))
         })
@@ -275,11 +422,13 @@ impl Asks {
         Some(line)
     }
 
-    /// The terminals that have a panel: of a question, or of the notice that
-    /// one went without an answer.
+    /// The terminals that have a panel: answering, waiting origin, or notice
+    /// that a question went without an answer.
     pub(crate) fn panels(&self) -> Vec<SessionId> {
-        let waiting = self.waiting.iter().map(|one| one.session);
-        let mut all: Vec<_> = waiting
+        let answering = self.waiting.iter().map(|one| one.answering);
+        let origins = self.waiting.iter().map(|one| one.origin);
+        let mut all: Vec<_> = answering
+            .chain(origins)
             .chain(
                 // A question that went back is one of the agent's own screen.
                 self.notices
@@ -306,7 +455,13 @@ pub(crate) fn orphans(app: &Rusterm) -> Vec<SessionId> {
         let mut tabs = tabs.flat_map(|w| &w.sessions);
         tabs.any(|tab| tab.live == Some(id) && tab.exit.is_none())
     };
-    let mut gone: Vec<_> = app.asks.waiting.iter().map(|one| one.session).collect();
+    let mut gone: Vec<_> = app
+        .asks
+        .waiting
+        .iter()
+        .flat_map(|one| [one.origin, one.answering])
+        .collect();
+    gone.sort_unstable();
     gone.dedup();
     gone.retain(|&id| !lives(id));
     gone
@@ -315,16 +470,42 @@ pub(crate) fn orphans(app: &Rusterm) -> Vec<SessionId> {
 pub(crate) fn close_orphans(shared: Shared, gone: Vec<SessionId>) {
     shared.1.update(|h| {
         for id in gone {
-            h.asks.waiting.retain(|one| {
-                let is_gone = one.session == id;
-                if is_gone {
-                    one.send(super::not_answered("tab_closed"));
-                }
-                !is_gone
-            });
-            mark(h, id);
+            handle_dead_session(h, id, "The workspace console closed. Your draft was returned.");
         }
     });
+}
+
+/// Atomically cleans up or returns every question owned by or displayed on `id`.
+pub(crate) fn handle_dead_session(app: &mut Rusterm, id: SessionId, return_reason: &str) {
+    // 1. Any forwarded request answered on `id` (origin != id) returns atomically to its origin.
+    let returned = app.asks.return_forwarded(id, return_reason);
+    for origin in returned {
+        mark(app, origin);
+    }
+
+    // 2. Any request whose origin is `id` ends with `tab_closed`.
+    let mut affected = Vec::new();
+    let prev = std::mem::take(&mut app.asks.waiting);
+    for one in prev {
+        if one.origin == id {
+            let answering = one.answering;
+            one.send(super::not_answered("tab_closed"));
+            if answering != id {
+                affected.push(answering);
+            }
+        } else {
+            app.asks.waiting.push(one);
+        }
+    }
+    affected.sort_unstable();
+    affected.dedup();
+    for tab in affected {
+        if app.asks.of(tab).is_some() {
+            let _ = app.asks.freshen(tab);
+        }
+        mark(app, tab);
+    }
+    mark(app, id);
 }
 
 /// Sets whether the tab of `id` waits for an answer here. The window has to
@@ -365,7 +546,7 @@ pub(crate) fn take(shared: Shared, envelope: ControlEnvelope) {
         return;
     }
     match check(shared, &envelope.request.params) {
-        Ok((token, session, program, questions)) => {
+        Ok((token, origin, answering, program, questions)) => {
             let count = questions.len();
             // Room for this and for the answer.
             let waits = ControlResponse::ok(id.clone(), json!({ "state": "waiting" }));
@@ -373,11 +554,13 @@ pub(crate) fn take(shared: Shared, envelope: ControlEnvelope) {
                 return;
             }
             shared.1.update(|h| {
-                h.asks.answered.remove(&session);
+                h.asks.answered.remove(&answering);
                 h.asks.waiting.push(Waiting {
                     token,
+                    generation: 1,
                     fresh: None,
-                    session,
+                    origin,
+                    answering,
                     questions: questions.into(),
                     draft: Draft {
                         picks: vec![BTreeSet::new(); count],
@@ -392,7 +575,10 @@ pub(crate) fn take(shared: Shared, envelope: ControlEnvelope) {
                     reply,
                     request: id,
                 });
-                mark(h, session);
+                mark(h, answering);
+                if origin != answering {
+                    mark(h, origin);
+                }
             });
         }
         Err(why) => {
@@ -401,36 +587,48 @@ pub(crate) fn take(shared: Shared, envelope: ControlEnvelope) {
     }
 }
 
-type Checked = (String, SessionId, Program, Vec<Question>);
+type Checked = (String, SessionId, SessionId, Program, Vec<Question>);
 
 fn check(shared: Shared, params: &Value) -> Result<Checked, String> {
     let token = params[TOKEN].as_str().ok_or("Invalid question")?.to_owned();
     let caller = &params["_caller"];
-    let id = caller["session_id"]
+    let origin = caller["session_id"]
         .as_u64()
         .ok_or("cannot tell which tab asks: unknown originating session")?;
-    let program = shared.0.with(|h| {
-        let profile = h.owner(id).ok_or("Unknown originating session")?;
-        if caller["profile_id"] != h.profiles[profile].profile.id {
-            return Err("Caller profile mismatch");
-        }
-        let tabs = h.profiles[profile].workspaces.iter();
-        let tab: Option<&Session> = tabs
-            .flat_map(|w| &w.sessions)
-            .find(|tab| tab.live == Some(id) && tab.exit.is_none());
-        match tab {
-            Some(tab) if tab.tty_parent.is_none() => Ok(tab.program),
-            _ => Err("Unknown originating session"),
-        }
-    })?;
+    let to = super::parse_to(params)?;
     let request = json!({ "questions": params["questions"] });
     let questions = match params[super::HOOK] == true {
         true => super::parse_hook(&request)?,
         false => super::parse(&request)?,
     };
+    let (program, answering) = shared.0.with(|h| {
+        let profile = h.owner(origin).ok_or("Unknown originating session")?;
+        if caller["profile_id"] != h.profiles[profile].profile.id {
+            return Err("Caller profile mismatch".to_owned());
+        }
+        let ws_idx = h.profiles[profile]
+            .workspaces
+            .iter()
+            .position(|w| {
+                w.sessions
+                    .iter()
+                    .any(|tab| tab.live == Some(origin) && tab.exit.is_none())
+            })
+            .ok_or("Unknown originating session")?;
+        let ws = &h.profiles[profile].workspaces[ws_idx];
+        let origin_tab: &Session = ws
+            .sessions
+            .iter()
+            .find(|tab| tab.live == Some(origin) && tab.exit.is_none())
+            .ok_or("Unknown originating session")?;
+        if origin_tab.tty_parent.is_some() {
+            return Err("Unknown originating session".to_owned());
+        }
+        let answering = resolve_ask_target(h, profile, ws_idx, origin, to.as_deref())?;
+        Ok((origin_tab.program, answering))
+    })?;
     shared.0.with(|h| {
-        let of_tab = h.asks.waiting.iter().filter(|one| one.session == id);
-        if of_tab.count() >= OF_A_TAB {
+        if h.asks.origin_count(origin) >= OF_A_TAB {
             return Err(format!("{OF_A_TAB} questions of this tab wait already"));
         }
         if h.asks.waiting.len() >= OF_THE_WINDOW {
@@ -440,7 +638,62 @@ fn check(shared: Shared, params: &Value) -> Result<Checked, String> {
         }
         Ok(())
     })?;
-    Ok((token, id, program, questions))
+    Ok((token, origin, answering, program, questions))
+}
+
+/// Resolves where a question from `origin` in `(profile, ws_idx)` should be
+/// shown: automatically to the workspace's live console when `to` is omitted,
+/// or strictly validating that an explicit `to` names that same workspace's
+/// live console.
+fn resolve_ask_target(
+    app: &Rusterm,
+    profile: usize,
+    ws_idx: usize,
+    origin: SessionId,
+    to: Option<&str>,
+) -> Result<SessionId, String> {
+    let console = app.resolve_workspace_console(profile, ws_idx);
+    let Some(raw_to) = to else {
+        return Ok(console.live().unwrap_or(origin));
+    };
+    let target = raw_to.trim();
+    if target.is_empty() {
+        return Err("target cannot be empty".to_owned());
+    }
+    if target == "@all" {
+        return Err("cannot forward a question to @all".to_owned());
+    }
+    let Some(console_id) = console.live() else {
+        return match console {
+            crate::ConsoleResolution::Ambiguous => {
+                Err("multiple tabs named 'console' in this workspace; set a workspace console first".to_owned())
+            }
+            _ => Err("this workspace has no live console tab".to_owned()),
+        };
+    };
+    let ws = &app.profiles[profile].workspaces[ws_idx];
+    let console_tab = ws
+        .sessions
+        .iter()
+        .find(|t| t.live == Some(console_id) && t.exit.is_none())
+        .ok_or("this workspace has no live console tab")?;
+    // Match explicit target against the resolved workspace console ONLY.
+    let matches_num = target.parse::<u64>().ok() == Some(console_id);
+    let matches_uuid = crate::tab_id::normalized(target)
+        .is_some_and(|id| id == console_tab.tab_id);
+    let full = format!("{}:{}", ws.name, console_tab.display_name());
+    let full_name = format!("{}:{}", ws.name, console_tab.name());
+    let matches_name = target == console_tab.display_name()
+        || target == console_tab.name()
+        || console_tab.session_name.as_deref() == Some(target)
+        || target == full
+        || target == full_name;
+    if matches_num || matches_uuid || matches_name {
+        return Ok(console_id);
+    }
+    Err(format!(
+        "target '{target}' is not this workspace's live console tab"
+    ))
 }
 
 /// The caller of a question left.
@@ -460,14 +713,22 @@ pub(crate) fn left(shared: Shared, sessions: &Rc<Sessions>, params: &Value) {
         };
         let shown = h
             .asks
-            .of(h.asks.waiting[at].session)
+            .of(h.asks.waiting[at].answering)
             .is_some_and(|one| one.token == token);
         let one = h.asks.waiting.remove(at);
+        let answering = one.answering;
+        let origin = one.origin;
         h.asks.keep(&one, back);
         if shown {
-            next = h.asks.freshen(one.session).map(|line| (one.session, line));
+            if h.asks.of(answering).is_some() {
+                h.asks.notice_locked.insert(answering);
+                next = h.asks.freshen(answering).map(|line| (answering, line));
+            }
         }
-        mark(h, one.session);
+        mark(h, answering);
+        if origin != answering {
+            mark(h, origin);
+        }
     });
     if let Some((id, line)) = next {
         sessions.after(id, line, FRESH);
@@ -873,13 +1134,17 @@ pub(crate) fn act(
                 applied = true;
             }
             Act::Dismiss { from_enter } => {
-                let at = h.asks.waiting.iter().position(|one| one.session == id);
+                let at = h.asks.waiting.iter().position(|one| one.answering == id);
                 if let Some(at) = at {
                     let one = h.asks.waiting.remove(at);
+                    let origin = one.origin;
                     one.send(super::not_answered("dismissed"));
                     submitted_key = from_enter.then_some(RepeatKey::Enter);
                     sent = Some(None);
                     mark(h, id);
+                    if origin != id {
+                        mark(h, origin);
+                    }
                     applied = true;
                 }
             }
@@ -911,8 +1176,9 @@ pub(crate) fn act(
 /// Sends the answers of the shown question of `id`, and returns the number of
 /// the line that says so.
 fn finish(app: &mut Rusterm, id: SessionId) -> Option<u64> {
-    let at = app.asks.waiting.iter().position(|one| one.session == id)?;
+    let at = app.asks.waiting.iter().position(|one| one.answering == id)?;
     let one = app.asks.waiting.remove(at);
+    let origin = one.origin;
     let answers: Vec<_> = (0..one.questions.len())
         .map(|at| {
             let (chosen, own) = one.answer(at);
@@ -925,6 +1191,9 @@ fn finish(app: &mut Rusterm, id: SessionId) -> Option<u64> {
     let seq = app.asks.count;
     // A text of an answer has no line break, so this parts them.
     app.asks.answered.insert(id, (seq, said.join("\n")));
+    if origin != id {
+        mark(app, origin);
+    }
     Some(seq)
 }
 
@@ -977,8 +1246,10 @@ mod tests {
         let (reply, _answers) = std::sync::mpsc::sync_channel(1);
         let waiting = |token: &str| Waiting {
             token: token.to_owned(),
+            generation: 1,
             fresh: None,
-            session: 7,
+            origin: 7,
+            answering: 7,
             questions: Vec::new().into(),
             draft: Draft::default(),
             since: Instant::now(),
@@ -1011,8 +1282,10 @@ mod tests {
         let mut asks = Asks {
             waiting: vec![Waiting {
                 token: "a".to_owned(),
+                generation: 1,
                 fresh: None,
-                session: 7,
+                origin: 7,
+                answering: 7,
                 questions: Vec::new().into(),
                 draft: Draft {
                     at: 1,

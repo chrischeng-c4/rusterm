@@ -202,6 +202,9 @@ pub(crate) struct SavedWorkspace {
     pub tab_sort: SortOrder,
     #[serde(default, skip_serializing_if = "FeatureOverrides::is_default")]
     pub features: FeatureOverrides,
+    /// Stable `tab_id` of this workspace's designated console tab (#499).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_tab_id: Option<String>,
     pub tabs: Vec<SavedTab>,
 }
 
@@ -576,6 +579,7 @@ mod tests {
                     pinned: false,
                     tab_sort: SortOrder::Manual,
                     features: FeatureOverrides::default(),
+                    console_tab_id: None,
                     tabs: vec![SavedTab {
                         auth_source: Default::default(),
                         tab_id: None,
