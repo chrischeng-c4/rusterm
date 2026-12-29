@@ -486,6 +486,16 @@ impl Terminal {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_input_typed(&self) -> (u64, bool) {
+        self.shared.typed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_close_input(&self) {
+        self.shared.close_input();
+    }
+
     /// Returns a lightweight cloneable writer handle for asynchronous PTY writes.
     pub fn writer(&self) -> TerminalWriter {
         TerminalWriter {

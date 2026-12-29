@@ -5402,4 +5402,193 @@ mod tests {
         }
         state.shutdown();
     }
+
+    #[test]
+    fn second_delivery_lock_while_reserve_is_full_does_not_strand_accepted_keys() {
+        let (state, info, capture) = spawn_capture_cat_in_daemon("reserve-full");
+        let session = state.get_managed(info.id).expect("session");
+        let payload = vec![b'A'; MAX_BUFFERED_HUMAN_KEYS];
+
+        {
+            let _guard1 = state
+                .try_acquire_loop_delivery_lock(info.id)
+                .expect("acquire guard1");
+            let resp = dispatch_request(
+                &state,
+                DaemonRequest::WriteUser {
+                    id: info.id,
+                    bytes_b64: BASE64.encode(&payload),
+                },
+            );
+            assert!(matches!(resp, DaemonResponse::Ok));
+            session
+                .transport
+                .terminal()
+                .set_test_force_would_block(true);
+        }
+
+        // First 64 KiB is now filling Terminal.deferred_replay.
+        assert_eq!(
+            session
+                .transport
+                .terminal()
+                .test_deferred_replay_bytes()
+                .len(),
+            MAX_BUFFERED_HUMAN_KEYS
+        );
+
+        let guard2 = state.try_acquire_loop_delivery_lock(info.id);
+        if let Some(g2) = guard2 {
+            // If a second lock IS allowed while reserve is full, any accepted
+            // key must NOT be stranded forever in session.buffered_human_keys
+            // once the FIFO becomes writable again (with no further WriteUser).
+            let r_extra = dispatch_request(
+                &state,
+                DaemonRequest::WriteUser {
+                    id: info.id,
+                    bytes_b64: BASE64.encode(b"x"),
+                },
+            );
+            assert!(matches!(r_extra, DaemonResponse::Ok));
+            drop(g2);
+            session
+                .transport
+                .terminal()
+                .set_test_force_would_block(false);
+            let received = capture.wait_for_len(MAX_BUFFERED_HUMAN_KEYS + 1, Duration::from_secs(2));
+            let stranded = session
+                .buffered_human_keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len();
+            assert_eq!(
+                stranded, 0,
+                "accepted key must not remain stranded in session.buffered_human_keys"
+            );
+            assert_eq!(
+                received.len(),
+                MAX_BUFFERED_HUMAN_KEYS + 1,
+                "all accepted bytes including `x` must arrive without another WriteUser"
+            );
+        } else {
+            session
+                .transport
+                .terminal()
+                .set_test_force_would_block(false);
+        }
+        state.shutdown();
+    }
+
+    #[test]
+    fn deferred_replay_preserves_terminal_seq_and_ends_line() {
+        let (state, info, capture) = spawn_capture_cat_in_daemon("deferred-ends-line");
+        let session = state.get_managed(info.id).expect("session");
+        let (raw_seq_before, ends_line_before) = session.transport.terminal().test_input_typed();
+        assert!(ends_line_before);
+
+        {
+            let _guard = state
+                .try_acquire_loop_delivery_lock(info.id)
+                .expect("acquire lock");
+            let resp = dispatch_request(
+                &state,
+                DaemonRequest::WriteUser {
+                    id: info.id,
+                    bytes_b64: BASE64.encode(b"half"),
+                },
+            );
+            assert!(matches!(resp, DaemonResponse::Ok));
+            session
+                .transport
+                .terminal()
+                .set_test_force_would_block(true);
+        }
+
+        let (raw_seq_after, ends_line_after) = session.transport.terminal().test_input_typed();
+        assert_eq!(
+            raw_seq_after,
+            raw_seq_before + 1,
+            "deferred_replay must advance terminal raw input seq just like Input::take"
+        );
+        assert!(
+            !ends_line_after,
+            "deferred_replay of half-line `half` must set ends_line=false just like Input::take"
+        );
+
+        session
+            .transport
+            .terminal()
+            .set_test_force_would_block(false);
+        let received = capture.wait_for_len(4, Duration::from_secs(1));
+        assert_eq!(received, b"half");
+        state.shutdown();
+    }
+
+    #[test]
+    fn write_user_while_lock_held_after_terminal_closed_rejects_and_does_not_count() {
+        let (state, info, _capture) = spawn_capture_cat_in_daemon("closed-while-held");
+        let session = state.get_managed(info.id).expect("session");
+        let transport = state.get_transport(info.id).expect("transport");
+        let seq_before = transport.user_input_seq();
+
+        let _guard = state
+            .try_acquire_loop_delivery_lock(info.id)
+            .expect("acquire lock");
+        session.transport.terminal().test_close_input();
+
+        let resp = dispatch_request(
+            &state,
+            DaemonRequest::WriteUser {
+                id: info.id,
+                bytes_b64: BASE64.encode(b"late"),
+            },
+        );
+        assert!(
+            matches!(resp, DaemonResponse::Error { .. }),
+            "non-empty WriteUser to a permanently closed terminal must be rejected even while lock is held"
+        );
+        assert_eq!(
+            transport.user_input_seq(),
+            seq_before,
+            "rejected WriteUser on closed terminal must not increment user_input_seq"
+        );
+        state.shutdown();
+    }
+
+    #[test]
+    fn write_user_empty_batches_while_lock_held_do_not_allocate_or_count() {
+        let (state, info, _capture) = spawn_capture_cat_in_daemon("empty-batches");
+        let session = state.get_managed(info.id).expect("session");
+        let transport = state.get_transport(info.id).expect("transport");
+        let seq_before = transport.user_input_seq();
+
+        let _guard = state
+            .try_acquire_loop_delivery_lock(info.id)
+            .expect("acquire lock");
+        for _ in 0..16 {
+            let resp = dispatch_request(
+                &state,
+                DaemonRequest::WriteUser {
+                    id: info.id,
+                    bytes_b64: String::new(),
+                },
+            );
+            assert!(matches!(resp, DaemonResponse::Ok));
+        }
+        assert_eq!(
+            transport.user_input_seq(),
+            seq_before,
+            "empty WriteUser batches must never increment user_input_seq"
+        );
+        let q_len = session
+            .buffered_human_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        assert_eq!(
+            q_len, 0,
+            "empty WriteUser batches must not allocate queue entries while lock is held"
+        );
+        state.shutdown();
+    }
 }
