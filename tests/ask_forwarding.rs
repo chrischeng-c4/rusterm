@@ -1,0 +1,813 @@
+//! End-to-end tests for workspace console question forwarding (#499).
+
+#[path = "support/home.rs"]
+mod home;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use home::Alone;
+use rusterm::cli::send_request;
+use rusterm::notify::NoopNotifier;
+use rusterm::terminal::SpawnOptions;
+use rusterm::Launch;
+use serde_json::{json, Value};
+use surface_app::{Event, Key, KeyPress, Modifiers};
+use surface_platform::Clipboard;
+use weave_desktop::testing::Harness;
+
+const BIN: &str = env!("CARGO_BIN_EXE_rusterm");
+const LIMIT: Duration = Duration::from_secs(20);
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn socket_path(label: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = PathBuf::from(format!(
+        "/tmp/rt-askfwd-{label}-{}-{n}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+#[derive(Clone)]
+struct Caller {
+    socket: PathBuf,
+    session: u64,
+    profile: String,
+    tab_id: String,
+}
+
+struct Window {
+    harness: Harness,
+    socket: PathBuf,
+}
+
+impl Window {
+    fn open() -> Self {
+        let socket = socket_path("window");
+        let for_app = socket.clone();
+        let daemon = socket_path("no-daemon");
+        let notifier: Arc<dyn rusterm::notify::Notifier> = Arc::new(NoopNotifier);
+        let clipboard = Clipboard::memory();
+        let harness = Harness::open(1200., 800., move |wake| {
+            rusterm::live_app_with_daemon_and_control(
+                move || wake.wake(),
+                || {
+                    let mut options = SpawnOptions::new("/bin/sh", "/tmp")
+                        .env("PATH", "/usr/bin:/bin")
+                        .env("PS1", "$ ");
+                    options.alone();
+                    Ok(Launch {
+                        options,
+                        fallback: false,
+                    })
+                },
+                clipboard.clone(),
+                None,
+                Arc::clone(&notifier),
+                daemon.clone(),
+                Some(for_app.clone()),
+            )
+        });
+        Self { harness, socket }
+    }
+
+    fn rpc(&mut self, method: &str, params: Value) -> Value {
+        let socket = self.socket.clone();
+        let name = method.to_owned();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || tx.send(send_request(&socket, &name, params)));
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            if let Ok(result) = rx.try_recv() {
+                return result.unwrap_or_else(|why| panic!("{method}: {why}"));
+            }
+            assert!(Instant::now() < deadline, "no answer to {method}");
+            self.harness.take_wake(Duration::from_millis(10));
+        }
+    }
+
+    fn first_caller(&mut self) -> Caller {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let tabs = self.rpc("tab.list", json!({}));
+            let tab = &tabs["tabs"][0];
+            if let (Some(session), Some(tab_id), Some(profile)) = (
+                tab["session_id"].as_u64(),
+                tab["tab_id"].as_str(),
+                tab["profile_id"].as_str(),
+            ) {
+                return Caller {
+                    socket: self.socket.clone(),
+                    session,
+                    profile: profile.to_owned(),
+                    tab_id: tab_id.to_owned(),
+                };
+            }
+            assert!(Instant::now() < deadline, "first shell did not start");
+            self.harness.take_wake(Duration::from_millis(20));
+        }
+    }
+
+    fn open_tab(&mut self, session_name: Option<&str>, focus: bool) -> Caller {
+        let mut params = json!({ "focus": focus });
+        if let Some(name) = session_name {
+            params["session_name"] = json!(name);
+        }
+        let opened = self.rpc("tab.open", params);
+        let session = opened["session_id"].as_u64().expect("session_id");
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let status = self.rpc("tab.status", json!({ "session_id": session }));
+            if let (Some(tab_id), Some(profile)) = (
+                status["tab_id"].as_str(),
+                status["profile_id"].as_str(),
+            ) {
+                return Caller {
+                    socket: self.socket.clone(),
+                    session,
+                    profile: profile.to_owned(),
+                    tab_id: tab_id.to_owned(),
+                };
+            }
+            assert!(Instant::now() < deadline, "tab {session} not ready");
+            self.harness.take_wake(Duration::from_millis(20));
+        }
+    }
+
+    fn open_workspace(&mut self, name: &str) -> Caller {
+        let created = self.rpc(
+            "workspace.create",
+            json!({ "folder": "/tmp", "name": name, "select": false }),
+        );
+        let session = created["session_id"].as_u64().expect("workspace session_id");
+        let status = self.rpc("tab.status", json!({ "session_id": session }));
+        Caller {
+            socket: self.socket.clone(),
+            session,
+            profile: status["profile_id"].as_str().expect("profile").to_owned(),
+            tab_id: status["tab_id"].as_str().expect("tab_id").to_owned(),
+        }
+    }
+
+    fn focus_tab(&mut self, caller: &Caller) {
+        self.rpc("tab.focus", json!({ "session_id": caller.session }));
+        self.harness.draw();
+    }
+
+    fn open_tab_menu(&mut self, index: usize) {
+        self.harness.draw();
+        let id = format!("session-{index}");
+        let node = self
+            .harness
+            .runtime()
+            .dom()
+            .by_id(&id)
+            .unwrap_or_else(|| panic!("no tab node {id}"));
+        let bounds = self
+            .harness
+            .runtime()
+            .computed()
+            .expect("layout")
+            .nodes[node.index()]
+            .bounds;
+        self.harness
+            .runtime_mut()
+            .dispatch(Event::SecondaryDown {
+                x: bounds.x + bounds.width * 0.5,
+                y: bounds.y + bounds.height * 0.5,
+            })
+            .expect("right click tab");
+        self.harness.draw();
+        self.harness.draw();
+    }
+
+    fn screen(&mut self, caller: &Caller) -> String {
+        self.rpc(
+            "tab.read",
+            json!({ "session_id": caller.session, "lines": 200 }),
+        )["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn status(&mut self, caller: &Caller) -> String {
+        self.rpc("tab.status", json!({ "session_id": caller.session }))["status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.harness.runtime().dom().by_id(id).is_some()
+    }
+
+    fn texts(&self) -> String {
+        let nodes = self.harness.runtime().snapshot().dom.nodes;
+        let mut all = String::new();
+        for node in &nodes {
+            all.push_str(node.name());
+            all.push('\n');
+            all.push_str(node.text_value().unwrap_or_default());
+            all.push('\n');
+        }
+        all
+    }
+
+    fn until(&mut self, what: &str, mut done: impl FnMut(&Self) -> bool) {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            self.harness.draw();
+            if done(self) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}:\n{}", self.texts());
+            self.harness.take_wake(Duration::from_millis(10));
+        }
+    }
+
+    fn shows(&mut self, id: &str) {
+        self.until(id, |w| w.has(id));
+    }
+
+    fn gone(&mut self, id: &str) {
+        self.until(&format!("{id} stays"), |w| !w.has(id));
+    }
+
+    fn press(&mut self, id: &str) {
+        self.shows(id);
+        let deadline = Instant::now() + LIMIT;
+        while let Err(why) = self.harness.runtime_mut().activate(id) {
+            assert!(Instant::now() < deadline, "{id}: {why:?}");
+            self.harness.take_wake(Duration::from_millis(20));
+            self.harness.draw();
+        }
+        self.harness.draw();
+    }
+
+    fn key(&mut self, key: Key, modifiers: Modifiers) {
+        let press = KeyPress::new(key, modifiers);
+        let runtime = self.harness.runtime_mut();
+        if modifiers.meta {
+            assert!(runtime.shortcut(&press).expect("shortcut"));
+        } else {
+            runtime.key(&press).expect("key");
+        }
+        self.harness.settle(Duration::from_millis(50), LIMIT);
+        self.harness.draw();
+    }
+
+    fn focused(&self) -> Option<String> {
+        self.harness.runtime().focused().map(str::to_owned)
+    }
+
+    fn write_own(&mut self, text: &str) {
+        self.press("ask-own");
+        self.harness
+            .runtime_mut()
+            .dispatch(Event::Text(text.into()))
+            .expect("text");
+        self.harness.draw();
+    }
+
+    fn end_of(&mut self, mut child: Child) -> (i32, String, String) {
+        let deadline = Instant::now() + LIMIT;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("child") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "command did not finish");
+            self.harness.take_wake(Duration::from_millis(10));
+            self.harness.draw();
+        };
+        let mut out = String::new();
+        let mut err = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+        (status.code().unwrap_or(-1), out, err)
+    }
+
+    fn answer_of(&mut self, child: Child) -> Value {
+        let (code, out, err) = self.end_of(child);
+        assert_eq!(code, 0, "{err}");
+        serde_json::from_str(&out).unwrap_or_else(|why| panic!("{why}: {out}"))
+    }
+}
+
+impl Caller {
+    fn environment(&self, command: &mut Command) {
+        command
+            .env("RUSTERM_SOCKET", &self.socket)
+            .env("RUSTERM_SESSION_ID", self.session.to_string())
+            .env("RUSTERM_PROFILE_ID", &self.profile);
+    }
+
+    fn ask(&self, args: &[&str], question: &Value) -> Child {
+        let mut cmd = Command::new(BIN);
+        cmd.alone();
+        self.environment(&mut cmd);
+        start(cmd.arg("ask").args(args), &question.to_string())
+    }
+
+    fn mcp(&self) -> Child {
+        let mut cmd = Command::new(BIN);
+        cmd.alone();
+        self.environment(&mut cmd);
+        cmd.arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("mcp starts")
+    }
+}
+
+fn start(cmd: &mut Command, input: &str) -> Child {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("rusterm starts");
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    child
+}
+
+fn question(name: &str, text: &str, labels: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "question": text,
+        "options": labels.iter().map(|l| json!({"label": l, "description": format!("About {l}.")})).collect::<Vec<_>>(),
+    })
+}
+
+fn call(qs: &[Value]) -> Value {
+    json!({ "questions": qs })
+}
+
+fn cmd_j() -> Modifiers {
+    Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    }
+}
+
+fn let_pass(window: &mut Window, span: Duration) {
+    let end = Instant::now() + span;
+    while Instant::now() < end {
+        window.harness.take_wake(Duration::from_millis(20));
+        window.harness.draw();
+    }
+}
+
+#[test]
+fn cli_auto_routes_to_workspace_console_and_returns_exact_once_without_pty_input() {
+    let mut window = Window::open();
+    let console = window.first_caller();
+    let worker = window.open_tab(Some("auth-worker"), false);
+
+    // Designate tab 0 as workspace console via tab context menu (plain language, no UUID/tab_id).
+    window.open_tab_menu(0);
+    window.shows("tab-menu-console");
+    window.press("tab-menu-console");
+    assert!(!window.texts().contains(&console.tab_id), "UI must not leak tab_id");
+
+    // Rename the console tab; designation persists via stable tab_id.
+    window.rpc(
+        "tab.rename",
+        json!({ "session_id": console.session, "session_name": "ops-console" }),
+    );
+
+    let worker_screen_before = window.screen(&worker);
+    let console_screen_before = window.screen(&console);
+    let asked = worker.ask(&[], &call(&[question("Auth", "Pick sign-in?", &["Passkey", "Email"])]));
+
+    // Console shows the question with pending count and source label, and NO re-forward button.
+    window.shows("ask-panel");
+    window.shows("ask-queue-count");
+    window.shows("ask-source");
+    assert!(!window.has("ask-forward"), "console must not show re-forward");
+    let texts = window.texts();
+    assert!(texts.contains("Pending 1 / 1"), "{texts}");
+    assert!(texts.contains("auth-worker"), "{texts}");
+    assert_eq!(window.status(&console), "waiting");
+
+    // Worker tab shows compact read-only waiting strip and zero option controls.
+    window.focus_tab(&worker);
+    window.shows("ask-forwarded");
+    assert!(!window.has("ask-option-0"), "origin must not have answering controls");
+    window.press("ask-go-console");
+    window.shows("ask-option-0");
+
+    // Answer in console -> original worker CLI receives exact JSON once.
+    window.press("ask-option-1");
+    window.press("ask-send");
+    let answer = window.answer_of(asked);
+    assert_eq!(
+        answer,
+        json!({"result": "answered", "answers": [{"name": "Auth", "chosen": ["Email"], "own": null}]})
+    );
+    assert_eq!(window.screen(&worker), worker_screen_before);
+    assert_eq!(window.screen(&console), console_screen_before);
+}
+
+#[test]
+fn multi_source_queue_and_dismiss_one_leave_other_sources_intact() {
+    let mut window = Window::open();
+    let _console = window.first_caller();
+    let w1 = window.open_tab(Some("auth-worker"), false);
+    let w2 = window.open_tab(Some("billing-worker"), false);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    let q1 = w1.ask(&[], &call(&[question("Login", "Auth method?", &["Google", "Email"])]));
+    window.until("q1", |w| w.texts().contains("Auth method?"));
+    let q2 = w2.ask(&[], &call(&[question("Bill", "Invoice format?", &["PDF", "CSV"])]));
+    window.until("q2 queued", |w| w.texts().contains("Pending 1 / 2"));
+    assert!(window.has("ask-queue-next"));
+    assert!(window.texts().contains("billing-worker"));
+
+    // Closing the active question sends dismissed ONLY to w1 and leaves w2 intact.
+    window.press("ask-close");
+    assert_eq!(
+        window.answer_of(q1),
+        json!({"result": "not_answered", "reason": "dismissed"})
+    );
+    window.until("q2 promoted", |w| w.texts().contains("Invoice format?"));
+    assert!(window.texts().contains("Pending 1 / 1"));
+    window.press("ask-option-1");
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(q2),
+        json!({"result": "answered", "answers": [{"name": "Bill", "chosen": ["CSV"], "own": null}]})
+    );
+}
+
+#[test]
+fn no_console_fallback_then_manual_forward_preserves_custom_text_and_esc_cancel() {
+    let mut window = Window::open();
+    let worker = window.first_caller();
+    let other = window.open_tab(Some("ops-console"), false);
+
+    // No console designated and name is not `console` -> stays local with no forward button.
+    let asked = worker.ask(&[], &call(&[question("Scope", "Which scope?", &["Core", "All"])]));
+    window.shows("ask-panel");
+    assert!(!window.has("ask-forward"));
+    window.write_own("keep-my-draft");
+
+    // Designate tab 1 as workspace console via tab menu.
+    window.open_tab_menu(1);
+    window.press("tab-menu-console");
+
+    // Back on worker: Forward to console button now appears.
+    window.focus_tab(&worker);
+    window.shows("ask-forward");
+    window.press("ask-forward");
+    window.shows("ask-forward-confirm");
+    window.key(Key::Escape, Modifiers::default());
+    window.gone("ask-forward-confirm");
+    assert!(window.texts().contains("keep-my-draft"), "Esc must keep draft");
+
+    // Confirm forward to console.
+    window.press("ask-forward");
+    window.press("ask-forward-confirm");
+    window.shows("ask-forwarded");
+
+    // Answer from console preserving custom text.
+    window.focus_tab(&other);
+    window.shows("ask-panel");
+    assert!(window.texts().contains("keep-my-draft"));
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(asked),
+        json!({"result": "answered", "answers": [{"name": "Scope", "chosen": [], "own": "keep-my-draft"}]})
+    );
+}
+
+#[test]
+fn console_close_returns_drafts_without_stealing_focus_from_another_open_tab() {
+    let mut window = Window::open();
+    let w1 = window.first_caller();
+    let console = window.open_tab(Some("console"), false);
+    let docs = window.open_tab(Some("docs-worker"), false);
+
+    // Default unique `<workspace>:console` routes w1 automatically.
+    let asked = w1.ask(&[], &call(&[question("Sec", "Enable audit?", &["Yes", "No"])]));
+    window.focus_tab(&console);
+    window.shows("ask-panel");
+    window.write_own("keep-on-close");
+
+    // Switch to 3rd open tab (`docs`) and keep focus in its terminal.
+    window.focus_tab(&docs);
+    window.harness.draw();
+    let docs_focus = window.focused();
+
+    // Close the console tab while user works in `docs`.
+    window.rpc("tab.close", json!({ "session_id": console.session, "force": true }));
+    window.harness.draw();
+    assert_eq!(window.focused(), docs_focus, "closing console must not steal focus from docs");
+    assert_eq!(
+        window.rpc("tab.status", json!({ "session_id": docs.session }))["active"],
+        json!(true),
+        "docs must remain selected"
+    );
+
+    // w1 has its question, return notice, and custom text back.
+    window.focus_tab(&w1);
+    window.shows("ask-returned");
+    window.shows("ask-panel");
+    assert!(window.texts().contains("keep-on-close"));
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(asked),
+        json!({"result": "answered", "answers": [{"name": "Sec", "chosen": [], "own": "keep-on-close"}]})
+    );
+}
+
+#[test]
+fn caller_cancel_locks_safe_notice_and_cmd_j_jumps_directly_to_next_queued_question() {
+    let mut window = Window::open();
+    let _console = window.first_caller();
+    let w1 = window.open_tab(Some("auth-worker"), false);
+    let w2 = window.open_tab(Some("billing-worker"), false);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    let mut q1 = w1.ask(&[], &call(&[question("First", "First q?", &["A", "B"])]));
+    window.until("q1", |w| w.texts().contains("First q?"));
+    let mut q2 = w2.ask(&[], &call(&[question("Second", "Second q?", &["C", "D"])]));
+    window.until("q2", |w| w.texts().contains("Pending 1 / 2"));
+
+    // Focus q1 in console, then kill caller w1.
+    window.key(Key::Character("j".into()), cmd_j());
+    q1.kill().unwrap();
+    q1.wait().unwrap();
+    window.shows("ask-notice");
+    assert_eq!(window.focused().as_deref(), Some("ask-notice"));
+
+    // Tab, repeated Enter, Space must stay locked on ask-notice and never answer q2.
+    window.key(Key::Tab, Modifiers::default());
+    window.key(Key::Enter, Modifiers::default());
+    window.key(Key::Enter, Modifiers::default());
+    window.key(Key::Space, Modifiers::default());
+    assert_eq!(window.focused().as_deref(), Some("ask-notice"));
+    assert!(q2.try_wait().unwrap().is_none(), "q2 must stay unanswered");
+
+    // ⌘J unlocks safe notice and jumps DIRECTLY to q2's option (never back to ask-notice).
+    window.key(Key::Character("j".into()), cmd_j());
+    let on = window.focused().unwrap_or_default();
+    assert!(on.starts_with("ask-option-"), "expected option focus, got {on}");
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(window.answer_of(q2)["answers"][0]["chosen"], json!(["C"]));
+}
+
+#[test]
+fn explicit_to_rejects_non_console_and_cross_workspace_targets_and_mcp_supports_to() {
+    let mut window = Window::open();
+    let console = window.first_caller();
+    let worker = window.open_tab(Some("auth-worker"), false);
+    let other_ws_console = window.open_workspace("other");
+    window.rpc(
+        "tab.rename",
+        json!({ "session_id": other_ws_console.session, "session_name": "console" }),
+    );
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    // Explicit --to non-console tab in same workspace -> rejected immediately.
+    let bad = console.ask(&["--to", "auth-worker"], &call(&[question("Q", "Pick?", &["A", "B"])]));
+    let (code, _, err) = window.end_of(bad);
+    assert_eq!(code, 1);
+    assert!(err.contains("not this workspace's live console"), "{err}");
+
+    // Explicit --to cross-workspace UUID -> rejected immediately.
+    let cross = worker.ask(
+        &["--to", &other_ws_console.tab_id],
+        &call(&[question("Q", "Pick?", &["A", "B"])]),
+    );
+    let (code, _, err) = window.end_of(cross);
+    assert_eq!(code, 1);
+    assert!(err.contains("not this workspace's live console"), "{err}");
+
+    // MCP `rusterm_ask_user` with valid `to` routes to workspace console and returns once.
+    let mut mcp = worker.mcp();
+    let mut mcp_in = mcp.stdin.take().unwrap();
+    let mcp_out = mcp.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(mcp_out).lines().map_while(Result::ok) {
+            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                if val["id"] == 2 {
+                    let _ = tx.send(val);
+                    break;
+                }
+            }
+        }
+    });
+    writeln!(
+        mcp_in,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}})
+    )
+    .unwrap();
+    writeln!(
+        mcp_in,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "rusterm_ask_user",
+                "arguments": {
+                    "to": console.tab_id,
+                    "questions": [question("McpQ", "From MCP?", &["One", "Two"])]
+                }
+            }
+        })
+    )
+    .unwrap();
+    window.shows("ask-panel");
+    window.press("ask-option-0");
+    window.press("ask-send");
+    let deadline = Instant::now() + LIMIT;
+    let reply = loop {
+        if let Ok(val) = rx.try_recv() {
+            break val;
+        }
+        assert!(Instant::now() < deadline, "MCP did not reply");
+        window.harness.take_wake(Duration::from_millis(10));
+        window.harness.draw();
+    };
+    assert_eq!(reply["result"]["isError"], json!(false));
+    let payload: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["answers"][0]["chosen"], json!(["One"]));
+    drop(mcp_in);
+    let _ = mcp.wait();
+    let_pass(&mut window, Duration::from_millis(50));
+}
+
+#[test]
+fn console_switch_migrates_forwarded_drafts_and_unset_returns_them() {
+    let mut window = Window::open();
+    let _console_a = window.first_caller();
+    let console_b = window.open_tab(Some("console-b"), false);
+    let worker = window.open_tab(Some("worker"), false);
+
+    // Designate tab 0 (`console_a`) as console.
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    let asked = worker.ask(&[], &call(&[question("Mig", "Migrate me?", &["Yes", "No"])]));
+    window.shows("ask-panel");
+    window.write_own("migrated-draft");
+
+    // Switch workspace console from tab 0 -> tab 1 (`console_b`).
+    window.open_tab_menu(1);
+    window.press("tab-menu-console");
+    assert!(!window.has("ask-panel"), "console_a must no longer hold worker's question");
+
+    window.focus_tab(&console_b);
+    window.shows("ask-panel");
+    assert!(window.texts().contains("migrated-draft"));
+
+    // Unset console_b -> question and draft return atomically to worker.
+    window.open_tab_menu(1);
+    window.press("tab-menu-console");
+    assert!(!window.has("ask-panel"), "console_b must no longer hold worker's question");
+
+    window.focus_tab(&worker);
+    window.shows("ask-returned");
+    window.shows("ask-panel");
+    assert!(window.texts().contains("migrated-draft"));
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(asked),
+        json!({"result": "answered", "answers": [{"name": "Mig", "chosen": [], "own": "migrated-draft"}]})
+    );
+}
+
+#[test]
+fn ambiguous_console_stays_local_and_console_self_ask_has_no_waiting_strip() {
+    let mut window = Window::open();
+    let worker = window.first_caller();
+    let _c1 = window.open_tab(Some("console"), false);
+    let c2 = window.open_tab(Some("console"), false);
+
+    // Two live tabs named `console` with unset console_tab_id -> stays local without guessing.
+    let local = worker.ask(&[], &call(&[question("Amb", "Stays local?", &["Yes", "No"])]));
+    window.shows("ask-panel");
+    assert!(!window.has("ask-source"));
+    assert!(!window.has("ask-forwarded"));
+
+    // Explicit --to console is rejected cleanly while ambiguous.
+    let bad = worker.ask(&["--to", "console"], &call(&[question("Amb2", "Bad?", &["A", "B"])]));
+    let (code, _, err) = window.end_of(bad);
+    assert_eq!(code, 1);
+    assert!(err.contains("multiple tabs named 'console'"), "{err}");
+
+    window.press("ask-close");
+    window.answer_of(local);
+
+    // Designate tab 2 (`c2`) as console, then console asks itself -> stays local directly.
+    window.open_tab_menu(2);
+    window.press("tab-menu-console");
+    window.focus_tab(&c2);
+    let self_q = c2.ask(&[], &call(&[question("Self", "Console own?", &["A", "B"])]));
+    window.shows("ask-panel");
+    assert!(!window.has("ask-source"));
+    assert!(!window.has("ask-forwarded"));
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(window.answer_of(self_q)["answers"][0]["chosen"], json!(["A"]));
+}
+
+#[test]
+fn claude_code_hook_auto_routes_to_workspace_console() {
+    let mut window = Window::open();
+    let console = window.first_caller();
+    let worker = window.open_tab(Some("worker"), false);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    let hook_input = json!({
+        "tool_name": "AskUserQuestion",
+        "tool_input": {
+            "questions": [{
+                "question": "Hook question?",
+                "header": "Hook",
+                "multiSelect": false,
+                "options": [
+                    {"label": "Alpha", "description": "First"},
+                    {"label": "Beta", "description": "Second"}
+                ]
+            }]
+        }
+    });
+    let mut cmd = Command::new(BIN);
+    cmd.alone();
+    worker.environment(&mut cmd);
+    let hook = start(cmd.args(["ask-hook", "claude"]), &hook_input.to_string());
+
+    window.focus_tab(&console);
+    window.shows("ask-panel");
+    window.shows("ask-source");
+    window.press("ask-option-1");
+    window.press("ask-send");
+
+    let (code, out, err) = window.end_of(hook);
+    assert_eq!(code, 0, "{err}");
+    let reply: Value = serde_json::from_str(&out).expect("hook JSON");
+    assert_eq!(
+        reply["hookSpecificOutput"]["updatedInput"]["answers"]["Hook question?"],
+        json!("Beta")
+    );
+}
+
+#[test]
+fn cross_profile_caller_is_refused_and_privacy_is_preserved() {
+    let mut window = Window::open();
+    let console = window.first_caller();
+    let worker = window.open_tab(Some("worker"), false);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    let mut wrong_profile = worker.clone();
+    wrong_profile.profile = "other-profile-id".to_owned();
+    let refused = wrong_profile.ask(
+        &["--to", &console.tab_id],
+        &call(&[question("Sec", "Secret text?", &["One", "Two"])]),
+    );
+    let (code, _, err) = window.end_of(refused);
+    assert_eq!(code, 1);
+    assert!(err.contains("profile"), "{err}");
+
+    // Single-choice multi-question bottom shortcut line includes ←→ Switch.
+    let multi_q = worker.ask(
+        &[],
+        &call(&[
+            question("Q1", "SuperSecretPrompt?", &["OptA", "OptB"]),
+            question("Q2", "SecondPrompt?", &["OptC", "OptD"]),
+        ]),
+    );
+    window.shows("ask-panel");
+    assert!(window.texts().contains("←→ Switch"), "shortcut line missing ←→ Switch");
+    window.press("ask-option-0");
+    window.press("ask-option-0");
+    window.press("ask-send");
+    window.answer_of(multi_q);
+
+    // No question or answer text appears in msg.history.
+    let hist = window.rpc("msg.history", json!({})).to_string();
+    assert!(!hist.contains("SuperSecretPrompt"), "{hist}");
+    assert!(!hist.contains("OptA"), "{hist}");
+}
