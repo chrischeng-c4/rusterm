@@ -412,9 +412,6 @@ impl Asks {
         token: &str,
         step: Option<StepContext>,
     ) -> Option<&mut Waiting> {
-        if self.notice_locked.contains(&session) {
-            return None;
-        }
         let one = self.of_mut(session)?;
         Some(one).filter(|one| {
             one.token == token
@@ -431,9 +428,6 @@ impl Asks {
         generation: u64,
         step: Option<StepContext>,
     ) -> Option<&mut Waiting> {
-        if self.notice_locked.contains(&session) {
-            return None;
-        }
         let one = self.of_mut(session)?;
         Some(one).filter(|one| {
             one.token == token
@@ -1357,6 +1351,9 @@ pub(crate) fn act(
                     applied = true;
                 }
             }
+        }
+        if applied {
+            h.asks.notice_locked.remove(&id);
         }
         if sent.is_some() {
             next = h.asks.freshen(id);
