@@ -800,4 +800,114 @@ mod tests {
         assert_eq!(payload["deduplicated"], json!(false));
         assert_eq!(list_sent_ids(&store), vec![msg_id]);
     }
+
+    #[test]
+    fn hub_drop_without_mark_window_closed_releases_worker_and_arc() {
+        let hub = LiveMailHub::new("hub-drop-channel".into(), None);
+        let weak = Arc::downgrade(&hub);
+        drop(hub);
+
+        let deadline = std::time::Instant::now() + WAIT_LIMIT;
+        while weak.upgrade().is_some() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            weak.upgrade().is_none(),
+            "dropping LiveMailHub without mark_window_closed must break the Arc cycle and release the worker"
+        );
+    }
+
+    #[test]
+    fn closed_old_hub_waiting_on_lock_does_not_deactivate_new_window_profile_or_route() {
+        let temp = OwnedTempDir::new("stale-hub-reconcile");
+        let store = init_store_pair(&temp);
+
+        // Simulate a newer window having registered a new profile and route in
+        // the shared durable mailbox store before the old hub's reconcile runs.
+        store
+            .register_route("prof-new", "tab-new", "ws-new", "new-tab", Some(99))
+            .expect("register new window profile and route");
+
+        let pin_a = SpawnPin {
+            leader_pid: 4242,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let peer_a = PeerCred {
+            pid: 4242,
+            sid: 4242,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let old_hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
+        old_hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_B.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "recipient".to_owned(),
+                    numeric_session_id: Some(20),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        });
+
+        let lock_path = store.config().dir.join("mail.lock");
+        let lock_guard = FileLockGuard::lock_exclusive(&lock_path);
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        old_hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(1),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": "recipient",
+                    "body": "synthetic-stale-hub-body",
+                    "key": "stale-hub-1",
+                }),
+            },
+            reply: reply_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+
+        // Close the old window while `mail.lock` is held, then release the lock.
+        old_hub.mark_window_closed();
+        drop(lock_guard);
+
+        let old_resp = reply_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("closed old hub worker must reply within timeout");
+        assert!(
+            !old_resp.ok,
+            "closed old hub must refuse the queued send: {old_resp:?}"
+        );
+
+        let new_caller = crate::mailbox::CallerIdentity {
+            channel: TEST_CHANNEL.to_owned(),
+            profile_id: "prof-new".to_owned(),
+            tab_id: "tab-new".to_owned(),
+            kind: crate::mailbox::CallerKind::Tab,
+        };
+        let addrs = store
+            .addresses(&new_caller)
+            .expect("closed old hub must not deactivate prof-new or close tab-new");
+        assert!(
+            addrs
+                .iter()
+                .any(|a| a.tab_id == "tab-new" && a.state == crate::mailbox::RouteState::Open),
+            "tab-new must remain open after old hub finishes: {addrs:?}"
+        );
+    }
 }

@@ -707,3 +707,68 @@ fn rename_and_reopen_preserve_stable_tab_id_for_show_and_reply() {
 
     ch_b2.stop();
 }
+
+#[test]
+fn route_rename_and_rename_back_advance_durable_rev_without_new_mail_request() {
+    let temp = TempDir::new("durable-rev");
+    let store_file = temp.0.join("workspaces.json");
+    let mut win = ControlWindow::open(store_file);
+    let (_sid_a, _id_a, mut ch_a) = open_named_tab(&mut win, &temp, "a");
+    let (sid_b, id_b, ch_b) = open_named_tab(&mut win, &temp, "b");
+
+    // Warm up the mailbox so mail.sqlite3 and mail_routes exist for Tab B.
+    let warm_cmd = format!(
+        "RUSTERM_SOCKET={} {} mail send {} --key lc-rev-warm --json",
+        sh_quote(&win.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+        sh_quote(&id_b),
+    );
+    let warm_res = ch_a.run_in_tab(&mut win, &warm_cmd, b"warm-rev-body");
+    assert_eq!(warm_res.exit_code, 0, "stderr='{}'", warm_res.stderr);
+
+    let db_path = temp.0.join("mailbox").join("mail.sqlite3");
+    let read_rev = || -> i64 {
+        let mut engine = rusterm::local_store::open_engine(
+            rusterm::local_store::EngineKind::Rsqlite,
+            &db_path,
+            true,
+        )
+        .expect("open mail.sqlite3");
+        let rows = engine
+            .query(
+                "SELECT rev FROM mail_routes WHERE tab_id = ?1",
+                &[rusterm::local_store::SqlValue::Text(id_b.clone())],
+            )
+            .expect("query mail_routes rev");
+        rows.first()
+            .and_then(|r| r.first())
+            .and_then(rusterm::local_store::SqlValue::as_i64)
+            .unwrap_or_else(|| panic!("missing mail_routes row for {id_b}"))
+    };
+
+    let rev_before = read_rev();
+
+    // Perform two route changes via real control RPCs with NO subsequent mail.* call.
+    win.rpc_ok(
+        "tab.rename",
+        json!({ "session_id": sid_b, "session_name": "worker-step-1" }),
+    );
+    win.rpc_ok(
+        "tab.rename",
+        json!({ "session_id": sid_b, "session_name": "worker-step-2" }),
+    );
+
+    let deadline = Instant::now() + PATIENCE;
+    let mut rev_after = read_rev();
+    while rev_after < rev_before + 2 && Instant::now() < deadline {
+        win.harness.take_wake(Duration::from_millis(20));
+        rev_after = read_rev();
+    }
+    assert!(
+        rev_after >= rev_before + 2,
+        "durable mail_routes.rev must advance at least twice without a new mail.* request (before={rev_before}, after={rev_after})"
+    );
+
+    ch_a.stop();
+    ch_b.stop();
+}
