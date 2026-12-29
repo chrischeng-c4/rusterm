@@ -9,7 +9,8 @@ mod store;
 pub use daemon::{DaemonLoopDriver, LoopRunResult, LoopTabPort};
 pub use identity::{AgentKind, ConversationResolver, LiveConversationSource, SyntheticAgentRecord};
 pub use os_source::{
-    ClaudePidMeta, NoopOsEvidenceQuery, OsConversationAdapter, OsEvidenceQuery, OsProcessEntry,
+    default_os_evidence_query, ClaudePidMeta, NoopOsEvidenceQuery, OsConversationAdapter,
+    OsEvidenceQuery, OsProcessEntry,
 };
 pub use store::FileLoopStore;
 

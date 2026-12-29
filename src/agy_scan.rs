@@ -292,6 +292,11 @@ pub(crate) fn default_data_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".gemini/antigravity-cli"))
 }
 
+/// Lists open vnode file paths (names only, no file-body reads) for a single PID.
+pub(crate) fn open_files_for_pid(pid: u32) -> Option<Vec<PathBuf>> {
+    Mac.open_files(pid)
+}
+
 /// The processes of this Mac.
 pub(crate) struct Mac;
 

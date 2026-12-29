@@ -1492,9 +1492,8 @@ impl DaemonState {
         .map_err(|err| err.to_string())?;
 
         let transport = Arc::new(InProcessTransport::new(terminal));
-        let os_adapter = crate::loops::OsConversationAdapter::new(Arc::new(
-            crate::loops::NoopOsEvidenceQuery,
-        ));
+        let os_adapter =
+            crate::loops::OsConversationAdapter::new(crate::loops::default_os_evidence_query());
         let default_producer: LoopConversationProducer = Arc::new(move |live_job| {
             let job = live_job?;
             os_adapter.resolve_for_job(job, None)

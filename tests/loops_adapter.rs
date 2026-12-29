@@ -71,7 +71,12 @@ impl OsEvidenceQuery for FakeOsQuery {
 
     fn open_file_names(&self, pid: u32) -> Option<Vec<String>> {
         self.queries.fetch_add(1, Ordering::Relaxed);
-        self.state.lock().expect("lock").open_files.get(&pid).cloned()
+        self.state
+            .lock()
+            .expect("lock")
+            .open_files
+            .get(&pid)
+            .cloned()
     }
 
     fn read_claude_pid_meta(&self, pid: u32) -> Option<ClaudePidMeta> {
