@@ -599,19 +599,54 @@ pub enum DaemonEvent {
     ShuttingDown,
 }
 
+/// Exclusive per-tab RAII delivery lock shared across loops and daemon deliveries.
+/// Automatically releases on drop (including error, abort, or disconnect).
+pub(crate) struct LoopDeliveryGuard {
+    session: Arc<ManagedSession>,
+}
+
+impl Drop for LoopDeliveryGuard {
+    fn drop(&mut self) {
+        *self
+            .session
+            .loop_delivery_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = false;
+    }
+}
+
 /// Production [`crate::loops::LoopTabPort`] wrapper around a real
 /// [`ManagedSession`]. Never calls `deliver.rs` `Ctrl+S`/Backspace paths.
 pub(crate) struct ManagedLoopTabPort {
     session: Arc<ManagedSession>,
+    owns_lock: Mutex<bool>,
 }
 
-impl Drop for ManagedLoopTabPort {
-    fn drop(&mut self) {
+impl ManagedLoopTabPort {
+    fn release_owned_lock(&self) {
         *self
             .session
             .loop_delivery_active
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = false;
+        let mut owns = self
+            .owns_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *owns {
+            *owns = false;
+            *self
+                .session
+                .loop_delivery_held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = false;
+        }
+    }
+}
+
+impl Drop for ManagedLoopTabPort {
+    fn drop(&mut self) {
+        self.release_owned_lock();
     }
 }
 
@@ -651,12 +686,19 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
             BoxState::Empty
         };
 
+        let conversation_id = self
+            .session
+            .conversation_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+
         TabObservation {
             channel: crate::instance_name().to_owned(),
             profile: self.session.binding.profile_id.clone(),
             tab_id: self.session.tab_id.clone(),
             numeric_session_id: self.session.id,
-            conversation_id: None,
+            conversation_id,
             live_job,
             tab_started: self.session.transport.terminal().exit_status().is_none(),
             trusted_foreground_agent: live_job.is_some(),
@@ -686,11 +728,17 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let half_written = self.session.transport.user_half_written();
+        let conversation_id = self
+            .session
+            .conversation_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         crate::loops::PreEnterObservation {
             channel: crate::instance_name().to_owned(),
             profile: self.session.binding.profile_id.clone(),
             tab_id: self.session.tab_id.clone(),
-            conversation_id: None,
+            conversation_id,
             live_job,
             pasted_text_matches_verbatim: true,
             new_prompt_or_menu_or_shell: question != QuestionState::None || half_written,
@@ -698,10 +746,25 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
     }
 
     fn paste_only(&self, text: &str) -> Result<(), crate::loops::LoopError> {
-        self.session
-            .transport
-            .loop_paste_only(text)
-            .map_err(|e| crate::loops::LoopError::StoreFailed(e.to_string()))?;
+        {
+            let mut held = self
+                .session
+                .loop_delivery_held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if *held {
+                return Err(crate::loops::LoopError::DuplicateAttempt);
+            }
+            *held = true;
+            *self
+                .owns_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = true;
+        }
+        if let Err(err) = self.session.transport.loop_paste_only(text) {
+            self.release_owned_lock();
+            return Err(crate::loops::LoopError::StoreFailed(err.to_string()));
+        }
         *self
             .session
             .loop_delivery_active
@@ -735,11 +798,7 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
     }
 
     fn drain_buffered_human_keys(&self) -> Vec<u8> {
-        *self
-            .session
-            .loop_delivery_active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = false;
+        self.release_owned_lock();
         Vec::new()
     }
 }
@@ -758,8 +817,12 @@ struct ManagedSession {
     last_resize: Mutex<Option<(u16, u16, u16, u16)>>,
     /// Source-tab question state for loop safety gates (defaults to `Unverifiable`).
     question_state: Mutex<crate::loops::QuestionState>,
+    /// Trusted active conversation ID for this session (`None` fails closed).
+    conversation_id: Mutex<Option<String>>,
     /// True while this session holds an active loop paste awaiting single-use Enter.
     loop_delivery_active: Mutex<bool>,
+    /// Exclusive per-tab delivery lock flag backed by RAII [`LoopDeliveryGuard`].
+    loop_delivery_held: Mutex<bool>,
     transport: Arc<InProcessTransport>,
     /// Keeps per-session rate limiters alive until the session is closed.
     _output_limiter: Arc<wake::Limiter>,
@@ -1043,27 +1106,66 @@ impl DaemonState {
     /// Returns a [`crate::loops::LoopTabPort`] backed by the real
     /// [`ManagedSession`] and its per-tab delivery guard.
     pub(crate) fn loop_tab_port(&self, id: SessionId) -> Option<ManagedLoopTabPort> {
-        self.get_managed(id)
-            .map(|session| ManagedLoopTabPort { session })
+        self.get_managed(id).map(|session| ManagedLoopTabPort {
+            session,
+            owns_lock: Mutex::new(false),
+        })
     }
 
     /// Applies an authoritative `AskingChanged` snapshot from the window.
-    /// `None` (disconnected/unreceived) must fail closed as `Unverifiable`.
-    /// Stub no-op during RED.
-    pub(crate) fn apply_asking_snapshot(&self, _sessions: Option<&[SessionId]>) {}
-
-    /// Records the trusted active conversation ID for a session (stub no-op during RED).
-    pub(crate) fn set_loop_conversation_id(
-        &self,
-        _id: SessionId,
-        _conversation_id: Option<String>,
-    ) {
+    /// `None` (disconnected/unreceived) fails closed as `Unverifiable`.
+    pub(crate) fn apply_asking_snapshot(&self, sessions: Option<&[SessionId]>) {
+        let all: Vec<Arc<ManagedSession>> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for session in all {
+            let next = match sessions {
+                None => crate::loops::QuestionState::Unverifiable,
+                Some(asking) if asking.contains(&session.id) => {
+                    crate::loops::QuestionState::OpenHere
+                }
+                Some(_) => crate::loops::QuestionState::None,
+            };
+            *session
+                .question_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = next;
+        }
+        self.bump_status_notifier();
     }
 
-    /// Attempts to acquire the exclusive per-tab delivery lock shared with
-    /// loops/messages (stub returning `None` during RED).
-    pub(crate) fn try_acquire_loop_delivery_lock(&self, _id: SessionId) -> Option<()> {
-        None
+    /// Records the trusted active conversation ID for a session (`None` fails closed).
+    pub(crate) fn set_loop_conversation_id(&self, id: SessionId, conversation_id: Option<String>) {
+        if let Some(session) = self.get_managed(id) {
+            *session
+                .conversation_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = conversation_id;
+            self.bump_status_notifier();
+        }
+    }
+
+    /// Attempts to acquire the exclusive per-tab RAII delivery lock shared
+    /// with loops and daemon deliveries. Automatically released on drop.
+    pub(crate) fn try_acquire_loop_delivery_lock(
+        &self,
+        id: SessionId,
+    ) -> Option<LoopDeliveryGuard> {
+        let session = self.get_managed(id)?;
+        let mut held = session
+            .loop_delivery_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *held {
+            return None;
+        }
+        *held = true;
+        drop(held);
+        Some(LoopDeliveryGuard { session })
     }
 
     pub fn save_layout(&self, layout: DaemonLayout) {
@@ -1369,7 +1471,9 @@ impl DaemonState {
             branch,
             last_resize: Mutex::new(None),
             question_state: Mutex::new(crate::loops::QuestionState::Unverifiable),
+            conversation_id: Mutex::new(None),
             loop_delivery_active: Mutex::new(false),
+            loop_delivery_held: Mutex::new(false),
             transport,
             _output_limiter: output_limiter,
             _status_limiter: status_limiter,
