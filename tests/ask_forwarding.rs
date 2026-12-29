@@ -50,15 +50,31 @@ struct Window {
     socket: PathBuf,
 }
 
+#[derive(Default)]
+struct Spy(std::sync::Mutex<Vec<rusterm::notify::Notification>>);
+
+impl rusterm::notify::Notifier for Spy {
+    fn send(&self, notification: &rusterm::notify::Notification) {
+        self.0.lock().expect("spy").push(notification.clone());
+    }
+}
+
 impl Window {
     fn open() -> Self {
-        Self::on(socket_path("no-daemon"))
+        Self::open_with(socket_path("no-daemon"), None, Arc::new(NoopNotifier))
     }
 
     fn on(daemon: PathBuf) -> Self {
+        Self::open_with(daemon, None, Arc::new(NoopNotifier))
+    }
+
+    fn open_with(
+        daemon: PathBuf,
+        store: Option<PathBuf>,
+        notifier: Arc<dyn rusterm::notify::Notifier>,
+    ) -> Self {
         let socket = socket_path("window");
         let for_app = socket.clone();
-        let notifier: Arc<dyn rusterm::notify::Notifier> = Arc::new(NoopNotifier);
         let clipboard = Clipboard::memory();
         let harness = Harness::open(1200., 800., move |wake| {
             rusterm::live_app_with_daemon_and_control(
@@ -74,7 +90,7 @@ impl Window {
                     })
                 },
                 clipboard.clone(),
-                None,
+                store.clone(),
                 Arc::clone(&notifier),
                 daemon.clone(),
                 Some(for_app.clone()),
@@ -2226,4 +2242,612 @@ fn cancel_and_forwarding_never_steal_focus_from_another_tab_or_terminal() {
     window.press("ask-option-0");
     window.press("ask-send");
     assert_eq!(window.answer_of(q3)["answers"][0]["chosen"], json!(["E"]));
+}
+
+#[test]
+fn designated_console_persists_across_reload_with_new_session_id_and_same_tab_id() {
+    let dir = std::env::temp_dir().join(format!(
+        "rt-console-reload-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = dir.join("workspaces.json");
+
+    let (old_console_session, old_console_uuid, old_worker_uuid) = {
+        let mut window = Window::open_with(
+            socket_path("no-daemon"),
+            Some(store.clone()),
+            Arc::new(NoopNotifier),
+        );
+        let worker = window.first_caller();
+        let console = window.open_tab(Some("ops-lead"), false);
+        window.open_tab_menu(1);
+        window.press("tab-menu-console");
+        window.rpc(
+            "tab.rename",
+            json!({ "session_id": console.session, "session_name": "renamed-lead" }),
+        );
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(&store) {
+                if let Ok(saved) = serde_json::from_str::<Value>(&raw) {
+                    if saved["workspaces"][0]["console_tab_id"] == json!(console.tab_id) {
+                        break;
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "workspaces.json did not persist console_tab_id"
+            );
+            window.harness.take_wake(Duration::from_millis(20));
+            window.harness.draw();
+        }
+        (console.session, console.tab_id, worker.tab_id)
+    };
+
+    // Reload from the saved workspaces.json. Open an extra tab first so waking
+    // the restored console tab assigns a strictly different numeric session_id
+    // while keeping the exact same tab_id.
+    let mut reloaded = Window::open_with(
+        socket_path("no-daemon"),
+        Some(store.clone()),
+        Arc::new(NoopNotifier),
+    );
+    let _extra = reloaded.open_tab(Some("extra"), false);
+    let woken_worker = reloaded.rpc("tab.focus", json!({ "session_id": old_worker_uuid }));
+    let woken_console = reloaded.rpc("tab.focus", json!({ "session_id": old_console_uuid }));
+    let new_console_session = woken_console["session_id"].as_u64().expect("session_id");
+    assert_eq!(woken_console["tab_id"], json!(old_console_uuid));
+    assert_eq!(woken_worker["tab_id"], json!(old_worker_uuid));
+    assert_ne!(
+        new_console_session, old_console_session,
+        "reload must exercise a changed numeric session_id"
+    );
+
+    let worker = Caller {
+        socket: reloaded.socket.clone(),
+        session: woken_worker["session_id"].as_u64().expect("worker session"),
+        profile: woken_worker["profile_id"]
+            .as_str()
+            .expect("profile")
+            .to_owned(),
+        tab_id: old_worker_uuid,
+    };
+
+    // Worker asks without `--to` -> must still auto-route to renamed-lead by saved tab_id.
+    let asked = worker.ask(
+        &[],
+        &call(&[question("Rel", "After reload?", &["Yes", "No"])]),
+    );
+    reloaded.rpc("tab.focus", json!({ "session_id": new_console_session }));
+    reloaded.shows("ask-panel");
+    reloaded.shows("ask-source");
+    reloaded.press("ask-option-0");
+    reloaded.press("ask-send");
+    assert_eq!(
+        reloaded.answer_of(asked),
+        json!({ "result": "answered", "answers": [{ "name": "Rel", "chosen": ["Yes"], "own": null }] })
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_source_mixed_self_ask_switches_to_busy_console_and_back_preserving_fifo_and_edit_draft() {
+    let mut window = Window::open();
+    let console_a = window.first_caller();
+    let console_b = window.open_tab(Some("console-b"), false);
+    let w1 = window.open_tab(Some("worker-1"), false);
+    let w2 = window.open_tab(Some("worker-2"), false);
+    // Console B asks its own local question BEFORE A is designated as console,
+    // so B genuinely holds its own pending front question.
+    let q_b_own = console_b.ask(
+        &[],
+        &call(&[question("BOwn", "B local front?", &["B1", "B2"])]),
+    );
+    window.focus_tab(&console_b);
+    window.until("q_b_own on B", |w| w.texts().contains("B local front?"));
+
+    // Now designate Console A (tab 0) as the workspace console.
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    // Console A receives: W1 (2-question single+multi), A self-ask, W2.
+    let q_w1 = w1.ask(
+        &[],
+        &json!({
+            "questions": [
+                {
+                    "name": "SingleQ",
+                    "question": "Pick single?",
+                    "multiple": false,
+                    "options": [
+                        { "label": "S1", "description": "First" },
+                        { "label": "S2", "description": "Second" }
+                    ]
+                },
+                {
+                    "name": "MultiQ",
+                    "question": "Pick multi?",
+                    "multiple": true,
+                    "options": [
+                        { "label": "M1", "description": "First" },
+                        { "label": "M2", "description": "Second" }
+                    ]
+                }
+            ]
+        }),
+    );
+    window.focus_tab(&console_a);
+    window.until("q_w1 shown on A", |w| w.texts().contains("Pick single?"));
+    let q_a_self = console_a.ask(
+        &[],
+        &call(&[question("ASelf", "A local question?", &["A1", "A2"])]),
+    );
+    window.until("Pending 1 / 2 on A", |w| {
+        w.texts().contains("Pending 1 / 2")
+    });
+    let q_w2 = w2.ask(&[], &call(&[question("W2Q", "From W2?", &["W2A", "W2B"])]));
+    window.until("Pending 1 / 3 on A", |w| {
+        w.texts().contains("Pending 1 / 3")
+    });
+
+    // Draft W1: S2 on Q1 (single-choice click auto-advances to Q2), M1+M2 + custom text on Q2, advance to Review, enter Edit mode on Q1.
+    window.press("ask-option-1");
+    window.until("Q2 shown", |w| w.texts().contains("Pick multi?"));
+    window.press("ask-option-0");
+    window.press("ask-option-1");
+    window.write_own("w1-multi-draft");
+    window.press("ask-send");
+    window.shows("ask-row-0");
+    window.press("ask-row-0");
+    window.shows("ask-cancel");
+
+    // Switch console A -> busy B: A keeps only q_a_self; B keeps q_b_own at front with Pending 1 / 3.
+    window.open_tab_menu(1);
+    window.press("tab-menu-console");
+    window.harness.draw();
+    assert!(!window.has("ask-source"), "A must keep only local q_a_self");
+    assert!(window.texts().contains("A local question?"));
+
+    window.focus_tab(&console_b);
+    window.until("B keeps local front with 3 total", |w| {
+        w.texts().contains("B local front?") && w.texts().contains("Pending 1 / 3")
+    });
+    assert!(
+        window.texts().contains("Next: worker-1"),
+        "B must preview moved worker-1 behind B's own question: {}",
+        window.texts()
+    );
+
+    // Switch console BACK B -> A: B keeps only q_b_own; A has q_a_self at front followed by W1, W2.
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+    window.harness.draw();
+    assert!(window.texts().contains("B local front?"));
+    assert!(!window.has("ask-queue-next"), "B must keep only q_b_own");
+
+    window.focus_tab(&console_a);
+    window.until("A has local front with W1 behind", |w| {
+        w.texts().contains("A local question?") && w.texts().contains("Pending 1 / 3")
+    });
+    assert!(window.texts().contains("Next: worker-1"));
+
+    // Answer q_a_self on A.
+    let_pass(&mut window, Duration::from_millis(600));
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(q_a_self)["answers"][0]["chosen"],
+        json!(["A1"])
+    );
+
+    // W1 becomes front on A STILL in Review Edit mode with picks and custom text intact.
+    let_pass(&mut window, Duration::from_millis(600));
+    window.until("W1 restored", |w| w.texts().contains("Pick single?"));
+    assert!(
+        window.has("ask-cancel"),
+        "W1 must preserve Review Edit mode across console round-trip"
+    );
+    window.press("ask-cancel");
+    window.shows("ask-row-0");
+    let review = window.texts();
+    assert!(review.contains("S2"), "review lost S2: {review}");
+    assert!(
+        review.contains("w1-multi-draft"),
+        "review lost custom draft: {review}"
+    );
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(q_w1),
+        json!({
+            "result": "answered",
+            "answers": [
+                { "name": "SingleQ", "chosen": ["S2"], "own": null },
+                { "name": "MultiQ", "chosen": ["M1", "M2"], "own": "w1-multi-draft" }
+            ]
+        })
+    );
+
+    // Answer W2 on A, then B's own question on B.
+    let_pass(&mut window, Duration::from_millis(600));
+    window.until("W2 shown", |w| w.texts().contains("From W2?"));
+    window.press("ask-option-1");
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(q_w2)["answers"][0]["chosen"],
+        json!(["W2B"])
+    );
+
+    window.focus_tab(&console_b);
+    let_pass(&mut window, Duration::from_millis(600));
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(q_b_own)["answers"][0]["chosen"],
+        json!(["B1"])
+    );
+}
+
+#[test]
+fn mcp_invalid_to_returns_is_error_and_mcp_cancel_or_queued_cli_timeout_preserve_other_callers() {
+    let mut window = Window::open();
+    let console = window.first_caller();
+    let w1 = window.open_tab(Some("worker-1"), false);
+    let w2 = window.open_tab(Some("worker-2"), false);
+    let w3 = window.open_tab(Some("worker-3"), false);
+    let other_ws = window.open_workspace("other-ws");
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    // 1. MCP `rusterm_ask_user` with invalid `to` (non-console & cross-workspace UUID).
+    let mut mcp1 = w1.mcp();
+    let mut mcp1_in = mcp1.stdin.take().unwrap();
+    let mcp1_out = mcp1.stdout.take().unwrap();
+    let (tx1, rx1) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(mcp1_out).lines().map_while(Result::ok) {
+            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                if val["id"] == 2 || val["id"] == 3 {
+                    let _ = tx1.send(val);
+                }
+            }
+        }
+    });
+    writeln!(
+        mcp1_in,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}})
+    )
+    .unwrap();
+    for (req_id, bad_target) in [(2, "worker-2".to_owned()), (3, other_ws.tab_id.clone())] {
+        writeln!(
+            mcp1_in,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "rusterm_ask_user",
+                    "arguments": {
+                        "to": bad_target,
+                        "questions": [question("Bad", "Invalid target?", &["A", "B"])]
+                    }
+                }
+            })
+        )
+        .unwrap();
+    }
+    mcp1_in.flush().unwrap();
+    let deadline = Instant::now() + LIMIT;
+    let mut got = Vec::new();
+    while got.len() < 2 {
+        if let Ok(v) = rx1.try_recv() {
+            got.push(v);
+            continue;
+        }
+        assert!(Instant::now() < deadline, "MCP invalid-to replies missing");
+        window.harness.take_wake(Duration::from_millis(10));
+        window.harness.draw();
+    }
+    for reply in got {
+        assert_eq!(
+            reply["result"]["isError"],
+            json!(true),
+            "invalid to must return isError=true: {reply}"
+        );
+    }
+    assert!(!window.has("ask-panel"));
+    drop(mcp1_in);
+    let _ = mcp1.wait();
+
+    // 2. Front CLI q1 + queued CLI timeout q2 + queued MCP cancel q3 + queued CLI q4.
+    let q1 = w1.ask(&[], &call(&[question("Q1", "Front q1?", &["A", "B"])]));
+    window.focus_tab(&console);
+    window.until("q1 shown", |w| w.texts().contains("Front q1?"));
+    let q2 = w2.ask(
+        &["--timeout", "1"],
+        &call(&[question("Q2", "Timeout q2?", &["C", "D"])]),
+    );
+    let mut mcp3 = w3.mcp();
+    let mut mcp3_in = mcp3.stdin.take().unwrap();
+    let mcp3_out = mcp3.stdout.take().unwrap();
+    let (tx3, rx3) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(mcp3_out).lines().map_while(Result::ok) {
+            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                if val["id"] == 9 {
+                    let _ = tx3.send(val);
+                }
+            }
+        }
+    });
+    writeln!(
+        mcp3_in,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}})
+    )
+    .unwrap();
+    writeln!(
+        mcp3_in,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "rusterm_ask_user",
+                "arguments": {
+                    "questions": [question("Q3", "Cancelled MCP q3?", &["E", "F"])]
+                }
+            }
+        })
+    )
+    .unwrap();
+    mcp3_in.flush().unwrap();
+    window.until("q3 queued", |w| w.texts().contains("Pending 1 / 3"));
+    let q4 = w2.ask(&[], &call(&[question("Q4", "Survivor q4?", &["G", "H"])]));
+    window.until("q4 queued", |w| w.texts().contains("Pending 1 / 4"));
+
+    // q2 times out cleanly while queued; cancel MCP q3.
+    let (code, out, err) = window.end_of(q2);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap(),
+        json!({ "result": "not_answered", "reason": "timeout" })
+    );
+    writeln!(
+        mcp3_in,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9}})
+    )
+    .unwrap();
+    mcp3_in.flush().unwrap();
+    window.until("queue dropped to 2", |w| {
+        w.texts().contains("Pending 1 / 2")
+    });
+
+    // Front q1 stays immediately interactive without Cmd+J.
+    assert!(
+        window
+            .harness
+            .runtime_mut()
+            .activate("ask-option-0")
+            .is_ok(),
+        "front q1 must remain unlocked when queued CLI times out / MCP cancels"
+    );
+    window.press("ask-send");
+    assert_eq!(window.answer_of(q1)["answers"][0]["chosen"], json!(["A"]));
+
+    // Survivor q4 answers cleanly and cancelled MCP q3 produces no reply.
+    let_pass(&mut window, Duration::from_millis(600));
+    window.until("q4 shown", |w| w.texts().contains("Survivor q4?"));
+    window.press("ask-option-1");
+    window.press("ask-send");
+    assert_eq!(window.answer_of(q4)["answers"][0]["chosen"], json!(["H"]));
+    assert!(rx3.try_recv().is_err(), "cancelled MCP q3 must not reply");
+    drop(mcp3_in);
+    let _ = mcp3.wait();
+}
+
+#[test]
+fn notifier_spy_privacy_store_isolation_and_native_permission_trust_passthrough() {
+    let dir = std::env::temp_dir().join(format!(
+        "rt-ask-privacy-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = dir.join("workspaces.json");
+
+    let spy = Arc::new(Spy::default());
+    let mut window = Window::open_with(
+        socket_path("no-daemon"),
+        Some(store.clone()),
+        Arc::clone(&spy) as Arc<dyn rusterm::notify::Notifier>,
+    );
+    let console = window.first_caller();
+    let w1 = window.open_tab(Some("worker-1"), false);
+    let w2 = window.open_tab(Some("worker-2"), false);
+    let docs = window.open_tab(Some("docs"), false);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    // Keep console hidden while focusing docs.
+    window.focus_tab(&docs);
+    let_pass(&mut window, Duration::from_millis(600));
+
+    // Native permission OSC 7501 & non-AskUserQuestion hooks stay outside forwarding.
+    window.rpc(
+        "tab.send",
+        json!({
+            "session_id": w1.session,
+            "text": "printf '\\033]7501;state=blocked:kind=permission:app=claude-code\\007'",
+        }),
+    );
+    let deadline = Instant::now() + LIMIT;
+    while window.rpc("tab.status", json!({ "session_id": w1.session }))["status"]
+        != json!("waiting")
+    {
+        assert!(Instant::now() < deadline, "w1 permission state not seen");
+        window.harness.take_wake(Duration::from_millis(20));
+        window.harness.draw();
+    }
+    assert!(!window.has("ask-panel") && !window.has("ask-forwarded"));
+
+    for tool_name in ["Bash", "TrustFolder"] {
+        let mut cmd = Command::new(BIN);
+        cmd.alone();
+        w1.environment(&mut cmd);
+        let child = start(
+            cmd.args(["ask-hook", "claude", "--timeout", "1"]),
+            &json!({"tool_name": tool_name, "tool_input": {}}).to_string(),
+        );
+        let (code, out, err) = window.end_of(child);
+        assert_eq!(code, 0, "{tool_name}: {err}");
+        assert!(
+            out.trim().is_empty(),
+            "{tool_name} hook must stay empty: {out}"
+        );
+    }
+    assert!(!window.has("ask-panel") && !window.has("ask-forwarded"));
+
+    // Clear prior OSC notification; test forwarded ask notification privacy & deduplication.
+    spy.0.lock().unwrap().clear();
+    let_pass(&mut window, Duration::from_millis(600));
+    let mut q1 = w1.ask(
+        &[],
+        &json!({
+            "questions": [{
+                "name": "Priv",
+                "question": "SecretPrompt991?",
+                "multiple": false,
+                "options": [
+                    { "label": "SecretChoice882", "description": "SecretDesc773" },
+                    { "label": "Alt", "description": "Other" }
+                ]
+            }]
+        }),
+    );
+    let deadline = Instant::now() + LIMIT;
+    while spy.0.lock().unwrap().is_empty() {
+        if Instant::now() >= deadline {
+            let c_stat = window.rpc("tab.status", json!({ "session_id": console.session }));
+            let w_stat = window.rpc("tab.status", json!({ "session_id": w1.session }));
+            let d_stat = window.rpc("tab.status", json!({ "session_id": docs.session }));
+            let q1_state = q1.try_wait().unwrap();
+            panic!(
+                "notification never sent! console={c_stat} w1={w_stat} docs={d_stat} q1={q1_state:?}"
+            );
+        }
+        window.harness.take_wake(Duration::from_millis(10));
+        window.harness.draw();
+    }
+    let q2 = w2.ask(&[], &call(&[question("Q2", "Second secret?", &["X", "Y"])]));
+    let_pass(&mut window, Duration::from_millis(300));
+    {
+        let notes = spy.0.lock().unwrap();
+        assert_eq!(
+            notes.len(),
+            1,
+            "forwarded ask must send exactly 1 notification (no duplicate for origin or queued q2): {notes:?}"
+        );
+        assert!(
+            notes[0].title.ends_with("needs an answer"),
+            "unexpected notification title: {:?}",
+            notes[0]
+        );
+        assert_eq!(
+            notes[0].body, "A question is waiting in the window",
+            "unexpected notification body: {:?}",
+            notes[0]
+        );
+        let combined = format!("{} {}", notes[0].title, notes[0].body);
+        assert!(
+            !combined.contains("SecretPrompt991")
+                && !combined.contains("SecretChoice882")
+                && !combined.contains("SecretDesc773"),
+            "notification leaked Q/A text: {combined}"
+        );
+    }
+
+    // Check workspaces.json while questions are waiting: keeps console_tab_id, no waiting/Q/A state.
+    let deadline = Instant::now() + LIMIT;
+    let raw_waiting = loop {
+        if let Ok(raw) = std::fs::read_to_string(&store) {
+            if raw.contains(&console.tab_id) {
+                break raw;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "workspaces.json missing console_tab_id"
+        );
+        window.harness.take_wake(Duration::from_millis(20));
+        window.harness.draw();
+    };
+    assert!(raw_waiting.contains("\"console_tab_id\""));
+    for forbidden in [
+        "SecretPrompt991",
+        "SecretChoice882",
+        "SecretDesc773",
+        "\"asking\"",
+        "\"forwarded_waiting\"",
+    ] {
+        assert!(
+            !raw_waiting.contains(forbidden),
+            "workspaces.json leaked {forbidden}: {raw_waiting}"
+        );
+    }
+    // Console (tab 0) and ask-only origin worker-2 (tab 2) must not persist any waiting status.
+    // (worker-1 carries `last_status: "waiting"` solely from its native OSC 7501 permission report.)
+    let saved_waiting: Value = serde_json::from_str(&raw_waiting).unwrap();
+    let saved_tabs = saved_waiting["workspaces"][0]["tabs"].as_array().unwrap();
+    assert!(
+        saved_tabs[0].get("last_status").is_none(),
+        "console tab must not persist ask waiting status: {}",
+        saved_tabs[0]
+    );
+    assert!(
+        saved_tabs[2].get("last_status").is_none(),
+        "ask-only worker-2 tab must not persist forwarded waiting status: {}",
+        saved_tabs[2]
+    );
+
+    // Answer both with custom text; verify neither workspaces.json nor msg.history leaks Q/A.
+    window.focus_tab(&console);
+    window.shows("ask-panel");
+    window.write_own("SecretOwn664");
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(q1)["answers"][0]["own"],
+        json!("SecretOwn664")
+    );
+    let_pass(&mut window, Duration::from_millis(600));
+    window.press("ask-option-0");
+    window.press("ask-send");
+    window.answer_of(q2);
+
+    let raw_after = std::fs::read_to_string(&store).unwrap_or_default();
+    let hist = window.rpc("msg.history", json!({})).to_string();
+    for secret in [
+        "SecretPrompt991",
+        "SecretChoice882",
+        "SecretDesc773",
+        "SecretOwn664",
+    ] {
+        assert!(
+            !raw_after.contains(secret),
+            "store leaked {secret}: {raw_after}"
+        );
+        assert!(
+            !hist.contains(secret),
+            "msg.history leaked {secret}: {hist}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
