@@ -15,11 +15,11 @@ Each part is useful alone. Code starts after
 
 | Part | What the user gets |
 |---|---|
-| 1. New work ([#440](https://github.com/chrischeng-c4/rusterm/issues/440)) | `rusterm wt new --agent codex` ([agent-launch.md](agent-launch.md), [new-work.md](new-work.md#codex)) |
-| 2. Typed `codex` ([#441](https://github.com/chrischeng-c4/rusterm/issues/441), Rusterm emits `RUSTERM_AGENT_ARGS`; typed shell requires [rush#366](https://github.com/chrischeng-c4/rush/issues/366)) | A `codex` that the user types runs without the shared server |
+| 1. New work ([#440](https://github.com/chrischeng-c4/rusterm/issues/440)) & existing directory ([#494](https://github.com/chrischeng-c4/rusterm/issues/494)) | `rusterm wt new --agent codex` and `rusterm tab open --cwd <dir> --agent codex` ([agent-launch.md](agent-launch.md), [new-work.md](new-work.md#codex)) |
+| 2. Typed `codex` ([#441](https://github.com/chrischeng-c4/rusterm/issues/441), paired Rush 0.9.4 [rush#366](https://github.com/chrischeng-c4/rush/issues/366)) | A `codex` typed in a new integrated Rush 0.9.4 tab runs with `--no-daemon` (without the shared server); already-open shells keep their old environment |
 | 3. State and messages ([#442](https://github.com/chrischeng-c4/rusterm/issues/442), after [#438](https://github.com/chrischeng-c4/rusterm/issues/438)) | Messages between tabs work |
 | 4. Resume ([#443](https://github.com/chrischeng-c4/rusterm/issues/443), with [#412](https://github.com/chrischeng-c4/rusterm/issues/412)) | A tab comes back to its conversation |
-| 5. Start text and skills ([#444](https://github.com/chrischeng-c4/rusterm/issues/444), after #422; `wt new` wired in Rusterm, typed `codex` requires [rush#366](https://github.com/chrischeng-c4/rush/issues/366)) | Codex knows that it runs in Rusterm |
+| 5. Start text and skills ([#444](https://github.com/chrischeng-c4/rusterm/issues/444), after #422; paired Rush 0.9.4 [rush#366](https://github.com/chrischeng-c4/rush/issues/366)) | Codex knows that it runs in Rusterm (in `wt new`, `tab open --cwd <dir> --agent codex`, and typed `codex` in a new integrated Rush 0.9.4 tab) |
 
 Nothing here has a new screen. If a part gets one, it goes to Claude Design first.
 

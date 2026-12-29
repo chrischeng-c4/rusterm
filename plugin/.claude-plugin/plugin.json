@@ -1,5 +1,5 @@
 {
   "name": "rusterm",
-  "version": "0.9.3",
+  "version": "0.9.4",
   "description": "Start separate work from a Rusterm tab: a new worktree, tab and agent."
 }

@@ -90,7 +90,7 @@ Rusterm 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源�
   全部都沒有時，分頁顯示錯誤。
 - 啟動 `rush` 時會以 login shell（`-l`）啟動，確保直接取得完整開發環境 `PATH` 與 locale。
 - 子行程的環境：`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=rusterm`；
-  `TERM_PROGRAM_VERSION` 是 Rusterm 版本（`rusterm --version` 開頭的版本號，例如 `0.9.3`），
+  `TERM_PROGRAM_VERSION` 是 Rusterm 版本（`rusterm --version` 開頭的版本號，例如 `0.9.4`），
   `LC_TERMINAL=rusterm` 與 `LC_TERMINAL_VERSION`（同一版本號）可透過 ssh 的 `SendEnv LC_*` 帶到遠端。
   每個分頁有 `RUSTERM_TAB_ID`：建立分頁時產生的 UUID，隨 workspace 一起保存；重新啟動、
   重新連上 `rustermd`、移動、釘選、排序與 `tab reopen` 都不會改變它。舊版保存的分頁在第一次載入時取得 id。
@@ -225,7 +225,7 @@ Rusterm 在原工作目錄開一個暫時分頁。原命令等待，結束時只
 Rusterm 在分頁裡的 agent 啟動時提供[啟動提示](docs/agent-context.md)，讓 agent 知道如何查詢自己的身分、探索 workspace、開分頁與協調其他 agent。提示只含固定文字與變數名稱，不掃描專案或讀取分頁內容，也不修改 `~/.claude`、`~/.gemini`、`CLAUDE.md` 或 `AGENTS.md`。詳見[啟動 hook](docs/start-hook.md)。
 
 - **Claude Code** 由 Rusterm plugin 裡的 `SessionStart` hook 取得提示，任何 shell 都一樣；啟動、接續、`/clear` 和壓縮對話後都會有一份。`rusterm wt new` 啟動的 `claude` 仍以 `--append-system-prompt` 附加。比舊版的 system prompt 位置弱一些。
-- **agy** 由 hook 取得提示。自己輸入的 `agy` 需要支援此功能的 Rush（[rush#366](https://github.com/chrischeng-c4/rush/issues/366)）；`rusterm wt new --agent agy` 不需要。
+- **agy 與 codex** 由 hook 取得提示。在 Rusterm 0.9.4 與配對的 Rush 0.9.4（[rush#366](https://github.com/chrischeng-c4/rush/issues/366)）開啟整合後的新分頁中，直接輸入 `agy` 或 `codex` 就會自動帶入隔離參數（`--no-server`／`--no-daemon`）與啟動 hook（不寫入 agent 設定，也不會代答信任或權限提示）；既有的舊 shell 沿用舊環境，更新後的重啟方式依 `rusterm update` 的判斷，不保證所有情況都能保留舊服務。詳見[統一啟動規格](docs/agent-launch.md)。
 - **MCP** 已連上 `rusterm mcp` 的客戶端會在初始化收到 `instructions`。是否將它帶給模型由客戶端決定。未自動註冊或變更任何 agent 的設定。
 - **手動查閱** 任何 agent 或使用者都能執行 `rusterm help agent`，查看啟動提示和[操作範例](docs/agent-guide.md)。查說明不需要啟動視窗、連線或取得其他分頁的資料。
 
@@ -233,7 +233,7 @@ Rusterm 在分頁裡的 agent 啟動時提供[啟動提示](docs/agent-context.m
 
 ## 一個指令開始新工作
 
-`rusterm wt new <name> --prompt "…"` 會從最新的 `origin/main` 開新的 worktree 和分支、在裡面開一個分頁，並啟動帶著第一個任務的 Claude Code。資料夾或分支已經存在時會停下，不沿用舊的。`--model` 和 `--effort`（`low`、`medium`、`high`、`xhigh`、`max`）交給 Claude Code。`--agent agy` 改為啟動 Antigravity CLI。每個分頁可以有一個名稱（`--session-name`，之後用 `rusterm tab rename` 修改），詳見[名稱](docs/pane-names.md)。MCP 工具 `rusterm_new_worktree` 做同一件事。詳見[新工作](docs/new-work.md)。
+`rusterm wt new <name> --prompt "…"` 會從最新的 `origin/main` 開新的 worktree 和分支、在裡面開一個分頁，並啟動帶著第一個任務的 Claude Code（`--agent claude|agy|codex` 可切換不同 agent）。資料夾或分支已經存在時會停下，不沿用舊的。`--model` 交給所選 agent，`--effort`（`low`、`medium`、`high`、`xhigh`、`max`）支援 `claude` 與 `agy`。若要在已有資料夾直接開分頁啟動 agent（不建新 worktree），使用 `rusterm tab open --cwd <dir> --agent <agent>`（MCP 對應 `rusterm_open_tab`）。每個分頁可以有一個名稱（`--session-name`，之後用 `rusterm tab rename` 修改），詳見[名稱](docs/pane-names.md)。MCP 工具 `rusterm_new_worktree` 與 `wt new` 做同一件事。詳見[新工作](docs/new-work.md)與[統一啟動規格](docs/agent-launch.md)。
 
 App 設定的 **Rusterm Skills and Startup Text**（預設 On）讓 Rusterm 分頁裡的 Claude Code 有 `/rusterm:new-wt` skill（需 Claude Code 2.1.280 以上）和關於 Rusterm 分頁的啟動文字，不用手動安裝。Off 就是一般終端機。變更只影響之後開的分頁。
 
