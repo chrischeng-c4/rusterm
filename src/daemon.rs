@@ -648,30 +648,43 @@ impl ManagedLoopTabPort {
         }
     }
 
-    fn release_owned_lock(&self) {
+    fn release_owned_lock(&self) -> Vec<u8> {
+        let mut held = self
+            .session
+            .loop_delivery_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut owns = self
+            .owns_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !*owns {
+            return Vec::new();
+        }
+        *owns = false;
         *self
             .session
             .loop_delivery_active
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = false;
-        let mut owns = self
-            .owns_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if *owns {
-            *owns = false;
-            *self
+        let keys = std::mem::take(
+            &mut *self
                 .session
-                .loop_delivery_held
+                .buffered_human_keys
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = false;
-        }
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        *held = false;
+        keys
     }
 }
 
 impl Drop for ManagedLoopTabPort {
     fn drop(&mut self) {
-        self.release_owned_lock();
+        let keys = self.release_owned_lock();
+        if !keys.is_empty() {
+            let _ = self.session.transport.write_user(&keys);
+        }
     }
 }
 
@@ -865,6 +878,9 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
     }
 
     fn paste_only(&self, text: &str) -> Result<(), crate::loops::LoopError> {
+        use crate::input_box::Content;
+        use crate::loops::{JobIdentity, QuestionState};
+
         {
             let mut held = self
                 .session
@@ -874,6 +890,55 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
             if *held {
                 return Err(crate::loops::LoopError::DuplicateAttempt);
             }
+            // Re-check all safety gates while holding the delivery lock so a
+            // question, draft, or identity change arriving between observe()
+            // and paste_only() can never be overwritten or ignored.
+            let question = *self
+                .session
+                .question_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if question != QuestionState::None {
+                return Err(crate::loops::LoopError::StoreFailed(
+                    "source question state is not clear".into(),
+                ));
+            }
+            if self.session.transport.user_half_written() {
+                return Err(crate::loops::LoopError::StoreFailed(
+                    "user has half-written input".into(),
+                ));
+            }
+            let box_ok = matches!(
+                read_loop_input_box(&self.session).as_ref(),
+                Some(b)
+                    if !b.menu
+                        && !b.shell
+                        && !b.cut
+                        && !b.stashed
+                        && matches!(b.content, Content::Empty)
+            );
+            if !box_ok {
+                return Err(crate::loops::LoopError::StoreFailed(
+                    "input box is not empty or unrecognized".into(),
+                ));
+            }
+            let live_job = self
+                .session
+                .transport
+                .terminal()
+                .loop_status_snapshot(None)
+                .and_then(|s| s.job_id.zip(s.job_generation))
+                .map(|(job_id, generation)| JobIdentity { job_id, generation });
+            if live_job.is_none() {
+                return Err(crate::loops::LoopError::StoreFailed(
+                    "no verifiable foreground job".into(),
+                ));
+            }
+            if self.live_conversation_id(live_job).is_none() {
+                return Err(crate::loops::LoopError::StoreFailed(
+                    "no trusted live conversation id".into(),
+                ));
+            }
             *held = true;
             *self
                 .owns_lock
@@ -881,7 +946,10 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
                 .unwrap_or_else(PoisonError::into_inner) = true;
         }
         if let Err(err) = self.session.transport.loop_paste_only(text) {
-            self.release_owned_lock();
+            let keys = self.release_owned_lock();
+            if !keys.is_empty() {
+                let _ = self.session.transport.write_user(&keys);
+            }
             return Err(crate::loops::LoopError::StoreFailed(err.to_string()));
         }
         *self
@@ -896,16 +964,29 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
         use crate::input_box::Content;
         use crate::terminal::State;
 
-        let mut active = self
-            .session
-            .loop_delivery_active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !*active {
-            return (crate::loops::EnterConfirm::NotSent, 0);
+        {
+            let held = self
+                .session
+                .loop_delivery_held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let owns = *self
+                .owns_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !owns || !*held {
+                return (crate::loops::EnterConfirm::NotSent, 0);
+            }
+            let mut active = self
+                .session
+                .loop_delivery_active
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !*active {
+                return (crate::loops::EnterConfirm::NotSent, 0);
+            }
+            *active = false;
         }
-        *active = false;
-        drop(active);
 
         let before = self.session.transport.terminal().loop_status_snapshot(None);
         let before_seq = before.as_ref().map_or(0, |s| s.report_seq);
@@ -964,8 +1045,7 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
     }
 
     fn drain_buffered_human_keys(&self) -> Vec<u8> {
-        self.release_owned_lock();
-        Vec::new()
+        self.release_owned_lock()
     }
 }
 
@@ -991,6 +1071,8 @@ struct ManagedSession {
     loop_delivery_active: Mutex<bool>,
     /// Exclusive per-tab delivery lock flag backed by RAII [`LoopDeliveryGuard`].
     loop_delivery_held: Mutex<bool>,
+    /// Human keystrokes buffered in arrival order while `loop_delivery_held` is true.
+    buffered_human_keys: Mutex<Vec<u8>>,
     transport: Arc<InProcessTransport>,
     /// Keeps per-session rate limiters alive until the session is closed.
     _output_limiter: Arc<wake::Limiter>,
@@ -1664,6 +1746,7 @@ impl DaemonState {
             conversation_producer: Mutex::new(Some(default_producer)),
             loop_delivery_active: Mutex::new(false),
             loop_delivery_held: Mutex::new(false),
+            buffered_human_keys: Mutex::new(Vec::new()),
             transport,
             _output_limiter: output_limiter,
             _status_limiter: status_limiter,
@@ -2329,6 +2412,20 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
                     };
                 }
             };
+            {
+                let held = session
+                    .loop_delivery_held
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if *held {
+                    session
+                        .buffered_human_keys
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .extend_from_slice(&bytes);
+                    return DaemonResponse::Ok;
+                }
+            }
             match session.transport.write_user(&bytes) {
                 Ok(()) => DaemonResponse::Ok,
                 Err(err) => DaemonResponse::Error {
@@ -3245,10 +3342,59 @@ mod tests {
     }
 
     #[test]
+    fn managed_port_bracketed_cat_without_box_or_live_identity_refuses_paste_and_leaves_lock_free()
+    {
+        use crate::loops::{BoxState, EnterConfirm, LoopTabPort, QuestionState};
+
+        let (state, info) = spawn_bracketed_cat_in_daemon();
+        let port = state.loop_tab_port(info.id).expect("port");
+
+        // Phase 1: default Unverifiable question state must refuse paste_only.
+        assert_eq!(port.observe().question, QuestionState::Unverifiable);
+        assert!(
+            port.paste_only("blocked while unverifiable").is_err(),
+            "bracketed cat without asking snapshot must refuse paste_only"
+        );
+        assert_eq!(
+            port.confirm_and_submit_enter(),
+            (EnterConfirm::NotSent, 0),
+            "refused paste must send 0 Enter"
+        );
+        assert!(
+            state.try_acquire_loop_delivery_lock(info.id).is_some(),
+            "refused paste must leave per-tab lock free"
+        );
+
+        // Phase 2: even with explicit empty asking snapshot, missing recognized
+        // empty box, live job, and trusted conversation must still fail closed.
+        state.apply_asking_snapshot(Some(&[]));
+        let obs = port.observe();
+        assert_eq!(obs.question, QuestionState::None);
+        assert_ne!(obs.box_state, BoxState::Empty);
+        assert!(obs.live_job.is_none());
+        assert!(obs.conversation_id.is_none());
+        assert!(
+            port.paste_only("blocked without box or live identity")
+                .is_err(),
+            "bracketed cat without recognized box or live identity must still refuse paste_only"
+        );
+        assert_eq!(
+            port.confirm_and_submit_enter(),
+            (EnterConfirm::NotSent, 0),
+            "refused paste must still send 0 Enter"
+        );
+        assert!(
+            state.try_acquire_loop_delivery_lock(info.id).is_some(),
+            "refused paste must leave per-tab lock free"
+        );
+        state.shutdown();
+    }
+
+    #[test]
     fn managed_session_loop_port_paste_and_enter_do_not_bump_user_seq() {
         use crate::loops::LoopTabPort;
 
-        let (state, info) = spawn_bracketed_cat_in_daemon();
+        let (state, info, _obs) = spawn_empty_claude_tui_in_daemon();
         let port = state
             .loop_tab_port(info.id)
             .expect("loop_tab_port implemented");
@@ -3359,7 +3505,7 @@ mod tests {
     fn daemon_asking_mid_flight_blocks_enter_on_pre_enter_observe() {
         use crate::loops::{LoopTabPort, QuestionState};
 
-        let (state, info) = spawn_bracketed_cat_in_daemon();
+        let (state, info, _obs) = spawn_empty_claude_tui_in_daemon();
         let port = state.loop_tab_port(info.id).expect("port");
 
         // Establish a known clear baseline with the already-implemented setter
@@ -3549,7 +3695,7 @@ mod tests {
     fn managed_loop_port_conversation_switch_same_pgid_blocks_enter_and_unknown_never_falls_back() {
         use crate::loops::LoopTabPort;
 
-        let (state, info) = spawn_bracketed_cat_in_daemon();
+        let (state, info, _obs) = spawn_empty_claude_tui_in_daemon();
         let port = state.loop_tab_port(info.id).expect("port");
         let active = Arc::new(Mutex::new(Some("conv-a".to_owned())));
         let active_cb = Arc::clone(&active);
@@ -3592,7 +3738,7 @@ mod tests {
     fn managed_port_pre_enter_rejects_missing_or_mismatched_paste_echo() {
         use crate::loops::LoopTabPort;
 
-        let (state, info) = spawn_bracketed_cat_in_daemon();
+        let (state, info, _obs) = spawn_empty_claude_tui_in_daemon();
         let port = state.loop_tab_port(info.id).expect("port");
         port.paste_only("actual-paste-text").expect("paste ok");
 
@@ -3611,7 +3757,7 @@ mod tests {
     fn managed_port_enter_without_verified_submit_ack_returns_unknown_not_confirmed() {
         use crate::loops::{EnterConfirm, LoopTabPort};
 
-        let (state, info) = spawn_bracketed_cat_in_daemon();
+        let (state, info, _obs) = spawn_empty_claude_tui_in_daemon();
         let port = state.loop_tab_port(info.id).expect("port");
         port.paste_only("hello").expect("paste ok");
 
@@ -3783,32 +3929,7 @@ mod tests {
     fn spawn_responder_claude_box_in_daemon(
         after_enter_printf: &str,
     ) -> (Arc<DaemonState>, SessionInfo) {
-        let state = Arc::new(DaemonState::new());
-        let edge = "─".repeat(80);
-        // Launch the synthetic TUI inside an independent foreground process
-        // group via `set -m` so OSC 7501 reports carry a real non-shell
-        // `sender` (PGID) and verifiable `leader_born` generation.
-        let inner = format!(
-            "printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ hello loop\\r\\n%s\\r\\nready\\033[2;13H' '{edge}' '{edge}'; \
-             IFS= read -r _unused; \
-             printf {after_enter_printf}; \
-             exec /bin/cat"
-        );
-        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
-            "-c",
-            "set -m; /bin/sh -c \"$1\" rusterm-fg",
-            "rusterm-shell",
-            &inner,
-        ]);
-        options.alone();
-        let info = state
-            .spawn_session(SpawnSessionRequest::from_options(
-                "ws".into(),
-                options,
-                false,
-            ))
-            .expect("spawn synthetic responder in daemon");
-        let _obs = wait_for_responder_ready(&state, &info, false);
+        let (state, info, _obs) = spawn_empty_claude_tui_with_after_enter(after_enter_printf);
         (state, info)
     }
 
@@ -3979,8 +4100,13 @@ mod tests {
             .expect("spawn delayed echo responder");
         let before = wait_for_responder_ready(&state, &info, true);
         // Fresh sessions start with QuestionState::Unverifiable (fail-closed).
-        // Inject an explicit synthetic snapshot confirming no open questions.
+        // Inject an explicit synthetic snapshot confirming no open questions
+        // and a synthetic trusted conversation producer.
         state.apply_asking_snapshot(Some(&[]));
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-delayed-echo".to_owned()))),
+        );
 
         let port = state.loop_tab_port(info.id).expect("port");
         assert_eq!(port.observe().question, crate::loops::QuestionState::None);
@@ -4023,17 +4149,9 @@ mod tests {
         state.shutdown();
     }
 
-    /// Reusable synthetic TUI for lock tests: starts from a truly **empty**
-    /// Claude Code box inside an independent foreground process group (`set -m`),
-    /// disables PTY echo/canonical mode with a bounded 2.0s read timeout,
-    /// renders `❯ hello loop` ONLY after reading the exact 22-byte bracketed
-    /// paste (`\x1b[200~hello loop\x1b[201~`), and emits root `Working` plus
-    /// clears the box ONLY after reading a single Enter (`\r`, `0x0d`).
-    fn spawn_empty_claude_tui_in_daemon() -> (
-        Arc<DaemonState>,
-        SessionInfo,
-        crate::loops::TabObservation,
-    ) {
+    fn spawn_empty_claude_tui_with_after_enter(
+        after_enter_printf: &str,
+    ) -> (Arc<DaemonState>, SessionInfo, crate::loops::TabObservation) {
         use crate::loops::{BoxState, LoopTabPort, QuestionState};
 
         let state = Arc::new(DaemonState::new());
@@ -4046,7 +4164,7 @@ mod tests {
                printf '\\033[2;1H\\033[K❯ hello loop\\033[2;13H'; \
                enter=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
                if [ \"$enter\" = '0d' ]; then \
-                 printf '\\033]7501;state=working:app=claude-code\\007\\033[2;1H\\033[K❯ \\033[4;1H\\033[Kworking\\033[2;3H'; \
+                 printf {after_enter_printf}; \
                else \
                  printf '\\033[2;1H\\033[K❯ ENTER_MISMATCH\\033[2;17H'; \
                fi; \
@@ -4082,6 +4200,18 @@ mod tests {
         assert!(obs.live_job.is_some());
         assert_eq!(obs.conversation_id.as_deref(), Some("conv-lock-test"));
         (state, info, obs)
+    }
+
+    /// Reusable synthetic TUI for lock tests: starts from a truly **empty**
+    /// Claude Code box inside an independent foreground process group (`set -m`),
+    /// disables PTY echo/canonical mode with a bounded 2.0s read timeout,
+    /// renders `❯ hello loop` ONLY after reading the exact 22-byte bracketed
+    /// paste (`\x1b[200~hello loop\x1b[201~`), and emits root `Working` plus
+    /// clears the box ONLY after reading a single Enter (`\r`, `0x0d`).
+    fn spawn_empty_claude_tui_in_daemon(
+    ) -> (Arc<DaemonState>, SessionInfo, crate::loops::TabObservation) {
+        let after = "'\\033]7501;state=working:app=claude-code\\007\\033[2;1H\\033[K❯ \\033[4;1H\\033[Kworking\\033[2;3H'";
+        spawn_empty_claude_tui_with_after_enter(after)
     }
 
     #[test]
