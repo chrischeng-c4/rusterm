@@ -1745,3 +1745,232 @@ fn auto_ask_blocks_both_origin_and_console_until_answered() {
     hears(&mut window, &asking, &[]);
     daemon.shutdown();
 }
+
+#[test]
+fn console_last_question_cancel_keeps_notice_locked_until_cmd_j_jumps_and_clears_lock() {
+    let mut window = Window::open();
+    let console = window.first_caller();
+    let worker = window.open_tab(Some("auth-worker"), false);
+    let other = window.open_workspace("other-proj");
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    let mut last_q = worker.ask(&[], &call(&[question("Last", "Last q?", &["A", "B"])]));
+    window.until("last_q shown on console", |w| w.texts().contains("Last q?"));
+    let other_q = other.ask(&[], &call(&[question("Oth", "Other ws q?", &["X", "Y"])]));
+    let deadline = Instant::now() + LIMIT;
+    while window.rpc("tab.status", json!({ "session_id": other.session }))["status"]
+        != json!("waiting")
+    {
+        assert!(Instant::now() < deadline, "other_q did not become waiting");
+        window.harness.take_wake(Duration::from_millis(20));
+        window.harness.draw();
+    }
+
+    // Focus console's last question option directly, then kill caller.
+    window.focus_tab(&console);
+    focus_id(&mut window, "ask-option-0");
+    last_q.kill().unwrap();
+    last_q.wait().unwrap();
+    window.shows("ask-notice");
+    assert_eq!(window.focused().as_deref(), Some("ask-notice"));
+
+    // Tab, Shift+Tab, Enter, Space must remain trapped on ask-notice.
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    window.key(Key::Tab, Modifiers::default());
+    assert_eq!(
+        window.focused().as_deref(),
+        Some("ask-notice"),
+        "Tab must stay trapped on last forwarded safe notice"
+    );
+    window.key(Key::Tab, shift);
+    assert_eq!(
+        window.focused().as_deref(),
+        Some("ask-notice"),
+        "Shift+Tab must stay trapped on last forwarded safe notice"
+    );
+    window.key(Key::Enter, Modifiers::default());
+    window.key(Key::Space, Modifiers::default());
+    assert_eq!(window.focused().as_deref(), Some("ask-notice"));
+
+    // Cmd+J jumps straight to other-proj's waiting panel and clears console's lock.
+    window.key(Key::Character("j".into()), cmd_j());
+    let on = window.focused().unwrap_or_default();
+    assert!(
+        on.starts_with("ask-option-"),
+        "Cmd+J must jump to other waiting tab's option, got {on}"
+    );
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(other_q)["answers"][0]["chosen"],
+        json!(["X"])
+    );
+
+    // A future question routed back to console must NOT stay locked.
+    window.focus_tab(&console);
+    let next_q = worker.ask(&[], &call(&[question("Next", "Future q?", &["N1", "N2"])]));
+    window.until("next_q shown on console", |w| {
+        w.texts().contains("Future q?")
+    });
+    assert!(
+        window
+            .harness
+            .runtime_mut()
+            .activate("ask-option-0")
+            .is_ok(),
+        "future question on console must be immediately interactive after Cmd+J cleared lock"
+    );
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(next_q)["answers"][0]["chosen"],
+        json!(["N1"])
+    );
+}
+
+#[test]
+fn console_a_and_b_both_cancel_then_cmd_j_leaves_future_question_unlocked() {
+    let mut window = Window::open();
+    let console = window.first_caller();
+    let wa = window.open_tab(Some("worker-a"), false);
+    let wb = window.open_tab(Some("worker-b"), false);
+    let wc = window.open_tab(Some("worker-c"), false);
+    let other = window.open_workspace("other-proj");
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    let mut qa = wa.ask(&[], &call(&[question("QA", "Cancel A?", &["A1", "A2"])]));
+    window.until("qa shown", |w| w.texts().contains("Cancel A?"));
+    let mut qb = wb.ask(&[], &call(&[question("QB", "Cancel B?", &["B1", "B2"])]));
+    window.until("qb queued", |w| w.texts().contains("Pending 1 / 2"));
+    let other_q = other.ask(&[], &call(&[question("Oth", "Other q?", &["O1", "O2"])]));
+    let deadline = Instant::now() + LIMIT;
+    while window.rpc("tab.status", json!({ "session_id": other.session }))["status"]
+        != json!("waiting")
+    {
+        assert!(Instant::now() < deadline, "other_q did not become waiting");
+        window.harness.take_wake(Duration::from_millis(20));
+        window.harness.draw();
+    }
+
+    // Focus A directly, cancel A (locks B), then cancel B too (0 waiting on console).
+    window.focus_tab(&console);
+    focus_id(&mut window, "ask-option-0");
+    qa.kill().unwrap();
+    qa.wait().unwrap();
+    window.shows("ask-notice");
+    assert_eq!(window.focused().as_deref(), Some("ask-notice"));
+
+    qb.kill().unwrap();
+    qb.wait().unwrap();
+    window.gone("ask-panel");
+    window.shows("ask-notice");
+
+    // Tab/Shift+Tab still stay on notice while locked.
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    window.key(Key::Tab, Modifiers::default());
+    assert_eq!(
+        window.focused().as_deref(),
+        Some("ask-notice"),
+        "Tab must stay trapped after A and B both cancel"
+    );
+    window.key(Key::Tab, shift);
+    assert_eq!(window.focused().as_deref(), Some("ask-notice"));
+
+    // Cmd+J jumps to other-proj and clears console's lock.
+    window.key(Key::Character("j".into()), cmd_j());
+    let on = window.focused().unwrap_or_default();
+    assert!(
+        on.starts_with("ask-option-"),
+        "expected option focus, got {on}"
+    );
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(other_q)["answers"][0]["chosen"],
+        json!(["O1"])
+    );
+
+    // Worker C sends a new question to console -> must NOT be locked!
+    let qc = wc.ask(&[], &call(&[question("QC", "Fresh C?", &["C1", "C2"])]));
+    window.focus_tab(&console);
+    window.until("qc shown on console", |w| w.texts().contains("Fresh C?"));
+    assert!(
+        window
+            .harness
+            .runtime_mut()
+            .activate("ask-option-0")
+            .is_ok(),
+        "future question C on console must not remain locked after A+B cancel + Cmd+J"
+    );
+    window.press("ask-send");
+    assert_eq!(window.answer_of(qc)["answers"][0]["chosen"], json!(["C1"]));
+}
+
+#[test]
+fn escape_on_notice_copy_and_dismiss_buttons_unlocks_safe_notice_without_clipboard() {
+    let mut window = Window::open();
+    let console = window.first_caller();
+    let term_id = format!("terminal-input-{}", console.session);
+    let wa = window.open_tab(Some("worker-a"), false);
+    let wb = window.open_tab(Some("worker-b"), false);
+    let wc = window.open_tab(Some("worker-c"), false);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    let mut qa = wa.ask(&[], &call(&[question("QA", "Q A?", &["A1", "A2"])]));
+    window.until("qa shown", |w| w.texts().contains("Q A?"));
+    let mut qb = wb.ask(&[], &call(&[question("QB", "Q B?", &["B1", "B2"])]));
+    window.until("qb queued", |w| w.texts().contains("Pending 1 / 2"));
+    let qc = wc.ask(&[], &call(&[question("QC", "Q C?", &["C1", "C2"])]));
+    window.until("qc queued", |w| w.texts().contains("Pending 1 / 3"));
+
+    // Focus A, cancel A -> locks B behind ask-notice.
+    window.key(Key::Character("j".into()), cmd_j());
+    qa.kill().unwrap();
+    qa.wait().unwrap();
+    window.shows("ask-notice");
+    assert_eq!(window.focused().as_deref(), Some("ask-notice"));
+
+    // Simulate focus on Copy button (do NOT press/activate Copy, never touch clipboard).
+    focus_id(&mut window, "ask-notice-copy");
+    window.key(Key::Escape, Modifiers::default());
+    assert_eq!(window.focused().as_deref(), Some(term_id.as_str()));
+    let_pass(&mut window, Duration::from_millis(600));
+    assert!(
+        window
+            .harness
+            .runtime_mut()
+            .activate("ask-option-0")
+            .is_ok(),
+        "Esc on ask-notice-copy must unlock safe notice"
+    );
+
+    // Cancel B -> locks C behind ask-notice. Simulate focus on Dismiss button, press Esc.
+    window.key(Key::Character("j".into()), cmd_j());
+    qb.kill().unwrap();
+    qb.wait().unwrap();
+    window.until("qc at front", |w| w.texts().contains("Q C?"));
+    assert_eq!(window.focused().as_deref(), Some("ask-notice"));
+
+    focus_id(&mut window, "ask-notice-dismiss");
+    window.key(Key::Escape, Modifiers::default());
+    assert_eq!(window.focused().as_deref(), Some(term_id.as_str()));
+    let_pass(&mut window, Duration::from_millis(600));
+    assert!(
+        window
+            .harness
+            .runtime_mut()
+            .activate("ask-option-0")
+            .is_ok(),
+        "Esc on ask-notice-dismiss must unlock safe notice"
+    );
+    window.press("ask-send");
+    assert_eq!(window.answer_of(qc)["answers"][0]["chosen"], json!(["C1"]));
+}
