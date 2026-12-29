@@ -546,7 +546,7 @@ fn console_close_returns_drafts_without_stealing_focus_from_another_open_tab() {
     let mut window = Window::open();
     let w1 = window.first_caller();
     let console = window.open_tab(Some("console"), false);
-    let docs = window.open_tab(Some("docs-worker"), false);
+    let other_worker = window.open_tab(Some("other-worker"), false);
 
     // Default unique `<workspace>:console` routes w1 automatically.
     let asked = w1.ask(
@@ -557,12 +557,12 @@ fn console_close_returns_drafts_without_stealing_focus_from_another_open_tab() {
     window.shows("ask-panel");
     window.write_own("keep-on-close");
 
-    // Switch to 3rd open tab (`docs`) and keep focus in its terminal.
-    window.focus_tab(&docs);
+    // Switch to 3rd open tab (`other-worker`) and keep focus in its terminal.
+    window.focus_tab(&other_worker);
     window.harness.draw();
-    let docs_focus = window.focused();
+    let other_worker_focus = window.focused();
 
-    // Close the console tab while user works in `docs`.
+    // Close the console tab while user works in `other-worker`.
     window.rpc(
         "tab.close",
         json!({ "session_id": console.session, "force": true }),
@@ -570,13 +570,13 @@ fn console_close_returns_drafts_without_stealing_focus_from_another_open_tab() {
     window.harness.draw();
     assert_eq!(
         window.focused(),
-        docs_focus,
-        "closing console must not steal focus from docs"
+        other_worker_focus,
+        "closing console must not steal focus from other-worker"
     );
     assert_eq!(
-        window.rpc("tab.status", json!({ "session_id": docs.session }))["active"],
+        window.rpc("tab.status", json!({ "session_id": other_worker.session }))["active"],
         json!(true),
-        "docs must remain selected"
+        "other-worker must remain selected"
     );
 
     // w1 has its question, return notice, and custom text back.
@@ -699,20 +699,28 @@ fn console_close_return_guards_500ms_then_answers_exact_once() {
     window.shows("ask-panel");
     window.write_own("exact-once-draft");
 
-    // Close console -> returns question to wa with 500ms FRESH guard.
+    // Close console -> returns question & draft to wa without stealing focus or sending early.
+    // The exact 500ms FRESH timer guard is tested deterministically in src/ask/window.rs.
     window.rpc(
         "tab.close",
         json!({ "session_id": console.session, "force": true }),
     );
     window.focus_tab(&wa);
     window.shows("ask-returned");
+    window.shows("ask-panel");
     assert!(
-        window.harness.runtime_mut().activate("ask-send").is_err(),
-        "returned front question must be guarded from immediate interaction for 500ms"
+        window.texts().contains("exact-once-draft"),
+        "returned question must preserve custom draft"
+    );
+    let focused_now = window.focused();
+    assert!(
+        focused_now.as_deref() != Some("ask-send")
+            && focused_now.as_deref() != Some("ask-option-0"),
+        "returning question must not steal focus into answering controls: {focused_now:?}"
     );
     assert!(
         asked.try_wait().unwrap().is_none(),
-        "caller must still wait"
+        "caller must still wait before user submits"
     );
     let_pass(&mut window, Duration::from_millis(600));
     window.press("ask-send");
@@ -2135,15 +2143,15 @@ fn cancel_and_forwarding_never_steal_focus_from_another_tab_or_terminal() {
     let mut window = Window::open();
     let console = window.first_caller();
     let worker = window.open_tab(Some("auth-worker"), false);
-    let docs = window.open_tab(Some("docs"), false);
+    let background_worker = window.open_tab(Some("background-worker"), false);
     let console_term = format!("terminal-input-{}", console.session);
-    let docs_term = format!("terminal-input-{}", docs.session);
+    let background_worker_term = format!("terminal-input-{}", background_worker.session);
     window.open_tab_menu(0);
     window.press("tab-menu-console");
 
-    // 1. Focus `docs` terminal; forwarding q1 to console must keep `docs` active & focused.
-    window.focus_tab(&docs);
-    focus_id(&mut window, &docs_term);
+    // 1. Focus `background-worker` terminal; forwarding q1 to console must keep it active & focused.
+    window.focus_tab(&background_worker);
+    focus_id(&mut window, &background_worker_term);
     let mut q1 = worker.ask(&[], &call(&[question("F1", "Route q1?", &["A", "B"])]));
     let deadline = Instant::now() + LIMIT;
     while window.rpc("tab.status", json!({ "session_id": console.session }))["status"]
@@ -2154,27 +2162,33 @@ fn cancel_and_forwarding_never_steal_focus_from_another_tab_or_terminal() {
         window.harness.draw();
     }
     assert_eq!(
-        window.rpc("tab.status", json!({ "session_id": docs.session }))["active"],
+        window.rpc(
+            "tab.status",
+            json!({ "session_id": background_worker.session })
+        )["active"],
         json!(true)
     );
     assert_eq!(
         window.focused().as_deref(),
-        Some(docs_term.as_str()),
-        "forwarding q1 must not steal focus from docs terminal"
+        Some(background_worker_term.as_str()),
+        "forwarding q1 must not steal focus from background-worker terminal"
     );
 
-    // 2. Kill q1 while user stays in `docs` -> must keep `docs` active & focused.
+    // 2. Kill q1 while user stays in `background-worker` -> must keep it active & focused.
     q1.kill().unwrap();
     q1.wait().unwrap();
     let_pass(&mut window, Duration::from_millis(200));
     assert_eq!(
-        window.rpc("tab.status", json!({ "session_id": docs.session }))["active"],
+        window.rpc(
+            "tab.status",
+            json!({ "session_id": background_worker.session })
+        )["active"],
         json!(true)
     );
     assert_eq!(
         window.focused().as_deref(),
-        Some(docs_term.as_str()),
-        "cancelling q1 must not steal focus from docs terminal"
+        Some(background_worker_term.as_str()),
+        "cancelling q1 must not steal focus from background-worker terminal"
     );
 
     // 3. Focus console's own terminal (not the ask panel); asking & cancelling q2 must not steal focus.
@@ -2198,10 +2212,10 @@ fn cancel_and_forwarding_never_steal_focus_from_another_tab_or_terminal() {
     );
     window.press("ask-notice-dismiss");
 
-    // 4. Focus `docs` terminal again; switch console A -> B and unset B while user stays in `docs`.
+    // 4. Focus `background-worker` terminal again; switch console A -> B and unset B while user stays there.
     let _console_b = window.open_tab(Some("console-b"), false);
-    window.focus_tab(&docs);
-    focus_id(&mut window, &docs_term);
+    window.focus_tab(&background_worker);
+    focus_id(&mut window, &background_worker_term);
     let q3 = worker.ask(&[], &call(&[question("F3", "Route q3?", &["E", "F"])]));
     let deadline = Instant::now() + LIMIT;
     while window.rpc("tab.status", json!({ "session_id": console.session }))["status"]
@@ -2215,25 +2229,31 @@ fn cancel_and_forwarding_never_steal_focus_from_another_tab_or_terminal() {
     window.press("tab-menu-console");
     window.harness.draw();
     assert_eq!(
-        window.rpc("tab.status", json!({ "session_id": docs.session }))["active"],
+        window.rpc(
+            "tab.status",
+            json!({ "session_id": background_worker.session })
+        )["active"],
         json!(true)
     );
     assert_eq!(
         window.focused().as_deref(),
-        Some(docs_term.as_str()),
-        "switching console must not steal focus from docs terminal"
+        Some(background_worker_term.as_str()),
+        "switching console must not steal focus from background-worker terminal"
     );
     window.open_tab_menu(3);
     window.press("tab-menu-console");
     window.harness.draw();
     assert_eq!(
-        window.rpc("tab.status", json!({ "session_id": docs.session }))["active"],
+        window.rpc(
+            "tab.status",
+            json!({ "session_id": background_worker.session })
+        )["active"],
         json!(true)
     );
     assert_eq!(
         window.focused().as_deref(),
-        Some(docs_term.as_str()),
-        "unsetting console must not steal focus from docs terminal"
+        Some(background_worker_term.as_str()),
+        "unsetting console must not steal focus from background-worker terminal"
     );
 
     // Clean up returned q3 on worker.
@@ -2686,12 +2706,12 @@ fn notifier_spy_privacy_store_isolation_and_native_permission_trust_passthrough(
     let console = window.first_caller();
     let w1 = window.open_tab(Some("worker-1"), false);
     let w2 = window.open_tab(Some("worker-2"), false);
-    let docs = window.open_tab(Some("docs"), false);
+    let background_worker = window.open_tab(Some("background-worker"), false);
     window.open_tab_menu(0);
     window.press("tab-menu-console");
 
-    // Keep console hidden while focusing docs.
-    window.focus_tab(&docs);
+    // Keep console hidden while focusing background-worker.
+    window.focus_tab(&background_worker);
     let_pass(&mut window, Duration::from_millis(600));
 
     // Native permission OSC 7501 & non-AskUserQuestion hooks stay outside forwarding.
@@ -2751,10 +2771,13 @@ fn notifier_spy_privacy_store_isolation_and_native_permission_trust_passthrough(
         if Instant::now() >= deadline {
             let c_stat = window.rpc("tab.status", json!({ "session_id": console.session }));
             let w_stat = window.rpc("tab.status", json!({ "session_id": w1.session }));
-            let d_stat = window.rpc("tab.status", json!({ "session_id": docs.session }));
+            let b_stat = window.rpc(
+                "tab.status",
+                json!({ "session_id": background_worker.session }),
+            );
             let q1_state = q1.try_wait().unwrap();
             panic!(
-                "notification never sent! console={c_stat} w1={w_stat} docs={d_stat} q1={q1_state:?}"
+                "notification never sent! console={c_stat} w1={w_stat} background-worker={b_stat} q1={q1_state:?}"
             );
         }
         window.harness.take_wake(Duration::from_millis(10));
@@ -2848,7 +2871,7 @@ fn notifier_spy_privacy_store_isolation_and_native_permission_trust_passthrough(
     // Force a post-answer persistence flush via an unrelated rename marker before reading store.
     window.rpc(
         "tab.rename",
-        json!({ "session_id": docs.session, "session_name": "post-answer-marker" }),
+        json!({ "session_id": background_worker.session, "session_name": "post-answer-marker" }),
     );
     let deadline = Instant::now() + LIMIT;
     loop {

@@ -2513,4 +2513,348 @@ mod tests {
         app.select_next_waiting();
         assert_eq!(app.workspaces[0].selected, 0);
     }
+
+    #[test]
+    fn returned_question_fresh_timer_blocks_until_matching_time_is_over_then_answers_once() {
+        assert_eq!(FRESH, Duration::from_millis(500));
+
+        let ws = crate::Workspace::new(
+            "proj",
+            vec![
+                live_tab("/tmp/c", Some("console"), 1),
+                live_tab("/tmp/w", Some("worker"), 2),
+            ],
+        );
+        let mut app = Rusterm::new(vec![ws]);
+        let (w, rx) = make_waiting_rx("q-ret-timer", 2, 1);
+        app.asks.waiting.push(w);
+        let (_harness, state, sessions) = open_ask_harness(app);
+
+        let mut timers = Vec::new();
+        state.1.update(|h| {
+            let closed = h.close_session(0).expect("remove synthetic console tab");
+            assert_eq!(closed.live, Some(1));
+            assert!(
+                !session_is_live(h, 1),
+                "synthetic console must no longer be live"
+            );
+            assert!(session_is_live(h, 2), "synthetic worker must remain live");
+            timers = handle_dead_session(
+                h,
+                1,
+                "The workspace console closed. Your draft was returned.",
+            );
+        });
+        let line = timers
+            .iter()
+            .find_map(|&(tab, line)| (tab == 2).then_some(line))
+            .expect("handle_dead_session must schedule FRESH timer for origin 2");
+        let new_gen = state.0.with(|h| {
+            assert!(
+                !h.asks.panels().contains(&1),
+                "closed console must be cleared"
+            );
+            let returned = h.asks.of(2).expect("returned to origin 2");
+            assert_eq!(returned.answering, 2);
+            assert_eq!(returned.fresh, Some(line));
+            assert_eq!(returned.draft.own[0], "draft-note");
+            returned.generation
+        });
+
+        let target = ActTarget {
+            id: 2,
+            token: "q-ret-timer",
+            generation: Some(new_gen),
+        };
+        let submit = || Act::Go {
+            from_key: false,
+            submit_key: None,
+        };
+
+        // 1. Before timer fires: cannot answer, nothing sent.
+        assert!(
+            !act(
+                state,
+                &sessions,
+                ActTarget { ..target },
+                None,
+                None,
+                submit()
+            ),
+            "returned question must stay blocked while FRESH timer is active"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "no answer may be sent while guarded"
+        );
+
+        // 2. Wrong timer line or wrong session ID must not clear the guard.
+        time_is_over(state, (2, line.wrapping_add(1)));
+        time_is_over(state, (1, line));
+        state.0.with(|h| {
+            assert_eq!(h.asks.of(2).expect("still waiting").fresh, Some(line));
+        });
+        assert!(
+            !act(
+                state,
+                &sessions,
+                ActTarget { ..target },
+                None,
+                None,
+                submit()
+            ),
+            "mismatched timer must not unlock returned question"
+        );
+        assert!(rx.try_recv().is_err());
+
+        // 3. Matching timer unlocks and answers exact once.
+        time_is_over(state, (2, line));
+        state.0.with(|h| {
+            assert!(h.asks.of(2).expect("still waiting").fresh.is_none());
+        });
+        assert!(
+            act(
+                state,
+                &sessions,
+                ActTarget { ..target },
+                None,
+                None,
+                submit()
+            ),
+            "matching time_is_over must unlock returned question"
+        );
+        let resp = rx.try_recv().expect("single answered reply");
+        assert_eq!(
+            resp.result.as_ref().expect("ok"),
+            &json!({
+                "result": "answered",
+                "answers": [{ "name": "Q", "chosen": ["A"], "own": "draft-note" }]
+            })
+        );
+        assert!(
+            !act(state, &sessions, target, None, None, submit()),
+            "second submit must be rejected"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "caller must receive reply only once"
+        );
+    }
+
+    fn open_panel_harness(
+        rusterm: Rusterm,
+        shown_tab: SessionId,
+    ) -> (weave_desktop::testing::Harness, Shared, Rc<Sessions>) {
+        use std::sync::Arc;
+        use surface::{Length, Node, Role, Style};
+        use surface_app::View;
+        use surface_platform::Clipboard;
+        use weave_desktop::WeaveApp;
+        use weave_reactive::signal;
+        type KeptState = Rc<RefCell<Option<(Shared, Rc<Sessions>)>>>;
+        let kept: KeptState = Rc::default();
+        let out = Rc::clone(&kept);
+        let mut harness = weave_desktop::testing::Harness::open(1200., 800., move |wake| {
+            WeaveApp::new(
+                move || wake.wake(),
+                move |cx| {
+                    let (woken, _) = cx.channel();
+                    let (answered, _) = cx.channel();
+                    let (telemetry_tx, _) = cx.channel();
+                    let (sys_tx, _) = cx.channel();
+                    let sessions = Rc::new(Sessions::new(
+                        || Err("no shell".to_owned()),
+                        Clipboard::memory(),
+                        woken,
+                        answered,
+                        telemetry_tx,
+                        sys_tx,
+                        Arc::new(|_, _| {}),
+                    ));
+                    let state = signal(rusterm);
+                    let ui = Some(Rc::clone(&sessions));
+                    *out.borrow_mut() = Some((state, sessions));
+                    move || {
+                        let children = state.0.with(|app| {
+                            app.profiles
+                                .iter()
+                                .flat_map(|p| &p.workspaces)
+                                .flat_map(|w| &w.sessions)
+                                .find(|s| s.live == Some(shown_tab))
+                                .and_then(|session| {
+                                    crate::ask::panel::view(app, session, state, &ui)
+                                })
+                                .unwrap_or_default()
+                        });
+                        View::new(
+                            Node::new(Role::Group, "ask-panel-test-root").styled(
+                                Style::column()
+                                    .width(Length::Px(1200.))
+                                    .height(Length::Px(800.)),
+                            ),
+                        )
+                        .children(children)
+                    }
+                },
+            )
+        });
+        harness.draw();
+        let (state, sessions) = kept.borrow_mut().take().expect("harness state");
+        (harness, state, sessions)
+    }
+
+    #[test]
+    fn returned_question_ui_blocks_dom_activate_until_matching_time_is_over_then_answers_once() {
+        assert_eq!(FRESH, Duration::from_millis(500));
+
+        let mut ws = crate::Workspace::new(
+            "proj",
+            vec![
+                live_tab("/tmp/c", Some("console"), 1),
+                live_tab("/tmp/w", Some("worker"), 2),
+            ],
+        );
+        ws.selected = 1;
+        let mut app = Rusterm::new(vec![ws]);
+        let (w, rx) = make_waiting_rx("q-ret-ui", 2, 1);
+        app.asks.waiting.push(w);
+        let (mut harness, state, _sessions) = open_panel_harness(app, 2);
+        assert!(
+            harness.runtime().dom().by_id("ask-forwarded").is_some(),
+            "forwarded strip must be rendered initially"
+        );
+        assert!(
+            harness.runtime().dom().by_id("ask-returned").is_none(),
+            "return banner must not be rendered before console closes"
+        );
+
+        let mut timers = Vec::new();
+        state.1.update(|h| {
+            let closed = h.close_session(0).expect("remove synthetic console tab");
+            assert_eq!(closed.live, Some(1));
+            assert!(
+                !session_is_live(h, 1),
+                "synthetic console must no longer be live"
+            );
+            assert!(session_is_live(h, 2), "synthetic worker must remain live");
+            timers = handle_dead_session(
+                h,
+                1,
+                "The workspace console closed. Your draft was returned.",
+            );
+        });
+        let line = timers
+            .iter()
+            .find_map(|&(tab, line)| (tab == 2).then_some(line))
+            .expect("handle_dead_session must schedule FRESH timer for origin 2");
+        state.0.with(|h| {
+            assert!(
+                !h.asks.panels().contains(&1),
+                "closed console must be cleared"
+            );
+            assert!(
+                h.asks.returned.contains_key(&2),
+                "return notice must be recorded for origin 2"
+            );
+            let returned = h.asks.of(2).expect("returned to origin 2");
+            assert_eq!(returned.answering, 2);
+            assert_eq!(returned.fresh, Some(line));
+            assert_eq!(returned.draft.picks[0], BTreeSet::from([0]));
+            assert_eq!(returned.draft.own[0], "draft-note");
+        });
+
+        harness
+            .runtime_mut()
+            .wake()
+            .expect("rebuild after state change");
+        harness.draw();
+        assert!(
+            harness.runtime().dom().by_id("ask-forwarded").is_none(),
+            "forwarded strip must be cleared after question returns"
+        );
+        assert!(
+            harness.runtime().dom().by_id("ask-returned").is_some(),
+            "return banner must be rendered (nodes: {})",
+            harness.runtime().snapshot().dom.nodes.len()
+        );
+        assert!(
+            harness.runtime().dom().by_id("ask-panel").is_some(),
+            "returned panel must be rendered"
+        );
+        assert!(
+            harness.runtime().dom().by_id("ask-option-1").is_some(),
+            "ask-option-1 node must exist while FRESH guard is active"
+        );
+        assert!(
+            harness.runtime().dom().by_id("ask-own").is_some(),
+            "ask-own node must exist while FRESH guard is active"
+        );
+        assert!(
+            harness.runtime().dom().by_id("ask-send").is_some(),
+            "ask-send node must exist while FRESH guard is active"
+        );
+
+        // 1. Before timer fires: DOM activate on ask-send is rejected and sends no reply.
+        assert!(
+            harness.runtime_mut().activate("ask-send").is_err(),
+            "DOM activate on ask-send must be rejected while FRESH timer is active"
+        );
+        assert!(rx.try_recv().is_err(), "no reply may be sent while guarded");
+
+        // 2. Wrong timer line or wrong session ID does not unlock the DOM panel.
+        time_is_over(state, (2, line.wrapping_add(1)));
+        time_is_over(state, (1, line));
+        harness
+            .runtime_mut()
+            .wake()
+            .expect("rebuild after state change");
+        harness.draw();
+        assert!(
+            harness.runtime().dom().by_id("ask-send").is_some(),
+            "ask-send node must remain present after mismatched timers"
+        );
+        assert!(
+            harness.runtime_mut().activate("ask-send").is_err(),
+            "mismatched time_is_over must not unlock DOM activate on ask-send"
+        );
+        assert!(rx.try_recv().is_err(), "no reply after mismatched timers");
+
+        // 3. Matching timer unlocks the DOM panel: option is selectable, send replies once.
+        time_is_over(state, (2, line));
+        harness
+            .runtime_mut()
+            .wake()
+            .expect("rebuild after state change");
+        harness.draw();
+        assert!(
+            harness.runtime_mut().activate("ask-option-1").is_ok(),
+            "ask-option-1 must become selectable after matching time_is_over"
+        );
+        harness
+            .runtime_mut()
+            .wake()
+            .expect("rebuild after state change");
+        harness.draw();
+        assert!(
+            harness.runtime_mut().activate("ask-send").is_ok(),
+            "ask-send must become activatable after matching time_is_over"
+        );
+        harness
+            .runtime_mut()
+            .wake()
+            .expect("rebuild after state change");
+        harness.draw();
+        let resp = rx.try_recv().expect("single answered reply");
+        assert_eq!(
+            resp.result.as_ref().expect("ok"),
+            &json!({
+                "result": "answered",
+                "answers": [{ "name": "Q", "chosen": ["B"], "own": null }]
+            })
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "caller must receive reply only once"
+        );
+    }
 }
