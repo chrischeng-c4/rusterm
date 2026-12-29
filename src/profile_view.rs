@@ -1092,7 +1092,10 @@ fn remove_when_idle(state: Shared, ui: &Ui, idle: bool) -> Action {
                 }
             }
             h.select_profile(0);
-            h.profiles.remove(index);
+            let removed = h.profiles.remove(index);
+            if let Some(s) = &ui {
+                s.deactivate_mail_profile(&removed.profile.id);
+            }
             go(h, Page::Closed)
         })
     })

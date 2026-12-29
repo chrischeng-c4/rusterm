@@ -186,6 +186,56 @@ fn root_epochs() -> &'static Mutex<HashMap<PathBuf, u64>> {
     EPOCHS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Explicitly removed profile IDs per trusted mailbox root retained in memory
+/// until confirmed committed to SQLite (survives busy queues, window closes,
+/// and stale snapshots).
+fn root_deactivations() -> &'static Mutex<HashMap<PathBuf, std::collections::HashSet<String>>> {
+    static PENDING: OnceLock<Mutex<HashMap<PathBuf, std::collections::HashSet<String>>>> =
+        OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_root_deactivation(dir: &Path, profile_id: &str) {
+    let mut map = root_deactivations()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    map.entry(dir.to_path_buf())
+        .or_default()
+        .insert(profile_id.to_owned());
+}
+
+fn pending_root_deactivations(dir: Option<&Path>) -> Vec<String> {
+    let Some(dir) = dir else {
+        return Vec::new();
+    };
+    let map = root_deactivations()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    map.get(dir)
+        .map(|s| s.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn ack_root_deactivations(dir: Option<&Path>, committed: &[String]) {
+    let Some(dir) = dir else {
+        return;
+    };
+    if committed.is_empty() {
+        return;
+    }
+    let mut map = root_deactivations()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(set) = map.get_mut(dir) {
+        for pid in committed {
+            set.remove(pid);
+        }
+        if set.is_empty() {
+            map.remove(dir);
+        }
+    }
+}
+
 fn next_root_epoch(dir: &Path) -> u64 {
     let mut map = root_epochs().lock().unwrap_or_else(PoisonError::into_inner);
     let entry = map.entry(dir.to_path_buf()).or_insert(0);
@@ -222,7 +272,10 @@ impl HubShared {
         true
     }
 
-    fn current_lifecycle_snapshot(&self) -> Option<(Vec<String>, Vec<LifecycleRoute>)> {
+    fn current_lifecycle_snapshot(
+        &self,
+        explicit_deactivated: &[String],
+    ) -> Option<(Vec<String>, Vec<String>, Vec<LifecycleRoute>)> {
         if !self.is_current_authority() {
             return None;
         }
@@ -230,10 +283,9 @@ impl HubShared {
         if inner.closed {
             return None;
         }
-        Some(to_lifecycle_pair(
-            &inner.snapshot.active_profiles,
-            &inner.snapshot.routes,
-        ))
+        let (profiles, routes) =
+            to_lifecycle_pair(&inner.snapshot.active_profiles, &inner.snapshot.routes);
+        Some((profiles, explicit_deactivated.to_vec(), routes))
     }
 
     fn is_sync_stale(&self, gen: u64) -> bool {
@@ -731,6 +783,56 @@ impl LiveMailHub {
         }
     }
 
+    /// Explicitly and permanently deactivates `profile_id` after a confirmed
+    /// profile removal operation (never inferred from transient snapshot absence).
+    /// Retained on this trusted root until confirmed committed to SQLite.
+    pub fn deactivate_profile(&self, profile_id: &str) {
+        if profile_id.trim().is_empty() || profile_id.contains('\0') {
+            return;
+        }
+        if let Some(dir) = self.shared.store_dir.as_deref() {
+            record_root_deactivation(dir, profile_id);
+        }
+        let sync_payload = {
+            let mut inner = self
+                .shared
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            inner.snapshot.active_profiles.retain(|p| p != profile_id);
+            let mut gone_ids = Vec::new();
+            inner.snapshot.live_tabs.retain(|(ctx, _)| {
+                if ctx.profile_id == profile_id {
+                    gone_ids.push(ctx.tab_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for route in &mut inner.snapshot.routes {
+                if route.profile_id == profile_id {
+                    route.open = false;
+                }
+            }
+            for tab_id in gone_ids {
+                inner.prev_open_pins.remove(&tab_id);
+                let g = inner.tab_gens.entry(tab_id).or_insert(0);
+                *g = g.saturating_add(1);
+            }
+            let next_lifecycle = (
+                inner.snapshot.active_profiles.clone(),
+                inner.snapshot.routes.clone(),
+            );
+            inner.prev_lifecycle = Some(next_lifecycle.clone());
+            inner.lifecycle_gen = inner.lifecycle_gen.saturating_add(1);
+            (!inner.closed && self.shared.store_dir.is_some())
+                .then_some((inner.lifecycle_gen, next_lifecycle))
+        };
+        if let Some((gen, (profiles, routes))) = sync_payload {
+            self.enqueue_sync(gen, profiles, routes);
+        }
+    }
+
     /// Immediately invalidates any live tab matching numeric `session_id`
     /// (called synchronously from `hard_close` / `park` before the reactive
     /// effect runs, so waiting workers observe invalidation without delay).
@@ -999,12 +1101,16 @@ fn run_sync_job(shared: &HubShared, gen: u64, profiles: Vec<String>, routes: Vec
     };
     let wait = LockWait::with_timeout(store.config().lock_timeout);
     let pair = to_lifecycle_pair(&profiles, &routes);
+    let pending_deact = pending_root_deactivations(shared.store_dir.as_deref());
     if store
         .reconcile_lifecycle_with(&wait, || {
-            shared.is_current_authority().then(|| pair.clone())
+            shared
+                .is_current_authority()
+                .then(|| (pair.0.clone(), pending_deact.clone(), pair.1.clone()))
         })
         .is_ok()
     {
+        ack_root_deactivations(shared.store_dir.as_deref(), &pending_deact);
         shared.ack_lifecycle_gen(gen);
     }
 }
@@ -1052,13 +1158,16 @@ fn run_mail_job(
         ));
         return;
     }
-    if let Err(err) = store.reconcile_lifecycle_with(&wait, || shared.current_lifecycle_snapshot())
+    let pending_deact = pending_root_deactivations(shared.store_dir.as_deref());
+    if let Err(err) =
+        store.reconcile_lifecycle_with(&wait, || shared.current_lifecycle_snapshot(&pending_deact))
     {
         let _ = job
             .reply
             .send(ControlResponse::err(job.id, err.to_string()));
         return;
     }
+    ack_root_deactivations(shared.store_dir.as_deref(), &pending_deact);
     #[cfg(test)]
     fire_hub_hook(worker_hook, HubTestPoint::AfterReconcileBeforeMailRpc);
     struct HubAuthority<'a> {
@@ -3142,6 +3251,7 @@ mod tests {
             .reconcile_lifecycle_with(&wait, || {
                 Some((
                     vec![TEST_PROFILE.to_owned(), PROF_B.to_owned()],
+                    Vec::new(),
                     vec![LifecycleRoute {
                         profile_id: PROF_B.to_owned(),
                         tab_id: TAB_B1.to_owned(),

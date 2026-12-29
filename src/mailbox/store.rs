@@ -1158,9 +1158,12 @@ impl MailboxStore {
     ///
     /// - If `snapshot()` returns `None` (e.g. caller window closed or superseded),
     ///   no rows are read or modified.
-    /// - Profiles absent from `active_profiles` are deactivated and their routes closed.
+    /// - Only profiles in `explicit_deactivated` are permanently deactivated (`active = 0`)
+    ///   and have their routes closed. Transient absence from `active_profiles` never
+    ///   deactivates a profile or closes its routes.
     /// - Deactivated profiles (`active == 0`) are never resurrected.
-    /// - Routes absent from `routes` that are still `open` are marked `closed` with a bumped `rev`.
+    /// - Within profiles present in `active_profiles`, routes absent from `routes` that
+    ///   are still `open` are marked `closed` with a bumped `rev`.
     /// - Unchanged routes do not bump `rev` or touch the bell.
     pub fn reconcile_lifecycle_with<F>(
         &self,
@@ -1168,7 +1171,7 @@ impl MailboxStore {
         snapshot: F,
     ) -> Result<(), MailboxError>
     where
-        F: Fn() -> Option<(Vec<String>, Vec<LifecycleRoute>)>,
+        F: Fn() -> Option<(Vec<String>, Vec<String>, Vec<LifecycleRoute>)>,
     {
         self.run_tx_reconcile_with_wait(
             wait,
@@ -1176,7 +1179,7 @@ impl MailboxStore {
             None,
             |changed: &bool| *changed,
             |engine, now_ms| {
-                let Some((active_profiles, routes)) = snapshot() else {
+                let Some((active_profiles, explicit_deactivated, routes)) = snapshot() else {
                     return Ok(false);
                 };
                 let active_set: std::collections::HashSet<&str> =
@@ -1193,28 +1196,45 @@ impl MailboxStore {
                     profiles.insert(pid, (active, rev));
                 }
 
-                // Deactivate profiles that no longer exist in the authoritative window snapshot.
-                let to_deactivate: Vec<(String, i64)> = profiles
-                    .iter()
-                    .filter(|&(pid, &(active, _))| active && !active_set.contains(pid.as_str()))
-                    .map(|(pid, &(_, rev))| (pid.clone(), rev))
-                    .collect();
-                for (pid, rev) in to_deactivate {
-                    let next_rev = rev.saturating_add(1);
-                    engine.execute(
-                        "UPDATE mail_profiles SET active = 0, rev = ?1, updated_at_ms = ?2 WHERE profile_id = ?3",
-                        &[
-                            SqlValue::Integer(next_rev),
-                            SqlValue::Integer(now_ms),
-                            SqlValue::Text(pid.clone()),
-                        ],
-                    )?;
-                    engine.execute(
-                        "UPDATE mail_routes SET state = 'closed', rev = rev + 1, updated_at_ms = ?1 WHERE profile_id = ?2 AND state <> 'closed'",
-                        &[SqlValue::Integer(now_ms), SqlValue::Text(pid.clone())],
-                    )?;
-                    profiles.insert(pid, (false, next_rev));
-                    changed = true;
+                // Permanently deactivate only explicitly removed profiles.
+                for pid in &explicit_deactivated {
+                    if pid.trim().is_empty() || pid.contains('\0') {
+                        continue;
+                    }
+                    match profiles.get(pid.as_str()).copied() {
+                        Some((true, rev)) => {
+                            let next_rev = rev.saturating_add(1);
+                            engine.execute(
+                                "UPDATE mail_profiles SET active = 0, rev = ?1, updated_at_ms = ?2 WHERE profile_id = ?3",
+                                &[
+                                    SqlValue::Integer(next_rev),
+                                    SqlValue::Integer(now_ms),
+                                    SqlValue::Text(pid.clone()),
+                                ],
+                            )?;
+                            engine.execute(
+                                "UPDATE mail_routes SET state = 'closed', rev = rev + 1, updated_at_ms = ?1 WHERE profile_id = ?2 AND state <> 'closed'",
+                                &[SqlValue::Integer(now_ms), SqlValue::Text(pid.clone())],
+                            )?;
+                            profiles.insert(pid.clone(), (false, next_rev));
+                            changed = true;
+                        }
+                        Some((false, _)) => {
+                            // Already deactivated; ensure any stray open route stays closed.
+                            engine.execute(
+                                "UPDATE mail_routes SET state = 'closed', rev = rev + 1, updated_at_ms = ?1 WHERE profile_id = ?2 AND state <> 'closed'",
+                                &[SqlValue::Integer(now_ms), SqlValue::Text(pid.clone())],
+                            )?;
+                        }
+                        None => {
+                            engine.execute(
+                                "INSERT INTO mail_profiles (profile_id, active, rev, updated_at_ms) VALUES (?1, 0, 1, ?2)",
+                                &[SqlValue::Text(pid.clone()), SqlValue::Integer(now_ms)],
+                            )?;
+                            profiles.insert(pid.clone(), (false, 1));
+                            changed = true;
+                        }
+                    }
                 }
 
                 // Ensure newly observed active profiles exist (never resurrect inactive ones).
@@ -1321,9 +1341,13 @@ impl MailboxStore {
                     }
                 }
 
-                // Close any previously open route that disappeared from the authoritative snapshot.
+                // Close any previously open route that disappeared from an *active* profile's
+                // authoritative route list. Routes of transiently absent profiles stay untouched.
                 for existing in existing_routes.values() {
-                    if existing.state == RouteState::Open && !seen_tabs.contains(&existing.tab_id) {
+                    if existing.state == RouteState::Open
+                        && active_set.contains(existing.profile_id.as_str())
+                        && !seen_tabs.contains(&existing.tab_id)
+                    {
                         let next_rev = existing.rev.saturating_add(1);
                         engine.execute(
                             "UPDATE mail_routes SET state = 'closed', rev = ?1, updated_at_ms = ?2 WHERE tab_id = ?3",

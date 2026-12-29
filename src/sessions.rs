@@ -760,6 +760,13 @@ impl Sessions {
         }
     }
 
+    /// Explicitly and permanently deactivates `profile_id` after profile removal.
+    pub(crate) fn deactivate_mail_profile(&self, profile_id: &str) {
+        if let Some(hub) = self.mail_hub.borrow().as_ref() {
+            hub.deactivate_profile(profile_id);
+        }
+    }
+
     /// Immediately invalidates any live mailbox caller tied to `id`.
     fn invalidate_mail_session(&self, id: SessionId) {
         if let Ok(sid) = i64::try_from(id) {

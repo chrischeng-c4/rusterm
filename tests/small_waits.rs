@@ -349,6 +349,88 @@ fn a_profile_is_removed_when_the_answer_is_there_and_not_before() {
 }
 
 #[test]
+fn removing_a_profile_through_the_ui_permanently_deactivates_its_mailbox_profile() {
+    let folder = Folder::new("remove-mail");
+    let mailbox_dir = folder.0.join("mailbox");
+    let store = rusterm::mailbox::rpc::open_or_init_store(mailbox_dir, "rusterm")
+        .expect("init sibling mailbox store");
+    const WORK_TAB: &str = "00000000-0000-4000-8000-0000000000a1";
+    store
+        .register_route(WORK, WORK_TAB, "ws", "work-tab", Some(1))
+        .expect("register Work profile route");
+
+    let work_caller = rusterm::mailbox::CallerIdentity {
+        channel: "rusterm".to_owned(),
+        profile_id: WORK.to_owned(),
+        tab_id: WORK_TAB.to_owned(),
+        kind: rusterm::mailbox::CallerKind::Tab,
+    };
+    let initial = store
+        .addresses(&work_caller)
+        .expect("Work route must be usable before removal");
+    assert!(initial
+        .iter()
+        .any(|a| a.tab_id == WORK_TAB && a.state == rusterm::mailbox::RouteState::Open));
+
+    let mut app = removing("remove-mail", &folder);
+    press(&mut app, "profile-confirm");
+    asked(&mut app);
+    removed(&mut app);
+    assert_eq!(app.ask("profile.current")["name"], "Default");
+
+    // Wait for the background mail worker to commit the explicit deactivation
+    // triggered by the real UI removal path (never calling deactivate_profile directly).
+    let deadline = Instant::now() + PATIENCE;
+    let deactivated_err = loop {
+        match store.addresses(&work_caller) {
+            Err(err @ rusterm::mailbox::MailboxError::Forbidden { .. }) => break err,
+            Ok(_) if Instant::now() < deadline => {
+                app.serve(Duration::from_millis(20));
+            }
+            other => panic!(
+                "Work profile must be permanently deactivated after UI removal, got: {other:?}"
+            ),
+        }
+    };
+    assert!(
+        matches!(
+            deactivated_err,
+            rusterm::mailbox::MailboxError::Forbidden { .. }
+        ),
+        "expected Forbidden for removed Work profile, got: {deactivated_err:?}"
+    );
+
+    // A stale snapshot still containing Work must never resurrect it.
+    let wait_lock = rusterm::local_store::LockWait::with_timeout(PATIENCE);
+    store
+        .reconcile_lifecycle_with(&wait_lock, || {
+            Some((
+                vec![WORK.to_owned()],
+                Vec::new(),
+                vec![rusterm::mailbox::store::LifecycleRoute {
+                    profile_id: WORK.to_owned(),
+                    tab_id: WORK_TAB.to_owned(),
+                    workspace: "ws".to_owned(),
+                    name: "work-tab".to_owned(),
+                    numeric_session_id: Some(1),
+                    open: true,
+                }],
+            ))
+        })
+        .expect("reconcile stale snapshot");
+    let after_stale = store
+        .addresses(&work_caller)
+        .expect_err("stale snapshot must not resurrect explicitly removed Work profile");
+    assert!(
+        matches!(
+            after_stale,
+            rusterm::mailbox::MailboxError::Forbidden { .. }
+        ),
+        "expected Forbidden after stale snapshot, got: {after_stale:?}"
+    );
+}
+
+#[test]
 fn a_key_to_another_profile_does_not_disturb_a_removal() {
     let folder = Folder::new("key");
     let mut app = removing("key", &folder);
