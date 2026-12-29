@@ -83,7 +83,7 @@ pub fn open_or_init_store(dir: PathBuf, channel: &str) -> Result<Arc<MailboxStor
 }
 
 /// Snapshot of a known tab synced from the window into `mail_routes`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteSnapshot {
     pub profile_id: String,
     pub tab_id: String,
@@ -124,6 +124,8 @@ struct HubInner {
     snapshot: LiveMailSnapshot,
     tab_gens: HashMap<String, u64>,
     prev_open_pins: HashMap<String, (String, Option<SpawnPin>)>,
+    prev_lifecycle: Option<(Vec<String>, Vec<RouteSnapshot>)>,
+    lifecycle_dirty: bool,
     closed: bool,
 }
 
@@ -138,161 +140,77 @@ struct MailJob {
     reply: mpsc::SyncSender<ControlResponse>,
 }
 
-/// Per-window in-memory mailbox authority hub + bounded sequential FIFO
-/// background worker. The UI thread only updates memory and enqueues jobs;
-/// SQLite open, lifecycle reconciliation, and transactions run exclusively
-/// on the worker thread.
-pub struct LiveMailHub {
-    channel: String,
-    store_dir: Option<PathBuf>,
-    inner: Mutex<HubInner>,
-    sender: Mutex<Option<mpsc::SyncSender<MailJob>>>,
+enum WorkerJob {
+    Mail(Box<MailJob>),
+    Sync(Vec<String>, Vec<RouteSnapshot>),
 }
 
-impl LiveMailHub {
-    pub fn new(channel: String, store_dir: Option<PathBuf>) -> Arc<Self> {
-        let (tx, rx) = mpsc::sync_channel::<MailJob>(MAIL_QUEUE_CAPACITY);
-        let hub = Arc::new(Self {
-            channel,
-            store_dir,
-            inner: Mutex::new(HubInner {
-                snapshot: LiveMailSnapshot::default(),
-                tab_gens: HashMap::new(),
-                prev_open_pins: HashMap::new(),
-                closed: false,
-            }),
-            sender: Mutex::new(Some(tx)),
-        });
-        let worker_hub = Arc::clone(&hub);
-        let _ = thread::Builder::new()
-            .name("mail-worker".into())
-            .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    run_mail_job(&worker_hub, job);
-                }
-            });
-        hub
-    }
+/// Global monotonic authority epoch per trusted mailbox root directory.
+fn root_epochs() -> &'static Mutex<HashMap<PathBuf, u64>> {
+    static EPOCHS: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+    EPOCHS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
-    pub fn store_dir(&self) -> Option<&Path> {
-        self.store_dir.as_deref()
-    }
+fn next_root_epoch(dir: &Path) -> u64 {
+    let mut map = root_epochs().lock().unwrap_or_else(PoisonError::into_inner);
+    let entry = map.entry(dir.to_path_buf()).or_insert(0);
+    *entry = entry.saturating_add(1);
+    *entry
+}
 
-    /// Updates the in-memory authoritative snapshot and immediately bumps the
-    /// generation of any tab that closed, exited, vanished, changed profile,
-    /// or changed `SpawnPin`. Never touches disk or blocks on `StoreLock`.
-    pub fn update_snapshot(&self, next: LiveMailSnapshot) {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if inner.closed {
-            return;
-        }
-        let mut next_open_pins: HashMap<String, (String, Option<SpawnPin>)> =
-            HashMap::with_capacity(next.live_tabs.len());
-        for (ctx, pin) in &next.live_tabs {
-            if ctx.open {
-                next_open_pins.insert(ctx.tab_id.clone(), (ctx.profile_id.clone(), *pin));
-            }
-        }
-        let bumped: Vec<String> = inner
-            .prev_open_pins
-            .iter()
-            .filter(|&(tab_id, old_entry)| next_open_pins.get(tab_id) != Some(old_entry))
-            .map(|(tab_id, _)| tab_id.clone())
-            .collect();
-        for tab_id in bumped {
-            let g = inner.tab_gens.entry(tab_id).or_insert(0);
-            *g = g.saturating_add(1);
-        }
-        inner.prev_open_pins = next_open_pins;
-        inner.snapshot = next;
-    }
+struct HubShared {
+    channel: String,
+    store_dir: Option<PathBuf>,
+    epoch: u64,
+    inner: Mutex<HubInner>,
+}
 
-    /// Immediately invalidates any live tab matching numeric `session_id`
-    /// (called synchronously from `hard_close` / `park` before the reactive
-    /// effect runs, so waiting workers observe invalidation without delay).
-    pub fn invalidate_session(&self, session_id: i64) {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut gone_ids: Vec<String> = Vec::new();
-        inner.snapshot.live_tabs.retain(|(ctx, _)| {
-            if ctx.numeric_session_id == Some(session_id) {
-                gone_ids.push(ctx.tab_id.clone());
-                false
-            } else {
-                true
-            }
-        });
-        for route in &mut inner.snapshot.routes {
-            if route.numeric_session_id == Some(session_id) {
-                route.open = false;
-            }
-        }
-        for tab_id in gone_ids {
-            inner.prev_open_pins.remove(&tab_id);
-            let g = inner.tab_gens.entry(tab_id).or_insert(0);
-            *g = g.saturating_add(1);
-        }
-    }
-
-    /// Marks the window closed, immediately invalidating all tab generations
-    /// and shutting down the worker channel so queued callers hear refusal.
-    pub fn mark_window_closed(&self) {
-        {
-            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            inner.closed = true;
-            let keys: Vec<String> = inner.prev_open_pins.drain().map(|(k, _)| k).collect();
-            for tab_id in keys {
-                let g = inner.tab_gens.entry(tab_id).or_insert(0);
-                *g = g.saturating_add(1);
-            }
-            inner.snapshot.live_tabs.clear();
-            for route in &mut inner.snapshot.routes {
-                route.open = false;
-            }
-        }
-        self.sender
+impl HubShared {
+    fn is_current_authority(&self) -> bool {
+        let closed = self
+            .inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take();
+            .closed;
+        if closed {
+            return false;
+        }
+        if let Some(dir) = &self.store_dir {
+            let epochs = root_epochs().lock().unwrap_or_else(PoisonError::into_inner);
+            if epochs.get(dir).copied() != Some(self.epoch) {
+                return false;
+            }
+        }
+        true
     }
 
-    fn lifecycle_snapshot(&self) -> (Vec<String>, Vec<LifecycleRoute>) {
-        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let profiles = inner.snapshot.active_profiles.clone();
-        let routes = inner
-            .snapshot
-            .routes
-            .iter()
-            .map(|r| LifecycleRoute {
-                profile_id: r.profile_id.clone(),
-                tab_id: r.tab_id.clone(),
-                workspace: r.workspace.clone(),
-                name: r.name.clone(),
-                numeric_session_id: r.numeric_session_id,
-                open: r.open,
-            })
-            .collect();
-        (profiles, routes)
-    }
-
-    fn verify_peer(
-        &self,
-        peer: Option<&PeerCred>,
-    ) -> Result<(ActiveTabContext, u64), MailboxError> {
+    fn current_lifecycle_snapshot(&self) -> Option<(Vec<String>, Vec<LifecycleRoute>)> {
+        if !self.is_current_authority() {
+            return None;
+        }
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if inner.closed {
-            return Err(MailboxError::Forbidden {
-                message: "caller window is closed".into(),
-            });
+            return None;
         }
-        let matched =
-            match_unique_tab(peer, inner.snapshot.live_tabs.clone()).ok_or_else(|| {
-                MailboxError::Forbidden {
-                    message: "caller peer identity could not be verified as a single live tab"
-                        .into(),
-                }
-            })?;
-        let gen = inner.tab_gens.get(&matched.tab_id).copied().unwrap_or(0);
-        Ok((matched, gen))
+        Some(to_lifecycle_pair(
+            &inner.snapshot.active_profiles,
+            &inner.snapshot.routes,
+        ))
+    }
+
+    fn take_dirty_lifecycle(&self) -> Option<(Vec<String>, Vec<RouteSnapshot>)> {
+        if !self.is_current_authority() {
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.closed || !inner.lifecycle_dirty {
+            return None;
+        }
+        inner.lifecycle_dirty = false;
+        Some((
+            inner.snapshot.active_profiles.clone(),
+            inner.snapshot.routes.clone(),
+        ))
     }
 
     fn verify_same_generation(
@@ -301,6 +219,11 @@ impl LiveMailHub {
         expected: &ActiveTabContext,
         expected_gen: u64,
     ) -> Result<ActiveTabContext, MailboxError> {
+        if !self.is_current_authority() {
+            return Err(MailboxError::Forbidden {
+                message: "caller window is closed or superseded".into(),
+            });
+        }
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if inner.closed {
             return Err(MailboxError::Forbidden {
@@ -329,6 +252,244 @@ impl LiveMailHub {
         }
         Ok(matched)
     }
+}
+
+fn to_lifecycle_pair(
+    active_profiles: &[String],
+    routes: &[RouteSnapshot],
+) -> (Vec<String>, Vec<LifecycleRoute>) {
+    let profiles = active_profiles.to_vec();
+    let converted = routes
+        .iter()
+        .map(|r| LifecycleRoute {
+            profile_id: r.profile_id.clone(),
+            tab_id: r.tab_id.clone(),
+            workspace: r.workspace.clone(),
+            name: r.name.clone(),
+            numeric_session_id: r.numeric_session_id,
+            open: r.open,
+        })
+        .collect();
+    (profiles, converted)
+}
+
+/// Per-window in-memory mailbox authority hub + bounded sequential FIFO
+/// background worker. The UI thread only updates memory and enqueues jobs;
+/// SQLite open, lifecycle reconciliation, and transactions run exclusively
+/// on the worker thread.
+///
+/// The worker holds only a `Weak<HubShared>` so dropping `LiveMailHub` (even
+/// without an explicit `end_window` call) breaks the channel, exits the worker
+/// thread, and releases all state without blocking the UI thread.
+pub struct LiveMailHub {
+    shared: Arc<HubShared>,
+    sender: Mutex<Option<mpsc::SyncSender<WorkerJob>>>,
+}
+
+impl Drop for LiveMailHub {
+    fn drop(&mut self) {
+        self.mark_window_closed();
+    }
+}
+
+impl LiveMailHub {
+    pub fn new(channel: String, store_dir: Option<PathBuf>) -> Arc<Self> {
+        let epoch = store_dir.as_deref().map_or(0, next_root_epoch);
+        let (tx, rx) = mpsc::sync_channel::<WorkerJob>(MAIL_QUEUE_CAPACITY);
+        let shared = Arc::new(HubShared {
+            channel,
+            store_dir,
+            epoch,
+            inner: Mutex::new(HubInner {
+                snapshot: LiveMailSnapshot::default(),
+                tab_gens: HashMap::new(),
+                prev_open_pins: HashMap::new(),
+                prev_lifecycle: None,
+                lifecycle_dirty: false,
+                closed: false,
+            }),
+        });
+        let worker_shared = Arc::downgrade(&shared);
+        let _ = thread::Builder::new()
+            .name("mail-worker".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let Some(shared) = worker_shared.upgrade() else {
+                        break;
+                    };
+                    match job {
+                        WorkerJob::Mail(mail_job) => run_mail_job(&shared, *mail_job),
+                        WorkerJob::Sync(profiles, routes) => {
+                            run_sync_job(&shared, profiles, routes)
+                        }
+                    }
+                    // Flush any lifecycle change that arrived while the queue was full.
+                    while let Some((profiles, routes)) = shared.take_dirty_lifecycle() {
+                        run_sync_job(&shared, profiles, routes);
+                    }
+                }
+            });
+        Arc::new(Self {
+            shared,
+            sender: Mutex::new(Some(tx)),
+        })
+    }
+
+    pub fn store_dir(&self) -> Option<&Path> {
+        self.shared.store_dir.as_deref()
+    }
+
+    /// Updates the in-memory authoritative snapshot and immediately bumps the
+    /// generation of any tab that closed, exited, vanished, changed profile,
+    /// or changed `SpawnPin`. Never touches disk or blocks on `StoreLock`.
+    ///
+    /// When the `(active_profiles, routes)` shape changes, enqueues an ordered
+    /// `WorkerJob::Sync` onto the background FIFO worker so already-initialized
+    /// mailboxes persist durable `rev` bumps even with no new `mail.*` traffic.
+    pub fn update_snapshot(&self, next: LiveMailSnapshot) {
+        let sync_payload = {
+            let mut inner = self
+                .shared
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if inner.closed {
+                return;
+            }
+            let mut next_open_pins: HashMap<String, (String, Option<SpawnPin>)> =
+                HashMap::with_capacity(next.live_tabs.len());
+            for (ctx, pin) in &next.live_tabs {
+                if ctx.open {
+                    next_open_pins.insert(ctx.tab_id.clone(), (ctx.profile_id.clone(), *pin));
+                }
+            }
+            let bumped: Vec<String> = inner
+                .prev_open_pins
+                .iter()
+                .filter(|&(tab_id, old_entry)| next_open_pins.get(tab_id) != Some(old_entry))
+                .map(|(tab_id, _)| tab_id.clone())
+                .collect();
+            for tab_id in bumped {
+                let g = inner.tab_gens.entry(tab_id).or_insert(0);
+                *g = g.saturating_add(1);
+            }
+            let next_lifecycle = (next.active_profiles.clone(), next.routes.clone());
+            let changed = inner.prev_lifecycle.as_ref() != Some(&next_lifecycle);
+            if changed {
+                inner.prev_lifecycle = Some(next_lifecycle.clone());
+            }
+            inner.prev_open_pins = next_open_pins;
+            inner.snapshot = next;
+            (changed && self.shared.store_dir.is_some()).then_some(next_lifecycle)
+        };
+        if let Some((profiles, routes)) = sync_payload {
+            self.enqueue_sync(profiles, routes);
+        }
+    }
+
+    fn enqueue_sync(&self, profiles: Vec<String>, routes: Vec<RouteSnapshot>) {
+        let sender_guard = self.sender.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(tx) = sender_guard.as_ref() else {
+            return;
+        };
+        if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(WorkerJob::Sync(profiles, routes)) {
+            drop(sender_guard);
+            // Never silently lose a lifecycle change when the bounded queue is full;
+            // the worker flushes `lifecycle_dirty` immediately after finishing the current job.
+            self.shared
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .lifecycle_dirty = true;
+        }
+    }
+
+    /// Immediately invalidates any live tab matching numeric `session_id`
+    /// (called synchronously from `hard_close` / `park` before the reactive
+    /// effect runs, so waiting workers observe invalidation without delay).
+    pub fn invalidate_session(&self, session_id: i64) {
+        let mut inner = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut gone_ids: Vec<String> = Vec::new();
+        inner.snapshot.live_tabs.retain(|(ctx, _)| {
+            if ctx.numeric_session_id == Some(session_id) {
+                gone_ids.push(ctx.tab_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for route in &mut inner.snapshot.routes {
+            if route.numeric_session_id == Some(session_id) {
+                route.open = false;
+            }
+        }
+        for tab_id in gone_ids {
+            inner.prev_open_pins.remove(&tab_id);
+            let g = inner.tab_gens.entry(tab_id).or_insert(0);
+            *g = g.saturating_add(1);
+        }
+    }
+
+    /// Marks the window closed, immediately invalidating all tab generations
+    /// and shutting down the worker channel so queued callers hear refusal.
+    pub fn mark_window_closed(&self) {
+        {
+            let mut inner = self
+                .shared
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            inner.closed = true;
+            inner.lifecycle_dirty = false;
+            let keys: Vec<String> = inner.prev_open_pins.drain().map(|(k, _)| k).collect();
+            for tab_id in keys {
+                let g = inner.tab_gens.entry(tab_id).or_insert(0);
+                *g = g.saturating_add(1);
+            }
+            inner.snapshot.live_tabs.clear();
+            for route in &mut inner.snapshot.routes {
+                route.open = false;
+            }
+        }
+        self.sender
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+
+    fn verify_peer(
+        &self,
+        peer: Option<&PeerCred>,
+    ) -> Result<(ActiveTabContext, u64), MailboxError> {
+        if !self.shared.is_current_authority() {
+            return Err(MailboxError::Forbidden {
+                message: "caller window is closed or superseded".into(),
+            });
+        }
+        let inner = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if inner.closed {
+            return Err(MailboxError::Forbidden {
+                message: "caller window is closed".into(),
+            });
+        }
+        let matched =
+            match_unique_tab(peer, inner.snapshot.live_tabs.clone()).ok_or_else(|| {
+                MailboxError::Forbidden {
+                    message: "caller peer identity could not be verified as a single live tab"
+                        .into(),
+                }
+            })?;
+        let gen = inner.tab_gens.get(&matched.tab_id).copied().unwrap_or(0);
+        Ok((matched, gen))
+    }
 
     /// Validates caller identity in memory and enqueues `envelope` onto the
     /// bounded FIFO background worker without touching disk or blocking UI.
@@ -351,14 +512,14 @@ impl LiveMailHub {
                 return;
             }
         };
-        if self.store_dir.is_none() {
+        if self.shared.store_dir.is_none() {
             let _ = envelope.reply.send(ControlResponse::err(
                 id,
                 "Forbidden: mailbox store root is unavailable without a trusted store file",
             ));
             return;
         }
-        let job = MailJob {
+        let job = WorkerJob::Mail(Box::new(MailJob {
             id: id.clone(),
             method,
             params,
@@ -367,49 +528,84 @@ impl LiveMailHub {
             expected_gen,
             call: envelope.call,
             reply: envelope.reply,
-        };
+        }));
         let sender_guard = self.sender.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(tx) = sender_guard.as_ref() else {
-            let _ = job.reply.send(ControlResponse::err(
-                id,
-                "Forbidden: window mailbox is closed; nothing was done",
-            ));
+            let _ = match job {
+                WorkerJob::Mail(job) => job.reply.send(ControlResponse::err(
+                    id,
+                    "Forbidden: window mailbox is closed; nothing was done",
+                )),
+                WorkerJob::Sync(..) => Ok(()),
+            };
             return;
         };
         match tx.try_send(job) {
             Ok(()) => {}
-            Err(mpsc::TrySendError::Full(job)) => {
+            Err(mpsc::TrySendError::Full(WorkerJob::Mail(job))) => {
                 let _ = job.reply.send(ControlResponse::err(
                     job.id,
                     "mailbox queue is full; nothing was done",
                 ));
             }
-            Err(mpsc::TrySendError::Disconnected(job)) => {
+            Err(mpsc::TrySendError::Disconnected(WorkerJob::Mail(job))) => {
                 let _ = job.reply.send(ControlResponse::err(
                     job.id,
                     "Forbidden: window mailbox is closed; nothing was done",
                 ));
             }
+            Err(
+                mpsc::TrySendError::Full(WorkerJob::Sync(..))
+                | mpsc::TrySendError::Disconnected(WorkerJob::Sync(..)),
+            ) => {}
         }
     }
 }
 
-fn run_mail_job(hub: &LiveMailHub, job: MailJob) {
+fn run_sync_job(shared: &HubShared, profiles: Vec<String>, routes: Vec<RouteSnapshot>) {
+    if !shared.is_current_authority() {
+        return;
+    }
+    let Some(store_dir) = shared.store_dir.clone() else {
+        return;
+    };
+    // Never create a mailbox database for windows/users who have not initialized it.
+    if !store_dir.join(super::foundation::FORMAT_FILE).is_file() {
+        return;
+    }
+    let Ok(store) = open_or_init_store(store_dir, &shared.channel) else {
+        return;
+    };
+    let wait = LockWait::with_timeout(store.config().lock_timeout);
+    let pair = to_lifecycle_pair(&profiles, &routes);
+    let _ = store.reconcile_lifecycle_with(&wait, || {
+        shared.is_current_authority().then(|| pair.clone())
+    });
+}
+
+fn run_mail_job(shared: &HubShared, job: MailJob) {
     if job.call.gone.load(Ordering::Acquire) {
+        return;
+    }
+    if !shared.is_current_authority() {
+        let _ = job.reply.send(ControlResponse::err(
+            job.id,
+            "Forbidden: caller window is closed or superseded",
+        ));
         return;
     }
     let cancel = CancelFlag::new();
     if job.call.gone.load(Ordering::Acquire) {
         cancel.cancel();
     }
-    let Some(store_dir) = hub.store_dir.clone() else {
+    let Some(store_dir) = shared.store_dir.clone() else {
         let _ = job.reply.send(ControlResponse::err(
             job.id,
             "Forbidden: mailbox store root is unavailable without a trusted store file",
         ));
         return;
     };
-    let store = match open_or_init_store(store_dir, &hub.channel) {
+    let store = match open_or_init_store(store_dir, &shared.channel) {
         Ok(s) => s,
         Err(err) => {
             let _ = job
@@ -419,7 +615,15 @@ fn run_mail_job(hub: &LiveMailHub, job: MailJob) {
         }
     };
     let wait = LockWait::with_timeout(store.config().lock_timeout).with_cancel(cancel.clone());
-    if let Err(err) = store.reconcile_lifecycle_with(&wait, || hub.lifecycle_snapshot()) {
+    if !shared.is_current_authority() {
+        let _ = job.reply.send(ControlResponse::err(
+            job.id,
+            "Forbidden: caller window is closed or superseded",
+        ));
+        return;
+    }
+    if let Err(err) = store.reconcile_lifecycle_with(&wait, || shared.current_lifecycle_snapshot())
+    {
         let _ = job
             .reply
             .send(ControlResponse::err(job.id, err.to_string()));
@@ -427,7 +631,11 @@ fn run_mail_job(hub: &LiveMailHub, job: MailJob) {
     }
     let authority = LiveCallerAuthority {
         resolve: || {
-            hub.verify_same_generation(job.peer_cred.as_ref(), &job.expected_ctx, job.expected_gen)
+            shared.verify_same_generation(
+                job.peer_cred.as_ref(),
+                &job.expected_ctx,
+                job.expected_gen,
+            )
         },
     };
     let response =

@@ -726,24 +726,51 @@ fn route_rename_and_rename_back_advance_durable_rev_without_new_mail_request() {
     let warm_res = ch_a.run_in_tab(&mut win, &warm_cmd, b"warm-rev-body");
     assert_eq!(warm_res.exit_code, 0, "stderr='{}'", warm_res.stderr);
 
-    let db_path = temp.0.join("mailbox").join("mail.sqlite3");
+    let mailbox_dir = temp.0.join("mailbox");
+    let db_path = mailbox_dir.join("mail.sqlite3");
     let read_rev = || -> i64 {
-        let mut engine = rusterm::local_store::open_engine(
-            rusterm::local_store::EngineKind::Rsqlite,
-            &db_path,
-            true,
-        )
-        .expect("open mail.sqlite3");
-        let rows = engine
-            .query(
+        let wait = rusterm::local_store::LockWait::with_timeout(PATIENCE);
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let _guard = rusterm::local_store::StoreLock::acquire_until(
+                &mailbox_dir,
+                "mail.lock",
+                &wait,
+                deadline,
+            )
+            .expect("acquire mail.lock for read_rev");
+            let mut engine = match rusterm::local_store::open_engine(
+                rusterm::local_store::EngineKind::Rsqlite,
+                &db_path,
+                true,
+            ) {
+                Ok(e) => e,
+                Err(rusterm::local_store::StoreError::Busy(_)) if Instant::now() < deadline => {
+                    drop(_guard);
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(err) => panic!("open mail.sqlite3 failed: {err}"),
+            };
+            let rows = match engine.query(
                 "SELECT rev FROM mail_routes WHERE tab_id = ?1",
                 &[rusterm::local_store::SqlValue::Text(id_b.clone())],
-            )
-            .expect("query mail_routes rev");
-        rows.first()
-            .and_then(|r| r.first())
-            .and_then(rusterm::local_store::SqlValue::as_i64)
-            .unwrap_or_else(|| panic!("missing mail_routes row for {id_b}"))
+            ) {
+                Ok(rows) => rows,
+                Err(rusterm::local_store::StoreError::Busy(_)) if Instant::now() < deadline => {
+                    drop(engine);
+                    drop(_guard);
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(err) => panic!("query mail_routes rev failed: {err}"),
+            };
+            return rows
+                .first()
+                .and_then(|r| r.first())
+                .and_then(rusterm::local_store::SqlValue::as_i64)
+                .unwrap_or_else(|| panic!("missing mail_routes row for {id_b}"));
+        }
     };
 
     let rev_before = read_rev();

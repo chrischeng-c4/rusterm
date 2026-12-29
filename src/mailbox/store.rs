@@ -1132,6 +1132,8 @@ impl MailboxStore {
     /// Reconciles durable `mail_profiles` and `mail_routes` against the latest
     /// server-owned snapshot obtained *after* acquiring `StoreLock`.
     ///
+    /// - If `snapshot()` returns `None` (e.g. caller window closed or superseded),
+    ///   no rows are read or modified.
     /// - Profiles absent from `active_profiles` are deactivated and their routes closed.
     /// - Deactivated profiles (`active == 0`) are never resurrected.
     /// - Routes absent from `routes` that are still `open` are marked `closed` with a bumped `rev`.
@@ -1142,7 +1144,7 @@ impl MailboxStore {
         snapshot: F,
     ) -> Result<(), MailboxError>
     where
-        F: Fn() -> (Vec<String>, Vec<LifecycleRoute>),
+        F: Fn() -> Option<(Vec<String>, Vec<LifecycleRoute>)>,
     {
         self.run_tx_reconcile_with_wait(
             wait,
@@ -1150,7 +1152,9 @@ impl MailboxStore {
             None,
             |changed: &bool| *changed,
             |engine, now_ms| {
-                let (active_profiles, routes) = snapshot();
+                let Some((active_profiles, routes)) = snapshot() else {
+                    return Ok(false);
+                };
                 let active_set: std::collections::HashSet<&str> =
                     active_profiles.iter().map(String::as_str).collect();
                 let mut changed = false;

@@ -117,6 +117,7 @@ fn parse_picked_path(raw: &str) -> Option<PathBuf> {
 /// detaches cleanly without sending SIGHUP; only closed tabs end.
 impl Drop for Sessions {
     fn drop(&mut self) {
+        self.close_mail_hub();
         self.flush_rest();
         let live = if self.daemon.is_some() {
             // Only ordinary tabs can detach. A pending TTY belongs to this
