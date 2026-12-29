@@ -8,7 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-use super::{validate_loaded_records, LoadResult, LoopError, LoopRecord, LoopStore};
+use super::{
+    validate_loaded_barriers, validate_loaded_holds, validate_loaded_records, LoopError,
+    LoopRecord, LoopSnapshot, LoopStore, SnapshotLoadResult,
+};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -140,16 +143,19 @@ fn sync_parent_dir(_parent: &Path) -> Result<(), LoopError> {
 }
 
 impl LoopStore for FileLoopStore {
-    fn save(&self, records: &[LoopRecord]) -> Result<(), LoopError> {
-        let json = serde_json::to_vec_pretty(records)
-            .map_err(|e| LoopError::StoreFailed(format!("serialize loops failed: {e}")))?;
+    fn save(&self, snapshot: &LoopSnapshot) -> Result<(), LoopError> {
+        let json = serde_json::to_vec_pretty(snapshot)
+            .map_err(|e| LoopError::StoreFailed(format!("serialize loop snapshot failed: {e}")))?;
         self.write_atomic_0600(&json)
     }
 
-    fn load(&self) -> Result<LoadResult, LoopError> {
+    fn load(&self) -> Result<SnapshotLoadResult, LoopError> {
         if !self.path.exists() {
-            return Ok(LoadResult {
-                records: Vec::new(),
+            return Ok(SnapshotLoadResult {
+                snapshot: LoopSnapshot {
+                    version: 2,
+                    ..LoopSnapshot::default()
+                },
                 corrupt_backup: None,
                 warning: None,
             });
@@ -158,21 +164,41 @@ impl LoopStore for FileLoopStore {
         let raw = fs::read(&self.path)
             .map_err(|e| LoopError::StoreFailed(format!("read store file failed: {e}")))?;
 
-        match serde_json::from_slice::<Vec<LoopRecord>>(&raw) {
-            Ok(records) => {
-                if let Err(reason) = validate_loaded_records(&records) {
+        let parsed: Result<LoopSnapshot, String> =
+            if let Ok(snapshot) = serde_json::from_slice::<LoopSnapshot>(&raw) {
+                Ok(snapshot)
+            } else {
+                serde_json::from_slice::<Vec<LoopRecord>>(&raw)
+                    .map(|records| LoopSnapshot {
+                        version: 1,
+                        records,
+                        tab_holds: Vec::new(),
+                        tab_barriers: Vec::new(),
+                    })
+                    .map_err(|e| e.to_string())
+            };
+
+        match parsed {
+            Ok(snapshot) => {
+                let validation = validate_loaded_records(&snapshot.records)
+                    .and_then(|()| validate_loaded_holds(&snapshot.tab_holds))
+                    .and_then(|()| validate_loaded_barriers(&snapshot.tab_barriers));
+                if let Err(reason) = validation {
                     let backup_path = self.backup_corrupt_bytes(&raw)?;
                     self.write_atomic_0600(b"[]")?;
-                    return Ok(LoadResult {
-                        records: Vec::new(),
+                    return Ok(SnapshotLoadResult {
+                        snapshot: LoopSnapshot {
+                            version: 2,
+                            ..LoopSnapshot::default()
+                        },
                         corrupt_backup: Some(backup_path),
                         warning: Some(format!(
                             "loop store file failed validation and was backed up: {reason}"
                         )),
                     });
                 }
-                Ok(LoadResult {
-                    records,
+                Ok(SnapshotLoadResult {
+                    snapshot,
                     corrupt_backup: None,
                     warning: None,
                 })
@@ -180,8 +206,11 @@ impl LoopStore for FileLoopStore {
             Err(err) => {
                 let backup_path = self.backup_corrupt_bytes(&raw)?;
                 self.write_atomic_0600(b"[]")?;
-                Ok(LoadResult {
-                    records: Vec::new(),
+                Ok(SnapshotLoadResult {
+                    snapshot: LoopSnapshot {
+                        version: 2,
+                        ..LoopSnapshot::default()
+                    },
                     corrupt_backup: Some(backup_path),
                     warning: Some(format!("loop store file was corrupt and backed up: {err}")),
                 })

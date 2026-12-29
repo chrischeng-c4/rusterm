@@ -14,19 +14,51 @@ mod home;
 
 use rusterm::loops::{
     AgentStatus, AttemptOutcome, AttemptSource, BoxState, CallerContext, EnterConfirm,
-    GateDecision, JobIdentity, LoadResult, LoopBinding, LoopEngine, LoopError, LoopRecord,
-    LoopStore, NewLoopSpec, PreEnterObservation, QuestionState, TabObservation, UnknownResolution,
+    FileLoopStore, GateDecision, JobIdentity, LoopBinding, LoopEngine, LoopError, LoopSnapshot,
+    LoopStore, NewLoopSpec, PreEnterObservation, QuestionState, SnapshotLoadResult, TabObservation,
+    UnknownResolution,
 };
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rusterm-loops-fence-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create isolated temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 #[derive(Clone, Default)]
 struct SharedStore {
-    snapshots: Arc<Mutex<Vec<Vec<LoopRecord>>>>,
+    snapshots: Arc<Mutex<Vec<LoopSnapshot>>>,
     fail_after: Arc<Mutex<Option<usize>>>,
 }
 
 impl SharedStore {
-    fn last_saved(&self) -> Option<Vec<LoopRecord>> {
+    fn last_saved(&self) -> Option<LoopSnapshot> {
         self.snapshots
             .lock()
             .expect("lock snapshots")
@@ -45,20 +77,24 @@ impl SharedStore {
 }
 
 impl LoopStore for SharedStore {
-    fn save(&self, records: &[LoopRecord]) -> Result<(), LoopError> {
+    fn save(&self, snapshot: &LoopSnapshot) -> Result<(), LoopError> {
         let mut guard = self.snapshots.lock().expect("lock snapshots");
         if let Some(limit) = *self.fail_after.lock().expect("lock fail_after") {
             if guard.len() >= limit {
                 return Err(LoopError::StoreFailed("injected save failure".into()));
             }
         }
-        guard.push(records.to_vec());
+        guard.push(snapshot.clone());
         Ok(())
     }
 
-    fn load(&self) -> Result<LoadResult, LoopError> {
-        Ok(LoadResult {
-            records: self.last_saved().unwrap_or_default(),
+    fn load(&self) -> Result<SnapshotLoadResult, LoopError> {
+        let snapshot = self.last_saved().unwrap_or_else(|| LoopSnapshot {
+            version: 2,
+            ..LoopSnapshot::default()
+        });
+        Ok(SnapshotLoadResult {
+            snapshot,
             corrupt_backup: None,
             warning: None,
         })
@@ -306,7 +342,7 @@ fn unknown_hold_locks_all_tab_loops_across_remove_restore_and_restart() {
 
     let mut restarted = LoopEngine::new();
     restarted
-        .recover_after_restart(engine.list().to_vec())
+        .recover_after_restart(engine.snapshot())
         .expect("recover");
     assert!(matches!(
         restarted.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 22)),
@@ -365,12 +401,14 @@ fn removing_only_pending_review_loop_without_restore_still_holds_sibling_after_r
 
     // Remove the only pending-review loop on tab-1 WITHOUT restoring it.
     let _removed_a = engine.remove(&a.id).expect("remove a");
-    store.save(engine.list()).expect("persist after remove");
+    store
+        .save(&engine.snapshot())
+        .expect("persist after remove");
 
     let loaded = store.load().expect("reload after restart");
     let mut restarted = LoopEngine::new();
     restarted
-        .recover_after_restart(loaded.records)
+        .recover_after_restart(loaded.snapshot)
         .expect("recover");
 
     // Fresh trusted status on tab-1 must NOT allow sibling loop b to deliver.
@@ -423,12 +461,14 @@ fn removing_last_held_loop_on_tab_still_holds_new_loop_added_after_restart() {
 
     // Remove the only loop on tab-1 (zero surviving loops on tab-1).
     let _removed_a = engine.remove(&a.id).expect("remove last held loop");
-    store.save(engine.list()).expect("persist empty records");
+    store
+        .save(&engine.snapshot())
+        .expect("persist empty records");
 
     let loaded = store.load().expect("reload after restart");
     let mut restarted = LoopEngine::new();
     restarted
-        .recover_after_restart(loaded.records)
+        .recover_after_restart(loaded.snapshot)
         .expect("recover");
 
     // Adding a brand-new loop on tab-1 after restart must NOT bypass the tab hold.
@@ -529,11 +569,13 @@ fn mark_sent_keeps_turn_barrier_and_removing_delivered_loop_keeps_barrier_after_
     assert!(out_a2.sent_enter);
 
     let _ = engine2.remove(&a2.id).expect("remove delivered a2");
-    store2.save(engine2.list()).expect("save after remove a2");
+    store2
+        .save(&engine2.snapshot())
+        .expect("save after remove a2");
     let loaded2 = store2.load().expect("reload after remove a2");
     let mut restarted2 = LoopEngine::new();
     restarted2
-        .recover_after_restart(loaded2.records)
+        .recover_after_restart(loaded2.snapshot)
         .expect("recover 2");
     assert!(
         matches!(
@@ -592,6 +634,138 @@ fn new_working_with_previous_turn_not_completed_still_records_transition() {
         engine.evaluate_gate(&b.id, &done_12),
         Ok(GateDecision::Allow {
             live_job: job(5, 1)
+        })
+    );
+}
+
+#[test]
+fn file_loop_store_round_trips_holds_and_barriers_without_deleted_prompt_body() {
+    let dir = TempDir::new("file-snapshot");
+    let path = dir.path().join("loops.json");
+    let store = FileLoopStore::new(&path);
+
+    let mut engine = LoopEngine::new();
+    let held_secret = "DELETED_HELD_PROMPT_DO_NOT_PERSIST";
+    let done_secret = "DELETED_DONE_PROMPT_DO_NOT_PERSIST";
+    let a_held = engine
+        .add(
+            &caller(),
+            spec("tab-1", "conv-1", "ah", held_secret, 60_000),
+            0,
+        )
+        .expect("add a_held");
+    let b_sibling = engine
+        .add(&caller(), spec("tab-1", "conv-1", "bs", "keep", 60_000), 0)
+        .expect("add b_sibling");
+    let d_done = engine
+        .add(
+            &caller(),
+            spec("tab-2", "conv-2", "dd", done_secret, 60_000),
+            0,
+        )
+        .expect("add d_done");
+    let e_sibling = engine
+        .add(&caller(), spec("tab-2", "conv-2", "es", "keep2", 60_000), 0)
+        .expect("add e_sibling");
+    let f_clean = engine
+        .add(&caller(), spec("tab-3", "conv-3", "fc", "clean", 60_000), 0)
+        .expect("add f_clean");
+
+    // tab-1: unknown delivery, then remove original loop without restore.
+    let t1 = engine
+        .begin_delivery(
+            &a_held.id,
+            AttemptSource::Scheduled,
+            &ready_obs("tab-1", "conv-1", job(5, 1), 10),
+            60_000,
+            &store,
+        )
+        .expect("begin tab-1");
+    let out1 = engine
+        .finish_delivery_with_confirm(
+            t1,
+            &pre_enter_ok("tab-1", "conv-1", job(5, 1)),
+            true,
+            Vec::new(),
+            60_100,
+            &store,
+            || EnterConfirm::Unknown,
+        )
+        .expect("finish tab-1 unknown");
+    assert_eq!(out1.attempt.outcome, AttemptOutcome::UnknownAfterCrash);
+    let _ = engine.remove(&a_held.id).expect("remove held loop");
+
+    // tab-2: confirmed delivery, then remove original loop without restore.
+    let t2 = engine
+        .begin_delivery(
+            &d_done.id,
+            AttemptSource::Scheduled,
+            &ready_obs("tab-2", "conv-2", job(7, 1), 15),
+            60_000,
+            &store,
+        )
+        .expect("begin tab-2");
+    let out2 = engine
+        .finish_delivery_with_confirm(
+            t2,
+            &pre_enter_ok("tab-2", "conv-2", job(7, 1)),
+            true,
+            Vec::new(),
+            60_100,
+            &store,
+            || EnterConfirm::Confirmed,
+        )
+        .expect("finish tab-2 confirmed");
+    assert!(out2.sent_enter);
+    let _ = engine.remove(&d_done.id).expect("remove delivered loop");
+
+    // Persist through real FileLoopStore and verify 0600 + zero deleted prompt body.
+    store
+        .save(&engine.snapshot())
+        .expect("save snapshot to disk");
+    let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let raw_json = fs::read_to_string(&path).expect("read persisted json");
+    assert!(!raw_json.contains(held_secret));
+    assert!(!raw_json.contains(done_secret));
+
+    // Reload through a fresh FileLoopStore instance (no engine-to-engine shortcut).
+    let store_reopened = FileLoopStore::new(&path);
+    let loaded = store_reopened.load().expect("reload from disk");
+    assert!(loaded.corrupt_backup.is_none());
+    assert_eq!(loaded.snapshot.version, 2);
+    assert_eq!(loaded.snapshot.tab_holds.len(), 1);
+    assert_eq!(loaded.snapshot.tab_barriers.len(), 1);
+
+    let mut restarted = LoopEngine::new();
+    restarted
+        .recover_after_restart(loaded.snapshot)
+        .expect("recover from disk");
+
+    // tab-1 sibling stays held; tab-2 sibling blocks old Done(15); tab-3 stays usable.
+    assert!(matches!(
+        restarted.evaluate_gate(&b_sibling.id, &ready_obs("tab-1", "conv-1", job(5, 2), 20)),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert!(matches!(
+        restarted.evaluate_gate(&e_sibling.id, &ready_obs("tab-2", "conv-2", job(7, 1), 15)),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert_eq!(
+        restarted.evaluate_gate(&f_clean.id, &ready_obs("tab-3", "conv-3", job(9, 1), 1)),
+        Ok(GateDecision::Allow {
+            live_job: job(9, 1)
+        })
+    );
+
+    // Explicit human clearance resolves tab-1 hold without leaving a permanent deadlock.
+    restarted
+        .resolve_tab_hold(&caller(), "tab-1", UnknownResolution::MarkNotSent, 70_000)
+        .expect("resolve tab-1 hold");
+    assert_eq!(
+        restarted.evaluate_gate(&b_sibling.id, &ready_obs("tab-1", "conv-1", job(5, 2), 20)),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 2)
         })
     );
 }

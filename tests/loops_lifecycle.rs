@@ -8,9 +8,9 @@ mod home;
 
 use rusterm::loops::{
     parse_interval_ms, AgentStatus, AttemptOutcome, AttemptSource, BoxState, CallerContext,
-    EnterConfirm, FileLoopStore, GateDecision, JobIdentity, LoadResult, LoopBinding, LoopEdit,
-    LoopEngine, LoopError, LoopRecord, LoopStore, NewLoopSpec, PreEnterObservation, QuestionState,
-    TabObservation, UnknownResolution, MIN_INTERVAL_MS,
+    EnterConfirm, FileLoopStore, GateDecision, JobIdentity, LoopBinding, LoopEdit, LoopEngine,
+    LoopError, LoopSnapshot, LoopStore, NewLoopSpec, PreEnterObservation, QuestionState,
+    SnapshotLoadResult, TabObservation, UnknownResolution, MIN_INTERVAL_MS,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -46,7 +46,7 @@ impl Drop for TempDir {
 
 #[derive(Default)]
 struct RecordingStore {
-    snapshots: Mutex<Vec<Vec<LoopRecord>>>,
+    snapshots: Mutex<Vec<LoopSnapshot>>,
 }
 
 impl RecordingStore {
@@ -54,7 +54,7 @@ impl RecordingStore {
         self.snapshots.lock().expect("lock snapshots").len()
     }
 
-    fn last_saved(&self) -> Option<Vec<LoopRecord>> {
+    fn last_saved(&self) -> Option<LoopSnapshot> {
         self.snapshots
             .lock()
             .expect("lock snapshots")
@@ -64,17 +64,21 @@ impl RecordingStore {
 }
 
 impl LoopStore for RecordingStore {
-    fn save(&self, records: &[LoopRecord]) -> Result<(), LoopError> {
+    fn save(&self, snapshot: &LoopSnapshot) -> Result<(), LoopError> {
         self.snapshots
             .lock()
             .expect("lock snapshots")
-            .push(records.to_vec());
+            .push(snapshot.clone());
         Ok(())
     }
 
-    fn load(&self) -> Result<LoadResult, LoopError> {
-        Ok(LoadResult {
-            records: self.last_saved().unwrap_or_default(),
+    fn load(&self) -> Result<SnapshotLoadResult, LoopError> {
+        let snapshot = self.last_saved().unwrap_or_else(|| LoopSnapshot {
+            version: 2,
+            ..LoopSnapshot::default()
+        });
+        Ok(SnapshotLoadResult {
+            snapshot,
             corrupt_backup: None,
             warning: None,
         })
@@ -549,7 +553,7 @@ fn store_and_recover_reject_semantically_invalid_json_without_panic_or_auto_run(
 
     let loaded_zero = store.load().expect("load must not panic on interval_ms=0");
     assert!(
-        loaded_zero.records.is_empty() && loaded_zero.corrupt_backup.is_some(),
+        loaded_zero.snapshot.records.is_empty() && loaded_zero.corrupt_backup.is_some(),
         "interval_ms=0 JSON must be treated as corrupt and backed up"
     );
 
@@ -603,7 +607,7 @@ fn store_and_recover_reject_semantically_invalid_json_without_panic_or_auto_run(
 
     let loaded_dup = store.load().expect("load must not panic on duplicate id");
     assert!(
-        loaded_dup.records.is_empty() && loaded_dup.corrupt_backup.is_some(),
+        loaded_dup.snapshot.records.is_empty() && loaded_dup.corrupt_backup.is_some(),
         "duplicate id JSON must be treated as corrupt and backed up"
     );
 }
@@ -627,13 +631,13 @@ fn restart_with_in_flight_attempt_retains_unknown_hold_and_never_marks_delivered
 
     let loaded = store.load().expect("load in-flight snapshot");
     assert_eq!(
-        loaded.records[0].attempts[0].outcome,
+        loaded.snapshot.records[0].attempts[0].outcome,
         AttemptOutcome::InFlight
     );
 
     let mut restarted = LoopEngine::new();
     restarted
-        .recover_after_restart(loaded.records)
+        .recover_after_restart(loaded.snapshot)
         .expect("recover");
     let recovered = restarted.get(&rec.id).expect("recovered");
     assert!(recovered.pending_review);

@@ -265,18 +265,95 @@ pub enum LoopError {
     StoreFailed(String),
 }
 
-/// Result of loading persisted loop state from disk.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoadResult {
+/// Persistent tab-level unknown-outcome hold (never stores prompt body).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabHold {
+    pub channel: String,
+    pub profile: String,
+    pub tab_id: String,
+    pub loop_id: String,
+    pub attempt_id: u64,
+    pub at_ms: u64,
+    pub reason: String,
+}
+
+/// Persistent tab-level turn-completion barrier (never stores prompt body).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabBarrierRecord {
+    pub channel: String,
+    pub profile: String,
+    pub tab_id: String,
+    pub delivered_report_seq: u64,
+}
+
+/// Versioned snapshot persisted by `FileLoopStore` (v2 envelope; bare
+/// `Vec<LoopRecord>` JSON remains readable for backwards compatibility).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopSnapshot {
+    pub version: u32,
     pub records: Vec<LoopRecord>,
+    #[serde(default)]
+    pub tab_holds: Vec<TabHold>,
+    #[serde(default)]
+    pub tab_barriers: Vec<TabBarrierRecord>,
+}
+
+/// Result of loading a full versioned [`LoopSnapshot`] from disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotLoadResult {
+    pub snapshot: LoopSnapshot,
     pub corrupt_backup: Option<std::path::PathBuf>,
     pub warning: Option<String>,
 }
 
-/// Persistence boundary for atomic `0600` storage and fault injection in tests.
+/// Identity-isolated key preventing hold/barrier leakage across channels or profiles.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct TabKey {
+    channel: String,
+    profile: String,
+    tab_id: String,
+}
+
+impl TabKey {
+    fn from_binding(binding: &LoopBinding) -> Self {
+        Self {
+            channel: binding.channel.clone(),
+            profile: binding.profile.clone(),
+            tab_id: binding.tab_id.clone(),
+        }
+    }
+
+    fn from_obs(obs: &TabObservation) -> Self {
+        Self {
+            channel: obs.channel.clone(),
+            profile: obs.profile.clone(),
+            tab_id: obs.tab_id.clone(),
+        }
+    }
+
+    fn from_hold(hold: &TabHold) -> Self {
+        Self {
+            channel: hold.channel.clone(),
+            profile: hold.profile.clone(),
+            tab_id: hold.tab_id.clone(),
+        }
+    }
+
+    fn from_barrier(barrier: &TabBarrierRecord) -> Self {
+        Self {
+            channel: barrier.channel.clone(),
+            profile: barrier.profile.clone(),
+            tab_id: barrier.tab_id.clone(),
+        }
+    }
+}
+
+/// Persistence boundary for atomic `0600` versioned snapshot storage and fault
+/// injection in tests. Always persists full [`LoopSnapshot`] (records,
+/// prompt-free `tab_holds`, and `tab_barriers`).
 pub trait LoopStore {
-    fn save(&self, records: &[LoopRecord]) -> Result<(), LoopError>;
-    fn load(&self) -> Result<LoadResult, LoopError>;
+    fn save(&self, snapshot: &LoopSnapshot) -> Result<(), LoopError>;
+    fn load(&self) -> Result<SnapshotLoadResult, LoopError>;
 }
 
 /// Parse an interval string (`1m`, `10m`, `2h`, `1d`) into milliseconds.
@@ -378,8 +455,9 @@ pub struct LoopEngine {
     next_loop_seq: u64,
     next_attempt_id: u64,
     active_tickets: BTreeMap<u64, ActiveTicket>,
-    tab_barriers: BTreeMap<String, TabTurnBarrier>,
-    held_tabs: BTreeSet<String>,
+    tab_barriers: BTreeMap<TabKey, TabTurnBarrier>,
+    tab_holds: BTreeMap<TabKey, TabHold>,
+    last_unknown_report_seq: BTreeMap<String, u64>,
 }
 
 impl Default for LoopEngine {
@@ -390,7 +468,8 @@ impl Default for LoopEngine {
             next_attempt_id: 1,
             active_tickets: BTreeMap::new(),
             tab_barriers: BTreeMap::new(),
-            held_tabs: BTreeSet::new(),
+            tab_holds: BTreeMap::new(),
+            last_unknown_report_seq: BTreeMap::new(),
         }
     }
 }
@@ -447,6 +526,31 @@ impl LoopEngine {
 
     pub fn list(&self) -> &[LoopRecord] {
         &self.records
+    }
+
+    pub fn tab_holds(&self) -> Vec<TabHold> {
+        self.tab_holds.values().cloned().collect()
+    }
+
+    /// Export the complete v2 state snapshot including prompt-free tab holds
+    /// and turn-completion barriers.
+    pub fn snapshot(&self) -> LoopSnapshot {
+        let tab_barriers = self
+            .tab_barriers
+            .iter()
+            .map(|(k, b)| TabBarrierRecord {
+                channel: k.channel.clone(),
+                profile: k.profile.clone(),
+                tab_id: k.tab_id.clone(),
+                delivered_report_seq: b.delivered_report_seq,
+            })
+            .collect();
+        LoopSnapshot {
+            version: 2,
+            records: self.records.clone(),
+            tab_holds: self.tab_holds(),
+            tab_barriers,
+        }
     }
 
     pub fn evaluate_gate(
@@ -641,6 +745,33 @@ impl LoopEngine {
             .ok_or_else(|| LoopError::NotFound(loop_id.into()))?;
         let mut removed = self.records.remove(idx);
         clear_pending(&mut removed);
+        let key = TabKey::from_binding(&removed.binding);
+        if removed.pending_review {
+            let (attempt_id, at_ms, reason) = removed
+                .attempts
+                .iter()
+                .rev()
+                .find(|a| a.outcome == AttemptOutcome::UnknownAfterCrash)
+                .map(|a| (a.attempt_id, a.at_ms, a.reason.clone()))
+                .unwrap_or((0, 0, "待查（不重送）".into()));
+            self.tab_holds.entry(key.clone()).or_insert(TabHold {
+                channel: removed.binding.channel.clone(),
+                profile: removed.binding.profile.clone(),
+                tab_id: removed.binding.tab_id.clone(),
+                loop_id: removed.id.clone(),
+                attempt_id,
+                at_ms,
+                reason,
+            });
+        }
+        if let Some(seq) = removed.last_delivered_report_seq {
+            let entry = self.tab_barriers.entry(key).or_insert(TabTurnBarrier {
+                delivered_job: None,
+                delivered_report_seq: seq,
+                new_working_seq: BarrierSeq::new(0),
+            });
+            entry.delivered_report_seq = entry.delivered_report_seq.max(seq);
+        }
         for ticket in self.active_tickets.values_mut() {
             if ticket.loop_id == loop_id && ticket.invalidated_reason.is_none() {
                 ticket.invalidated_reason = Some("投遞途中排程已移除，未送出 Enter");
@@ -662,7 +793,7 @@ impl LoopEngine {
         clear_pending(&mut record);
         record.waiting_reason = None;
         if record.pending_review {
-            self.held_tabs.insert(record.binding.tab_id.clone());
+            self.ensure_tab_hold(&record, 0, 0, "待查（不重送）");
         }
         self.bump_counters_for(&record);
         self.records.push(record);
@@ -687,7 +818,9 @@ impl LoopEngine {
             return Err(LoopError::Paused);
         }
         if self.records[idx].pending_review
-            || self.held_tabs.contains(&self.records[idx].binding.tab_id)
+            || self
+                .tab_holds
+                .contains_key(&TabKey::from_binding(&self.records[idx].binding))
         {
             return Err(LoopError::PendingReview);
         }
@@ -719,7 +852,9 @@ impl LoopEngine {
             return Err(LoopError::Paused);
         }
         if self.records[idx].pending_review
-            || self.held_tabs.contains(&self.records[idx].binding.tab_id)
+            || self
+                .tab_holds
+                .contains_key(&TabKey::from_binding(&self.records[idx].binding))
         {
             return Err(LoopError::PendingReview);
         }
@@ -764,12 +899,12 @@ impl LoopEngine {
             reason: "投遞進行中".into(),
         };
 
-        let mut staged = self.records.clone();
-        staged[idx].attempts.push(attempt);
-        store.save(&staged)?;
+        let mut staged_snapshot = self.snapshot();
+        staged_snapshot.records[idx].attempts.push(attempt);
+        store.save(&staged_snapshot)?;
 
         self.next_attempt_id = self.next_attempt_id.saturating_add(1);
-        self.records = staged;
+        self.records = staged_snapshot.records;
 
         let binding = self.records[idx].binding.clone();
         let ticket = DeliveryTicket {
@@ -843,8 +978,10 @@ impl LoopEngine {
             .invalidated_reason
             .or_else(|| check_pre_enter(&active, pre_enter, paste_ok));
         if let Some(reason) = fail_reason {
+            self.last_unknown_report_seq
+                .insert(ticket.loop_id.clone(), active.begin_report_seq);
             let attempt = self.mark_attempt_unknown(idx, ticket.attempt_id, now_ms, reason);
-            let _ = store.save(&self.records);
+            let _ = store.save(&self.snapshot());
             return Ok(DeliveryOutcome {
                 attempt,
                 sent_enter: false,
@@ -857,13 +994,15 @@ impl LoopEngine {
         match confirm {
             EnterConfirm::Confirmed => {}
             EnterConfirm::NotSent => {
+                self.last_unknown_report_seq
+                    .insert(ticket.loop_id.clone(), active.begin_report_seq);
                 let attempt = self.mark_attempt_unknown(
                     idx,
                     ticket.attempt_id,
                     now_ms,
                     "未確認 Enter 送出，待人工確認",
                 );
-                let _ = store.save(&self.records);
+                let _ = store.save(&self.snapshot());
                 return Ok(DeliveryOutcome {
                     attempt,
                     sent_enter: false,
@@ -872,13 +1011,15 @@ impl LoopEngine {
                 });
             }
             EnterConfirm::Unknown => {
+                self.last_unknown_report_seq
+                    .insert(ticket.loop_id.clone(), active.begin_report_seq);
                 let attempt = self.mark_attempt_unknown(
                     idx,
                     ticket.attempt_id,
                     now_ms,
                     "Enter 結果不明，待人工確認",
                 );
-                let _ = store.save(&self.records);
+                let _ = store.save(&self.snapshot());
                 return Ok(DeliveryOutcome {
                     attempt,
                     sent_enter: false,
@@ -888,9 +1029,9 @@ impl LoopEngine {
             }
         }
 
-        let mut staged = self.records.clone();
+        let mut staged_snapshot = self.snapshot();
         let delivered_attempt = {
-            let rec = &mut staged[idx];
+            let rec = &mut staged_snapshot.records[idx];
             clear_pending(rec);
             rec.waiting_reason = None;
             rec.next_due_ms = now_ms.saturating_add(rec.interval_ms);
@@ -905,8 +1046,24 @@ impl LoopEngine {
             att.reason = "已送出".into();
             att.clone()
         };
+        let barrier_key = TabKey::from_binding(&active.binding);
+        if let Some(existing) = staged_snapshot
+            .tab_barriers
+            .iter_mut()
+            .find(|b| TabKey::from_barrier(b) == barrier_key)
+        {
+            existing.delivered_report_seq =
+                existing.delivered_report_seq.max(active.begin_report_seq);
+        } else {
+            staged_snapshot.tab_barriers.push(TabBarrierRecord {
+                channel: active.binding.channel.clone(),
+                profile: active.binding.profile.clone(),
+                tab_id: active.binding.tab_id.clone(),
+                delivered_report_seq: active.begin_report_seq,
+            });
+        }
 
-        if store.save(&staged).is_err() {
+        if store.save(&staged_snapshot).is_err() {
             let attempt = self.mark_attempt_unknown(
                 idx,
                 ticket.attempt_id,
@@ -921,9 +1078,10 @@ impl LoopEngine {
             });
         }
 
-        self.records = staged;
+        self.records = staged_snapshot.records;
+        self.last_unknown_report_seq.remove(&ticket.loop_id);
         self.tab_barriers.insert(
-            active.binding.tab_id,
+            barrier_key,
             TabTurnBarrier {
                 delivered_job: Some(active.expected_job),
                 delivered_report_seq: active.begin_report_seq,
@@ -960,12 +1118,21 @@ impl LoopEngine {
             UnknownResolution::MarkNotSent => (AttemptOutcome::Blocked, "人工確認未送出，恢復排程"),
         };
 
-        let tab_id = {
+        let (binding, seq_for_mark_sent) = {
             let rec = &mut self.records[idx];
             rec.pending_review = false;
             clear_pending(rec);
             rec.waiting_reason = None;
             rec.next_due_ms = now_ms.saturating_add(rec.interval_ms);
+            let unknown_seq = self.last_unknown_report_seq.remove(&rec.id);
+            if matches!(resolution, UnknownResolution::MarkSent) {
+                if let Some(seq) = unknown_seq {
+                    rec.last_delivered_report_seq = Some(
+                        rec.last_delivered_report_seq
+                            .map_or(seq, |prev| prev.max(seq)),
+                    );
+                }
+            }
             rec.attempts.push(DeliveryAttempt {
                 attempt_id,
                 at_ms: now_ms,
@@ -973,15 +1140,71 @@ impl LoopEngine {
                 outcome,
                 reason: reason.into(),
             });
-            rec.binding.tab_id.clone()
+            (rec.binding.clone(), rec.last_delivered_report_seq)
         };
+        let key = TabKey::from_binding(&binding);
+        if matches!(resolution, UnknownResolution::MarkSent) {
+            let barrier_seq = seq_for_mark_sent.unwrap_or(0);
+            let entry = self
+                .tab_barriers
+                .entry(key.clone())
+                .or_insert(TabTurnBarrier {
+                    delivered_job: None,
+                    delivered_report_seq: barrier_seq,
+                    new_working_seq: BarrierSeq::new(0),
+                });
+            entry.delivered_report_seq = entry.delivered_report_seq.max(barrier_seq);
+            entry.new_working_seq.raise(0);
+        }
         let still_held = self
             .records
             .iter()
-            .any(|r| r.binding.tab_id == tab_id && r.pending_review);
+            .any(|r| TabKey::from_binding(&r.binding) == key && r.pending_review);
         if !still_held {
-            self.held_tabs.remove(&tab_id);
+            self.tab_holds.remove(&key);
         }
+        Ok(())
+    }
+
+    /// Explicitly clear a persisted tab-level hold even when no surviving loop
+    /// remains on the tab (preventing permanent deadlocks after removing the
+    /// last held loop). Refuses if any surviving loop on the tab is still
+    /// `pending_review`.
+    pub fn resolve_tab_hold(
+        &mut self,
+        caller: &CallerContext,
+        tab_id: &str,
+        resolution: UnknownResolution,
+        _now_ms: u64,
+    ) -> Result<(), LoopError> {
+        if !caller.verified {
+            return Err(LoopError::UnauthorizedCaller);
+        }
+        let key = TabKey {
+            channel: caller.channel.clone(),
+            profile: caller.profile.clone(),
+            tab_id: tab_id.into(),
+        };
+        if !self.tab_holds.contains_key(&key) {
+            return Err(LoopError::InvalidTicket);
+        }
+        let still_held = self
+            .records
+            .iter()
+            .any(|r| TabKey::from_binding(&r.binding) == key && r.pending_review);
+        if still_held {
+            return Err(LoopError::PendingReview);
+        }
+        if matches!(resolution, UnknownResolution::MarkSent) {
+            self.tab_barriers
+                .entry(key.clone())
+                .or_insert(TabTurnBarrier {
+                    delivered_job: None,
+                    delivered_report_seq: 0,
+                    new_working_seq: BarrierSeq::new(0),
+                });
+        }
+        self.tab_holds.remove(&key);
         Ok(())
     }
 
@@ -1015,12 +1238,31 @@ impl LoopEngine {
         Ok(())
     }
 
-    pub fn recover_after_restart(&mut self, mut records: Vec<LoopRecord>) -> Result<(), LoopError> {
-        validate_loaded_records(&records).map_err(LoopError::StoreFailed)?;
+    /// Recover full v2 state after restart, restoring prompt-free tab holds
+    /// and turn-completion barriers alongside records.
+    pub fn recover_after_restart(&mut self, mut snapshot: LoopSnapshot) -> Result<(), LoopError> {
+        validate_loaded_records(&snapshot.records).map_err(LoopError::StoreFailed)?;
+        validate_loaded_holds(&snapshot.tab_holds).map_err(LoopError::StoreFailed)?;
+        validate_loaded_barriers(&snapshot.tab_barriers).map_err(LoopError::StoreFailed)?;
         self.active_tickets.clear();
         self.tab_barriers.clear();
-        self.held_tabs.clear();
-        for rec in &mut records {
+        self.tab_holds.clear();
+        self.last_unknown_report_seq.clear();
+
+        for hold in snapshot.tab_holds {
+            self.tab_holds.insert(TabKey::from_hold(&hold), hold);
+        }
+        for b in snapshot.tab_barriers {
+            let key = TabKey::from_barrier(&b);
+            let entry = self.tab_barriers.entry(key).or_insert(TabTurnBarrier {
+                delivered_job: None,
+                delivered_report_seq: b.delivered_report_seq,
+                new_working_seq: BarrierSeq::new(0),
+            });
+            entry.delivered_report_seq = entry.delivered_report_seq.max(b.delivered_report_seq);
+        }
+
+        for rec in &mut snapshot.records {
             let mut had_in_flight = false;
             for att in &mut rec.attempts {
                 if att.outcome == AttemptOutcome::InFlight {
@@ -1038,22 +1280,36 @@ impl LoopEngine {
                 rec.waiting_reason = None;
             }
             if rec.pending_review {
-                self.held_tabs.insert(rec.binding.tab_id.clone());
+                let (attempt_id, at_ms, reason) = rec
+                    .attempts
+                    .iter()
+                    .rev()
+                    .find(|a| a.outcome == AttemptOutcome::UnknownAfterCrash)
+                    .map(|a| (a.attempt_id, a.at_ms, a.reason.clone()))
+                    .unwrap_or((0, 0, "待查（不重送）".into()));
+                let key = TabKey::from_binding(&rec.binding);
+                self.tab_holds.entry(key).or_insert(TabHold {
+                    channel: rec.binding.channel.clone(),
+                    profile: rec.binding.profile.clone(),
+                    tab_id: rec.binding.tab_id.clone(),
+                    loop_id: rec.id.clone(),
+                    attempt_id,
+                    at_ms,
+                    reason,
+                });
             }
             if let Some(seq) = rec.last_delivered_report_seq {
-                let entry = self
-                    .tab_barriers
-                    .entry(rec.binding.tab_id.clone())
-                    .or_insert(TabTurnBarrier {
-                        delivered_job: None,
-                        delivered_report_seq: seq,
-                        new_working_seq: BarrierSeq::new(0),
-                    });
+                let key = TabKey::from_binding(&rec.binding);
+                let entry = self.tab_barriers.entry(key).or_insert(TabTurnBarrier {
+                    delivered_job: None,
+                    delivered_report_seq: seq,
+                    new_working_seq: BarrierSeq::new(0),
+                });
                 entry.delivered_report_seq = entry.delivered_report_seq.max(seq);
             }
             self.bump_counters_for(rec);
         }
-        self.records = records;
+        self.records = snapshot.records;
         Ok(())
     }
 
@@ -1075,8 +1331,10 @@ impl LoopEngine {
             }
         }
 
+        let key = TabKey::from_obs(obs);
+
         // 2. Whole-tab unknown hold or active delivery already in flight -> WAIT.
-        if self.held_tabs.contains(&rec.binding.tab_id) {
+        if self.tab_holds.contains_key(&key) {
             return GateDecision::Wait {
                 reason: "此分頁有待查投遞（不重送）".into(),
             };
@@ -1084,7 +1342,7 @@ impl LoopEngine {
         if self
             .active_tickets
             .values()
-            .any(|t| t.binding.tab_id == rec.binding.tab_id)
+            .any(|t| TabKey::from_binding(&t.binding) == key)
         {
             return GateDecision::Wait {
                 reason: "同分頁已有投遞進行中".into(),
@@ -1118,22 +1376,27 @@ impl LoopEngine {
             };
         }
 
-        // 4. Post-send completion barrier: require a newer Working -> Done
-        // transition (or a provably new foreground job generation).
+        // 4. Record any fresh Working report BEFORE checking previous_turn_completed,
+        // because real daemons naturally emit Working with previous_turn_completed=false.
+        if let Some(barrier) = self.tab_barriers.get(&key) {
+            let same_or_unknown_job =
+                barrier.delivered_job.is_none() || obs.live_job == barrier.delivered_job;
+            if same_or_unknown_job
+                && obs.status == Some(AgentStatus::Working)
+                && obs.report_seq > barrier.delivered_report_seq
+            {
+                barrier.new_working_seq.raise(obs.report_seq);
+            }
+        }
         if !obs.previous_turn_completed {
             return GateDecision::Wait {
                 reason: "等待前一輪完成".into(),
             };
         }
-        if let Some(barrier) = self.tab_barriers.get(&rec.binding.tab_id) {
+        if let Some(barrier) = self.tab_barriers.get(&key) {
             let same_or_unknown_job =
                 barrier.delivered_job.is_none() || obs.live_job == barrier.delivered_job;
             if same_or_unknown_job {
-                if obs.status == Some(AgentStatus::Working)
-                    && obs.report_seq > barrier.delivered_report_seq
-                {
-                    barrier.new_working_seq.raise(obs.report_seq);
-                }
                 let working_seq = barrier.new_working_seq.get();
                 if working_seq <= barrier.delivered_report_seq || obs.report_seq <= working_seq {
                     return GateDecision::Wait {
@@ -1266,26 +1529,54 @@ impl LoopEngine {
         now_ms: u64,
         reason: &str,
     ) -> DeliveryAttempt {
-        let rec = &mut self.records[idx];
-        rec.pending_review = true;
-        rec.waiting_reason = Some("待查（不重送）".into());
-        self.held_tabs.insert(rec.binding.tab_id.clone());
-        if let Some(att) = rec.attempts.iter_mut().find(|a| a.attempt_id == attempt_id) {
-            att.at_ms = now_ms;
-            att.outcome = AttemptOutcome::UnknownAfterCrash;
-            att.reason = reason.into();
-            att.clone()
-        } else {
-            let att = DeliveryAttempt {
+        let (attempt, hold) = {
+            let rec = &mut self.records[idx];
+            rec.pending_review = true;
+            rec.waiting_reason = Some("待查（不重送）".into());
+            let attempt =
+                if let Some(att) = rec.attempts.iter_mut().find(|a| a.attempt_id == attempt_id) {
+                    att.at_ms = now_ms;
+                    att.outcome = AttemptOutcome::UnknownAfterCrash;
+                    att.reason = reason.into();
+                    att.clone()
+                } else {
+                    let att = DeliveryAttempt {
+                        attempt_id,
+                        at_ms: now_ms,
+                        source: AttemptSource::Scheduled,
+                        outcome: AttemptOutcome::UnknownAfterCrash,
+                        reason: reason.into(),
+                    };
+                    rec.attempts.push(att.clone());
+                    att
+                };
+            let hold = TabHold {
+                channel: rec.binding.channel.clone(),
+                profile: rec.binding.profile.clone(),
+                tab_id: rec.binding.tab_id.clone(),
+                loop_id: rec.id.clone(),
                 attempt_id,
                 at_ms: now_ms,
-                source: AttemptSource::Scheduled,
-                outcome: AttemptOutcome::UnknownAfterCrash,
                 reason: reason.into(),
             };
-            rec.attempts.push(att.clone());
-            att
-        }
+            (attempt, hold)
+        };
+        let key = TabKey::from_hold(&hold);
+        self.tab_holds.insert(key, hold);
+        attempt
+    }
+
+    fn ensure_tab_hold(&mut self, rec: &LoopRecord, attempt_id: u64, at_ms: u64, reason: &str) {
+        let key = TabKey::from_binding(&rec.binding);
+        self.tab_holds.entry(key).or_insert(TabHold {
+            channel: rec.binding.channel.clone(),
+            profile: rec.binding.profile.clone(),
+            tab_id: rec.binding.tab_id.clone(),
+            loop_id: rec.id.clone(),
+            attempt_id,
+            at_ms,
+            reason: reason.into(),
+        });
     }
 
     fn find_mut(&mut self, loop_id: &str) -> Option<&mut LoopRecord> {
@@ -1407,6 +1698,36 @@ pub(crate) fn validate_loaded_records(records: &[LoopRecord]) -> Result<(), Stri
         }
     }
 
+    Ok(())
+}
+
+pub(crate) fn validate_loaded_holds(holds: &[TabHold]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for h in holds {
+        if h.channel.is_empty() || h.profile.is_empty() || h.tab_id.is_empty() {
+            return Err("incomplete tab_hold identity".into());
+        }
+        let key = TabKey::from_hold(h);
+        if !seen.insert(key) {
+            return Err(format!("duplicate tab_hold for tab {}", h.tab_id));
+        }
+        validate_text(&h.reason)
+            .map_err(|_| "unsafe control char in tab_hold reason".to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_loaded_barriers(barriers: &[TabBarrierRecord]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for b in barriers {
+        if b.channel.is_empty() || b.profile.is_empty() || b.tab_id.is_empty() {
+            return Err("incomplete tab_barrier identity".into());
+        }
+        let key = TabKey::from_barrier(b);
+        if !seen.insert(key) {
+            return Err(format!("duplicate tab_barrier for tab {}", b.tab_id));
+        }
+    }
     Ok(())
 }
 

@@ -9,10 +9,10 @@ mod home;
 
 use rusterm::loops::{
     format_safe_log_line, parse_interval_ms, AgentStatus, AttemptOutcome, AttemptSource, BoxState,
-    CallerContext, EnterConfirm, FileLoopStore, GateDecision, JobIdentity, LoadResult, LoopBinding,
-    LoopEdit, LoopEngine, LoopError, LoopRecord, LoopStore, NewLoopSpec, PreEnterObservation,
-    QuestionState, TabObservation, UnknownResolution, MAX_LOOPS_PER_TAB, MAX_PROMPT_BYTES,
-    MIN_INTERVAL_MS,
+    CallerContext, EnterConfirm, FileLoopStore, GateDecision, JobIdentity, LoopBinding, LoopEdit,
+    LoopEngine, LoopError, LoopSnapshot, LoopStore, NewLoopSpec, PreEnterObservation,
+    QuestionState, SnapshotLoadResult, TabObservation, UnknownResolution, MAX_LOOPS_PER_TAB,
+    MAX_PROMPT_BYTES, MIN_INTERVAL_MS,
 };
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -51,7 +51,7 @@ impl Drop for TempDir {
 /// restart-recovery verification.
 #[derive(Default)]
 struct RecordingStore {
-    snapshots: Mutex<Vec<Vec<LoopRecord>>>,
+    snapshots: Mutex<Vec<LoopSnapshot>>,
 }
 
 impl RecordingStore {
@@ -59,7 +59,7 @@ impl RecordingStore {
         self.snapshots.lock().expect("lock snapshots").len()
     }
 
-    fn last_saved(&self) -> Option<Vec<LoopRecord>> {
+    fn last_saved(&self) -> Option<LoopSnapshot> {
         self.snapshots
             .lock()
             .expect("lock snapshots")
@@ -69,18 +69,21 @@ impl RecordingStore {
 }
 
 impl LoopStore for RecordingStore {
-    fn save(&self, records: &[LoopRecord]) -> Result<(), LoopError> {
+    fn save(&self, snapshot: &LoopSnapshot) -> Result<(), LoopError> {
         self.snapshots
             .lock()
             .expect("lock snapshots")
-            .push(records.to_vec());
+            .push(snapshot.clone());
         Ok(())
     }
 
-    fn load(&self) -> Result<LoadResult, LoopError> {
-        let records = self.last_saved().unwrap_or_default();
-        Ok(LoadResult {
-            records,
+    fn load(&self) -> Result<SnapshotLoadResult, LoopError> {
+        let snapshot = self.last_saved().unwrap_or_else(|| LoopSnapshot {
+            version: 2,
+            ..LoopSnapshot::default()
+        });
+        Ok(SnapshotLoadResult {
+            snapshot,
             corrupt_backup: None,
             warning: None,
         })
@@ -90,11 +93,11 @@ impl LoopStore for RecordingStore {
 struct FailingStore;
 
 impl LoopStore for FailingStore {
-    fn save(&self, _records: &[LoopRecord]) -> Result<(), LoopError> {
+    fn save(&self, _snapshot: &LoopSnapshot) -> Result<(), LoopError> {
         Err(LoopError::StoreFailed("injected disk failure".into()))
     }
 
-    fn load(&self) -> Result<LoadResult, LoopError> {
+    fn load(&self) -> Result<SnapshotLoadResult, LoopError> {
         Err(LoopError::StoreFailed("injected disk failure".into()))
     }
 }
@@ -598,7 +601,7 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
         .expect("begin ok");
     assert_eq!(store.save_count(), 1);
     let persisted_in_flight = store.last_saved().expect("saved snapshot");
-    let persisted_attempt = persisted_in_flight[0]
+    let persisted_attempt = persisted_in_flight.records[0]
         .attempts
         .last()
         .expect("persisted in-flight attempt");
@@ -865,6 +868,7 @@ fn same_tab_serializes_two_due_loops_isolates_other_tab_and_avoids_busy_loop() {
     // Persisted final snapshot records attempt_id, next_due, and cleared pending state.
     let saved_after_a = store.last_saved().expect("saved snapshot after finish");
     let saved_a = saved_after_a
+        .records
         .iter()
         .find(|r| r.id == a.id)
         .expect("saved loop a");
@@ -1018,7 +1022,7 @@ fn recover_after_restart_converts_in_flight_to_unknown_and_blocks_resend() {
     // Reload strictly from what the store actually persisted (NOT engine.list()).
     let loaded = store.load().expect("load persisted snapshot");
     assert_eq!(
-        loaded.records[0]
+        loaded.snapshot.records[0]
             .attempts
             .last()
             .expect("in-flight")
@@ -1026,7 +1030,7 @@ fn recover_after_restart_converts_in_flight_to_unknown_and_blocks_resend() {
         ticket.attempt_id()
     );
     assert_eq!(
-        loaded.records[0]
+        loaded.snapshot.records[0]
             .attempts
             .last()
             .expect("in-flight")
@@ -1036,7 +1040,7 @@ fn recover_after_restart_converts_in_flight_to_unknown_and_blocks_resend() {
 
     let mut restarted = LoopEngine::new();
     restarted
-        .recover_after_restart(loaded.records)
+        .recover_after_restart(loaded.snapshot)
         .expect("recover after restart");
     let recovered = restarted.get(&rec.id).expect("recovered record");
     assert!(recovered.pending_review);
@@ -1074,20 +1078,20 @@ fn write_ahead_failure_aborts_and_file_store_round_trips_0600_and_preserves_corr
     let dir = TempDir::new("store");
     let path = dir.path().join("loops.json");
     let store = FileLoopStore::new(&path);
-    store.save(engine.list()).expect("save");
+    store.save(&engine.snapshot()).expect("save");
     let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 
     // Valid round-trip yields identical records.
     let round_trip = store.load().expect("round trip load");
-    assert_eq!(round_trip.records, engine.list());
+    assert_eq!(round_trip.snapshot.records, engine.list());
     assert!(round_trip.corrupt_backup.is_none());
 
     // Corrupt file raw bytes are preserved verbatim in backup beside a fresh empty state.
     let raw_corrupt = "{not valid json\nkeep-me-intact";
     fs::write(&path, raw_corrupt).expect("corrupt");
     let loaded = store.load().expect("load recovers");
-    assert!(loaded.records.is_empty());
+    assert!(loaded.snapshot.records.is_empty());
     let backup = loaded.corrupt_backup.expect("corrupt backup path");
     assert_eq!(
         fs::read_to_string(&backup).expect("read backup"),

@@ -11,20 +11,20 @@ mod home;
 
 use rusterm::loops::{
     AgentStatus, AttemptOutcome, AttemptSource, BoxState, CallerContext, EnterConfirm,
-    GateDecision, JobIdentity, LoadResult, LoopBinding, LoopEngine, LoopError, LoopRecord,
-    LoopStore, NewLoopSpec, PreEnterObservation, QuestionState, TabObservation,
+    GateDecision, JobIdentity, LoopBinding, LoopEngine, LoopError, LoopSnapshot, LoopStore,
+    NewLoopSpec, PreEnterObservation, QuestionState, SnapshotLoadResult, TabObservation,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Default)]
 struct SharedStore {
-    snapshots: Arc<Mutex<Vec<Vec<LoopRecord>>>>,
+    snapshots: Arc<Mutex<Vec<LoopSnapshot>>>,
     fail_after: Arc<Mutex<Option<usize>>>,
 }
 
 impl SharedStore {
-    fn last_saved(&self) -> Option<Vec<LoopRecord>> {
+    fn last_saved(&self) -> Option<LoopSnapshot> {
         self.snapshots
             .lock()
             .expect("lock snapshots")
@@ -43,20 +43,24 @@ impl SharedStore {
 }
 
 impl LoopStore for SharedStore {
-    fn save(&self, records: &[LoopRecord]) -> Result<(), LoopError> {
+    fn save(&self, snapshot: &LoopSnapshot) -> Result<(), LoopError> {
         let mut guard = self.snapshots.lock().expect("lock snapshots");
         if let Some(limit) = *self.fail_after.lock().expect("lock fail_after") {
             if guard.len() >= limit {
                 return Err(LoopError::StoreFailed("injected save failure".into()));
             }
         }
-        guard.push(records.to_vec());
+        guard.push(snapshot.clone());
         Ok(())
     }
 
-    fn load(&self) -> Result<LoadResult, LoopError> {
-        Ok(LoadResult {
-            records: self.last_saved().unwrap_or_default(),
+    fn load(&self) -> Result<SnapshotLoadResult, LoopError> {
+        let snapshot = self.last_saved().unwrap_or_else(|| LoopSnapshot {
+            version: 2,
+            ..LoopSnapshot::default()
+        });
+        Ok(SnapshotLoadResult {
+            snapshot,
             corrupt_backup: None,
             warning: None,
         })
@@ -158,7 +162,10 @@ fn confirm_callback_sees_in_flight_and_only_confirmed_writes_delivered() {
             move || {
                 calls_in_cb.fetch_add(1, Ordering::Relaxed);
                 let snap = store_in_cb.last_saved().expect("snapshot during callback");
-                let last = snap[0].attempts.last().expect("attempt during callback");
+                let last = snap.records[0]
+                    .attempts
+                    .last()
+                    .expect("attempt during callback");
                 assert_eq!(last.attempt_id, attempt_id);
                 assert_eq!(
                     last.outcome,
@@ -176,11 +183,15 @@ fn confirm_callback_sees_in_flight_and_only_confirmed_writes_delivered() {
     assert_eq!(out.returned_human_keys, b"after-enter".to_vec());
 
     let final_snap = store.last_saved().expect("final snapshot");
-    assert_eq!(final_snap[0].next_due_ms, 120_100);
-    assert_eq!(final_snap[0].missed_count, 0);
-    assert_eq!(final_snap[0].orig_due_ms, None);
+    assert_eq!(final_snap.records[0].next_due_ms, 120_100);
+    assert_eq!(final_snap.records[0].missed_count, 0);
+    assert_eq!(final_snap.records[0].orig_due_ms, None);
     assert_eq!(
-        final_snap[0].attempts.last().expect("final").outcome,
+        final_snap.records[0]
+            .attempts
+            .last()
+            .expect("final")
+            .outcome,
         AttemptOutcome::Delivered
     );
 
@@ -306,7 +317,7 @@ fn unconfirmed_unknown_or_final_save_failure_enters_hold_and_never_marks_deliver
 
         let snap = store.last_saved().expect("snapshot");
         assert_ne!(
-            snap[0].attempts.last().expect("attempt").outcome,
+            snap.records[0].attempts.last().expect("attempt").outcome,
             AttemptOutcome::Delivered,
             "{tag} must never persist Delivered"
         );
@@ -487,7 +498,7 @@ fn restart_source_cannot_send_early_and_blocked_wake_survives_restart() {
 
     let mut restarted = LoopEngine::new();
     restarted
-        .recover_after_restart(engine.list().to_vec())
+        .recover_after_restart(engine.snapshot())
         .expect("recover");
     assert_eq!(
         restarted.next_wake_ms(60_000),
