@@ -147,7 +147,7 @@ fn open(state: Shared) -> Action {
             rusterm.tab_menu = None;
             rusterm.workspace_menu = None;
             rusterm.picker = None;
-            rusterm.tab_settings_open = false;
+            rusterm.shut_tab_settings();
             rusterm.hive = None;
             rusterm.app_settings_open = true;
             rusterm.judge_settings = true;

@@ -62,6 +62,21 @@ New code asks for a name by `session_id`. A split view then needs no second chan
 
 A tab in `workspaces.json` keeps `session_name` and two fields that an older version ignores and leaves out at its next save: `named_here` and `claude_name` (the conversation and its name, as last seen). After an older window saved the file, a new one treats the name as one that came from Claude Code.
 
-## Not there yet
+## In the window
 
-No control in the window changes a name; it is drawn on the design canvas first.
+A double click on the name in the tab strip makes it a text field in its place, with the whole name selected and its start in view. A single click selects the tab as before. A double click on another part of the tab opens nothing. While the field is open nothing reaches the terminal.
+
+- Enter or Tab keeps the new name, Esc the old one, and the keyboard goes back to the terminal.
+- A press elsewhere keeps the name, closes the field and does nothing else: a second click selects another tab, or presses a button. While an input method composes, the first press only drops the composed text, and the next one closes the field.
+- Command with an arrow moves in the field, and shows no other tab or workspace.
+
+The second click of a double click belongs to the tab that the first one was on, although the strip moves in between: it opens that tab's name and closes no tab. A double click on an x closes one tab.
+
+Tab settings has a field **Name** above the feature flags. The name is kept on Enter and on Close; Esc closes and keeps the old one. The dialog stays with the tab that it was opened for, also when `tab focus` shows another.
+
+- Left empty, the tab shows its folder again. A later `/rename` in Claude Code gives it a name again.
+- A field that was not changed changes nothing, so a name that arrived while it was open stays.
+- A name that another tab answers to, also by its folder, is allowed. Tab settings says so: a message by that name asks which one.
+- A name that is not allowed (see above) is not taken, and is not cut short. The field in the strip stays open with an amber frame until Enter takes a name, Esc leaves or a press elsewhere closes it; Tab settings says why.
+- The edit ends when its tab is closed or another tab is shown; the strip keeps what was typed, when the tab is still there. This also happens when `rusterm tab focus` shows another tab while somebody types: the next keys go to that tab's terminal.
+- Settings or another dialog over Tab settings keeps what its field holds, as Close does.
