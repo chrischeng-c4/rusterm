@@ -2553,6 +2553,16 @@ fn mcp_invalid_to_returns_is_error_and_mcp_cancel_or_queued_cli_timeout_preserve
         window.harness.take_wake(Duration::from_millis(10));
         window.harness.draw();
     }
+    let mut ids: Vec<i64> = got
+        .iter()
+        .map(|reply| reply["id"].as_i64().expect("reply id"))
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec![2, 3],
+        "expected exactly one reply each for invalid-to IDs 2 and 3: {got:?}"
+    );
     for reply in got {
         assert_eq!(
             reply["result"]["isError"],
@@ -2560,6 +2570,10 @@ fn mcp_invalid_to_returns_is_error_and_mcp_cancel_or_queued_cli_timeout_preserve
             "invalid to must return isError=true: {reply}"
         );
     }
+    assert!(
+        rx1.try_recv().is_err(),
+        "invalid-to requests must not produce duplicate replies"
+    );
     assert!(!window.has("ask-panel"));
     drop(mcp1_in);
     let _ = mcp1.wait();
@@ -2831,18 +2845,51 @@ fn notifier_spy_privacy_store_isolation_and_native_permission_trust_passthrough(
     window.press("ask-send");
     window.answer_of(q2);
 
-    let raw_after = std::fs::read_to_string(&store).unwrap_or_default();
+    // Force a post-answer persistence flush via an unrelated rename marker before reading store.
+    window.rpc(
+        "tab.rename",
+        json!({ "session_id": docs.session, "session_name": "post-answer-marker" }),
+    );
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        if let Ok(raw) = std::fs::read_to_string(&store) {
+            if raw.contains("post-answer-marker") {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "workspaces.json did not flush post-answer rename marker"
+        );
+        window.harness.take_wake(Duration::from_millis(20));
+        window.harness.draw();
+    }
+    let raw_after = std::fs::read_to_string(&store)
+        .expect("workspaces.json must be readable after post-answer rename marker");
+    assert!(
+        raw_after.contains("post-answer-marker"),
+        "expected post-answer rename marker in store: {raw_after}"
+    );
     let hist = window.rpc("msg.history", json!({})).to_string();
+    for forbidden in [
+        "SecretPrompt991",
+        "SecretChoice882",
+        "SecretDesc773",
+        "SecretOwn664",
+        "\"asking\"",
+        "\"forwarded_waiting\"",
+    ] {
+        assert!(
+            !raw_after.contains(forbidden),
+            "store leaked {forbidden}: {raw_after}"
+        );
+    }
     for secret in [
         "SecretPrompt991",
         "SecretChoice882",
         "SecretDesc773",
         "SecretOwn664",
     ] {
-        assert!(
-            !raw_after.contains(secret),
-            "store leaked {secret}: {raw_after}"
-        );
         assert!(
             !hist.contains(secret),
             "msg.history leaked {secret}: {hist}"
