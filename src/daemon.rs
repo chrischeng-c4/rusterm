@@ -3436,4 +3436,140 @@ mod tests {
         let _keys = port.drain_buffered_human_keys();
         state.shutdown();
     }
+
+    #[test]
+    fn managed_port_pre_enter_rejects_missing_or_mismatched_paste_echo() {
+        use crate::loops::LoopTabPort;
+
+        let (state, info) = spawn_bracketed_cat_in_daemon();
+        let port = state.loop_tab_port(info.id).expect("port");
+        port.paste_only("actual-paste-text").expect("paste ok");
+
+        // Asking pre_enter_observe to verify text that was NOT echoed on screen
+        // must return pasted_text_matches_verbatim == false (never hardcoded true).
+        let pre = port.pre_enter_observe("completely-different-expected-text");
+        assert!(
+            !pre.pasted_text_matches_verbatim,
+            "pre_enter_observe must verify actual screen/input-box echo, not hardcode true"
+        );
+        let _keys = port.drain_buffered_human_keys();
+        state.shutdown();
+    }
+
+    #[test]
+    fn managed_port_enter_without_verified_submit_ack_returns_unknown_not_confirmed() {
+        use crate::loops::{EnterConfirm, LoopTabPort};
+
+        let (state, info) = spawn_bracketed_cat_in_daemon();
+        let port = state.loop_tab_port(info.id).expect("port");
+        port.paste_only("hello").expect("paste ok");
+
+        // Plain /bin/cat provides no verifiable input-box submission receipt;
+        // PTY write Ok(()) alone only means bytes were queued, never Confirmed.
+        let (confirm, _seq) = port.confirm_and_submit_enter();
+        assert_ne!(
+            confirm,
+            EnterConfirm::Confirmed,
+            "queuing \\r into PTY must not be treated as EnterConfirm::Confirmed without verification"
+        );
+        let _keys = port.drain_buffered_human_keys();
+        state.shutdown();
+    }
+
+    #[test]
+    fn managed_port_observe_without_readable_input_box_never_claims_empty() {
+        use crate::loops::{BoxState, LoopTabPort};
+
+        let (state, info) = spawn_cat_in_daemon();
+        let port = state.loop_tab_port(info.id).expect("port");
+
+        // Plain /bin/cat has no recognized Claude/Codex/agy input box;
+        // observe() must NOT assume BoxState::Empty when !user_half_written.
+        assert_ne!(
+            port.observe().box_state,
+            BoxState::Empty,
+            "unrecognized or unreadable screen must not be reported as BoxState::Empty"
+        );
+        state.shutdown();
+    }
+
+    fn spawn_claude_box_in_daemon(prompt_line: &str, cursor_col: usize) -> (Arc<DaemonState>, SessionInfo) {
+        let state = Arc::new(DaemonState::new());
+        let edge = "─".repeat(80);
+        // Draws a real Claude Code box with 1 blank status row below it and
+        // waits on /bin/cat so the screen stays deterministic.
+        let script = format!(
+            "printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n%s\\r\\n%s\\r\\nready\\033[2;%dH' '{edge}' '{prompt_line}' '{edge}' {cursor_col}; exec /bin/cat"
+        );
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args(["-c", &script]);
+        options.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn synthetic claude box in daemon");
+        let session = state.get_managed(info.id).expect("managed session");
+        let notifier = state.status_notifier();
+        let (lock, cv) = &*notifier;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while !session.transport.terminal().bracketed_paste_enabled() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = (deadline - now).min(Duration::from_millis(20));
+            let (next, _) = cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+        }
+        (state, info)
+    }
+
+    #[test]
+    fn managed_port_detects_whitespace_draft_and_nonempty_box_without_clearing() {
+        use crate::loops::{BoxState, LoopTabPort};
+
+        // Whitespace-only draft: cursor at column 6 (after "❯   ").
+        let (state_ws, info_ws) = spawn_claude_box_in_daemon("❯   ", 6);
+        let port_ws = state_ws.loop_tab_port(info_ws.id).expect("port ws");
+        assert!(
+            matches!(port_ws.observe().box_state, BoxState::Draft(_)),
+            "whitespace-only input inside a real box must be reported as BoxState::Draft"
+        );
+        state_ws.shutdown();
+
+        // Non-empty draft: "❯ hello" with cursor at column 8.
+        let (state_txt, info_txt) = spawn_claude_box_in_daemon("❯ hello", 8);
+        let port_txt = state_txt.loop_tab_port(info_txt.id).expect("port txt");
+        assert!(
+            matches!(port_txt.observe().box_state, BoxState::Draft(ref s) if s == "hello"),
+            "non-empty box must report BoxState::Draft(\"hello\")"
+        );
+        state_txt.shutdown();
+    }
+
+    #[test]
+    fn managed_port_pre_enter_accepts_exact_verbatim_echo_and_rejects_mismatch() {
+        use crate::loops::LoopTabPort;
+
+        // Box displays "❯ hello loop" with cursor at column 13.
+        let (state, info) = spawn_claude_box_in_daemon("❯ hello loop", 13);
+        let port = state.loop_tab_port(info.id).expect("port");
+        assert!(
+            port.pre_enter_observe("hello loop")
+                .pasted_text_matches_verbatim,
+            "exact verbatim text inside real box must pass pre_enter_observe"
+        );
+        assert!(
+            !port
+                .pre_enter_observe("hello DIFFERENT")
+                .pasted_text_matches_verbatim,
+            "mismatched text inside real box must fail pre_enter_observe"
+        );
+        state.shutdown();
+    }
 }
