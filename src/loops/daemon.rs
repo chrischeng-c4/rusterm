@@ -1,9 +1,9 @@
 //! Production daemon delivery boundary for same-conversation loops (#398).
 //!
-//! Batch 1 TDD RED scaffold: defines the minimal [`LoopTabPort`] trait and
-//! [`DaemonLoopDriver`] returning [`LoopError::Unimplemented`] until GREEN.
+//! Coordinates [`LoopEngine`], durable [`LoopStore`], and [`LoopTabPort`].
 //! Never calls `deliver.rs` `Ctrl+S`/Backspace draft-stash paths.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use super::{
@@ -41,7 +41,6 @@ pub trait LoopTabPort: Send + Sync {
 /// Coordinates a [`LoopEngine`], durable [`LoopStore`], and [`LoopTabPort`].
 pub struct DaemonLoopDriver {
     engine: LoopEngine,
-    #[allow(dead_code)]
     store: Arc<dyn LoopStore>,
 }
 
@@ -73,28 +72,74 @@ impl DaemonLoopDriver {
     /// mid-flight job-generation changes or removals deterministically.
     pub fn deliver_due_once_with_hook<F>(
         &mut self,
-        _loop_id: &str,
-        _source: AttemptSource,
-        _now_ms: u64,
-        _port: &dyn LoopTabPort,
-        _after_paste: F,
+        loop_id: &str,
+        source: AttemptSource,
+        now_ms: u64,
+        port: &dyn LoopTabPort,
+        after_paste: F,
     ) -> Result<LoopRunResult, LoopError>
     where
         F: FnOnce(&mut LoopEngine, &dyn LoopTabPort),
     {
-        Err(LoopError::Unimplemented(
-            "DaemonLoopDriver::deliver_due_once_with_hook",
-        ))
+        let obs = port.observe();
+        let prompt = self
+            .engine
+            .get(loop_id)
+            .ok_or_else(|| LoopError::NotFound(loop_id.into()))?
+            .prompt
+            .clone();
+
+        // Durable write-ahead persistence of `InFlight` happens inside
+        // `begin_delivery` before `paste_only` is ever invoked.
+        let ticket =
+            self.engine
+                .begin_delivery(loop_id, source, &obs, now_ms, self.store.as_ref())?;
+
+        let paste_ok = port.paste_only(&prompt).is_ok();
+        after_paste(&mut self.engine, port);
+        let pre_enter = port.pre_enter_observe(&prompt);
+
+        let enter_report_seq = Cell::new(None);
+        let mut outcome = self.engine.finish_delivery_with_confirm(
+            ticket,
+            &pre_enter,
+            paste_ok,
+            Vec::new(),
+            now_ms,
+            self.store.as_ref(),
+            || {
+                let (confirm, seq) = port.confirm_and_submit_enter();
+                enter_report_seq.set(Some(seq));
+                confirm
+            },
+        )?;
+
+        // Always drain and return human keys buffered during delivery,
+        // whether Enter succeeded, aborted, or was invalidated mid-flight.
+        outcome.returned_human_keys = port.drain_buffered_human_keys();
+
+        let captured_seq = enter_report_seq.get();
+        if outcome.sent_enter {
+            if let Some(seq) = captured_seq {
+                let _ = self
+                    .engine
+                    .record_enter_report_seq(loop_id, seq, self.store.as_ref());
+            }
+        }
+
+        Ok(LoopRunResult {
+            outcome,
+            enter_report_seq: captured_seq,
+        })
     }
 
     pub fn resolve_unknown_and_save(
         &mut self,
-        _loop_id: &str,
-        _resolution: UnknownResolution,
-        _now_ms: u64,
+        loop_id: &str,
+        resolution: UnknownResolution,
+        now_ms: u64,
     ) -> Result<(), LoopError> {
-        Err(LoopError::Unimplemented(
-            "DaemonLoopDriver::resolve_unknown_and_save",
-        ))
+        self.engine.resolve_unknown(loop_id, resolution, now_ms)?;
+        self.store.save(&self.engine.snapshot())
     }
 }

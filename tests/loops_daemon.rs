@@ -100,10 +100,7 @@ impl FakeTabPort {
     }
 
     fn paste_saw_in_flight_on_disk(&self) -> bool {
-        self.state
-            .lock()
-            .expect("lock")
-            .paste_saw_in_flight_on_disk
+        self.state.lock().expect("lock").paste_saw_in_flight_on_disk
     }
 
     fn events(&self) -> Vec<String> {
@@ -219,22 +216,30 @@ fn daemon_persists_in_flight_before_paste_and_blocks_enter_on_gen_change() {
 
     let port_hook = port.clone();
     let res = driver
-        .deliver_due_once_with_hook(&a.id, AttemptSource::Scheduled, 60_000, &port, move |_, _| {
-            // Same PID (100), different generation (2) right before Enter.
-            port_hook.set_live_job(job(100, 2));
-        })
+        .deliver_due_once_with_hook(
+            &a.id,
+            AttemptSource::Scheduled,
+            60_000,
+            &port,
+            move |_, _| {
+                // Same PID (100), different generation (2) right before Enter.
+                port_hook.set_live_job(job(100, 2));
+            },
+        )
         .expect("deliver handles gen change as hold");
 
     assert!(port.paste_saw_in_flight_on_disk());
     assert_eq!(port.enter_count(), 0);
     assert!(!res.outcome.sent_enter);
-    assert_eq!(res.outcome.attempt.outcome, AttemptOutcome::UnknownAfterCrash);
+    assert_eq!(
+        res.outcome.attempt.outcome,
+        AttemptOutcome::UnknownAfterCrash
+    );
     assert_eq!(res.outcome.returned_human_keys, b"abc-ordered".to_vec());
 
     // Same-tab sibling loop b must be blocked and persisted hold survives reload.
     assert_eq!(
-        driver
-            .deliver_due_once(&b.id, AttemptSource::Scheduled, 60_100, &port),
+        driver.deliver_due_once(&b.id, AttemptSource::Scheduled, 60_100, &port),
         Err(LoopError::PendingReview)
     );
     let reloaded = FileLoopStore::new(&path).load().expect("reload");
@@ -260,10 +265,16 @@ fn daemon_submits_enter_once_and_uses_enter_time_raw_report_seq_for_barrier() {
 
     let port_hook = port.clone();
     let res = driver
-        .deliver_due_once_with_hook(&a.id, AttemptSource::Scheduled, 60_000, &port, move |_, _| {
-            // Raw report_seq advances to 15 before actual Enter confirmation.
-            port_hook.set_enter_report_seq(15);
-        })
+        .deliver_due_once_with_hook(
+            &a.id,
+            AttemptSource::Scheduled,
+            60_000,
+            &port,
+            move |_, _| {
+                // Raw report_seq advances to 15 before actual Enter confirmation.
+                port_hook.set_enter_report_seq(15);
+            },
+        )
         .expect("deliver ok");
 
     assert!(port.paste_saw_in_flight_on_disk());
@@ -368,7 +379,10 @@ fn daemon_restart_after_mark_sent_rejects_old_working_and_old_done() {
     let res = driver
         .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port)
         .expect("deliver unknown");
-    assert_eq!(res.outcome.attempt.outcome, AttemptOutcome::UnknownAfterCrash);
+    assert_eq!(
+        res.outcome.attempt.outcome,
+        AttemptOutcome::UnknownAfterCrash
+    );
 
     driver
         .resolve_unknown_and_save(&a.id, UnknownResolution::MarkSent, 61_000)

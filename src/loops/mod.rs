@@ -962,6 +962,17 @@ impl LoopEngine {
             let reason = active
                 .invalidated_reason
                 .unwrap_or("投遞途中排程已移除或分頁已關閉，未送出 Enter");
+            let key = TabKey::from_binding(&active.binding);
+            self.tab_holds.entry(key).or_insert(TabHold {
+                channel: active.binding.channel.clone(),
+                profile: active.binding.profile.clone(),
+                tab_id: active.binding.tab_id.clone(),
+                loop_id: active.loop_id.clone(),
+                attempt_id: ticket.attempt_id,
+                at_ms: now_ms,
+                reason: reason.into(),
+            });
+            let _ = store.save(&self.snapshot());
             return Ok(DeliveryOutcome {
                 attempt: DeliveryAttempt {
                     attempt_id: ticket.attempt_id,
@@ -1098,6 +1109,28 @@ impl LoopEngine {
         })
     }
 
+    /// Raise the turn-completion barrier to the raw OSC 7501 `report_seq`
+    /// captured at actual Enter confirmation time (rather than pre-paste).
+    pub(crate) fn record_enter_report_seq(
+        &mut self,
+        loop_id: &str,
+        enter_report_seq: u64,
+        store: &dyn LoopStore,
+    ) -> Result<(), LoopError> {
+        let Some(rec) = self.records.iter_mut().find(|r| r.id == loop_id) else {
+            return Ok(());
+        };
+        let next_seq = rec
+            .last_delivered_report_seq
+            .map_or(enter_report_seq, |prev| prev.max(enter_report_seq));
+        rec.last_delivered_report_seq = Some(next_seq);
+        let key = TabKey::from_binding(&rec.binding);
+        if let Some(barrier) = self.tab_barriers.get_mut(&key) {
+            barrier.delivered_report_seq = barrier.delivered_report_seq.max(next_seq);
+        }
+        store.save(&self.snapshot())
+    }
+
     pub fn resolve_unknown(
         &mut self,
         loop_id: &str,
@@ -1156,7 +1189,6 @@ impl LoopEngine {
                     new_working_seq: BarrierSeq::new(0),
                 });
             entry.delivered_report_seq = entry.delivered_report_seq.max(barrier_seq);
-            entry.new_working_seq.raise(0);
         }
         let still_held = self
             .records
