@@ -3198,4 +3198,112 @@ mod tests {
         let _keys = port.drain_buffered_human_keys();
         state.shutdown();
     }
+
+    #[test]
+    fn daemon_set_auto_nudge_entry_syncs_asking_and_last_subscriber_disconnect_fails_closed() {
+        use crate::loops::{LoopTabPort, QuestionState};
+
+        let (state, s1) = spawn_cat_in_daemon();
+        let mut opts2 = SpawnOptions::new("/bin/cat", "/tmp");
+        opts2.alone();
+        let s2 = state
+            .spawn_session(SpawnSessionRequest::from_options("ws".into(), opts2, false))
+            .expect("spawn s2");
+        let p1 = state.loop_tab_port(s1.id).expect("p1");
+        let p2 = state.loop_tab_port(s2.id).expect("p2");
+
+        let sub = state.register_subscriber();
+        let resp = dispatch_request(
+            &state,
+            DaemonRequest::SetAutoNudge {
+                global: None,
+                sessions: Vec::new(),
+                judge: Default::default(),
+                asking: vec![s1.id],
+            },
+        );
+        assert!(matches!(resp, DaemonResponse::Ok));
+        assert_eq!(p1.observe().question, QuestionState::OpenHere);
+        assert_eq!(p2.observe().question, QuestionState::None);
+
+        // Last window subscriber disconnects -> fail closed as Unverifiable.
+        state.remove_subscriber(&sub);
+        assert_eq!(p1.observe().question, QuestionState::Unverifiable);
+        assert_eq!(p2.observe().question, QuestionState::Unverifiable);
+        state.shutdown();
+    }
+
+    #[test]
+    fn daemon_send_control_input_and_type_at_prompt_respect_per_tab_loop_lock() {
+        let (state, s1) = spawn_cat_in_daemon();
+        let mut opts2 = SpawnOptions::new("/bin/cat", "/tmp");
+        opts2.alone();
+        let s2 = state
+            .spawn_session(SpawnSessionRequest::from_options("ws".into(), opts2, false))
+            .expect("spawn s2");
+
+        let _guard = state
+            .try_acquire_loop_delivery_lock(s1.id)
+            .expect("lock s1");
+
+        let ctrl_resp = dispatch_request(
+            &state,
+            DaemonRequest::SendControlInput {
+                id: s1.id,
+                text: "clash".into(),
+                submit: true,
+            },
+        );
+        assert!(
+            matches!(ctrl_resp, DaemonResponse::Error { .. }),
+            "SendControlInput on locked tab s1 must be rejected without interleaving"
+        );
+
+        let prompt_resp = dispatch_request(
+            &state,
+            DaemonRequest::TypeAtPrompt {
+                id: s1.id,
+                line: "echo clash".into(),
+            },
+        );
+        assert!(
+            matches!(prompt_resp, DaemonResponse::Error { .. }),
+            "TypeAtPrompt on locked tab s1 must be rejected without interleaving"
+        );
+
+        // Other tab s2 must remain usable while s1 is locked.
+        let other_resp = dispatch_request(
+            &state,
+            DaemonRequest::SendControlInput {
+                id: s2.id,
+                text: "ok".into(),
+                submit: false,
+            },
+        );
+        assert!(matches!(other_resp, DaemonResponse::Ok));
+        state.shutdown();
+    }
+
+    #[test]
+    fn daemon_write_user_succeeds_without_losing_bytes_while_loop_lock_is_held() {
+        let (state, s1) = spawn_cat_in_daemon();
+        let transport = state.get_transport(s1.id).expect("transport");
+        let seq_before = transport.user_input_seq();
+        let _guard = state
+            .try_acquire_loop_delivery_lock(s1.id)
+            .expect("lock s1");
+
+        for chunk in [b"human-1".as_slice(), b"human-2".as_slice()] {
+            let resp = dispatch_request(
+                &state,
+                DaemonRequest::WriteUser {
+                    id: s1.id,
+                    bytes_b64: BASE64.encode(chunk),
+                },
+            );
+            assert!(matches!(resp, DaemonResponse::Ok));
+        }
+        assert_eq!(transport.user_input_seq(), seq_before + 2);
+        state.shutdown();
+    }
 }
