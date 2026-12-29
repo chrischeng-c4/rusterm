@@ -1184,6 +1184,27 @@ fn the_notice_stays_above_the_next_question_and_its_answer() {
     assert!(window.has("ask-panel"), "the next question is below it");
     assert!(window.texts().contains(GONE));
     let_pass(&mut window, Duration::from_millis(600));
+    assert!(
+        window
+            .harness
+            .runtime_mut()
+            .activate("ask-option-0")
+            .is_err(),
+        "next question stays locked under safe notice until Cmd+J"
+    );
+    assert!(window
+        .harness
+        .runtime_mut()
+        .shortcut(&KeyPress::new(
+            Key::Character("j".into()),
+            Modifiers {
+                meta: true,
+                ..Modifiers::default()
+            }
+        ))
+        .expect("shortcut"));
+    window.harness.settle(Duration::from_millis(50), LIMIT);
+    window.harness.draw();
     window.press("ask-option-0");
     window.press("ask-send");
     window.answer_of(second);
@@ -1588,6 +1609,19 @@ fn a_small_window_gives_the_panel_more_and_keeps_six_rows_of_the_terminal() {
     first.wait().unwrap();
     window.shows("ask-notice");
     assert!(height(&mut window, &grid) >= rows);
+    assert!(window
+        .harness
+        .runtime_mut()
+        .shortcut(&KeyPress::new(
+            Key::Character("j".into()),
+            Modifiers {
+                meta: true,
+                ..Modifiers::default()
+            }
+        ))
+        .expect("shortcut"));
+    window.harness.settle(Duration::from_millis(50), LIMIT);
+    window.harness.draw();
     window.press("ask-close");
     window.answer_of(second);
 }

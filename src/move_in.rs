@@ -3445,6 +3445,7 @@ fn add_tab(
             pinned: false,
             tab_sort: Default::default(),
             features: Default::default(),
+            console_tab_id: None,
             tabs: Vec::new(),
         });
         value.workspaces.len() - 1
