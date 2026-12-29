@@ -604,7 +604,8 @@ fn controller_self_claimed_caller_id_cannot_send_or_read_mail() {
     let temp = TempDir::new("spoof-reject");
     let store_file = temp.0.join("workspaces.json");
     let mut win = ControlWindow::open(&temp, Some(store_file));
-    let ((sid_a, id_a, ch_a), (_sid_b, id_b, ch_b)) = open_two_synthetic_tabs(&mut win, &temp);
+    let ((sid_a, id_a, mut ch_a), (_sid_b, id_b, mut ch_b)) =
+        open_two_synthetic_tabs(&mut win, &temp);
 
     // Controller runs the CLI binary OUTSIDE both tabs' PTY sessions while spoofing
     // Tab A's tab_id and session_id in environment variables.
@@ -640,7 +641,7 @@ fn controller_self_claimed_caller_id_cannot_send_or_read_mail() {
         "mail.send",
         json!({
             "to": id_b,
-            "body_utf8": "spoofed-rpc-body",
+            "body": "spoofed-rpc-body",
             "wants_answer": false,
             "_caller": {
                 "tab_id": id_a,
@@ -655,6 +656,68 @@ fn controller_self_claimed_caller_id_cannot_send_or_read_mail() {
         ),
         Ok(val) => panic!("controller-forged RPC mail.send must be refused, got Ok({val})"),
     }
+
+    // Seed one legitimate waiting letter from Tab A to Tab B so we can prove
+    // unauthorized raw `mail.send` adds nothing and raw `mail.read` does not claim it.
+    let legit_canary = "LEGIT_WAITING_CANARY_9911";
+    let legit_send = format!(
+        "RUSTERM_SOCKET={} {} mail send {} --key legit-ctrl-1 --json",
+        sh_quote(&win.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+        sh_quote(&id_b),
+    );
+    let legit_res = ch_a.run_in_tab(&mut win, &legit_send, legit_canary.as_bytes());
+    assert_eq!(legit_res.exit_code, 0, "stderr='{}'", legit_res.stderr);
+    let legit_id = serde_json::from_str::<Value>(legit_res.stdout.trim()).expect("legit JSON")
+        ["message_id"]
+        .as_str()
+        .expect("legit message_id")
+        .to_owned();
+
+    // Valid-params, no-identity raw RPC `mail.send` and `mail.read` must be refused.
+    let unauth_send = win.rpc(
+        "mail.send",
+        json!({
+            "to": id_b,
+            "body": "unauth-valid-body",
+            "wants_answer": false,
+        }),
+    );
+    match unauth_send {
+        Err(err) => assert!(
+            is_caller_rejection_message(&err),
+            "unauthenticated raw mail.send must fail with caller rejection, got '{err}'"
+        ),
+        Ok(val) => panic!("unauthenticated raw mail.send must be refused, got Ok({val})"),
+    }
+    let unauth_read = win.rpc("mail.read", json!({ "limit": 10 }));
+    match unauth_read {
+        Err(err) => assert!(
+            is_caller_rejection_message(&err),
+            "unauthenticated raw mail.read must fail with caller rejection, got '{err}'"
+        ),
+        Ok(val) => panic!("unauthenticated raw mail.read must be refused, got Ok({val})"),
+    }
+
+    // Real recipient Tab B must receive only the single legitimate letter.
+    let b_read_cmd = format!(
+        "RUSTERM_SOCKET={} {} mail read --limit 10 --json",
+        sh_quote(&win.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+    );
+    let b_read_res = ch_b.run_in_tab(&mut win, &b_read_cmd, b"");
+    assert_eq!(b_read_res.exit_code, 0, "stderr='{}'", b_read_res.stderr);
+    let b_read_json: Value = serde_json::from_str(b_read_res.stdout.trim()).expect("b read JSON");
+    assert_eq!(
+        b_read_json["letters"].as_array().map(Vec::len),
+        Some(1),
+        "only the legitimate letter should exist and remain unclaimed: {b_read_json}"
+    );
+    assert_eq!(
+        b_read_json["letters"][0]["summary"]["message_id"].as_str(),
+        Some(legit_id.as_str())
+    );
+    assert!(b_read_res.stdout.contains(legit_canary));
 
     ch_a.stop();
     ch_b.stop();
@@ -815,7 +878,7 @@ fn two_windows_with_distinct_store_files_isolate_their_mailbox_stores() {
 
     let ((_sid_a1, _id_a1, mut ch_a1), (_sid_b1, id_b1, mut ch_b1)) =
         open_two_synthetic_tabs(&mut win1, &temp1);
-    let ((_sid_a2, _id_a2, mut ch_a2), (_sid_b2, _id_b2, ch_b2)) =
+    let ((_sid_a2, _id_a2, mut ch_a2), (_sid_b2, id_b2, mut ch_b2)) =
         open_two_synthetic_tabs(&mut win2, &temp2);
 
     let canary = "WIN1_ONLY_CANARY_5501";
@@ -837,20 +900,73 @@ fn two_windows_with_distinct_store_files_isolate_their_mailbox_stores() {
         .expect("message_id")
         .to_owned();
 
-    // Window 1's mailbox directory must live under temp1 (the server's store_file parent),
-    // not shared globally under $HOME.
+    let canary2 = "WIN2_ONLY_CANARY_6602";
+    let send2_cmd = format!(
+        "RUSTERM_SOCKET={} {} mail send {} --key iso-send-2 --json",
+        sh_quote(&win2.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+        sh_quote(&id_b2),
+    );
+    let send2_res = ch_a2.run_in_tab(&mut win2, &send2_cmd, canary2.as_bytes());
+    assert_eq!(
+        send2_res.exit_code, 0,
+        "win2 send must succeed; stdout='{}' stderr='{}'",
+        send2_res.stdout, send2_res.stderr
+    );
+    let send2_json: Value = serde_json::from_str(send2_res.stdout.trim()).expect("send2 JSON");
+    let msg2_id = send2_json["message_id"]
+        .as_str()
+        .expect("win2 message_id")
+        .to_owned();
+    assert_ne!(msg_id, msg2_id, "each window must generate its own message");
+
+    // Claim Window 2's letter in Window 2's own store.
+    let read2_cmd = format!(
+        "RUSTERM_SOCKET={} {} mail read --limit 10 --key iso-read-2 --json",
+        sh_quote(&win2.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+    );
+    let read2_res = ch_b2.run_in_tab(&mut win2, &read2_cmd, b"");
+    assert_eq!(read2_res.exit_code, 0, "stderr='{}'", read2_res.stderr);
+    let read2_json: Value = serde_json::from_str(read2_res.stdout.trim()).expect("read2 JSON");
+    assert_eq!(
+        read2_json["letters"][0]["summary"]["message_id"].as_str(),
+        Some(msg2_id.as_str())
+    );
+    assert!(read2_res.stdout.contains(canary2));
+
+    // Both windows must have their own real initialized mailbox store under their
+    // respective `store_file` parent directories, with distinct `db_id` markers.
+    let marker1_path = temp1.0.join("mailbox").join("format");
+    let marker2_path = temp2.0.join("mailbox").join("format");
     assert!(
-        temp1.0.join("mailbox").is_dir(),
-        "expected window 1 mailbox store under {}, not shared globally",
+        temp1.0.join("mailbox").is_dir() && marker1_path.is_file(),
+        "expected initialized window 1 mailbox store under {}",
         temp1.0.display()
     );
     assert!(
-        !temp2.0.join("mailbox").exists()
-            || fs::read_dir(temp2.0.join("mailbox")).is_ok_and(|mut it| it.next().is_some()),
-        "temp2 must not share window 1's mailbox directory"
+        temp2.0.join("mailbox").is_dir() && marker2_path.is_file(),
+        "expected initialized window 2 mailbox store under {}",
+        temp2.0.display()
+    );
+    let marker1: Value = serde_json::from_slice(&fs::read(&marker1_path).expect("read marker1"))
+        .expect("parse marker1");
+    let marker2: Value = serde_json::from_slice(&fs::read(&marker2_path).expect("read marker2"))
+        .expect("parse marker2");
+    let db1 = marker1["db_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .expect("marker1 db_id must be a non-empty string");
+    let db2 = marker2["db_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .expect("marker2 db_id must be a non-empty string");
+    assert_ne!(
+        db1, db2,
+        "distinct windows must have distinct mailbox database identities"
     );
 
-    // Window 2 must NOT see Window 1's message.
+    // Cross-checks: neither window can see the other's message_id in status or sent list.
     let status2_cmd = format!(
         "RUSTERM_SOCKET={} {} mail status {} --json",
         sh_quote(&win2.socket.to_string_lossy()),
@@ -867,6 +983,43 @@ fn two_windows_with_distinct_store_files_isolate_their_mailbox_stores() {
         !status2_res.stdout.contains(canary) && !status2_res.stderr.contains(canary),
         "win2 status leaked win1 body"
     );
+
+    let status1_of_2_cmd = format!(
+        "RUSTERM_SOCKET={} {} mail status {} --json",
+        sh_quote(&win1.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+        sh_quote(&msg2_id),
+    );
+    let status1_of_2_res = ch_a1.run_in_tab(&mut win1, &status1_of_2_cmd, b"");
+    assert_ne!(
+        status1_of_2_res.exit_code, 0,
+        "win1 must not see win2's message; stdout='{}' stderr='{}'",
+        status1_of_2_res.stdout, status1_of_2_res.stderr
+    );
+    assert!(
+        !status1_of_2_res.stdout.contains(canary2) && !status1_of_2_res.stderr.contains(canary2),
+        "win1 status leaked win2 body"
+    );
+
+    let list1_cmd = format!(
+        "RUSTERM_SOCKET={} {} mail list --sent --limit 20 --json",
+        sh_quote(&win1.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+    );
+    let list1_res = ch_a1.run_in_tab(&mut win1, &list1_cmd, b"");
+    assert_eq!(list1_res.exit_code, 0, "stderr='{}'", list1_res.stderr);
+    assert!(list1_res.stdout.contains(&msg_id));
+    assert!(!list1_res.stdout.contains(&msg2_id));
+
+    let list2_cmd = format!(
+        "RUSTERM_SOCKET={} {} mail list --sent --limit 20 --json",
+        sh_quote(&win2.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+    );
+    let list2_res = ch_a2.run_in_tab(&mut win2, &list2_cmd, b"");
+    assert_eq!(list2_res.exit_code, 0, "stderr='{}'", list2_res.stderr);
+    assert!(list2_res.stdout.contains(&msg2_id));
+    assert!(!list2_res.stdout.contains(&msg_id));
 
     // Recipient cannot `show` an unread letter before claiming it with `read`.
     let show_unread_cmd = format!(
@@ -961,4 +1114,59 @@ fn two_windows_with_distinct_store_files_isolate_their_mailbox_stores() {
     ch_b1_reopen.stop();
     ch_a2.stop();
     ch_b2.stop();
+}
+
+#[test]
+fn window_without_store_file_and_self_claimed_store_path_are_refused() {
+    let temp = TempDir::new("no-root-refuse");
+    let mut win = ControlWindow::open(&temp, None);
+    let ((_sid_a, _id_a, mut ch_a), (_sid_b, id_b, ch_b)) =
+        open_two_synthetic_tabs(&mut win, &temp);
+
+    // Without a trusted `workspaces.json` store_file, mail must refuse conservatively.
+    let send_cmd = format!(
+        "RUSTERM_SOCKET={} {} mail send {} --key no-root-1 --json",
+        sh_quote(&win.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+        sh_quote(&id_b),
+    );
+    let send_res = ch_a.run_in_tab(&mut win, &send_cmd, b"must-not-write-home");
+    assert_ne!(
+        send_res.exit_code, 0,
+        "window without trusted store_file must refuse mail; stdout='{}' stderr='{}'",
+        send_res.stdout, send_res.stderr
+    );
+    let combined = format!("{}\n{}", send_res.stdout, send_res.stderr).to_ascii_lowercase();
+    assert!(
+        combined.contains("forbidden")
+            || combined.contains("store root")
+            || combined.contains("unavailable"),
+        "expected explicit missing-store-root refusal, got: {combined}"
+    );
+    assert!(
+        !temp.0.join("mailbox").exists(),
+        "no mailbox directory may be created when store_file is None"
+    );
+
+    // Raw RPC attempting to pass a self-claimed store path / profile field must be refused.
+    let rpc_err = win.rpc(
+        "mail.send",
+        json!({
+            "to": id_b,
+            "body": "should-fail",
+            "store_path": temp.0.join("evil-mailbox").to_string_lossy(),
+            "profile_id": "default",
+        }),
+    );
+    assert!(
+        rpc_err.is_err(),
+        "raw RPC carrying self-claimed store_path/profile_id must be refused, got {rpc_err:?}"
+    );
+    assert!(
+        !temp.0.join("evil-mailbox").exists(),
+        "self-claimed store_path must never be created"
+    );
+
+    ch_a.stop();
+    ch_b.stop();
 }
