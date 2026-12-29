@@ -10,6 +10,7 @@ use super::model::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -641,13 +642,9 @@ pub trait ReceiptStore {
 
 /// Thread-safe in-memory store with atomic tx rollback, restart snapshots, and fault injection.
 pub struct MemoryStore {
-    inner: Mutex<MemoryInner>,
-}
-
-struct MemoryInner {
-    snapshot: StoreSnapshot,
-    unavailable: bool,
-    corrupt: bool,
+    inner: Mutex<StoreSnapshot>,
+    unavailable: AtomicBool,
+    corrupt: AtomicBool,
 }
 
 impl Default for MemoryStore {
@@ -659,36 +656,38 @@ impl Default for MemoryStore {
 impl MemoryStore {
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(MemoryInner {
-                snapshot: StoreSnapshot {
-                    schema_version: 1,
-                    ..StoreSnapshot::default()
-                },
-                unavailable: false,
-                corrupt: false,
+            inner: Mutex::new(StoreSnapshot {
+                schema_version: 1,
+                ..StoreSnapshot::default()
             }),
+            unavailable: AtomicBool::new(false),
+            corrupt: AtomicBool::new(false),
         }
     }
 
     pub fn set_unavailable(&self, unavailable: bool) {
-        let mut guard = self.inner.lock().expect("memory store lock");
-        guard.unavailable = unavailable;
+        self.unavailable.store(unavailable, Ordering::SeqCst);
     }
 
     pub fn set_corrupt(&self, corrupt: bool) {
-        let mut guard = self.inner.lock().expect("memory store lock");
-        guard.corrupt = corrupt;
+        self.corrupt.store(corrupt, Ordering::SeqCst);
     }
 
-    fn healthy_guard(&self) -> Result<MutexGuard<'_, MemoryInner>, ReceiptError> {
+    fn healthy_guard(&self) -> Result<MutexGuard<'_, StoreSnapshot>, ReceiptError> {
+        if self.corrupt.load(Ordering::SeqCst) {
+            return Err(ReceiptError::StoreCorrupt);
+        }
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(ReceiptError::StoreUnavailable);
+        }
         let guard = self
             .inner
             .lock()
             .map_err(|_| ReceiptError::StoreUnavailable)?;
-        if guard.corrupt {
+        if self.corrupt.load(Ordering::SeqCst) {
             return Err(ReceiptError::StoreCorrupt);
         }
-        if guard.unavailable {
+        if self.unavailable.load(Ordering::SeqCst) {
             return Err(ReceiptError::StoreUnavailable);
         }
         Ok(guard)
@@ -696,12 +695,12 @@ impl MemoryStore {
 
     pub fn snapshot_json(&self) -> Result<String, ReceiptError> {
         let guard = self.healthy_guard()?;
-        serde_json::to_string(&guard.snapshot).map_err(|_| ReceiptError::StoreCorrupt)
+        serde_json::to_string(&*guard).map_err(|_| ReceiptError::StoreCorrupt)
     }
 
     pub fn mutate_snapshot_for_test(&self, f: impl FnOnce(&mut StoreSnapshot)) {
         let mut guard = self.inner.lock().expect("memory store lock");
-        f(&mut guard.snapshot);
+        f(&mut guard);
     }
 
     pub fn restore_from_json(raw: &str) -> Result<Self, ReceiptError> {
@@ -709,11 +708,9 @@ impl MemoryStore {
             serde_json::from_str(raw).map_err(|_| ReceiptError::StoreCorrupt)?;
         snapshot.validate_consistency()?;
         Ok(Self {
-            inner: Mutex::new(MemoryInner {
-                snapshot,
-                unavailable: false,
-                corrupt: false,
-            }),
+            inner: Mutex::new(snapshot),
+            unavailable: AtomicBool::new(false),
+            corrupt: AtomicBool::new(false),
         })
     }
 }
@@ -721,27 +718,28 @@ impl MemoryStore {
 impl ReceiptStore for MemoryStore {
     fn health_check(&self) -> Result<(), ReceiptError> {
         let guard = self.healthy_guard()?;
-        guard.snapshot.validate_consistency()
+        guard.validate_consistency()
     }
 
     fn validate_consistency(&self) -> Result<(), ReceiptError> {
         let guard = self.healthy_guard()?;
-        guard.snapshot.validate_consistency()
+        guard.validate_consistency()
     }
 
     fn read_consistent_snapshot(&self) -> Result<StoreSnapshot, ReceiptError> {
         let guard = self.healthy_guard()?;
-        guard.snapshot.validate_consistency()?;
-        Ok(guard.snapshot.clone())
+        guard.validate_consistency()?;
+        Ok(guard.clone())
     }
 
     fn with_serialized_read<T, F>(&self, f: F) -> Result<T, ReceiptError>
     where
         F: FnOnce(&StoreSnapshot) -> Result<T, ReceiptError>,
     {
-        // RED stub intentionally releases lock before invoking `f` to reproduce race.
-        let snap = self.read_consistent_snapshot()?;
-        f(&snap)
+        // Hold the exact same Mutex used by `with_write_tx` across check AND caller action.
+        let guard = self.healthy_guard()?;
+        guard.validate_consistency()?;
+        f(&guard)
     }
 
     fn with_write_tx<T, F>(&self, f: F) -> Result<T, ReceiptError>
@@ -749,10 +747,10 @@ impl ReceiptStore for MemoryStore {
         F: FnOnce(&mut StoreSnapshot) -> Result<T, ReceiptError>,
     {
         let mut guard = self.healthy_guard()?;
-        let mut staged = guard.snapshot.clone();
+        let mut staged = guard.clone();
         let value = f(&mut staged)?;
         staged.validate_consistency()?;
-        guard.snapshot = staged;
+        *guard = staged;
         Ok(value)
     }
 
@@ -762,7 +760,7 @@ impl ReceiptStore for MemoryStore {
         task_id: &str,
     ) -> Result<Option<TaskRecord>, ReceiptError> {
         let guard = self.healthy_guard()?;
-        Ok(guard.snapshot.get_task(profile_id, task_id).cloned())
+        Ok(guard.get_task(profile_id, task_id).cloned())
     }
 
     fn get_delivery(
@@ -771,10 +769,7 @@ impl ReceiptStore for MemoryStore {
         delivery_id: &str,
     ) -> Result<Option<DeliveryRecord>, ReceiptError> {
         let guard = self.healthy_guard()?;
-        Ok(guard
-            .snapshot
-            .get_delivery(profile_id, delivery_id)
-            .cloned())
+        Ok(guard.get_delivery(profile_id, delivery_id).cloned())
     }
 
     fn get_decision(
@@ -783,10 +778,7 @@ impl ReceiptStore for MemoryStore {
         decision_id: &str,
     ) -> Result<Option<DecisionRecord>, ReceiptError> {
         let guard = self.healthy_guard()?;
-        Ok(guard
-            .snapshot
-            .get_decision(profile_id, decision_id)
-            .cloned())
+        Ok(guard.get_decision(profile_id, decision_id).cloned())
     }
 
     fn latest_task_for_tab(
@@ -796,11 +788,10 @@ impl ReceiptStore for MemoryStore {
     ) -> Result<Option<TaskRecord>, ReceiptError> {
         let guard = self.healthy_guard()?;
         Ok(guard
-            .snapshot
             .latest_task_by_tab
             .iter()
             .find(|e| e.profile_id == profile_id && e.tab_id == tab_id)
-            .and_then(|e| guard.snapshot.get_task(profile_id, &e.task_id))
+            .and_then(|e| guard.get_task(profile_id, &e.task_id))
             .cloned())
     }
 
@@ -811,7 +802,6 @@ impl ReceiptStore for MemoryStore {
     ) -> Result<Vec<TaskRecord>, ReceiptError> {
         let guard = self.healthy_guard()?;
         let ids = guard
-            .snapshot
             .tasks_by_tab
             .iter()
             .find(|e| e.profile_id == profile_id && e.tab_id == tab_id)
@@ -819,7 +809,7 @@ impl ReceiptStore for MemoryStore {
             .unwrap_or_default();
         Ok(ids
             .into_iter()
-            .filter_map(|id| guard.snapshot.get_task(profile_id, &id).cloned())
+            .filter_map(|id| guard.get_task(profile_id, &id).cloned())
             .collect())
     }
 
@@ -830,7 +820,6 @@ impl ReceiptStore for MemoryStore {
     ) -> Result<Vec<TaskRecord>, ReceiptError> {
         let guard = self.healthy_guard()?;
         Ok(guard
-            .snapshot
             .tasks
             .get(profile_id)
             .map(|m| {

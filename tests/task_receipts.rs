@@ -3458,7 +3458,8 @@ fn next1_serialized_close_critical_section_blocks_concurrent_assign() {
     let owner = FakeTerminalOwner::new(std::slice::from_ref(&tab).to_vec(), Vec::new());
     let events_close = Arc::clone(&events);
     let assign_start_rx = Mutex::new(assign_start_rx);
-    let assign_done_rx = Mutex::new(assign_done_rx);
+    let assign_done_rx = Arc::new(Mutex::new(assign_done_rx));
+    let assign_done_rx_hook = Arc::clone(&assign_done_rx);
     owner.set_inside_close_hook(move |_| {
         in_cs_tx.send(()).expect("signal inside close CS");
         assign_start_rx
@@ -3470,7 +3471,7 @@ fn next1_serialized_close_critical_section_blocks_concurrent_assign() {
         // Give assign thread time to contend on the shared critical section.
         std::thread::sleep(Duration::from_millis(80));
         assert!(
-            assign_done_rx.lock().unwrap().try_recv().is_err(),
+            assign_done_rx_hook.lock().unwrap().try_recv().is_err(),
             "assign_task MUST block while Phase B holds the shared critical section"
         );
         events_close.lock().unwrap().push("close_committed");
@@ -3905,19 +3906,13 @@ fn next4_shared_cli_mcp_commands_flow_display_and_forbid_close() {
 
     // 2. Payload hardening: deny unknown/smuggled server-derived fields.
     for bad_json in [
-        format!(
-            r#"{{"action":"assign","idempotency_key":"k1","task_id":"t1","assignment_id":"a1","worker_tab_id":"tab-cmd-w","work_kind":"code_change","summary":"x","now_ms":1,"worker_binding":{{}}}}"#
-        ),
-        format!(
-            r#"{{"action":"assign","idempotency_key":"k1","task_id":"t1","assignment_id":"a1","worker_tab_id":"tab-cmd-w","work_kind":"code_change","summary":"x","now_ms":1,"work_root":"/"}}"#
-        ),
-        format!(
-            r#"{{"action":"assign","idempotency_key":"k1","task_id":"t1","assignment_id":"a1","worker_tab_id":"tab-cmd-w","work_kind":"code_change","summary":"x","now_ms":1,"server_work_root":"/"}}"#
-        ),
+        r#"{"action":"assign","idempotency_key":"k1","task_id":"t1","assignment_id":"a1","worker_tab_id":"tab-cmd-w","work_kind":"code_change","summary":"x","now_ms":1,"worker_binding":{}}"#.to_owned(),
+        r#"{"action":"assign","idempotency_key":"k1","task_id":"t1","assignment_id":"a1","worker_tab_id":"tab-cmd-w","work_kind":"code_change","summary":"x","now_ms":1,"work_root":"/"}"#.to_owned(),
+        r#"{"action":"assign","idempotency_key":"k1","task_id":"t1","assignment_id":"a1","worker_tab_id":"tab-cmd-w","work_kind":"code_change","summary":"x","now_ms":1,"server_work_root":"/"}"#.to_owned(),
         format!(
             r#"{{"action":"accept","idempotency_key":"k2","decision_id":"d2","task_id":"t1","assignment_id":"a1","delivery_id":"dl1","reviewed_revision_key":"{rev_key}","reason_code":"ok","now_ms":2,"current_workspace_console_tab_id":"tab-console"}}"#
         ),
-        format!(r#"{{"action":"list","force":true}}"#),
+        r#"{"action":"list","force":true}"#.to_owned(),
     ] {
         assert!(
             matches!(

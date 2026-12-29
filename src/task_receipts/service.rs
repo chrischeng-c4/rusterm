@@ -2,10 +2,9 @@
 
 use super::model::{
     bindings_match_lifecycle, canonical_work_root, strict_ids_equal, validate_binding,
-    validate_hex_digest, validate_id, validate_text, AgentKind, AssignRequest, CallerContext,
-    CallerRole, CheckedRevision, DecisionRecord, DeliveryRecord, LiveAgentInstance, ReceiptError,
-    ReportKind, ReviewRequest, ReviewVerdict, SubmitReportRequest, TabBinding, TaskRecord,
-    TaskState, WorkerTargetContext,
+    validate_hex_digest, validate_id, validate_text, AssignRequest, CallerContext, CallerRole,
+    CheckedRevision, DecisionRecord, DeliveryRecord, ReceiptError, ReportKind, ReviewRequest,
+    ReviewVerdict, SubmitReportRequest, TaskRecord, TaskState, WorkerTargetContext,
 };
 use super::store::{IdempotencyEntry, IdempotencyRecord, ReceiptStore};
 use serde::Serialize;
@@ -119,30 +118,23 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
             return Err(ReceiptError::CallerIdentityMismatch);
         }
 
-        // RED stub: skips strict target_worker.binding validation to expose missing checks.
-        let worker_binding = target_worker.binding.clone().unwrap_or_else(|| TabBinding {
-            tab_id: req.worker_tab_id.clone(),
-            tab_reopen_epoch: 1,
-            task_generation: 1,
-            instance: LiveAgentInstance {
-                shell_pid: 1,
-                shell_started_us: 1,
-                agent_pid: 1,
-                agent_started_us: 1,
-                agent_kind: AgentKind::Claude,
-                conversation_id: Some("placeholder-red".to_owned()),
-            },
-            input_seq: 0,
-        });
+        // Both live instance binding AND work root MUST come from the server-derived worker target.
+        let target_binding = target_worker
+            .binding
+            .as_ref()
+            .ok_or(ReceiptError::UnknownIdentity)?;
+        validate_binding(target_binding)?;
+        if !strict_ids_equal(Some(&target_worker.tab_id), Some(&target_binding.tab_id)) {
+            return Err(ReceiptError::CallerIdentityMismatch);
+        }
 
-        // Work root MUST come from the server-derived worker target, NEVER the console caller.
         let server_work_root = target_worker
             .work_root
             .as_deref()
             .ok_or(ReceiptError::UntrustedWorkRoot)
             .and_then(canonical_work_root)?;
 
-        let fp = canonical_fingerprint(&(&req, &server_work_root))?;
+        let fp = canonical_fingerprint(&(&req, &server_work_root, target_binding))?;
 
         self.store.with_write_tx(|snap| {
             if let Some(cached) = snap.check_idempotency(
@@ -165,7 +157,7 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                 intended_console_tab_id: caller.tab_id.clone(),
                 server_work_root,
                 work_kind: req.work_kind,
-                binding: worker_binding,
+                binding: target_binding.clone(),
                 state: TaskState::Assigned,
                 version: 1,
                 summary: req.summary,
@@ -220,6 +212,13 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
             return Err(ReceiptError::CallerIdentityMismatch);
         }
 
+        // Enforce live caller work root BEFORE entering idempotency check (including retries).
+        let caller_root = caller
+            .work_root
+            .as_deref()
+            .ok_or(ReceiptError::UntrustedWorkRoot)
+            .and_then(canonical_work_root)?;
+
         let fp = canonical_fingerprint(&req)?;
 
         self.store.with_write_tx(|snap| {
@@ -237,6 +236,16 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                 return Err(ReceiptError::NotLatestAssignment);
             }
 
+            // Re-validate live worker root AND live identity binding BEFORE idempotency replay.
+            let task_root = canonical_work_root(&task.server_work_root)?;
+            if caller_root != task_root {
+                return Err(ReceiptError::UntrustedWorkRoot);
+            }
+            verify_revision_work_root(&req.checked_revision, &task_root)?;
+            if !bindings_match_lifecycle(caller_binding, &task.binding) {
+                return Err(ReceiptError::UnknownIdentity);
+            }
+
             if let Some(cached) = snap.check_idempotency(
                 &caller.profile_id,
                 &caller.workspace_key,
@@ -248,28 +257,12 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                 return serde_json::from_str(&cached).map_err(|_| ReceiptError::StoreCorrupt);
             }
 
-            // Enforce trusted server work root strictly (missing/empty roots fail closed).
-            let caller_root = caller
-                .work_root
-                .as_deref()
-                .ok_or(ReceiptError::UntrustedWorkRoot)
-                .and_then(canonical_work_root)?;
-            let task_root = canonical_work_root(&task.server_work_root)?;
-            if caller_root != task_root {
-                return Err(ReceiptError::UntrustedWorkRoot);
-            }
-            verify_revision_work_root(&req.checked_revision, &task_root)?;
-
             // Strict state transitions: multiple independent tasks on the same tab may each submit.
             if !matches!(
                 task.state,
                 TaskState::Assigned | TaskState::Blocked | TaskState::Returned
             ) {
                 return Err(ReceiptError::InvalidStateTransition);
-            }
-
-            if !bindings_match_lifecycle(caller_binding, &task.binding) {
-                return Err(ReceiptError::UnknownIdentity);
             }
 
             if let Some(existing) = snap.get_delivery(&caller.profile_id, &req.delivery_id) {
