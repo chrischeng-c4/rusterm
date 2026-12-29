@@ -1034,11 +1034,7 @@ fn overlay_inspector_layer(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
                 .width(Length::Px(overlay_w)),
         )
         .shrink_to_fit_height();
-    Some(
-        View::new(panel)
-            .on_pointer_input(|_| Some(action(|| {})))
-            .children([inspector::panel(app, session, state, ui)]),
-    )
+    Some(View::new(panel).children([inspector::panel(app, session, state, ui)]))
 }
 
 /// The context row and the terminal with the Inspector at their right. Its
