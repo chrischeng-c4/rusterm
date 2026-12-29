@@ -97,6 +97,53 @@ pub fn socket_peer_cred(_stream: &UnixStream) -> Option<PeerCred> {
     None
 }
 
+/// Re-queries the single OS peer process and its session leader (never scans
+/// all processes, never reads `argv`, env, or terminal contents).
+#[cfg(all(target_os = "macos", not(test)))]
+pub(crate) fn live_peer_cred(pid: u32) -> Option<PeerCred> {
+    if pid == 0 {
+        return None;
+    }
+    let proc = crate::old_install::MacProcesses.one(pid)?;
+    let started_us = i64::try_from(proc.started_us).ok().filter(|&t| t > 0)?;
+    if proc.sid == 0 {
+        return None;
+    }
+    let leader = if proc.sid == pid {
+        proc.clone()
+    } else {
+        crate::old_install::MacProcesses.one(proc.sid)?
+    };
+    let leader_started_us = i64::try_from(leader.started_us).ok().filter(|&t| t > 0)?;
+    Some(PeerCred {
+        pid,
+        sid: proc.sid,
+        started_us,
+        leader_started_us,
+    })
+}
+
+#[cfg(all(not(target_os = "macos"), not(test)))]
+pub(crate) fn live_peer_cred(_pid: u32) -> Option<PeerCred> {
+    None
+}
+
+/// Returns `true` only when `lookup(expected.pid)` returns an exact match for
+/// `pid`, `sid`, process birth time, and session leader birth time.
+pub(crate) fn peer_cred_matches_live(
+    expected: &PeerCred,
+    lookup: impl FnOnce(u32) -> Option<PeerCred>,
+) -> bool {
+    if expected.pid == 0
+        || expected.sid == 0
+        || expected.started_us <= 0
+        || expected.leader_started_us <= 0
+    {
+        return false;
+    }
+    lookup(expected.pid).as_ref() == Some(expected)
+}
+
 /// Matches `peer` against `(tab_token, Option<SpawnPin>)` candidates.
 /// Returns `Some(tab_token)` **only** when **exactly one** live candidate
 /// matches both `leader_pid == peer.sid` and `leader_started_us == peer.leader_started_us`.

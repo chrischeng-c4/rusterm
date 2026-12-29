@@ -17,7 +17,11 @@ use super::command::{
     execute_mail_command, parse_mail_mcp_call, ActiveTabContext, CallerAuthority, MailOutcome,
 };
 use super::foundation::ensure_private_dir;
-use super::peer::{match_unique_tab, reject_self_claimed_caller_fields, PeerCred, SpawnPin};
+#[cfg(not(test))]
+use super::peer::live_peer_cred;
+use super::peer::{
+    match_unique_tab, peer_cred_matches_live, reject_self_claimed_caller_fields, PeerCred, SpawnPin,
+};
 use super::store::{LifecycleRoute, MailboxStore};
 use super::types::{MailboxConfig, MailboxError};
 
@@ -135,6 +139,18 @@ struct HubInner {
     closed: bool,
 }
 
+/// Target route pinned at enqueue time for `mail.send` so a close, removal,
+/// or rename/hijack between reconcile and transaction lock cannot redirect or
+/// deliver to a stale recipient.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExpectedTarget {
+    tab_id: String,
+    profile_id: String,
+    /// `Some(original_name)` when the caller addressed the target by name
+    /// rather than stable UUID.
+    addressed_name: Option<String>,
+}
+
 struct MailJob {
     id: Value,
     method: String,
@@ -142,6 +158,7 @@ struct MailJob {
     peer_cred: Option<PeerCred>,
     expected_ctx: ActiveTabContext,
     expected_gen: u64,
+    expected_target: Option<ExpectedTarget>,
     call: Call,
     reply: mpsc::SyncSender<ControlResponse>,
 }
@@ -252,10 +269,34 @@ impl HubShared {
         peer: Option<&PeerCred>,
         expected: &ActiveTabContext,
         expected_gen: u64,
+        expected_target: Option<&ExpectedTarget>,
     ) -> Result<ActiveTabContext, MailboxError> {
         if !self.is_current_authority() {
             return Err(MailboxError::Forbidden {
                 message: "caller window is closed or superseded".into(),
+            });
+        }
+        let Some(peer_cred) = peer else {
+            return Err(MailboxError::Forbidden {
+                message: "caller peer identity is missing".into(),
+            });
+        };
+        let peer_still_live = {
+            #[cfg(test)]
+            {
+                PEER_LOOKUP_HOOK.with(|slot| match slot.borrow().as_ref() {
+                    Some(hook) => peer_cred_matches_live(peer_cred, |pid| hook(pid)),
+                    None => false,
+                })
+            }
+            #[cfg(not(test))]
+            {
+                peer_cred_matches_live(peer_cred, live_peer_cred)
+            }
+        };
+        if !peer_still_live {
+            return Err(MailboxError::Forbidden {
+                message: "caller OS peer identity is no longer live or was replaced".into(),
             });
         }
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -270,11 +311,9 @@ impl HubShared {
                 message: "caller tab generation is closed or replaced".into(),
             });
         }
-        let matched =
-            match_unique_tab(peer, inner.snapshot.live_tabs.clone()).ok_or_else(|| {
-                MailboxError::Forbidden {
-                    message: "caller peer identity is no longer a live tab".into(),
-                }
+        let matched = match_unique_tab(Some(peer_cred), inner.snapshot.live_tabs.clone())
+            .ok_or_else(|| MailboxError::Forbidden {
+                message: "caller peer identity is no longer a live tab".into(),
             })?;
         if matched.channel != expected.channel
             || matched.profile_id != expected.profile_id
@@ -283,6 +322,40 @@ impl HubShared {
             return Err(MailboxError::Forbidden {
                 message: "caller tab identity changed while waiting for mailbox lock".into(),
             });
+        }
+        if let Some(target) = expected_target {
+            let route = inner
+                .snapshot
+                .routes
+                .iter()
+                .find(|r| r.profile_id == target.profile_id && r.tab_id == target.tab_id)
+                .ok_or_else(|| MailboxError::Forbidden {
+                    message: "destination tab is no longer registered".into(),
+                })?;
+            if !route.open {
+                return Err(MailboxError::Forbidden {
+                    message: "destination tab is closed".into(),
+                });
+            }
+            if let Some(orig_name) = &target.addressed_name {
+                if route.name != *orig_name {
+                    return Err(MailboxError::Forbidden {
+                        message: "destination route name changed while waiting for mailbox lock"
+                            .into(),
+                    });
+                }
+                let name_count = inner
+                    .snapshot
+                    .routes
+                    .iter()
+                    .filter(|r| r.profile_id == target.profile_id && r.open && r.name == *orig_name)
+                    .count();
+                if name_count != 1 {
+                    return Err(MailboxError::Forbidden {
+                        message: "destination route name is ambiguous or reused".into(),
+                    });
+                }
+            }
         }
         Ok(matched)
     }
@@ -353,7 +426,6 @@ fn fire_hub_hook(hook: &Option<Arc<HubTestHook>>, point: HubTestPoint) {
 }
 
 /// Synthetic `#[cfg(test)]` peer lookup hook (never queries real OS PIDs).
-/// Not yet invoked by `verify_same_generation`; wired in GREEN after this RED.
 #[cfg(test)]
 type PeerLookupHook = dyn Fn(u32) -> Option<PeerCred> + Send + Sync;
 
@@ -671,6 +743,59 @@ impl LiveMailHub {
         Ok((matched, gen))
     }
 
+    fn resolve_expected_target(
+        &self,
+        profile_id: &str,
+        method: &str,
+        params: &Value,
+    ) -> Option<ExpectedTarget> {
+        if method != "mail.send" {
+            return None;
+        }
+        let raw_to = params.get("to").and_then(Value::as_str)?.trim();
+        if raw_to.is_empty() {
+            return None;
+        }
+        let is_uuid = raw_to.len() == 36
+            && raw_to.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            });
+        let inner = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if is_uuid {
+            let norm = raw_to.to_ascii_lowercase();
+            let route = inner
+                .snapshot
+                .routes
+                .iter()
+                .find(|r| r.profile_id == profile_id && r.tab_id.eq_ignore_ascii_case(&norm))?;
+            Some(ExpectedTarget {
+                tab_id: route.tab_id.clone(),
+                profile_id: profile_id.to_owned(),
+                addressed_name: None,
+            })
+        } else {
+            let mut matches = inner
+                .snapshot
+                .routes
+                .iter()
+                .filter(|r| r.profile_id == profile_id && r.open && r.name == raw_to);
+            let route = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            Some(ExpectedTarget {
+                tab_id: route.tab_id.clone(),
+                profile_id: profile_id.to_owned(),
+                addressed_name: Some(route.name.clone()),
+            })
+        }
+    }
+
     /// Validates caller identity in memory and enqueues `envelope` onto the
     /// bounded FIFO background worker without touching disk or blocking UI.
     pub fn enqueue(&self, envelope: ControlEnvelope) {
@@ -699,6 +824,8 @@ impl LiveMailHub {
             ));
             return;
         }
+        let expected_target =
+            self.resolve_expected_target(&expected_ctx.profile_id, &method, &params);
         let job = WorkerJob::Mail(Box::new(MailJob {
             id: id.clone(),
             method,
@@ -706,6 +833,7 @@ impl LiveMailHub {
             peer_cred,
             expected_ctx,
             expected_gen,
+            expected_target,
             call: envelope.call,
             reply: envelope.reply,
         }));
@@ -834,6 +962,7 @@ fn run_mail_job(
                 job.peer_cred.as_ref(),
                 &job.expected_ctx,
                 job.expected_gen,
+                job.expected_target.as_ref(),
             )
         },
     };
@@ -1245,6 +1374,8 @@ mod tests {
             started_us: 1_700_000_000_000_000,
             leader_started_us: 1_700_000_000_000_000,
         };
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
         let old_hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
         old_hub.update_snapshot(LiveMailSnapshot {
             active_profiles: vec![TEST_PROFILE.to_owned()],
@@ -1417,6 +1548,14 @@ mod tests {
             }
             _ => {}
         });
+        let peer_a = PeerCred {
+            pid: 4242,
+            sid: 4242,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
         let _worker_guard = HubTestHookGuard::install(worker_hook);
         let hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
 
@@ -1431,12 +1570,6 @@ mod tests {
             .expect("worker must dequeue step-0 before filling queue");
 
         // Fill all MAIL_QUEUE_CAPACITY queue slots: 1 real mail.send + (CAPACITY - 1) syncs.
-        let peer_a = PeerCred {
-            pid: 4242,
-            sid: 4242,
-            started_us: 1_700_000_000_000_000,
-            leader_started_us: 1_700_000_000_000_000,
-        };
         let (mail_reply_tx, mail_reply_rx) = mpsc::sync_channel(1);
         hub.enqueue(ControlEnvelope {
             request: crate::control::ControlRequest {
@@ -1599,9 +1732,6 @@ mod tests {
                     .expect("resume worker after closing recipient");
             }
         });
-        let _worker_guard = HubTestHookGuard::install(worker_hook);
-        let hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
-
         let pin_a = SpawnPin {
             leader_pid: 4242,
             leader_started_us: 1_700_000_000_000_000,
@@ -1612,6 +1742,11 @@ mod tests {
             started_us: 1_700_000_000_000_000,
             leader_started_us: 1_700_000_000_000_000,
         };
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
+        let _worker_guard = HubTestHookGuard::install(worker_hook);
+        let hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
+
         let open_snapshot = LiveMailSnapshot {
             active_profiles: vec![TEST_PROFILE.to_owned()],
             routes: vec![
@@ -1716,9 +1851,6 @@ mod tests {
                 let _ = hook_tx.try_send(());
             }
         });
-        let _worker_guard = HubTestHookGuard::install(worker_hook);
-        let hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
-
         let pin_a = SpawnPin {
             leader_pid: 4242,
             leader_started_us: 1_700_000_000_000_000,
@@ -1729,6 +1861,11 @@ mod tests {
             started_us: 1_700_000_000_000_000,
             leader_started_us: 1_700_000_000_000_000,
         };
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
+        let _worker_guard = HubTestHookGuard::install(worker_hook);
+        let hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
+
         hub.update_snapshot(LiveMailSnapshot {
             active_profiles: vec![TEST_PROFILE.to_owned()],
             routes: vec![
@@ -1853,8 +1990,8 @@ mod tests {
             let resume_for_hook = Arc::clone(&resume_rx);
             let worker_hook: Arc<HubTestHook> = Arc::new(move |pt| {
                 if pt == HubTestPoint::AfterReconcileBeforeMailRpc {
-                    let before = PEER_LOOKUP_HOOK
-                        .with(|slot| slot.borrow().as_ref().and_then(|f| f(4242)));
+                    let before =
+                        PEER_LOOKUP_HOOK.with(|slot| slot.borrow().as_ref().and_then(|f| f(4242)));
                     assert_eq!(
                         before,
                         Some(peer_a),
@@ -1866,8 +2003,8 @@ mod tests {
                         .unwrap_or_else(PoisonError::into_inner);
                     rx.recv_timeout(WAIT_LIMIT)
                         .expect("resume worker after peer replacement");
-                    let after = PEER_LOOKUP_HOOK
-                        .with(|slot| slot.borrow().as_ref().and_then(|f| f(4242)));
+                    let after =
+                        PEER_LOOKUP_HOOK.with(|slot| slot.borrow().as_ref().and_then(|f| f(4242)));
                     assert_eq!(
                         after,
                         Some(replaced_peer_a),
@@ -1977,9 +2114,6 @@ mod tests {
                     .expect("resume worker after rename/hijack");
             }
         });
-        let _worker_guard = HubTestHookGuard::install(worker_hook);
-        let hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
-
         let pin_a = SpawnPin {
             leader_pid: 4242,
             leader_started_us: 1_700_000_000_000_000,
@@ -1990,6 +2124,11 @@ mod tests {
             started_us: 1_700_000_000_000_000,
             leader_started_us: 1_700_000_000_000_000,
         };
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
+        let _worker_guard = HubTestHookGuard::install(worker_hook);
+        let hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
+
         hub.update_snapshot(LiveMailSnapshot {
             active_profiles: vec![TEST_PROFILE.to_owned()],
             routes: vec![
