@@ -254,6 +254,16 @@ struct SendKeyExpect<'a> {
 
 pub type CallerCheck<'a> = dyn Fn(&CallerIdentity) -> Result<(), MailboxError> + 'a;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LifecycleRoute {
+    pub profile_id: String,
+    pub tab_id: String,
+    pub workspace: String,
+    pub name: String,
+    pub numeric_session_id: Option<i64>,
+    pub open: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct RequestCtx<'a> {
     wait: &'a LockWait,
@@ -1115,6 +1125,193 @@ impl MailboxStore {
                 )?;
                 Ok(())
             },
+        )?;
+        Ok(())
+    }
+
+    /// Reconciles durable `mail_profiles` and `mail_routes` against the latest
+    /// server-owned snapshot obtained *after* acquiring `StoreLock`.
+    ///
+    /// - Profiles absent from `active_profiles` are deactivated and their routes closed.
+    /// - Deactivated profiles (`active == 0`) are never resurrected.
+    /// - Routes absent from `routes` that are still `open` are marked `closed` with a bumped `rev`.
+    /// - Unchanged routes do not bump `rev` or touch the bell.
+    pub fn reconcile_lifecycle_with<F>(
+        &self,
+        wait: &LockWait,
+        snapshot: F,
+    ) -> Result<(), MailboxError>
+    where
+        F: Fn() -> (Vec<String>, Vec<LifecycleRoute>),
+    {
+        self.run_tx_reconcile_with_wait(
+            wait,
+            None,
+            None,
+            |changed: &bool| *changed,
+            |engine, now_ms| {
+                let (active_profiles, routes) = snapshot();
+                let active_set: std::collections::HashSet<&str> =
+                    active_profiles.iter().map(String::as_str).collect();
+                let mut changed = false;
+
+                let p_rows = engine.query("SELECT profile_id, active, rev FROM mail_profiles", &[])?;
+                let mut profiles: std::collections::HashMap<String, (bool, i64)> =
+                    std::collections::HashMap::with_capacity(p_rows.len());
+                for row in &p_rows {
+                    let pid = req_text(row, 0, "mail_profiles")?;
+                    let active = req_i64(row, 1, "mail_profiles")? != 0;
+                    let rev = req_i64(row, 2, "mail_profiles")?;
+                    profiles.insert(pid, (active, rev));
+                }
+
+                // Deactivate profiles that no longer exist in the authoritative window snapshot.
+                let to_deactivate: Vec<(String, i64)> = profiles
+                    .iter()
+                    .filter(|&(pid, &(active, _))| active && !active_set.contains(pid.as_str()))
+                    .map(|(pid, &(_, rev))| (pid.clone(), rev))
+                    .collect();
+                for (pid, rev) in to_deactivate {
+                    let next_rev = rev.saturating_add(1);
+                    engine.execute(
+                        "UPDATE mail_profiles SET active = 0, rev = ?1, updated_at_ms = ?2 WHERE profile_id = ?3",
+                        &[
+                            SqlValue::Integer(next_rev),
+                            SqlValue::Integer(now_ms),
+                            SqlValue::Text(pid.clone()),
+                        ],
+                    )?;
+                    engine.execute(
+                        "UPDATE mail_routes SET state = 'closed', rev = rev + 1, updated_at_ms = ?1 WHERE profile_id = ?2 AND state <> 'closed'",
+                        &[SqlValue::Integer(now_ms), SqlValue::Text(pid.clone())],
+                    )?;
+                    profiles.insert(pid, (false, next_rev));
+                    changed = true;
+                }
+
+                // Ensure newly observed active profiles exist (never resurrect inactive ones).
+                for pid in &active_profiles {
+                    if pid.trim().is_empty() || pid.contains('\0') {
+                        continue;
+                    }
+                    if !profiles.contains_key(pid.as_str()) {
+                        engine.execute(
+                            "INSERT INTO mail_profiles (profile_id, active, rev, updated_at_ms) VALUES (?1, 1, 1, ?2)",
+                            &[SqlValue::Text(pid.clone()), SqlValue::Integer(now_ms)],
+                        )?;
+                        profiles.insert(pid.clone(), (true, 1));
+                        changed = true;
+                    }
+                }
+
+                let r_rows = engine.query(
+                    "SELECT tab_id, profile_id, workspace, name, numeric_session_id, state, rev FROM mail_routes",
+                    &[],
+                )?;
+                let mut existing_routes: std::collections::HashMap<String, RouteInfo> =
+                    std::collections::HashMap::with_capacity(r_rows.len());
+                for row in &r_rows {
+                    let info = parse_route_row(row)?;
+                    existing_routes.insert(info.tab_id.clone(), info);
+                }
+
+                let mut seen_tabs: std::collections::HashSet<String> =
+                    std::collections::HashSet::with_capacity(routes.len());
+                for r in &routes {
+                    if r.profile_id.trim().is_empty()
+                        || r.tab_id.trim().is_empty()
+                        || r.name.trim().is_empty()
+                        || r.profile_id.contains('\0')
+                        || r.tab_id.contains('\0')
+                        || r.name.contains('\0')
+                    {
+                        continue;
+                    }
+                    let norm_tab = normalize_tab_id(&r.tab_id);
+                    seen_tabs.insert(norm_tab.clone());
+                    let is_active = match profiles.get(r.profile_id.as_str()) {
+                        Some(&(active, _)) => active,
+                        None => {
+                            engine.execute(
+                                "INSERT INTO mail_profiles (profile_id, active, rev, updated_at_ms) VALUES (?1, 1, 1, ?2)",
+                                &[SqlValue::Text(r.profile_id.clone()), SqlValue::Integer(now_ms)],
+                            )?;
+                            profiles.insert(r.profile_id.clone(), (true, 1));
+                            changed = true;
+                            true
+                        }
+                    };
+                    if !is_active {
+                        continue;
+                    }
+                    let desired_state = if r.open {
+                        RouteState::Open
+                    } else {
+                        RouteState::Closed
+                    };
+                    if let Some(existing) = existing_routes.get(&norm_tab) {
+                        if existing.profile_id != r.profile_id {
+                            continue;
+                        }
+                        if existing.workspace != r.workspace
+                            || existing.name != r.name
+                            || existing.numeric_session_id != r.numeric_session_id
+                            || existing.state != desired_state
+                        {
+                            let next_rev = existing.rev.saturating_add(1);
+                            engine.execute(
+                                "UPDATE mail_routes SET workspace = ?1, name = ?2, numeric_session_id = ?3, state = ?4, rev = ?5, updated_at_ms = ?6 WHERE tab_id = ?7",
+                                &[
+                                    SqlValue::Text(r.workspace.clone()),
+                                    SqlValue::Text(r.name.clone()),
+                                    r.numeric_session_id
+                                        .map_or(SqlValue::Null, SqlValue::Integer),
+                                    SqlValue::Text(desired_state.as_str().into()),
+                                    SqlValue::Integer(next_rev),
+                                    SqlValue::Integer(now_ms),
+                                    SqlValue::Text(norm_tab),
+                                ],
+                            )?;
+                            changed = true;
+                        }
+                    } else {
+                        engine.execute(
+                            "INSERT INTO mail_routes (tab_id, profile_id, workspace, name, numeric_session_id, state, rev, updated_at_ms)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+                            &[
+                                SqlValue::Text(norm_tab),
+                                SqlValue::Text(r.profile_id.clone()),
+                                SqlValue::Text(r.workspace.clone()),
+                                SqlValue::Text(r.name.clone()),
+                                r.numeric_session_id
+                                    .map_or(SqlValue::Null, SqlValue::Integer),
+                                SqlValue::Text(desired_state.as_str().into()),
+                                SqlValue::Integer(now_ms),
+                            ],
+                        )?;
+                        changed = true;
+                    }
+                }
+
+                // Close any previously open route that disappeared from the authoritative snapshot.
+                for existing in existing_routes.values() {
+                    if existing.state == RouteState::Open && !seen_tabs.contains(&existing.tab_id) {
+                        let next_rev = existing.rev.saturating_add(1);
+                        engine.execute(
+                            "UPDATE mail_routes SET state = 'closed', rev = ?1, updated_at_ms = ?2 WHERE tab_id = ?3",
+                            &[
+                                SqlValue::Integer(next_rev),
+                                SqlValue::Integer(now_ms),
+                                SqlValue::Text(existing.tab_id.clone()),
+                            ],
+                        )?;
+                        changed = true;
+                    }
+                }
+
+                Ok(changed)
+            },
+            |_| Ok(None),
         )?;
         Ok(())
     }

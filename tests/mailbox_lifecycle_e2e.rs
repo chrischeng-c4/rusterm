@@ -456,15 +456,36 @@ fn removed_tab_cannot_receive_or_be_hijacked_by_same_name_after_reopen() {
     drop(win1);
 
     // Reopen window from persisted workspaces.json: removed Tab B must stay closed.
+    // Explicitly focus sender Tab A so its shell starts (Tab C was selected at close).
     let mut win2 = ControlWindow::open(store_file);
     let list2 = win2.rpc_ok("tab.list", json!({}));
-    let sid_a2 = list2["tabs"]
-        .as_array()
-        .expect("reopened tabs")
-        .iter()
-        .find(|t| t["tab_id"].as_str() == Some(id_a.as_str()))
-        .and_then(|t| t["session_id"].as_u64())
-        .unwrap_or_else(|| panic!("Tab A {id_a} missing after reopen: {list2}"));
+    assert!(
+        list2["tabs"]
+            .as_array()
+            .expect("reopened tabs")
+            .iter()
+            .any(|t| t["tab_id"].as_str() == Some(id_a.as_str())),
+        "Tab A {id_a} missing after reopen: {list2}"
+    );
+    win2.rpc_ok("tab.focus", json!({ "session_id": id_a }));
+    let start_deadline = Instant::now() + PATIENCE;
+    let sid_a2 = loop {
+        let list_now = win2.rpc_ok("tab.list", json!({}));
+        if let Some(sid) = list_now["tabs"]
+            .as_array()
+            .expect("reopened tabs")
+            .iter()
+            .find(|t| t["tab_id"].as_str() == Some(id_a.as_str()))
+            .and_then(|t| t["session_id"].as_u64())
+        {
+            break sid;
+        }
+        assert!(
+            Instant::now() < start_deadline,
+            "timed out waiting for sender Tab A {id_a} to acquire a live session after reopen: {list_now}"
+        );
+        win2.harness.take_wake(Duration::from_millis(20));
+    };
     let mut ch_a2 = attach_side_channel(&mut win2, &temp, "ch-a-reopen", sid_a2);
 
     let send_after = format!(

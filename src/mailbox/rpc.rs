@@ -2,20 +2,28 @@
 //! `MailboxStore` per channel/window (#502).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError};
+use std::thread;
 
 use serde_json::{Map, Value};
 
-use crate::local_store::{CancelFlag, EngineKind, SystemClock};
+use crate::caller;
+use crate::control::{Call, ControlEnvelope, ControlResponse};
+use crate::local_store::{CancelFlag, EngineKind, LockWait, SystemClock};
 
 use super::command::{
     execute_mail_command, parse_mail_mcp_call, ActiveTabContext, CallerAuthority, MailOutcome,
 };
 use super::foundation::ensure_private_dir;
-use super::peer::reject_self_claimed_caller_fields;
-use super::store::MailboxStore;
+use super::peer::{match_unique_tab, reject_self_claimed_caller_fields, PeerCred, SpawnPin};
+use super::store::{LifecycleRoute, MailboxStore};
 use super::types::{MailboxConfig, MailboxError};
+
+/// Bounded FIFO queue capacity for the per-window background mail worker.
+/// Never uses `Newest`, so queued mail requests are never silently dropped.
+pub const MAIL_QUEUE_CAPACITY: usize = 64;
 
 /// Maps a `mail.*` RPC method name to its corresponding MCP tool name so both
 /// CLI and MCP share the exact same strict parser and validator.
@@ -101,6 +109,339 @@ pub fn sync_routes(store: &MailboxStore, routes: &[RouteSnapshot]) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// Pure-memory authoritative snapshot pushed from the UI thread on every
+/// relevant profile/workspace/tab lifecycle change (never touches disk).
+#[derive(Clone, Debug, Default)]
+pub struct LiveMailSnapshot {
+    pub active_profiles: Vec<String>,
+    pub routes: Vec<RouteSnapshot>,
+    pub live_tabs: Vec<(ActiveTabContext, Option<SpawnPin>)>,
+}
+
+struct HubInner {
+    snapshot: LiveMailSnapshot,
+    tab_gens: HashMap<String, u64>,
+    prev_open_pins: HashMap<String, (String, Option<SpawnPin>)>,
+    closed: bool,
+}
+
+struct MailJob {
+    id: Value,
+    method: String,
+    params: Value,
+    peer_cred: Option<PeerCred>,
+    expected_ctx: ActiveTabContext,
+    expected_gen: u64,
+    call: Call,
+    reply: mpsc::SyncSender<ControlResponse>,
+}
+
+/// Per-window in-memory mailbox authority hub + bounded sequential FIFO
+/// background worker. The UI thread only updates memory and enqueues jobs;
+/// SQLite open, lifecycle reconciliation, and transactions run exclusively
+/// on the worker thread.
+pub struct LiveMailHub {
+    channel: String,
+    store_dir: Option<PathBuf>,
+    inner: Mutex<HubInner>,
+    sender: Mutex<Option<mpsc::SyncSender<MailJob>>>,
+}
+
+impl LiveMailHub {
+    pub fn new(channel: String, store_dir: Option<PathBuf>) -> Arc<Self> {
+        let (tx, rx) = mpsc::sync_channel::<MailJob>(MAIL_QUEUE_CAPACITY);
+        let hub = Arc::new(Self {
+            channel,
+            store_dir,
+            inner: Mutex::new(HubInner {
+                snapshot: LiveMailSnapshot::default(),
+                tab_gens: HashMap::new(),
+                prev_open_pins: HashMap::new(),
+                closed: false,
+            }),
+            sender: Mutex::new(Some(tx)),
+        });
+        let worker_hub = Arc::clone(&hub);
+        let _ = thread::Builder::new()
+            .name("mail-worker".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    run_mail_job(&worker_hub, job);
+                }
+            });
+        hub
+    }
+
+    pub fn store_dir(&self) -> Option<&Path> {
+        self.store_dir.as_deref()
+    }
+
+    /// Updates the in-memory authoritative snapshot and immediately bumps the
+    /// generation of any tab that closed, exited, vanished, changed profile,
+    /// or changed `SpawnPin`. Never touches disk or blocks on `StoreLock`.
+    pub fn update_snapshot(&self, next: LiveMailSnapshot) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.closed {
+            return;
+        }
+        let mut next_open_pins: HashMap<String, (String, Option<SpawnPin>)> =
+            HashMap::with_capacity(next.live_tabs.len());
+        for (ctx, pin) in &next.live_tabs {
+            if ctx.open {
+                next_open_pins.insert(ctx.tab_id.clone(), (ctx.profile_id.clone(), *pin));
+            }
+        }
+        let bumped: Vec<String> = inner
+            .prev_open_pins
+            .iter()
+            .filter(|&(tab_id, old_entry)| next_open_pins.get(tab_id) != Some(old_entry))
+            .map(|(tab_id, _)| tab_id.clone())
+            .collect();
+        for tab_id in bumped {
+            let g = inner.tab_gens.entry(tab_id).or_insert(0);
+            *g = g.saturating_add(1);
+        }
+        inner.prev_open_pins = next_open_pins;
+        inner.snapshot = next;
+    }
+
+    /// Immediately invalidates any live tab matching numeric `session_id`
+    /// (called synchronously from `hard_close` / `park` before the reactive
+    /// effect runs, so waiting workers observe invalidation without delay).
+    pub fn invalidate_session(&self, session_id: i64) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut gone_ids: Vec<String> = Vec::new();
+        inner.snapshot.live_tabs.retain(|(ctx, _)| {
+            if ctx.numeric_session_id == Some(session_id) {
+                gone_ids.push(ctx.tab_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for route in &mut inner.snapshot.routes {
+            if route.numeric_session_id == Some(session_id) {
+                route.open = false;
+            }
+        }
+        for tab_id in gone_ids {
+            inner.prev_open_pins.remove(&tab_id);
+            let g = inner.tab_gens.entry(tab_id).or_insert(0);
+            *g = g.saturating_add(1);
+        }
+    }
+
+    /// Marks the window closed, immediately invalidating all tab generations
+    /// and shutting down the worker channel so queued callers hear refusal.
+    pub fn mark_window_closed(&self) {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.closed = true;
+            let keys: Vec<String> = inner.prev_open_pins.drain().map(|(k, _)| k).collect();
+            for tab_id in keys {
+                let g = inner.tab_gens.entry(tab_id).or_insert(0);
+                *g = g.saturating_add(1);
+            }
+            inner.snapshot.live_tabs.clear();
+            for route in &mut inner.snapshot.routes {
+                route.open = false;
+            }
+        }
+        self.sender
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+
+    fn lifecycle_snapshot(&self) -> (Vec<String>, Vec<LifecycleRoute>) {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let profiles = inner.snapshot.active_profiles.clone();
+        let routes = inner
+            .snapshot
+            .routes
+            .iter()
+            .map(|r| LifecycleRoute {
+                profile_id: r.profile_id.clone(),
+                tab_id: r.tab_id.clone(),
+                workspace: r.workspace.clone(),
+                name: r.name.clone(),
+                numeric_session_id: r.numeric_session_id,
+                open: r.open,
+            })
+            .collect();
+        (profiles, routes)
+    }
+
+    fn verify_peer(
+        &self,
+        peer: Option<&PeerCred>,
+    ) -> Result<(ActiveTabContext, u64), MailboxError> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.closed {
+            return Err(MailboxError::Forbidden {
+                message: "caller window is closed".into(),
+            });
+        }
+        let matched =
+            match_unique_tab(peer, inner.snapshot.live_tabs.clone()).ok_or_else(|| {
+                MailboxError::Forbidden {
+                    message: "caller peer identity could not be verified as a single live tab"
+                        .into(),
+                }
+            })?;
+        let gen = inner.tab_gens.get(&matched.tab_id).copied().unwrap_or(0);
+        Ok((matched, gen))
+    }
+
+    fn verify_same_generation(
+        &self,
+        peer: Option<&PeerCred>,
+        expected: &ActiveTabContext,
+        expected_gen: u64,
+    ) -> Result<ActiveTabContext, MailboxError> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.closed {
+            return Err(MailboxError::Forbidden {
+                message: "caller window is closed".into(),
+            });
+        }
+        let current_gen = inner.tab_gens.get(&expected.tab_id).copied().unwrap_or(0);
+        if current_gen != expected_gen {
+            return Err(MailboxError::Forbidden {
+                message: "caller tab generation is closed or replaced".into(),
+            });
+        }
+        let matched =
+            match_unique_tab(peer, inner.snapshot.live_tabs.clone()).ok_or_else(|| {
+                MailboxError::Forbidden {
+                    message: "caller peer identity is no longer a live tab".into(),
+                }
+            })?;
+        if matched.channel != expected.channel
+            || matched.profile_id != expected.profile_id
+            || matched.tab_id != expected.tab_id
+        {
+            return Err(MailboxError::Forbidden {
+                message: "caller tab identity changed while waiting for mailbox lock".into(),
+            });
+        }
+        Ok(matched)
+    }
+
+    /// Validates caller identity in memory and enqueues `envelope` onto the
+    /// bounded FIFO background worker without touching disk or blocking UI.
+    pub fn enqueue(&self, envelope: ControlEnvelope) {
+        let id = envelope.request.id.clone();
+        let method = envelope.request.method;
+        let params = envelope.request.params;
+        let peer_cred = envelope.peer_cred;
+
+        if let Err(msg) = reject_self_claimed_caller_fields(&params) {
+            let _ = envelope.reply.send(ControlResponse::err(id, msg));
+            return;
+        }
+        let (expected_ctx, expected_gen) = match self.verify_peer(peer_cred.as_ref()) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = envelope
+                    .reply
+                    .send(ControlResponse::err(id, err.to_string()));
+                return;
+            }
+        };
+        if self.store_dir.is_none() {
+            let _ = envelope.reply.send(ControlResponse::err(
+                id,
+                "Forbidden: mailbox store root is unavailable without a trusted store file",
+            ));
+            return;
+        }
+        let job = MailJob {
+            id: id.clone(),
+            method,
+            params,
+            peer_cred,
+            expected_ctx,
+            expected_gen,
+            call: envelope.call,
+            reply: envelope.reply,
+        };
+        let sender_guard = self.sender.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(tx) = sender_guard.as_ref() else {
+            let _ = job.reply.send(ControlResponse::err(
+                id,
+                "Forbidden: window mailbox is closed; nothing was done",
+            ));
+            return;
+        };
+        match tx.try_send(job) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(job)) => {
+                let _ = job.reply.send(ControlResponse::err(
+                    job.id,
+                    "mailbox queue is full; nothing was done",
+                ));
+            }
+            Err(mpsc::TrySendError::Disconnected(job)) => {
+                let _ = job.reply.send(ControlResponse::err(
+                    job.id,
+                    "Forbidden: window mailbox is closed; nothing was done",
+                ));
+            }
+        }
+    }
+}
+
+fn run_mail_job(hub: &LiveMailHub, job: MailJob) {
+    if job.call.gone.load(Ordering::Acquire) {
+        return;
+    }
+    let cancel = CancelFlag::new();
+    if job.call.gone.load(Ordering::Acquire) {
+        cancel.cancel();
+    }
+    let Some(store_dir) = hub.store_dir.clone() else {
+        let _ = job.reply.send(ControlResponse::err(
+            job.id,
+            "Forbidden: mailbox store root is unavailable without a trusted store file",
+        ));
+        return;
+    };
+    let store = match open_or_init_store(store_dir, &hub.channel) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = job
+                .reply
+                .send(ControlResponse::err(job.id, err.to_string()));
+            return;
+        }
+    };
+    let wait = LockWait::with_timeout(store.config().lock_timeout).with_cancel(cancel.clone());
+    if let Err(err) = store.reconcile_lifecycle_with(&wait, || hub.lifecycle_snapshot()) {
+        let _ = job
+            .reply
+            .send(ControlResponse::err(job.id, err.to_string()));
+        return;
+    }
+    let authority = LiveCallerAuthority {
+        resolve: || {
+            hub.verify_same_generation(job.peer_cred.as_ref(), &job.expected_ctx, job.expected_gen)
+        },
+    };
+    let response =
+        match handle_mail_rpc(&store, &job.method, &job.params, &authority, Some(&cancel)) {
+            Ok(val) => ControlResponse::ok(job.id, val),
+            Err((msg, outcome)) => {
+                let mut resp = ControlResponse::err(job.id, msg);
+                if outcome == MailOutcome::Unknown {
+                    resp.outcome = Some(caller::Outcome::Unknown);
+                }
+                resp
+            }
+        };
+    let _ = job.reply.send(response);
 }
 
 /// `CallerAuthority` backed by an authoritative server-side re-check closure

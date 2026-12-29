@@ -4125,6 +4125,23 @@ fn window(
                 }
             });
         }
+        // Pure-memory mailbox lifecycle hub & bounded FIFO background worker.
+        // Never touches disk or blocks the UI thread on `StoreLock`.
+        let mail_channel = instance_name().to_owned();
+        let mail_hub = mailbox::rpc::LiveMailHub::new(
+            mail_channel.clone(),
+            sessions.mail_root().map(Path::to_path_buf),
+        );
+        mail_hub
+            .update_snapshot(state.with(|h| collect_mail_snapshot(h, &sessions, &mail_channel)));
+        sessions.set_mail_hub(Arc::clone(&mail_hub));
+        {
+            let mail_sessions = Rc::clone(&sessions);
+            effect(move || {
+                let snap = state.with(|h| collect_mail_snapshot(h, &mail_sessions, &mail_channel));
+                mail_hub.update_snapshot(snap);
+            });
+        }
         // Output can arrive far more often than the window draws.
         cx.wake_on_redraw();
         redraws::watch(cx);
@@ -4611,6 +4628,7 @@ pub(crate) fn quit_detach(state: Shared, sessions: &Rc<Sessions>) {
 /// Closes the window without a close request, so what that would log is logged
 /// here.
 pub(crate) fn end_window((_, set_state): Shared, sessions: &Sessions) {
+    sessions.close_mail_hub();
     set_state.update(Rusterm::log_lost_texts);
     sessions.drop_all_kept(typed_ahead::WINDOW_ENDED);
     sessions.close_window();
@@ -6897,7 +6915,7 @@ fn handle_control_request(
         return;
     }
     if envelope.request.method.starts_with("mail.") {
-        handle_mail_control(shared, sessions, envelope);
+        handle_mail_control(sessions, envelope);
         return;
     }
     let result = scoped_control(
@@ -6915,150 +6933,78 @@ fn handle_control_request(
     later::answer(shared, sessions, pending, result);
 }
 
-fn resolve_mail_caller_from_peer(
-    shared: Shared,
-    sessions: &Rc<Sessions>,
-    peer: Option<&mailbox::peer::PeerCred>,
+fn collect_mail_snapshot(
+    h: &Rusterm,
+    sessions: &Sessions,
     channel: &str,
-) -> Result<mailbox::ActiveTabContext, mailbox::MailboxError> {
-    let matched = shared.0.with(|h| {
-        let mut candidates: Vec<(mailbox::ActiveTabContext, Option<mailbox::peer::SpawnPin>)> =
-            Vec::new();
-        for profile_slot in &h.profiles {
-            let profile_id = profile_slot.profile.id.clone();
-            for ws in &profile_slot.workspaces {
-                for tab in &ws.sessions {
-                    if tab.exit.is_some() || tab.tty_parent.is_some() {
-                        continue;
-                    }
-                    let Some(sid) = tab.live else {
-                        continue;
-                    };
-                    let pin = sessions.live(sid).and_then(|live| live.spawn_pin()).map(
-                        |(leader_pid, leader_started_us)| mailbox::peer::SpawnPin {
-                            leader_pid,
-                            leader_started_us,
-                        },
-                    );
-                    let name = tab.session_name.clone().unwrap_or_else(|| sid.to_string());
-                    candidates.push((
-                        mailbox::ActiveTabContext {
-                            channel: channel.to_owned(),
-                            profile_id: profile_id.clone(),
-                            tab_id: tab.tab_id.clone(),
-                            workspace: ws.name.clone(),
-                            name,
-                            numeric_session_id: i64::try_from(sid).ok(),
-                            open: true,
-                            temporary_tty: false,
-                        },
-                        pin,
-                    ));
+) -> mailbox::rpc::LiveMailSnapshot {
+    let mut active_profiles = Vec::with_capacity(h.profiles.len());
+    let mut routes = Vec::new();
+    let mut live_tabs = Vec::new();
+    for profile_slot in &h.profiles {
+        let profile_id = profile_slot.profile.id.clone();
+        active_profiles.push(profile_id.clone());
+        for ws in &profile_slot.workspaces {
+            for tab in &ws.sessions {
+                let is_open = tab.exit.is_none() && tab.tty_parent.is_none();
+                let route_name = tab
+                    .session_name
+                    .clone()
+                    .or_else(|| tab.live.map(|s| s.to_string()))
+                    .unwrap_or_else(|| tab.tab_id.clone());
+                routes.push(mailbox::rpc::RouteSnapshot {
+                    profile_id: profile_id.clone(),
+                    tab_id: tab.tab_id.clone(),
+                    workspace: ws.name.clone(),
+                    name: route_name,
+                    numeric_session_id: tab.live.and_then(|s| i64::try_from(s).ok()),
+                    open: is_open,
+                });
+                if !is_open {
+                    continue;
                 }
-            }
-        }
-        mailbox::peer::match_unique_tab(peer, candidates)
-    });
-    matched.ok_or_else(|| mailbox::MailboxError::Forbidden {
-        message: "caller peer identity could not be verified as a single live tab".into(),
-    })
-}
-
-fn collect_mail_routes(shared: Shared) -> Vec<mailbox::rpc::RouteSnapshot> {
-    shared.0.with(|h| {
-        let mut out = Vec::new();
-        for profile_slot in &h.profiles {
-            let profile_id = profile_slot.profile.id.clone();
-            for ws in &profile_slot.workspaces {
-                for tab in &ws.sessions {
-                    let name = tab
-                        .session_name
-                        .clone()
-                        .or_else(|| tab.live.map(|s| s.to_string()))
-                        .unwrap_or_else(|| tab.tab_id.clone());
-                    out.push(mailbox::rpc::RouteSnapshot {
+                let Some(sid) = tab.live else {
+                    continue;
+                };
+                let pin = sessions.live(sid).and_then(|live| live.spawn_pin()).map(
+                    |(leader_pid, leader_started_us)| mailbox::peer::SpawnPin {
+                        leader_pid,
+                        leader_started_us,
+                    },
+                );
+                let name = tab.session_name.clone().unwrap_or_else(|| sid.to_string());
+                live_tabs.push((
+                    mailbox::ActiveTabContext {
+                        channel: channel.to_owned(),
                         profile_id: profile_id.clone(),
                         tab_id: tab.tab_id.clone(),
                         workspace: ws.name.clone(),
                         name,
-                        numeric_session_id: tab.live.and_then(|s| i64::try_from(s).ok()),
-                        open: tab.exit.is_none() && tab.tty_parent.is_none(),
-                    });
-                }
+                        numeric_session_id: i64::try_from(sid).ok(),
+                        open: true,
+                        temporary_tty: false,
+                    },
+                    pin,
+                ));
             }
         }
-        out
-    })
+    }
+    mailbox::rpc::LiveMailSnapshot {
+        active_profiles,
+        routes,
+        live_tabs,
+    }
 }
 
-fn handle_mail_control(
-    shared: Shared,
-    sessions: &Rc<Sessions>,
-    envelope: control::ControlEnvelope,
-) {
-    let id = envelope.request.id.clone();
-    let method = envelope.request.method;
-    let params = envelope.request.params;
-    let peer_cred = envelope.peer_cred;
-    let channel = instance_name().to_owned();
-
-    if let Err(msg) = mailbox::peer::reject_self_claimed_caller_fields(&params) {
-        let _ = envelope.reply.send(control::ControlResponse::err(id, msg));
-        return;
-    }
-
-    // First peer verification at enqueue time.
-    if let Err(err) = resolve_mail_caller_from_peer(shared, sessions, peer_cred.as_ref(), &channel)
-    {
-        let _ = envelope
-            .reply
-            .send(control::ControlResponse::err(id, err.to_string()));
-        return;
-    }
-
-    // Mailbox root comes strictly from this window's trusted `workspaces.json`
-    // parent directory — never from `$HOME` or client-supplied paths.
-    let Some(store_dir) = sessions.mail_root().map(Path::to_path_buf) else {
+fn handle_mail_control(sessions: &Rc<Sessions>, envelope: control::ControlEnvelope) {
+    let Some(hub) = sessions.mail_hub() else {
         let _ = envelope.reply.send(control::ControlResponse::err(
-            id,
-            "Forbidden: mailbox store root is unavailable without a trusted store file",
+            envelope.request.id,
+            "Forbidden: mailbox worker is unavailable for this window",
         ));
         return;
     };
-
-    let store = match mailbox::rpc::open_or_init_store(store_dir, &channel) {
-        Ok(s) => s,
-        Err(err) => {
-            let _ = envelope
-                .reply
-                .send(control::ControlResponse::err(id, err.to_string()));
-            return;
-        }
-    };
-
-    let routes = collect_mail_routes(shared);
-    if let Err(err) = mailbox::rpc::sync_routes(&store, &routes) {
-        let _ = envelope
-            .reply
-            .send(control::ControlResponse::err(id, err.to_string()));
-        return;
-    }
-
-    // Second peer verification right at execution time inside `CallerAuthority`.
-    let authority = mailbox::rpc::LiveCallerAuthority {
-        resolve: || resolve_mail_caller_from_peer(shared, sessions, peer_cred.as_ref(), &channel),
-    };
-    let response = match mailbox::rpc::handle_mail_rpc(&store, &method, &params, &authority, None) {
-        Ok(val) => control::ControlResponse::ok(id, val),
-        Err((msg, outcome)) => {
-            let mut resp = control::ControlResponse::err(id, msg);
-            if outcome == mailbox::MailOutcome::Unknown {
-                resp.outcome = Some(caller::Outcome::Unknown);
-            }
-            resp
-        }
-    };
-    let _ = envelope.reply.send(response);
+    hub.enqueue(envelope);
 }
 
 /// The profile of the tab that `params` name by its stable id.

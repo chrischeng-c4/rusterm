@@ -289,6 +289,8 @@ pub(crate) struct Sessions {
     /// Private sibling `mailbox` directory derived from this window's trusted
     /// `workspaces.json` path (never from `HOME` or client RPC params).
     mail_root: Option<PathBuf>,
+    /// Per-window in-memory mailbox authority hub and background FIFO worker.
+    mail_hub: RefCell<Option<Arc<crate::mailbox::rpc::LiveMailHub>>>,
     /// Optional connection to a `rustermd` background PTY daemon.
     daemon: Option<DaemonRuntime>,
     /// Why there is none although a `rustermd` was given: a thread for its
@@ -694,6 +696,7 @@ impl Sessions {
             font_size: Cell::new(look::FONT_SIZE),
             control_server: None,
             mail_root: None,
+            mail_hub: RefCell::new(None),
             daemon,
             no_threads,
             auto_nudge_notices,
@@ -737,6 +740,32 @@ impl Sessions {
     /// Returns this window's trusted private mailbox root, if configured.
     pub(crate) fn mail_root(&self) -> Option<&Path> {
         self.mail_root.as_deref()
+    }
+
+    /// Attaches this window's in-memory mailbox authority hub and worker.
+    pub(crate) fn set_mail_hub(&self, hub: Arc<crate::mailbox::rpc::LiveMailHub>) {
+        *self.mail_hub.borrow_mut() = Some(hub);
+    }
+
+    /// Returns this window's in-memory mailbox authority hub, if attached.
+    pub(crate) fn mail_hub(&self) -> Option<Arc<crate::mailbox::rpc::LiveMailHub>> {
+        self.mail_hub.borrow().clone()
+    }
+
+    /// Immediately marks the window's mailbox hub closed on window exit.
+    pub(crate) fn close_mail_hub(&self) {
+        if let Some(hub) = self.mail_hub.borrow().as_ref() {
+            hub.mark_window_closed();
+        }
+    }
+
+    /// Immediately invalidates any live mailbox caller tied to `id`.
+    fn invalidate_mail_session(&self, id: SessionId) {
+        if let Ok(sid) = i64::try_from(id) {
+            if let Some(hub) = self.mail_hub.borrow().as_ref() {
+                hub.invalidate_session(sid);
+            }
+        }
     }
 
     /// Set when the `rustermd` that was given is not connected. A window with
@@ -1922,6 +1951,7 @@ impl Sessions {
     /// Immediately terminates `id` whether it is active in `tabs` or parked in
     /// the soft-close pool.
     pub fn hard_close(&self, id: SessionId) {
+        self.invalidate_mail_session(id);
         self.tty_jobs.borrow_mut().remove(&id);
         self.tab_ids.borrow_mut().remove(&id);
         let active = self.tabs.borrow_mut().remove(&id);
@@ -1939,6 +1969,7 @@ impl Sessions {
     /// `false` if `undo_grace` is zero, the tab already exited, or it was not
     /// running (in which case it is cleaned up immediately).
     pub fn park(&self, id: SessionId) -> bool {
+        self.invalidate_mail_session(id);
         if self.undo_grace.get().is_zero() {
             self.hard_close(id);
             return false;
