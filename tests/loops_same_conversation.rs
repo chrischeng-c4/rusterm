@@ -785,6 +785,19 @@ fn same_tab_serializes_two_due_loops_isolates_other_tab_and_avoids_busy_loop() {
         .iter()
         .all(|(_, d)| matches!(d, GateDecision::Wait { .. })));
 
+    // tab-2's loop (c) is due and unobserved, so global wake must still fire at 60_000.
+    assert_eq!(engine.next_wake_ms(60_000), Some(60_000));
+
+    // Observe tab-2 as incomplete: only c is returned and waits.
+    let mut tab2_not_finished = ready_obs("tab-2", "conv-2", job(9, 1));
+    tab2_not_finished.previous_turn_completed = false;
+    let tab2_wait = engine
+        .on_tick(60_000, &tab2_not_finished)
+        .expect("tick tab-2");
+    assert_eq!(tab2_wait.len(), 1);
+    assert_eq!(tab2_wait[0].0, c.id);
+    assert!(matches!(tab2_wait[0].1, GateDecision::Wait { .. }));
+
     // Overdue but blocked must not schedule a tight spin wake at `now`.
     assert!(engine.next_wake_ms(60_000).is_none_or(|wake| wake > 60_000));
 
@@ -822,6 +835,20 @@ fn same_tab_serializes_two_due_loops_isolates_other_tab_and_avoids_busy_loop() {
     assert_eq!(out_a.attempt.outcome, AttemptOutcome::Delivered);
     assert_eq!(engine.get(&a.id).expect("a").next_due_ms, 120_100);
 
+    // Persisted final snapshot records attempt_id, next_due, and cleared pending state.
+    let saved_after_a = store.last_saved().expect("saved snapshot after finish");
+    let saved_a = saved_after_a
+        .iter()
+        .find(|r| r.id == a.id)
+        .expect("saved loop a");
+    assert_eq!(saved_a.next_due_ms, 120_100);
+    assert_eq!(saved_a.missed_count, 0);
+    assert_eq!(saved_a.orig_due_ms, None);
+    assert_eq!(saved_a.waiting_reason, None);
+    let saved_attempt = saved_a.attempts.last().expect("saved attempt for a");
+    assert_eq!(saved_attempt.attempt_id, out_a.attempt.attempt_id);
+    assert_eq!(saved_attempt.outcome, AttemptOutcome::Delivered);
+
     // Stale Done without new turn completion MUST NOT release second loop (b).
     let mut stale_done = ready_obs("tab-1", "conv-1", job(5, 1));
     stale_done.previous_turn_completed = false;
@@ -838,7 +865,18 @@ fn same_tab_serializes_two_due_loops_isolates_other_tab_and_avoids_busy_loop() {
         })
     );
 
-    // Different tab (tab-2) is completely unaffected by tab-1's barrier.
+    // Different tab (tab-2) is completely unaffected by tab-1's barrier and
+    // can be scheduled independently without altering tab-1 state.
+    let tab2_ready = engine
+        .on_tick(60_000, &ready_obs("tab-2", "conv-2", job(9, 1)))
+        .expect("tick tab-2 ready");
+    assert_eq!(tab2_ready.len(), 1);
+    assert_eq!(tab2_ready[0].0, c.id);
+    assert!(matches!(
+        tab2_ready[0].1,
+        GateDecision::Allow { live_job } if live_job == job(9, 1)
+    ));
+    assert_eq!(engine.get(&a.id).expect("a unchanged").next_due_ms, 120_100);
     assert_eq!(
         engine.evaluate_gate(&c.id, &ready_obs("tab-2", "conv-2", job(9, 1))),
         Ok(GateDecision::Allow {

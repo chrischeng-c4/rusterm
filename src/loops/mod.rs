@@ -1,11 +1,12 @@
 //! Same-conversation tab loops (#398): pure model, controllable clock,
 //! unified safety gate, attempt ledger, and `0600` atomic store.
-//!
-//! Batch 1 TDD RED scaffold: defines the minimal public contract and returns
-//! [`LoopError::Unimplemented`] until implementation begins after RED review.
+
+mod store;
+
+pub use store::FileLoopStore;
 
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::collections::BTreeMap;
 
 /// Minimum allowed loop interval (1 minute).
 pub const MIN_INTERVAL_MS: u64 = 60_000;
@@ -259,20 +260,82 @@ pub struct LoadResult {
     pub warning: Option<String>,
 }
 
+/// Persistence boundary for atomic `0600` storage and fault injection in tests.
+pub trait LoopStore {
+    fn save(&self, records: &[LoopRecord]) -> Result<(), LoopError>;
+    fn load(&self) -> Result<LoadResult, LoopError>;
+}
+
 /// Parse an interval string (`1m`, `10m`, `2h`, `1d`) into milliseconds.
-pub fn parse_interval_ms(_raw: &str) -> Result<u64, LoopError> {
-    Err(LoopError::Unimplemented("parse_interval_ms"))
+pub fn parse_interval_ms(raw: &str) -> Result<u64, LoopError> {
+    if raw.len() < 2 {
+        return Err(LoopError::InvalidInterval);
+    }
+    let (num_str, unit) = raw.split_at(raw.len() - 1);
+    if !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(LoopError::InvalidInterval);
+    }
+    let value: u64 = num_str.parse().map_err(|_| LoopError::InvalidInterval)?;
+    let multiplier = match unit {
+        "m" => 60_000u64,
+        "h" => 3_600_000u64,
+        "d" => 86_400_000u64,
+        _ => return Err(LoopError::InvalidInterval),
+    };
+    let ms = value
+        .checked_mul(multiplier)
+        .ok_or(LoopError::InvalidInterval)?;
+    validate_interval_ms(ms)?;
+    Ok(ms)
 }
 
 /// Format a loop attempt or diagnostic line without leaking the prompt body.
-pub fn format_safe_log_line(_record: &LoopRecord, _attempt: &DeliveryAttempt) -> String {
-    String::new()
+pub fn format_safe_log_line(record: &LoopRecord, attempt: &DeliveryAttempt) -> String {
+    let source = match attempt.source {
+        AttemptSource::Scheduled => "scheduled",
+        AttemptSource::Catchup => "catchup",
+        AttemptSource::Manual => "manual",
+        AttemptSource::Restart => "restart",
+    };
+    let outcome = match attempt.outcome {
+        AttemptOutcome::InFlight => "in_flight",
+        AttemptOutcome::Delivered => "delivered",
+        AttemptOutcome::Blocked => "blocked",
+        AttemptOutcome::Stopped => "stopped",
+        AttemptOutcome::UnknownAfterCrash => "unknown_after_crash",
+    };
+    format!(
+        "loop_id={} attempt_id={} at_ms={} source={} outcome={} reason={}",
+        record.id, attempt.attempt_id, attempt.at_ms, source, outcome, attempt.reason
+    )
+}
+
+#[derive(Clone, Debug)]
+struct ActiveTicket {
+    loop_id: String,
+    binding: LoopBinding,
+    expected_job: JobIdentity,
+    source: AttemptSource,
 }
 
 /// Pure in-memory scheduler & state machine driven by an injected fake clock.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct LoopEngine {
-    _private: (),
+    records: Vec<LoopRecord>,
+    next_loop_seq: u64,
+    next_attempt_id: u64,
+    active_tickets: BTreeMap<u64, ActiveTicket>,
+}
+
+impl Default for LoopEngine {
+    fn default() -> Self {
+        Self {
+            records: Vec::new(),
+            next_loop_seq: 1,
+            next_attempt_id: 1,
+            active_tickets: BTreeMap::new(),
+        }
+    }
 }
 
 impl LoopEngine {
@@ -282,96 +345,354 @@ impl LoopEngine {
 
     pub fn add(
         &mut self,
-        _caller: &CallerContext,
-        _spec: NewLoopSpec,
-        _now_ms: u64,
+        caller: &CallerContext,
+        spec: NewLoopSpec,
+        now_ms: u64,
     ) -> Result<LoopRecord, LoopError> {
-        Err(LoopError::Unimplemented("LoopEngine::add"))
+        verify_caller(caller, &spec.binding)?;
+        validate_interval_ms(spec.interval_ms)?;
+        validate_text(&spec.label)?;
+        validate_prompt(&spec.prompt)?;
+
+        let tab_count = self
+            .records
+            .iter()
+            .filter(|r| r.binding.tab_id == spec.binding.tab_id)
+            .count();
+        if tab_count >= MAX_LOOPS_PER_TAB {
+            return Err(LoopError::TooManyLoopsOnTab);
+        }
+
+        let id = self.alloc_loop_id();
+        let record = LoopRecord {
+            id,
+            binding: spec.binding,
+            label: spec.label,
+            prompt: spec.prompt,
+            interval_ms: spec.interval_ms,
+            next_due_ms: now_ms.saturating_add(spec.interval_ms),
+            orig_due_ms: None,
+            missed_count: 0,
+            waiting_reason: None,
+            paused_individual: false,
+            paused_by_global: false,
+            pending_review: false,
+            attempts: Vec::new(),
+        };
+        self.records.push(record.clone());
+        Ok(record)
     }
 
-    pub fn get(&self, _loop_id: &str) -> Option<&LoopRecord> {
-        None
+    pub fn get(&self, loop_id: &str) -> Option<&LoopRecord> {
+        self.records.iter().find(|r| r.id == loop_id)
     }
 
     pub fn list(&self) -> &[LoopRecord] {
-        &[]
+        &self.records
     }
 
     pub fn evaluate_gate(
         &self,
-        _loop_id: &str,
-        _obs: &TabObservation,
+        loop_id: &str,
+        obs: &TabObservation,
     ) -> Result<GateDecision, LoopError> {
-        Err(LoopError::Unimplemented("LoopEngine::evaluate_gate"))
+        let rec = self
+            .get(loop_id)
+            .ok_or_else(|| LoopError::NotFound(loop_id.into()))?;
+        Ok(self.evaluate_gate_for_record(rec, obs))
     }
 
     pub fn on_tick(
         &mut self,
-        _now_ms: u64,
-        _obs: &TabObservation,
+        now_ms: u64,
+        obs: &TabObservation,
     ) -> Result<Vec<(String, GateDecision)>, LoopError> {
-        Err(LoopError::Unimplemented("LoopEngine::on_tick"))
+        let mut decisions = Vec::new();
+        let mut allowed_on_tab = false;
+        let mut stopped_events: Vec<(usize, String)> = Vec::new();
+
+        for idx in 0..self.records.len() {
+            if self.records[idx].binding.tab_id != obs.tab_id {
+                continue;
+            }
+            if is_paused(&self.records[idx]) || self.records[idx].pending_review {
+                continue;
+            }
+            if now_ms < self.records[idx].next_due_ms {
+                continue;
+            }
+
+            let decision = if allowed_on_tab {
+                GateDecision::Wait {
+                    reason: "同分頁已有排程待送，序列等待中".into(),
+                }
+            } else {
+                self.evaluate_gate_for_record(&self.records[idx], obs)
+            };
+
+            let rec_id = self.records[idx].id.clone();
+            match &decision {
+                GateDecision::Allow { .. } => {
+                    allowed_on_tab = true;
+                }
+                GateDecision::Wait { reason } => {
+                    let rec = &mut self.records[idx];
+                    if rec.orig_due_ms.is_none() {
+                        rec.orig_due_ms = Some(rec.next_due_ms);
+                    }
+                    let elapsed = now_ms.saturating_sub(rec.next_due_ms);
+                    let newly_missed = elapsed / rec.interval_ms + 1;
+                    rec.missed_count = rec.missed_count.max(newly_missed);
+                    rec.waiting_reason = Some(reason.clone());
+                }
+                GateDecision::Stop { reason } => {
+                    stopped_events.push((idx, reason.clone()));
+                }
+            }
+            decisions.push((rec_id, decision));
+        }
+
+        for (idx, reason) in stopped_events {
+            self.stop_record_at(idx, AttemptSource::Scheduled, now_ms, &reason);
+        }
+
+        Ok(decisions)
     }
 
-    pub fn next_wake_ms(&self, _now_ms: u64) -> Option<u64> {
-        None
+    pub fn next_wake_ms(&self, now_ms: u64) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+        for rec in &self.records {
+            if is_paused(rec) || rec.pending_review {
+                continue;
+            }
+            if rec.next_due_ms <= now_ms && rec.waiting_reason.is_some() {
+                // Overdue and blocked: sleep until a state-change event instead of spinning.
+                continue;
+            }
+            let candidate = rec.next_due_ms;
+            earliest = Some(match earliest {
+                Some(prev) => prev.min(candidate),
+                None => candidate,
+            });
+        }
+        earliest
     }
 
-    pub fn pause(&mut self, _loop_id: &str) -> Result<(), LoopError> {
-        Err(LoopError::Unimplemented("LoopEngine::pause"))
+    pub fn pause(&mut self, loop_id: &str) -> Result<(), LoopError> {
+        let rec = self
+            .find_mut(loop_id)
+            .ok_or_else(|| LoopError::NotFound(loop_id.into()))?;
+        rec.paused_individual = true;
+        clear_pending(rec);
+        Ok(())
     }
 
-    pub fn resume(&mut self, _loop_id: &str, _now_ms: u64) -> Result<(), LoopError> {
-        Err(LoopError::Unimplemented("LoopEngine::resume"))
+    pub fn resume(&mut self, loop_id: &str, now_ms: u64) -> Result<(), LoopError> {
+        let rec = self
+            .find_mut(loop_id)
+            .ok_or_else(|| LoopError::NotFound(loop_id.into()))?;
+        rec.paused_individual = false;
+        clear_pending(rec);
+        rec.waiting_reason = None;
+        rec.next_due_ms = now_ms.saturating_add(rec.interval_ms);
+        Ok(())
     }
 
     pub fn pause_all(&mut self) -> Result<(), LoopError> {
-        Err(LoopError::Unimplemented("LoopEngine::pause_all"))
+        for rec in &mut self.records {
+            rec.paused_by_global = true;
+            clear_pending(rec);
+        }
+        Ok(())
     }
 
-    pub fn resume_all(&mut self, _now_ms: u64) -> Result<(), LoopError> {
-        Err(LoopError::Unimplemented("LoopEngine::resume_all"))
+    pub fn resume_all(&mut self, now_ms: u64) -> Result<(), LoopError> {
+        for rec in &mut self.records {
+            rec.paused_by_global = false;
+            clear_pending(rec);
+            if !rec.paused_individual {
+                rec.waiting_reason = None;
+                rec.next_due_ms = now_ms.saturating_add(rec.interval_ms);
+            }
+        }
+        Ok(())
     }
 
     pub fn edit(
         &mut self,
-        _caller: &CallerContext,
-        _loop_id: &str,
-        _edit: LoopEdit,
-        _now_ms: u64,
+        caller: &CallerContext,
+        loop_id: &str,
+        edit: LoopEdit,
+        now_ms: u64,
     ) -> Result<LoopRecord, LoopError> {
-        Err(LoopError::Unimplemented("LoopEngine::edit"))
+        let idx = self
+            .records
+            .iter()
+            .position(|r| r.id == loop_id)
+            .ok_or_else(|| LoopError::NotFound(loop_id.into()))?;
+
+        verify_caller(caller, &self.records[idx].binding)?;
+        if let Some(ref label) = edit.label {
+            validate_text(label)?;
+        }
+        if let Some(ref prompt) = edit.prompt {
+            validate_prompt(prompt)?;
+        }
+        if let Some(interval_ms) = edit.interval_ms {
+            validate_interval_ms(interval_ms)?;
+        }
+
+        let rec = &mut self.records[idx];
+        if let Some(label) = edit.label {
+            rec.label = label;
+        }
+        if let Some(prompt) = edit.prompt {
+            rec.prompt = prompt;
+        }
+        if let Some(interval_ms) = edit.interval_ms {
+            rec.interval_ms = interval_ms;
+            if !is_paused(rec) {
+                rec.next_due_ms = now_ms.saturating_add(interval_ms);
+            }
+        }
+        // Editing never clears `pending_review`, never alters `binding`, and never sends.
+        Ok(rec.clone())
     }
 
-    pub fn remove(&mut self, _loop_id: &str) -> Result<LoopRecord, LoopError> {
-        Err(LoopError::Unimplemented("LoopEngine::remove"))
+    pub fn remove(&mut self, loop_id: &str) -> Result<LoopRecord, LoopError> {
+        let idx = self
+            .records
+            .iter()
+            .position(|r| r.id == loop_id)
+            .ok_or_else(|| LoopError::NotFound(loop_id.into()))?;
+        let mut removed = self.records.remove(idx);
+        clear_pending(&mut removed);
+        self.active_tickets.retain(|_, t| t.loop_id != loop_id);
+        Ok(removed)
     }
 
-    pub fn restore(&mut self, _record: LoopRecord, _now_ms: u64) -> Result<(), LoopError> {
-        Err(LoopError::Unimplemented("LoopEngine::restore"))
+    pub fn restore(&mut self, mut record: LoopRecord, _now_ms: u64) -> Result<(), LoopError> {
+        let tab_count = self
+            .records
+            .iter()
+            .filter(|r| r.binding.tab_id == record.binding.tab_id)
+            .count();
+        if tab_count >= MAX_LOOPS_PER_TAB {
+            return Err(LoopError::TooManyLoopsOnTab);
+        }
+        record.paused_individual = true;
+        clear_pending(&mut record);
+        record.waiting_reason = None;
+        self.bump_counters_for(&record);
+        self.records.push(record);
+        Ok(())
     }
 
     pub fn run_now(
         &mut self,
-        _caller: &CallerContext,
-        _loop_id: &str,
-        _obs: &TabObservation,
-        _now_ms: u64,
+        caller: &CallerContext,
+        loop_id: &str,
+        obs: &TabObservation,
+        now_ms: u64,
     ) -> Result<GateDecision, LoopError> {
-        Err(LoopError::Unimplemented("LoopEngine::run_now"))
+        let idx = self
+            .records
+            .iter()
+            .position(|r| r.id == loop_id)
+            .ok_or_else(|| LoopError::NotFound(loop_id.into()))?;
+
+        verify_caller(caller, &self.records[idx].binding)?;
+        if is_paused(&self.records[idx]) {
+            return Err(LoopError::Paused);
+        }
+        if self.records[idx].pending_review {
+            return Err(LoopError::PendingReview);
+        }
+
+        let decision = self.evaluate_gate_for_record(&self.records[idx], obs);
+        if let GateDecision::Stop { ref reason } = decision {
+            self.stop_record_at(idx, AttemptSource::Manual, now_ms, reason);
+        }
+        Ok(decision)
     }
 
     /// Run full safety gate, persist a unique `InFlight` attempt via `store`,
     /// and only then mint a single-use [`DeliveryTicket`].
     pub fn begin_delivery(
         &mut self,
-        _loop_id: &str,
-        _source: AttemptSource,
-        _obs: &TabObservation,
-        _now_ms: u64,
-        _store: &dyn LoopStore,
+        loop_id: &str,
+        source: AttemptSource,
+        obs: &TabObservation,
+        now_ms: u64,
+        store: &dyn LoopStore,
     ) -> Result<DeliveryTicket, LoopError> {
-        Err(LoopError::Unimplemented("LoopEngine::begin_delivery"))
+        let idx = self
+            .records
+            .iter()
+            .position(|r| r.id == loop_id)
+            .ok_or_else(|| LoopError::NotFound(loop_id.into()))?;
+
+        if is_paused(&self.records[idx]) {
+            return Err(LoopError::Paused);
+        }
+        if self.records[idx].pending_review {
+            return Err(LoopError::PendingReview);
+        }
+
+        let target_tab = self.records[idx].binding.tab_id.clone();
+        if self
+            .active_tickets
+            .values()
+            .any(|t| t.binding.tab_id == target_tab)
+        {
+            return Err(LoopError::DuplicateAttempt);
+        }
+
+        let live_job = match self.evaluate_gate_for_record(&self.records[idx], obs) {
+            GateDecision::Allow { live_job } => live_job,
+            GateDecision::Stop { reason } => {
+                self.stop_record_at(idx, source, now_ms, &reason);
+                return Err(LoopError::BindingChanged);
+            }
+            GateDecision::Wait { reason } => {
+                self.records[idx].waiting_reason = Some(reason.clone());
+                return Err(LoopError::StoreFailed(format!("gate blocked: {reason}")));
+            }
+        };
+
+        let attempt_id = self.next_attempt_id;
+        let attempt = DeliveryAttempt {
+            attempt_id,
+            at_ms: now_ms,
+            source,
+            outcome: AttemptOutcome::InFlight,
+            reason: "投遞進行中".into(),
+        };
+
+        let mut staged = self.records.clone();
+        staged[idx].attempts.push(attempt);
+        store.save(&staged)?;
+
+        self.next_attempt_id = self.next_attempt_id.saturating_add(1);
+        self.records = staged;
+
+        let binding = self.records[idx].binding.clone();
+        let ticket = DeliveryTicket {
+            loop_id: loop_id.into(),
+            attempt_id,
+            expected_job: live_job,
+            source,
+        };
+        self.active_tickets.insert(
+            attempt_id,
+            ActiveTicket {
+                loop_id: loop_id.into(),
+                binding,
+                expected_job: live_job,
+                source,
+            },
+        );
+        Ok(ticket)
     }
 
     /// Complete a delivery using the exact single-use [`DeliveryTicket`] minted
@@ -379,66 +700,471 @@ impl LoopEngine {
     /// job fields.
     pub fn finish_delivery(
         &mut self,
-        _ticket: DeliveryTicket,
-        _pre_enter: &PreEnterObservation,
-        _paste_ok: bool,
-        _buffered_human_keys: Vec<u8>,
-        _now_ms: u64,
-        _store: &dyn LoopStore,
+        ticket: DeliveryTicket,
+        pre_enter: &PreEnterObservation,
+        paste_ok: bool,
+        buffered_human_keys: Vec<u8>,
+        now_ms: u64,
+        store: &dyn LoopStore,
     ) -> Result<DeliveryOutcome, LoopError> {
-        Err(LoopError::Unimplemented("LoopEngine::finish_delivery"))
+        let active = self
+            .active_tickets
+            .remove(&ticket.attempt_id)
+            .ok_or(LoopError::InvalidTicket)?;
+        if active.loop_id != ticket.loop_id
+            || active.expected_job != ticket.expected_job
+            || active.source != ticket.source
+        {
+            return Err(LoopError::InvalidTicket);
+        }
+
+        let idx = self
+            .records
+            .iter()
+            .position(|r| r.id == ticket.loop_id)
+            .ok_or_else(|| LoopError::NotFound(ticket.loop_id.clone()))?;
+
+        let fail_reason = check_pre_enter(&active, pre_enter, paste_ok);
+        if let Some(reason) = fail_reason {
+            let attempt = self.mark_attempt_unknown(idx, ticket.attempt_id, now_ms, reason);
+            let _ = store.save(&self.records);
+            return Ok(DeliveryOutcome {
+                attempt,
+                sent_enter: false,
+                cleared_input: false,
+                returned_human_keys: buffered_human_keys,
+            });
+        }
+
+        let mut staged = self.records.clone();
+        let delivered_attempt = {
+            let rec = &mut staged[idx];
+            clear_pending(rec);
+            rec.waiting_reason = None;
+            rec.next_due_ms = now_ms.saturating_add(rec.interval_ms);
+            let att = rec
+                .attempts
+                .iter_mut()
+                .find(|a| a.attempt_id == ticket.attempt_id)
+                .ok_or(LoopError::InvalidTicket)?;
+            att.at_ms = now_ms;
+            att.outcome = AttemptOutcome::Delivered;
+            att.reason = "已送出".into();
+            att.clone()
+        };
+
+        if store.save(&staged).is_err() {
+            let attempt = self.mark_attempt_unknown(
+                idx,
+                ticket.attempt_id,
+                now_ms,
+                "保存投遞結果失敗，待人工確認",
+            );
+            return Ok(DeliveryOutcome {
+                attempt,
+                sent_enter: false,
+                cleared_input: false,
+                returned_human_keys: buffered_human_keys,
+            });
+        }
+
+        self.records = staged;
+        Ok(DeliveryOutcome {
+            attempt: delivered_attempt,
+            sent_enter: true,
+            cleared_input: false,
+            returned_human_keys: buffered_human_keys,
+        })
     }
 
     pub fn resolve_unknown(
         &mut self,
-        _loop_id: &str,
-        _resolution: UnknownResolution,
-        _now_ms: u64,
+        loop_id: &str,
+        resolution: UnknownResolution,
+        now_ms: u64,
     ) -> Result<(), LoopError> {
-        Err(LoopError::Unimplemented("LoopEngine::resolve_unknown"))
+        let idx = self
+            .records
+            .iter()
+            .position(|r| r.id == loop_id)
+            .ok_or_else(|| LoopError::NotFound(loop_id.into()))?;
+
+        let attempt_id = self.alloc_attempt_id();
+        let (outcome, reason) = match resolution {
+            UnknownResolution::MarkSent => (AttemptOutcome::Delivered, "人工標記為已送出"),
+            UnknownResolution::MarkNotSent => (AttemptOutcome::Blocked, "人工確認未送出，恢復排程"),
+        };
+
+        let rec = &mut self.records[idx];
+        rec.pending_review = false;
+        clear_pending(rec);
+        rec.waiting_reason = None;
+        rec.next_due_ms = now_ms.saturating_add(rec.interval_ms);
+        rec.attempts.push(DeliveryAttempt {
+            attempt_id,
+            at_ms: now_ms,
+            source: AttemptSource::Manual,
+            outcome,
+            reason: reason.into(),
+        });
+        Ok(())
     }
 
-    pub fn on_tab_closed(&mut self, _tab_id: &str) -> Vec<LoopRecord> {
-        Vec::new()
+    pub fn on_tab_closed(&mut self, tab_id: &str) -> Vec<LoopRecord> {
+        let mut closed = Vec::new();
+        let mut kept = Vec::new();
+        for rec in self.records.drain(..) {
+            if rec.binding.tab_id == tab_id {
+                closed.push(rec);
+            } else {
+                kept.push(rec);
+            }
+        }
+        self.records = kept;
+        self.active_tickets
+            .retain(|_, t| t.binding.tab_id != tab_id);
+        closed
     }
 
-    pub fn on_tab_reopened(&mut self, _saved: Vec<LoopRecord>) -> Result<(), LoopError> {
-        Err(LoopError::Unimplemented("LoopEngine::on_tab_reopened"))
+    pub fn on_tab_reopened(&mut self, saved: Vec<LoopRecord>) -> Result<(), LoopError> {
+        for mut rec in saved {
+            rec.paused_individual = true;
+            clear_pending(&mut rec);
+            rec.waiting_reason = None;
+            self.bump_counters_for(&rec);
+            self.records.push(rec);
+        }
+        Ok(())
     }
 
-    pub fn recover_after_restart(&mut self, _records: Vec<LoopRecord>) -> Result<(), LoopError> {
-        Err(LoopError::Unimplemented(
-            "LoopEngine::recover_after_restart",
-        ))
+    pub fn recover_after_restart(&mut self, mut records: Vec<LoopRecord>) -> Result<(), LoopError> {
+        self.active_tickets.clear();
+        for rec in &mut records {
+            let mut had_in_flight = false;
+            for att in &mut rec.attempts {
+                if att.outcome == AttemptOutcome::InFlight {
+                    att.outcome = AttemptOutcome::UnknownAfterCrash;
+                    att.reason = "重啟後結果不明，待人工確認".into();
+                    had_in_flight = true;
+                }
+            }
+            if had_in_flight {
+                rec.pending_review = true;
+                rec.waiting_reason = Some("待查（不重送）".into());
+            }
+            self.bump_counters_for(rec);
+        }
+        self.records = records;
+        Ok(())
     }
-}
 
-/// Persistence boundary for atomic `0600` storage and fault injection in tests.
-pub trait LoopStore {
-    fn save(&self, records: &[LoopRecord]) -> Result<(), LoopError>;
-    fn load(&self) -> Result<LoadResult, LoopError>;
-}
+    fn evaluate_gate_for_record(&self, rec: &LoopRecord, obs: &TabObservation) -> GateDecision {
+        // 1. Permanent 4-part binding mismatch -> STOP.
+        if obs.channel != rec.binding.channel
+            || obs.profile != rec.binding.profile
+            || obs.tab_id != rec.binding.tab_id
+        {
+            return GateDecision::Stop {
+                reason: "分頁歸屬已變更".into(),
+            };
+        }
+        if let Some(ref conv) = obs.conversation_id {
+            if conv != &rec.binding.conversation_id {
+                return GateDecision::Stop {
+                    reason: "分頁對話已變更".into(),
+                };
+            }
+        }
 
-/// Atomic user-only (`0600`) JSON file store stub.
-#[derive(Clone, Debug)]
-pub struct FileLoopStore {
-    pub path: std::path::PathBuf,
-}
+        // 2. Active delivery already in flight on this tab -> WAIT.
+        if self
+            .active_tickets
+            .values()
+            .any(|t| t.binding.tab_id == rec.binding.tab_id)
+        {
+            return GateDecision::Wait {
+                reason: "同分頁已有投遞進行中".into(),
+            };
+        }
 
-impl FileLoopStore {
-    pub fn new(path: impl AsRef<Path>) -> Self {
-        Self {
-            path: path.as_ref().to_path_buf(),
+        // 3. Daemon capability & tab readiness.
+        if !obs.daemon_supports_gate {
+            return GateDecision::Wait {
+                reason: "需要完整重新啟動以啟用安全檢查".into(),
+            };
+        }
+        if !obs.tab_started {
+            return GateDecision::Wait {
+                reason: "分頁尚未啟動".into(),
+            };
+        }
+        if obs.conversation_id.is_none() {
+            return GateDecision::Wait {
+                reason: "無法確認對話識別".into(),
+            };
+        }
+        let Some(live_job) = obs.live_job else {
+            return GateDecision::Wait {
+                reason: "無法確認前景程序".into(),
+            };
+        };
+        if !obs.trusted_foreground_agent {
+            return GateDecision::Wait {
+                reason: "無法確認前景代理身分".into(),
+            };
+        }
+
+        // 4. Post-send completion barrier.
+        if !obs.previous_turn_completed {
+            return GateDecision::Wait {
+                reason: "等待前一輪完成".into(),
+            };
+        }
+
+        // 5. Question state on source tab (including routed / folded / unverifiable).
+        match obs.question {
+            QuestionState::None => {}
+            QuestionState::OpenHere => {
+                return GateDecision::Wait {
+                    reason: "等待你回覆問題".into(),
+                };
+            }
+            QuestionState::RoutedToConsole => {
+                return GateDecision::Wait {
+                    reason: "等待主控或你回覆問題".into(),
+                };
+            }
+            QuestionState::Folded => {
+                return GateDecision::Wait {
+                    reason: "分頁有折疊中的待答問題".into(),
+                };
+            }
+            QuestionState::Unverifiable => {
+                return GateDecision::Wait {
+                    reason: "無法確認是否有待答問題".into(),
+                };
+            }
+        }
+
+        // 6. OSC 7501 aggregate working/blocked check and trusted raw Done/Idle check.
+        if obs.any_working_or_blocked {
+            return GateDecision::Wait {
+                reason: "代理正在工作中或等待回覆".into(),
+            };
+        }
+        match obs.status {
+            Some(AgentStatus::Done) => {}
+            Some(AgentStatus::Idle) if !obs.status_from_ack => {}
+            Some(AgentStatus::Idle) => {
+                return GateDecision::Wait {
+                    reason: "等待前景代理新的完成回報".into(),
+                };
+            }
+            Some(AgentStatus::Working) => {
+                return GateDecision::Wait {
+                    reason: "代理正在工作中".into(),
+                };
+            }
+            Some(AgentStatus::Blocked) => {
+                return GateDecision::Wait {
+                    reason: "代理正在等待回覆".into(),
+                };
+            }
+            Some(AgentStatus::Error) => {
+                return GateDecision::Wait {
+                    reason: "代理回報錯誤，等待恢復".into(),
+                };
+            }
+            None => {
+                return GateDecision::Wait {
+                    reason: "等待前景代理新的狀態回報".into(),
+                };
+            }
+        }
+
+        // 7. Bracketed paste and input box state (whitespace-only counts as Draft).
+        if !obs.bracketed_paste {
+            return GateDecision::Wait {
+                reason: "終端未啟用安全貼上模式".into(),
+            };
+        }
+        match obs.box_state {
+            BoxState::Empty => {}
+            BoxState::Draft(_) => {
+                return GateDecision::Wait {
+                    reason: "等你清空輸入".into(),
+                };
+            }
+            BoxState::HalfLine => {
+                return GateDecision::Wait {
+                    reason: "偵測到未送出的半行輸入".into(),
+                };
+            }
+            BoxState::Menu => {
+                return GateDecision::Wait {
+                    reason: "輸入框選單開啟中".into(),
+                };
+            }
+            BoxState::ShellMode => {
+                return GateDecision::Wait {
+                    reason: "終端處於指令模式".into(),
+                };
+            }
+            BoxState::Unknown => {
+                return GateDecision::Wait {
+                    reason: "無法確認輸入框狀態".into(),
+                };
+            }
+        }
+
+        // NOTE: Ember's 10-minute recent-user-key quiet window is intentionally
+        // NOT applied to general loops (`obs.last_human_key_age_ms` ignored).
+        GateDecision::Allow { live_job }
+    }
+
+    fn stop_record_at(&mut self, idx: usize, source: AttemptSource, now_ms: u64, reason: &str) {
+        let attempt_id = self.alloc_attempt_id();
+        let rec = &mut self.records[idx];
+        rec.paused_individual = true;
+        clear_pending(rec);
+        rec.waiting_reason = Some(reason.into());
+        rec.attempts.push(DeliveryAttempt {
+            attempt_id,
+            at_ms: now_ms,
+            source,
+            outcome: AttemptOutcome::Stopped,
+            reason: reason.into(),
+        });
+    }
+
+    fn mark_attempt_unknown(
+        &mut self,
+        idx: usize,
+        attempt_id: u64,
+        now_ms: u64,
+        reason: &str,
+    ) -> DeliveryAttempt {
+        let rec = &mut self.records[idx];
+        rec.pending_review = true;
+        rec.waiting_reason = Some("待查（不重送）".into());
+        if let Some(att) = rec.attempts.iter_mut().find(|a| a.attempt_id == attempt_id) {
+            att.at_ms = now_ms;
+            att.outcome = AttemptOutcome::UnknownAfterCrash;
+            att.reason = reason.into();
+            att.clone()
+        } else {
+            let att = DeliveryAttempt {
+                attempt_id,
+                at_ms: now_ms,
+                source: AttemptSource::Scheduled,
+                outcome: AttemptOutcome::UnknownAfterCrash,
+                reason: reason.into(),
+            };
+            rec.attempts.push(att.clone());
+            att
+        }
+    }
+
+    fn find_mut(&mut self, loop_id: &str) -> Option<&mut LoopRecord> {
+        self.records.iter_mut().find(|r| r.id == loop_id)
+    }
+
+    fn alloc_loop_id(&mut self) -> String {
+        let id = format!("loop-{}", self.next_loop_seq);
+        self.next_loop_seq = self.next_loop_seq.saturating_add(1);
+        id
+    }
+
+    fn alloc_attempt_id(&mut self) -> u64 {
+        let id = self.next_attempt_id;
+        self.next_attempt_id = self.next_attempt_id.saturating_add(1);
+        id
+    }
+
+    fn bump_counters_for(&mut self, record: &LoopRecord) {
+        if let Some(num) = record
+            .id
+            .strip_prefix("loop-")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            self.next_loop_seq = self.next_loop_seq.max(num.saturating_add(1));
+        }
+        for att in &record.attempts {
+            self.next_attempt_id = self.next_attempt_id.max(att.attempt_id.saturating_add(1));
         }
     }
 }
 
-impl LoopStore for FileLoopStore {
-    fn save(&self, _records: &[LoopRecord]) -> Result<(), LoopError> {
-        Err(LoopError::Unimplemented("FileLoopStore::save"))
+fn verify_caller(caller: &CallerContext, binding: &LoopBinding) -> Result<(), LoopError> {
+    if !caller.verified || caller.channel != binding.channel || caller.profile != binding.profile {
+        return Err(LoopError::UnauthorizedCaller);
     }
+    Ok(())
+}
 
-    fn load(&self) -> Result<LoadResult, LoopError> {
-        Err(LoopError::Unimplemented("FileLoopStore::load"))
+fn validate_interval_ms(interval_ms: u64) -> Result<(), LoopError> {
+    if interval_ms < MIN_INTERVAL_MS {
+        return Err(LoopError::InvalidInterval);
     }
+    Ok(())
+}
+
+fn validate_prompt(prompt: &str) -> Result<(), LoopError> {
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err(LoopError::PromptTooLarge);
+    }
+    validate_text(prompt)
+}
+
+fn validate_text(text: &str) -> Result<(), LoopError> {
+    for ch in text.chars() {
+        let code = ch as u32;
+        let is_c0 = code <= 0x1f && ch != '\n' && ch != '\t';
+        let is_del = code == 0x7f;
+        let is_c1 = (0x80..=0x9f).contains(&code);
+        let is_bidi = matches!(
+            code,
+            0x061c | 0x200e | 0x200f | 0x202a..=0x202e | 0x2066..=0x2069
+        );
+        if is_c0 || is_del || is_c1 || is_bidi {
+            return Err(LoopError::UnsafeControlChar);
+        }
+    }
+    Ok(())
+}
+
+fn is_paused(rec: &LoopRecord) -> bool {
+    rec.paused_individual || rec.paused_by_global
+}
+
+fn clear_pending(rec: &mut LoopRecord) {
+    rec.missed_count = 0;
+    rec.orig_due_ms = None;
+}
+
+fn check_pre_enter(
+    active: &ActiveTicket,
+    pre_enter: &PreEnterObservation,
+    paste_ok: bool,
+) -> Option<&'static str> {
+    if !paste_ok {
+        return Some("貼上階段失敗，未送出 Enter");
+    }
+    if pre_enter.channel != active.binding.channel
+        || pre_enter.profile != active.binding.profile
+        || pre_enter.tab_id != active.binding.tab_id
+        || pre_enter.conversation_id.as_deref() != Some(active.binding.conversation_id.as_str())
+    {
+        return Some("貼上後目標分頁或對話已變更，未送出 Enter");
+    }
+    if pre_enter.live_job != Some(active.expected_job) {
+        return Some("貼上後前景程序或世代已變更，未送出 Enter");
+    }
+    if !pre_enter.pasted_text_matches_verbatim {
+        return Some("貼上內容與原文不符，未送出 Enter");
+    }
+    if pre_enter.new_prompt_or_menu_or_shell {
+        return Some("貼上後出現新提示、選單或指令模式，未送出 Enter");
+    }
+    None
 }
