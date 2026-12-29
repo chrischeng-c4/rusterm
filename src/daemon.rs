@@ -599,6 +599,11 @@ pub enum DaemonEvent {
     ShuttingDown,
 }
 
+/// Private producer hook resolving the live active conversation ID for a
+/// foreground `(PGID, generation)`. Never exposed over RPC.
+pub(crate) type LoopConversationProducer =
+    Arc<dyn Fn(Option<crate::loops::JobIdentity>) -> Option<String> + Send + Sync>;
+
 /// Exclusive per-tab RAII delivery lock shared across loops and daemon deliveries.
 /// Automatically releases on drop (including error, abort, or disconnect).
 pub(crate) struct LoopDeliveryGuard {
@@ -819,6 +824,9 @@ struct ManagedSession {
     question_state: Mutex<crate::loops::QuestionState>,
     /// Trusted active conversation ID for this session (`None` fails closed).
     conversation_id: Mutex<Option<String>>,
+    /// Private producer hook for live conversation resolution (never exposed over RPC).
+    #[allow(dead_code)]
+    conversation_producer: Mutex<Option<LoopConversationProducer>>,
     /// True while this session holds an active loop paste awaiting single-use Enter.
     loop_delivery_active: Mutex<bool>,
     /// Exclusive per-tab delivery lock flag backed by RAII [`LoopDeliveryGuard`].
@@ -1136,6 +1144,16 @@ impl DaemonState {
                 .unwrap_or_else(PoisonError::into_inner) = next;
         }
         self.bump_status_notifier();
+    }
+
+    /// Installs a private live conversation producer hook (stub no-op during RED;
+    /// never exposed over RPC).
+    #[cfg(test)]
+    pub(crate) fn set_loop_conversation_producer(
+        &self,
+        _id: SessionId,
+        _producer: Option<LoopConversationProducer>,
+    ) {
     }
 
     /// Records the trusted active conversation ID for a session (`None` fails closed).
@@ -1472,6 +1490,7 @@ impl DaemonState {
             last_resize: Mutex::new(None),
             question_state: Mutex::new(crate::loops::QuestionState::Unverifiable),
             conversation_id: Mutex::new(None),
+            conversation_producer: Mutex::new(None),
             loop_delivery_active: Mutex::new(false),
             loop_delivery_held: Mutex::new(false),
             transport,
@@ -3339,6 +3358,47 @@ mod tests {
             assert!(matches!(resp, DaemonResponse::Ok));
         }
         assert_eq!(transport.user_input_seq(), seq_before + 2);
+        state.shutdown();
+    }
+
+    #[test]
+    fn managed_loop_port_conversation_switch_same_pgid_blocks_enter_and_unknown_never_falls_back() {
+        use crate::loops::LoopTabPort;
+
+        let (state, info) = spawn_bracketed_cat_in_daemon();
+        let port = state.loop_tab_port(info.id).expect("port");
+        let active = Arc::new(Mutex::new(Some("conv-a".to_owned())));
+        let active_cb = Arc::clone(&active);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(move |_job| active_cb.lock().expect("lock").clone())),
+        );
+
+        // Initial trusted conversation ID must come from the live producer.
+        assert_eq!(
+            port.observe().conversation_id.as_deref(),
+            Some("conv-a"),
+            "observe must read the live conversation producer"
+        );
+
+        port.paste_only("hello").expect("paste ok");
+
+        // Same PGID & same generation, conversation switched to conv-b before Enter.
+        *active.lock().expect("lock") = Some("conv-b".to_owned());
+        assert_eq!(
+            port.pre_enter_observe("hello").conversation_id.as_deref(),
+            Some("conv-b"),
+            "pre_enter_observe must reflect switched conversation ID (blocking Enter)"
+        );
+
+        // When producer becomes unknown (None), must NEVER fall back to cached conv-a/conv-b.
+        *active.lock().expect("lock") = None;
+        assert_eq!(
+            port.observe().conversation_id,
+            None,
+            "unknown live conversation must fail closed without fallback"
+        );
+        let _keys = port.drain_buffered_human_keys();
         state.shutdown();
     }
 }

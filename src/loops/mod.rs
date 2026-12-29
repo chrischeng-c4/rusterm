@@ -2,9 +2,11 @@
 //! unified safety gate, attempt ledger, and `0600` atomic store.
 
 mod daemon;
+mod identity;
 mod store;
 
 pub use daemon::{DaemonLoopDriver, LoopRunResult, LoopTabPort};
+pub use identity::{AgentKind, ConversationResolver, LiveConversationSource, SyntheticAgentRecord};
 pub use store::FileLoopStore;
 
 use serde::{Deserialize, Serialize};
