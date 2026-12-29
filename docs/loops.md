@@ -3,9 +3,9 @@
 > **Status: Approved by the owner on 2026-12-30 ("採用，先做同一對話排程").**
 > Approved design reference: Folio `Rusterm Design` / `design-rusterm-loop-397` **v2** (`HTML SHA256: a702852a94a3358901d04c8ccab85857a8ae44b75e469f0a1a9c5b941065e894`).
 > **Current approved implementation scope:** `#398` (same-conversation loops) and the **same-conversation UI** of `#400` (inside the Tab Inspector's shared 4-tab bar `概覽` / `程序` / `問答` / `排程`, coordinated with `#501`).
-> **Deferred (not implemented or enabled in this stage):** `#399` (check command loops), `#402` (new-conversation loops and session teardown), and all their open decisions. `#96` contributes only the shared safe delivery gate conditions — Ember is **not** activated and Ember's 10-minute recent-user-key quiet window is **not** applied to loops.
+> **Deferred (not implemented or enabled in this stage):** `#34` waiting message (`msg send --when-idle`), `#399` (check command loops), `#402` (new-conversation loops and session teardown), and all their open decisions. `#96` contributes only the shared safe delivery gate conditions — Ember is **not** activated and Ember's 10-minute recent-user-key quiet window is **not** applied to loops.
 
-Epic: [#397](https://github.com/chrischeng-c4/rusterm/issues/397). Approved sub-issues for this stage: [#398](https://github.com/chrischeng-c4/rusterm/issues/398) (same conversation) and same-conversation screens of [#400](https://github.com/chrischeng-c4/rusterm/issues/400) (window and UI). Deferred sub-issues: [#399](https://github.com/chrischeng-c4/rusterm/issues/399) (check commands) and [#402](https://github.com/chrischeng-c4/rusterm/issues/402) (new conversation). Shared delivery gate basis: [#96](https://github.com/chrischeng-c4/rusterm/issues/96) and `--when-idle` of [#34](https://github.com/chrischeng-c4/rusterm/issues/34).
+Epic: [#397](https://github.com/chrischeng-c4/rusterm/issues/397). Approved sub-issues for this stage: [#398](https://github.com/chrischeng-c4/rusterm/issues/398) (same conversation) and same-conversation screens of [#400](https://github.com/chrischeng-c4/rusterm/issues/400) (window and UI). Deferred sub-issues: `#34` (`msg send --when-idle` waiting messages), [#399](https://github.com/chrischeng-c4/rusterm/issues/399) (check commands), and [#402](https://github.com/chrischeng-c4/rusterm/issues/402) (new conversation). Shared delivery gate basis: [#96](https://github.com/chrischeng-c4/rusterm/issues/96).
 
 Inspector coexistence: [#501](https://github.com/chrischeng-c4/rusterm/issues/501) owns the Tab Inspector's shared 4-tab bar (`概覽` / `程序` / `問答` / `排程`), the narrow-window temporary overlay container, and the `問答` page content. `#400` provides the `排程` page content, loop status badges, and loop controls without interfering with `問答` drafts or focus.
 
@@ -23,6 +23,7 @@ Why Rusterm owns the loop instead of the agent:
 
 ### Out of scope for this stage
 
+- `#34` waiting message delivery (`rusterm msg send --when-idle`).
 - Starting a sleeping or `not_started` tab.
 - Check command loops (`#399`) and all their open decisions.
 - New-conversation loops and closing previous sessions (`#402`) and all their open decisions.
@@ -46,22 +47,50 @@ Same-conversation loops reuse the safe delivery gate conditions inside `rustermd
 
 ### One unified safety gate for every trigger
 
-**Scheduled ticks, coalesced catch-ups, manual Run Now (`rusterm loop run <id>`), and restart recovery all execute through the exact same safety gate.** None of these paths bypasses tab/conversation binding, pending-question (`ask.user` / `Blocked`), input (including whitespace-only draft, half-line, menu, shell mode), or state checks.
+**Scheduled ticks, coalesced catch-ups, manual Run Now (`rusterm loop run <id>`), and restart recovery all execute through the exact same safety gate.** None of these paths bypasses binding checks, pause state, `unknown_after_crash` holds, pending-question checks (`ask.user` / `Blocked`), input checks (including whitespace-only draft, half-line, menu, shell mode), or trusted agent state checks. Whenever anything is uncertain, the gate **waits or explicitly refuses**.
+
+### Trusted foreground agent & 5-part binding
+
+A delivery is allowed **only** when a **trusted foreground agent** in the tab reports **raw `Done`** or **trusted `Idle`** (explicit fresh/idle report from the running agent, **not** derived from dismissing/acknowledging a prompt). The report must match all five binding fields:
+
+- **Channel** (Rusterm instance / socket owner)
+- **Profile** (`profile_id`)
+- **Stable tab** (`tab_id`)
+- **Conversation** (`conversation_id`)
+- **Current live job** (foreground process group / job identity that emitted the report)
+
+**Never allow:** `Error`, missing/unreported status, or `Idle` produced by acknowledging/dismissing a `Done`/`Error` notice (`acknowledge_status` / `Records::seen()`).
 
 ### Blocking conditions (same-conversation loops, `#398`)
 
 A delivery is blocked (nothing typed) whenever **any** of the following holds:
 
-1. Input box holds **any** text, including **whitespace-only text** (spaces, tabs, newlines — whitespace counts as a draft and is never stripped or Backspaced). User-facing wording: **「等你清空輸入」** (waiting state).
+1. Input box holds **any** text, including **whitespace-only text** (spaces, tabs, newlines — whitespace counts as a draft and is never stripped, stashed with `Ctrl+S`, or Backspaced). User-facing wording: **「等你清空輸入」** (waiting state).
 2. A **half-written line** is detected (`ends_line == false` / `half_written`). Waiting state.
 3. An autocomplete or command **menu** is open (`/` or `@` or Codex menu). Waiting state.
-4. Input box is in **shell mode** (`!` prefix). Waiting state.
-5. Input box or tab state is **unknown / unreadable**, bracketed paste is off, or `rustermd` is older or unresponsive. Waiting state.
-6. Any OSC 7501 record is `Working` or `Blocked`, or an `ask.user` panel is open (`waiting for user`). Waiting state.
-7. The tab is sleeping or `not_started` (same-conversation mode never starts a tab). Waiting state.
-8. The active **conversation changed** in the tab (conversation ID differs from the loop's bound conversation) → delivery is blocked, pending catch-up is cleared, and the loop pauses with status **「停止」** and the reason recorded.
+4. Input box is in **`!` shell mode** (never enter or type into shell mode). Waiting state.
+5. Input box or tab state is **unknown / unreadable**, bracketed paste is off, status is `Error`, unreported, or post-ack `Idle`, or `rustermd` is older or unresponsive. Waiting state.
+6. Any OSC 7501 record is `Working` or `Blocked`. Waiting state.
+7. The **source tab has any active question** (`ask.user` panel — **including when routed to the workspace console or folded/collapsed**), **or question state cannot be checked/verified**. Waiting state.
+8. The tab is sleeping or `not_started` (same-conversation mode never starts a tab). Waiting state.
+9. Any binding mismatch (**channel, profile, `tab_id`, `conversation_id`, or live job changed**) → delivery is blocked, pending catch-up is cleared, and the loop pauses with status **「停止」** and the reason recorded.
 
-*(UI wording distinction: draft/input/busy/asking/not-started are shown as waiting states — e.g. 「等你清空輸入」; only ownership/conversation mismatch is shown as **「停止」**.)*
+*(UI wording distinction: draft/input/busy/asking/not-started/unverifiable states are shown as waiting states — e.g. 「等你清空輸入」; only binding/ownership mismatch is shown as **「停止」**.)*
+
+### Two-phase paste-then-Enter verification
+
+1. **Before pasting**: verify all blocking conditions above, verify the loop is neither paused nor in `unknown_after_crash`, and **durably persist** the `in-flight` attempt record (if persistence fails, **abort immediately and write nothing**).
+2. **After bracketed paste and before Enter**: re-verify:
+   - Same 5-part target binding (`channel`, `profile`, `tab_id`, `conversation_id`, `live job`).
+   - The input box contains the original prompt text **verbatim / intact** (no interleaving, no truncation, no extra characters).
+   - No new question, prompt, menu, or `!` shell mode appeared.
+3. **If any check fails or the outcome is unknown**: **do NOT press Enter**, **do NOT clear/edit/stash input**, and **do NOT resend**. Record the attempt as **`unknown_after_crash`（「結果不明（待查）」）** for human inspection.
+
+### Serialization, post-send barrier, and no busy-looping
+
+- **Strict per-tab serialization**: multiple due loops and ordinary messages (`msg.send` / `tab.send`) targeting the same tab execute sequentially under one per-tab delivery queue/lock.
+- **Post-send status barrier**: after a loop prompt is delivered, `rustermd` waits for a **new trusted status report** from the agent before permitting another loop delivery on that tab (preventing double delivery on a stale `Done`).
+- **No busy-looping**: overdue loops that are blocked sleep on the `Condvar` until a relevant state change or the next scheduled wakeup; they never spin or poll in a tight loop.
 
 ## 3. Approved mode: same-conversation loops (`#398`)
 
@@ -89,9 +118,16 @@ A delivery is blocked (nothing typed) whenever **any** of the following holds:
 
 ### Delivery attempt ledger and crash recovery (no blind resend)
 
-- **Persistent attempt ledger**: every delivery attempt is persisted (before writing to the PTY) with `attempt_id`, timestamp, trigger source (`scheduled` / `catchup` / `manual` / `restart`), outcome (`delivered` / `blocked` / `stopped` / `unknown_after_crash`), and a plain-language reason.
-- **Unknown outcome after crash / restart**: if `rustermd` terminates or restarts while an attempt is in flight and it cannot be determined whether the prompt arrived, the attempt is marked **`unknown_after_crash`（「結果不明（待查）」）** and the loop enters a hold state (**no blind resend**).
+- **Durable write-ahead persistence**: before writing to the PTY, every `in-flight` delivery attempt is durably persisted with `attempt_id`, timestamp, trigger source (`scheduled` / `catchup` / `manual` / `restart`), and metadata (never the prompt body). **If persistence fails, nothing is sent.**
+- **Atomic state updates**: delivery outcome, `next_due`, and `pending` (`missed_count`, `orig_due_at`, `waiting_reason`) are persisted **atomically** (temp file + rename).
+- **Unknown outcome after partial send / lost link / crash / restart**: any partial send, lost connection, unverified paste-before-Enter, or restart while an attempt is `in-flight` marks the attempt **`unknown_after_crash`（「結果不明（待查）」）** and puts the loop into a hold state (**no blind resend**).
 - While an attempt is `unknown_after_crash`, scheduled ticks, restart recovery, and Run Now all refuse to resend automatically. The user must inspect the tab and explicitly resolve it as either **「標記為已送出」** or **「確認未送出，恢復排程」** (scheduling from the next cycle).
+
+### Security, caller verification, and log redaction
+
+- **Caller and profile verification**: control-plane and daemon handlers verify the caller's identity and `profile` server-side from authenticated peer/session context (`getpeereid`, socket ownership, verified caller binding). Never trust caller-supplied `profile`, `tab_id`, or `session_id` fields on their own.
+- **Control-character rejection**: refuse labels or prompts containing unsafe control characters (C0/C1/DEL/ESC, bidi override characters, or terminal escape injection sequences). Allowed line breaks in pasted prompts are validated explicitly and never converted into shell commands.
+- **No prompt body in ordinary logs**: never write loop prompt text into general logs, crash diagnostics, or error strings; record only `loop_id`, label/metadata, outcome code, and safe reason.
 
 ### Tab lifecycle
 
@@ -125,13 +161,25 @@ rusterm loop pause-all [--json]
 rusterm loop resume-all [--json]
 ```
 
-- Without `--tab`, `add` targets the calling tab (`RUSTERM_TAB_ID` / `RUSTERM_SESSION_ID`).
+- Without `--tab`, `add` targets the verified calling tab (`RUSTERM_TAB_ID` / `RUSTERM_SESSION_ID` verified against peer/caller context, never trusted blindly from arbitrary fields).
 - `--new-session` (`#402`) and `--check` (`#399`) are **not** implemented or enabled in this stage.
+
+### Explicit mutation & recovery API semantics
+
+| Operation | Effect on `pending` (`missed_count`, `orig_due_at`) | Effect on `unknown_after_crash` (`pending_review`) | Effect on `next_due` | Can trigger immediate send? |
+|---|---|---|---|---|
+| **Run Now** (`loop.run`) | Unchanged if blocked; cleared if delivered | **Refused** (cannot bypass `unknown_after_crash`) | Unchanged if blocked/paused/stopped; `now + interval` if delivered | Only when unpaused, bound, not `unknown_after_crash`, and full gate passes |
+| **Edit** (`loop.update`) | Preserved if still waiting; never converted into a forced send | **Never cleared** (cannot edit away `unknown_after_crash`) | Recomputed to `now + interval` if `interval` changes while active; unchanged if paused | **No** (editing never resends or changes 5-part binding) |
+| **Pause** (`loop.pause`) | **Cleared** (`0`, `null`) | **Preserved** (hold stays until resolved) | Suspended until resumed | **No** (never closes running process) |
+| **Resume** (`loop.resume`) | **Cleared** (`0`, `null`) | **Preserved** (remains blocked until resolved) | Recomputed to `now + interval` | **No** |
+| **Remove** (`loop.remove`) | **Cleared** | Snapshot retains `pending_review` if undo is invoked | Removed (stops future scheduling) | **No** (never closes running process) |
+| **Undo remove** (`loop.restore`) | **Cleared** (`0`, `null`) | **Preserved** if the removed loop was `unknown_after_crash` | Restored **`paused`** (`paused_individual = true`); `next_due` set on later resume | **No** |
+| **Resolve Unknown** (`LoopResolveUnknown`: `mark_sent` / `mark_not_sent`) | **Cleared** (`0`, `null`) | **Cleared** after appending human-resolution ledger record | Recomputed to `now + interval` | **No** (never auto-sends on resolution) |
 
 | Layer | Methods / messages (this stage) |
 |---|---|
-| Control socket RPC | `loop.add`, `loop.list`, `loop.pause`, `loop.resume`, `loop.remove`, `loop.run`, `loop.pause_all`, `loop.resume_all` |
-| `rustermd` requests | `LoopSync` / `LoopAdd` / `LoopList` / `LoopUpdate` / `LoopRemove` / `LoopRunNow` / `LoopPauseAll` / `LoopResumeAll` / `LoopResolveUnknown` |
+| Control socket RPC | `loop.add`, `loop.list`, `loop.pause`, `loop.resume`, `loop.remove`, `loop.restore`, `loop.update`, `loop.run`, `loop.resolve_unknown`, `loop.pause_all`, `loop.resume_all` |
+| `rustermd` requests | `LoopSync` / `LoopAdd` / `LoopList` / `LoopUpdate` / `LoopRemove` / `LoopRestore` / `LoopRunNow` / `LoopPauseAll` / `LoopResumeAll` / `LoopResolveUnknown` |
 | `rustermd` push events | `DaemonPush::LoopStateChanged`, `DaemonPush::LoopFired { session_id, loop_id, label }` |
 | MCP tools | `rusterm_loop_add`, `rusterm_loop_list`, `rusterm_loop_pause`, `rusterm_loop_resume`, `rusterm_loop_remove`, `rusterm_loop_run` |
 
@@ -160,6 +208,7 @@ The following remain **deferred and disabled** until separately approved and des
 |---|---|---|
 | `#399` | Check command loops (`--check`, `rusterm loop last <id>`, Rush execution, dedup, global cap of 2) | `not_started` tab check behavior; `--on-repeat once|always` default; `64 KiB` output tail limit; CLI/MCP naming |
 | `#402` | New-conversation loops (`--new-session`, dedicated tab creation, session teardown, `--max-run`, human confirmation for agent-created loops) | Previous session lifetime (close right before next run vs. earlier); `--max-run 2h` default and `none` option |
+| `#34` | Waiting message delivery (`rusterm msg send --when-idle`) | Out of scope for this batch |
 | `#96` | Ember bridge activation | Not started by `#397`; only shared safe delivery gate conditions are reused |
 
 ## 8. Implementation order (this stage)
@@ -171,8 +220,13 @@ The following remain **deferred and disabled** until separately approved and des
 ## 9. Test strategy (TDD)
 
 - **Injectable clock**: scheduling, coalescing, pause/resume next-cycle math, and `unknown_after_crash` holds use a fake clock — zero real waiting.
-- **Unified gate matrix**: verify scheduled tick, coalesced catch-up, Run Now, and restart recovery all block on text draft, whitespace-only draft (`"   "`, `"\t"`), half-line, open menu, shell mode, unknown/unreadable box, `Working`, `Blocked`, `ask.user` panel, `not_started`, and conversation switch (auto-pause + clear pending), and do **not** wait on Ember's 10-minute recent-key window.
+- **Trusted foreground & 5-part binding matrix**: verify delivery runs only on raw `Done` or trusted `Idle` matching `(channel, profile, tab_id, conversation_id, live job)`; verify `Error`, unreported, and post-ack `Idle` stay blocked.
+- **Unified gate matrix**: verify scheduled tick, coalesced catch-up, Run Now, and restart recovery all block on paused state, `unknown_after_crash`, text draft, whitespace-only draft (`"   "`, `"\t"`), half-line, open menu, `!` shell mode, unknown/unreadable box, `Working`, `Blocked`, source-tab `ask.user` panel (including routed-to-console, folded, or unverifiable), `not_started`, and binding mismatch (auto-pause + clear pending), and do **not** wait on Ember's 10-minute recent-key window.
+- **Two-phase paste-then-Enter verification**: verify target change, altered/truncated text, or new prompt between paste and Enter prevents Enter, leaves input untouched, and records `unknown_after_crash` without resending.
+- **Serialization & post-send barrier**: verify multiple due loops and ordinary messages on the same tab serialize strictly; verify a second loop waits for a new status report before firing; verify overdue blocked loops do not busy-loop.
+- **API semantics**: verify `edit` cannot clear `unknown_after_crash`, change binding, or force resend; verify `remove` clears pending without killing running processes; verify `undo` restores paused and preserves `unknown_after_crash`; verify `resolve_unknown` clears hold and schedules `now + interval` without sending.
+- **Security & redaction**: verify caller/profile verification rejects spoofed fields; verify unsafe control characters are rejected; verify loop prompt body never appears in ordinary logs.
 - **Mid-delivery human keys**: verify keys typed during paste + delayed Enter arrive in exact order right after Enter with zero loss or interleaving.
-- **Attempt ledger & crash recovery**: verify attempts are persisted before writing, mid-flight restart yields `unknown_after_crash`, automatic resend is blocked across all entry points, and manual resolution schedules `now + interval`.
+- **Durable persistence & crash recovery**: verify `in-flight` attempt is written before PTY write, storage failure aborts delivery, outcome/`next_due`/`pending` persist atomically, partial send/lost link/mid-flight restart yields `unknown_after_crash`, and no automatic resend occurs.
 - **Persistence & isolation**: verify `0600` permissions, atomic temp-and-rename writes, corrupt-file preservation, older-`rustermd` fail-closed handling, and isolated temporary homes (`tests/support/home.rs`).
 - **Headless UI**: verify with `weave_desktop::testing::Harness` and `surface_wgpu::Renderer::capture_extended` (4-tab coexistence with `#501`, badge separated from accessible name `排程`, narrow overlay without compressing terminal, zero focus stealing, wrapped `投遞紀錄`, separated `全部工作` / `暫停全部`, undo delete, zero work while hidden).
