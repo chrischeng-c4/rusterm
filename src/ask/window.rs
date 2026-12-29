@@ -211,10 +211,10 @@ impl Waiting {
         dist <= DOUBLE_CLICK_DIST || (click_count >= 2 && dist <= DOUBLE_CLICK_DIST * 2.0)
     }
 
-    pub(crate) fn enter_guarded(&self) -> bool {
+    pub(crate) fn enter_guarded(&self, now: Instant) -> bool {
         self.draft
             .enter_guard_until
-            .is_some_and(|until| Instant::now() < until)
+            .is_some_and(|until| now < until)
     }
 
     /// The labels that are chosen, and the own answer.
@@ -689,9 +689,10 @@ pub(crate) fn unlock_notice(app: &mut Rusterm, id: SessionId) -> bool {
     if !app.asks.notice_locked.remove(&id) {
         return false;
     }
+    let now = (app.clock)();
     if let Some(one) = app.asks.of_mut(id) {
         one.fresh = None;
-        one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
+        one.draft.enter_guard_until = Some(now + ENTER_GUARD);
         return true;
     }
     false
@@ -700,8 +701,9 @@ pub(crate) fn unlock_notice(app: &mut Rusterm, id: SessionId) -> bool {
 /// Arms the brief Enter confirmation guard on `id`'s front question after an
 /// explicit `⌘J` jump so a stray or held key cannot submit immediately.
 pub(crate) fn arm_enter_guard(app: &mut Rusterm, id: SessionId) {
+    let now = (app.clock)();
     if let Some(one) = app.asks.of_mut(id) {
-        one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
+        one.draft.enter_guard_until = Some(now + ENTER_GUARD);
     }
 }
 
@@ -1122,7 +1124,7 @@ fn record_transition_click(one: &mut Waiting, from_key: bool, pointer_control: O
     }
 }
 
-fn advance_from(one: &mut Waiting, from_key: bool, pointer_control: Option<&str>) {
+fn advance_from(one: &mut Waiting, from_key: bool, pointer_control: Option<&str>, now: Instant) {
     let count = one.questions.len();
     let at = one.draft.at;
     record_transition_click(one, from_key, pointer_control);
@@ -1138,11 +1140,11 @@ fn advance_from(one: &mut Waiting, from_key: bool, pointer_control: Option<&str>
                     "Please answer \"{}\" first.",
                     one.questions[i].name
                 ));
-                one.draft.enter_guard_until = from_key.then(|| Instant::now() + ENTER_GUARD);
+                one.draft.enter_guard_until = from_key.then(|| now + ENTER_GUARD);
             }
             None => {
                 one.draft.at = count;
-                one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
+                one.draft.enter_guard_until = Some(now + ENTER_GUARD);
             }
         }
         return;
@@ -1150,7 +1152,7 @@ fn advance_from(one: &mut Waiting, from_key: bool, pointer_control: Option<&str>
 
     if at + 1 < count {
         one.draft.at = at + 1;
-        one.draft.enter_guard_until = from_key.then(|| Instant::now() + ENTER_GUARD);
+        one.draft.enter_guard_until = from_key.then(|| now + ENTER_GUARD);
         return;
     }
 
@@ -1162,11 +1164,11 @@ fn advance_from(one: &mut Waiting, from_key: bool, pointer_control: Option<&str>
                 "Please answer \"{}\" first.",
                 one.questions[i].name
             ));
-            one.draft.enter_guard_until = from_key.then(|| Instant::now() + ENTER_GUARD);
+            one.draft.enter_guard_until = from_key.then(|| now + ENTER_GUARD);
         }
         None => {
             one.draft.at = count;
-            one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
+            one.draft.enter_guard_until = Some(now + ENTER_GUARD);
         }
     }
 }
@@ -1212,6 +1214,7 @@ pub(crate) fn act(
         if !live_pair {
             return;
         }
+        let now = (h.clock)();
         let console_dest = h.workspace_console_for_session(id).live();
         let Some(one) = (match generation {
             Some(g) => h.asks.shown_mut_gen(id, token, g, step),
@@ -1257,7 +1260,7 @@ pub(crate) fn act(
                 applied = true;
             }
             Act::ChooseAndGo { option, from_key } => {
-                if from_key && one.enter_guarded() {
+                if from_key && one.enter_guarded(now) {
                     return;
                 }
                 let Some(question) = one.questions.get(at) else {
@@ -1274,14 +1277,14 @@ pub(crate) fn act(
                     record_transition_click(one, from_key, pointer_control);
                     // Keep explicit final confirmation on a single-question call
                     // even after a pointer click (focus moves to Answer).
-                    one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
+                    one.draft.enter_guard_until = Some(now + ENTER_GUARD);
                 } else {
-                    advance_from(one, from_key, pointer_control);
+                    advance_from(one, from_key, pointer_control, now);
                 }
                 applied = true;
             }
             Act::AddAndGo { option } => {
-                if one.enter_guarded() {
+                if one.enter_guarded(now) {
                     return;
                 }
                 let Some(question) = one.questions.get(at) else {
@@ -1295,9 +1298,9 @@ pub(crate) fn act(
                 one.draft.notice = None;
                 if count == 1 {
                     record_transition_click(one, true, None);
-                    one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
+                    one.draft.enter_guard_until = Some(now + ENTER_GUARD);
                 } else {
-                    advance_from(one, true, None);
+                    advance_from(one, true, None, now);
                 }
                 applied = true;
             }
@@ -1319,7 +1322,7 @@ pub(crate) fn act(
                 applied = true;
             }
             Act::SubmitOwn => {
-                if one.enter_guarded() {
+                if one.enter_guarded(now) {
                     return;
                 }
                 let Some(question) = one.questions.get(at) else {
@@ -1338,7 +1341,7 @@ pub(crate) fn act(
                             mark(h, id);
                         }
                     } else {
-                        advance_from(one, true, None);
+                        advance_from(one, true, None, now);
                     }
                     applied = true;
                 } else if count == 1 {
@@ -1349,7 +1352,7 @@ pub(crate) fn act(
                         applied = true;
                     }
                 } else if one.is_answered(at) {
-                    advance_from(one, true, None);
+                    advance_from(one, true, None, now);
                     applied = true;
                 } else {
                     one.draft.notice =
@@ -1361,7 +1364,7 @@ pub(crate) fn act(
                 from_key,
                 submit_key,
             } if at == count || count == 1 => {
-                if from_key && one.enter_guarded() {
+                if from_key && one.enter_guarded(now) {
                     return;
                 }
                 if (0..count).all(|i| one.is_answered(i)) {
@@ -1382,11 +1385,11 @@ pub(crate) fn act(
                 }
             }
             Act::Go { from_key, .. } => {
-                if from_key && one.enter_guarded() {
+                if from_key && one.enter_guarded(now) {
                     return;
                 }
                 if one.is_answered(at) {
-                    advance_from(one, from_key, pointer_control);
+                    advance_from(one, from_key, pointer_control, now);
                 } else {
                     one.draft.notice =
                         Some("Choose at least one option or write your own answer.".to_owned());
@@ -1399,7 +1402,7 @@ pub(crate) fn act(
                     one.draft.picks[backup.at] = backup.picks;
                     one.draft.own[backup.at] = backup.own;
                     one.draft.at = count;
-                    one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
+                    one.draft.enter_guard_until = Some(now + ENTER_GUARD);
                 } else {
                     one.draft.at = at.saturating_sub(1);
                     one.draft.enter_guard_until = None;
@@ -1465,7 +1468,7 @@ pub(crate) fn act(
                 }
                 one.draft.at = count;
                 one.draft.notice = None;
-                one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
+                one.draft.enter_guard_until = Some(now + ENTER_GUARD);
                 applied = true;
             }
             Act::Fold(folded) => {
@@ -2908,6 +2911,10 @@ mod tests {
                     ));
                     let state = signal(rusterm);
                     let ui = Some(Rc::clone(&sessions));
+                    let attach_sessions = Rc::clone(&sessions);
+                    cx.attach_queue(move |queue| {
+                        attach_sessions.attach(queue);
+                    });
                     *out.borrow_mut() = Some((state, sessions));
                     move || {
                         let children = state.0.with(|app| {
@@ -3054,7 +3061,8 @@ mod tests {
                 );
             }
 
-            // At t0 + 220 ms: Enter picks option 0 and submits exact-once.
+            // At t0 + 220 ms: Enter picks option 0, focuses ask-send, and arms
+            // the second 220 ms confirmation guard (`ChooseAndGo` single-question).
             now.set(t0 + Duration::from_millis(220));
             harness
                 .runtime_mut()
@@ -3067,13 +3075,66 @@ mod tests {
                 Some("ask-send"),
                 "locked={locked}: Enter at +220ms must pick option and focus ask-send"
             );
+            state.0.with(|h| {
+                let until = h
+                    .asks
+                    .of(1)
+                    .expect("waiting on console after pick")
+                    .draft
+                    .enter_guard_until;
+                assert_eq!(
+                    until,
+                    Some(t0 + ENTER_GUARD + ENTER_GUARD),
+                    "locked={locked}: ChooseAndGo must arm second 220ms guard using app.clock"
+                );
+            });
+
+            // Second confirmation guard: blocked at t0 + 220 ms and t0 + 439 ms.
+            for key in [Key::Enter, Key::Space] {
+                harness
+                    .runtime_mut()
+                    .key(&KeyPress::new(key.clone(), Modifiers::default()))
+                    .expect("send key at 220ms");
+                harness.runtime_mut().wake().expect("wake send at 220ms");
+                harness.draw();
+                assert_eq!(
+                    harness.runtime().focused(),
+                    Some("ask-send"),
+                    "locked={locked}: {key:?} on ask-send at +220ms must be blocked"
+                );
+                assert!(
+                    rx.try_recv().is_err(),
+                    "locked={locked}: no reply on ask-send at +220ms"
+                );
+            }
+            now.set(t0 + Duration::from_millis(439));
+            for key in [Key::Enter, Key::Space] {
+                harness
+                    .runtime_mut()
+                    .key(&KeyPress::new(key.clone(), Modifiers::default()))
+                    .expect("send key at 439ms");
+                harness.runtime_mut().wake().expect("wake send at 439ms");
+                harness.draw();
+                assert_eq!(
+                    harness.runtime().focused(),
+                    Some("ask-send"),
+                    "locked={locked}: {key:?} on ask-send at +439ms must stay blocked"
+                );
+                assert!(
+                    rx.try_recv().is_err(),
+                    "locked={locked}: no reply on ask-send at +439ms"
+                );
+            }
+
+            // At t0 + 440 ms: Enter submits exact-once.
+            now.set(t0 + Duration::from_millis(440));
             harness
                 .runtime_mut()
                 .key(&KeyPress::new(Key::Enter, Modifiers::default()))
-                .expect("enter send at 220ms");
-            harness.runtime_mut().wake().expect("wake send");
+                .expect("enter send at 440ms");
+            harness.runtime_mut().wake().expect("wake send at 440ms");
             harness.draw();
-            let resp = rx.try_recv().expect("single answered reply at +220ms");
+            let resp = rx.try_recv().expect("single answered reply at +440ms");
             assert_eq!(
                 resp.result.as_ref().expect("ok"),
                 &json!({
