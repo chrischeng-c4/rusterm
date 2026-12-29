@@ -1927,4 +1927,37 @@ mod tests {
         app.select_next_waiting();
         assert_eq!(app.workspaces[0].selected, 0);
     }
+
+    #[test]
+    fn explicit_to_rejects_collision_with_not_started_same_name_tab_while_id_and_auto_work() {
+        let console = live_tab("/tmp/c", Some("console"), 2);
+        let console_uuid = console.tab_id.clone();
+        let mut not_started = Session::new("/tmp/c2", None, Program::Shell, crate::Status::Idle);
+        not_started.session_name = Some("console".to_owned());
+        not_started.live = None;
+        not_started.exit = None;
+        let ws = crate::Workspace::new(
+            "proj",
+            vec![live_tab("/tmp/w", Some("worker"), 1), console, not_started],
+        );
+        let app = Rusterm::new(vec![ws]);
+
+        // Auto-default counts only unique live console.
+        assert_eq!(
+            app.resolve_workspace_console(0, 0),
+            crate::ConsoleResolution::Live(2)
+        );
+        assert_eq!(resolve_ask_target(&app, 0, 0, 1, None), Ok(2));
+
+        // Explicit --to "console" collides with not_started same-name tab -> ambiguous_target.
+        let err = resolve_ask_target(&app, 0, 0, 1, Some("console")).unwrap_err();
+        assert!(err.contains("ambiguous_target"), "{err}");
+
+        // Exact numeric ID and UUID still work unambiguously.
+        assert_eq!(resolve_ask_target(&app, 0, 0, 1, Some("2")), Ok(2));
+        assert_eq!(
+            resolve_ask_target(&app, 0, 0, 1, Some(&console_uuid)),
+            Ok(2)
+        );
+    }
 }

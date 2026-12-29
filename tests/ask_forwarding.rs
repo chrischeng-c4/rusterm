@@ -1974,3 +1974,142 @@ fn escape_on_notice_copy_and_dismiss_buttons_unlocks_safe_notice_without_clipboa
     window.press("ask-send");
     assert_eq!(window.answer_of(qc)["answers"][0]["chosen"], json!(["C1"]));
 }
+
+#[test]
+fn console_cancel_notice_avoids_console_terminal_prompt_and_forward_confirm_blocks_modified_keys() {
+    let mut window = Window::open();
+    let console = window.first_caller();
+    let worker = window.open_tab(Some("auth-worker"), false);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    // Part A: cancelled forwarded question on console must NOT tell user to type in console's terminal.
+    let mut fwd = worker.ask(&[], &call(&[question("Fwd", "Cancel fwd?", &["A", "B"])]));
+    window.focus_tab(&console);
+    window.until("fwd shown", |w| w.texts().contains("Cancel fwd?"));
+    fwd.kill().unwrap();
+    fwd.wait().unwrap();
+    window.shows("ask-notice");
+    let notice = window.texts();
+    assert!(notice.contains("Nothing was sent"), "{notice}");
+    assert!(
+        !notice.contains("write to it in the terminal")
+            && !notice.contains("Answer it in the terminal"),
+        "console cancel notice must not point to console's terminal:\n{notice}"
+    );
+    assert!(
+        notice.contains("auth-worker"),
+        "console cancel notice should name the source tab:\n{notice}"
+    );
+    window.press("ask-notice-dismiss");
+
+    // Hook fallback on console also uses neutral/source copy, while origin keeps went-back copy.
+    let hook_input = json!({
+        "tool_name": "AskUserQuestion",
+        "tool_input": {
+            "questions": [{
+                "question": "Hook fallback neutral?",
+                "header": "Hook",
+                "multiSelect": false,
+                "options": [
+                    {"label": "Yes", "description": "Pick yes"},
+                    {"label": "No", "description": "Pick no"}
+                ]
+            }]
+        }
+    });
+    let mut cmd = Command::new(BIN);
+    cmd.alone();
+    worker.environment(&mut cmd);
+    let hook = start(
+        cmd.args(["ask-hook", "claude", "--timeout", "1"]),
+        &hook_input.to_string(),
+    );
+    let (code, _, err) = window.end_of(hook);
+    assert_eq!(code, 0, "{err}");
+    window.focus_tab(&console);
+    window.shows("ask-notice");
+    let c_notice = window.texts();
+    assert!(
+        !c_notice.contains("write to it in the terminal")
+            && !c_notice.contains("Answer it in the terminal"),
+        "console hook-fallback notice must not point to console's terminal:\n{c_notice}"
+    );
+    window.press("ask-notice-dismiss");
+    window.focus_tab(&worker);
+    window.shows("ask-notice");
+    assert!(
+        window.texts().contains("Answer it in the terminal"),
+        "origin hook-fallback notice must still say Answer it in the terminal"
+    );
+    window.press("ask-notice-dismiss");
+
+    // Part B: Unset console so worker asks locally, then re-designate console and test
+    // Shift/Ctrl/Alt/Cmd + Enter/Space on ask-forward-confirm and ask-forward-cancel.
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+    let local = worker.ask(&[], &call(&[question("Mod", "Guard mod?", &["A", "B"])]));
+    window.until("local shown", |w| w.texts().contains("Guard mod?"));
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    window.press("ask-forward");
+    window.shows("ask-forward-confirm");
+    let mods = [
+        Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+        Modifiers {
+            control: true,
+            ..Modifiers::default()
+        },
+        Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        },
+        Modifiers {
+            meta: true,
+            ..Modifiers::default()
+        },
+    ];
+    focus_id(&mut window, "ask-forward-confirm");
+    for m in mods {
+        stroke_key(&mut window, Key::Enter, None, m, false);
+        assert!(
+            window.has("ask-forward-confirm") && !window.has("ask-forwarded"),
+            "modified Enter {m:?} must not trigger ask-forward-confirm"
+        );
+        stroke_key(&mut window, Key::Space, Some(" "), m, false);
+        assert!(
+            window.has("ask-forward-confirm") && !window.has("ask-forwarded"),
+            "modified Space {m:?} must not trigger ask-forward-confirm"
+        );
+    }
+    focus_id(&mut window, "ask-forward-cancel");
+    for m in mods {
+        stroke_key(&mut window, Key::Enter, None, m, false);
+        assert!(
+            window.has("ask-forward-confirm"),
+            "modified Enter {m:?} must not trigger ask-forward-cancel"
+        );
+        stroke_key(&mut window, Key::Space, Some(" "), m, false);
+        assert!(
+            window.has("ask-forward-confirm"),
+            "modified Space {m:?} must not trigger ask-forward-cancel"
+        );
+    }
+    // Unmodified Enter on ask-forward-confirm forwards cleanly.
+    focus_id(&mut window, "ask-forward-confirm");
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    release_key(&mut window, Key::Enter);
+    window.shows("ask-forwarded");
+    window.focus_tab(&console);
+    let_pass(&mut window, Duration::from_millis(600));
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(local)["answers"][0]["chosen"],
+        json!(["A"])
+    );
+}
