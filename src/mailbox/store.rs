@@ -797,6 +797,61 @@ impl MailboxStore {
         Ok(route)
     }
 
+    pub fn register_route_at_rev(
+        &self,
+        _profile_id: &str,
+        _tab_id: &str,
+        _workspace: &str,
+        _name: &str,
+        _numeric_session_id: Option<i64>,
+        _rev: i64,
+    ) -> Result<RouteInfo, MailboxError> {
+        Err(MailboxError::Unimplemented {
+            message: "register_route_at_rev not implemented".into(),
+        })
+    }
+
+    pub fn rename_route_at_rev(
+        &self,
+        _profile_id: &str,
+        _tab_id: &str,
+        _new_workspace: &str,
+        _new_name: &str,
+        _rev: i64,
+    ) -> Result<RouteInfo, MailboxError> {
+        Err(MailboxError::Unimplemented {
+            message: "rename_route_at_rev not implemented".into(),
+        })
+    }
+
+    pub fn close_route_at_rev(
+        &self,
+        _profile_id: &str,
+        _tab_id: &str,
+        _rev: i64,
+    ) -> Result<RouteInfo, MailboxError> {
+        Err(MailboxError::Unimplemented {
+            message: "close_route_at_rev not implemented".into(),
+        })
+    }
+
+    pub fn reopen_route_at_rev(
+        &self,
+        _profile_id: &str,
+        _tab_id: &str,
+        _rev: i64,
+    ) -> Result<RouteInfo, MailboxError> {
+        Err(MailboxError::Unimplemented {
+            message: "reopen_route_at_rev not implemented".into(),
+        })
+    }
+
+    pub fn deactivate_profile(&self, _profile_id: &str) -> Result<(), MailboxError> {
+        Err(MailboxError::Unimplemented {
+            message: "deactivate_profile not implemented".into(),
+        })
+    }
+
     pub fn send(
         &self,
         caller: &CallerIdentity,
