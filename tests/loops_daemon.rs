@@ -1,0 +1,402 @@
+//! Batch 1 TDD RED tests for `#398` daemon delivery orchestration.
+//!
+//! Uses a controlled fake `LoopTabPort` and isolated `FileLoopStore` under a
+//! temporary directory. No live terminals, agents, or schedules.
+
+#[path = "support/home.rs"]
+mod home;
+
+use rusterm::loops::{
+    AgentStatus, AttemptOutcome, AttemptSource, BoxState, CallerContext, DaemonLoopDriver,
+    EnterConfirm, FileLoopStore, GateDecision, JobIdentity, LoopBinding, LoopEngine, LoopError,
+    LoopStore, LoopTabPort, NewLoopSpec, PreEnterObservation, QuestionState, TabObservation,
+    UnknownResolution,
+};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rusterm-loops-daemon-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create isolated temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct FakePortState {
+    obs: TabObservation,
+    events: Vec<String>,
+    paste_saw_in_flight_on_disk: bool,
+    enter_count: usize,
+    buffered_keys: Vec<u8>,
+    enter_confirm: EnterConfirm,
+    enter_report_seq: u64,
+    store_path: PathBuf,
+}
+
+#[derive(Clone)]
+struct FakeTabPort {
+    state: Arc<Mutex<FakePortState>>,
+}
+
+impl FakeTabPort {
+    fn new(obs: TabObservation, store_path: PathBuf) -> Self {
+        let enter_report_seq = obs.report_seq;
+        Self {
+            state: Arc::new(Mutex::new(FakePortState {
+                obs,
+                events: Vec::new(),
+                paste_saw_in_flight_on_disk: false,
+                enter_count: 0,
+                buffered_keys: Vec::new(),
+                enter_confirm: EnterConfirm::Confirmed,
+                enter_report_seq,
+                store_path,
+            })),
+        }
+    }
+
+    fn set_buffered_keys(&self, keys: &[u8]) {
+        self.state.lock().expect("lock").buffered_keys = keys.to_vec();
+    }
+
+    fn set_live_job(&self, live: JobIdentity) {
+        self.state.lock().expect("lock").obs.live_job = Some(live);
+    }
+
+    fn set_enter_report_seq(&self, seq: u64) {
+        let mut s = self.state.lock().expect("lock");
+        s.enter_report_seq = seq;
+        s.obs.report_seq = seq;
+    }
+
+    fn set_enter_confirm(&self, confirm: EnterConfirm) {
+        self.state.lock().expect("lock").enter_confirm = confirm;
+    }
+
+    fn enter_count(&self) -> usize {
+        self.state.lock().expect("lock").enter_count
+    }
+
+    fn paste_saw_in_flight_on_disk(&self) -> bool {
+        self.state
+            .lock()
+            .expect("lock")
+            .paste_saw_in_flight_on_disk
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.state.lock().expect("lock").events.clone()
+    }
+}
+
+impl LoopTabPort for FakeTabPort {
+    fn observe(&self) -> TabObservation {
+        self.state.lock().expect("lock").obs.clone()
+    }
+
+    fn pre_enter_observe(&self, _expected_text: &str) -> PreEnterObservation {
+        let s = self.state.lock().expect("lock");
+        PreEnterObservation {
+            channel: s.obs.channel.clone(),
+            profile: s.obs.profile.clone(),
+            tab_id: s.obs.tab_id.clone(),
+            conversation_id: s.obs.conversation_id.clone(),
+            live_job: s.obs.live_job,
+            pasted_text_matches_verbatim: true,
+            new_prompt_or_menu_or_shell: false,
+        }
+    }
+
+    fn paste_only(&self, _text: &str) -> Result<(), LoopError> {
+        let mut s = self.state.lock().expect("lock");
+        s.events.push("paste".into());
+        let raw = fs::read_to_string(&s.store_path).unwrap_or_default();
+        s.paste_saw_in_flight_on_disk = raw.contains("\"in_flight\"");
+        Ok(())
+    }
+
+    fn confirm_and_submit_enter(&self) -> (EnterConfirm, u64) {
+        let mut s = self.state.lock().expect("lock");
+        s.events.push("enter".into());
+        s.enter_count += 1;
+        (s.enter_confirm, s.enter_report_seq)
+    }
+
+    fn drain_buffered_human_keys(&self) -> Vec<u8> {
+        let mut s = self.state.lock().expect("lock");
+        s.events.push("drain_keys".into());
+        std::mem::take(&mut s.buffered_keys)
+    }
+}
+
+fn caller() -> CallerContext {
+    CallerContext {
+        channel: "rusterm-test".into(),
+        profile: "default".into(),
+        verified: true,
+    }
+}
+
+fn job(job_id: u32, generation: u64) -> JobIdentity {
+    JobIdentity { job_id, generation }
+}
+
+fn spec(tab_id: &str, conv: &str, label: &str, prompt: &str, interval_ms: u64) -> NewLoopSpec {
+    NewLoopSpec {
+        binding: LoopBinding {
+            channel: "rusterm-test".into(),
+            profile: "default".into(),
+            tab_id: tab_id.into(),
+            conversation_id: conv.into(),
+        },
+        label: label.into(),
+        prompt: prompt.into(),
+        interval_ms,
+    }
+}
+
+fn ready_obs(tab_id: &str, conv: &str, live: JobIdentity, report_seq: u64) -> TabObservation {
+    TabObservation {
+        channel: "rusterm-test".into(),
+        profile: "default".into(),
+        tab_id: tab_id.into(),
+        numeric_session_id: 7,
+        conversation_id: Some(conv.into()),
+        live_job: Some(live),
+        tab_started: true,
+        trusted_foreground_agent: true,
+        status: Some(AgentStatus::Done),
+        any_working_or_blocked: false,
+        status_from_ack: false,
+        bracketed_paste: true,
+        box_state: BoxState::Empty,
+        question: QuestionState::None,
+        previous_turn_completed: true,
+        report_seq,
+        last_human_key_age_ms: Some(1_000),
+        daemon_supports_gate: true,
+    }
+}
+
+#[test]
+fn daemon_persists_in_flight_before_paste_and_blocks_enter_on_gen_change() {
+    let dir = TempDir::new("gen-change");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+    let b = engine
+        .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
+        .expect("add b");
+
+    let port = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(100, 1), 10), path.clone());
+    port.set_buffered_keys(b"abc-ordered");
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+
+    let port_hook = port.clone();
+    let res = driver
+        .deliver_due_once_with_hook(&a.id, AttemptSource::Scheduled, 60_000, &port, move |_, _| {
+            // Same PID (100), different generation (2) right before Enter.
+            port_hook.set_live_job(job(100, 2));
+        })
+        .expect("deliver handles gen change as hold");
+
+    assert!(port.paste_saw_in_flight_on_disk());
+    assert_eq!(port.enter_count(), 0);
+    assert!(!res.outcome.sent_enter);
+    assert_eq!(res.outcome.attempt.outcome, AttemptOutcome::UnknownAfterCrash);
+    assert_eq!(res.outcome.returned_human_keys, b"abc-ordered".to_vec());
+
+    // Same-tab sibling loop b must be blocked and persisted hold survives reload.
+    assert_eq!(
+        driver
+            .deliver_due_once(&b.id, AttemptSource::Scheduled, 60_100, &port),
+        Err(LoopError::PendingReview)
+    );
+    let reloaded = FileLoopStore::new(&path).load().expect("reload");
+    assert_eq!(reloaded.snapshot.tab_holds.len(), 1);
+}
+
+#[test]
+fn daemon_submits_enter_once_and_uses_enter_time_raw_report_seq_for_barrier() {
+    let dir = TempDir::new("enter-seq");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+    let b = engine
+        .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
+        .expect("add b");
+
+    let port = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 10), path.clone());
+    port.set_buffered_keys(b"after-ok");
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+
+    let port_hook = port.clone();
+    let res = driver
+        .deliver_due_once_with_hook(&a.id, AttemptSource::Scheduled, 60_000, &port, move |_, _| {
+            // Raw report_seq advances to 15 before actual Enter confirmation.
+            port_hook.set_enter_report_seq(15);
+        })
+        .expect("deliver ok");
+
+    assert!(port.paste_saw_in_flight_on_disk());
+    assert_eq!(port.enter_count(), 1);
+    assert_eq!(port.events(), vec!["paste", "enter", "drain_keys"]);
+    assert!(res.outcome.sent_enter);
+    assert_eq!(res.enter_report_seq, Some(15));
+    assert_eq!(res.outcome.returned_human_keys, b"after-ok".to_vec());
+
+    // Pre-Enter Working(11) -> Done(14) MUST NOT clear barrier rooted at Enter-time 15.
+    let mut old_work = ready_obs("tab-1", "conv-1", job(5, 1), 11);
+    old_work.status = Some(AgentStatus::Working);
+    let _ = driver.engine().evaluate_gate(&b.id, &old_work);
+    assert!(matches!(
+        driver
+            .engine()
+            .evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 14)),
+        Ok(GateDecision::Wait { .. })
+    ));
+
+    // Only a genuine Working(16) -> Done(17) after Enter-time 15 releases loop b.
+    let mut new_work = ready_obs("tab-1", "conv-1", job(5, 1), 16);
+    new_work.status = Some(AgentStatus::Working);
+    let _ = driver.engine().evaluate_gate(&b.id, &new_work);
+    assert_eq!(
+        driver
+            .engine()
+            .evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 17)),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        })
+    );
+}
+
+#[test]
+fn daemon_remove_mid_flight_preserves_tab_hold_across_restart() {
+    let dir = TempDir::new("remove-midflight");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let secret = "DAEMON_REMOVED_SECRET_PROMPT";
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", secret, 60_000), 0)
+        .expect("add a");
+    let b = engine
+        .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
+        .expect("add b");
+
+    let port = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 10), path.clone());
+    port.set_buffered_keys(b"keep-keys");
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let a_id = a.id.clone();
+
+    let res = driver
+        .deliver_due_once_with_hook(
+            &a.id,
+            AttemptSource::Scheduled,
+            60_000,
+            &port,
+            move |eng, _| {
+                let _ = eng.remove(&a_id).expect("remove mid-flight");
+            },
+        )
+        .expect("remove mid-flight returns outcome");
+
+    assert_eq!(port.enter_count(), 0);
+    assert!(!res.outcome.sent_enter);
+    assert_eq!(res.outcome.returned_human_keys, b"keep-keys".to_vec());
+
+    let raw = fs::read_to_string(&path).expect("read persisted file");
+    assert!(!raw.contains(secret));
+
+    let loaded = FileLoopStore::new(&path).load().expect("reload");
+    assert_eq!(loaded.snapshot.tab_holds.len(), 1);
+    let mut restarted = LoopEngine::new();
+    restarted
+        .recover_after_restart(loaded.snapshot)
+        .expect("recover");
+    assert!(matches!(
+        restarted.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 2), 20)),
+        Ok(GateDecision::Wait { .. })
+    ));
+}
+
+#[test]
+fn daemon_restart_after_mark_sent_rejects_old_working_and_old_done() {
+    let dir = TempDir::new("mark-sent-restart");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+    let b = engine
+        .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
+        .expect("add b");
+
+    let port = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 10), path.clone());
+    port.set_enter_confirm(EnterConfirm::Unknown);
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+
+    let res = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port)
+        .expect("deliver unknown");
+    assert_eq!(res.outcome.attempt.outcome, AttemptOutcome::UnknownAfterCrash);
+
+    driver
+        .resolve_unknown_and_save(&a.id, UnknownResolution::MarkSent, 61_000)
+        .expect("resolve MarkSent and save");
+
+    let loaded = FileLoopStore::new(&path).load().expect("reload");
+    let mut restarted = LoopEngine::new();
+    restarted
+        .recover_after_restart(loaded.snapshot)
+        .expect("recover");
+
+    // Pre-restart Working(10) -> Done(11) MUST NOT release loop b.
+    let mut old_work = ready_obs("tab-1", "conv-1", job(5, 1), 10);
+    old_work.status = Some(AgentStatus::Working);
+    let _ = restarted.evaluate_gate(&b.id, &old_work);
+    assert!(matches!(
+        restarted.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 11)),
+        Ok(GateDecision::Wait { .. })
+    ));
+
+    // Only a genuinely new Working(12) -> Done(13) releases loop b.
+    let mut new_work = ready_obs("tab-1", "conv-1", job(5, 1), 12);
+    new_work.status = Some(AgentStatus::Working);
+    let _ = restarted.evaluate_gate(&b.id, &new_work);
+    assert_eq!(
+        restarted.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 13)),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        })
+    );
+}

@@ -1,8 +1,10 @@
 //! Same-conversation tab loops (#398): pure model, controllable clock,
 //! unified safety gate, attempt ledger, and `0600` atomic store.
 
+mod daemon;
 mod store;
 
+pub use daemon::{DaemonLoopDriver, LoopRunResult, LoopTabPort};
 pub use store::FileLoopStore;
 
 use serde::{Deserialize, Serialize};
