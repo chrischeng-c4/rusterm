@@ -74,12 +74,18 @@ impl LoopStore for RecordingStore {
     }
 }
 
+type PreEnterHook = Box<dyn FnOnce() + Send>;
+type ConfirmHook = Box<dyn FnOnce() + Send>;
+
 struct FakePortState {
     obs: TabObservation,
     enter_report_seq: u64,
     enter_confirm: EnterConfirm,
+    enter_count: usize,
     buffered_keys: Vec<u8>,
     events: Vec<String>,
+    on_pre_enter: Option<PreEnterHook>,
+    on_confirm_entry: Option<ConfirmHook>,
 }
 
 #[derive(Clone)]
@@ -95,8 +101,11 @@ impl FakeTabPort {
                 obs,
                 enter_report_seq,
                 enter_confirm: EnterConfirm::Confirmed,
+                enter_count: 0,
                 buffered_keys: Vec::new(),
                 events: Vec::new(),
+                on_pre_enter: None,
+                on_confirm_entry: None,
             })),
         }
     }
@@ -115,6 +124,18 @@ impl FakeTabPort {
         self.state.lock().expect("lock").buffered_keys = keys.to_vec();
     }
 
+    fn set_on_pre_enter<F: FnOnce() + Send + 'static>(&self, hook: F) {
+        self.state.lock().expect("lock").on_pre_enter = Some(Box::new(hook));
+    }
+
+    fn set_on_confirm_entry<F: FnOnce() + Send + 'static>(&self, hook: F) {
+        self.state.lock().expect("lock").on_confirm_entry = Some(Box::new(hook));
+    }
+
+    fn enter_count(&self) -> usize {
+        self.state.lock().expect("lock").enter_count
+    }
+
     fn events(&self) -> Vec<String> {
         self.state.lock().expect("lock").events.clone()
     }
@@ -126,6 +147,10 @@ impl LoopTabPort for FakeTabPort {
     }
 
     fn pre_enter_observe(&self, _expected_text: &str) -> PreEnterObservation {
+        let hook = self.state.lock().expect("lock").on_pre_enter.take();
+        if let Some(hook) = hook {
+            hook();
+        }
         let s = self.state.lock().expect("lock");
         PreEnterObservation {
             channel: s.obs.channel.clone(),
@@ -144,8 +169,13 @@ impl LoopTabPort for FakeTabPort {
     }
 
     fn confirm_and_submit_enter(&self) -> (EnterConfirm, u64) {
+        let hook = self.state.lock().expect("lock").on_confirm_entry.take();
+        if let Some(hook) = hook {
+            hook();
+        }
         let mut s = self.state.lock().expect("lock");
         s.events.push("enter".into());
+        s.enter_count += 1;
         (s.enter_confirm, s.enter_report_seq)
     }
 
@@ -416,5 +446,133 @@ fn confirmed_enter_final_save_failure_holds_on_restart_and_mark_sent_blocks_old_
             Ok(GateDecision::Wait { .. })
         ),
         "MarkSent after final-save failure and restart must not allow pre-restart reports"
+    );
+}
+
+#[test]
+fn pre_enter_intent_persists_latest_seq_and_job_before_enter_callback() {
+    let store = Arc::new(RecordingStore::new());
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+    let b = engine
+        .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
+        .expect("add b");
+
+    let port = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 10));
+    port.set_buffered_keys(b"after-intent");
+
+    // Advance seq from 10 to 15 right before pre_enter_observe returns.
+    let port_for_pre = port.clone();
+    port.set_on_pre_enter(move || {
+        port_for_pre.set_enter_report_seq(15);
+    });
+
+    // Capture the latest durable snapshot AT THE ENTRY of confirm_and_submit_enter.
+    let captured_in_enter: Arc<Mutex<Option<(AttemptOutcome, Option<JobIdentity>, Option<u64>)>>> =
+        Arc::new(Mutex::new(None));
+    let store_in_enter = Arc::clone(&store);
+    let captured_clone = Arc::clone(&captured_in_enter);
+    port.set_on_confirm_entry(move || {
+        let saves = store_in_enter.saves();
+        let last_snap = saves.last().expect("durable snapshot before Enter");
+        let att = last_snap.records[0]
+            .attempts
+            .last()
+            .expect("in-flight attempt before Enter");
+        *captured_clone.lock().expect("lock") =
+            Some((att.outcome, att.expected_job, att.report_seq));
+    });
+
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let res = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port)
+        .expect("deliver ok");
+
+    assert!(res.outcome.sent_enter);
+    assert_eq!(res.outcome.returned_human_keys, b"after-intent".to_vec());
+
+    let (outcome, exp_job, seq) = captured_in_enter
+        .lock()
+        .expect("lock")
+        .expect("confirm entry hook ran");
+    assert_eq!(outcome, AttemptOutcome::InFlight);
+    assert_eq!(exp_job, Some(job(5, 1)));
+    assert_eq!(
+        seq,
+        Some(15),
+        "durable InFlight intent at Enter entry must already carry updated report_seq=15"
+    );
+
+    // Even if we simulate a crash right after that pre-Enter intent save (losing Delivered),
+    // restarting and choosing MarkSent must reject Working(12) -> Done(13) (< 15).
+    let pre_enter_intent_snap = store
+        .saves()
+        .into_iter()
+        .find(|s| {
+            s.records[0]
+                .attempts
+                .last()
+                .is_some_and(|att| att.outcome == AttemptOutcome::InFlight && att.report_seq == Some(15))
+        })
+        .expect("durable pre-Enter InFlight snapshot with seq=15");
+    let mut restarted = LoopEngine::new();
+    restarted
+        .recover_after_restart(pre_enter_intent_snap)
+        .expect("recover");
+    restarted
+        .resolve_unknown(&a.id, UnknownResolution::MarkSent, 61_000)
+        .expect("resolve MarkSent");
+    let mut old_work_12 = ready_obs("tab-1", "conv-1", job(5, 1), 12);
+    old_work_12.status = Some(AgentStatus::Working);
+    let _ = restarted.evaluate_gate(&b.id, &old_work_12);
+    assert!(
+        matches!(
+            restarted.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 13)),
+            Ok(GateDecision::Wait { .. })
+        ),
+        "MarkSent after pre-Enter intent seq=15 must reject Working(12)->Done(13)"
+    );
+}
+
+#[test]
+fn pre_enter_intent_save_failure_sends_zero_enter_and_preserves_keys_and_hold() {
+    let store = Arc::new(RecordingStore::new());
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+    let b = engine
+        .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
+        .expect("add b");
+
+    let port = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 10));
+    port.set_buffered_keys(b"intent-fail-keys");
+
+    let port_for_pre = port.clone();
+    let store_for_pre = Arc::clone(&store);
+    port.set_on_pre_enter(move || {
+        port_for_pre.set_enter_report_seq(15);
+        store_for_pre.fail_next_save();
+    });
+
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let res = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port)
+        .expect("intent save failure returns hold outcome");
+
+    assert_eq!(
+        port.enter_count(),
+        0,
+        "failed pre-Enter intent save must submit 0 Enter"
+    );
+    assert!(!res.outcome.sent_enter);
+    assert_eq!(res.outcome.attempt.outcome, AttemptOutcome::UnknownAfterCrash);
+    assert_eq!(res.outcome.returned_human_keys, b"intent-fail-keys".to_vec());
+    assert!(driver.engine().get(&a.id).expect("a").pending_review);
+    assert_eq!(
+        driver.deliver_due_once(&b.id, AttemptSource::Scheduled, 60_100, &port),
+        Err(LoopError::PendingReview)
     );
 }
