@@ -398,3 +398,177 @@ fn a_folder_is_counted_only_while_its_line_can_be_seen() {
         assert_eq!(rusterm.counted_folder(), counted, "{program:?}");
     }
 }
+
+fn mount_inspector(
+    rusterm: Rusterm,
+) -> (
+    weave_desktop::testing::Harness,
+    Rc<std::cell::RefCell<Option<crate::Shared>>>,
+) {
+    let width = rusterm.window.0;
+    let height = rusterm.window.1;
+    let kept: Rc<std::cell::RefCell<Option<crate::Shared>>> = Rc::default();
+    let out = Rc::clone(&kept);
+    let mut harness = weave_desktop::testing::Harness::open(width, height, move |wake| {
+        weave_desktop::WeaveApp::new(
+            move || wake.wake(),
+            move |_cx| {
+                let state = weave_reactive::signal(rusterm);
+                *out.borrow_mut() = Some(state);
+                move || {
+                    state.0.with(|app| {
+                        let ui = None;
+                        let toggle = crate::inspector::toggle_button(app, state, &ui);
+                        let mut children = vec![toggle];
+                        if let Some(session) = app.current().and_then(Workspace::current) {
+                            children.push(crate::inspector::panel(app, session, state, &ui));
+                        }
+                        surface_app::View::new(
+                            surface::Node::new(surface::Role::Window, "test")
+                                .styled(surface::Style::row().width(surface::Length::Px(width))),
+                        )
+                        .children(children)
+                    })
+                }
+            },
+        )
+    });
+    harness.draw();
+    (harness, kept)
+}
+
+fn has_id(harness: &weave_desktop::testing::Harness, id: &str) -> bool {
+    harness.runtime().dom().by_id(id).is_some()
+}
+
+fn width_of_id(harness: &weave_desktop::testing::Harness, id: &str) -> f32 {
+    let dom = harness.runtime().dom();
+    let layout = harness.runtime().computed().expect("a layout");
+    let node = dom.by_id(id).unwrap_or_else(|| panic!("no {id}"));
+    layout.nodes[node.index()].bounds.width
+}
+
+#[track_caller]
+fn assert_within_id(harness: &weave_desktop::testing::Harness, root: &str) {
+    let dom = harness.runtime().dom();
+    let layout = harness.runtime().computed().expect("a layout");
+    let top = dom.by_id(root).unwrap_or_else(|| panic!("no {root}"));
+    let outer = layout.nodes[top.index()].bounds;
+    let mut left = vec![top];
+    while let Some(next) = left.pop() {
+        for child in dom.children(next) {
+            let at = layout.nodes[child.index()].bounds;
+            assert!(
+                at.width == 0.
+                    || (at.x >= outer.x - 0.5 && at.x + at.width <= outer.x + outer.width + 0.5),
+                "{:?} at {at:?} leaves {root} at {outer:?}",
+                dom.get(child).unwrap().name()
+            );
+            left.push(child);
+        }
+    }
+}
+
+fn agent_app(width: f32, height: f32) -> Rusterm {
+    let mut session = Session::new("~/dev/a", None, Program::Claude, Status::Running);
+    session.path = Some(PathBuf::from("/made/up"));
+    session.live = Some(0);
+    session.reported = true;
+    let mut rusterm = Rusterm::new(vec![Workspace::new("w", vec![session])]);
+    rusterm.window = (width, height);
+    rusterm.inspector_open = true;
+    rusterm
+}
+
+#[test]
+fn narrow_inspector_panel_clamps_width_and_shows_return_to_terminal_control() {
+    let (narrow, _) = mount_inspector(agent_app(860., 800.));
+    assert!(has_id(&narrow, "inspector-return-btn"));
+    assert!(has_id(&narrow, "inspector-close-btn"));
+    assert_eq!(width_of_id(&narrow, "inspector-pane"), 320.);
+    assert_within_id(&narrow, "inspector-pane");
+
+    let (ultra, _) = mount_inspector(agent_app(320., 800.));
+    assert!(has_id(&ultra, "inspector-return-btn"));
+    assert!(has_id(&ultra, "inspector-close-btn"));
+    assert!(
+        width_of_id(&ultra, "inspector-pane") <= 296.5,
+        "got {}",
+        width_of_id(&ultra, "inspector-pane")
+    );
+    assert_within_id(&ultra, "inspector-pane");
+
+    let (wide, _) = mount_inspector(agent_app(1280., 800.));
+    assert!(!has_id(&wide, "inspector-return-btn"));
+    assert!(has_id(&wide, "inspector-close-btn"));
+}
+
+#[test]
+fn shell_tab_shows_questions_tab_only_while_asking() {
+    let mut app = Rusterm::new(vec![Workspace::new(
+        "w",
+        vec![Session::new("~/dev/a", None, Program::Shell, Status::Idle)],
+    )]);
+    app.window = (1280., 800.);
+    app.inspector_open = true;
+    let (empty, kept) = mount_inspector(app);
+    assert!(!has_id(&empty, "inspector-tab-questions"));
+    assert!(!has_id(&empty, "inspector-tab-overview"));
+    assert!(!has_id(&empty, "inspector-tab-processes"));
+
+    let mut asking = empty;
+    kept.borrow()
+        .unwrap()
+        .1
+        .update(|h| h.workspaces[0].sessions[0].asking = true);
+    asking.draw();
+    assert!(has_id(&asking, "inspector-tab-overview"));
+    assert!(has_id(&asking, "inspector-tab-questions"));
+    assert!(!has_id(&asking, "inspector-tab-processes"));
+}
+
+#[test]
+fn toggle_button_shows_waiting_dot_when_asking_and_questions_not_visible() {
+    let mut app = agent_app(1280., 800.);
+    app.inspector_open = false;
+    app.workspaces[0].sessions[0].asking = true;
+    let (mut harness, kept) = mount_inspector(app);
+    assert!(has_id(&harness, "inspector-waiting-dot"));
+
+    kept.borrow().unwrap().1.update(|h| h.inspector_open = true);
+    harness.draw();
+    assert!(
+        has_id(&harness, "inspector-waiting-dot"),
+        "still shown on Overview"
+    );
+
+    harness
+        .runtime_mut()
+        .activate("inspector-tab-questions")
+        .unwrap();
+    harness.draw();
+    assert!(
+        !has_id(&harness, "inspector-waiting-dot"),
+        "cleared when Questions is visible"
+    );
+}
+
+#[test]
+fn questions_page_stops_git_changes_and_process_detail_and_is_not_saved() {
+    let app = agent_app(1280., 800.);
+    let before = serde_json::to_string(&app.saved()).unwrap();
+    let (mut harness, kept) = mount_inspector(app);
+    harness
+        .runtime_mut()
+        .activate("inspector-tab-questions")
+        .unwrap();
+    harness.draw();
+
+    let state = kept.borrow().unwrap().0;
+    assert_eq!(state.with(Rusterm::counted_folder), None);
+    assert_eq!(state.with(Rusterm::process_detail), None);
+    assert_eq!(
+        serde_json::to_string(&state.with(Rusterm::saved)).unwrap(),
+        before
+    );
+}
