@@ -522,6 +522,18 @@ impl Terminal {
         self.shared.close_input();
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_apply_osc_status(&self, body: &str, sender_pgid: Option<i32>) {
+        let report = status::parse_for_test(body.as_bytes()).expect("valid test OSC 7501 body");
+        let jobs = pty::Jobs {
+            master: &self.shared.master,
+            session: self.pid as libc::pid_t,
+        };
+        let mut screen = self.shared.screen.lock();
+        screen.records.apply(report, sender_pgid);
+        screen.records.jobs(self.pid as libc::pid_t, &jobs);
+    }
+
     /// Returns a lightweight cloneable writer handle for asynchronous PTY writes.
     pub fn writer(&self) -> TerminalWriter {
         TerminalWriter {

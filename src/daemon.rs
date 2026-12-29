@@ -5611,4 +5611,283 @@ mod tests {
         );
         state.shutdown();
     }
+
+    #[test]
+    fn daemon_driver_aborts_paste_when_state_becomes_busy_or_error_or_ack_during_inflight_save() {
+        use crate::loops::{AttemptSource, LoopTabPort};
+
+        enum Mutator {
+            Osc(&'static str),
+            Ack,
+            Question,
+        }
+
+        let cases = [
+            (
+                "root-working",
+                Mutator::Osc("state=working:app=claude-code"),
+            ),
+            (
+                "root-blocked",
+                Mutator::Osc("state=blocked:app=claude-code"),
+            ),
+            (
+                "subtask-working",
+                Mutator::Osc("id=sub1:state=working:app=claude-code"),
+            ),
+            ("root-error", Mutator::Osc("state=error:app=claude-code")),
+            ("ack-idle", Mutator::Ack),
+            ("new-question", Mutator::Question),
+        ];
+
+        for (name, mutator) in cases {
+            let state_slot: Arc<Mutex<Option<(Arc<DaemonState>, SessionInfo, i32)>>> =
+                Arc::new(Mutex::new(None));
+            let state_slot_cb = Arc::clone(&state_slot);
+            let applied = Arc::new(Mutex::new(false));
+            let applied_cb = Arc::clone(&applied);
+
+            let (state, info, _active_conv, mut driver, loop_id, _before) =
+                setup_driver_with_mutable_conv(move |save_idx, _snap| {
+                    // Save #1 is the durable InFlight save inside begin_delivery,
+                    // strictly after observe() and before paste_only_for_target().
+                    if save_idx == 1 {
+                        if let Some((st, inf, pgid)) = state_slot_cb
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .as_ref()
+                        {
+                            let session = st.get_managed(inf.id).expect("session");
+                            match mutator {
+                                Mutator::Osc(body) => {
+                                    session
+                                        .transport
+                                        .terminal()
+                                        .test_apply_osc_status(body, Some(*pgid));
+                                }
+                                Mutator::Ack => {
+                                    session.transport.acknowledge_status();
+                                }
+                                Mutator::Question => {
+                                    st.apply_asking_snapshot(Some(&[inf.id]));
+                                }
+                            }
+                            *applied_cb.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                        }
+                    }
+                });
+            let port = state.loop_tab_port(info.id).expect("port");
+            let pgid = port.observe().live_job.expect("live_job").job_id as i32;
+            *state_slot.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((Arc::clone(&state), info.clone(), pgid));
+
+            let run = driver
+                .deliver_due_once(&loop_id, AttemptSource::Scheduled, 60_000, &port)
+                .expect("driver completes safely");
+
+            assert!(
+                *applied.lock().unwrap_or_else(PoisonError::into_inner),
+                "case {name}: mutator must have fired during InFlight save"
+            );
+            assert!(
+                !run.outcome.sent_enter,
+                "case {name}: busy/error/ack/question during InFlight save must send 0 Enter"
+            );
+            assert!(
+                !port
+                    .pre_enter_observe("hello loop")
+                    .pasted_text_matches_verbatim,
+                "case {name}: busy/error/ack/question during InFlight save must send 0 paste"
+            );
+            state.shutdown();
+        }
+    }
+
+    #[test]
+    fn daemon_driver_aborts_enter_when_state_becomes_busy_during_intent_save() {
+        use crate::loops::{AttemptOutcome, AttemptSource, BoxState, LoopTabPort};
+
+        let cases = [
+            ("root-working", "state=working:app=claude-code"),
+            ("subtask-working", "id=sub1:state=working:app=claude-code"),
+        ];
+
+        for (name, body) in cases {
+            let state_slot: Arc<Mutex<Option<(Arc<DaemonState>, SessionInfo, i32)>>> =
+                Arc::new(Mutex::new(None));
+            let state_slot_cb = Arc::clone(&state_slot);
+            let applied = Arc::new(Mutex::new(false));
+            let applied_cb = Arc::clone(&applied);
+
+            let (state, info, _active_conv, mut driver, loop_id, _before) =
+                setup_driver_with_mutable_conv(move |save_idx, _snap| {
+                    // Save #2 is the pre-Enter intent save, strictly after
+                    // pre_enter_observe() and before confirm_and_submit_enter_for_target().
+                    if save_idx == 2 {
+                        if let Some((st, inf, pgid)) = state_slot_cb
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .as_ref()
+                        {
+                            let session = st.get_managed(inf.id).expect("session");
+                            session
+                                .transport
+                                .terminal()
+                                .test_apply_osc_status(body, Some(*pgid));
+                            *applied_cb.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                        }
+                    }
+                });
+            let port = state.loop_tab_port(info.id).expect("port");
+            let pgid = port.observe().live_job.expect("live_job").job_id as i32;
+            *state_slot.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((Arc::clone(&state), info.clone(), pgid));
+
+            let run = driver
+                .deliver_due_once(&loop_id, AttemptSource::Scheduled, 60_000, &port)
+                .expect("driver completes safely");
+            let after_obs = port.observe();
+
+            assert!(
+                *applied.lock().unwrap_or_else(PoisonError::into_inner),
+                "case {name}: mutator must have fired during intent save"
+            );
+            assert!(
+                !run.outcome.sent_enter,
+                "case {name}: busy/subtask state during pre-Enter intent save must send 0 Enter"
+            );
+            assert_eq!(
+                run.outcome.attempt.outcome,
+                AttemptOutcome::UnknownAfterCrash,
+                "case {name}: aborted pre-Enter must remain pending review"
+            );
+            assert!(
+                matches!(after_obs.box_state, BoxState::Draft(ref s) if s == "hello loop"),
+                "case {name}: aborted pre-Enter must keep pasted text untouched in box"
+            );
+            state.shutdown();
+        }
+    }
+
+    #[test]
+    fn daemon_driver_does_not_confirm_enter_when_conversation_switches_during_confirm_poll() {
+        use crate::loops::{
+            AttemptOutcome, AttemptSource, BoxState, CallerContext, DaemonLoopDriver, LoopBinding,
+            LoopEngine, LoopTabPort, NewLoopSpec, QuestionState,
+        };
+
+        // Safe isolated capture file (0700 dir, 0600 create_new file) passed as
+        // positional "$1" so the synthetic child records the real 0x0d Enter
+        // byte before emitting Working + cleared box.
+        let enter_capture = CaptureFile::new("confirm-switch-enter");
+        let state = Arc::new(DaemonState::new());
+        let edge = "─".repeat(80);
+        let inner = format!(
+            "stty -echo -icanon -isig -icrnl min 0 time 20 || {{ printf '\\033[2;1H\\033[K❯ STTY_FAILED\\033[2;14H'; exit 1; }}; \
+             printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ \\r\\n%s\\r\\nready\\033[2;3H' '{edge}' '{edge}'; \
+             got=$(dd bs=1 count=22 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
+             if [ \"$got\" = '1b5b3230307e68656c6c6f206c6f6f701b5b3230317e' ]; then \
+               printf '\\033[2;1H\\033[K❯ hello loop\\033[2;13H'; \
+               enter=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
+               if [ \"$enter\" = '0d' ]; then \
+                 printf '\\r' >> \"$1\"; \
+                 sleep 0.04; \
+                 printf '\\033]7501;state=working:app=claude-code\\007\\033[2;1H\\033[K❯ \\033[4;1H\\033[Kworking\\033[2;3H'; \
+               else \
+                 printf '\\033[2;1H\\033[K❯ ENTER_MISMATCH\\033[2;17H'; \
+               fi; \
+             else \
+               printf '\\033[2;1H\\033[K❯ PASTE_MISMATCH\\033[2;17H'; \
+             fi; \
+             exec /bin/cat"
+        );
+        let cap_arg = enter_capture.path.to_str().expect("utf8 capture path");
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
+            "-c",
+            "set -m; /bin/sh -c \"$1\" rusterm-fg \"$2\"",
+            "rusterm-shell",
+            &inner,
+            cap_arg,
+        ]);
+        options.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn confirm-switch synthetic tui");
+        let _ready = wait_for_responder_ready(&state, &info, true);
+        state.apply_asking_snapshot(Some(&[]));
+
+        let enter_path = enter_capture.path.clone();
+        let switched_after_enter = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let switched_cb = Arc::clone(&switched_after_enter);
+        // Causal switch: ALWAYS returns "conv-a" until the synthetic child has
+        // actually received and recorded the real 0x0d Enter byte; ONLY then
+        // reports "conv-b" on the same PID/generation while Working arrives.
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(move |_job| {
+                if fs::read(&enter_path).is_ok_and(|b| !b.is_empty()) {
+                    switched_cb.store(true, Ordering::Release);
+                    Some("conv-b".to_owned())
+                } else {
+                    Some("conv-a".to_owned())
+                }
+            })),
+        );
+
+        let port = state.loop_tab_port(info.id).expect("port");
+        let obs = port.observe();
+        assert_eq!(obs.question, QuestionState::None);
+        assert_eq!(obs.box_state, BoxState::Empty);
+        assert_eq!(obs.conversation_id.as_deref(), Some("conv-a"));
+
+        let mut engine = LoopEngine::new();
+        let caller = CallerContext {
+            channel: obs.channel.clone(),
+            profile: obs.profile.clone(),
+            verified: true,
+        };
+        let rec = engine
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: obs.channel.clone(),
+                        profile: obs.profile.clone(),
+                        tab_id: obs.tab_id.clone(),
+                        conversation_id: "conv-a".to_owned(),
+                    },
+                    label: "confirm-switch".to_owned(),
+                    prompt: "hello loop".to_owned(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("add loop");
+        let store = Arc::new(TargetHookStore::new(|_, _| {}));
+        let mut driver = DaemonLoopDriver::new(engine, store);
+
+        let run = driver
+            .deliver_due_once(&rec.id, AttemptSource::Scheduled, 60_000, &port)
+            .expect("driver completes safely");
+
+        assert_eq!(
+            enter_capture.wait_for_len(1, Duration::from_secs(1)),
+            b"\r",
+            "synthetic child must have received exactly 1 real 0x0d Enter byte"
+        );
+        assert!(
+            switched_after_enter.load(Ordering::Acquire),
+            "conversation must have switched to conv-b strictly after real Enter"
+        );
+        assert_eq!(
+            run.outcome.attempt.outcome,
+            AttemptOutcome::UnknownAfterCrash,
+            "Working + empty box after same-PID conversation switched to conv-b must NOT confirm old conv-a as Delivered"
+        );
+        state.shutdown();
+    }
 }

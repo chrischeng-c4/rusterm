@@ -355,6 +355,11 @@ fn parse_decimal_usize(bytes: &[u8]) -> Option<usize> {
 /// The report in `body`, or `None` when it is to be ignored: it breaks a
 /// limit, its text is not readable, or it names no state or a bad id.
 ///
+#[cfg(test)]
+pub(super) fn parse_for_test(body: &[u8]) -> Option<Report> {
+    parse(body)
+}
+
 /// A limit holds for each pair, as the limits of the spec say: one that
 /// breaks it drops the report, also when a later pair has the same key.
 /// All else is judged on the last value of a key, which is the one it has.
