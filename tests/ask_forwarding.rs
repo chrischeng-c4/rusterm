@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use home::Alone;
 use rusterm::cli::send_request;
+use rusterm::daemon::{DaemonEvent, DaemonServer};
 use rusterm::notify::NoopNotifier;
 use rusterm::terminal::SpawnOptions;
 use rusterm::Launch;
@@ -51,9 +52,12 @@ struct Window {
 
 impl Window {
     fn open() -> Self {
+        Self::on(socket_path("no-daemon"))
+    }
+
+    fn on(daemon: PathBuf) -> Self {
         let socket = socket_path("window");
         let for_app = socket.clone();
-        let daemon = socket_path("no-daemon");
         let notifier: Arc<dyn rusterm::notify::Notifier> = Arc::new(NoopNotifier);
         let clipboard = Clipboard::memory();
         let harness = Harness::open(1200., 800., move |wake| {
@@ -1272,4 +1276,210 @@ fn manual_forward_guards_source_front_change_blocks_held_enter_space_pty_leak_an
     window.press("ask-option-0");
     window.press("ask-send");
     assert_eq!(window.answer_of(q2)["answers"][0]["chosen"], json!(["C"]));
+}
+
+fn daemon_that_hears(label: &str) -> (DaemonServer, PathBuf, mpsc::Receiver<Vec<u64>>) {
+    let socket = socket_path(label);
+    let daemon = DaemonServer::start(socket.clone()).expect("a daemon");
+    let (heard, asking) = mpsc::channel();
+    daemon.state().add_event_listener(Arc::new(move |event| {
+        if let DaemonEvent::AskingChanged { sessions } = event {
+            let _ = heard.send(sessions);
+        }
+    }));
+    (daemon, socket, asking)
+}
+
+fn hears(window: &mut Window, asking: &mpsc::Receiver<Vec<u64>>, wanted: &[u64]) {
+    let deadline = Instant::now() + LIMIT;
+    let mut last = None;
+    let mut want_sorted = wanted.to_vec();
+    want_sorted.sort_unstable();
+    loop {
+        window.harness.draw();
+        window.harness.take_wake(Duration::from_millis(10));
+        if let Some(next) = asking.try_iter().last() {
+            let mut sorted = next;
+            sorted.sort_unstable();
+            last = Some(sorted);
+        }
+        if last.as_deref() == Some(want_sorted.as_slice()) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected asking {want_sorted:?}, heard {last:?}"
+        );
+    }
+}
+
+#[test]
+fn hook_fallback_targets_origin_tab_and_clears_rustermd_panel_on_origin() {
+    let (daemon, daemon_socket, asking) = daemon_that_hears("hook-fallback");
+    let mut window = Window::on(daemon_socket);
+    let console = window.first_caller();
+    let worker = window.open_tab(Some("auth-worker"), false);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+    hears(&mut window, &asking, &[]);
+
+    let hook_input = json!({
+        "tool_name": "AskUserQuestion",
+        "tool_input": {
+            "questions": [{
+                "question": "Hook timeout question?",
+                "header": "Hook",
+                "multiSelect": false,
+                "options": [
+                    {"label": "Alpha", "description": "First"},
+                    {"label": "Beta", "description": "Second"}
+                ]
+            }]
+        }
+    });
+    let mut cmd = Command::new(BIN);
+    cmd.alone();
+    worker.environment(&mut cmd);
+    let hook = start(
+        cmd.args(["ask-hook", "claude", "--timeout", "2"]),
+        &hook_input.to_string(),
+    );
+
+    hears(&mut window, &asking, &[console.session, worker.session]);
+
+    let (code, out, err) = window.end_of(hook);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.trim().is_empty(), "hook fallback must be empty: {out}");
+
+    // Console must NOT tell the user to answer in console's terminal.
+    window.focus_tab(&console);
+    window.harness.draw();
+    assert!(
+        !window.texts().contains("went back to the agent"),
+        "console must not receive went-back notice: {}",
+        window.texts()
+    );
+
+    // Origin tab gets the went-back notice and rustermd clears origin from panels.
+    window.focus_tab(&worker);
+    window.shows("ask-notice");
+    assert!(
+        window.texts().contains("went back to the agent"),
+        "origin must show went-back notice: {}",
+        window.texts()
+    );
+    hears(&mut window, &asking, &[console.session]);
+    window.focus_tab(&console);
+    window.press("ask-notice-dismiss");
+    hears(&mut window, &asking, &[]);
+    daemon.shutdown();
+}
+
+#[test]
+fn worker_with_local_and_forwarded_shows_both_and_console_self_front_shows_next_source() {
+    let mut window = Window::open();
+    let worker = window.first_caller();
+    // Worker asks locally before any console exists.
+    let local_q = worker.ask(&[], &call(&[question("Loc", "Local q?", &["A", "B"])]));
+    window.until("local_q shown", |w| w.texts().contains("Local q?"));
+
+    // Designate tab 1 as console.
+    let console = window.open_tab(Some("console-tab"), false);
+    window.open_tab_menu(1);
+    window.press("tab-menu-console");
+
+    // Worker asks second question -> auto-routes to console while local_q stays on worker.
+    let fwd_q = worker.ask(&[], &call(&[question("Fwd", "Forwarded q?", &["C", "D"])]));
+    window.until("both ask-forwarded and ask-panel visible on worker", |w| {
+        w.has("ask-forwarded") && w.has("ask-panel")
+    });
+
+    // Clean up both, then test console self-front showing Next: <worker>.
+    window.press("ask-option-0");
+    window.press("ask-send");
+    window.answer_of(local_q);
+    window.focus_tab(&console);
+    window.press("ask-option-0");
+    window.press("ask-send");
+    window.answer_of(fwd_q);
+
+    // Console asks its own front question, then worker asks behind it.
+    let self_q = console.ask(&[], &call(&[question("Self", "Console q?", &["S1", "S2"])]));
+    window.until("self_q shown", |w| w.texts().contains("Console q?"));
+    let worker_q = worker.ask(&[], &call(&[question("W", "Worker q?", &["W1", "W2"])]));
+    window.until("Pending 1 / 2", |w| w.texts().contains("Pending 1 / 2"));
+    assert!(
+        window.has("ask-queue-next"),
+        "console self-front must preview next queued worker source: {}",
+        window.texts()
+    );
+    window.press("ask-option-0");
+    window.press("ask-send");
+    window.answer_of(self_q);
+    let_pass(&mut window, Duration::from_millis(600));
+    window.press("ask-option-0");
+    window.press("ask-send");
+    window.answer_of(worker_q);
+}
+
+#[test]
+fn origin_already_waiting_does_not_duplicate_waiting_count_or_tab_status() {
+    let mut window = Window::open();
+    let console = window.first_caller();
+    let worker = window.open_tab(Some("auth-worker"), false);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    // Worker reports Waiting via OSC 7501 (`state=blocked` -> Status::Waiting) before calling rusterm ask.
+    window.rpc(
+        "tab.send",
+        json!({
+            "session_id": worker.session,
+            "text": "printf '\\033]7501;state=blocked:app=claude-code\\007'",
+        }),
+    );
+    let deadline = Instant::now() + LIMIT;
+    while window.rpc("tab.status", json!({ "session_id": worker.session }))["status"]
+        != json!("waiting")
+    {
+        assert!(Instant::now() < deadline, "worker did not report waiting");
+        window.harness.take_wake(Duration::from_millis(20));
+        window.harness.draw();
+    }
+
+    // Worker asks -> auto-routes to console.
+    let asked = worker.ask(&[], &call(&[question("Ded", "Dedupe me?", &["Yes", "No"])]));
+    let deadline = Instant::now() + LIMIT;
+    while window.rpc("tab.status", json!({ "session_id": console.session }))["status"]
+        != json!("waiting")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "question did not route to console"
+        );
+        window.harness.take_wake(Duration::from_millis(20));
+        window.harness.draw();
+    }
+
+    let ws_list = window.rpc("workspace.list", json!({}));
+    assert_eq!(
+        ws_list["workspaces"][0]["waiting"],
+        json!(1),
+        "workspace waiting count must not double-count origin + console: {ws_list}"
+    );
+    assert_eq!(
+        window.status(&worker),
+        "running",
+        "forwarded origin must not stay Waiting while console owns the actionable question"
+    );
+    window.focus_tab(&worker);
+    window.key(Key::Character("j".into()), cmd_j());
+    assert_eq!(
+        window.rpc("tab.status", json!({ "session_id": console.session }))["active"],
+        json!(true),
+        "Cmd+J must land on console"
+    );
+    window.press("ask-option-0");
+    window.press("ask-send");
+    window.answer_of(asked);
 }

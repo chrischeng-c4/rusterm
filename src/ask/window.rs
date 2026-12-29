@@ -1886,4 +1886,31 @@ mod tests {
         assert!(!w.can_confirm_forward(1));
         assert!(w.can_confirm_forward(3));
     }
+
+    #[test]
+    fn origin_reporting_waiting_is_not_double_counted_while_forwarded() {
+        let mut console = live_tab("/tmp/c", Some("console"), 1);
+        let mut worker = live_tab("/tmp/w", Some("worker"), 2);
+        worker.status = crate::Status::Waiting;
+        console.status = crate::Status::Idle;
+        let ws = crate::Workspace::new("proj", vec![console, worker]);
+        let mut app = Rusterm::new(vec![ws]);
+        app.asks.waiting.push(make_waiting("fwd-1", 2, 1));
+        mark(&mut app, 2);
+        mark(&mut app, 1);
+
+        assert_eq!(app.workspaces[0].count(crate::Status::Waiting), 1);
+        assert_eq!(
+            app.workspaces[0].sessions[1].shown_status(),
+            crate::Status::Running
+        );
+        assert_eq!(
+            app.workspaces[0].sessions[0].shown_status(),
+            crate::Status::Waiting
+        );
+        // Select worker first, then Cmd+J must move to console (not stay on worker).
+        app.workspaces[0].selected = 1;
+        app.select_next_waiting();
+        assert_eq!(app.workspaces[0].selected, 0);
+    }
 }
