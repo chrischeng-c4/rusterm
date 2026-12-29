@@ -1492,6 +1492,13 @@ impl DaemonState {
         .map_err(|err| err.to_string())?;
 
         let transport = Arc::new(InProcessTransport::new(terminal));
+        let os_adapter = crate::loops::OsConversationAdapter::new(Arc::new(
+            crate::loops::NoopOsEvidenceQuery,
+        ));
+        let default_producer: LoopConversationProducer = Arc::new(move |live_job| {
+            let job = live_job?;
+            os_adapter.resolve_for_job(job, None)
+        });
         let managed = Arc::new(ManagedSession {
             id,
             tab_id,
@@ -1504,7 +1511,7 @@ impl DaemonState {
             last_resize: Mutex::new(None),
             question_state: Mutex::new(crate::loops::QuestionState::Unverifiable),
             conversation_id: Mutex::new(None),
-            conversation_producer: Mutex::new(None),
+            conversation_producer: Mutex::new(Some(default_producer)),
             loop_delivery_active: Mutex::new(false),
             loop_delivery_held: Mutex::new(false),
             transport,
@@ -3176,7 +3183,20 @@ mod tests {
         assert_eq!(p1.observe().conversation_id, None);
         assert_eq!(p2.observe().conversation_id, None);
 
-        state.set_loop_conversation_id(s1.id, Some("conv-trusted-1".into()));
+        // Cache alone without live producer evidence MUST stay None (fail-closed).
+        state.set_loop_conversation_id(s1.id, Some("conv-cached-only".into()));
+        assert_eq!(
+            p1.observe().conversation_id,
+            None,
+            "cached conversation_id without live evidence must never be trusted"
+        );
+        assert_eq!(p2.observe().conversation_id, None);
+
+        // Explicit synthetic live producer on s1 resolves conv-trusted-1; s2 stays None.
+        state.set_loop_conversation_producer(
+            s1.id,
+            Some(Arc::new(|_job| Some("conv-trusted-1".to_owned()))),
+        );
         assert_eq!(
             p1.observe().conversation_id.as_deref(),
             Some("conv-trusted-1")

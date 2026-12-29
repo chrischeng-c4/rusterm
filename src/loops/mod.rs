@@ -3,10 +3,14 @@
 
 mod daemon;
 mod identity;
+mod os_source;
 mod store;
 
 pub use daemon::{DaemonLoopDriver, LoopRunResult, LoopTabPort};
 pub use identity::{AgentKind, ConversationResolver, LiveConversationSource, SyntheticAgentRecord};
+pub use os_source::{
+    ClaudePidMeta, NoopOsEvidenceQuery, OsConversationAdapter, OsEvidenceQuery, OsProcessEntry,
+};
 pub use store::FileLoopStore;
 
 use serde::{Deserialize, Serialize};
