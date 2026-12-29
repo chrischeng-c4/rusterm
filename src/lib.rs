@@ -6721,13 +6721,14 @@ fn shortcuts(
 fn next_waiting(state: Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
+        let mut prev_cur = None;
         let mut unlocked_here = false;
         state.1.update(|h| {
-            if let Some(cur) = h
+            prev_cur = h
                 .current()
                 .and_then(Workspace::current)
-                .and_then(|s| s.live)
-            {
+                .and_then(|s| s.live);
+            if let Some(cur) = prev_cur {
                 if h.asks.notice_locked.contains(&cur) && h.asks.of(cur).is_some() {
                     unlocked_here = ask::window::unlock_notice(h, cur);
                 }
@@ -6735,6 +6736,9 @@ fn next_waiting(state: Shared, ui: &Ui) -> Action {
         });
         if !unlocked_here {
             show(state.1, &ui, |h| {
+                if let Some(prev) = prev_cur {
+                    h.asks.notice_locked.remove(&prev);
+                }
                 h.select_next_waiting();
                 if let Some(cur) = h
                     .current()

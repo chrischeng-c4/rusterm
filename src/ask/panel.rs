@@ -315,7 +315,7 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
     // What became of an earlier question stays above the next one.
     if let Some(copy) = app.asks.notices.get(&id) {
         let back = app.asks.went_back.contains(&id);
-        let locked = app.asks.notice_locked.contains(&id) && waiting.is_some();
+        let locked = app.asks.notice_locked.contains(&id);
         shown.push(left(copy.join("\n\n"), back, locked, &of));
     }
     if let Some(returned_msg) = app.asks.returned.get(&id) {
@@ -1746,6 +1746,28 @@ fn returned_banner(message: &str, of: &Of) -> V {
     )
 }
 
+fn notice_escape(of: &Of) -> impl Fn(&KeyPress) -> Option<Action> + 'static {
+    let of = of.clone();
+    move |press| {
+        of.clear_pending_pointer();
+        if matches!(press.key, Key::Enter | Key::Space) && (press.repeat || !unmodified(press)) {
+            return Some(of.does(Act::Noop));
+        }
+        if press.key == Key::Escape && unmodified(press) {
+            let shared = of.shared;
+            let id = of.id;
+            let sessions = Rc::clone(&of.sessions);
+            return Some(action(move || {
+                shared.1.update(|app| {
+                    app.asks.notice_locked.remove(&id);
+                });
+                sessions.focus(Some(id));
+            }));
+        }
+        None
+    }
+}
+
 /// The caller left before the answer.
 fn left(copy: String, back: bool, locked: bool, of: &Of) -> V {
     let (title, about) = match back {
@@ -1800,8 +1822,8 @@ fn left(copy: String, back: bool, locked: bool, of: &Of) -> V {
         [
             symbol("ask-notice-symbol", MaterialSymbol::Info, ON_SURFACE),
             lines,
-            copy.on_key(panel_escape(of)),
-            close.on_key(panel_escape(of)),
+            copy.on_key(notice_escape(of)),
+            close.on_key(notice_escape(of)),
         ],
     );
     let keys = of.clone();

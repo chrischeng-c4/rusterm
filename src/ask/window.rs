@@ -673,10 +673,12 @@ pub(crate) fn handle_dead_session(
     affected.sort_unstable();
     affected.dedup();
     for tab in affected {
-        if affected_shown.contains(&tab) && app.asks.of(tab).is_some() {
+        if affected_shown.contains(&tab) {
             app.asks.notice_locked.insert(tab);
-            if let Some(line) = app.asks.freshen(tab) {
-                timers.push((tab, line));
+            if app.asks.of(tab).is_some() {
+                if let Some(line) = app.asks.freshen(tab) {
+                    timers.push((tab, line));
+                }
             }
         }
         mark(app, tab);
@@ -939,9 +941,11 @@ pub(crate) fn left(shared: Shared, sessions: &Rc<Sessions>, params: &Value) {
         } else {
             h.asks.keep_on(answering, &one, back);
         }
-        if shown && h.asks.of(answering).is_some() {
+        if shown && (h.asks.of(answering).is_some() || origin != answering) {
             h.asks.notice_locked.insert(answering);
-            next = h.asks.freshen(answering).map(|line| (answering, line));
+            if h.asks.of(answering).is_some() {
+                next = h.asks.freshen(answering).map(|line| (answering, line));
+            }
         }
         mark(h, answering);
         if origin != answering {
