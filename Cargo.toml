@@ -24,6 +24,7 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.40.2", default-features = false }
+rsqlite = { package = "rsqlite-db", git = "https://github.com/chrischeng-c4/rsqlite.git", rev = "d266e5d2ed01e58ba6716eea9faa4b7633273185" }
 sha2 = "0.11"
 surface = { git = "https://github.com/chrischeng-c4/surface", rev = "a764d70136d16533dde36c7f1848c527291a4609" }
 surface-app = { git = "https://github.com/chrischeng-c4/surface", rev = "a764d70136d16533dde36c7f1848c527291a4609" }

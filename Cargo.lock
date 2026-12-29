@@ -1298,6 +1298,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1943,6 +1955,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsqlite-db"
+version = "0.5.0"
+source = "git+https://github.com/chrischeng-c4/rsqlite.git?rev=d266e5d2ed01e58ba6716eea9faa4b7633273185#d266e5d2ed01e58ba6716eea9faa4b7633273185"
+dependencies = [
+ "nix",
+]
+
+[[package]]
 name = "rusqlite"
 version = "0.40.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1988,6 +2008,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "pollster",
+ "rsqlite-db",
  "rusqlite",
  "security-framework",
  "serde",
