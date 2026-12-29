@@ -720,7 +720,7 @@ impl ManagedLoopTabPort {
                 .loop_delivery_held
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if *held {
+            if *held || !self.session.can_acquire_delivery_lock() {
                 return Err(crate::loops::LoopError::DuplicateAttempt);
             }
             // Re-check all safety gates while holding the delivery lock so a
@@ -1181,6 +1181,20 @@ struct ManagedSession {
 }
 
 impl ManagedSession {
+    /// Rejects new delivery locks while buffered human batches or `Terminal`'s
+    /// bounded `deferred_replay` reserve have not yet drained into the PTY FIFO.
+    fn can_acquire_delivery_lock(&self) -> bool {
+        if !self
+            .buffered_human_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+        {
+            return false;
+        }
+        !self.transport.terminal().has_deferred_replay()
+    }
+
     /// Single shared replay-and-unlock path for both `ManagedLoopTabPort` and
     /// `LoopDeliveryGuard`. Replays buffered human keys into the PTY FIFO
     /// **while `loop_delivery_held` is still held** so no subsequent
@@ -1583,7 +1597,7 @@ impl DaemonState {
             .loop_delivery_held
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if *held {
+        if *held || !session.can_acquire_delivery_lock() {
             return None;
         }
         *held = true;
@@ -2580,6 +2594,14 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if *_held {
+                if bytes.is_empty() {
+                    return DaemonResponse::Ok;
+                }
+                if session.transport.terminal().input_closed() {
+                    return DaemonResponse::Error {
+                        message: "terminal input is closed".into(),
+                    };
+                }
                 let mut q = session
                     .buffered_human_keys
                     .lock()
@@ -2590,12 +2612,9 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
                         message: "buffered human key queue is full".into(),
                     };
                 }
-                let non_empty = !bytes.is_empty();
                 q.push_back(bytes);
                 drop(q);
-                if non_empty {
-                    session.transport.record_buffered_user_input_seq();
-                }
+                session.transport.record_buffered_user_input_seq();
                 return DaemonResponse::Ok;
             }
             // If an extreme full-reserve WouldBlock left un-replayed batches,
@@ -5455,7 +5474,8 @@ mod tests {
                 .transport
                 .terminal()
                 .set_test_force_would_block(false);
-            let received = capture.wait_for_len(MAX_BUFFERED_HUMAN_KEYS + 1, Duration::from_secs(2));
+            let received =
+                capture.wait_for_len(MAX_BUFFERED_HUMAN_KEYS + 1, Duration::from_secs(2));
             let stranded = session
                 .buffered_human_keys
                 .lock()

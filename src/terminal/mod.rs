@@ -195,6 +195,11 @@ impl Default for Input {
 }
 
 impl Input {
+    fn record_write(&mut self, bytes: &[u8]) {
+        self.seq += 1;
+        self.ends_line = prompt::ends_line(bytes);
+    }
+
     /// Queues bytes that a user or a program on their behalf sends. The
     /// answers to terminal queries do not count.
     fn take(&mut self, bytes: &[u8]) {
@@ -202,8 +207,18 @@ impl Input {
             return;
         }
         self.bytes.extend(bytes);
-        self.seq += 1;
-        self.ends_line = prompt::ends_line(bytes);
+        self.record_write(bytes);
+    }
+
+    /// Queues an already-accepted human replay batch into the bounded reserve
+    /// using the exact same `seq`/`ends_line` update as [`Self::take`].
+    /// `Io::write` moves raw bytes out without calling `record_write` again.
+    fn take_deferred_replay(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.deferred_replay.extend(bytes);
+        self.record_write(bytes);
     }
 }
 
@@ -312,7 +327,7 @@ impl Shared {
         if input.deferred_replay.len().saturating_add(bytes.len()) > REPLAY_RESERVE_LIMIT {
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
-        input.deferred_replay.extend(bytes);
+        input.take_deferred_replay(bytes);
         drop(input);
         self.queue.wake();
         Ok(())
@@ -464,6 +479,17 @@ impl Terminal {
     /// `WouldBlock` so `Io::write` flushes it automatically on `EVFILT_WRITE`.
     pub(crate) fn write_reserved_replay(&self, bytes: &[u8]) -> std::io::Result<()> {
         self.shared.write_reserved_replay(bytes)
+    }
+
+    /// Whether the program side of the PTY input stream is permanently closed.
+    pub(crate) fn input_closed(&self) -> bool {
+        self.shared.input().closed
+    }
+
+    /// Whether previously accepted human replay bytes are still waiting in the
+    /// bounded `EVFILT_WRITE` reserve.
+    pub(crate) fn has_deferred_replay(&self) -> bool {
+        !self.shared.input().deferred_replay.is_empty()
     }
 
     #[cfg(test)]
