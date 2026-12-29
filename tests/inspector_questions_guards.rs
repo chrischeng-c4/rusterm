@@ -1,0 +1,716 @@
+//! Isolated headless RED tests for three #501/#504 Inspector Questions guard gaps:
+//!
+//! 1. `ask-go-console` must unlock a safe cancellation notice and arm the 220ms
+//!    confirmation guard for both locked and unlocked destinations so immediate
+//!    `Enter`/`Space` cannot misfire (`src/ask/panel.rs:1614-1635`).
+//! 2. Clicking the `Questions` tab from another Inspector page must focus
+//!    `ask-notice` and block stray keys while Path B `notice_locked` is active,
+//!    and stay on the terminal when unlocked (`src/process_page.rs:253-264`).
+//! 3. Clicking `ask-notice-dismiss` in narrow overlay mode must close the
+//!    overlay and return focus to the terminal, matching `Esc`
+//!    (`src/ask/panel.rs:1770-1778`).
+//!
+//! Uses synthetic data and isolated temporary sockets/homes only.
+
+#[path = "support/home.rs"]
+mod home;
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use home::Alone;
+use rusterm::cli::send_request;
+use rusterm::notify::NoopNotifier;
+use rusterm::terminal::SpawnOptions;
+use rusterm::Launch;
+use serde_json::{json, Value};
+use surface_app::{Event, Key, KeyPress, Modifiers};
+use surface_platform::Clipboard;
+use weave_desktop::testing::Harness;
+
+const BIN: &str = env!("CARGO_BIN_EXE_rusterm");
+const LIMIT: Duration = Duration::from_secs(20);
+const WIDE: (f32, f32) = (1280., 800.);
+const NARROW: (f32, f32) = (900., 800.);
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn socket_path(label: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = PathBuf::from(format!(
+        "/tmp/rt-iqg-{label}-{}-{n}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+#[derive(Clone)]
+struct Caller {
+    socket: PathBuf,
+    session: u64,
+    profile: String,
+}
+
+struct Window {
+    harness: Harness,
+    socket: PathBuf,
+}
+
+impl Window {
+    fn open(size: (f32, f32)) -> Self {
+        let daemon = socket_path("no-daemon");
+        let socket = socket_path("window");
+        let for_app = socket.clone();
+        let clipboard = Clipboard::memory();
+        let notifier: Arc<dyn rusterm::notify::Notifier> = Arc::new(NoopNotifier);
+        let harness = Harness::open(size.0, size.1, move |wake| {
+            rusterm::live_app_with_daemon_and_control(
+                move || wake.wake(),
+                || {
+                    let mut options = SpawnOptions::new("/bin/sh", "/tmp")
+                        .env("PATH", "/usr/bin:/bin")
+                        .env("PS1", "$ ");
+                    options.alone();
+                    Ok(Launch {
+                        options,
+                        fallback: false,
+                    })
+                },
+                clipboard.clone(),
+                None,
+                Arc::clone(&notifier),
+                daemon.clone(),
+                Some(for_app.clone()),
+            )
+        });
+        Self { harness, socket }
+    }
+
+    fn rpc(&mut self, method: &str, params: Value) -> Value {
+        let socket = self.socket.clone();
+        let name = method.to_owned();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || tx.send(send_request(&socket, &name, params)));
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            if let Ok(result) = rx.try_recv() {
+                return result.unwrap_or_else(|why| panic!("{method}: {why}"));
+            }
+            assert!(Instant::now() < deadline, "no answer to {method}");
+            self.harness.take_wake(Duration::from_millis(10));
+        }
+    }
+
+    fn first_caller(&mut self) -> Caller {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let tabs = self.rpc("tab.list", json!({}));
+            let tab = &tabs["tabs"][0];
+            if let (Some(session), Some(profile)) =
+                (tab["session_id"].as_u64(), tab["profile_id"].as_str())
+            {
+                return Caller {
+                    socket: self.socket.clone(),
+                    session,
+                    profile: profile.to_owned(),
+                };
+            }
+            assert!(Instant::now() < deadline, "first shell did not start");
+            self.harness.take_wake(Duration::from_millis(20));
+        }
+    }
+
+    fn open_tab(&mut self, session_name: &str) -> Caller {
+        let opened = self.rpc(
+            "tab.open",
+            json!({ "session_name": session_name, "focus": false }),
+        );
+        let session = opened["session_id"].as_u64().expect("session_id");
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let status = self.rpc("tab.status", json!({ "session_id": session }));
+            if let Some(profile) = status["profile_id"].as_str() {
+                return Caller {
+                    socket: self.socket.clone(),
+                    session,
+                    profile: profile.to_owned(),
+                };
+            }
+            assert!(Instant::now() < deadline, "tab {session} not ready");
+            self.harness.take_wake(Duration::from_millis(20));
+        }
+    }
+
+    fn focus_tab(&mut self, caller: &Caller) {
+        self.rpc("tab.focus", json!({ "session_id": caller.session }));
+        self.harness.draw();
+    }
+
+    fn open_tab_menu(&mut self, index: usize) {
+        self.harness.draw();
+        let id = format!("session-{index}");
+        let node = self
+            .harness
+            .runtime()
+            .dom()
+            .by_id(&id)
+            .unwrap_or_else(|| panic!("no tab node {id}"));
+        let bounds = self.harness.runtime().computed().expect("layout").nodes[node.index()].bounds;
+        self.harness
+            .runtime_mut()
+            .dispatch(Event::SecondaryDown {
+                x: bounds.x + bounds.width * 0.5,
+                y: bounds.y + bounds.height * 0.5,
+            })
+            .expect("right click tab");
+        self.harness.draw();
+        self.harness.draw();
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.harness.runtime().dom().by_id(id).is_some()
+    }
+
+    fn node_text(&self, id: &str) -> String {
+        let dom = self.harness.runtime().dom();
+        let node = dom
+            .by_id(id)
+            .unwrap_or_else(|| panic!("no node {id} is shown"));
+        let data = dom.get(node).expect("node data");
+        if let Some(val) = data.text_value() {
+            return val.to_owned();
+        }
+        let mut out = String::new();
+        let mut stack = vec![node];
+        while let Some(cur) = stack.pop() {
+            let d = dom.get(cur).expect("descendant");
+            if let Some(val) = d.text_value() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(val);
+            }
+            let children: Vec<_> = dom.children(cur).collect();
+            stack.extend(children.into_iter().rev());
+        }
+        if out.is_empty() {
+            data.name().to_owned()
+        } else {
+            out
+        }
+    }
+
+    fn texts(&self) -> String {
+        let nodes = self.harness.runtime().snapshot().dom.nodes;
+        let mut all = String::new();
+        for node in &nodes {
+            all.push_str(node.name());
+            all.push('\n');
+            all.push_str(node.text_value().unwrap_or_default());
+            all.push('\n');
+        }
+        all
+    }
+
+    fn until(&mut self, what: &str, mut done: impl FnMut(&Self) -> bool) {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            self.harness.draw();
+            if done(self) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}:\n{}", self.texts());
+            self.harness.take_wake(Duration::from_millis(10));
+        }
+    }
+
+    fn shows(&mut self, id: &str) {
+        self.until(id, |w| w.has(id));
+    }
+
+    fn gone(&mut self, id: &str) {
+        self.until(&format!("{id} gone"), |w| !w.has(id));
+    }
+
+    fn press(&mut self, id: &str) {
+        self.shows(id);
+        let deadline = Instant::now() + LIMIT;
+        while let Err(why) = self.harness.runtime_mut().activate(id) {
+            assert!(Instant::now() < deadline, "{id}: {why:?}");
+            self.harness.take_wake(Duration::from_millis(20));
+            self.harness.draw();
+        }
+        self.harness.draw();
+    }
+
+    fn open_questions(&mut self) {
+        if !self.has("inspector-pane") {
+            self.press("inspector-toggle-btn");
+        }
+        self.shows("inspector-pane");
+        if !self.has("inspector-questions") {
+            self.shows("inspector-tab-questions");
+            self.press("inspector-tab-questions");
+        }
+        self.shows("inspector-questions");
+    }
+
+    fn focus_id(&mut self, id: &str) {
+        self.shows(id);
+        let runtime = self.harness.runtime_mut();
+        runtime.queue().focus(id);
+        runtime.flush().expect("flush focus");
+        self.harness.draw();
+        assert_eq!(
+            self.focused().as_deref(),
+            Some(id),
+            "expected focus on {id}"
+        );
+    }
+
+    fn focused(&self) -> Option<String> {
+        self.harness.runtime().focused().map(str::to_owned)
+    }
+
+    fn key(&mut self, key: Key, modifiers: Modifiers) {
+        let press = KeyPress::new(key, modifiers);
+        let runtime = self.harness.runtime_mut();
+        if modifiers.meta {
+            assert!(runtime.shortcut(&press).expect("shortcut"));
+        } else {
+            runtime.key(&press).expect("key");
+        }
+        self.harness.settle(Duration::from_millis(50), LIMIT);
+        self.harness.draw();
+    }
+
+    fn key_raw(&mut self, key: Key, modifiers: Modifiers) {
+        let press = KeyPress::new(key, modifiers);
+        self.harness.runtime_mut().key(&press).expect("key");
+        self.harness.draw();
+    }
+
+    fn end_of(&mut self, mut child: Child) -> (i32, String, String) {
+        let deadline = Instant::now() + LIMIT;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("child") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "command did not finish");
+            self.harness.take_wake(Duration::from_millis(10));
+            self.harness.draw();
+        };
+        let mut out = String::new();
+        let mut err = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
+        (status.code().unwrap_or(-1), out, err)
+    }
+
+    fn answer_of(&mut self, child: Child) -> Value {
+        let (code, out, err) = self.end_of(child);
+        assert_eq!(code, 0, "{err}");
+        serde_json::from_str(&out).unwrap_or_else(|why| panic!("{why}: {out}"))
+    }
+}
+
+impl Caller {
+    fn ask(&self, question: &Value) -> Child {
+        let mut cmd = Command::new(BIN);
+        cmd.alone();
+        cmd.env("RUSTERM_SOCKET", &self.socket)
+            .env("RUSTERM_SESSION_ID", self.session.to_string())
+            .env("RUSTERM_PROFILE_ID", &self.profile)
+            .arg("ask")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("rusterm ask starts");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(question.to_string().as_bytes())
+            .expect("write question");
+        child
+    }
+}
+
+fn question(name: &str, text: &str, labels: &[&str]) -> Value {
+    json!({
+        "questions": [{
+            "name": name,
+            "question": text,
+            "options": labels
+                .iter()
+                .map(|l| json!({"label": l, "description": format!("About {l}.")}))
+                .collect::<Vec<_>>(),
+        }]
+    })
+}
+
+fn meta() -> Modifiers {
+    Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    }
+}
+
+fn let_pass(window: &mut Window, span: Duration) {
+    let end = Instant::now() + span;
+    while Instant::now() < end {
+        window.harness.take_wake(Duration::from_millis(20));
+        window.harness.draw();
+    }
+}
+
+fn designate_console(window: &mut Window, tab_index: usize) {
+    window.open_tab_menu(tab_index);
+    window.shows("tab-menu-console");
+    window.press("tab-menu-console");
+}
+
+#[test]
+fn go_to_console_unlocks_notice_and_arms_220ms_guard_for_both_locked_and_unlocked() {
+    let mut window = Window::open(WIDE);
+    let console = window.first_caller();
+    let w1 = window.open_tab("auth-worker");
+    let w2 = window.open_tab("billing-worker");
+    designate_console(&mut window, 0);
+
+    // Part A — locked destination: kill q1 while q2 waits behind ask-notice.
+    let mut q1 = w1.ask(&question("First", "First locked?", &["A", "B"]));
+    window.shows("inspector-waiting-dot");
+    window.key(Key::Character("j".into()), meta());
+    window.shows("ask-panel");
+    let mut q2 = w2.ask(&question("Second", "Second after lock?", &["C", "D"]));
+    window.until("q2 queued", |w| {
+        w.has("ask-queue-count") && w.node_text("ask-queue-count") == "Pending 1 / 2"
+    });
+    q1.kill().unwrap();
+    q1.wait().unwrap();
+    window.shows("ask-notice");
+    assert_eq!(window.focused().as_deref(), Some("ask-notice"));
+
+    // Navigate from worker origin card via `ask-go-console`.
+    window.focus_tab(&w2);
+    window.open_questions();
+    window.shows("ask-forwarded");
+    window.press("ask-go-console");
+    window.harness.settle(Duration::from_millis(50), LIMIT);
+    window.harness.draw();
+
+    // Must unlock into q2's option AND arm the 220ms confirmation guard so
+    // immediate Enter/Space do not pick/advance right after arrival.
+    assert_eq!(
+        window.focused().as_deref(),
+        Some("ask-option-0"),
+        "ask-go-console must unlock safe notice into option focus"
+    );
+    window.key_raw(Key::Enter, Modifiers::default());
+    window.key_raw(Key::Space, Modifiers::default());
+    assert_eq!(
+        window.focused().as_deref(),
+        Some("ask-option-0"),
+        "immediate Enter/Space right after ask-go-console must be blocked by 220ms guard"
+    );
+    assert!(q2.try_wait().unwrap().is_none());
+
+    // After the guard passes, answering q2 succeeds cleanly.
+    let_pass(&mut window, Duration::from_millis(260));
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(window.answer_of(q2)["answers"][0]["chosen"], json!(["C"]));
+    window.press("ask-notice-dismiss");
+
+    // Part B — unlocked destination: no cancellation notice lock present.
+    let mut q3 = w1.ask(&question("Third", "Unlocked jump?", &["E", "F"]));
+    window.until("q3 shown", |w| {
+        w.has("ask-panel") && w.node_text("ask-question") == "Unlocked jump?"
+    });
+    window.focus_tab(&w1);
+    window.open_questions();
+    window.shows("ask-forwarded");
+    window.press("ask-go-console");
+    window.harness.settle(Duration::from_millis(50), LIMIT);
+    window.harness.draw();
+
+    assert_eq!(window.focused().as_deref(), Some("ask-option-0"));
+    window.key_raw(Key::Enter, Modifiers::default());
+    window.key_raw(Key::Space, Modifiers::default());
+    assert_eq!(
+        window.focused().as_deref(),
+        Some("ask-option-0"),
+        "unlocked ask-go-console must also arm 220ms guard against immediate Enter/Space"
+    );
+    assert!(q3.try_wait().unwrap().is_none());
+
+    let_pass(&mut window, Duration::from_millis(260));
+    window.press("ask-option-1");
+    window.press("ask-send");
+    assert_eq!(window.answer_of(q3)["answers"][0]["chosen"], json!(["F"]));
+    let _ = console;
+}
+
+#[test]
+fn switching_to_questions_focuses_locked_notice_and_blocks_keys_while_unlocked_stays_on_terminal() {
+    let mut window = Window::open(WIDE);
+    let console = window.first_caller();
+    let console_term = format!("terminal-input-{}", console.session);
+    let w1 = window.open_tab("auth-worker");
+    let w2 = window.open_tab("billing-worker");
+    designate_console(&mut window, 0);
+
+    // Queue q1 and q2 on console, switch to Overview, and focus console terminal.
+    let mut q1 = w1.ask(&question("First", "First q?", &["A", "B"]));
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
+    window.shows("ask-panel");
+    let mut q2 = w2.ask(&question("Second", "Second q?", &["C", "D"]));
+    window.until("q2 queued", |w| {
+        w.has("ask-queue-count") && w.node_text("ask-queue-count") == "Pending 1 / 2"
+    });
+    window.press("inspector-tab-overview");
+    window.focus_id(&console_term);
+
+    // Path B: caller cancels while user is in Overview + terminal -> focus stays on terminal.
+    q1.kill().unwrap();
+    q1.wait().unwrap();
+    window.shows("inspector-waiting-dot");
+    assert_eq!(
+        window.focused().as_deref(),
+        Some(console_term.as_str()),
+        "Path B cancel on Overview must not steal focus from terminal"
+    );
+
+    // Switching back from Overview to Questions while Path B notice_locked is active
+    // must focus `ask-notice` and trap Enter/Space/Tab/digits so q2 cannot be answered.
+    window.press("inspector-tab-questions");
+    window.shows("ask-notice");
+    window.harness.settle(Duration::from_millis(50), LIMIT);
+    window.harness.draw();
+    assert_eq!(
+        window.focused().as_deref(),
+        Some("ask-notice"),
+        "switching to Questions with active Path B lock must focus ask-notice"
+    );
+    window.key(Key::Enter, Modifiers::default());
+    window.key(Key::Space, Modifiers::default());
+    window.key(Key::Tab, Modifiers::default());
+    window.key(Key::Character("1".into()), Modifiers::default());
+    assert_eq!(window.focused().as_deref(), Some("ask-notice"));
+    assert!(q2.try_wait().unwrap().is_none(), "q2 must stay locked");
+
+    // Unlock via ⌘J, answer q2, and clear the notice.
+    window.key(Key::Character("j".into()), meta());
+    let_pass(&mut window, Duration::from_millis(260));
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(window.answer_of(q2)["answers"][0]["chosen"], json!(["C"]));
+    window.press("ask-notice-dismiss");
+
+    // Unlocked case: switching from Overview to Questions leaves focus on terminal.
+    let mut q3 = w1.ask(&question("Third", "Unlocked q?", &["E", "F"]));
+    window.until("q3 shown", |w| {
+        w.has("ask-panel") && w.node_text("ask-question") == "Unlocked q?"
+    });
+    window.press("inspector-tab-overview");
+    window.focus_id(&console_term);
+    window.press("inspector-tab-questions");
+    window.shows("ask-panel");
+    window.harness.settle(Duration::from_millis(50), LIMIT);
+    window.harness.draw();
+    assert_eq!(
+        window.focused().as_deref(),
+        Some(console_term.as_str()),
+        "switching to Questions without notice lock must keep terminal focus"
+    );
+    let _ = q3.kill();
+    let _ = q3.wait();
+}
+
+#[test]
+fn narrow_overlay_dismiss_notice_closes_overlay_and_returns_focus_to_terminal() {
+    let mut window = Window::open(NARROW);
+    let caller = window.first_caller();
+    let term_id = format!("terminal-input-{}", caller.session);
+
+    let mut asked = caller.ask(&question("Narrow", "Cancel in narrow?", &["Yes", "No"]));
+    window.shows("inspector-waiting-dot");
+    window.key(Key::Character("j".into()), meta());
+    window.shows("inspector-pane");
+    window.shows("ask-panel");
+
+    asked.kill().unwrap();
+    asked.wait().unwrap();
+    window.shows("ask-notice");
+    assert_eq!(window.focused().as_deref(), Some("ask-notice"));
+
+    // Dismissing the notice inside narrow overlay must behave like Esc:
+    // remove the notice, close the overlay, and return focus to the terminal.
+    window.press("ask-notice-dismiss");
+    window.gone("ask-notice");
+    window.gone("inspector-pane");
+    assert_eq!(
+        window.focused().as_deref(),
+        Some(term_id.as_str()),
+        "dismissing notice in narrow overlay must close overlay and focus terminal"
+    );
+}
+
+fn assert_shortcut_hint_untruncated(size: (f32, f32)) {
+    use surface::TextMeasurer as _;
+
+    let multi_q = json!({
+        "questions": [
+            {
+                "name": "Flags",
+                "question": "Which flags should be enabled?",
+                "multiple": true,
+                "options": [
+                    {"label": "Alpha", "description": "First option."},
+                    {"label": "Beta", "description": "Second option."},
+                    {"label": "Gamma", "description": "Third option."},
+                    {"label": "Delta", "description": "Fourth option."}
+                ]
+            },
+            {
+                "name": "Mode",
+                "question": "Which mode?",
+                "multiple": false,
+                "options": [
+                    {"label": "Safe", "description": "Safe mode."},
+                    {"label": "Fast", "description": "Fast mode."}
+                ]
+            }
+        ]
+    });
+
+    let mut window = Window::open(size);
+    let caller = window.first_caller();
+    let mut asked = caller.ask(&multi_q);
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
+    window.shows("ask-panel");
+
+    let mut fonts = surface_wgpu::TextSystem::default();
+    for font in rusterm::fonts() {
+        fonts.add_font(font);
+    }
+
+    let runtime = window.harness.runtime_mut();
+    runtime.set_viewport(size.0, size.1).expect("viewport");
+    for _ in 0..4 {
+        runtime
+            .render_extended(size.0, size.1, &mut fonts)
+            .expect("frame");
+    }
+
+    let dom = runtime.dom();
+    let layout = runtime.computed().expect("layout");
+    let panel_node = dom.by_id("ask-panel").expect("ask-panel");
+    let panel_bounds = layout.nodes[panel_node.index()].bounds;
+
+    // Locate the rendered shortcut hint node strictly inside `ask-panel`
+    // by its real text content (includes advance + Esc hints).
+    let mut found_hint = None;
+    let mut stack = vec![panel_node];
+    while let Some(cur) = stack.pop() {
+        let d = dom.get(cur).expect("descendant");
+        let text = d
+            .text_value()
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| d.name());
+        if text.contains("Pick & next") && text.contains("Esc Terminal") {
+            found_hint = Some((
+                text.to_owned(),
+                layout.nodes[cur.index()].bounds,
+                d.style().text_style(),
+                d.text_wrap_mode(),
+            ));
+            break;
+        }
+        stack.extend(dom.children(cur));
+    }
+
+    let (hint_text, hint_bounds, hint_style, hint_wrap) =
+        found_hint.expect("shortcut hint containing advance and Esc must render in ask-panel");
+    assert!(
+        hint_bounds.width > 0.,
+        "{size:?}: shortcut hint has zero width: {hint_bounds:?}"
+    );
+    let (single_w, _) = fonts.measure_text(&hint_text, &hint_style, None);
+    let (_, wrapped_h) =
+        fonts.measure_text(&hint_text, &hint_style, Some(hint_bounds.width.max(1.)));
+
+    // When the single-line text exceeds its box width, wrapping must be enabled
+    // explicitly and any line limit must accommodate the full wrapped line count
+    // (prevents a fake-green fix that leaves wrap unset or clamps lines).
+    if single_w > hint_bounds.width {
+        let wrap = hint_wrap
+            .expect("shortcut hint exceeds box width and must explicitly enable wrapping");
+        let (_, one_line_h) = fonts.measure_text("A", &hint_style, None);
+        let needed_lines = (wrapped_h / one_line_h.max(1.)).ceil() as u16;
+        if let Some(limit) = wrap.line_limit() {
+            assert!(
+                limit >= needed_lines,
+                "{size:?}: shortcut hint needs {needed_lines} lines (wrapped_h={wrapped_h:.1}, one_line_h={one_line_h:.1}) but max_lines={limit}"
+            );
+        }
+    }
+
+    // The rendered hint box must be tall enough to show the entire text
+    // without single-line ellipsis truncation at the actual column width.
+    assert!(
+        hint_bounds.height + 1. >= wrapped_h,
+        "{size:?}: shortcut hint truncates ({hint_text:?}): bounds={hint_bounds:?}, single_line_w={single_w:.1}, wrapped_h={wrapped_h:.1}"
+    );
+    assert!(
+        hint_bounds.y + hint_bounds.height <= panel_bounds.y + panel_bounds.height
+            && hint_bounds.y + hint_bounds.height <= size.1,
+        "{size:?}: shortcut hint clipped: {hint_bounds:?} in {panel_bounds:?}"
+    );
+
+    // Footer buttons must also remain unclipped inside the panel and viewport.
+    for id in ["ask-fold", "ask-close", "ask-own", "ask-send"] {
+        let node = dom.by_id(id).unwrap_or_else(|| panic!("no {id}"));
+        let at = layout.nodes[node.index()].bounds;
+        assert!(
+            at.x >= panel_bounds.x
+                && at.x + at.width <= panel_bounds.x + panel_bounds.width
+                && at.y >= panel_bounds.y
+                && at.y + at.height <= panel_bounds.y + panel_bounds.height
+                && at.y + at.height <= size.1,
+            "{size:?} {id}: {at:?} in {panel_bounds:?}"
+        );
+    }
+
+    let _ = asked.kill();
+    let _ = asked.wait();
+}
+
+#[test]
+fn shortcut_hint_fits_without_truncation_in_wide_inspector() {
+    assert_shortcut_hint_untruncated(WIDE);
+}
+
+#[test]
+fn shortcut_hint_fits_without_truncation_in_short_narrow_overlay() {
+    assert_shortcut_hint_untruncated((900., 600.));
+}
