@@ -79,7 +79,7 @@ A delivery is blocked (nothing typed) whenever **any** of the following holds:
 6. Any OSC 7501 record is `Working` or `Blocked`. Waiting state.
 7. The **source tab has any active question** (`ask.user` panel — **including when routed to the workspace console or folded/collapsed**), **or question state cannot be checked/verified**. Waiting state.
 8. The tab is sleeping or `not_started` (same-conversation mode never starts a tab). Waiting state.
-9. Any binding mismatch (**channel, profile, `tab_id`, `conversation_id`, or live job changed**) → delivery is blocked, pending catch-up is cleared, and the loop pauses with status **「停止」** and the reason recorded.
+9. Any **permanent 4-part binding** mismatch (**channel, profile, `tab_id`, or `conversation_id` changed**) → delivery is blocked, pending catch-up is cleared, and the loop pauses with status **「停止」** and the reason recorded. *(A `live job` / generation change after restart with the same conversation waits for the new job's real `Idle`/`Done` evidence instead of stopping; a `live job` / generation change mid-delivery between paste and Enter enters `unknown_after_crash`.)*
 
 *(UI wording distinction: draft/input/busy/asking/not-started/unverifiable states are shown as waiting states — e.g. 「等你清空輸入」; only binding/ownership mismatch is shown as **「停止」**.)*
 
@@ -176,7 +176,7 @@ rusterm loop resume-all [--json]
 | Operation | Effect on `pending` (`missed_count`, `orig_due_at`) | Effect on `unknown_after_crash` (`pending_review`) | Effect on `next_due` | Can trigger immediate send? |
 |---|---|---|---|---|
 | **Run Now** (`loop.run`) | Unchanged if blocked; cleared if delivered | **Refused** (cannot bypass `unknown_after_crash`) | Unchanged if blocked/paused/stopped; `now + interval` if delivered | Only when unpaused, bound, not `unknown_after_crash`, and full gate passes |
-| **Edit** (`loop.update`) | Preserved if still waiting; never converted into a forced send | **Never cleared** (cannot edit away `unknown_after_crash`) | Recomputed to `now + interval` if `interval` changes while active; unchanged if paused | **No** (editing never resends or changes 5-part binding) |
+| **Edit** (`loop.update`) | Preserved if still waiting; never converted into a forced send | **Never cleared** (cannot edit away `unknown_after_crash`) | Recomputed to `now + interval` if `interval` changes while active; unchanged if paused | **No** (editing never resends or changes permanent 4-part binding; `job` + `generation` is checked per delivery) |
 | **Pause** (`loop.pause`) | **Cleared** (`0`, `null`) | **Preserved** (hold stays until resolved) | Suspended until resumed | **No** (never closes running process) |
 | **Resume** (`loop.resume`) | **Cleared** (`0`, `null`) | **Preserved** (remains blocked until resolved) | Recomputed to `now + interval` | **No** |
 | **Remove** (`loop.remove`) | **Cleared** | Snapshot retains `pending_review` if undo is invoked | Removed (stops future scheduling) | **No** (never closes running process) |
