@@ -3097,9 +3097,15 @@ fn forwarded_origin_preserves_independent_permission_and_auth_waiting_visibility
     }
 
     let q_perm = worker_perm.ask(&[], &call(&[question("P", "Perm ask?", &["Yes", "No"])]));
-    let q_auth = worker_auth.ask(&[], &call(&[question("A", "Auth ask?", &["Yes", "No"])]));
-    let q_plain = worker_plain.ask(&[], &call(&[question("Q", "Plain ask?", &["Yes", "No"])]));
     window.focus_tab(&console);
+    window.until("q_perm front on console", |w| {
+        w.texts().contains("Perm ask?")
+    });
+    let q_auth = worker_auth.ask(&[], &call(&[question("A", "Auth ask?", &["Yes", "No"])]));
+    window.until("q_auth queued second on console", |w| {
+        w.texts().contains("Pending 1 / 2")
+    });
+    let q_plain = worker_plain.ask(&[], &call(&[question("Q", "Plain ask?", &["Yes", "No"])]));
     window.until("all 3 queued on console", |w| {
         w.texts().contains("Pending 1 / 3")
     });
