@@ -17,6 +17,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -45,16 +46,40 @@ impl Drop for TempDir {
     }
 }
 
-struct OkStore;
+/// In-memory store recording every persisted snapshot for write-ahead and
+/// restart-recovery verification.
+#[derive(Default)]
+struct RecordingStore {
+    snapshots: Mutex<Vec<Vec<LoopRecord>>>,
+}
 
-impl LoopStore for OkStore {
-    fn save(&self, _records: &[LoopRecord]) -> Result<(), LoopError> {
+impl RecordingStore {
+    fn save_count(&self) -> usize {
+        self.snapshots.lock().expect("lock snapshots").len()
+    }
+
+    fn last_saved(&self) -> Option<Vec<LoopRecord>> {
+        self.snapshots
+            .lock()
+            .expect("lock snapshots")
+            .last()
+            .cloned()
+    }
+}
+
+impl LoopStore for RecordingStore {
+    fn save(&self, records: &[LoopRecord]) -> Result<(), LoopError> {
+        self.snapshots
+            .lock()
+            .expect("lock snapshots")
+            .push(records.to_vec());
         Ok(())
     }
 
     fn load(&self) -> Result<LoadResult, LoopError> {
+        let records = self.last_saved().unwrap_or_default();
         Ok(LoadResult {
-            records: Vec::new(),
+            records,
             corrupt_backup: None,
             warning: None,
         })
@@ -497,34 +522,46 @@ fn run_now_cannot_bypass_individual_pause_global_pause_unknown_or_changed_bindin
         Err(LoopError::Paused)
     );
 
-    // Changed binding blocks Run Now.
+    // Changed binding stops Run Now and leaves the loop paused.
     engine.resume_all(11_000).expect("resume all");
     let wrong_conv = ready_obs("tab-1", "conv-2", job(5, 1));
     assert!(matches!(
         engine.run_now(&caller(), &rec.id, &wrong_conv, 12_000),
         Ok(GateDecision::Stop { .. }) | Err(LoopError::BindingChanged)
     ));
+    assert!(
+        engine
+            .get(&rec.id)
+            .expect("stopped record")
+            .paused_individual
+    );
 
-    // Pending review (unknown_after_crash) blocks Run Now.
-    let ticket = engine
+    // Separate fixture: pending review (unknown_after_crash) blocks Run Now.
+    let mut pending_engine = LoopEngine::new();
+    let pending_store = RecordingStore::default();
+    let p_rec = pending_engine
+        .add(&caller(), spec("tab-9", "conv-9", "lp", "ping", 60_000), 0)
+        .expect("add pending fixture");
+    let ticket = pending_engine
         .begin_delivery(
-            &rec.id,
+            &p_rec.id,
             AttemptSource::Manual,
-            &ready_obs("tab-1", "conv-1", job(5, 1)),
+            &ready_obs("tab-9", "conv-9", job(5, 1)),
             13_000,
-            &OkStore,
+            &pending_store,
         )
         .expect("begin");
-    let mut bad_pre = pre_enter_ok("tab-1", "conv-1", job(5, 1));
+    assert_eq!(pending_store.save_count(), 1);
+    let mut bad_pre = pre_enter_ok("tab-9", "conv-9", job(5, 1));
     bad_pre.pasted_text_matches_verbatim = false;
-    let _ = engine
-        .finish_delivery(ticket, &bad_pre, true, Vec::new(), 13_100, &OkStore)
+    let _ = pending_engine
+        .finish_delivery(ticket, &bad_pre, true, Vec::new(), 13_100, &pending_store)
         .expect("finish");
     assert_eq!(
-        engine.run_now(
+        pending_engine.run_now(
             &caller(),
-            &rec.id,
-            &ready_obs("tab-1", "conv-1", job(5, 1)),
+            &p_rec.id,
+            &ready_obs("tab-9", "conv-9", job(5, 1)),
             14_000
         ),
         Err(LoopError::PendingReview)
@@ -534,20 +571,30 @@ fn run_now_cannot_bypass_individual_pause_global_pause_unknown_or_changed_bindin
 #[test]
 fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_save_fail() {
     let mut engine = LoopEngine::new();
+    let store = RecordingStore::default();
     let rec = engine
         .add(&caller(), spec("tab-1", "conv-1", "l1", "ping", 60_000), 0)
         .expect("add");
 
-    // 1. Normal single Enter delivery succeeds and returns buffered human keys.
+    // 1. Normal single Enter delivery persists unique InFlight before minting ticket.
     let ok_ticket = engine
         .begin_delivery(
             &rec.id,
             AttemptSource::Scheduled,
             &ready_obs("tab-1", "conv-1", job(100, 1)),
             60_000,
-            &OkStore,
+            &store,
         )
         .expect("begin ok");
+    assert_eq!(store.save_count(), 1);
+    let persisted_in_flight = store.last_saved().expect("saved snapshot");
+    let persisted_attempt = persisted_in_flight[0]
+        .attempts
+        .last()
+        .expect("persisted in-flight attempt");
+    assert_eq!(persisted_attempt.attempt_id, ok_ticket.attempt_id());
+    assert_eq!(persisted_attempt.outcome, AttemptOutcome::InFlight);
+
     let dup_ticket = ok_ticket.clone();
     let ok_out = engine
         .finish_delivery(
@@ -556,7 +603,7 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
             true,
             b"ok-keys".to_vec(),
             60_100,
-            &OkStore,
+            &store,
         )
         .expect("finish ok");
     assert!(ok_out.sent_enter);
@@ -571,7 +618,7 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
             true,
             Vec::new(),
             60_200,
-            &OkStore
+            &store
         ),
         Err(LoopError::InvalidTicket)
     );
@@ -583,7 +630,7 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
             AttemptSource::Scheduled,
             &ready_obs("tab-1", "conv-1", job(100, 1)),
             120_000,
-            &OkStore,
+            &store,
         )
         .expect("begin gen");
     let gen_out = engine
@@ -593,7 +640,7 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
             true,
             b"held".to_vec(),
             120_100,
-            &OkStore,
+            &store,
         )
         .expect("finish gen");
     assert!(!gen_out.sent_enter);
@@ -611,7 +658,7 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
             AttemptSource::Scheduled,
             &ready_obs("tab-1", "conv-1", job(100, 2)),
             181_000,
-            &OkStore,
+            &store,
         )
         .expect("begin tgt");
     let tgt_out = engine
@@ -621,7 +668,7 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
             true,
             b"t-keys".to_vec(),
             181_100,
-            &OkStore,
+            &store,
         )
         .expect("finish tgt");
     assert!(!tgt_out.sent_enter);
@@ -638,7 +685,7 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
             AttemptSource::Scheduled,
             &ready_obs("tab-1", "conv-1", job(100, 2)),
             242_000,
-            &OkStore,
+            &store,
         )
         .expect("begin new");
     let mut prompt_pre = pre_enter_ok("tab-1", "conv-1", job(100, 2));
@@ -650,7 +697,7 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
             true,
             b"p-keys".to_vec(),
             242_100,
-            &OkStore,
+            &store,
         )
         .expect("finish prompt");
     assert!(!prompt_out.sent_enter);
@@ -670,7 +717,7 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
             AttemptSource::Scheduled,
             &ready_obs("tab-1", "conv-1", job(100, 2)),
             303_000,
-            &OkStore,
+            &store,
         )
         .expect("begin paste");
     let paste_out = engine
@@ -680,7 +727,7 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
             false,
             b"e-keys".to_vec(),
             303_100,
-            &OkStore,
+            &store,
         )
         .expect("finish paste");
     assert!(!paste_out.sent_enter);
@@ -697,7 +744,7 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
             AttemptSource::Scheduled,
             &ready_obs("tab-1", "conv-1", job(100, 2)),
             364_000,
-            &OkStore,
+            &store,
         )
         .expect("begin save");
     let save_out = engine
@@ -718,10 +765,11 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
 #[test]
 fn same_tab_serializes_two_due_loops_isolates_other_tab_and_avoids_busy_loop() {
     let mut engine = LoopEngine::new();
-    let _a = engine
+    let store = RecordingStore::default();
+    let a = engine
         .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
         .expect("add a");
-    let _b = engine
+    let b = engine
         .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
         .expect("add b");
     let c = engine
@@ -740,7 +788,7 @@ fn same_tab_serializes_two_due_loops_isolates_other_tab_and_avoids_busy_loop() {
     // Overdue but blocked must not schedule a tight spin wake at `now`.
     assert!(engine.next_wake_ms(60_000).is_none_or(|wake| wake > 60_000));
 
-    // When ready, ONLY ONE due loop on tab-1 is allowed; stale Done does NOT release the second.
+    // When ready, ONLY ONE due loop on tab-1 is allowed.
     let one_res = engine
         .on_tick(60_000, &ready_obs("tab-1", "conv-1", job(5, 1)))
         .expect("tick ready");
@@ -749,6 +797,46 @@ fn same_tab_serializes_two_due_loops_isolates_other_tab_and_avoids_busy_loop() {
         .filter(|(_, d)| matches!(d, GateDecision::Allow { .. }))
         .count();
     assert_eq!(allowed, 1);
+
+    // Complete first delivery on tab-1: Enter once, next_due advances to now + interval.
+    let t_a = engine
+        .begin_delivery(
+            &a.id,
+            AttemptSource::Scheduled,
+            &ready_obs("tab-1", "conv-1", job(5, 1)),
+            60_000,
+            &store,
+        )
+        .expect("begin a");
+    let out_a = engine
+        .finish_delivery(
+            t_a,
+            &pre_enter_ok("tab-1", "conv-1", job(5, 1)),
+            true,
+            Vec::new(),
+            60_100,
+            &store,
+        )
+        .expect("finish a");
+    assert!(out_a.sent_enter);
+    assert_eq!(out_a.attempt.outcome, AttemptOutcome::Delivered);
+    assert_eq!(engine.get(&a.id).expect("a").next_due_ms, 120_100);
+
+    // Stale Done without new turn completion MUST NOT release second loop (b).
+    let mut stale_done = ready_obs("tab-1", "conv-1", job(5, 1));
+    stale_done.previous_turn_completed = false;
+    assert!(matches!(
+        engine.evaluate_gate(&b.id, &stale_done),
+        Ok(GateDecision::Wait { .. })
+    ));
+
+    // After new work/completion report arrives, second loop (b) may proceed.
+    assert_eq!(
+        engine.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1))),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        })
+    );
 
     // Different tab (tab-2) is completely unaffected by tab-1's barrier.
     assert_eq!(
@@ -762,6 +850,7 @@ fn same_tab_serializes_two_due_loops_isolates_other_tab_and_avoids_busy_loop() {
 #[test]
 fn edit_remove_restore_resolve_unknown_and_safe_log_line() {
     let mut engine = LoopEngine::new();
+    let store = RecordingStore::default();
     let rec = engine
         .add(
             &caller(),
@@ -776,13 +865,13 @@ fn edit_remove_restore_resolve_unknown_and_safe_log_line() {
             AttemptSource::Scheduled,
             &ready_obs("tab-1", "conv-1", job(10, 1)),
             60_000,
-            &OkStore,
+            &store,
         )
         .expect("begin");
     let mut bad_pre = pre_enter_ok("tab-1", "conv-1", job(10, 1));
     bad_pre.pasted_text_matches_verbatim = false;
     let outcome = engine
-        .finish_delivery(ticket, &bad_pre, true, Vec::new(), 60_100, &OkStore)
+        .finish_delivery(ticket, &bad_pre, true, Vec::new(), 60_100, &store)
         .expect("outcome");
     assert_eq!(outcome.attempt.outcome, AttemptOutcome::UnknownAfterCrash);
 
@@ -828,23 +917,43 @@ fn edit_remove_restore_resolve_unknown_and_safe_log_line() {
 #[test]
 fn recover_after_restart_converts_in_flight_to_unknown_and_blocks_resend() {
     let mut engine = LoopEngine::new();
+    let store = RecordingStore::default();
     let rec = engine
         .add(&caller(), spec("tab-1", "conv-1", "l1", "ping", 60_000), 0)
         .expect("add");
-    let _ticket = engine
+    let ticket = engine
         .begin_delivery(
             &rec.id,
             AttemptSource::Scheduled,
             &ready_obs("tab-1", "conv-1", job(10, 1)),
             60_000,
-            &OkStore,
+            &store,
         )
         .expect("begin in-flight");
-    let snapshot = engine.list().to_vec();
+    assert_eq!(store.save_count(), 1);
+
+    // Reload strictly from what the store actually persisted (NOT engine.list()).
+    let loaded = store.load().expect("load persisted snapshot");
+    assert_eq!(
+        loaded.records[0]
+            .attempts
+            .last()
+            .expect("in-flight")
+            .attempt_id,
+        ticket.attempt_id()
+    );
+    assert_eq!(
+        loaded.records[0]
+            .attempts
+            .last()
+            .expect("in-flight")
+            .outcome,
+        AttemptOutcome::InFlight
+    );
 
     let mut restarted = LoopEngine::new();
     restarted
-        .recover_after_restart(snapshot)
+        .recover_after_restart(loaded.records)
         .expect("recover after restart");
     let recovered = restarted.get(&rec.id).expect("recovered record");
     assert!(recovered.pending_review);
