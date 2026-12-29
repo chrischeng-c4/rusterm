@@ -140,15 +140,23 @@ struct HubInner {
 }
 
 /// Target route pinned at enqueue time for `mail.send` so a close, removal,
-/// or rename/hijack between reconcile and transaction lock cannot redirect or
-/// deliver to a stale recipient.
+/// ABA rename, or ambiguity cannot redirect or deliver to a wrong recipient.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ExpectedTarget {
     tab_id: String,
     profile_id: String,
     /// `Some(original_name)` when the caller addressed the target by name
-    /// rather than stable UUID.
+    /// or `workspace:name` rather than stable UUID.
     addressed_name: Option<String>,
+    /// `Some(original_workspace)` when addressed via `workspace:name`.
+    addressed_workspace: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TargetResolution {
+    Pinned(ExpectedTarget),
+    Ambiguous(String),
+    NotFound(String),
 }
 
 struct MailJob {
@@ -158,7 +166,7 @@ struct MailJob {
     peer_cred: Option<PeerCred>,
     expected_ctx: ActiveTabContext,
     expected_gen: u64,
-    expected_target: Option<ExpectedTarget>,
+    expected_target: Option<TargetResolution>,
     call: Call,
     reply: mpsc::SyncSender<ControlResponse>,
 }
@@ -269,7 +277,6 @@ impl HubShared {
         peer: Option<&PeerCred>,
         expected: &ActiveTabContext,
         expected_gen: u64,
-        expected_target: Option<&ExpectedTarget>,
     ) -> Result<ActiveTabContext, MailboxError> {
         if !self.is_current_authority() {
             return Err(MailboxError::Forbidden {
@@ -323,41 +330,109 @@ impl HubShared {
                 message: "caller tab identity changed while waiting for mailbox lock".into(),
             });
         }
-        if let Some(target) = expected_target {
-            let route = inner
+        Ok(matched)
+    }
+
+    /// Re-verifies the pinned `mail.send` target inside the actual transaction
+    /// *after* the idempotency ledger check misses. Never runs for matching
+    /// replays. Returns the pinned stable UUID to write into DB so a raw name
+    /// is never re-resolved against a stale DB row.
+    fn verify_send_target(
+        &self,
+        resolution: Option<&TargetResolution>,
+    ) -> Result<Option<String>, MailboxError> {
+        let Some(resolution) = resolution else {
+            return Ok(None);
+        };
+        let target = match resolution {
+            TargetResolution::Pinned(t) => t,
+            TargetResolution::Ambiguous(raw) => {
+                return Err(MailboxError::Forbidden {
+                    message: format!("destination '{raw}' was ambiguous at enqueue time"),
+                });
+            }
+            TargetResolution::NotFound(raw) => {
+                return Err(MailboxError::NotFound {
+                    message: format!("unknown destination '{raw}'"),
+                });
+            }
+        };
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if !inner
+            .snapshot
+            .active_profiles
+            .iter()
+            .any(|p| p == &target.profile_id)
+        {
+            return Err(MailboxError::Forbidden {
+                message: "destination profile is inactive or removed".into(),
+            });
+        }
+        let route = inner
+            .snapshot
+            .routes
+            .iter()
+            .find(|r| r.profile_id == target.profile_id && r.tab_id == target.tab_id)
+            .ok_or_else(|| MailboxError::Forbidden {
+                message: "destination tab is no longer registered".into(),
+            })?;
+        if !route.open {
+            return Err(MailboxError::Forbidden {
+                message: "destination tab is closed".into(),
+            });
+        }
+        if let Some(orig_name) = &target.addressed_name {
+            if route.name != *orig_name {
+                return Err(MailboxError::Forbidden {
+                    message: "destination route name changed while waiting for mailbox lock".into(),
+                });
+            }
+            let exact_count = inner
                 .snapshot
                 .routes
                 .iter()
-                .find(|r| r.profile_id == target.profile_id && r.tab_id == target.tab_id)
-                .ok_or_else(|| MailboxError::Forbidden {
-                    message: "destination tab is no longer registered".into(),
-                })?;
-            if !route.open {
-                return Err(MailboxError::Forbidden {
-                    message: "destination tab is closed".into(),
-                });
-            }
-            if let Some(orig_name) = &target.addressed_name {
-                if route.name != *orig_name {
+                .filter(|r| r.profile_id == target.profile_id && r.open && r.name == *orig_name)
+                .count();
+            if let Some(orig_ws) = &target.addressed_workspace {
+                if route.workspace != *orig_ws {
                     return Err(MailboxError::Forbidden {
-                        message: "destination route name changed while waiting for mailbox lock"
+                        message: "destination workspace changed while waiting for mailbox lock"
                             .into(),
                     });
                 }
-                let name_count = inner
+                let ws_count = inner
                     .snapshot
                     .routes
                     .iter()
-                    .filter(|r| r.profile_id == target.profile_id && r.open && r.name == *orig_name)
+                    .filter(|r| {
+                        r.profile_id == target.profile_id
+                            && r.open
+                            && r.workspace == *orig_ws
+                            && r.name == *orig_name
+                    })
                     .count();
-                if name_count != 1 {
+                if ws_count != 1 {
                     return Err(MailboxError::Forbidden {
-                        message: "destination route name is ambiguous or reused".into(),
+                        message: "destination workspace:name is ambiguous or reused".into(),
                     });
                 }
+            } else if exact_count != 1 {
+                return Err(MailboxError::Forbidden {
+                    message: "destination route name is ambiguous or reused".into(),
+                });
             }
         }
-        Ok(matched)
+        Ok(Some(target.tab_id.clone()))
+    }
+
+    fn is_recipient_closed(&self, profile_id: &str, tab_id: &str) -> Option<bool> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let route = inner
+            .snapshot
+            .routes
+            .iter()
+            .find(|r| r.profile_id == profile_id && r.tab_id == tab_id);
+        Some(route.is_none_or(|r| !r.open))
     }
 }
 
@@ -748,7 +823,7 @@ impl LiveMailHub {
         profile_id: &str,
         method: &str,
         params: &Value,
-    ) -> Option<ExpectedTarget> {
+    ) -> Option<TargetResolution> {
         if method != "mail.send" {
             return None;
         }
@@ -768,32 +843,62 @@ impl LiveMailHub {
             .unwrap_or_else(PoisonError::into_inner);
         if is_uuid {
             let norm = raw_to.to_ascii_lowercase();
-            let route = inner
+            return match inner
                 .snapshot
                 .routes
                 .iter()
-                .find(|r| r.profile_id == profile_id && r.tab_id.eq_ignore_ascii_case(&norm))?;
-            Some(ExpectedTarget {
-                tab_id: route.tab_id.clone(),
-                profile_id: profile_id.to_owned(),
-                addressed_name: None,
-            })
-        } else {
-            let mut matches = inner
-                .snapshot
-                .routes
-                .iter()
-                .filter(|r| r.profile_id == profile_id && r.open && r.name == raw_to);
-            let route = matches.next()?;
-            if matches.next().is_some() {
-                return None;
-            }
-            Some(ExpectedTarget {
-                tab_id: route.tab_id.clone(),
-                profile_id: profile_id.to_owned(),
-                addressed_name: Some(route.name.clone()),
-            })
+                .find(|r| r.profile_id == profile_id && r.tab_id.eq_ignore_ascii_case(&norm))
+            {
+                Some(route) => Some(TargetResolution::Pinned(ExpectedTarget {
+                    tab_id: route.tab_id.clone(),
+                    profile_id: profile_id.to_owned(),
+                    addressed_name: None,
+                    addressed_workspace: None,
+                })),
+                None => Some(TargetResolution::NotFound(norm)),
+            };
         }
+        // Match exact `store.rs::resolve_destination` precedence: exact full name
+        // first, then `workspace:name`.
+        let exact: Vec<&RouteSnapshot> = inner
+            .snapshot
+            .routes
+            .iter()
+            .filter(|r| r.profile_id == profile_id && r.open && r.name == raw_to)
+            .collect();
+        if !exact.is_empty() {
+            return if exact.len() == 1 {
+                Some(TargetResolution::Pinned(ExpectedTarget {
+                    tab_id: exact[0].tab_id.clone(),
+                    profile_id: profile_id.to_owned(),
+                    addressed_name: Some(exact[0].name.clone()),
+                    addressed_workspace: None,
+                }))
+            } else {
+                Some(TargetResolution::Ambiguous(raw_to.to_owned()))
+            };
+        }
+        if let Some((ws, name)) = raw_to.split_once(':') {
+            let scoped: Vec<&RouteSnapshot> = inner
+                .snapshot
+                .routes
+                .iter()
+                .filter(|r| {
+                    r.profile_id == profile_id && r.open && r.workspace == ws && r.name == name
+                })
+                .collect();
+            return match scoped.len() {
+                0 => Some(TargetResolution::NotFound(raw_to.to_owned())),
+                1 => Some(TargetResolution::Pinned(ExpectedTarget {
+                    tab_id: scoped[0].tab_id.clone(),
+                    profile_id: profile_id.to_owned(),
+                    addressed_name: Some(scoped[0].name.clone()),
+                    addressed_workspace: Some(scoped[0].workspace.clone()),
+                })),
+                _ => Some(TargetResolution::Ambiguous(raw_to.to_owned())),
+            };
+        }
+        Some(TargetResolution::NotFound(raw_to.to_owned()))
     }
 
     /// Validates caller identity in memory and enqueues `envelope` onto the
@@ -956,16 +1061,35 @@ fn run_mail_job(
     }
     #[cfg(test)]
     fire_hub_hook(worker_hook, HubTestPoint::AfterReconcileBeforeMailRpc);
-    let authority = LiveCallerAuthority {
-        resolve: || {
-            shared.verify_same_generation(
-                job.peer_cred.as_ref(),
-                &job.expected_ctx,
-                job.expected_gen,
-                job.expected_target.as_ref(),
+    struct HubAuthority<'a> {
+        shared: &'a HubShared,
+        job: &'a MailJob,
+    }
+
+    impl CallerAuthority for HubAuthority<'_> {
+        fn resolve_active_caller(&self) -> Result<ActiveTabContext, MailboxError> {
+            self.shared.verify_same_generation(
+                self.job.peer_cred.as_ref(),
+                &self.job.expected_ctx,
+                self.job.expected_gen,
             )
-        },
-    };
+        }
+
+        fn verify_send_target(&self) -> Result<Option<String>, MailboxError> {
+            self.shared
+                .verify_send_target(self.job.expected_target.as_ref())
+        }
+
+        fn is_recipient_closed(&self, profile_id: &str, tab_id: &str) -> Option<bool> {
+            Some(
+                self.shared
+                    .is_recipient_closed(profile_id, tab_id)
+                    .unwrap_or(true),
+            )
+        }
+    }
+
+    let authority = HubAuthority { shared, job: &job };
     let response =
         match handle_mail_rpc(&store, &job.method, &job.params, &authority, Some(&cancel)) {
             Ok(val) => ControlResponse::ok(job.id, val),

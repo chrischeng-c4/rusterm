@@ -253,6 +253,8 @@ struct SendKeyExpect<'a> {
 }
 
 pub type CallerCheck<'a> = dyn Fn(&CallerIdentity) -> Result<(), MailboxError> + 'a;
+pub type RecipientCheck<'a> = dyn Fn() -> Result<Option<String>, MailboxError> + 'a;
+pub type RecipientClosedFn<'a> = dyn Fn(&str, &str) -> Option<bool> + 'a;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LifecycleRoute {
@@ -268,17 +270,31 @@ pub struct LifecycleRoute {
 pub(crate) struct RequestCtx<'a> {
     wait: &'a LockWait,
     reverify: Option<&'a CallerCheck<'a>>,
+    target_check: Option<&'a RecipientCheck<'a>>,
+    recipient_closed: Option<&'a RecipientClosedFn<'a>>,
 }
 
 pub struct ScopedMailboxStore<'a> {
     store: &'a MailboxStore,
     wait: LockWait,
     reverify: Option<&'a CallerCheck<'a>>,
+    target_check: Option<&'a RecipientCheck<'a>>,
+    recipient_closed: Option<&'a RecipientClosedFn<'a>>,
 }
 
 impl<'a> ScopedMailboxStore<'a> {
     pub fn with_caller_check(mut self, check: &'a CallerCheck<'a>) -> Self {
         self.reverify = Some(check);
+        self
+    }
+
+    pub fn with_target_check(mut self, check: &'a RecipientCheck<'a>) -> Self {
+        self.target_check = Some(check);
+        self
+    }
+
+    pub fn with_recipient_closed(mut self, check: &'a RecipientClosedFn<'a>) -> Self {
+        self.recipient_closed = Some(check);
         self
     }
 
@@ -293,6 +309,8 @@ impl<'a> ScopedMailboxStore<'a> {
         let ctx = RequestCtx {
             wait: &self.wait,
             reverify: self.reverify,
+            target_check: self.target_check,
+            recipient_closed: self.recipient_closed,
         };
         self.store
             .send_with_wait(ctx, caller, to, body_utf8, wants_answer, key)
@@ -309,6 +327,8 @@ impl<'a> ScopedMailboxStore<'a> {
         let ctx = RequestCtx {
             wait: &self.wait,
             reverify: self.reverify,
+            target_check: self.target_check,
+            recipient_closed: self.recipient_closed,
         };
         self.store
             .reply_with_wait(ctx, caller, reply_to_id, body_utf8, wants_answer, key)
@@ -433,6 +453,8 @@ impl MailboxStore {
             store: self,
             wait: LockWait::with_timeout(self.config.lock_timeout).with_cancel(cancel),
             reverify: None,
+            target_check: None,
+            recipient_closed: None,
         }
     }
 
@@ -441,6 +463,8 @@ impl MailboxStore {
             store: self,
             wait,
             reverify: None,
+            target_check: None,
+            recipient_closed: None,
         }
     }
 
@@ -1332,6 +1356,8 @@ impl MailboxStore {
         let ctx = RequestCtx {
             wait: &wait,
             reverify: None,
+            target_check: None,
+            recipient_closed: None,
         };
         self.send_with_wait(ctx, caller, to, body_utf8, wants_answer, key)
     }
@@ -1399,7 +1425,14 @@ impl MailboxStore {
                     }
                 }
 
-                let target = resolve_destination(engine, &caller.profile_id, &norm_to_raw)?;
+                let pinned_tab_id = match ctx.target_check {
+                    Some(check) => check()?,
+                    None => None,
+                };
+                let target = match pinned_tab_id.as_deref() {
+                    Some(tab_id) => resolve_destination(engine, &caller.profile_id, tab_id)?,
+                    None => resolve_destination(engine, &caller.profile_id, &norm_to_raw)?,
+                };
                 if target.state != RouteState::Open {
                     return Err(MailboxError::Forbidden {
                         message: "destination tab is closed".into(),
@@ -1520,6 +1553,8 @@ impl MailboxStore {
         let ctx = RequestCtx {
             wait: &wait,
             reverify: None,
+            target_check: None,
+            recipient_closed: None,
         };
         self.reply_with_wait(ctx, caller, reply_to_id, body_utf8, wants_answer, key)
     }
@@ -1573,8 +1608,14 @@ impl MailboxStore {
                     };
                     if let Some(existing_id) = check_send_key(engine, &expect)? {
                         let summary = load_message_summary(engine, &existing_id)?;
-                        let recipient_closed = load_route(engine, &summary.to_tab_id)?
-                            .is_none_or(|r| r.state != RouteState::Open);
+                        let recipient_closed = match ctx
+                            .recipient_closed
+                            .and_then(|f| f(&caller.profile_id, &summary.to_tab_id))
+                        {
+                            Some(closed) => closed,
+                            None => load_route(engine, &summary.to_tab_id)?
+                                .is_none_or(|r| r.state != RouteState::Open),
+                        };
                         return Ok(ReplyResult {
                             message_id: summary.message_id,
                             thread_id: summary.thread_id,
@@ -1627,9 +1668,15 @@ impl MailboxStore {
                 )?;
 
                 let dest_route = load_route(engine, &orig.from_tab_id)?;
-                let recipient_closed = dest_route
-                    .as_ref()
-                    .is_none_or(|r| r.state != RouteState::Open);
+                let recipient_closed = match ctx
+                    .recipient_closed
+                    .and_then(|f| f(&caller.profile_id, &orig.from_tab_id))
+                {
+                    Some(closed) => closed,
+                    None => dest_route
+                        .as_ref()
+                        .is_none_or(|r| r.state != RouteState::Open),
+                };
                 let to_name = dest_route
                     .map(|r| r.name)
                     .unwrap_or(orig.from_name_snapshot);

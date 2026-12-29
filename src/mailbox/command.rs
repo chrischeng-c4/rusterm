@@ -31,6 +31,20 @@ pub struct ActiveTabContext {
 
 pub trait CallerAuthority {
     fn resolve_active_caller(&self) -> Result<ActiveTabContext, MailboxError>;
+
+    /// Optional live recipient check run inside the `mail.send` transaction
+    /// *only after* the idempotency ledger check misses. Returns the pinned
+    /// stable `tab_id` UUID so raw names are never re-resolved against a stale
+    /// database row.
+    fn verify_send_target(&self) -> Result<Option<String>, MailboxError> {
+        Ok(None)
+    }
+
+    /// Optional live open/closed check for `mail.reply`'s `recipient_closed`
+    /// field, queried inside the actual reply transaction (including replay).
+    fn is_recipient_closed(&self, _profile_id: &str, _tab_id: &str) -> Option<bool> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1021,9 +1035,14 @@ pub fn execute_mail_command(
         }
         Ok(())
     };
+    let target_check = || authority.verify_send_target();
+    let recipient_closed =
+        |profile_id: &str, tab_id: &str| authority.is_recipient_closed(profile_id, tab_id);
     let scoped = store
         .with_request_wait(wait)
-        .with_caller_check(&caller_check);
+        .with_caller_check(&caller_check)
+        .with_target_check(&target_check)
+        .with_recipient_closed(&recipient_closed);
     let result = match command {
         MailCommand::Send {
             to,
