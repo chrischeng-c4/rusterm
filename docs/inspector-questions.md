@@ -2,7 +2,7 @@
 
 Issue #501, part of #466. Follows #498 (keyboard and vertical layout) and workspace console routing in #499/#500.
 
-> **Approved by owner on 2026-12-29.** Canonical interactive design in **Folio** project `Rusterm Design`: asset `rt-proto-501-html` (`v1`). Related designs in `Rusterm Design`: `rt-proto-466-html` (`v1`, #466) and `rt-proto-499-html` (`v1`, #499). This updates the earlier bottom-of-terminal placement in #466/#498 (`docs/ask-user.md`).
+> **Approved by owner on 2026-12-29.** Canonical interactive design in **Folio** project `Rusterm Design`: asset `design-rusterm-ask-inspector-501` (`v1`, approved HTML SHA-256 prefix `6d3cdc48`). Related designs in `Rusterm Design`: `design-rusterm-ask-flow-466` (`v1`, #466) and `design-rusterm-ask-forward-499` (`v1`, #499). This updates the earlier bottom-of-terminal placement in #466/#498 (`docs/ask-user.md`).
 
 ## 1. Placement and core invariants
 

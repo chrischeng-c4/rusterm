@@ -10,7 +10,7 @@ Profiles and the sign-in method are left out here. Profiles exist only in the op
 
 > **Approved.** The owner approved the six new artboards listed in section 10 on 2026-12-19. Condition: the top edge of the panel is at the level of the context row, as in the approved `Main-inspector`, and not lower as in the new artboards. The window code follows that rule.
 >
-> **Update (#501, approved 2026-12-29).** Canonical design in Folio `Rusterm Design`: `rt-proto-501-html` (`v1`); related designs `rt-proto-466-html` (`v1`) and `rt-proto-499-html` (`v1`). Agent questions move into the Tab Inspector (`Questions` page) so the terminal keeps its full row height; see [inspector-questions.md](inspector-questions.md). Agent tab page order becomes `Overview`, `Processes`, `Questions` (muted when empty on agent tabs; shown on shell tabs only while asking), plus a reserved `Loops` slot for `#400` (still in design). `ChangesWorker`, `PullWorker`, and `Processes` detail stop while `Questions` is active (including asking shell tabs on `Questions`, pending `src/lib.rs` wiring after `#500`). Below 60 columns, `#501` replaces the disabled narrow button with an on-demand right-side overlay (`⌘I` enabled, no PTY resize, `Return` + `Close` header buttons); full window/ask wiring follows `#500`.
+> **Update (#501, approved 2026-12-29).** Canonical design in Folio `Rusterm Design`: `design-rusterm-ask-inspector-501` (`v1`, approved HTML SHA-256 prefix `6d3cdc48`); related designs `design-rusterm-ask-flow-466` (`v1`) and `design-rusterm-ask-forward-499` (`v1`). Agent questions move into the Tab Inspector (`Questions` page) so the terminal keeps its full row height; see [inspector-questions.md](inspector-questions.md). Agent tab page order becomes `Overview`, `Processes`, `Questions` (muted when empty on agent tabs; shown on shell tabs only while asking), plus a reserved `Loops` slot for `#400` (still in design). `ChangesWorker`, `PullWorker`, and `Processes` detail stop while `Questions` is active (including asking shell tabs on `Questions`, pending `src/lib.rs` wiring after `#500`). Below 60 columns, `#501` replaces the disabled narrow button with an on-demand right-side overlay (`⌘I` enabled, no PTY resize, `Return` + `Close` header buttons); full window/ask wiring follows `#500`.
 
 ### State of #63
 
@@ -546,6 +546,8 @@ Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exis
 ## 10. Design artboards
 
 Canvas: "Rusterm Design", https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy. The existing artboards are not changed.
+
+> **Historical reference.** The Claude Design links below are kept as historical records for the previously approved artboards listed here (not all screens have moved to Folio). For the revised `#501` question-answering layout, follow the Folio `Rusterm Design` master design listed at the top of this document (`design-rusterm-ask-inspector-501` `v1`).
 
 Existing artboards used by this document:
 
