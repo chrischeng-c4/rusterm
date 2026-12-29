@@ -2624,46 +2624,64 @@ fn review_edit_locks_step_switching_and_cancel_restores_picks_and_own_and_blocks
     );
 }
 
+fn live_bounds(window: &Window, id: &str) -> surface::Rect {
+    let runtime = window.harness.runtime();
+    let node = runtime.dom().by_id(id).unwrap_or_else(|| panic!("no {id}"));
+    runtime.computed().expect("a layout").nodes[node.index()].bounds
+}
+
+fn pointer_event(
+    window: &mut Window,
+    phase: surface_app::PointerPhase,
+    pos: (f32, f32),
+    count: u8,
+) {
+    let runtime = window.harness.runtime_mut();
+    let bounds = surface::Rect::new(pos.0 - 10., pos.1 - 10., 20., 20.);
+    let _ = runtime.dispatch_pointer_input(surface_app::PointerInput {
+        phase,
+        button: Some(surface_app::PointerButton::Primary),
+        position: pos,
+        bounds,
+        modifiers: Modifiers::default(),
+        click_count: count,
+    });
+    runtime.flush().expect("flush pointer");
+    window.harness.draw();
+}
+
+fn click_at(window: &mut Window, pos: (f32, f32), count: u8) {
+    pointer_event(window, surface_app::PointerPhase::Down, pos, count);
+    pointer_event(window, surface_app::PointerPhase::Up, pos, 0);
+}
+
 #[test]
 fn same_spot_rapid_double_click_is_blocked_while_different_spot_works_immediately() {
-    use surface_app::{PointerButton, PointerInput, PointerPhase};
-
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &three_questions());
     window.shows("ask-panel");
 
-    let click_at = |window: &mut Window, pos: (f32, f32), count: u8| {
-        let runtime = window.harness.runtime_mut();
-        let bounds = surface::Rect::new(pos.0 - 10., pos.1 - 10., 20., 20.);
-        let _ = runtime.dispatch_pointer_input(PointerInput {
-            phase: PointerPhase::Down,
-            button: Some(PointerButton::Primary),
-            position: pos,
-            bounds,
-            modifiers: Modifiers::default(),
-            click_count: count,
-        });
-        let _ = runtime.dispatch_pointer_input(PointerInput {
-            phase: PointerPhase::Up,
-            button: Some(PointerButton::Primary),
-            position: pos,
-            bounds,
-            modifiers: Modifiers::default(),
-            click_count: 0,
-        });
-        window.harness.draw();
-    };
-
-    let bounds = measured(&mut window, (1200., 800.));
-    let opt0 = bounds(&window, "ask-option-0");
-    let opt1 = bounds(&window, "ask-option-1");
+    let opt0 = live_bounds(&window, "ask-option-0");
+    let opt1 = live_bounds(&window, "ask-option-1");
     let pos0 = (opt0.x + opt0.width / 2., opt0.y + opt0.height / 2.);
     let pos1 = (opt1.x + opt1.width / 2., opt1.y + opt1.height / 2.);
 
     // Click option 0 on Q1 -> advances to Q2.
     click_at(&mut window, pos0, 1);
     assert!(window.texts().contains("When should notifications fire?"));
+
+    // Confirm the second click truly lands inside Q2's operable options (not blank space).
+    let q2_opt0 = live_bounds(&window, "ask-option-0");
+    let q2_opt1 = live_bounds(&window, "ask-option-1");
+    assert!(
+        q2_opt0.contains(pos0.0, pos0.1),
+        "pos0 {pos0:?} must hit Q2 ask-option-0 {q2_opt0:?}"
+    );
+    assert!(
+        q2_opt1.contains(pos1.0, pos1.1),
+        "pos1 {pos1:?} must hit Q2 ask-option-1 {q2_opt1:?}"
+    );
 
     // Immediate same-spot second click at pos0 -> must be blocked (option 0 stays unchecked).
     click_at(&mut window, pos0, 2);
@@ -2681,8 +2699,365 @@ fn same_spot_rapid_double_click_is_blocked_while_different_spot_works_immediatel
         window.texts()
     );
 
+    // After the double-click window passes, clicking pos0 toggles option 0 ON.
+    let_pass(&mut window, Duration::from_millis(420));
+    click_at(&mut window, pos0, 1);
+    assert!(
+        window.texts().contains("2 chosen"),
+        "Click at pos0 after guard window must work: {}",
+        window.texts()
+    );
+
     window.press("ask-close");
     window.answer_of(asked);
+}
+
+#[test]
+fn same_spot_double_click_guards_back_cancel_review_tabs_next_and_ignores_stale_coords() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &three_questions());
+    window.shows("ask-panel");
+
+    // 1. Rapid double-click on Back from Q3 must NOT jump two questions to Q1.
+    window.press("ask-option-0"); // Q1 -> Q2
+    window.press("ask-option-0"); // Q2 pick
+    window.press("ask-send"); // Q2 -> Q3
+    window.shows("ask-back");
+    let back = live_bounds(&window, "ask-back");
+    let back_pos = (back.x + back.width / 2., back.y + back.height / 2.);
+    click_at(&mut window, back_pos, 1);
+    assert!(window.texts().contains("When should notifications fire?"));
+    let q2_back = live_bounds(&window, "ask-back");
+    assert!(
+        q2_back.contains(back_pos.0, back_pos.1),
+        "second Back click {back_pos:?} must land on Q2 ask-back {q2_back:?}"
+    );
+    click_at(&mut window, back_pos, 2);
+    assert!(
+        window.texts().contains("When should notifications fire?"),
+        "Rapid double-click on Back must not jump from Q3 to Q1: {}",
+        window.texts()
+    );
+
+    // Wait past guard, answer Q3, enter Review.
+    let_pass(&mut window, Duration::from_millis(420));
+    window.press("ask-send"); // Q2 -> Q3
+    window.press("ask-option-0"); // Q3 -> Review
+    window.shows("ask-row-2");
+
+    // 2. Rapid double-click on Review row 0 must NOT pick/advance Q1.
+    let row0 = live_bounds(&window, "ask-row-0");
+    let row0_pos = (row0.x + row0.width / 2., row0.y + row0.height / 2.);
+    click_at(&mut window, row0_pos, 1);
+    window.shows("ask-cancel");
+    assert!(window.texts().contains("Which tabs need notifications?"));
+    let q1_hit = (0..3)
+        .map(|i| live_bounds(&window, &format!("ask-option-{i}")))
+        .any(|r| r.contains(row0_pos.0, row0_pos.1));
+    assert!(
+        q1_hit,
+        "row0_pos {row0_pos:?} must hit an operable Q1 option for a meaningful double-click check"
+    );
+    click_at(&mut window, row0_pos, 2);
+    assert!(
+        window.texts().contains("Which tabs need notifications?") && window.has("ask-cancel"),
+        "Rapid double-click on review row 0 must not immediately pick/exit edit mode: {}",
+        window.texts()
+    );
+
+    // 3. Rapid double-click on Cancel must return to Review and NOT click Review's Back button.
+    let cancel = live_bounds(&window, "ask-cancel");
+    let cancel_pos = (cancel.x + cancel.width / 2., cancel.y + cancel.height / 2.);
+    click_at(&mut window, cancel_pos, 1);
+    window.shows("ask-row-2");
+    let rev_back = live_bounds(&window, "ask-back");
+    assert!(
+        rev_back.contains(cancel_pos.0, cancel_pos.1),
+        "second Cancel click {cancel_pos:?} must land on Review ask-back {rev_back:?}"
+    );
+    click_at(&mut window, cancel_pos, 2);
+    assert!(
+        window.has("ask-row-2"),
+        "Rapid double-click on Cancel must stay on Review: {}",
+        window.texts()
+    );
+
+    // 4. Rapid double-click on top tab ask-tab-0 from Review must not immediately re-exit.
+    let_pass(&mut window, Duration::from_millis(420));
+    let tab0 = live_bounds(&window, "ask-tab-0");
+    let tab0_pos = (tab0.x + tab0.width / 2., tab0.y + tab0.height / 2.);
+    click_at(&mut window, tab0_pos, 1);
+    window.shows("ask-cancel");
+    click_at(&mut window, tab0_pos, 2);
+    assert!(
+        window.texts().contains("Which tabs need notifications?") && window.has("ask-cancel"),
+        "Rapid double-click on top tab from Review must stay in edit mode"
+    );
+    window.press("ask-cancel");
+    window.shows("ask-row-2");
+    window.press("ask-close");
+    window.answer_of(asked);
+
+    // 5. Rapid double-click on Next (ask-send) from Q2 -> Review must NOT submit Review.
+    let mut multi_q2 = question(
+        "Timing",
+        "When should notifications fire?",
+        &["Waiting", "Done", "Failed"],
+    );
+    multi_q2["multiple"] = json!(true);
+    let asked = caller.ask(
+        &[],
+        &call(&[
+            question("Scope", "Which tabs?", &["Background", "All"]),
+            multi_q2,
+        ]),
+    );
+    window.shows("ask-panel");
+    window.press("ask-option-0"); // Q1 -> Q2
+    window.press("ask-option-0"); // Q2 pick
+    let next_btn = live_bounds(&window, "ask-send");
+    let next_pos = (
+        next_btn.x + next_btn.width / 2.,
+        next_btn.y + next_btn.height / 2.,
+    );
+    click_at(&mut window, next_pos, 1);
+    window.shows("ask-row-1");
+    let send_btn = live_bounds(&window, "ask-send");
+    assert!(
+        send_btn.contains(next_pos.0, next_pos.1),
+        "second Next click {next_pos:?} must hit Review ask-send {send_btn:?}"
+    );
+    click_at(&mut window, next_pos, 2);
+    assert!(
+        window.has("ask-panel") && window.has("ask-row-1"),
+        "Rapid double-click on Next must not immediately submit Review"
+    );
+    window.press("ask-close");
+    window.answer_of(asked);
+
+    // 6. Stale coordinates: non-transitioning click or cancelled drag followed by
+    // keyboard transition must NOT block an immediate pointer click at the same spot.
+    let asked = caller.ask(&[], &three_questions());
+    window.shows("ask-panel");
+    window.press("ask-option-0"); // Q1 -> Q2
+    let_pass(&mut window, Duration::from_millis(420));
+    let opt0 = live_bounds(&window, "ask-option-0");
+    let pos0 = (opt0.x + opt0.width / 2., opt0.y + opt0.height / 2.);
+    click_at(&mut window, pos0, 1); // multi-choice toggle (no step transition!)
+    assert!(window.texts().contains("1 chosen"));
+    // Advance to Q3 via keyboard Enter on ask-send (NOT pointer).
+    focus_id(&mut window, "ask-send");
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    assert!(window.texts().contains("How much detail to show?"));
+    let q3_opt0 = live_bounds(&window, "ask-option-0");
+    assert!(q3_opt0.contains(pos0.0, pos0.1));
+    // Immediate click at pos0 on Q3 MUST work (not blocked by stale coords from Q2)!
+    click_at(&mut window, pos0, 1);
+    assert!(
+        window.has("ask-row-2"),
+        "Click at pos0 after keyboard transition must work immediately"
+    );
+    window.press("ask-close");
+    window.answer_of(asked);
+
+    // Cancelled drag (down on Q1 opt0, up outside) + keyboard ArrowRight -> immediate click on Q2 opt0 works.
+    let asked = caller.ask(&[], &three_questions());
+    window.shows("ask-panel");
+    let opt0 = live_bounds(&window, "ask-option-0");
+    let pos0 = (opt0.x + opt0.width / 2., opt0.y + opt0.height / 2.);
+    pointer_event(&mut window, surface_app::PointerPhase::Down, pos0, 1);
+    pointer_event(&mut window, surface_app::PointerPhase::Up, (10., 10.), 0);
+    stroke_key(
+        &mut window,
+        Key::ArrowRight,
+        None,
+        Modifiers::default(),
+        false,
+    );
+    assert!(window.texts().contains("When should notifications fire?"));
+    let q2_opt0 = live_bounds(&window, "ask-option-0");
+    assert!(q2_opt0.contains(pos0.0, pos0.1));
+    click_at(&mut window, pos0, 1);
+    assert!(
+        window.texts().contains("1 chosen"),
+        "Click after cancelled drag + ArrowRight must work immediately"
+    );
+    window.press("ask-close");
+    window.answer_of(asked);
+}
+
+#[test]
+fn held_pointer_or_space_across_question_switch_does_not_activate_new_question() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    // Both Q1 and Q2 are single-choice (same Role::Radio and same ask-option-0 ID).
+    let two_single = call(&[
+        question("First", "First single choice?", &["Alpha", "Beta"]),
+        question("Second", "Second single choice?", &["Gamma", "Delta"]),
+    ]);
+    let asked = caller.ask(&[], &two_single);
+    window.shows("ask-panel");
+
+    // 1. Hold pointer down on Q1 ask-option-0 -> ArrowRight to Q2 -> release at same pos.
+    let opt0 = live_bounds(&window, "ask-option-0");
+    let pos0 = (opt0.x + opt0.width / 2., opt0.y + opt0.height / 2.);
+    pointer_event(&mut window, surface_app::PointerPhase::Down, pos0, 1);
+    stroke_key(
+        &mut window,
+        Key::ArrowRight,
+        None,
+        Modifiers::default(),
+        false,
+    );
+    assert!(window.texts().contains("Second single choice?"));
+    let q2_opt0 = live_bounds(&window, "ask-option-0");
+    assert!(q2_opt0.contains(pos0.0, pos0.1));
+    pointer_event(&mut window, surface_app::PointerPhase::Up, pos0, 0);
+    assert!(
+        window.texts().contains("Second single choice?") && !window.has("ask-row-0"),
+        "Releasing pointer held from Q1 onto Q2 must NOT select Q2: {}",
+        window.texts()
+    );
+    window.press("ask-close");
+    window.answer_of(asked);
+
+    // 2. Space cross-question release on single-choice Q1 -> advances to Q2 -> release does NOT pick Q2.
+    let asked = caller.ask(&[], &two_single);
+    window.shows("ask-panel");
+    window.key(Key::Character("j".into()), command_j());
+    stroke_key(
+        &mut window,
+        Key::Space,
+        Some(" "),
+        Modifiers::default(),
+        false,
+    );
+    assert!(window.texts().contains("Second single choice?"));
+    release_key(&mut window, Key::Space);
+    assert!(
+        window.texts().contains("Second single choice?") && !window.has("ask-row-0"),
+        "Releasing Space held from Q1 onto Q2 must NOT pick Q2"
+    );
+    window.press("ask-close");
+    window.answer_of(asked);
+
+    // 3. Space on multi-choice Q1 -> ArrowRight to Q2 -> release does NOT toggle Q2.
+    let mut m1 = question("M1", "Multi one?", &["A", "B"]);
+    m1["multiple"] = json!(true);
+    let mut m2 = question("M2", "Multi two?", &["C", "D"]);
+    m2["multiple"] = json!(true);
+    let asked = caller.ask(&[], &call(&[m1, m2]));
+    window.shows("ask-panel");
+    window.key(Key::Character("j".into()), command_j());
+    stroke_key(
+        &mut window,
+        Key::Space,
+        Some(" "),
+        Modifiers::default(),
+        false,
+    );
+    stroke_key(
+        &mut window,
+        Key::ArrowRight,
+        None,
+        Modifiers::default(),
+        false,
+    );
+    assert!(window.texts().contains("Multi two?"));
+    release_key(&mut window, Key::Space);
+    assert!(
+        window.texts().contains("0 chosen"),
+        "Releasing Space held from multi Q1 onto multi Q2 must NOT toggle Q2"
+    );
+    window.press("ask-close");
+    window.answer_of(asked);
+
+    // 4. Native Space-on-release button (ask-tab-0 on Q1 -> ArrowRight to Q2 -> release)
+    // must NOT activate Q2's ask-tab-0 and jump back to Q1.
+    let asked = caller.ask(&[], &two_single);
+    window.shows("ask-panel");
+    focus_id(&mut window, "ask-tab-0");
+    stroke_key(
+        &mut window,
+        Key::Space,
+        Some(" "),
+        Modifiers::default(),
+        false,
+    );
+    stroke_key(
+        &mut window,
+        Key::ArrowRight,
+        None,
+        Modifiers::default(),
+        false,
+    );
+    assert!(window.texts().contains("Second single choice?"));
+    release_key(&mut window, Key::Space);
+    assert!(
+        window.texts().contains("Second single choice?"),
+        "Releasing Space held on ask-tab-0 across question switch must NOT jump back to Q1"
+    );
+    window.press("ask-close");
+    window.answer_of(asked);
+}
+
+#[test]
+fn held_enter_repeat_after_submit_does_not_reach_terminal() {
+    let wait_line = |window: &mut Window, caller: &Caller, want: &str| {
+        let deadline = Instant::now() + LIMIT;
+        while !window.screen(caller).lines().any(|l| l.trim() == want) {
+            assert!(Instant::now() < deadline, "missing {want}: {}", window.screen(caller));
+            window.harness.take_wake(Duration::from_millis(20));
+            window.harness.draw();
+        }
+    };
+
+    let mut window = Window::open();
+    let caller = window.caller();
+    window.rpc(
+        "tab.send",
+        json!({
+            "session_id": caller.session,
+            "text": "sh -c 'n=0; echo READY; while IFS= read -r _; do n=$((n+1)); echo GOT-ENTER-$n; done'",
+        }),
+    );
+    wait_line(&mut window, &caller, "READY");
+
+    let asked = caller.ask(&[], &login());
+    window.shows("ask-panel");
+    window.press("ask-option-0");
+    assert_eq!(window.focused().as_deref(), Some("ask-send"));
+    let_pass(&mut window, Duration::from_millis(250));
+
+    // Submit with Enter (as if user keeps holding Enter across panel close).
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    window.answer_of(asked);
+    window.gone("ask-panel");
+    let term_id = format!("terminal-input-{}", caller.session);
+    window.until("terminal focus", |w| {
+        w.focused().as_deref() == Some(term_id.as_str())
+    });
+
+    // Immediately send 3 held Enter repeats -> must NOT reach terminal.
+    for _ in 0..3 {
+        stroke_key(&mut window, Key::Enter, None, Modifiers::default(), true);
+    }
+    let_pass(&mut window, Duration::from_millis(300));
+    assert!(
+        !window
+            .screen(&caller)
+            .lines()
+            .any(|l| l.trim() == "GOT-ENTER-1"),
+        "Held Enter repeats right after submit must not reach terminal: {}",
+        window.screen(&caller)
+    );
+
+    // Normal non-repeat Enter and subsequent held Enter repeats in terminal MUST still work.
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    wait_line(&mut window, &caller, "GOT-ENTER-1");
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), true);
+    wait_line(&mut window, &caller, "GOT-ENTER-2");
 }
 
 #[test]
