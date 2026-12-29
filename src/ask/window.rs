@@ -64,12 +64,12 @@ pub(crate) struct StepContext {
     pub editing: bool,
 }
 
-/// Press leases scoped to one `(draft.at, draft.editing.is_some())` step.
-/// Replacing them on every step change makes Surface cancel any held pointer
-/// or Space press on controls that reuse the same role and stable ID.
+/// Press leases scoped to one `(answering, generation, draft.at, draft.editing.is_some())`.
+/// Replacing them on every transfer or step change makes Surface cancel any held pointer
+/// or Space press and ensures cached `Action` closures never carry a stale tab or generation.
 #[derive(Default)]
 struct StepPresses {
-    step: Option<StepContext>,
+    key: Option<(SessionId, u64, StepContext)>,
     handles: HashMap<String, AccessibilityPress<Action>>,
 }
 
@@ -121,6 +121,8 @@ pub(crate) struct Draft {
     pub last_transition_click: Option<(Instant, (f32, f32))>,
     /// Inline reminder (e.g. when jumping back to an unanswered question).
     pub notice: Option<String>,
+    /// True while confirming a manual **Forward to console** action (#499).
+    pub confirming_forward: bool,
     pub folded: bool,
 }
 
@@ -154,16 +156,16 @@ impl Waiting {
         (recorded.0 == id).then_some(recorded.1)
     }
 
-    /// Returns a step-scoped press lease for `control_id`.
+    /// Returns a transfer- and step-scoped press lease for `control_id`.
     pub(crate) fn press_handle(
         &self,
         control_id: &str,
         build: impl FnOnce() -> Action,
     ) -> AccessibilityPress<Action> {
-        let step = self.step_context();
+        let key = (self.answering, self.generation, self.step_context());
         let mut presses = self.presses.borrow_mut();
-        if presses.step != Some(step) {
-            presses.step = Some(step);
+        if presses.key != Some(key) {
+            presses.key = Some(key);
             presses.handles.clear();
         }
         presses
@@ -285,7 +287,11 @@ impl Asks {
     }
 
     /// 1-based position `(pos, total)` of `token` in `answering`'s FIFO queue.
-    pub(crate) fn queue_position(&self, answering: SessionId, token: &str) -> Option<(usize, usize)> {
+    pub(crate) fn queue_position(
+        &self,
+        answering: SessionId,
+        token: &str,
+    ) -> Option<(usize, usize)> {
         let mut total = 0;
         let mut pos = None;
         for one in self.waiting.iter().filter(|one| one.answering == answering) {
@@ -315,11 +321,21 @@ impl Asks {
     /// Moves all forwarded requests (`origin != from`) currently on `from` to
     /// the back of `to`'s FIFO queue, bumping generation and arming the fresh
     /// guard. Local questions (`origin == from`) stay on `from`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn move_forwarded(&mut self, from: SessionId, to: SessionId) -> Vec<SessionId> {
+        self.move_forwarded_timed(from, to).0
+    }
+
+    pub(crate) fn move_forwarded_timed(
+        &mut self,
+        from: SessionId,
+        to: SessionId,
+    ) -> (Vec<SessionId>, Vec<(SessionId, u64)>) {
         if from == to {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let mut moved_origins = Vec::new();
+        let mut timers = Vec::new();
         let mut stayed = Vec::with_capacity(self.waiting.len());
         let mut moved = Vec::new();
         let prev = std::mem::take(&mut self.waiting);
@@ -328,8 +344,10 @@ impl Asks {
                 one.answering = to;
                 one.generation = one.generation.saturating_add(1);
                 one.clear_pending_pointer();
+                one.presses.borrow_mut().handles.clear();
                 one.draft.last_transition_click = None;
                 one.draft.enter_guard_until = None;
+                one.draft.confirming_forward = false;
                 moved_origins.push(one.origin);
                 moved.push(one);
             } else {
@@ -339,28 +357,38 @@ impl Asks {
         stayed.extend(moved);
         self.waiting = stayed;
         if !moved_origins.is_empty() {
-            let line = self.count + 1;
-            if let Some(front) = self.of_mut(to) {
-                front.fresh = Some(line);
-                self.count = line;
+            if let Some(line) = self.freshen(to) {
+                timers.push((to, line));
             }
         }
-        moved_origins
+        (moved_origins, timers)
     }
 
     /// Returns all forwarded requests (`origin != from`) currently on `from`
     /// back to their own `origin` tabs, preserving full drafts and custom text.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn return_forwarded(&mut self, from: SessionId, reason: &str) -> Vec<SessionId> {
+        self.return_forwarded_timed(from, reason).0
+    }
+
+    pub(crate) fn return_forwarded_timed(
+        &mut self,
+        from: SessionId,
+        reason: &str,
+    ) -> (Vec<SessionId>, Vec<(SessionId, u64)>) {
         let mut returned_origins = Vec::new();
         let mut fresh_targets = Vec::new();
+        let mut timers = Vec::new();
         for one in &mut self.waiting {
             if one.answering == from && one.origin != from {
                 let origin = one.origin;
                 one.answering = origin;
                 one.generation = one.generation.saturating_add(1);
                 one.clear_pending_pointer();
+                one.presses.borrow_mut().handles.clear();
                 one.draft.last_transition_click = None;
                 one.draft.enter_guard_until = None;
+                one.draft.confirming_forward = false;
                 returned_origins.push(origin);
                 fresh_targets.push(origin);
                 self.returned.insert(origin, reason.to_owned());
@@ -369,9 +397,11 @@ impl Asks {
         fresh_targets.sort_unstable();
         fresh_targets.dedup();
         for target in fresh_targets {
-            let _ = self.freshen(target);
+            if let Some(line) = self.freshen(target) {
+                timers.push((target, line));
+            }
         }
-        returned_origins
+        (returned_origins, timers)
     }
 
     /// The question `token`, when the terminal still shows it, it takes what
@@ -394,7 +424,6 @@ impl Asks {
     }
 
     /// Like `shown_mut`, also verifying transfer `generation`.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn shown_mut_gen(
         &mut self,
         session: SessionId,
@@ -467,18 +496,101 @@ pub(crate) fn orphans(app: &Rusterm) -> Vec<SessionId> {
     gone
 }
 
-pub(crate) fn close_orphans(shared: Shared, gone: Vec<SessionId>) {
+pub(crate) fn close_orphans(shared: Shared, sessions: &Rc<Sessions>, gone: Vec<SessionId>) {
+    let mut timers = Vec::new();
     shared.1.update(|h| {
         for id in gone {
-            handle_dead_session(h, id, "The workspace console closed. Your draft was returned.");
+            timers.extend(handle_dead_session(
+                h,
+                id,
+                "The workspace console closed. Your draft was returned.",
+            ));
         }
     });
+    for (tab, line) in timers {
+        sessions.after(tab, line, FRESH);
+    }
+}
+
+pub(crate) fn on_tab_closed(shared: Shared, sessions: &Rc<Sessions>, closed: SessionId) {
+    close_orphans(shared, sessions, vec![closed]);
+    for id in take_news(shared) {
+        sessions.wake(id);
+    }
+}
+
+pub(crate) fn on_console_switched(
+    shared: Shared,
+    sessions: &Rc<Sessions>,
+    old_console: SessionId,
+    new_console: SessionId,
+) {
+    let mut timers = Vec::new();
+    shared.1.update(|h| {
+        let (moved, fresh) = h.asks.move_forwarded_timed(old_console, new_console);
+        timers = fresh;
+        if !moved.is_empty() {
+            mark(h, old_console);
+            mark(h, new_console);
+            for origin in moved {
+                mark(h, origin);
+            }
+        }
+    });
+    for (tab, line) in timers {
+        sessions.after(tab, line, FRESH);
+    }
+    for id in take_news(shared) {
+        sessions.wake(id);
+    }
+}
+
+pub(crate) fn on_console_unset(shared: Shared, sessions: &Rc<Sessions>, old_console: SessionId) {
+    let mut timers = Vec::new();
+    shared.1.update(|h| {
+        let (returned, fresh) = h.asks.return_forwarded_timed(
+            old_console,
+            "The workspace console was unset. Your draft was returned.",
+        );
+        timers = fresh;
+        if !returned.is_empty() {
+            mark(h, old_console);
+            for origin in returned {
+                mark(h, origin);
+            }
+        }
+    });
+    for (tab, line) in timers {
+        sessions.after(tab, line, FRESH);
+    }
+    for id in take_news(shared) {
+        sessions.wake(id);
+    }
+}
+
+/// Releases the safe cancellation notice lock on `id`, clears the fresh lock
+/// for this explicit `⌘J` navigation, and arms a short Enter guard so a held
+/// key cannot misfire.
+pub(crate) fn unlock_notice(app: &mut Rusterm, id: SessionId) -> bool {
+    if !app.asks.notice_locked.remove(&id) {
+        return false;
+    }
+    if let Some(one) = app.asks.of_mut(id) {
+        one.fresh = None;
+        one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
+        return true;
+    }
+    false
 }
 
 /// Atomically cleans up or returns every question owned by or displayed on `id`.
-pub(crate) fn handle_dead_session(app: &mut Rusterm, id: SessionId, return_reason: &str) {
+pub(crate) fn handle_dead_session(
+    app: &mut Rusterm,
+    id: SessionId,
+    return_reason: &str,
+) -> Vec<(SessionId, u64)> {
     // 1. Any forwarded request answered on `id` (origin != id) returns atomically to its origin.
-    let returned = app.asks.return_forwarded(id, return_reason);
+    let (returned, mut timers) = app.asks.return_forwarded_timed(id, return_reason);
     for origin in returned {
         mark(app, origin);
     }
@@ -491,6 +603,7 @@ pub(crate) fn handle_dead_session(app: &mut Rusterm, id: SessionId, return_reaso
             let answering = one.answering;
             one.send(super::not_answered("tab_closed"));
             if answering != id {
+                app.asks.keep(&one, false);
                 affected.push(answering);
             }
         } else {
@@ -501,11 +614,15 @@ pub(crate) fn handle_dead_session(app: &mut Rusterm, id: SessionId, return_reaso
     affected.dedup();
     for tab in affected {
         if app.asks.of(tab).is_some() {
-            let _ = app.asks.freshen(tab);
+            app.asks.notice_locked.insert(tab);
+            if let Some(line) = app.asks.freshen(tab) {
+                timers.push((tab, line));
+            }
         }
         mark(app, tab);
     }
     mark(app, id);
+    timers
 }
 
 /// Sets whether the tab of `id` waits for an answer here. The window has to
@@ -665,9 +782,10 @@ fn resolve_ask_target(
     }
     let Some(console_id) = console.live() else {
         return match console {
-            crate::ConsoleResolution::Ambiguous => {
-                Err("multiple tabs named 'console' in this workspace; set a workspace console first".to_owned())
-            }
+            crate::ConsoleResolution::Ambiguous => Err(
+                "multiple tabs named 'console' in this workspace; set a workspace console first"
+                    .to_owned(),
+            ),
             _ => Err("this workspace has no live console tab".to_owned()),
         };
     };
@@ -679,8 +797,7 @@ fn resolve_ask_target(
         .ok_or("this workspace has no live console tab")?;
     // Match explicit target against the resolved workspace console ONLY.
     let matches_num = target.parse::<u64>().ok() == Some(console_id);
-    let matches_uuid = crate::tab_id::normalized(target)
-        .is_some_and(|id| id == console_tab.tab_id);
+    let matches_uuid = crate::tab_id::normalized(target).is_some_and(|id| id == console_tab.tab_id);
     let full = format!("{}:{}", ws.name, console_tab.display_name());
     let full_name = format!("{}:{}", ws.name, console_tab.name());
     let matches_name = target == console_tab.display_name()
@@ -690,6 +807,22 @@ fn resolve_ask_target(
         || target == full_name;
     if matches_num || matches_uuid || matches_name {
         return Ok(console_id);
+    }
+    let name_matches = ws
+        .sessions
+        .iter()
+        .filter(|t| t.live.is_some() && t.exit.is_none())
+        .filter(|t| {
+            t.display_name() == target
+                || t.name() == target
+                || t.session_name.as_deref() == Some(target)
+                || format!("{}:{}", ws.name, t.display_name()) == target
+        })
+        .count();
+    if name_matches > 1 {
+        return Err(format!(
+            "ambiguous_target: '{target}' matched multiple tabs"
+        ));
     }
     Err(format!(
         "target '{target}' is not this workspace's live console tab"
@@ -777,6 +910,9 @@ pub(crate) enum Act {
     /// Cancel editing from review and restore the backup.
     CancelEdit,
     Fold(bool),
+    StartForwardConfirm,
+    CancelForwardConfirm,
+    ForwardToConsole,
     Dismiss {
         from_enter: bool,
     },
@@ -864,6 +1000,7 @@ pub(crate) fn act(
     sessions: &Rc<Sessions>,
     id: SessionId,
     token: &str,
+    generation: Option<u64>,
     step: Option<StepContext>,
     pointer_control: Option<&str>,
     act: Act,
@@ -875,8 +1012,13 @@ pub(crate) fn act(
     let mut sent = None;
     let mut submitted_key = None;
     let mut next = None;
+    let mut forward_fresh = None;
     shared.1.update(|h| {
-        let Some(one) = h.asks.shown_mut(id, token, step) else {
+        let console_dest = h.workspace_console_for_session(id).live();
+        let Some(one) = (match generation {
+            Some(g) => h.asks.shown_mut_gen(id, token, g, step),
+            None => h.asks.shown_mut(id, token, step),
+        }) else {
             return;
         };
         let count = one.questions.len();
@@ -1133,6 +1275,66 @@ pub(crate) fn act(
                 one.draft.folded = folded;
                 applied = true;
             }
+            Act::StartForwardConfirm => {
+                if !one.is_forwarded() {
+                    if let Some(dest) = console_dest {
+                        if dest != id {
+                            one.draft.confirming_forward = true;
+                            one.draft.notice = None;
+                            applied = true;
+                        }
+                    } else {
+                        one.draft.notice =
+                            Some("This workspace has no live console tab.".to_owned());
+                        applied = true;
+                    }
+                }
+            }
+            Act::CancelForwardConfirm => {
+                one.draft.confirming_forward = false;
+                applied = true;
+            }
+            Act::ForwardToConsole => {
+                if one.is_forwarded() {
+                    return;
+                }
+                let Some(dest) = console_dest else {
+                    one.draft.confirming_forward = false;
+                    one.draft.notice = Some("This workspace has no live console tab.".to_owned());
+                    applied = true;
+                    return;
+                };
+                if dest == id {
+                    one.draft.confirming_forward = false;
+                    applied = true;
+                    return;
+                }
+                if let Some(pos) = h
+                    .asks
+                    .waiting
+                    .iter()
+                    .position(|w| w.answering == id && w.token == token)
+                {
+                    let mut moved = h.asks.waiting.remove(pos);
+                    let origin = moved.origin;
+                    moved.answering = dest;
+                    moved.generation = moved.generation.saturating_add(1);
+                    moved.draft.confirming_forward = false;
+                    moved.clear_pending_pointer();
+                    moved.presses.borrow_mut().handles.clear();
+                    moved.draft.last_transition_click = None;
+                    moved.draft.enter_guard_until = None;
+                    h.asks.returned.remove(&origin);
+                    let was_empty = h.asks.of(dest).is_none();
+                    h.asks.waiting.push(moved);
+                    if was_empty {
+                        forward_fresh = h.asks.freshen(dest).map(|line| (dest, line));
+                    }
+                    mark(h, id);
+                    mark(h, dest);
+                    applied = true;
+                }
+            }
             Act::Dismiss { from_enter } => {
                 let at = h.asks.waiting.iter().position(|one| one.answering == id);
                 if let Some(at) = at {
@@ -1153,7 +1355,20 @@ pub(crate) fn act(
             next = h.asks.freshen(id);
         }
     });
+    if let Some((dest, line)) = forward_fresh {
+        sessions.after(dest, line, FRESH);
+        for woken in take_news(shared) {
+            sessions.wake(woken);
+        }
+        sessions.focus(Some(id));
+        return applied;
+    }
     let Some(answered) = sent else {
+        if applied {
+            for woken in take_news(shared) {
+                sessions.wake(woken);
+            }
+        }
         return applied;
     };
     for id in take_news(shared) {
@@ -1176,7 +1391,11 @@ pub(crate) fn act(
 /// Sends the answers of the shown question of `id`, and returns the number of
 /// the line that says so.
 fn finish(app: &mut Rusterm, id: SessionId) -> Option<u64> {
-    let at = app.asks.waiting.iter().position(|one| one.answering == id)?;
+    let at = app
+        .asks
+        .waiting
+        .iter()
+        .position(|one| one.answering == id)?;
     let one = app.asks.waiting.remove(at);
     let origin = one.origin;
     let answers: Vec<_> = (0..one.questions.len())
@@ -1392,7 +1611,10 @@ mod tests {
         assert_eq!(asks.of(2).unwrap().token, "fwd-a");
         assert_eq!(asks.of(2).unwrap().draft.own[0], "draft-note");
         assert!(asks.of(2).unwrap().generation > 1);
-        assert!(asks.shown_mut(2, "fwd-a", None).is_none(), "fresh guard armed");
+        assert!(
+            asks.shown_mut(2, "fwd-a", None).is_none(),
+            "fresh guard armed"
+        );
 
         // Unsetting console 2 returns fwd-a & fwd-b back to their respective origins.
         let returned = asks.return_forwarded(2, "Console unset");
@@ -1401,8 +1623,14 @@ mod tests {
         assert_eq!(asks.of(10).unwrap().token, "fwd-a");
         assert_eq!(asks.of(10).unwrap().draft.own[0], "draft-note");
         assert_eq!(asks.of(20).unwrap().token, "fwd-b");
-        assert_eq!(asks.returned.get(&10).map(String::as_str), Some("Console unset"));
-        assert_eq!(asks.returned.get(&20).map(String::as_str), Some("Console unset"));
+        assert_eq!(
+            asks.returned.get(&10).map(String::as_str),
+            Some("Console unset")
+        );
+        assert_eq!(
+            asks.returned.get(&20).map(String::as_str),
+            Some("Console unset")
+        );
     }
 
     #[test]

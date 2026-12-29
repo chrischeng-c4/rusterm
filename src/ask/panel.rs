@@ -56,6 +56,7 @@ enum FocusAfter {
     FirstNode,
     SendOrFirst(bool),
     Option(usize),
+    ForwardConfirm,
 }
 
 /// Non-input navigation context for the currently shown step.
@@ -98,6 +99,8 @@ struct Of {
     id: SessionId,
     /// The question that the panel was drawn for.
     token: Rc<str>,
+    /// Transfer generation of the drawn question (`None` when no waiting question).
+    generation: Option<u64>,
     /// The step and edit state that this panel was drawn for (`None` when no waiting question).
     step: Option<StepContext>,
 }
@@ -127,6 +130,7 @@ impl Of {
                 &of.sessions,
                 of.id,
                 &of.token,
+                of.generation,
                 step,
                 None,
                 what.clone(),
@@ -149,6 +153,7 @@ impl Of {
                 &of.sessions,
                 of.id,
                 &of.token,
+                of.generation,
                 step,
                 pointer_control.as_deref(),
                 what.clone(),
@@ -170,6 +175,7 @@ impl Of {
                         }
                     }
                     FocusAfter::Option(option) => Some(format!("ask-option-{option}")),
+                    FocusAfter::ForwardConfirm => Some("ask-forward-cancel".to_owned()),
                 }
             });
             if let Some(node) = node {
@@ -243,6 +249,7 @@ impl Of {
                 &of.sessions,
                 of.id,
                 &of.token,
+                of.generation,
                 None,
                 None,
                 Act::Fold(true),
@@ -287,12 +294,14 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
     let sessions = Rc::clone(ui.as_ref()?);
     let waiting = app.asks.of(id);
     let token = waiting.map_or("", |one| &one.token);
+    let generation = waiting.map(|one| one.generation);
     let step = waiting.map(Waiting::step_context);
     let of = Of {
         shared: state,
         sessions,
         id,
         token: token.into(),
+        generation,
         step,
     };
     let terminal = crate::live::input_node(id);
@@ -300,7 +309,11 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
     // What became of an earlier question stays above the next one.
     if let Some(copy) = app.asks.notices.get(&id) {
         let back = app.asks.went_back.contains(&id);
-        shown.push(left(copy.join("\n\n"), back, &of));
+        let locked = app.asks.notice_locked.contains(&id) && waiting.is_some();
+        shown.push(left(copy.join("\n\n"), back, locked, &of));
+    }
+    if let Some(returned_msg) = app.asks.returned.get(&id) {
+        shown.push(returned_banner(returned_msg, &of));
     }
     match waiting {
         Some(one) => {
@@ -308,21 +321,23 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
                 true => folded(one, &of),
                 false => open(app, session, one, &of),
             };
+            let locked = app.asks.notice_locked.contains(&id);
             let held = match app.asks.notices.contains_key(&id) {
                 true => HOLD,
                 false => &terminal,
             };
-            shown.push(match one.fresh {
-                // It has just taken the place of another one. A click was
-                // still meant for that, so nothing here takes one. A keyboard
-                // that was on that one stays here and not in the terminal,
-                // where its keys would answer the program.
-                Some(_) => panel.without_interaction(Some(held)),
-                None => panel,
+            shown.push(match one.fresh.is_some() || locked {
+                // It has just taken the place of another one, or the safe
+                // cancellation notice holds focus. A click or key meant for the
+                // previous question reaches neither this one nor the terminal.
+                true => panel.without_interaction(Some(held)),
+                false => panel,
             });
         }
         None => {
-            if let Some(said) = app.asks.answered.get(&id) {
+            if let Some(fwd) = app.asks.forwarded_from(id) {
+                shown.push(forwarded_strip(app, fwd, &of));
+            } else if let Some(said) = app.asks.answered.get(&id) {
                 shown.push(answered(&said.1));
             }
         }
@@ -515,13 +530,44 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
     let count = one.questions.len();
     let at = one.draft.at;
     let nav = NavCtx::for_waiting(one);
-    let title = format!("{} asks", session.display_name());
+    let is_forwarded = one.is_forwarded();
+    let queue_len = app.asks.queue_len(of.id);
+    let origin_name = app
+        .session_display_name(one.origin)
+        .unwrap_or_else(|| session.display_name().to_owned());
+    let title = if is_forwarded {
+        format!("From {origin_name}")
+    } else {
+        format!("{} asks", session.display_name())
+    };
     // With little room the names of several questions have a line of their
     // own, always arranged horizontally.
     let inline = count > 1 && !narrow(app);
-    let mut about = vec![
-        whole(line_of(&title, 13., ON_SURFACE, 500).id("ask-title")),
-        whole(
+    let mut about = Vec::new();
+    if is_forwarded || queue_len > 1 {
+        about.push(whole(
+            line_of(&format!("Pending 1 / {queue_len}"), 12., WAITING, 600).id("ask-queue-count"),
+        ));
+    }
+    about.push(whole(line_of(&title, 13., ON_SURFACE, 500).id(
+        if is_forwarded {
+            "ask-source"
+        } else {
+            "ask-title"
+        },
+    )));
+    if is_forwarded {
+        if let Some(next_q) = app.asks.next_after(of.id) {
+            let next_name = app
+                .session_display_name(next_q.origin)
+                .unwrap_or_else(|| "worker".to_owned());
+            about.push(whole(
+                line_of(&format!("Next: {next_name}"), 12., ON_SURFACE_VARIANT, 400)
+                    .id("ask-queue-next"),
+            ));
+        }
+    } else {
+        about.push(whole(
             line_of(
                 &format!("{}, {}", one.program.label(), ago(one)),
                 12.,
@@ -529,9 +575,9 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
                 400,
             )
             .id("ask-by"),
-        ),
-        group("", Style::default().grow(1.), []),
-    ];
+        ));
+    }
+    about.push(group("", Style::default().grow(1.), []));
     if inline {
         about.extend((0..count).map(|n| name_of(one, n, of, false)));
     }
@@ -545,13 +591,36 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
             .clip(true),
         about,
     );
+    let console_live = app.workspace_console_for_session(of.id).live();
+    let show_forward = !is_forwarded && console_live.is_some_and(|dest| dest != of.id);
     let fold_keys = of.clone();
     let close_keys = of.clone();
     let close_tab_to_first =
         nav.at_question.is_some() && (count == 1 || inline || one.draft.editing.is_some());
-    let head = [
-        symbol("ask-symbol", MaterialSymbol::Help, WAITING),
-        about,
+    let mut head = vec![symbol("ask-symbol", MaterialSymbol::Help, WAITING), about];
+    if show_forward {
+        let fwd_keys = of.clone();
+        head.push(
+            word(
+                "ask-forward",
+                "Forward to console",
+                of.act_and_focus(Act::StartForwardConfirm, FocusAfter::ForwardConfirm, None),
+            )
+            .on_key(move |press| {
+                if let Some(action) = nav_key_action(&fwd_keys, nav, press) {
+                    return Some(action);
+                }
+                (unmodified(press) && !press.repeat && press.key == Key::Enter).then(|| {
+                    fwd_keys.act_and_focus(
+                        Act::StartForwardConfirm,
+                        FocusAfter::ForwardConfirm,
+                        None,
+                    )
+                })
+            }),
+        );
+    }
+    head.push(
         icon_button(
             "ask-fold",
             "Fold the question",
@@ -567,6 +636,8 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
             (unmodified(press) && !press.repeat && press.key == Key::Enter)
                 .then(|| fold_keys.folds(true))
         }),
+    );
+    head.push(
         icon_button("ask-close", "Do not answer", 32., MaterialSymbol::Close)
             .suppress_repeated_activation()
             .on_press(of.does(Act::Dismiss { from_enter: false }))
@@ -585,7 +656,7 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
                     _ => None,
                 }
             }),
-    ];
+    );
     let mut all = vec![group(
         "",
         Style::row()
@@ -595,6 +666,58 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
             .shrink(0.),
         head,
     )];
+    if one.draft.confirming_forward {
+        let console_name = console_live
+            .and_then(|cid| app.session_display_name(cid))
+            .unwrap_or_else(|| "console".to_owned());
+        let confirm_keys = of.clone();
+        let cancel_keys = of.clone();
+        let confirm_act = of.does(Act::ForwardToConsole);
+        let cancel_act = of.act_and_focus(Act::CancelForwardConfirm, FocusAfter::FirstNode, None);
+        let confirm_btn =
+            word("ask-forward-confirm", "Forward", confirm_act).on_key(move |press| {
+                match press.key {
+                    Key::Escape if unmodified(press) => Some(confirm_keys.act_and_focus(
+                        Act::CancelForwardConfirm,
+                        FocusAfter::FirstNode,
+                        None,
+                    )),
+                    Key::Enter if unmodified(press) && !press.repeat => {
+                        Some(confirm_keys.does(Act::ForwardToConsole))
+                    }
+                    _ => None,
+                }
+            });
+        let cancel_btn =
+            word("ask-forward-cancel", "Cancel", cancel_act).on_key(move |press| match press.key {
+                Key::Escape if unmodified(press) => Some(cancel_keys.act_and_focus(
+                    Act::CancelForwardConfirm,
+                    FocusAfter::FirstNode,
+                    None,
+                )),
+                _ => None,
+            });
+        let bar = row(
+            10.,
+            [
+                label(
+                    &format!("Move this question and draft to {console_name}?"),
+                    12.,
+                    ON_SURFACE,
+                    500,
+                ),
+                group("", Style::default().grow(1.), []),
+                cancel_btn,
+                confirm_btn,
+            ],
+        );
+        all.push(frame(
+            Node::new(Role::Group, "Forward to console"),
+            "ask-forward-bar",
+            6.,
+            vec![bar],
+        ));
+    }
     if count > 1 && !inline {
         let names = (0..count).map(|n| name_of(one, n, of, true));
         let style = Style::row().height(Length::Px(32.)).gap(4.).shrink(0.);
@@ -1491,8 +1614,114 @@ fn answered(said: &str) -> V {
     frame(node, "ask-answered", 10., vec![line])
 }
 
+/// Compact read-only waiting strip shown on the origin tab while its question
+/// is queued in the workspace console (#499).
+fn forwarded_strip(app: &Rusterm, fwd: &Waiting, of: &Of) -> V {
+    let dest_id = fwd.answering;
+    let console_name = app
+        .session_display_name(dest_id)
+        .unwrap_or_else(|| "console".to_owned());
+    let pos_text = match app.asks.queue_position(dest_id, &fwd.token) {
+        Some((pos, total)) if total > 1 => format!(" ({pos} of {total})"),
+        _ => String::new(),
+    };
+    let title = format!("Waiting in {console_name}{pos_text}");
+    let about = "Answers return only to this tab. If the console closes, your draft returns here.";
+    let lines = column(
+        0.,
+        [
+            medium(&title, 13., ON_SURFACE),
+            plain(about, 12., ON_SURFACE_VARIANT),
+        ],
+    );
+    let go_state = of.shared;
+    let go_sessions = Rc::clone(&of.sessions);
+    let go = word(
+        "ask-go-console",
+        "Go to console",
+        action(move || {
+            let mut node = None;
+            go_state.1.update(|h| {
+                if let Some(p_idx) = h.owner(dest_id) {
+                    h.profile_index = p_idx;
+                    if let Some((ws_idx, tab_idx)) = crate::find_session_location(h, dest_id) {
+                        h.selected = ws_idx;
+                        h.workspaces[ws_idx].selected = tab_idx;
+                        node = super::window::first_node(h);
+                    }
+                }
+            });
+            if let Some(n) = node {
+                go_sessions.focus_node(&n);
+            } else {
+                go_sessions.focus(Some(dest_id));
+            }
+        }),
+    );
+    let line = row(
+        12.,
+        [
+            symbol("ask-forwarded-symbol", MaterialSymbol::Info, PRIMARY),
+            lines,
+            group("", Style::default().grow(1.), []),
+            go.on_key(panel_escape(of)),
+        ],
+    );
+    frame(
+        Node::new(Role::Status, title),
+        "ask-forwarded",
+        10.,
+        vec![line],
+    )
+}
+
+/// Dismissible banner shown on the origin tab after a question returned from a
+/// closed or unset workspace console (#499).
+fn returned_banner(message: &str, of: &Of) -> V {
+    let lines = column(0., [plain(message, 12.5, WAITING)]);
+    let (of_now, id) = (of.clone(), of.id);
+    let dismiss = action(move || {
+        of_now.shared.1.update(|app| {
+            app.asks.returned.remove(&id);
+        });
+    });
+    let close = control(
+        "ask-returned-dismiss",
+        "Dismiss return notice",
+        Style::row()
+            .width(Length::Px(28.))
+            .height(Length::Px(28.))
+            .radius(14.)
+            .align(Align::Center)
+            .justify(Align::Center)
+            .state_layer(ON_SURFACE),
+        [symbol(
+            "ask-returned-dismiss-symbol",
+            MaterialSymbol::Close,
+            ON_SURFACE_VARIANT,
+        )],
+    )
+    .suppress_repeated_activation()
+    .on_press(dismiss);
+    let line = row(
+        10.,
+        [
+            symbol("ask-returned-symbol", MaterialSymbol::Info, WAITING),
+            lines,
+            group("", Style::default().grow(1.), []),
+            close.on_key(panel_escape(of)),
+        ],
+    );
+    frame(
+        Node::new(Role::Status, message.to_owned()),
+        "ask-returned",
+        8.,
+        vec![line],
+    )
+}
+
 /// The caller left before the answer.
-fn left(copy: String, back: bool, of: &Of) -> V {
+fn left(copy: String, back: bool, locked: bool, of: &Of) -> V {
     let (title, about) = match back {
         true => (
             "The question went back to the agent",
@@ -1517,6 +1746,7 @@ fn left(copy: String, back: bool, of: &Of) -> V {
     let dismiss = action(move || {
         of_now.shared.1.update(|app| {
             app.asks.notices.remove(&id);
+            app.asks.notice_locked.remove(&id);
         });
         of_now.sessions.focus(Some(id));
     });
@@ -1547,9 +1777,9 @@ fn left(copy: String, back: bool, of: &Of) -> V {
             close.on_key(panel_escape(of)),
         ],
     );
-    // Keys do nothing here but Esc and Tab. It is no stop of Tab itself, so it
-    // says where Tab goes from it.
     let keys = of.clone();
+    let esc_shared = of.shared;
+    let esc_id = of.id;
     let style = frame_style(8.).shrink(0.);
     let node = focusable(Role::Status, title, style)
         .id(HOLD)
@@ -1558,7 +1788,16 @@ fn left(copy: String, back: bool, of: &Of) -> V {
     View::new(node)
         .children([line])
         .on_key(move |press| match press.key {
-            Key::Escape if unmodified(press) => Some(keys.to_terminal()),
+            Key::Escape if unmodified(press) => {
+                esc_shared.1.update(|app| {
+                    app.asks.notice_locked.remove(&esc_id);
+                });
+                Some(keys.to_terminal())
+            }
+            // When another question waits behind this notice, lock Tab, Enter,
+            // Space, digits and arrows here so stray keys cannot answer it.
+            // `⌘J` unlocks and jumps directly to that next question.
+            _ if locked => Some(action(|| {})),
             Key::Tab if unmodified(press) => Some(keys.to_node("ask-notice-copy".to_owned())),
             Key::Tab if press.modifiers.shift => {
                 Some(keys.to_node("ask-notice-dismiss".to_owned()))

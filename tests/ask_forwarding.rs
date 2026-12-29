@@ -126,10 +126,9 @@ impl Window {
         let deadline = Instant::now() + LIMIT;
         loop {
             let status = self.rpc("tab.status", json!({ "session_id": session }));
-            if let (Some(tab_id), Some(profile)) = (
-                status["tab_id"].as_str(),
-                status["profile_id"].as_str(),
-            ) {
+            if let (Some(tab_id), Some(profile)) =
+                (status["tab_id"].as_str(), status["profile_id"].as_str())
+            {
                 return Caller {
                     socket: self.socket.clone(),
                     session,
@@ -147,7 +146,9 @@ impl Window {
             "workspace.create",
             json!({ "folder": "/tmp", "name": name, "select": false }),
         );
-        let session = created["session_id"].as_u64().expect("workspace session_id");
+        let session = created["session_id"]
+            .as_u64()
+            .expect("workspace session_id");
         let status = self.rpc("tab.status", json!({ "session_id": session }));
         Caller {
             socket: self.socket.clone(),
@@ -171,13 +172,7 @@ impl Window {
             .dom()
             .by_id(&id)
             .unwrap_or_else(|| panic!("no tab node {id}"));
-        let bounds = self
-            .harness
-            .runtime()
-            .computed()
-            .expect("layout")
-            .nodes[node.index()]
-            .bounds;
+        let bounds = self.harness.runtime().computed().expect("layout").nodes[node.index()].bounds;
         self.harness
             .runtime_mut()
             .dispatch(Event::SecondaryDown {
@@ -290,8 +285,18 @@ impl Window {
         };
         let mut out = String::new();
         let mut err = String::new();
-        child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
-        child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
         (status.code().unwrap_or(-1), out, err)
     }
 
@@ -378,7 +383,10 @@ fn cli_auto_routes_to_workspace_console_and_returns_exact_once_without_pty_input
     window.open_tab_menu(0);
     window.shows("tab-menu-console");
     window.press("tab-menu-console");
-    assert!(!window.texts().contains(&console.tab_id), "UI must not leak tab_id");
+    assert!(
+        !window.texts().contains(&console.tab_id),
+        "UI must not leak tab_id"
+    );
 
     // Rename the console tab; designation persists via stable tab_id.
     window.rpc(
@@ -388,13 +396,19 @@ fn cli_auto_routes_to_workspace_console_and_returns_exact_once_without_pty_input
 
     let worker_screen_before = window.screen(&worker);
     let console_screen_before = window.screen(&console);
-    let asked = worker.ask(&[], &call(&[question("Auth", "Pick sign-in?", &["Passkey", "Email"])]));
+    let asked = worker.ask(
+        &[],
+        &call(&[question("Auth", "Pick sign-in?", &["Passkey", "Email"])]),
+    );
 
     // Console shows the question with pending count and source label, and NO re-forward button.
     window.shows("ask-panel");
     window.shows("ask-queue-count");
     window.shows("ask-source");
-    assert!(!window.has("ask-forward"), "console must not show re-forward");
+    assert!(
+        !window.has("ask-forward"),
+        "console must not show re-forward"
+    );
     let texts = window.texts();
     assert!(texts.contains("Pending 1 / 1"), "{texts}");
     assert!(texts.contains("auth-worker"), "{texts}");
@@ -403,7 +417,10 @@ fn cli_auto_routes_to_workspace_console_and_returns_exact_once_without_pty_input
     // Worker tab shows compact read-only waiting strip and zero option controls.
     window.focus_tab(&worker);
     window.shows("ask-forwarded");
-    assert!(!window.has("ask-option-0"), "origin must not have answering controls");
+    assert!(
+        !window.has("ask-option-0"),
+        "origin must not have answering controls"
+    );
     window.press("ask-go-console");
     window.shows("ask-option-0");
 
@@ -428,9 +445,15 @@ fn multi_source_queue_and_dismiss_one_leave_other_sources_intact() {
     window.open_tab_menu(0);
     window.press("tab-menu-console");
 
-    let q1 = w1.ask(&[], &call(&[question("Login", "Auth method?", &["Google", "Email"])]));
+    let q1 = w1.ask(
+        &[],
+        &call(&[question("Login", "Auth method?", &["Google", "Email"])]),
+    );
     window.until("q1", |w| w.texts().contains("Auth method?"));
-    let q2 = w2.ask(&[], &call(&[question("Bill", "Invoice format?", &["PDF", "CSV"])]));
+    let q2 = w2.ask(
+        &[],
+        &call(&[question("Bill", "Invoice format?", &["PDF", "CSV"])]),
+    );
     window.until("q2 queued", |w| w.texts().contains("Pending 1 / 2"));
     assert!(window.has("ask-queue-next"));
     assert!(window.texts().contains("billing-worker"));
@@ -458,7 +481,10 @@ fn no_console_fallback_then_manual_forward_preserves_custom_text_and_esc_cancel(
     let other = window.open_tab(Some("ops-console"), false);
 
     // No console designated and name is not `console` -> stays local with no forward button.
-    let asked = worker.ask(&[], &call(&[question("Scope", "Which scope?", &["Core", "All"])]));
+    let asked = worker.ask(
+        &[],
+        &call(&[question("Scope", "Which scope?", &["Core", "All"])]),
+    );
     window.shows("ask-panel");
     assert!(!window.has("ask-forward"));
     window.write_own("keep-my-draft");
@@ -474,7 +500,10 @@ fn no_console_fallback_then_manual_forward_preserves_custom_text_and_esc_cancel(
     window.shows("ask-forward-confirm");
     window.key(Key::Escape, Modifiers::default());
     window.gone("ask-forward-confirm");
-    assert!(window.texts().contains("keep-my-draft"), "Esc must keep draft");
+    assert!(
+        window.texts().contains("keep-my-draft"),
+        "Esc must keep draft"
+    );
 
     // Confirm forward to console.
     window.press("ask-forward");
@@ -500,7 +529,10 @@ fn console_close_returns_drafts_without_stealing_focus_from_another_open_tab() {
     let docs = window.open_tab(Some("docs-worker"), false);
 
     // Default unique `<workspace>:console` routes w1 automatically.
-    let asked = w1.ask(&[], &call(&[question("Sec", "Enable audit?", &["Yes", "No"])]));
+    let asked = w1.ask(
+        &[],
+        &call(&[question("Sec", "Enable audit?", &["Yes", "No"])]),
+    );
     window.focus_tab(&console);
     window.shows("ask-panel");
     window.write_own("keep-on-close");
@@ -511,9 +543,16 @@ fn console_close_returns_drafts_without_stealing_focus_from_another_open_tab() {
     let docs_focus = window.focused();
 
     // Close the console tab while user works in `docs`.
-    window.rpc("tab.close", json!({ "session_id": console.session, "force": true }));
+    window.rpc(
+        "tab.close",
+        json!({ "session_id": console.session, "force": true }),
+    );
     window.harness.draw();
-    assert_eq!(window.focused(), docs_focus, "closing console must not steal focus from docs");
+    assert_eq!(
+        window.focused(),
+        docs_focus,
+        "closing console must not steal focus from docs"
+    );
     assert_eq!(
         window.rpc("tab.status", json!({ "session_id": docs.session }))["active"],
         json!(true),
@@ -564,7 +603,10 @@ fn caller_cancel_locks_safe_notice_and_cmd_j_jumps_directly_to_next_queued_quest
     // ⌘J unlocks safe notice and jumps DIRECTLY to q2's option (never back to ask-notice).
     window.key(Key::Character("j".into()), cmd_j());
     let on = window.focused().unwrap_or_default();
-    assert!(on.starts_with("ask-option-"), "expected option focus, got {on}");
+    assert!(
+        on.starts_with("ask-option-"),
+        "expected option focus, got {on}"
+    );
     window.press("ask-option-0");
     window.press("ask-send");
     assert_eq!(window.answer_of(q2)["answers"][0]["chosen"], json!(["C"]));
@@ -584,7 +626,10 @@ fn explicit_to_rejects_non_console_and_cross_workspace_targets_and_mcp_supports_
     window.press("tab-menu-console");
 
     // Explicit --to non-console tab in same workspace -> rejected immediately.
-    let bad = console.ask(&["--to", "auth-worker"], &call(&[question("Q", "Pick?", &["A", "B"])]));
+    let bad = console.ask(
+        &["--to", "auth-worker"],
+        &call(&[question("Q", "Pick?", &["A", "B"])]),
+    );
     let (code, _, err) = window.end_of(bad);
     assert_eq!(code, 1);
     assert!(err.contains("not this workspace's live console"), "{err}");
@@ -649,7 +694,8 @@ fn explicit_to_rejects_non_console_and_cross_workspace_targets_and_mcp_supports_
         window.harness.draw();
     };
     assert_eq!(reply["result"]["isError"], json!(false));
-    let payload: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let payload: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(payload["answers"][0]["chosen"], json!(["One"]));
     drop(mcp_in);
     let _ = mcp.wait();
@@ -667,14 +713,20 @@ fn console_switch_migrates_forwarded_drafts_and_unset_returns_them() {
     window.open_tab_menu(0);
     window.press("tab-menu-console");
 
-    let asked = worker.ask(&[], &call(&[question("Mig", "Migrate me?", &["Yes", "No"])]));
+    let asked = worker.ask(
+        &[],
+        &call(&[question("Mig", "Migrate me?", &["Yes", "No"])]),
+    );
     window.shows("ask-panel");
     window.write_own("migrated-draft");
 
     // Switch workspace console from tab 0 -> tab 1 (`console_b`).
     window.open_tab_menu(1);
     window.press("tab-menu-console");
-    assert!(!window.has("ask-panel"), "console_a must no longer hold worker's question");
+    assert!(
+        !window.has("ask-panel"),
+        "console_a must no longer hold worker's question"
+    );
 
     window.focus_tab(&console_b);
     window.shows("ask-panel");
@@ -683,7 +735,10 @@ fn console_switch_migrates_forwarded_drafts_and_unset_returns_them() {
     // Unset console_b -> question and draft return atomically to worker.
     window.open_tab_menu(1);
     window.press("tab-menu-console");
-    assert!(!window.has("ask-panel"), "console_b must no longer hold worker's question");
+    assert!(
+        !window.has("ask-panel"),
+        "console_b must no longer hold worker's question"
+    );
 
     window.focus_tab(&worker);
     window.shows("ask-returned");
@@ -704,13 +759,19 @@ fn ambiguous_console_stays_local_and_console_self_ask_has_no_waiting_strip() {
     let c2 = window.open_tab(Some("console"), false);
 
     // Two live tabs named `console` with unset console_tab_id -> stays local without guessing.
-    let local = worker.ask(&[], &call(&[question("Amb", "Stays local?", &["Yes", "No"])]));
+    let local = worker.ask(
+        &[],
+        &call(&[question("Amb", "Stays local?", &["Yes", "No"])]),
+    );
     window.shows("ask-panel");
     assert!(!window.has("ask-source"));
     assert!(!window.has("ask-forwarded"));
 
     // Explicit --to console is rejected cleanly while ambiguous.
-    let bad = worker.ask(&["--to", "console"], &call(&[question("Amb2", "Bad?", &["A", "B"])]));
+    let bad = worker.ask(
+        &["--to", "console"],
+        &call(&[question("Amb2", "Bad?", &["A", "B"])]),
+    );
     let (code, _, err) = window.end_of(bad);
     assert_eq!(code, 1);
     assert!(err.contains("multiple tabs named 'console'"), "{err}");
@@ -728,7 +789,10 @@ fn ambiguous_console_stays_local_and_console_self_ask_has_no_waiting_strip() {
     assert!(!window.has("ask-forwarded"));
     window.press("ask-option-0");
     window.press("ask-send");
-    assert_eq!(window.answer_of(self_q)["answers"][0]["chosen"], json!(["A"]));
+    assert_eq!(
+        window.answer_of(self_q)["answers"][0]["chosen"],
+        json!(["A"])
+    );
 }
 
 #[test]
@@ -800,7 +864,10 @@ fn cross_profile_caller_is_refused_and_privacy_is_preserved() {
         ]),
     );
     window.shows("ask-panel");
-    assert!(window.texts().contains("←→ Switch"), "shortcut line missing ←→ Switch");
+    assert!(
+        window.texts().contains("←→ Switch"),
+        "shortcut line missing ←→ Switch"
+    );
     window.press("ask-option-0");
     window.press("ask-option-0");
     window.press("ask-send");

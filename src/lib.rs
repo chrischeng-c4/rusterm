@@ -611,19 +611,18 @@ impl Rusterm {
         self.resolve_workspace_console(profile_idx, ws_idx)
     }
 
-    /// Returns `(console_session_id, console_display_name)` for the active
-    /// profile's workspace `ws_idx`, if a unique live console exists.
-    pub(crate) fn live_console_tab(&self, ws_idx: usize) -> Option<(SessionId, String)> {
-        let id = self
-            .resolve_workspace_console(self.profile_index, ws_idx)
-            .live()?;
-        let tab = self
-            .workspaces
-            .get(ws_idx)?
-            .sessions
-            .iter()
-            .find(|t| t.live == Some(id))?;
-        Some((id, tab.display_name().to_owned()))
+    /// Returns the display name of live session `id`, across profiles.
+    pub(crate) fn session_display_name(&self, id: SessionId) -> Option<String> {
+        for profile in &self.profiles {
+            for ws in &profile.workspaces {
+                for tab in &ws.sessions {
+                    if tab.live == Some(id) {
+                        return Some(tab.display_name().to_owned());
+                    }
+                }
+            }
+        }
+        None
     }
 }
 
@@ -4280,11 +4279,12 @@ fn window(
                 hive_view::refresh_if_open(rusterm);
             });
         });
+        let gone_sessions = Rc::clone(&sessions);
         let (gone_tx, gone_rx) = cx.channel::<Vec<SessionId>>();
         cx.receive(gone_rx, move |gone| {
             let _part = part("question whose tab is gone");
             redraws::arrived("question");
-            ask::window::close_orphans((state, set_state), gone);
+            ask::window::close_orphans((state, set_state), &gone_sessions, gone);
             ask::window::take_news((state, set_state))
                 .into_iter()
                 .for_each(&*looks);
@@ -5234,6 +5234,9 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
         // A shell that is on its way is not for the closed tab any more.
         closed.starting = None;
         if let Some(sessions) = &ui {
+            if let Some(id) = closed.live {
+                ask::window::on_tab_closed((state, set_state), sessions, id);
+            }
             sessions.drop_kept(&closed.tab_id, None);
             set_state.update(|h| snapshot_live_session(h, &mut closed, sessions));
             if let Some(id) = closed.live {
@@ -6705,13 +6708,82 @@ fn shortcuts(
     shortcuts
 }
 
-/// `⌘J`: the next tab that waits, and the keyboard to its question.
+/// `⌘J`: unlock a safe cancellation notice straight into the next queued
+/// question on this tab, or jump to the next tab that waits.
 fn next_waiting(state: Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
-        show(state.1, &ui, Rusterm::select_next_waiting);
+        let mut unlocked_here = false;
+        state.1.update(|h| {
+            if let Some(cur) = h
+                .current()
+                .and_then(Workspace::current)
+                .and_then(|s| s.live)
+            {
+                if h.asks.notice_locked.contains(&cur) && h.asks.of(cur).is_some() {
+                    unlocked_here = ask::window::unlock_notice(h, cur);
+                }
+            }
+        });
+        if !unlocked_here {
+            show(state.1, &ui, |h| {
+                h.select_next_waiting();
+                if let Some(cur) = h
+                    .current()
+                    .and_then(Workspace::current)
+                    .and_then(|s| s.live)
+                {
+                    ask::window::unlock_notice(h, cur);
+                }
+            });
+        }
         if let (Some(sessions), Some(node)) = (&ui, state.0.with(ask::window::first_node)) {
             sessions.focus_node(&node);
+        }
+    })
+}
+
+/// Sets, switches, or unsets the current workspace's designated console tab (#499).
+fn toggle_workspace_console((state, set_state): Shared, ui: &Ui, index: usize) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let mut transition = None;
+        set_state.update(|rusterm| {
+            rusterm.tab_menu = None;
+            let profile_idx = rusterm.profile_index;
+            let ws_idx = rusterm.selected;
+            let old = rusterm
+                .resolve_workspace_console(profile_idx, ws_idx)
+                .live();
+            let Some(ws) = rusterm.workspaces.get_mut(ws_idx) else {
+                return;
+            };
+            let Some(tab) = ws.sessions.get(index) else {
+                return;
+            };
+            let clicked_id = tab.tab_id.clone();
+            let clicked_live = tab
+                .live
+                .filter(|_| tab.exit.is_none() && tab.tty_parent.is_none());
+            if ws.console_tab_id.as_deref() == Some(clicked_id.as_str()) {
+                ws.console_tab_id = None;
+                transition = old.map(|old_id| (old_id, None));
+            } else {
+                ws.console_tab_id = Some(clicked_id);
+                if let (Some(old_id), Some(new_id)) = (old, clicked_live) {
+                    if old_id != new_id {
+                        transition = Some((old_id, Some(new_id)));
+                    }
+                }
+            }
+        });
+        if let (Some(sessions), Some((old_id, next))) = (&ui, transition) {
+            match next {
+                Some(new_id) => {
+                    ask::window::on_console_switched((state, set_state), sessions, old_id, new_id)
+                }
+                None => ask::window::on_console_unset((state, set_state), sessions, old_id),
+            }
         }
     })
 }
@@ -7945,6 +8017,9 @@ fn rpc_tab_close(
     });
     let mut parked = false;
     if let Some(mut session) = closed {
+        if let Some(session_id) = live {
+            ask::window::on_tab_closed((state, set_state), sessions, session_id);
+        }
         sessions.drop_kept(&session.tab_id, None);
         if let Some(session_id) = live {
             tty::cancel_children((state, set_state), sessions, session_id);
