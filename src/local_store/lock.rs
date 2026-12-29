@@ -86,6 +86,12 @@ impl Drop for ProcessPermit {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *held = false;
         self.entry.cv.notify_one();
+        drop(held);
+        #[cfg(test)]
+        fire_test_hook(
+            &current_test_hook(),
+            LockTestPoint::PermitReleasedAfterUnlock,
+        );
     }
 }
 
@@ -112,10 +118,14 @@ mod lock_tests;
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LockTestPoint {
+    PermitWaitEntered,
+    PermitAfterWakeBeforeRetry,
+    PermitReleasedAfterUnlock,
     AfterPermitAcquiredBeforeCheck,
     AfterFastFlockAcquired,
     AfterContendedFlockAcquired,
     HelperSpawned,
+    HelperContendedFlock,
     HelperExited,
 }
 
@@ -205,6 +215,8 @@ fn acquire_process_permit(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     while *held {
+        #[cfg(test)]
+        fire_test_hook(&hook, LockTestPoint::PermitWaitEntered);
         wait.check_cancelled()?;
         let now = clock_now();
         if now >= deadline {
@@ -215,7 +227,23 @@ fn acquire_process_permit(
             .cv
             .wait_timeout(held, slice)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        held = next;
+        #[cfg(test)]
+        {
+            if hook.is_some() {
+                drop(next);
+                fire_test_hook(&hook, LockTestPoint::PermitAfterWakeBeforeRetry);
+                held = entry
+                    .held
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            } else {
+                held = next;
+            }
+        }
+        #[cfg(not(test))]
+        {
+            held = next;
+        }
     }
     #[cfg(test)]
     fire_test_hook(&hook, LockTestPoint::AfterPermitAcquiredBeforeCheck);
@@ -346,7 +374,7 @@ impl StoreLock {
                 #[cfg(test)]
                 fire_test_hook(&hook_bg, LockTestPoint::HelperSpawned);
                 #[cfg(test)]
-                let _exit = ExitNotifier(hook_bg);
+                let _exit = ExitNotifier(hook_bg.clone());
 
                 let (lock, cv) = &*state_bg;
                 let file = match open_lock_file(&path_bg) {
@@ -384,6 +412,8 @@ impl StoreLock {
                     {
                         break Err(StoreError::Io(format!("flock lock file: {e}")));
                     }
+                    #[cfg(test)]
+                    fire_test_hook(&hook_bg, LockTestPoint::HelperContendedFlock);
                     let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
                     if guard.abandoned {
                         return;

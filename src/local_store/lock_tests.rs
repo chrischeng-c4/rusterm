@@ -396,14 +396,19 @@ fn waiting_cancel_reclaims_helper_before_holder_releases() {
     let exited_count = Arc::new(AtomicUsize::new(0));
 
     for attempt in 0..3 {
-        let (spawned_tx, spawned_rx) = mpsc::sync_channel::<()>(1);
+        let (contended_tx, contended_rx) = mpsc::sync_channel::<()>(1);
+        let contended_once = Arc::new(AtomicBool::new(false));
         let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
         let sc = spawned_count.clone();
         let ec = exited_count.clone();
         let hook: Arc<super::LockTestHook> = Arc::new(move |pt| match pt {
             LockTestPoint::HelperSpawned => {
                 sc.fetch_add(1, Ordering::SeqCst);
-                let _ = spawned_tx.try_send(());
+            }
+            LockTestPoint::HelperContendedFlock => {
+                if !contended_once.swap(true, Ordering::SeqCst) {
+                    let _ = contended_tx.try_send(());
+                }
             }
             LockTestPoint::HelperExited => {
                 ec.fetch_add(1, Ordering::SeqCst);
@@ -427,9 +432,9 @@ fn waiting_cancel_reclaims_helper_before_holder_releases() {
             matches!(res, Err(StoreError::Cancelled(_)))
         });
 
-        spawned_rx
+        contended_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("helper must spawn while holder holds OS lock");
+            .expect("helper must open FD and contend on OS flock before cancel");
         cancel_trigger.cancel();
 
         let is_cancelled = waiter.join().expect("waiter join");
@@ -475,11 +480,14 @@ fn waiting_timeout_reclaims_helper_before_holder_releases() {
     let lock_path = temp.path().join("handoff.lock");
     let mut holder = OsFlockHolder::acquire_nb(&lock_path);
 
-    let (spawned_tx, spawned_rx) = mpsc::sync_channel::<()>(1);
+    let (contended_tx, contended_rx) = mpsc::sync_channel::<()>(1);
+    let contended_once = Arc::new(AtomicBool::new(false));
     let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
     let hook: Arc<super::LockTestHook> = Arc::new(move |pt| match pt {
-        LockTestPoint::HelperSpawned => {
-            let _ = spawned_tx.try_send(());
+        LockTestPoint::HelperContendedFlock => {
+            if !contended_once.swap(true, Ordering::SeqCst) {
+                let _ = contended_tx.try_send(());
+            }
         }
         LockTestPoint::HelperExited => {
             let _ = exited_tx.try_send(());
@@ -496,9 +504,9 @@ fn waiting_timeout_reclaims_helper_before_holder_releases() {
         matches!(res, Err(StoreError::Busy(_)))
     });
 
-    spawned_rx
+    contended_rx
         .recv_timeout(Duration::from_secs(2))
-        .expect("helper must spawn while holder holds OS lock");
+        .expect("helper must open FD and contend on OS flock");
 
     let is_busy = waiter.join().expect("waiter join");
     assert!(is_busy, "waiter must return Busy on timeout");
@@ -519,5 +527,247 @@ fn waiting_timeout_reclaims_helper_before_holder_releases() {
     assert!(
         ok.is_ok(),
         "normal request must acquire after holder unlocks"
+    );
+}
+
+#[test]
+fn in_process_waiters_acquire_in_fifo_order_no_barging() {
+    let temp = TempDir::new("inproc-fifo");
+    let lock_path = temp.path().join("handoff.lock");
+    let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+
+    // Hold permit p0 so A, B, and C all enqueue deterministically before release.
+    let p0 = acquire_process_permit(
+        &lock_path,
+        Instant::now() + Duration::from_secs(2),
+        &LockWait::with_timeout(Duration::from_secs(2)),
+    )
+    .expect("p0");
+
+    let mut handles = Vec::new();
+    for label in ["A", "B", "C"] {
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let entered_once = Arc::new(AtomicBool::new(false));
+        let entered_once_c = entered_once.clone();
+        let hook: Arc<super::LockTestHook> = Arc::new(move |pt| {
+            if pt == LockTestPoint::PermitWaitEntered
+                && !entered_once_c.swap(true, Ordering::SeqCst)
+            {
+                let _ = entered_tx.try_send(());
+            }
+        });
+        let lp = lock_path.clone();
+        let order_c = order.clone();
+        let h = std::thread::spawn(move || {
+            let _guard = TestHookGuard::install(hook);
+            let permit = acquire_process_permit(
+                &lp,
+                Instant::now() + Duration::from_secs(3),
+                &LockWait::with_timeout(Duration::from_secs(3)),
+            )
+            .expect("queued permit");
+            order_c.lock().expect("order lock").push(label);
+            drop(permit);
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter must enter permit queue");
+        handles.push(h);
+    }
+
+    drop(p0);
+    for h in handles {
+        h.join().expect("waiter join");
+    }
+    let got = order.lock().expect("order lock").clone();
+    assert_eq!(
+        got,
+        vec!["A", "B", "C"],
+        "in-process waiters must acquire strictly in FIFO arrival order without barging"
+    );
+}
+
+#[test]
+fn in_process_cancelled_waiter_does_not_block_next_waiter() {
+    let temp = TempDir::new("inproc-cancel-next");
+    let lock_path = temp.path().join("handoff.lock");
+
+    let p0 = acquire_process_permit(
+        &lock_path,
+        Instant::now() + Duration::from_secs(2),
+        &LockWait::with_timeout(Duration::from_secs(2)),
+    )
+    .expect("p0");
+
+    let (a_tx, a_rx) = mpsc::sync_channel::<()>(1);
+    let a_once = Arc::new(AtomicBool::new(false));
+    let a_once_c = a_once.clone();
+    let cancel_a = CancelFlag::new();
+    let cancel_a_trigger = cancel_a.clone();
+    let hook_a: Arc<super::LockTestHook> = Arc::new(move |pt| {
+        if pt == LockTestPoint::PermitWaitEntered && !a_once_c.swap(true, Ordering::SeqCst) {
+            let _ = a_tx.try_send(());
+        }
+    });
+    let lp_a = lock_path.clone();
+    let ta = std::thread::spawn(move || {
+        let _guard = TestHookGuard::install(hook_a);
+        let wait = LockWait::with_timeout(Duration::from_secs(3)).with_cancel(cancel_a);
+        let res = acquire_process_permit(&lp_a, Instant::now() + wait.timeout, &wait);
+        matches!(res, Err(StoreError::Cancelled(_)))
+    });
+    a_rx.recv_timeout(Duration::from_secs(2))
+        .expect("waiter A must enqueue");
+
+    let (b_tx, b_rx) = mpsc::sync_channel::<()>(1);
+    let b_once = Arc::new(AtomicBool::new(false));
+    let b_once_c = b_once.clone();
+    let hook_b: Arc<super::LockTestHook> = Arc::new(move |pt| {
+        if pt == LockTestPoint::PermitWaitEntered && !b_once_c.swap(true, Ordering::SeqCst) {
+            let _ = b_tx.try_send(());
+        }
+    });
+    let lp_b = lock_path.clone();
+    let tb = std::thread::spawn(move || {
+        let _guard = TestHookGuard::install(hook_b);
+        let wait = LockWait::with_timeout(Duration::from_secs(3));
+        acquire_process_permit(&lp_b, Instant::now() + wait.timeout, &wait).is_ok()
+    });
+    b_rx.recv_timeout(Duration::from_secs(2))
+        .expect("waiter B must enqueue");
+
+    cancel_a_trigger.cancel();
+    assert!(
+        ta.join().expect("join A"),
+        "cancelled waiter A must return Cancelled while p0 is still held"
+    );
+
+    drop(p0);
+    assert!(
+        tb.join().expect("join B"),
+        "waiter B must acquire cleanly after A is cancelled"
+    );
+}
+
+#[test]
+fn in_process_new_request_cannot_barge_ahead_of_queued_waiters() {
+    let temp = TempDir::new("inproc-no-barge");
+    let lock_path = temp.path().join("handoff.lock");
+    let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+
+    // Hold permit p0 so A, B, and C are all queued before release.
+    let p0 = acquire_process_permit(
+        &lock_path,
+        Instant::now() + Duration::from_secs(2),
+        &LockWait::with_timeout(Duration::from_secs(2)),
+    )
+    .expect("p0");
+
+    // Release gate so queued A/B/C pause OUTSIDE the mutex after waking (including 10ms
+    // spurious/timeout wakes) until newcomer D has deterministically attempted to acquire.
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    struct GateRelease(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for GateRelease {
+        fn drop(&mut self) {
+            let (m, cv) = &*self.0;
+            let mut open = m.lock().unwrap_or_else(|p| p.into_inner());
+            *open = true;
+            cv.notify_all();
+        }
+    }
+    let gate_release = GateRelease(gate.clone());
+
+    let mut handles = Vec::new();
+    for label in ["A", "B", "C"] {
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let entered_once = Arc::new(AtomicBool::new(false));
+        let entered_once_c = entered_once.clone();
+        let gate_c = gate.clone();
+        let hook: Arc<super::LockTestHook> = Arc::new(move |pt| match pt {
+            LockTestPoint::PermitWaitEntered => {
+                if !entered_once_c.swap(true, Ordering::SeqCst) {
+                    let _ = entered_tx.try_send(());
+                }
+            }
+            LockTestPoint::PermitAfterWakeBeforeRetry => {
+                let (m, cv) = &*gate_c;
+                let mut open = m.lock().unwrap_or_else(|p| p.into_inner());
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !*open {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (next, _) = cv
+                        .wait_timeout(open, deadline - now)
+                        .unwrap_or_else(|p| p.into_inner());
+                    open = next;
+                }
+            }
+            _ => {}
+        });
+        let lp = lock_path.clone();
+        let order_c = order.clone();
+        let h = std::thread::spawn(move || {
+            let _guard = TestHookGuard::install(hook);
+            let permit = acquire_process_permit(
+                &lp,
+                Instant::now() + Duration::from_secs(3),
+                &LockWait::with_timeout(Duration::from_secs(3)),
+            )
+            .expect("queued permit");
+            order_c.lock().expect("order lock").push(label);
+            drop(permit);
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter must enter permit queue");
+        handles.push(h);
+    }
+
+    // Controlled interleaving: drop p0 while A/B/C are held outside the mutex by `gate`,
+    // launch newcomer D on its own thread, wait until D either acquires (buggy non-FIFO)
+    // OR enters the wait queue (FIFO), then open `gate` so A/B/C finish.
+    drop(p0);
+    let (d_ready_tx, d_ready_rx) = mpsc::sync_channel::<()>(1);
+    let d_ready_once = Arc::new(AtomicBool::new(false));
+    let d_ready_tx_hook = d_ready_tx.clone();
+    let d_ready_once_hook = d_ready_once.clone();
+    let d_hook: Arc<super::LockTestHook> = Arc::new(move |pt| {
+        if pt == LockTestPoint::PermitWaitEntered && !d_ready_once_hook.swap(true, Ordering::SeqCst)
+        {
+            let _ = d_ready_tx_hook.try_send(());
+        }
+    });
+    let lp_d = lock_path.clone();
+    let order_d = order.clone();
+    let d_handle = std::thread::spawn(move || {
+        let _guard = TestHookGuard::install(d_hook);
+        let permit_d = acquire_process_permit(
+            &lp_d,
+            Instant::now() + Duration::from_secs(3),
+            &LockWait::with_timeout(Duration::from_secs(3)),
+        )
+        .expect("newcomer D permit");
+        order_d.lock().expect("order lock").push("D");
+        if !d_ready_once.swap(true, Ordering::SeqCst) {
+            let _ = d_ready_tx.try_send(());
+        }
+        drop(permit_d);
+    });
+    d_ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("newcomer D must attempt or enqueue");
+    drop(gate_release);
+    d_handle.join().expect("newcomer D join");
+    for h in handles {
+        h.join().expect("waiter join");
+    }
+
+    let got = order.lock().expect("order lock").clone();
+    assert_eq!(
+        got,
+        vec!["A", "B", "C", "D"],
+        "newcomer D must not barge ahead of already-queued A/B/C"
     );
 }

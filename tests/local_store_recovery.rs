@@ -654,3 +654,179 @@ fn new_connection_reads_pragmas_before_probe_capabilities() {
         }
     }
 }
+
+#[test]
+fn outcome_unknown_retry_with_same_key_yields_single_row() {
+    let temp = TempDir::new("unknown-retry-single");
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(BASE_MS));
+
+    for engine in BOTH_ENGINES {
+        let dir = temp.sub(engine.as_str());
+        let spec = task_spec(dir, engine);
+        let _init = StoreHandle::init_new(
+            spec.clone(),
+            clock.clone(),
+            TASK_SCHEMA,
+            init_task_meta,
+            None,
+        )
+        .expect("init");
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_c = fired.clone();
+        let h_unk = StoreHandle::open_existing(spec.clone(), clock.clone(), verify_task_meta)
+            .expect("open")
+            .with_fault(Arc::new(move |pt| {
+                if pt == FaultPoint::AfterCommitBeforeReplyUnknownOutcome
+                    && !fired_c.swap(true, Ordering::SeqCst)
+                {
+                    Err(StoreError::Io("reply lost after commit".into()))
+                } else if pt == FaultPoint::DuringReconcileReopen {
+                    Err(StoreError::Io("reconcile reopen failed".into()))
+                } else {
+                    Ok(())
+                }
+            }));
+
+        let first = h_unk.run_tx_reconcile(
+            verify_task_meta,
+            |db, now_ms| {
+                db.execute(
+                    "INSERT INTO task_handoffs (task_id, state, updated_at_ms) VALUES ('t-unk-1', 'submitted', ?1)",
+                    &[SqlValue::Integer(now_ms)],
+                )?;
+                db.execute(
+                    "INSERT INTO task_keys (idem_key, task_id) VALUES ('k-unk-retry', 't-unk-1')",
+                    &[],
+                )?;
+                Ok(("t-unk-1".to_owned(), true))
+            },
+            |_| Ok(None),
+        );
+        assert!(
+            matches!(first, Err(StoreError::OutcomeUnknown(_))),
+            "{engine:?}: expected OutcomeUnknown, got {first:?}"
+        );
+
+        let reopened = StoreHandle::open_existing(spec, clock.clone(), verify_task_meta)
+            .expect("reopen after OutcomeUnknown");
+        let retry = reopened
+            .run_tx_reconcile(
+                verify_task_meta,
+                |db, now_ms| {
+                    let existing = db.query(
+                        "SELECT task_id FROM task_keys WHERE idem_key = 'k-unk-retry'",
+                        &[],
+                    )?;
+                    if let Some(id) = existing
+                        .first()
+                        .and_then(|r| r.first())
+                        .and_then(SqlValue::as_text)
+                    {
+                        return Ok((id.to_owned(), false));
+                    }
+                    db.execute(
+                        "INSERT INTO task_handoffs (task_id, state, updated_at_ms) VALUES ('t-unk-dup', 'submitted', ?1)",
+                        &[SqlValue::Integer(now_ms)],
+                    )?;
+                    db.execute(
+                        "INSERT INTO task_keys (idem_key, task_id) VALUES ('k-unk-retry', 't-unk-dup')",
+                        &[],
+                    )?;
+                    Ok(("t-unk-dup".to_owned(), true))
+                },
+                |_| Ok(None),
+            )
+            .expect("retry with same key");
+        assert_eq!(retry.value, "t-unk-1");
+        assert_eq!(count_rows(&reopened, "task_handoffs"), 1);
+        assert_eq!(count_rows(&reopened, "task_keys"), 1);
+    }
+}
+
+#[test]
+fn outcome_unknown_reconcile_metadata_or_key_query_failure_stays_unknown() {
+    let temp = TempDir::new("unknown-rec-meta-key");
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(BASE_MS));
+
+    for engine in BOTH_ENGINES {
+        let dir = temp.sub(engine.as_str());
+        let spec = task_spec(dir, engine);
+        let _init = StoreHandle::init_new(
+            spec.clone(),
+            clock.clone(),
+            TASK_SCHEMA,
+            init_task_meta,
+            None,
+        )
+        .expect("init");
+
+        // Subcase A: verify_meta fails during reconcile reopen -> OutcomeUnknown.
+        let meta_calls = Arc::new(AtomicU64::new(0));
+        let meta_calls_c = meta_calls.clone();
+        let fired_a = Arc::new(AtomicBool::new(false));
+        let fired_a_c = fired_a.clone();
+        let h_meta = StoreHandle::open_existing(spec.clone(), clock.clone(), verify_task_meta)
+            .expect("open")
+            .with_fault(Arc::new(move |pt| {
+                if pt == FaultPoint::AfterCommitBeforeReplyUnknownOutcome
+                    && !fired_a_c.swap(true, Ordering::SeqCst)
+                {
+                    Err(StoreError::Io("reply lost after commit".into()))
+                } else {
+                    Ok(())
+                }
+            }));
+        let res_meta = h_meta.run_tx_reconcile(
+            move |db, marker| {
+                let n = meta_calls_c.fetch_add(1, Ordering::SeqCst);
+                if n >= 1 {
+                    return Err(StoreError::Corrupt("metadata check failed on reconcile".into()));
+                }
+                verify_task_meta(db, marker)
+            },
+            |db, now_ms| {
+                db.execute(
+                    "INSERT INTO task_handoffs (task_id, state, updated_at_ms) VALUES ('t-meta-unk', 'submitted', ?1)",
+                    &[SqlValue::Integer(now_ms)],
+                )?;
+                Ok(("t-meta-unk".to_owned(), true))
+            },
+            |_| Ok(None),
+        );
+        assert!(
+            matches!(res_meta, Err(StoreError::OutcomeUnknown(_))),
+            "{engine:?}: metadata failure during reconcile must stay OutcomeUnknown, got {res_meta:?}"
+        );
+
+        // Subcase B: reconcile key lookup returns error -> OutcomeUnknown.
+        let fired_b = Arc::new(AtomicBool::new(false));
+        let fired_b_c = fired_b.clone();
+        let h_key = StoreHandle::open_existing(spec, clock.clone(), verify_task_meta)
+            .expect("open")
+            .with_fault(Arc::new(move |pt| {
+                if pt == FaultPoint::AfterCommitBeforeReplyUnknownOutcome
+                    && !fired_b_c.swap(true, Ordering::SeqCst)
+                {
+                    Err(StoreError::Io("reply lost after commit".into()))
+                } else {
+                    Ok(())
+                }
+            }));
+        let res_key = h_key.run_tx_reconcile(
+            verify_task_meta,
+            |db, now_ms| {
+                db.execute(
+                    "INSERT INTO task_handoffs (task_id, state, updated_at_ms) VALUES ('t-key-unk', 'submitted', ?1)",
+                    &[SqlValue::Integer(now_ms)],
+                )?;
+                Ok(("t-key-unk".to_owned(), true))
+            },
+            |_| Err(StoreError::Corrupt("key index unreadable".into())),
+        );
+        assert!(
+            matches!(res_key, Err(StoreError::OutcomeUnknown(_))),
+            "{engine:?}: key lookup error during reconcile must stay OutcomeUnknown, got {res_key:?}"
+        );
+    }
+}
