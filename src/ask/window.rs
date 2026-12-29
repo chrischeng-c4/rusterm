@@ -994,10 +994,7 @@ mod tests {
         asks.waiting.remove(0);
         let line = asks.freshen(7);
         assert!(asks.shown_mut(7, "a", None).is_none(), "it is gone");
-        assert!(
-            asks.shown_mut(7, "b", None).is_none(),
-            "it has just come"
-        );
+        assert!(asks.shown_mut(7, "b", None).is_none(), "it has just come");
         assert_eq!(asks.waiting[0].fresh, line);
         asks.waiting[0].fresh = None;
         assert!(asks.shown_mut(7, "b", None).is_some());

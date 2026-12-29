@@ -253,7 +253,10 @@ impl Of {
 
     /// Guards against rapid same-spot double-clicks across step transitions while
     /// recording `(control_id, position)` for subsequent transitions.
-    fn pointer_guard(&self, control_id: String) -> impl Fn(PointerInput) -> Option<Action> + 'static {
+    fn pointer_guard(
+        &self,
+        control_id: String,
+    ) -> impl Fn(PointerInput) -> Option<Action> + 'static {
         let of = self.clone();
         move |input| {
             if input.phase != PointerPhase::Down || input.button != Some(PointerButton::Primary) {
@@ -1149,13 +1152,12 @@ fn choice(one: &Waiting, n: usize, of: &Of, is_narrow: bool) -> V {
                 .shrink_to_fit_width(),
         )
         .children(lines);
-        let row_wrap = View::new(
+        View::new(
             Node::new(Role::Group, "")
                 .styled(Style::row().grow(1.).width(Length::Px(0.)))
                 .shrink_to_fit_width(),
         )
-        .children([text_col]);
-        row_wrap
+        .children([text_col])
     };
 
     let number = medium(&(n + 1).to_string(), 12., ON_SURFACE_VARIANT);

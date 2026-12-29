@@ -3007,7 +3007,11 @@ fn held_enter_repeat_after_submit_does_not_reach_terminal() {
     let wait_line = |window: &mut Window, caller: &Caller, want: &str| {
         let deadline = Instant::now() + LIMIT;
         while !window.screen(caller).lines().any(|l| l.trim() == want) {
-            assert!(Instant::now() < deadline, "missing {want}: {}", window.screen(caller));
+            assert!(
+                Instant::now() < deadline,
+                "missing {want}: {}",
+                window.screen(caller)
+            );
             window.harness.take_wake(Duration::from_millis(20));
             window.harness.draw();
         }
@@ -3184,7 +3188,11 @@ fn focus_id(window: &mut Window, id: &str) {
     runtime.queue().focus(id);
     runtime.flush().expect("flush focus");
     window.harness.draw();
-    assert_eq!(window.focused().as_deref(), Some(id), "expected focus on {id}");
+    assert_eq!(
+        window.focused().as_deref(),
+        Some(id),
+        "expected focus on {id}"
+    );
 }
 
 fn press_and_release_space(window: &mut Window) {
@@ -3200,7 +3208,10 @@ fn single_question_click_focuses_answer_and_allows_repick() {
     window.shows("ask-panel");
 
     window.press("ask-option-0");
-    assert!(window.has("ask-panel"), "clicking must not send immediately");
+    assert!(
+        window.has("ask-panel"),
+        "clicking must not send immediately"
+    );
     assert_eq!(
         window.focused().as_deref(),
         Some("ask-send"),
@@ -3536,10 +3547,7 @@ fn non_input_controls_support_arrows_and_digits_while_own_field_keeps_arrows_and
         Modifiers::default(),
         false,
     );
-    assert!(
-        window.has("ask-row-2"),
-        "digits must do nothing on Review"
-    );
+    assert!(window.has("ask-row-2"), "digits must do nothing on Review");
     stroke_key(
         &mut window,
         Key::ArrowRight,
