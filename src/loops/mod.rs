@@ -6,7 +6,7 @@ mod store;
 pub use store::FileLoopStore;
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Minimum allowed loop interval (1 minute).
 pub const MIN_INTERVAL_MS: u64 = 60_000;
@@ -268,7 +268,7 @@ pub trait LoopStore {
 
 /// Parse an interval string (`1m`, `10m`, `2h`, `1d`) into milliseconds.
 pub fn parse_interval_ms(raw: &str) -> Result<u64, LoopError> {
-    if raw.len() < 2 {
+    if !raw.is_ascii() || raw.len() < 2 {
         return Err(LoopError::InvalidInterval);
     }
     let (num_str, unit) = raw.split_at(raw.len() - 1);
@@ -316,6 +316,7 @@ struct ActiveTicket {
     binding: LoopBinding,
     expected_job: JobIdentity,
     source: AttemptSource,
+    invalidated_reason: Option<&'static str>,
 }
 
 /// Pure in-memory scheduler & state machine driven by an injected fake clock.
@@ -484,6 +485,11 @@ impl LoopEngine {
             .ok_or_else(|| LoopError::NotFound(loop_id.into()))?;
         rec.paused_individual = true;
         clear_pending(rec);
+        for ticket in self.active_tickets.values_mut() {
+            if ticket.loop_id == loop_id && ticket.invalidated_reason.is_none() {
+                ticket.invalidated_reason = Some("投遞途中已暫停，未送出 Enter");
+            }
+        }
         Ok(())
     }
 
@@ -502,6 +508,11 @@ impl LoopEngine {
         for rec in &mut self.records {
             rec.paused_by_global = true;
             clear_pending(rec);
+        }
+        for ticket in self.active_tickets.values_mut() {
+            if ticket.invalidated_reason.is_none() {
+                ticket.invalidated_reason = Some("投遞途中已暫停全部，未送出 Enter");
+            }
         }
         Ok(())
     }
@@ -555,8 +566,14 @@ impl LoopEngine {
                 rec.next_due_ms = now_ms.saturating_add(interval_ms);
             }
         }
+        let edited = rec.clone();
+        for ticket in self.active_tickets.values_mut() {
+            if ticket.loop_id == loop_id && ticket.invalidated_reason.is_none() {
+                ticket.invalidated_reason = Some("投遞途中排程已編輯，未送出 Enter");
+            }
+        }
         // Editing never clears `pending_review`, never alters `binding`, and never sends.
-        Ok(rec.clone())
+        Ok(edited)
     }
 
     pub fn remove(&mut self, loop_id: &str) -> Result<LoopRecord, LoopError> {
@@ -638,6 +655,14 @@ impl LoopEngine {
         if self.records[idx].pending_review {
             return Err(LoopError::PendingReview);
         }
+        if matches!(source, AttemptSource::Scheduled | AttemptSource::Catchup)
+            && now_ms < self.records[idx].next_due_ms
+        {
+            return Err(LoopError::StoreFailed(format!(
+                "loop not yet due: now={now_ms} < next_due={}",
+                self.records[idx].next_due_ms
+            )));
+        }
 
         let target_tab = self.records[idx].binding.tab_id.clone();
         if self
@@ -690,6 +715,7 @@ impl LoopEngine {
                 binding,
                 expected_job: live_job,
                 source,
+                invalidated_reason: None,
             },
         );
         Ok(ticket)
@@ -724,7 +750,9 @@ impl LoopEngine {
             .position(|r| r.id == ticket.loop_id)
             .ok_or_else(|| LoopError::NotFound(ticket.loop_id.clone()))?;
 
-        let fail_reason = check_pre_enter(&active, pre_enter, paste_ok);
+        let fail_reason = active
+            .invalidated_reason
+            .or_else(|| check_pre_enter(&active, pre_enter, paste_ok));
         if let Some(reason) = fail_reason {
             let attempt = self.mark_attempt_unknown(idx, ticket.attempt_id, now_ms, reason);
             let _ = store.save(&self.records);
@@ -789,6 +817,10 @@ impl LoopEngine {
             .position(|r| r.id == loop_id)
             .ok_or_else(|| LoopError::NotFound(loop_id.into()))?;
 
+        if !self.records[idx].pending_review {
+            return Err(LoopError::InvalidTicket);
+        }
+
         let attempt_id = self.alloc_attempt_id();
         let (outcome, reason) = match resolution {
             UnknownResolution::MarkSent => (AttemptOutcome::Delivered, "人工標記為已送出"),
@@ -838,6 +870,7 @@ impl LoopEngine {
     }
 
     pub fn recover_after_restart(&mut self, mut records: Vec<LoopRecord>) -> Result<(), LoopError> {
+        validate_loaded_records(&records).map_err(LoopError::StoreFailed)?;
         self.active_tickets.clear();
         for rec in &mut records {
             let mut had_in_flight = false;
@@ -1140,6 +1173,51 @@ fn is_paused(rec: &LoopRecord) -> bool {
 fn clear_pending(rec: &mut LoopRecord) {
     rec.missed_count = 0;
     rec.orig_due_ms = None;
+}
+
+pub(crate) fn validate_loaded_records(records: &[LoopRecord]) -> Result<(), String> {
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_attempts = BTreeSet::new();
+    let mut tab_counts: BTreeMap<&str, usize> = BTreeMap::new();
+
+    for rec in records {
+        if rec.id.is_empty() {
+            return Err("empty loop id".into());
+        }
+        if !seen_ids.insert(rec.id.as_str()) {
+            return Err(format!("duplicate loop id: {}", rec.id));
+        }
+        if rec.binding.channel.is_empty()
+            || rec.binding.profile.is_empty()
+            || rec.binding.tab_id.is_empty()
+            || rec.binding.conversation_id.is_empty()
+        {
+            return Err(format!("incomplete binding for loop {}", rec.id));
+        }
+        if rec.interval_ms < MIN_INTERVAL_MS {
+            return Err(format!(
+                "invalid interval_ms={} for loop {}",
+                rec.interval_ms, rec.id
+            ));
+        }
+        validate_text(&rec.label)
+            .map_err(|_| format!("unsafe control char in label for loop {}", rec.id))?;
+        validate_prompt(&rec.prompt).map_err(|_| format!("invalid prompt for loop {}", rec.id))?;
+
+        let count = tab_counts.entry(rec.binding.tab_id.as_str()).or_insert(0);
+        *count += 1;
+        if *count > MAX_LOOPS_PER_TAB {
+            return Err(format!("too many loops on tab {}", rec.binding.tab_id));
+        }
+
+        for att in &rec.attempts {
+            if !seen_attempts.insert(att.attempt_id) {
+                return Err(format!("duplicate attempt_id: {}", att.attempt_id));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn check_pre_enter(

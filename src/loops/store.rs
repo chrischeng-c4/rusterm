@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-use super::{LoadResult, LoopError, LoopRecord, LoopStore};
+use super::{validate_loaded_records, LoadResult, LoopError, LoopRecord, LoopStore};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -140,11 +140,24 @@ impl LoopStore for FileLoopStore {
             .map_err(|e| LoopError::StoreFailed(format!("read store file failed: {e}")))?;
 
         match serde_json::from_slice::<Vec<LoopRecord>>(&raw) {
-            Ok(records) => Ok(LoadResult {
-                records,
-                corrupt_backup: None,
-                warning: None,
-            }),
+            Ok(records) => {
+                if let Err(reason) = validate_loaded_records(&records) {
+                    let backup_path = self.backup_corrupt_bytes(&raw)?;
+                    self.write_atomic_0600(b"[]")?;
+                    return Ok(LoadResult {
+                        records: Vec::new(),
+                        corrupt_backup: Some(backup_path),
+                        warning: Some(format!(
+                            "loop store file failed validation and was backed up: {reason}"
+                        )),
+                    });
+                }
+                Ok(LoadResult {
+                    records,
+                    corrupt_backup: None,
+                    warning: None,
+                })
+            }
             Err(err) => {
                 let backup_path = self.backup_corrupt_bytes(&raw)?;
                 self.write_atomic_0600(b"[]")?;
