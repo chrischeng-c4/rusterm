@@ -4441,4 +4441,231 @@ mod tests {
         let _keys = port_a.drain_buffered_human_keys();
         state.shutdown();
     }
+
+    struct TargetHookStore {
+        saved: Mutex<Vec<crate::loops::LoopSnapshot>>,
+        on_save: Mutex<Option<Box<dyn FnMut(usize, &crate::loops::LoopSnapshot) + Send>>>,
+    }
+
+    impl TargetHookStore {
+        fn new<F>(on_save: F) -> Self
+        where
+            F: FnMut(usize, &crate::loops::LoopSnapshot) + Send + 'static,
+        {
+            Self {
+                saved: Mutex::new(Vec::new()),
+                on_save: Mutex::new(Some(Box::new(on_save))),
+            }
+        }
+    }
+
+    impl crate::loops::LoopStore for TargetHookStore {
+        fn save(&self, snapshot: &crate::loops::LoopSnapshot) -> Result<(), crate::loops::LoopError>
+        {
+            let count = {
+                let mut guard = self.saved.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.push(snapshot.clone());
+                guard.len()
+            };
+            if let Some(cb) = self
+                .on_save
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+            {
+                cb(count, snapshot);
+            }
+            Ok(())
+        }
+
+        fn load(&self) -> Result<crate::loops::SnapshotLoadResult, crate::loops::LoopError> {
+            Ok(crate::loops::SnapshotLoadResult {
+                snapshot: crate::loops::LoopSnapshot::default(),
+                corrupt_backup: None,
+                warning: None,
+            })
+        }
+    }
+
+    fn setup_driver_with_mutable_conv(
+        on_save: impl FnMut(usize, &crate::loops::LoopSnapshot) + Send + 'static,
+    ) -> (
+        Arc<DaemonState>,
+        SessionInfo,
+        Arc<Mutex<Option<String>>>,
+        crate::loops::DaemonLoopDriver,
+        String,
+        crate::loops::TabObservation,
+    ) {
+        use crate::loops::{
+            CallerContext, DaemonLoopDriver, LoopBinding, LoopEngine, LoopTabPort, NewLoopSpec,
+        };
+
+        let (state, info, _init_obs) = spawn_empty_claude_tui_in_daemon();
+        let active_conv = Arc::new(Mutex::new(Some("conv-a".to_owned())));
+        let conv_cb = Arc::clone(&active_conv);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(move |_job| {
+                conv_cb.lock().unwrap_or_else(PoisonError::into_inner).clone()
+            })),
+        );
+        let port = state.loop_tab_port(info.id).expect("port");
+        let obs = port.observe();
+        assert_eq!(obs.conversation_id.as_deref(), Some("conv-a"));
+
+        let mut engine = LoopEngine::new();
+        let caller = CallerContext {
+            channel: obs.channel.clone(),
+            profile: obs.profile.clone(),
+            verified: true,
+        };
+        let rec = engine
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: obs.channel.clone(),
+                        profile: obs.profile.clone(),
+                        tab_id: obs.tab_id.clone(),
+                        conversation_id: "conv-a".to_owned(),
+                    },
+                    label: "target-test".to_owned(),
+                    prompt: "hello loop".to_owned(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("add loop");
+        let store = Arc::new(TargetHookStore::new(on_save));
+        let driver = DaemonLoopDriver::new(engine, store);
+        (state, info, active_conv, driver, rec.id, obs)
+    }
+
+    #[test]
+    fn daemon_driver_aborts_paste_and_enter_when_target_switches_during_inflight_save() {
+        use crate::loops::{AttemptSource, LoopTabPort};
+
+        let switched = Arc::new(Mutex::new(false));
+        let switched_cb = Arc::clone(&switched);
+        let conv_slot: Arc<Mutex<Option<Arc<Mutex<Option<String>>>>>> =
+            Arc::new(Mutex::new(None));
+        let conv_slot_cb = Arc::clone(&conv_slot);
+
+        let (state, info, active_conv, mut driver, loop_id, before) =
+            setup_driver_with_mutable_conv(move |save_idx, _snap| {
+                // Save #1 is the durable InFlight save inside begin_delivery,
+                // strictly after initial observe() and before paste_only().
+                if save_idx == 1 {
+                    if let Some(conv) = conv_slot_cb
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_ref()
+                    {
+                        *conv.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some("conv-b".to_owned());
+                        *switched_cb.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                    }
+                }
+            });
+        *conv_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(active_conv);
+
+        let port = state.loop_tab_port(info.id).expect("port");
+        let run = driver
+            .deliver_due_once(&loop_id, AttemptSource::Scheduled, 60_000, &port)
+            .expect("driver completes safely");
+
+        assert!(*switched.lock().unwrap_or_else(PoisonError::into_inner));
+        assert!(
+            !run.outcome.sent_enter,
+            "target switch during InFlight save must send 0 Enter"
+        );
+        assert!(
+            !port
+                .pre_enter_observe("hello loop")
+                .pasted_text_matches_verbatim,
+            "target switch during InFlight save must send 0 paste (fake TUI echoes only on paste)"
+        );
+        assert_eq!(
+            port.observe().report_seq,
+            before.report_seq,
+            "target switch during InFlight save must not advance report_seq"
+        );
+        state.shutdown();
+    }
+
+    #[test]
+    fn daemon_driver_aborts_enter_and_holds_when_target_or_question_changes_during_intent_save() {
+        use crate::loops::{AttemptOutcome, AttemptSource, BoxState, LoopTabPort};
+
+        let switched = Arc::new(Mutex::new(false));
+        let switched_cb = Arc::clone(&switched);
+        let conv_slot: Arc<Mutex<Option<Arc<Mutex<Option<String>>>>>> =
+            Arc::new(Mutex::new(None));
+        let conv_slot_cb = Arc::clone(&conv_slot);
+
+        let (state, info, active_conv, mut driver, loop_id, before) =
+            setup_driver_with_mutable_conv(move |save_idx, _snap| {
+                // Save #2 is the pre-Enter InFlight intent save, strictly after
+                // pre_enter_observe() returned and before confirm_enter() runs.
+                if save_idx == 2 {
+                    if let Some(conv) = conv_slot_cb
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_ref()
+                    {
+                        *conv.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some("conv-b".to_owned());
+                        *switched_cb.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                    }
+                }
+            });
+        *conv_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(active_conv);
+
+        let port = state.loop_tab_port(info.id).expect("port");
+        let run = driver
+            .deliver_due_once(&loop_id, AttemptSource::Scheduled, 60_000, &port)
+            .expect("driver completes safely");
+        let after_obs = port.observe();
+
+        assert!(*switched.lock().unwrap_or_else(PoisonError::into_inner));
+        assert!(
+            !run.outcome.sent_enter,
+            "target switch during pre-Enter intent save must send 0 Enter"
+        );
+        assert_eq!(
+            run.outcome.attempt.outcome,
+            AttemptOutcome::UnknownAfterCrash,
+            "aborted pre-Enter must remain pending review (never blindly retried)"
+        );
+        assert_eq!(
+            after_obs.report_seq, before.report_seq,
+            "target switch during pre-Enter intent save must not emit Working"
+        );
+        assert!(
+            matches!(after_obs.box_state, BoxState::Draft(ref s) if s == "hello loop"),
+            "aborted pre-Enter must leave pasted text untouched without clearing"
+        );
+        state.shutdown();
+    }
+
+    #[test]
+    fn daemon_driver_delivers_once_when_target_stays_unchanged_end_to_end() {
+        use crate::loops::{AttemptOutcome, AttemptSource, LoopTabPort};
+
+        let (state, info, _active_conv, mut driver, loop_id, before) =
+            setup_driver_with_mutable_conv(|_idx, _snap| {});
+        let port = state.loop_tab_port(info.id).expect("port");
+
+        let run = driver
+            .deliver_due_once(&loop_id, AttemptSource::Scheduled, 60_000, &port)
+            .expect("driver delivers cleanly");
+        let after_obs = port.observe();
+
+        assert_eq!(run.outcome.attempt.outcome, AttemptOutcome::Delivered);
+        assert!(run.outcome.sent_enter);
+        assert!(run.enter_report_seq.is_some_and(|s| s > before.report_seq));
+        assert_eq!(after_obs.live_job, before.live_job);
+        state.shutdown();
+    }
 }
