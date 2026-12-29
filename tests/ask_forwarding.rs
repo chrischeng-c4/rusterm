@@ -1483,3 +1483,265 @@ fn origin_already_waiting_does_not_duplicate_waiting_count_or_tab_status() {
     window.press("ask-send");
     window.answer_of(asked);
 }
+
+#[test]
+fn cli_timeout_auto_routed_removes_question_everywhere_and_notifies_console() {
+    let mut window = Window::open();
+    let console = window.first_caller();
+    let worker = window.open_tab(Some("auth-worker"), false);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    let asked = worker.ask(
+        &["--timeout", "1"],
+        &call(&[question("Slow", "Will time out?", &["A", "B"])]),
+    );
+    window.focus_tab(&console);
+    window.shows("ask-panel");
+    window.shows("ask-source");
+
+    let (code, out, err) = window.end_of(asked);
+    assert_eq!(code, 0, "{err}");
+    let reply: Value = serde_json::from_str(&out).expect("timeout JSON");
+    assert_eq!(
+        reply,
+        json!({ "result": "not_answered", "reason": "timeout" })
+    );
+    window.gone("ask-panel");
+    window.shows("ask-notice");
+    window.focus_tab(&worker);
+    window.harness.draw();
+    assert!(
+        !window.has("ask-forwarded"),
+        "origin waiting strip must be cleared on CLI timeout"
+    );
+}
+
+#[test]
+fn mcp_auto_routes_without_to_and_returns_exact_result() {
+    let mut window = Window::open();
+    let console = window.first_caller();
+    let worker = window.open_tab(Some("auth-worker"), false);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    let mut mcp = worker.mcp();
+    let mut mcp_in = mcp.stdin.take().unwrap();
+    let mcp_out = mcp.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let reader = BufReader::new(mcp_out);
+        for line in reader.lines() {
+            let line = line.expect("mcp line");
+            let value: Value = serde_json::from_str(&line).expect("mcp JSON");
+            if value["id"] == 2 {
+                let _ = tx.send(value);
+                break;
+            }
+        }
+    });
+    writeln!(
+        mcp_in,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1" }
+            }
+        })
+    )
+    .unwrap();
+    writeln!(
+        mcp_in,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "rusterm_ask_user",
+                "arguments": {
+                    "questions": [question("Auto", "MCP auto question?", &["Yes", "No"])]
+                }
+            }
+        })
+    )
+    .unwrap();
+    mcp_in.flush().unwrap();
+
+    window.focus_tab(&console);
+    window.shows("ask-source");
+    window.until("mcp auto prompt", |w| {
+        w.texts().contains("MCP auto question?")
+    });
+    window.press("ask-option-1");
+    window.press("ask-send");
+
+    let deadline = Instant::now() + LIMIT;
+    let reply = loop {
+        if let Ok(value) = rx.try_recv() {
+            break value;
+        }
+        assert!(Instant::now() < deadline, "MCP reply timed out");
+        window.harness.take_wake(Duration::from_millis(10));
+        window.harness.draw();
+    };
+    assert_eq!(reply["result"]["isError"], json!(false));
+    let payload: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        payload,
+        json!({ "result": "answered", "answers": [{ "name": "Auto", "chosen": ["No"], "own": null }] })
+    );
+    drop(mcp_in);
+    let _ = mcp.wait();
+}
+
+#[test]
+fn cross_profile_console_uuid_is_rejected_without_leaking_to_other_profile() {
+    let mut window = Window::open();
+    let default_worker = window.first_caller();
+
+    // Create a second profile "Work" via UI, mirroring tests/ask_user.rs:1716.
+    window.press("profile-menu-button");
+    window.press("profile-add");
+    window
+        .harness
+        .runtime_mut()
+        .dispatch(Event::Text("Work".into()))
+        .expect("profile text");
+    window.harness.draw();
+    window.press("profile-confirm");
+    window.press("profile-close");
+    window.shows("empty-connect");
+
+    // Open a live workspace + console tab inside profile "Work".
+    let work_ws = window.open_workspace("work-proj");
+    window.rpc(
+        "tab.rename",
+        json!({ "session_id": work_ws.session, "session_name": "console" }),
+    );
+    assert_ne!(
+        work_ws.profile, default_worker.profile,
+        "Work console must live in a different profile"
+    );
+
+    // Default worker explicitly targets Work's live console UUID -> must reject cleanly.
+    let refused = default_worker.ask(
+        &["--to", &work_ws.tab_id],
+        &call(&[question("Cross", "Cross profile secret?", &["A", "B"])]),
+    );
+    let (code, _, err) = window.end_of(refused);
+    assert_eq!(code, 1, "cross-profile UUID must be refused: {err}");
+    assert!(
+        err.contains("not this workspace's live console")
+            || err.contains("no live console")
+            || err.contains("profile"),
+        "{err}"
+    );
+    window.harness.draw();
+    assert!(
+        !window.has("ask-panel"),
+        "Work profile must not receive leaked question"
+    );
+    assert!(
+        !window.texts().contains("Cross profile secret?"),
+        "Work profile UI must not leak question text"
+    );
+}
+
+#[test]
+fn console_queue_accepts_more_than_four_across_sources_while_origin_cap_is_four() {
+    let mut window = Window::open();
+    let console = window.first_caller();
+    let w1 = window.open_tab(Some("worker-one"), false);
+    let w2 = window.open_tab(Some("worker-two"), false);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    let mut calls = Vec::new();
+    for i in 0..4 {
+        let q = w1.ask(
+            &[],
+            &call(&[question(
+                &format!("W1-{i}"),
+                &format!("W1 question {i}?"),
+                &["A", "B"],
+            )]),
+        );
+        let expected = format!("Pending 1 / {}", i + 1);
+        window.until(&expected, |w| w.texts().contains(&expected));
+        calls.push((format!("W1-{i}"), q));
+    }
+
+    // 5th pending question from w1 is rejected by per-origin cap (4).
+    let over = w1.ask(
+        &[],
+        &call(&[question("W1-4", "Too many from w1?", &["A", "B"])]),
+    );
+    let (code, _, err) = window.end_of(over);
+    assert_eq!(code, 1);
+    assert!(err.contains("4 questions of this tab"), "{err}");
+
+    // w2 can still queue 2 more questions into the same console (total = 6 > 4!).
+    for i in 0..2 {
+        let q = w2.ask(
+            &[],
+            &call(&[question(
+                &format!("W2-{i}"),
+                &format!("W2 question {i}?"),
+                &["C", "D"],
+            )]),
+        );
+        let expected = format!("Pending 1 / {}", 5 + i);
+        window.until(&expected, |w| w.texts().contains(&expected));
+        calls.push((format!("W2-{i}"), q));
+    }
+
+    // Answer all 6 queued questions in FIFO order, verifying exact-once reply each.
+    window.focus_tab(&console);
+    for (idx, (name, child)) in calls.into_iter().enumerate() {
+        if idx > 0 {
+            let_pass(&mut window, Duration::from_millis(600));
+        }
+        window.shows("ask-option-0");
+        window.press("ask-option-0");
+        window.press("ask-send");
+        let (code, out, err) = window.end_of(child);
+        assert_eq!(code, 0, "{name}: {err}");
+        assert_eq!(out.lines().count(), 1, "{name}: {out}");
+        let reply: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(reply["result"], json!("answered"));
+        assert_eq!(reply["answers"][0]["name"], json!(name));
+    }
+    window.gone("ask-panel");
+}
+
+#[test]
+fn auto_ask_blocks_both_origin_and_console_until_answered() {
+    let (daemon, daemon_socket, asking) = daemon_that_hears("auto-ask-both");
+    let mut window = Window::on(daemon_socket);
+    let console = window.first_caller();
+    let worker = window.open_tab(Some("auth-worker"), false);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+    hears(&mut window, &asking, &[]);
+
+    let asked = worker.ask(&[], &call(&[question("AA", "Block both?", &["Y", "N"])]));
+    hears(&mut window, &asking, &[console.session, worker.session]);
+
+    window.focus_tab(&console);
+    window.shows("ask-panel");
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(asked)["answers"][0]["chosen"],
+        json!(["Y"])
+    );
+    hears(&mut window, &asking, &[]);
+    daemon.shutdown();
+}
