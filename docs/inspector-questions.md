@@ -2,7 +2,7 @@
 
 Issue #501, part of #466. Follows #498 (keyboard and vertical layout) and workspace console routing in #499/#500.
 
-> **Approved by owner on 2026-12-29** (interactive prototype `work/index.html`, SHA-256 `6d3cdc4860af7b8e6f65db65fb9b0a622291907db049639701d6ee2b5bd7b8a3`). This updates the earlier bottom-of-terminal placement in #466/#498 (`docs/ask-user.md`). The Claude Design canvas ("Rusterm Design") will be synced separately.
+> **Approved by owner on 2026-12-29.** Canonical interactive design in **Folio** project `Rusterm Design`: asset `rt-proto-501-html` (`v1`). Related designs in `Rusterm Design`: `rt-proto-466-html` (`v1`, #466) and `rt-proto-499-html` (`v1`, #499). This updates the earlier bottom-of-terminal placement in #466/#498 (`docs/ask-user.md`).
 
 ## 1. Placement and core invariants
 
@@ -25,7 +25,7 @@ Order (decided 2026-12-29): **`Overview` · `Processes` · `Questions` · `Loops
 | 3 | `inspector-tab-questions` | Agent tabs: **always visible, muted when empty**. Shell tabs: **visible only while a question, notice, or confirmation exists**. | Answering surface, read-only origin card, cancellation notice, or empty state. Shows amber waiting dot/count when waiting. Switching away preserves drafts, custom text, step, review backup, and focus. |
 | 4 | `inspector-tab-loops` (#400) | Reserved slot | **#400 is still in design and implemented separately by the loop worker (not yet built).** #501 reserves only the entry slot and draft-preservation coexistence. |
 
-While `Questions` is active, `ChangesWorker` git counts, `PullWorker` PR lookups, and `Processes` command/port reads are all paused. The selected page is not persisted across restarts.
+While `Questions` is active (including on a shell tab with `session.asking == true`), `ChangesWorker` git counts, `PullWorker` PR lookups, and `Processes` command/port reads are all paused; returning to `Overview` resumes the normal rules for that tab. The selected page is not persisted across restarts.
 
 ## 3. 320 px layout
 
@@ -74,5 +74,6 @@ When a caller cancels, only that request is removed and the next queued request 
 - **Stage 2 (after #500 merges into `main`)**:
   - Wire live answering panel, origin waiting card, and two-path cancellation notice from `src/ask/` into `InspectorPage::Questions`; remove bottom-of-terminal `ask::panel::view` from `src/view.rs`.
   - Mount narrow overlay in `src/view.rs` and enable `⌘I` + 4-level `Esc` priority + `⌘J` entry in `src/lib.rs` and `src/ask/window.rs`.
+  - Update `Rusterm::counted_folder()` in `src/lib.rs` so a shell tab with `session.asking == true` on `Questions` also pauses `ChangesWorker` git counts (returning to `Overview` resumes normal counting).
   - Add end-to-end headless tests for two-tab console round trip, fallback, Path A/B cancellation, held keys/IME, narrow overlay non-resize, and wide↔narrow draft preservation.
   - Integrate `#400` `Loops` tab entry once `#400` lands.
