@@ -1099,7 +1099,7 @@ fn cli_pr_verifier_works_with_stub_gh_and_glab_scripts() {
         }
     );
 
-    // Missing binary fails cleanly.
+    // Missing binary fails cleanly when hint provider matches remote; mismatched hint fails with InvalidRemote.
     let missing = CliPrVerifier {
         gh_path: dir.path().join("does-not-exist-gh"),
         glab_path: dir.path().join("does-not-exist-glab"),
@@ -1114,6 +1114,17 @@ fn cli_pr_verifier_works_with_stub_gh_and_glab_scripts() {
             "feat/stub",
             Some(&PrHint {
                 provider: PrProvider::GitHub,
+                number: 1,
+            }),
+        ),
+        PrLookupOutcome::Failed(PrFailure::InvalidRemote)
+    );
+    assert_eq!(
+        missing.check_branch(
+            &repo,
+            "feat/stub",
+            Some(&PrHint {
+                provider: PrProvider::GitLab,
                 number: 1,
             }),
         ),
@@ -1621,11 +1632,18 @@ fn gap1_selection_token_drops_on_new_or_switched_accepted_task_without_keystroke
     let mut stale_sel = SelectionState::empty();
     stale_sel.toggle("tab-b1", &snap1);
     let owner = FakeTerminalOwner::new(std::slice::from_ref(&tab).to_vec(), Vec::new());
-    let exec = execute_close_plan(&service, &verifier, std::slice::from_ref(&tab), &stale_sel, &owner);
-    assert!(exec.closed.is_empty(), "stale selection token MUST NOT close tab");
-    assert!(exec.skipped[0]
-        .1
-        .contains(&RetentionReason::SelectionStale));
+    let exec = execute_close_plan(
+        &service,
+        &verifier,
+        std::slice::from_ref(&tab),
+        &stale_sel,
+        &owner,
+    );
+    assert!(
+        exec.closed.is_empty(),
+        "stale selection token MUST NOT close tab"
+    );
+    assert!(exec.skipped[0].1.contains(&RetentionReason::SelectionStale));
 }
 
 #[test]
@@ -1751,7 +1769,13 @@ fn gap1_untrusted_work_root_and_phase_b_context_mismatch_block_close() {
     ] {
         let owner = FakeTerminalOwner::new(std::slice::from_ref(&tab).to_vec(), Vec::new());
         owner.mutate_tab("tab-r1", mutate);
-        let rep = execute_close_plan(&service, &verifier, std::slice::from_ref(&tab), &sel, &owner);
+        let rep = execute_close_plan(
+            &service,
+            &verifier,
+            std::slice::from_ref(&tab),
+            &sel,
+            &owner,
+        );
         assert!(rep.closed.is_empty(), "Phase B must reject mutated binding");
         assert!(owner.closed_tabs().is_empty());
     }
@@ -1902,7 +1926,11 @@ fn gap2_auth_before_idempotency_profile_partition_duplicate_ids_and_atomic_concu
     });
     let oks = results.iter().filter(|r| r.is_ok()).count();
     let errs = results.iter().filter(|r| r.is_err()).count();
-    assert_eq!((oks, errs), (1, 1), "exactly one conflicting review may win");
+    assert_eq!(
+        (oks, errs),
+        (1, 1),
+        "exactly one conflicting review may win"
+    );
 }
 
 #[test]
@@ -1939,7 +1967,12 @@ fn gap2_inconsistent_snapshot_retains_entire_batch() {
 
     // Corrupt snapshot consistency: mark task-c1's latest decision as Return while state says Accepted.
     service.store().mutate_snapshot_for_test(|snap| {
-        if let Some(dec) = snap.decisions.values_mut().find(|d| d.task_id == "task-c1") {
+        if let Some(dec) = snap
+            .decisions
+            .values_mut()
+            .flat_map(|m| m.values_mut())
+            .find(|d| d.task_id == "task-c1")
+        {
             dec.verdict = ReviewVerdict::Return;
         }
     });
@@ -1966,7 +1999,10 @@ fn gap2_inconsistent_snapshot_retains_entire_batch() {
     ];
     let snap = evaluate_candidates(&service, &verifier, &tabs);
     assert_eq!(snap.store_error, Some(ReceiptError::StoreCorrupt));
-    assert!(snap.eligible.is_empty(), "entire batch must be retained on inconsistent store");
+    assert!(
+        snap.eligible.is_empty(),
+        "entire batch must be retained on inconsistent store"
+    );
     assert_eq!(snap.retained.len(), 2);
 }
 
@@ -2164,8 +2200,10 @@ fn gap4_untracked_all_broken_git_never_clean_pr_pagination_fork_and_timeout() {
             head_oid: sha.clone(),
         },
     )]);
-    assert!(verify_code_delivery(&repo, "feat/g4", &sha, None, &ok_verifier)
-        .contains(&RetentionReason::DirtyWorktree));
+    assert!(
+        verify_code_delivery(&repo, "feat/g4", &sha, None, &ok_verifier)
+            .contains(&RetentionReason::DirtyWorktree)
+    );
     fs::remove_dir_all(repo.join("untracked_dir")).expect("clean untracked_dir");
 
     // 2. Non-code artifact inside a broken git directory MUST fail closed (WorktreeCheckFailed).
@@ -2174,9 +2212,15 @@ fn gap4_untracked_all_broken_git_never_clean_pr_pagination_fork_and_timeout() {
     let artifact_bytes = b"saved doc artifact\n";
     let artifact_sha = sha256_hex(artifact_bytes);
     fs::write(broken_ws.join("doc.md"), artifact_bytes).expect("write doc");
-    fs::write(broken_ws.join(".git"), "gitdir: /nonexistent/broken/gitdir\n").expect("broken .git");
-    assert!(verify_non_code_artifact(&broken_ws, Path::new("doc.md"), &artifact_sha)
-        .contains(&RetentionReason::WorktreeCheckFailed));
+    fs::write(
+        broken_ws.join(".git"),
+        "gitdir: /nonexistent/broken/gitdir\n",
+    )
+    .expect("broken .git");
+    assert!(
+        verify_non_code_artifact(&broken_ws, Path::new("doc.md"), &artifact_sha)
+            .contains(&RetentionReason::WorktreeCheckFailed)
+    );
 
     // 3. Fork PR MUST be ignored / rejected even when branch matches.
     let gh_fork = write_stub_script(
@@ -2245,7 +2289,7 @@ esac"#
     );
 
     // 5. Real timeout: hanging stub gh MUST abort and return PrFailure::Timeout quickly.
-    let gh_hang = write_stub_script(dir.path(), "gh-hang", "sleep 5");
+    let gh_hang = write_stub_script(dir.path(), "gh-hang", "exec /bin/sleep 5");
     let hang_verifier = CliPrVerifier {
         gh_path: gh_hang,
         glab_path: dir.path().join("no-glab"),

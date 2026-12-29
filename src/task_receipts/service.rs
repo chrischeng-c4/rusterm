@@ -6,9 +6,11 @@ use super::model::{
     ReportKind, ReviewRequest, ReviewVerdict, SubmitReportRequest, TabBinding, TaskRecord,
     TaskState,
 };
-use super::store::ReceiptStore;
+use super::store::{IdempotencyEntry, IdempotencyRecord, ReceiptStore};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::Path;
 
 pub struct TaskReceiptService<S> {
     store: S,
@@ -76,6 +78,26 @@ fn validate_checked_revision(rev: &CheckedRevision) -> Result<(), ReceiptError> 
     Ok(())
 }
 
+fn verify_revision_work_root(
+    rev: &CheckedRevision,
+    trusted_root: &Path,
+) -> Result<(), ReceiptError> {
+    if trusted_root.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let claimed = match rev {
+        CheckedRevision::Code { repo_root, .. } => repo_root,
+        CheckedRevision::Artifact { workspace_root, .. } => workspace_root,
+    };
+    let canon_trusted =
+        fs::canonicalize(trusted_root).map_err(|_| ReceiptError::UntrustedWorkRoot)?;
+    let canon_claimed = fs::canonicalize(claimed).map_err(|_| ReceiptError::UntrustedWorkRoot)?;
+    if canon_claimed != canon_trusted {
+        return Err(ReceiptError::UntrustedWorkRoot);
+    }
+    Ok(())
+}
+
 impl<S: ReceiptStore> TaskReceiptService<S> {
     pub fn new(store: S) -> Self {
         Self { store }
@@ -90,6 +112,7 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
         caller: &CallerContext,
         req: AssignRequest,
     ) -> Result<TaskRecord, ReceiptError> {
+        // Authenticate and authorize caller BEFORE any idempotency lookup.
         check_spoofed_caller(caller, req.claimed_caller_tab_id.as_deref())?;
         if caller.role != CallerRole::Console {
             return Err(ReceiptError::UnauthorizedReviewer);
@@ -108,41 +131,53 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
         }
 
         let fp = canonical_fingerprint(&req)?;
-        if let Some(cached) =
-            self.store
-                .check_idempotency(&caller.profile_id, "assign", &req.idempotency_key, &fp)?
-        {
-            return serde_json::from_str(&cached).map_err(|_| ReceiptError::StoreCorrupt);
-        }
+        let server_work_root = caller.work_root.clone().unwrap_or_default();
 
-        let task = TaskRecord {
-            task_id: req.task_id,
-            assignment_id: req.assignment_id,
-            profile_id: caller.profile_id.clone(),
-            workspace_key: caller.workspace_key.clone(),
-            worker_tab_id: req.worker_tab_id,
-            intended_console_tab_id: caller.tab_id.clone(),
-            server_work_root: caller.work_root.clone().unwrap_or_default(),
-            work_kind: req.work_kind,
-            binding: req.worker_binding,
-            state: TaskState::Assigned,
-            version: 1,
-            summary: req.summary,
-            latest_delivery_id: None,
-            latest_decision_id: None,
-            created_at_ms: req.now_ms,
-            updated_at_ms: req.now_ms,
-        };
-        let encoded = serde_json::to_string(&task).map_err(|_| ReceiptError::StoreCorrupt)?;
-        self.store.save_assignment(task.clone())?;
-        self.store.record_idempotency(
-            &caller.profile_id,
-            "assign",
-            &req.idempotency_key,
-            &fp,
-            &encoded,
-        )?;
-        Ok(task)
+        self.store.with_write_tx(|snap| {
+            if let Some(cached) = snap.check_idempotency(
+                &caller.profile_id,
+                &caller.workspace_key,
+                &caller.tab_id,
+                "assign",
+                &req.idempotency_key,
+                &fp,
+            )? {
+                return serde_json::from_str(&cached).map_err(|_| ReceiptError::StoreCorrupt);
+            }
+
+            let task = TaskRecord {
+                task_id: req.task_id,
+                assignment_id: req.assignment_id,
+                profile_id: caller.profile_id.clone(),
+                workspace_key: caller.workspace_key.clone(),
+                worker_tab_id: req.worker_tab_id,
+                intended_console_tab_id: caller.tab_id.clone(),
+                server_work_root,
+                work_kind: req.work_kind,
+                binding: req.worker_binding,
+                state: TaskState::Assigned,
+                version: 1,
+                summary: req.summary,
+                latest_delivery_id: None,
+                latest_decision_id: None,
+                created_at_ms: req.now_ms,
+                updated_at_ms: req.now_ms,
+            };
+            let encoded = serde_json::to_string(&task).map_err(|_| ReceiptError::StoreCorrupt)?;
+            snap.insert_assignment(task.clone())?;
+            snap.record_idempotency(IdempotencyRecord {
+                profile_id: caller.profile_id.clone(),
+                workspace_key: caller.workspace_key.clone(),
+                caller_tab_id: caller.tab_id.clone(),
+                op_kind: "assign".to_owned(),
+                key: req.idempotency_key,
+                entry: IdempotencyEntry {
+                    fingerprint: fp,
+                    response_json: encoded,
+                },
+            })?;
+            Ok(task)
+        })
     }
 
     pub fn submit_report(
@@ -150,10 +185,14 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
         caller: &CallerContext,
         req: SubmitReportRequest,
     ) -> Result<DeliveryRecord, ReceiptError> {
+        // Authenticate and authorize caller BEFORE any idempotency lookup.
         check_spoofed_caller(caller, req.claimed_caller_tab_id.as_deref())?;
         if caller.role != CallerRole::Worker {
             return Err(ReceiptError::CallerIdentityMismatch);
         }
+        validate_id(&caller.profile_id)?;
+        validate_id(&caller.workspace_key)?;
+        validate_id(&caller.tab_id)?;
         validate_id(&req.idempotency_key)?;
         validate_id(&req.task_id)?;
         validate_id(&req.assignment_id)?;
@@ -161,100 +200,127 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
         validate_text(&req.summary, false)?;
         validate_checked_revision(&req.checked_revision)?;
 
-        let fp = canonical_fingerprint(&req)?;
-        if let Some(cached) =
-            self.store
-                .check_idempotency(&caller.profile_id, "submit", &req.idempotency_key, &fp)?
-        {
-            return serde_json::from_str(&cached).map_err(|_| ReceiptError::StoreCorrupt);
-        }
-
-        let mut task = self
-            .store
-            .get_task(&caller.profile_id, &req.task_id)?
-            .ok_or(ReceiptError::NotFound)?;
-        if !strict_ids_equal(Some(&caller.workspace_key), Some(&task.workspace_key))
-            || !strict_ids_equal(Some(&caller.tab_id), Some(&task.worker_tab_id))
-        {
-            return Err(ReceiptError::CallerIdentityMismatch);
-        }
-        if !strict_ids_equal(Some(&req.assignment_id), Some(&task.assignment_id)) {
-            return Err(ReceiptError::NotLatestAssignment);
-        }
-        let latest_for_tab = self
-            .store
-            .latest_task_for_tab(&caller.profile_id, &task.worker_tab_id)?
-            .ok_or(ReceiptError::NotLatestAssignment)?;
-        if latest_for_tab.task_id != task.task_id {
-            return Err(ReceiptError::NotLatestAssignment);
-        }
-
         let caller_binding = caller
             .binding
             .as_ref()
             .ok_or(ReceiptError::UnknownIdentity)?;
         validate_binding(caller_binding)?;
-        if caller_binding.tab_reopen_epoch != task.binding.tab_reopen_epoch
-            || caller_binding.task_generation != task.binding.task_generation
-            || caller_binding.instance.shell_pid != task.binding.instance.shell_pid
-            || caller_binding.instance.shell_started_us != task.binding.instance.shell_started_us
-            || caller_binding.instance.agent_pid != task.binding.instance.agent_pid
-            || caller_binding.instance.agent_started_us != task.binding.instance.agent_started_us
-            || caller_binding.instance.agent_kind != task.binding.instance.agent_kind
-            || !strict_ids_equal(
-                caller_binding.instance.conversation_id.as_deref(),
-                task.binding.instance.conversation_id.as_deref(),
-            )
-        {
-            return Err(ReceiptError::UnknownIdentity);
+        if !strict_ids_equal(Some(&caller.tab_id), Some(&caller_binding.tab_id)) {
+            return Err(ReceiptError::CallerIdentityMismatch);
         }
 
-        if let Some(existing) = self
-            .store
-            .get_delivery(&caller.profile_id, &req.delivery_id)?
-        {
-            if existing.returned_terminal {
-                return Err(ReceiptError::DeliveryAlreadyReturned);
+        let fp = canonical_fingerprint(&req)?;
+
+        self.store.with_write_tx(|snap| {
+            let mut task = snap
+                .get_task(&caller.profile_id, &req.task_id)
+                .cloned()
+                .ok_or(ReceiptError::NotFound)?;
+
+            if !strict_ids_equal(Some(&caller.workspace_key), Some(&task.workspace_key))
+                || !strict_ids_equal(Some(&caller.tab_id), Some(&task.worker_tab_id))
+            {
+                return Err(ReceiptError::CallerIdentityMismatch);
             }
-            return Err(ReceiptError::InvalidInput("duplicate delivery id"));
-        }
+            if !strict_ids_equal(Some(&req.assignment_id), Some(&task.assignment_id)) {
+                return Err(ReceiptError::NotLatestAssignment);
+            }
 
-        let delivery = DeliveryRecord {
-            delivery_id: req.delivery_id.clone(),
-            task_id: task.task_id.clone(),
-            assignment_id: task.assignment_id.clone(),
-            report_kind: req.report_kind,
-            author_agent: caller_binding.instance.agent_kind,
-            worker_tab_id: task.worker_tab_id.clone(),
-            binding: caller_binding.clone(),
-            checked_revision: req.checked_revision,
-            pr_hint: req.pr_hint,
-            checks: req.checks,
-            evidence_refs: req.evidence_refs,
-            unverified_parts: req.unverified_parts,
-            summary: req.summary,
-            returned_terminal: false,
-            reported_at_ms: req.now_ms,
-        };
+            if let Some(cached) = snap.check_idempotency(
+                &caller.profile_id,
+                &caller.workspace_key,
+                &caller.tab_id,
+                "submit",
+                &req.idempotency_key,
+                &fp,
+            )? {
+                return serde_json::from_str(&cached).map_err(|_| ReceiptError::StoreCorrupt);
+            }
 
-        task.state = match req.report_kind {
-            ReportKind::Delivery => TaskState::Submitted,
-            ReportKind::Blocked => TaskState::Blocked,
-        };
-        task.latest_delivery_id = Some(req.delivery_id);
-        task.latest_decision_id = None;
-        task.updated_at_ms = req.now_ms;
+            // Enforce trusted server work root when present on caller or task.
+            if let Some(ref root) = caller.work_root {
+                verify_revision_work_root(&req.checked_revision, root)?;
+            }
+            if !task.server_work_root.as_os_str().is_empty() {
+                verify_revision_work_root(&req.checked_revision, &task.server_work_root)?;
+            }
 
-        let encoded = serde_json::to_string(&delivery).map_err(|_| ReceiptError::StoreCorrupt)?;
-        self.store.save_delivery(delivery.clone(), task)?;
-        self.store.record_idempotency(
-            &caller.profile_id,
-            "submit",
-            &req.idempotency_key,
-            &fp,
-            &encoded,
-        )?;
-        Ok(delivery)
+            // Strict state transitions: multiple independent tasks on the same tab may each submit.
+            if !matches!(
+                task.state,
+                TaskState::Assigned | TaskState::Blocked | TaskState::Returned
+            ) {
+                return Err(ReceiptError::InvalidStateTransition);
+            }
+
+            if caller_binding.tab_reopen_epoch != task.binding.tab_reopen_epoch
+                || caller_binding.task_generation != task.binding.task_generation
+                || caller_binding.instance.shell_pid != task.binding.instance.shell_pid
+                || caller_binding.instance.shell_started_us
+                    != task.binding.instance.shell_started_us
+                || caller_binding.instance.agent_pid != task.binding.instance.agent_pid
+                || caller_binding.instance.agent_started_us
+                    != task.binding.instance.agent_started_us
+                || caller_binding.instance.agent_kind != task.binding.instance.agent_kind
+                || !strict_ids_equal(
+                    caller_binding.instance.conversation_id.as_deref(),
+                    task.binding.instance.conversation_id.as_deref(),
+                )
+            {
+                return Err(ReceiptError::UnknownIdentity);
+            }
+
+            if let Some(existing) = snap.get_delivery(&caller.profile_id, &req.delivery_id) {
+                if existing.returned_terminal {
+                    return Err(ReceiptError::DeliveryAlreadyReturned);
+                }
+                return Err(ReceiptError::DuplicateId);
+            }
+
+            let expected_version = task.version;
+            let delivery = DeliveryRecord {
+                delivery_id: req.delivery_id.clone(),
+                task_id: task.task_id.clone(),
+                assignment_id: task.assignment_id.clone(),
+                report_kind: req.report_kind,
+                author_agent: caller_binding.instance.agent_kind,
+                worker_tab_id: task.worker_tab_id.clone(),
+                binding: caller_binding.clone(),
+                checked_revision: req.checked_revision,
+                pr_hint: req.pr_hint,
+                checks: req.checks,
+                evidence_refs: req.evidence_refs,
+                unverified_parts: req.unverified_parts,
+                summary: req.summary,
+                returned_terminal: false,
+                reported_at_ms: req.now_ms,
+            };
+
+            task.state = match req.report_kind {
+                ReportKind::Delivery => TaskState::Submitted,
+                ReportKind::Blocked => TaskState::Blocked,
+            };
+            task.version += 1;
+            task.latest_delivery_id = Some(req.delivery_id);
+            task.latest_decision_id = None;
+            task.updated_at_ms = req.now_ms;
+
+            let encoded =
+                serde_json::to_string(&delivery).map_err(|_| ReceiptError::StoreCorrupt)?;
+            snap.insert_delivery(&caller.profile_id, delivery.clone(), task, expected_version)?;
+            snap.record_idempotency(IdempotencyRecord {
+                profile_id: caller.profile_id.clone(),
+                workspace_key: caller.workspace_key.clone(),
+                caller_tab_id: caller.tab_id.clone(),
+                op_kind: "submit".to_owned(),
+                key: req.idempotency_key,
+                entry: IdempotencyEntry {
+                    fingerprint: fp,
+                    response_json: encoded,
+                },
+            })?;
+            Ok(delivery)
+        })
     }
 
     pub fn review_delivery(
@@ -262,10 +328,14 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
         caller: &CallerContext,
         req: ReviewRequest,
     ) -> Result<DecisionRecord, ReceiptError> {
+        // Authenticate and authorize caller BEFORE any idempotency lookup.
         check_spoofed_caller(caller, req.claimed_caller_tab_id.as_deref())?;
         if caller.role != CallerRole::Console {
             return Err(ReceiptError::UnauthorizedReviewer);
         }
+        validate_id(&caller.profile_id)?;
+        validate_id(&caller.workspace_key)?;
+        validate_id(&caller.tab_id)?;
         validate_id(&req.idempotency_key)?;
         validate_id(&req.decision_id)?;
         validate_id(&req.task_id)?;
@@ -276,98 +346,118 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
         validate_text(&req.note, true)?;
 
         let fp = canonical_fingerprint(&req)?;
-        if let Some(cached) =
-            self.store
-                .check_idempotency(&caller.profile_id, "review", &req.idempotency_key, &fp)?
-        {
-            return serde_json::from_str(&cached).map_err(|_| ReceiptError::StoreCorrupt);
-        }
 
-        let mut task = self
-            .store
-            .get_task(&caller.profile_id, &req.task_id)?
-            .ok_or(ReceiptError::NotFound)?;
+        self.store.with_write_tx(|snap| {
+            let mut task = snap
+                .get_task(&caller.profile_id, &req.task_id)
+                .cloned()
+                .ok_or(ReceiptError::NotFound)?;
 
-        if !strict_ids_equal(Some(&caller.tab_id), Some(&task.intended_console_tab_id))
-            || !strict_ids_equal(Some(&caller.workspace_key), Some(&task.workspace_key))
-        {
-            return Err(ReceiptError::UnauthorizedReviewer);
-        }
-        if !strict_ids_equal(
-            req.current_workspace_console_tab_id.as_deref(),
-            Some(&task.intended_console_tab_id),
-        ) {
-            return Err(ReceiptError::ConsoleChanged);
-        }
-        if !strict_ids_equal(Some(&req.assignment_id), Some(&task.assignment_id)) {
-            return Err(ReceiptError::NotLatestAssignment);
-        }
-        let latest_for_tab = self
-            .store
-            .latest_task_for_tab(&caller.profile_id, &task.worker_tab_id)?
-            .ok_or(ReceiptError::NotLatestAssignment)?;
-        if latest_for_tab.task_id != task.task_id {
-            return Err(ReceiptError::NotLatestAssignment);
-        }
-
-        let mut delivery = self
-            .store
-            .get_delivery(&caller.profile_id, &req.delivery_id)?
-            .ok_or(ReceiptError::NotFound)?;
-        if delivery.task_id != task.task_id || delivery.assignment_id != task.assignment_id {
-            return Err(ReceiptError::NotLatestDelivery);
-        }
-        if delivery.report_kind == ReportKind::Blocked {
-            return Err(ReceiptError::BlockedReportNotReviewable);
-        }
-        if delivery.returned_terminal {
-            return Err(ReceiptError::DeliveryAlreadyReturned);
-        }
-        if !strict_ids_equal(Some(&req.delivery_id), task.latest_delivery_id.as_deref()) {
-            return Err(ReceiptError::NotLatestDelivery);
-        }
-        if delivery.checked_revision.key() != req.reviewed_revision_key {
-            return Err(ReceiptError::RevisionMismatch);
-        }
-
-        let decision = DecisionRecord {
-            decision_id: req.decision_id.clone(),
-            task_id: task.task_id.clone(),
-            assignment_id: task.assignment_id.clone(),
-            delivery_id: delivery.delivery_id.clone(),
-            reviewed_revision_key: req.reviewed_revision_key,
-            reviewer_tab_id: caller.tab_id.clone(),
-            verdict: req.verdict,
-            reason_code: req.reason_code,
-            note: req.note,
-            decided_at_ms: req.now_ms,
-        };
-
-        let updated_delivery = match req.verdict {
-            ReviewVerdict::Accept => {
-                task.state = TaskState::Accepted;
-                None
+            if !strict_ids_equal(Some(&caller.tab_id), Some(&task.intended_console_tab_id))
+                || !strict_ids_equal(Some(&caller.workspace_key), Some(&task.workspace_key))
+            {
+                return Err(ReceiptError::UnauthorizedReviewer);
             }
-            ReviewVerdict::Return => {
-                delivery.returned_terminal = true;
-                task.state = TaskState::Returned;
-                Some(delivery)
+            if !strict_ids_equal(
+                req.current_workspace_console_tab_id.as_deref(),
+                Some(&task.intended_console_tab_id),
+            ) {
+                return Err(ReceiptError::ConsoleChanged);
             }
-        };
-        task.latest_decision_id = Some(req.decision_id);
-        task.updated_at_ms = req.now_ms;
+            if !strict_ids_equal(Some(&req.assignment_id), Some(&task.assignment_id)) {
+                return Err(ReceiptError::NotLatestAssignment);
+            }
 
-        let encoded = serde_json::to_string(&decision).map_err(|_| ReceiptError::StoreCorrupt)?;
-        self.store
-            .save_decision(decision.clone(), updated_delivery, task)?;
-        self.store.record_idempotency(
-            &caller.profile_id,
-            "review",
-            &req.idempotency_key,
-            &fp,
-            &encoded,
-        )?;
-        Ok(decision)
+            if let Some(cached) = snap.check_idempotency(
+                &caller.profile_id,
+                &caller.workspace_key,
+                &caller.tab_id,
+                "review",
+                &req.idempotency_key,
+                &fp,
+            )? {
+                return serde_json::from_str(&cached).map_err(|_| ReceiptError::StoreCorrupt);
+            }
+
+            // Check specific delivery conditions before generic state transition error.
+            if let Some(existing) = snap.get_delivery(&caller.profile_id, &req.delivery_id) {
+                if existing.report_kind == ReportKind::Blocked {
+                    return Err(ReceiptError::BlockedReportNotReviewable);
+                }
+                if existing.returned_terminal {
+                    return Err(ReceiptError::DeliveryAlreadyReturned);
+                }
+            }
+
+            if task.state != TaskState::Submitted {
+                return Err(ReceiptError::InvalidStateTransition);
+            }
+
+            let mut delivery = snap
+                .get_delivery(&caller.profile_id, &req.delivery_id)
+                .cloned()
+                .ok_or(ReceiptError::NotFound)?;
+            if delivery.task_id != task.task_id || delivery.assignment_id != task.assignment_id {
+                return Err(ReceiptError::NotLatestDelivery);
+            }
+            if !strict_ids_equal(Some(&req.delivery_id), task.latest_delivery_id.as_deref()) {
+                return Err(ReceiptError::NotLatestDelivery);
+            }
+            if delivery.checked_revision.key() != req.reviewed_revision_key {
+                return Err(ReceiptError::RevisionMismatch);
+            }
+
+            let expected_version = task.version;
+            let decision = DecisionRecord {
+                decision_id: req.decision_id.clone(),
+                task_id: task.task_id.clone(),
+                assignment_id: task.assignment_id.clone(),
+                delivery_id: delivery.delivery_id.clone(),
+                reviewed_revision_key: req.reviewed_revision_key,
+                reviewer_tab_id: caller.tab_id.clone(),
+                verdict: req.verdict,
+                reason_code: req.reason_code,
+                note: req.note,
+                decided_at_ms: req.now_ms,
+            };
+
+            let updated_delivery = match req.verdict {
+                ReviewVerdict::Accept => {
+                    task.state = TaskState::Accepted;
+                    None
+                }
+                ReviewVerdict::Return => {
+                    delivery.returned_terminal = true;
+                    task.state = TaskState::Returned;
+                    Some(delivery)
+                }
+            };
+            task.version += 1;
+            task.latest_decision_id = Some(req.decision_id);
+            task.updated_at_ms = req.now_ms;
+
+            let encoded =
+                serde_json::to_string(&decision).map_err(|_| ReceiptError::StoreCorrupt)?;
+            snap.insert_decision(
+                &caller.profile_id,
+                decision.clone(),
+                updated_delivery,
+                task,
+                expected_version,
+            )?;
+            snap.record_idempotency(IdempotencyRecord {
+                profile_id: caller.profile_id.clone(),
+                workspace_key: caller.workspace_key.clone(),
+                caller_tab_id: caller.tab_id.clone(),
+                op_kind: "review".to_owned(),
+                key: req.idempotency_key,
+                entry: IdempotencyEntry {
+                    fingerprint: fp,
+                    response_json: encoded,
+                },
+            })?;
+            Ok(decision)
+        })
     }
 
     pub fn get_task(&self, profile_id: &str, task_id: &str) -> Result<TaskRecord, ReceiptError> {
