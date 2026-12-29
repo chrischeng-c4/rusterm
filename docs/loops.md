@@ -49,15 +49,21 @@ Same-conversation loops reuse the safe delivery gate conditions inside `rustermd
 
 **Scheduled ticks, coalesced catch-ups, manual Run Now (`rusterm loop run <id>`), and restart recovery all execute through the exact same safety gate.** None of these paths bypasses binding checks, pause state, `unknown_after_crash` holds, pending-question checks (`ask.user` / `Blocked`), input checks (including whitespace-only draft, half-line, menu, shell mode), or trusted agent state checks. Whenever anything is uncertain, the gate **waits or explicitly refuses**.
 
-### Trusted foreground agent & 5-part binding
+### Trusted foreground agent, 4-part permanent binding & per-delivery `live job`
 
-A delivery is allowed **only** when a **trusted foreground agent** in the tab reports **raw `Done`** or **trusted `Idle`** (explicit fresh/idle report from the running agent, **not** derived from dismissing/acknowledging a prompt). The report must match all five binding fields:
+A loop's **permanent binding** has four fields:
 
 - **Channel** (Rusterm instance / socket owner)
 - **Profile** (`profile_id`)
 - **Stable tab** (`tab_id`)
 - **Conversation** (`conversation_id`)
-- **Current live job** (foreground process group / job identity that emitted the report)
+
+The **`live job`** (current foreground process group / job identity that emitted the report) is **NOT** part of the permanent binding. It is verified **per single delivery attempt** from pre-paste check through Enter:
+
+- Delivery is allowed **only** when a **trusted foreground agent** reports **raw `Done`** or **trusted `Idle`** (explicit fresh/idle report from the running agent, **not** derived from dismissing/acknowledging a prompt) matching the permanent 4-part binding and the current `live job`.
+- **After a restart with the same conversation**: the loop does **not** stop. It **waits** for the **new foreground job's** real `Idle` / `Done` evidence. If the evidence cannot be proved, it keeps waiting.
+- **Only a conversation change** (or channel/profile/`tab_id` mismatch) **stops** the loop (`停止`), pauses it, and clears pending catch-up.
+- **If the process / `live job` changes mid-delivery** (between paste and Enter): **do not send Enter**, **do not clear input**, and **do not resend** — mark the attempt **`unknown_after_crash`（「結果不明（待查）」）** for human inspection.
 
 **Never allow:** `Error`, missing/unreported status, or `Idle` produced by acknowledging/dismissing a `Done`/`Error` notice (`acknowledge_status` / `Records::seen()`).
 
@@ -81,15 +87,16 @@ A delivery is blocked (nothing typed) whenever **any** of the following holds:
 
 1. **Before pasting**: verify all blocking conditions above, verify the loop is neither paused nor in `unknown_after_crash`, and **durably persist** the `in-flight` attempt record (if persistence fails, **abort immediately and write nothing**).
 2. **After bracketed paste and before Enter**: re-verify:
-   - Same 5-part target binding (`channel`, `profile`, `tab_id`, `conversation_id`, `live job`).
+   - Same permanent 4-part binding (`channel`, `profile`, `tab_id`, `conversation_id`) **and** same per-delivery `live job` (if the process changed mid-delivery, treat as `unknown_after_crash`).
    - The input box contains the original prompt text **verbatim / intact** (no interleaving, no truncation, no extra characters).
    - No new question, prompt, menu, or `!` shell mode appeared.
 3. **If any check fails or the outcome is unknown**: **do NOT press Enter**, **do NOT clear/edit/stash input**, and **do NOT resend**. Record the attempt as **`unknown_after_crash`（「結果不明（待查）」）** for human inspection.
+4. **Human keystroke return**: any human keys buffered during delivery are returned in exact order after Enter on success, **and also returned in exact order if delivery fails or aborts**.
 
 ### Serialization, post-send barrier, and no busy-looping
 
 - **Strict per-tab serialization**: multiple due loops and ordinary messages (`msg.send` / `tab.send`) targeting the same tab execute sequentially under one per-tab delivery queue/lock.
-- **Post-send status barrier**: after a loop prompt is delivered, `rustermd` waits for a **new trusted status report** from the agent before permitting another loop delivery on that tab (preventing double delivery on a stale `Done`).
+- **Previous-turn completion barrier**: after a loop prompt is delivered, `rustermd` waits until the **previous turn is confirmed received and completed** (new trusted status report from the foreground agent) before permitting another loop delivery on that tab (preventing double delivery on a stale `Done`).
 - **No busy-looping**: overdue loops that are blocked sleep on the `Condvar` until a relevant state change or the next scheduled wakeup; they never spin or poll in a tight loop.
 
 ## 3. Approved mode: same-conversation loops (`#398`)
