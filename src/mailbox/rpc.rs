@@ -125,7 +125,13 @@ struct HubInner {
     tab_gens: HashMap<String, u64>,
     prev_open_pins: HashMap<String, (String, Option<SpawnPin>)>,
     prev_lifecycle: Option<(Vec<String>, Vec<RouteSnapshot>)>,
-    lifecycle_dirty: bool,
+    /// Monotonic generation published *before* `try_send`, never regressed.
+    lifecycle_gen: u64,
+    /// Highest `lifecycle_gen` confirmed persisted to the mailbox store (or
+    /// acknowledged when no database file has been initialized yet).
+    acked_lifecycle_gen: u64,
+    /// Set when a `Sync` notification hits `TrySendError::Full`.
+    overflow_pending: bool,
     closed: bool,
 }
 
@@ -142,7 +148,11 @@ struct MailJob {
 
 enum WorkerJob {
     Mail(Box<MailJob>),
-    Sync(Vec<String>, Vec<RouteSnapshot>),
+    Sync {
+        gen: u64,
+        profiles: Vec<String>,
+        routes: Vec<RouteSnapshot>,
+    },
 }
 
 /// Global monotonic authority epoch per trusted mailbox root directory.
@@ -162,6 +172,9 @@ struct HubShared {
     channel: String,
     store_dir: Option<PathBuf>,
     epoch: u64,
+    /// Count of jobs successfully sent into the bounded FIFO channel and not
+    /// yet dequeued by the worker.
+    in_flight: std::sync::atomic::AtomicUsize,
     inner: Mutex<HubInner>,
 }
 
@@ -198,16 +211,37 @@ impl HubShared {
         ))
     }
 
-    fn take_dirty_lifecycle(&self) -> Option<(Vec<String>, Vec<RouteSnapshot>)> {
+    fn is_sync_stale(&self, gen: u64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.closed || gen <= inner.acked_lifecycle_gen
+    }
+
+    fn ack_lifecycle_gen(&self, gen: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if gen > inner.acked_lifecycle_gen {
+            inner.acked_lifecycle_gen = gen;
+        }
+        if inner.lifecycle_gen <= inner.acked_lifecycle_gen {
+            inner.overflow_pending = false;
+        }
+    }
+
+    fn pending_lifecycle_to_flush(&self) -> Option<(u64, Vec<String>, Vec<RouteSnapshot>)> {
         if !self.is_current_authority() {
             return None;
         }
+        let queue_empty = self.in_flight.load(Ordering::Acquire) == 0;
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if inner.closed || !inner.lifecycle_dirty {
+        if inner.closed || inner.lifecycle_gen <= inner.acked_lifecycle_gen {
+            inner.overflow_pending = false;
             return None;
         }
-        inner.lifecycle_dirty = false;
+        if !inner.overflow_pending && !queue_empty {
+            return None;
+        }
+        inner.overflow_pending = false;
         Some((
+            inner.lifecycle_gen,
             inner.snapshot.active_profiles.clone(),
             inner.snapshot.routes.clone(),
         ))
@@ -344,12 +378,15 @@ impl LiveMailHub {
             channel,
             store_dir,
             epoch,
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
             inner: Mutex::new(HubInner {
                 snapshot: LiveMailSnapshot::default(),
                 tab_gens: HashMap::new(),
                 prev_open_pins: HashMap::new(),
                 prev_lifecycle: None,
-                lifecycle_dirty: false,
+                lifecycle_gen: 0,
+                acked_lifecycle_gen: 0,
+                overflow_pending: false,
                 closed: false,
             }),
         });
@@ -363,19 +400,28 @@ impl LiveMailHub {
                     let Some(shared) = worker_shared.upgrade() else {
                         break;
                     };
+                    shared.in_flight.fetch_sub(1, Ordering::AcqRel);
                     #[cfg(test)]
                     fire_hub_hook(&worker_hook, HubTestPoint::WorkerJobDequeued);
                     match job {
                         WorkerJob::Mail(mail_job) => run_mail_job(&shared, *mail_job),
-                        WorkerJob::Sync(profiles, routes) => {
-                            run_sync_job(&shared, profiles, routes)
+                        WorkerJob::Sync {
+                            gen,
+                            profiles,
+                            routes,
+                        } => {
+                            if !shared.is_sync_stale(gen) {
+                                run_sync_job(&shared, gen, profiles, routes);
+                            }
                         }
                     }
                     #[cfg(test)]
                     fire_hub_hook(&worker_hook, HubTestPoint::AfterWorkerJobBeforeDirtyCheck);
-                    // Flush any lifecycle change that arrived while the queue was full.
-                    while let Some((profiles, routes)) = shared.take_dirty_lifecycle() {
-                        run_sync_job(&shared, profiles, routes);
+                    // Flush at most once per loop iteration on overflow or when the
+                    // channel is drained, preserving FIFO ordering for queued mail and
+                    // preventing lost wakes or stale snapshot regression.
+                    if let Some((gen, profiles, routes)) = shared.pending_lifecycle_to_flush() {
+                        run_sync_job(&shared, gen, profiles, routes);
                     }
                     #[cfg(test)]
                     fire_hub_hook(&worker_hook, HubTestPoint::AfterDirtyCheckEmptyBeforeRecv);
@@ -427,37 +473,74 @@ impl LiveMailHub {
             }
             let next_lifecycle = (next.active_profiles.clone(), next.routes.clone());
             let changed = inner.prev_lifecycle.as_ref() != Some(&next_lifecycle);
-            if changed {
+            let gen = if changed {
                 inner.prev_lifecycle = Some(next_lifecycle.clone());
-            }
+                inner.lifecycle_gen = inner.lifecycle_gen.saturating_add(1);
+                inner.lifecycle_gen
+            } else {
+                inner.lifecycle_gen
+            };
             inner.prev_open_pins = next_open_pins;
             inner.snapshot = next;
-            (changed && self.shared.store_dir.is_some()).then_some(next_lifecycle)
+            (changed && self.shared.store_dir.is_some()).then_some((gen, next_lifecycle))
         };
-        if let Some((profiles, routes)) = sync_payload {
-            self.enqueue_sync(profiles, routes);
+        if let Some((gen, (profiles, routes))) = sync_payload {
+            self.enqueue_sync(gen, profiles, routes);
         }
     }
 
-    fn enqueue_sync(&self, profiles: Vec<String>, routes: Vec<RouteSnapshot>) {
+    fn enqueue_sync(&self, gen: u64, profiles: Vec<String>, routes: Vec<RouteSnapshot>) {
         let sender_guard = self.sender.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(tx) = sender_guard.as_ref() else {
             return;
         };
-        if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(WorkerJob::Sync(profiles, routes)) {
-            drop(sender_guard);
-            #[cfg(test)]
-            {
-                let hook = HUB_TEST_HOOK.with(|slot| slot.borrow().clone());
-                fire_hub_hook(&hook, HubTestPoint::AfterTrySendFullBeforeDirty);
+        // Increment `in_flight` before `try_send` so a worker can never observe
+        // `in_flight == 0` while a queued job is already in the channel.
+        self.shared.in_flight.fetch_add(1, Ordering::AcqRel);
+        if let Err(err) = tx.try_send(WorkerJob::Sync {
+            gen,
+            profiles,
+            routes,
+        }) {
+            self.shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+            if let mpsc::TrySendError::Full(job) = err {
+                drop(sender_guard);
+                #[cfg(test)]
+                {
+                    let hook = HUB_TEST_HOOK.with(|slot| slot.borrow().clone());
+                    fire_hub_hook(&hook, HubTestPoint::AfterTrySendFullBeforeDirty);
+                }
+                // `lifecycle_gen` was already published before `try_send`; mark
+                // `overflow_pending` so the worker flushes the latest snapshot
+                // and skips older queued `Sync` jobs with `gen <= acked_lifecycle_gen`.
+                let still_pending = {
+                    let mut inner = self
+                        .shared
+                        .inner
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if inner.closed || inner.lifecycle_gen <= inner.acked_lifecycle_gen {
+                        false
+                    } else {
+                        inner.overflow_pending = true;
+                        true
+                    }
+                };
+                // Zero-blocking wake retry after publishing `overflow_pending`:
+                // - If the worker already drained the queue while the producer was
+                //   paused, the channel is no longer full so this send wakes it.
+                // - If this retry returns `Full`, the channel still holds 64 real
+                //   jobs and the worker will observe `overflow_pending == true`.
+                if still_pending {
+                    let sender_guard = self.sender.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(tx) = sender_guard.as_ref() {
+                        self.shared.in_flight.fetch_add(1, Ordering::AcqRel);
+                        if tx.try_send(job).is_err() {
+                            self.shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                }
             }
-            // Never silently lose a lifecycle change when the bounded queue is full;
-            // the worker flushes `lifecycle_dirty` immediately after finishing the current job.
-            self.shared
-                .inner
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .lifecycle_dirty = true;
         }
     }
 
@@ -501,7 +584,7 @@ impl LiveMailHub {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             inner.closed = true;
-            inner.lifecycle_dirty = false;
+            inner.overflow_pending = false;
             let keys: Vec<String> = inner.prev_open_pins.drain().map(|(k, _)| k).collect();
             for tab_id in keys {
                 let g = inner.tab_gens.entry(tab_id).or_insert(0);
@@ -593,33 +676,40 @@ impl LiveMailHub {
                     id,
                     "Forbidden: window mailbox is closed; nothing was done",
                 )),
-                WorkerJob::Sync(..) => Ok(()),
+                WorkerJob::Sync { .. } => Ok(()),
             };
             return;
         };
+        // Reserve `in_flight` before `try_send` so the worker can never observe
+        // 0 and underflow when dequeuing a freshly enqueued mail job.
+        self.shared.in_flight.fetch_add(1, Ordering::AcqRel);
         match tx.try_send(job) {
             Ok(()) => {}
             Err(mpsc::TrySendError::Full(WorkerJob::Mail(job))) => {
+                self.shared.in_flight.fetch_sub(1, Ordering::AcqRel);
                 let _ = job.reply.send(ControlResponse::err(
                     job.id,
                     "mailbox queue is full; nothing was done",
                 ));
             }
             Err(mpsc::TrySendError::Disconnected(WorkerJob::Mail(job))) => {
+                self.shared.in_flight.fetch_sub(1, Ordering::AcqRel);
                 let _ = job.reply.send(ControlResponse::err(
                     job.id,
                     "Forbidden: window mailbox is closed; nothing was done",
                 ));
             }
             Err(
-                mpsc::TrySendError::Full(WorkerJob::Sync(..))
-                | mpsc::TrySendError::Disconnected(WorkerJob::Sync(..)),
-            ) => {}
+                mpsc::TrySendError::Full(WorkerJob::Sync { .. })
+                | mpsc::TrySendError::Disconnected(WorkerJob::Sync { .. }),
+            ) => {
+                self.shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+            }
         }
     }
 }
 
-fn run_sync_job(shared: &HubShared, profiles: Vec<String>, routes: Vec<RouteSnapshot>) {
+fn run_sync_job(shared: &HubShared, gen: u64, profiles: Vec<String>, routes: Vec<RouteSnapshot>) {
     if !shared.is_current_authority() {
         return;
     }
@@ -628,6 +718,7 @@ fn run_sync_job(shared: &HubShared, profiles: Vec<String>, routes: Vec<RouteSnap
     };
     // Never create a mailbox database for windows/users who have not initialized it.
     if !store_dir.join(super::foundation::FORMAT_FILE).is_file() {
+        shared.ack_lifecycle_gen(gen);
         return;
     }
     let Ok(store) = open_or_init_store(store_dir, &shared.channel) else {
@@ -635,9 +726,14 @@ fn run_sync_job(shared: &HubShared, profiles: Vec<String>, routes: Vec<RouteSnap
     };
     let wait = LockWait::with_timeout(store.config().lock_timeout);
     let pair = to_lifecycle_pair(&profiles, &routes);
-    let _ = store.reconcile_lifecycle_with(&wait, || {
-        shared.is_current_authority().then(|| pair.clone())
-    });
+    if store
+        .reconcile_lifecycle_with(&wait, || {
+            shared.is_current_authority().then(|| pair.clone())
+        })
+        .is_ok()
+    {
+        shared.ack_lifecycle_gen(gen);
+    }
 }
 
 fn run_mail_job(shared: &HubShared, job: MailJob) {
