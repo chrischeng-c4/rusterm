@@ -1531,3 +1531,180 @@ fn narrow_overlay_blocks_clicks_to_sidebar_controls_behind_panel() {
     let _ = asked.kill();
     let _ = asked.wait();
 }
+
+#[test]
+fn narrow_overlay_native_pointer_clicks_shield_background_and_reach_controls() {
+    let size = (320., 640.);
+    let mut window = RealFontWindow::open(size);
+    let caller = window.first_caller();
+    let asked = caller.ask(&question(
+        "NativePtr",
+        "Native pointer works?",
+        &["Ship", "Hold"],
+    ));
+    window.shows("inspector-waiting-dot");
+
+    let native_click = |window: &mut RealFontWindow, x: f32, y: f32| {
+        for phase in [
+            surface_app::PointerPhase::Down,
+            surface_app::PointerPhase::Up,
+        ] {
+            window
+                .runtime
+                .dispatch_pointer_input(surface_app::PointerInput {
+                    phase,
+                    button: Some(surface_app::PointerButton::Primary),
+                    position: (x, y),
+                    bounds: surface::Rect::default(),
+                    modifiers: Modifiers::default(),
+                    click_count: u8::from(phase == surface_app::PointerPhase::Down),
+                })
+                .expect("pointer");
+        }
+        window.draw();
+    };
+
+    let center_of = |window: &RealFontWindow, id: &str| {
+        let dom = window.runtime.dom();
+        let layout = window.runtime.computed().expect("layout");
+        let node = dom.by_id(id).unwrap_or_else(|| panic!("no {id}"));
+        let b = layout.nodes[node.index()].bounds;
+        (b.x + b.width * 0.5, b.y + b.height * 0.5)
+    };
+
+    let in_solid_rounded_rect = |x: f32, y: f32, r: surface::Rect, radius: f32| {
+        if x < r.x || x > r.x + r.width || y < r.y || y > r.y + r.height {
+            return false;
+        }
+        let left_cx = r.x + radius;
+        let right_cx = r.x + r.width - radius;
+        let top_cy = r.y + radius;
+        let bot_cy = r.y + r.height - radius;
+        if x < left_cx && y < top_cy {
+            (x - left_cx).hypot(y - top_cy) <= radius
+        } else if x > right_cx && y < top_cy {
+            (x - right_cx).hypot(y - top_cy) <= radius
+        } else if x < left_cx && y > bot_cy {
+            (x - left_cx).hypot(y - bot_cy) <= radius
+        } else if x > right_cx && y > bot_cy {
+            (x - right_cx).hypot(y - bot_cy) <= radius
+        } else {
+            true
+        }
+    };
+
+    // Open overlay and let the 220ms entry guard expire.
+    window.key(Key::Character("j".into()), meta());
+    window.shows("inspector-pane");
+    window.shows("ask-panel");
+    window.serve_for(Duration::from_millis(260));
+    window.draw();
+
+    // 1. Native click on solid non-corner overlay background overlapping `#sidebar` must not leak.
+    let bg_pt = {
+        let dom = window.runtime.dom();
+        let layout = window.runtime.computed().expect("layout");
+        let pane = dom.by_id("inspector-pane").expect("inspector-pane");
+        let pane_bounds = layout.nodes[pane.index()].bounds;
+        let sidebar = dom.by_id("sidebar").expect("sidebar");
+        let mut sidebar_buttons = Vec::new();
+        let mut stack = vec![sidebar];
+        while let Some(cur) = stack.pop() {
+            let d = dom.get(cur).expect("sidebar descendant");
+            if d.role() == surface::Role::Button {
+                let b = layout.nodes[cur.index()].bounds;
+                if b.width > 4. && b.height > 4. {
+                    sidebar_buttons.push(b);
+                }
+            }
+            stack.extend(dom.children(cur));
+        }
+        let mut pane_controls = Vec::new();
+        let mut pstack = vec![pane];
+        while let Some(cur) = pstack.pop() {
+            let d = dom.get(cur).expect("pane descendant");
+            let id = d.stable_id().unwrap_or("");
+            if matches!(d.role(), surface::Role::Button | surface::Role::Tab)
+                || id == "ask-own"
+                || id == "inspector-session-name"
+                || id.starts_with("ask-option-")
+                || id.starts_with("ask-row-")
+            {
+                pane_controls.push(layout.nodes[cur.index()].bounds);
+            }
+            pstack.extend(dom.children(cur));
+        }
+        let in_rect = |x: f32, y: f32, r: surface::Rect| {
+            x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height
+        };
+        let mut picked = None;
+        'search: for sb in &sidebar_buttons {
+            let x0 = sb.x.max(pane_bounds.x) + 2.;
+            let x1 = (sb.x + sb.width).min(pane_bounds.x + pane_bounds.width) - 2.;
+            let y0 = sb.y.max(pane_bounds.y) + 2.;
+            let y1 = (sb.y + sb.height).min(pane_bounds.y + pane_bounds.height) - 2.;
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            for iy in 0..=12 {
+                let py = y0 + (y1 - y0) * (iy as f32 / 12.);
+                for ix in 0..=12 {
+                    let px = x0 + (x1 - x0) * (ix as f32 / 12.);
+                    if in_solid_rounded_rect(px, py, pane_bounds, 16.)
+                        && !pane_controls.iter().any(|r| in_rect(px, py, *r))
+                    {
+                        picked = Some((px, py));
+                        break 'search;
+                    }
+                }
+            }
+        }
+        picked.expect("solid background overlap point")
+    };
+    let ws_before = window.rpc("workspace.list", json!({}))["workspaces"].clone();
+    native_click(&mut window, bg_pt.0, bg_pt.1);
+    assert!(!window.has("app-settings-dialog"));
+    assert!(!window.has("workspace-dialog"));
+    assert_eq!(
+        window.rpc("workspace.list", json!({}))["workspaces"],
+        ws_before
+    );
+    assert!(window.has("inspector-pane") && window.has("ask-panel"));
+
+    // 2. Native click on `inspector-close-btn` must close the overlay (not be swallowed by wrapper).
+    let (close_x, close_y) = center_of(&window, "inspector-close-btn");
+    native_click(&mut window, close_x, close_y);
+    assert!(
+        !window.has("inspector-pane"),
+        "native click on inspector-close-btn ({close_x:.1},{close_y:.1}) must close overlay"
+    );
+
+    // 3. Reopen and verify native click on `inspector-return-btn` closes the overlay.
+    window.key(Key::Character("j".into()), meta());
+    window.shows("inspector-pane");
+    window.shows("inspector-return-btn");
+    window.serve_for(Duration::from_millis(260));
+    window.draw();
+    let (ret_x, ret_y) = center_of(&window, "inspector-return-btn");
+    native_click(&mut window, ret_x, ret_y);
+    assert!(
+        !window.has("inspector-pane"),
+        "native click on inspector-return-btn ({ret_x:.1},{ret_y:.1}) must close overlay"
+    );
+
+    // 4. Reopen and answer via native clicks on `ask-option-0` and `ask-send` (no `activate`).
+    window.key(Key::Character("j".into()), meta());
+    window.shows("inspector-pane");
+    window.shows("ask-panel");
+    window.serve_for(Duration::from_millis(260));
+    window.draw();
+    let (opt_x, opt_y) = center_of(&window, "ask-option-0");
+    native_click(&mut window, opt_x, opt_y);
+    let (send_x, send_y) = center_of(&window, "ask-send");
+    native_click(&mut window, send_x, send_y);
+    assert_eq!(
+        window.answer_of(asked)["answers"][0]["chosen"],
+        json!(["Ship"]),
+        "native clicks on ask-option-0 and ask-send must submit the answer"
+    );
+}
