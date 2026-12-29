@@ -4781,4 +4781,280 @@ mod tests {
         assert_eq!(after_obs.live_job, before.live_job);
         state.shutdown();
     }
+
+    struct CaptureFile {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl CaptureFile {
+        fn new(label: &str) -> Self {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let base = std::env::temp_dir();
+            for _ in 0..64 {
+                let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let dir = base.join(format!(
+                    "rusterm-loop-keys-{}-{label}-{nanos}-{n}",
+                    std::process::id(),
+                ));
+                match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                    Ok(()) => {
+                        let path = dir.join("pty_in.bin");
+                        match fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(&path)
+                        {
+                            Ok(_) => return Self { dir, path },
+                            Err(err) => {
+                                let _ = fs::remove_dir_all(&dir);
+                                panic!("create exclusive capture file failed: {err}");
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("create isolated 0700 capture dir failed: {err}"),
+                }
+            }
+            panic!("failed to allocate unique 0700 capture dir after 64 attempts");
+        }
+
+        fn read_bytes(&self) -> Vec<u8> {
+            fs::read(&self.path).unwrap_or_default()
+        }
+
+        fn wait_for_len(&self, min_len: usize, timeout: Duration) -> Vec<u8> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let bytes = self.read_bytes();
+                if bytes.len() >= min_len || Instant::now() >= deadline {
+                    return bytes;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for CaptureFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+            let _ = fs::remove_dir(&self.dir);
+        }
+    }
+
+    fn spawn_capture_cat_in_daemon(label: &str) -> (Arc<DaemonState>, SessionInfo, CaptureFile) {
+        let capture = CaptureFile::new(label);
+        let state = Arc::new(DaemonState::new());
+        let cap_arg = capture.path.to_str().expect("utf8 capture path");
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
+            "-c",
+            "stty -echo -icanon -isig -icrnl || exit 1; exec /bin/cat >> \"$1\"",
+            "rusterm-cap",
+            cap_arg,
+        ]);
+        options.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn capture cat in daemon");
+        (state, info, capture)
+    }
+
+    #[test]
+    fn daemon_driver_delivers_buffered_human_keys_to_pty_in_order_before_post_delivery_key() {
+        use crate::loops::{
+            AttemptOutcome, AttemptSource, BoxState, CallerContext, DaemonLoopDriver, LoopBinding,
+            LoopEngine, LoopTabPort, NewLoopSpec, QuestionState,
+        };
+
+        let capture = CaptureFile::new("driver-order");
+        let state = Arc::new(DaemonState::new());
+        let edge = "─".repeat(80);
+        // Empty Claude box -> expects exact 22-byte paste -> echoes draft ->
+        // reads single Enter (0x0d) -> emits Working & clears box -> appends
+        // every subsequent byte received on stdin directly to positional "$1".
+        let inner = format!(
+            "stty -echo -icanon -isig -icrnl min 0 time 20 || {{ printf '\\033[2;1H\\033[K❯ STTY_FAILED\\033[2;14H'; exit 1; }}; \
+             printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ \\r\\n%s\\r\\nready\\033[2;3H' '{edge}' '{edge}'; \
+             got=$(dd bs=1 count=22 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
+             if [ \"$got\" = '1b5b3230307e68656c6c6f206c6f6f701b5b3230317e' ]; then \
+               printf '\\033[2;1H\\033[K❯ hello loop\\033[2;13H'; \
+               enter=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
+               if [ \"$enter\" = '0d' ]; then \
+                 printf '\\033]7501;state=working:app=claude-code\\007\\033[2;1H\\033[K❯ \\033[4;1H\\033[Kworking\\033[2;3H'; \
+                 stty -echo -icanon -isig -icrnl min 1 time 0; \
+                 exec /bin/cat >> \"$1\"; \
+               fi; \
+             fi; \
+             exec /bin/cat"
+        );
+        let cap_arg = capture.path.to_str().expect("utf8 capture path");
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
+            "-c",
+            "set -m; /bin/sh -c \"$1\" rusterm-fg \"$2\"",
+            "rusterm-shell",
+            &inner,
+            cap_arg,
+        ]);
+        options.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn capturing responder");
+        let _ready = wait_for_responder_ready(&state, &info, true);
+        state.apply_asking_snapshot(Some(&[]));
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-keys".to_owned()))),
+        );
+        let port = state.loop_tab_port(info.id).expect("port");
+        let obs = port.observe();
+        assert_eq!(obs.question, QuestionState::None);
+        assert_eq!(obs.box_state, BoxState::Empty);
+
+        let mut engine = LoopEngine::new();
+        let caller = CallerContext {
+            channel: obs.channel.clone(),
+            profile: obs.profile.clone(),
+            verified: true,
+        };
+        let rec = engine
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: obs.channel.clone(),
+                        profile: obs.profile.clone(),
+                        tab_id: obs.tab_id.clone(),
+                        conversation_id: "conv-keys".to_owned(),
+                    },
+                    label: "keys-order".to_owned(),
+                    prompt: "hello loop".to_owned(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("add loop");
+        let store = Arc::new(TargetHookStore::new(|_, _| {}));
+        let mut driver = DaemonLoopDriver::new(engine, store);
+
+        let state_hook = Arc::clone(&state);
+        let sid = info.id;
+        let run = driver
+            .deliver_due_once_with_hook(
+                &rec.id,
+                AttemptSource::Scheduled,
+                60_000,
+                &port,
+                move |_engine, _port| {
+                    let _ = dispatch_request(
+                        &state_hook,
+                        DaemonRequest::WriteUser {
+                            id: sid,
+                            bytes_b64: BASE64.encode(b"xy"),
+                        },
+                    );
+                    let _ = dispatch_request(
+                        &state_hook,
+                        DaemonRequest::WriteUser {
+                            id: sid,
+                            bytes_b64: BASE64.encode(b"z"),
+                        },
+                    );
+                },
+            )
+            .expect("driver completes");
+        assert_eq!(run.outcome.attempt.outcome, AttemptOutcome::Delivered);
+
+        // Key arriving right after delivery ends must come AFTER `xyz`, never overtake.
+        let _ = dispatch_request(
+            &state,
+            DaemonRequest::WriteUser {
+                id: info.id,
+                bytes_b64: BASE64.encode(b"w"),
+            },
+        );
+        let received = capture.wait_for_len(4, Duration::from_secs(2));
+        assert_eq!(
+            received, b"xyzw",
+            "PTY must receive buffered human keys `xyz` followed by post-delivery `w` without drop or overtake"
+        );
+        state.shutdown();
+    }
+
+    #[test]
+    fn loop_delivery_guard_drop_replays_buffered_human_keys_to_pty() {
+        let (state, info, capture) = spawn_capture_cat_in_daemon("guard-drop");
+
+        {
+            let _guard = state
+                .try_acquire_loop_delivery_lock(info.id)
+                .expect("acquire direct guard");
+            let r1 = dispatch_request(
+                &state,
+                DaemonRequest::WriteUser {
+                    id: info.id,
+                    bytes_b64: BASE64.encode(b"xy"),
+                },
+            );
+            let r2 = dispatch_request(
+                &state,
+                DaemonRequest::WriteUser {
+                    id: info.id,
+                    bytes_b64: BASE64.encode(b"z"),
+                },
+            );
+            assert!(matches!(r1, DaemonResponse::Ok));
+            assert!(matches!(r2, DaemonResponse::Ok));
+        }
+
+        // Send a key right after the direct RAII guard drops.
+        let r3 = dispatch_request(
+            &state,
+            DaemonRequest::WriteUser {
+                id: info.id,
+                bytes_b64: BASE64.encode(b"w"),
+            },
+        );
+        assert!(matches!(r3, DaemonResponse::Ok));
+
+        let received = capture.wait_for_len(4, Duration::from_secs(2));
+        assert_eq!(
+            received, b"xyzw",
+            "dropping direct LoopDeliveryGuard must replay buffered `xyz` to PTY before `w`"
+        );
+        state.shutdown();
+    }
+
+    #[test]
+    fn write_user_after_session_close_reports_error_explicitly() {
+        let (state, info, _capture) = spawn_capture_cat_in_daemon("closed-pipe");
+        state.close_session(info.id);
+
+        let resp = dispatch_request(
+            &state,
+            DaemonRequest::WriteUser {
+                id: info.id,
+                bytes_b64: BASE64.encode(b"abc"),
+            },
+        );
+        assert!(
+            matches!(resp, DaemonResponse::Error { .. }),
+            "writing to a closed session must explicitly return an error, never swallow silently"
+        );
+        state.shutdown();
+    }
 }
