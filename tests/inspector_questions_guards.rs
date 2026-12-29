@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use home::Alone;
 use rusterm::cli::send_request;
+use rusterm::daemon::{DaemonEvent, DaemonServer};
 use rusterm::notify::NoopNotifier;
 use rusterm::terminal::SpawnOptions;
 use rusterm::Launch;
@@ -64,7 +65,10 @@ struct Window {
 
 impl Window {
     fn open(size: (f32, f32)) -> Self {
-        let daemon = socket_path("no-daemon");
+        Self::open_with(size, socket_path("no-daemon"))
+    }
+
+    fn open_with(size: (f32, f32), daemon: PathBuf) -> Self {
         let socket = socket_path("window");
         let for_app = socket.clone();
         let clipboard = Clipboard::memory();
@@ -468,14 +472,51 @@ fn go_to_console_unlocks_notice_and_arms_220ms_guard_for_both_locked_and_unlocke
     let _ = console;
 }
 
+fn daemon_that_hears(label: &str) -> (DaemonServer, PathBuf, mpsc::Receiver<Vec<u64>>) {
+    let socket = socket_path(label);
+    let daemon = DaemonServer::start(socket.clone()).expect("a daemon");
+    let (heard, asking) = mpsc::channel();
+    daemon.state().add_event_listener(Arc::new(move |event| {
+        if let DaemonEvent::AskingChanged { sessions } = event {
+            let _ = heard.send(sessions);
+        }
+    }));
+    (daemon, socket, asking)
+}
+
+fn hears(window: &mut Window, asking: &mpsc::Receiver<Vec<u64>>, wanted: &[u64]) {
+    let deadline = Instant::now() + LIMIT;
+    let mut last = None;
+    let mut want_sorted = wanted.to_vec();
+    want_sorted.sort_unstable();
+    loop {
+        window.harness.draw();
+        window.harness.take_wake(Duration::from_millis(10));
+        if let Some(next) = asking.try_iter().last() {
+            let mut sorted = next;
+            sorted.sort_unstable();
+            last = Some(sorted);
+        }
+        if last.as_deref() == Some(want_sorted.as_slice()) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected asking {want_sorted:?}, heard {last:?}"
+        );
+    }
+}
+
 #[test]
 fn switching_to_questions_focuses_locked_notice_and_blocks_keys_while_unlocked_stays_on_terminal() {
-    let mut window = Window::open(WIDE);
+    let (daemon, daemon_socket, asking) = daemon_that_hears("questions-focus");
+    let mut window = Window::open_with(WIDE, daemon_socket);
     let console = window.first_caller();
     let console_term = format!("terminal-input-{}", console.session);
     let w1 = window.open_tab("auth-worker");
     let w2 = window.open_tab("billing-worker");
     designate_console(&mut window, 0);
+    hears(&mut window, &asking, &[]);
 
     // Queue q1 and q2 on console, switch to Overview, and focus console terminal.
     let mut q1 = w1.ask(&question("First", "First q?", &["A", "B"]));
@@ -486,12 +527,21 @@ fn switching_to_questions_focuses_locked_notice_and_blocks_keys_while_unlocked_s
     window.until("q2 queued", |w| {
         w.has("ask-queue-count") && w.node_text("ask-queue-count") == "Pending 1 / 2"
     });
+    hears(
+        &mut window,
+        &asking,
+        &[console.session, w1.session, w2.session],
+    );
     window.press("inspector-tab-overview");
     window.focus_id(&console_term);
 
     // Path B: caller cancels while user is in Overview + terminal -> focus stays on terminal.
+    // Wait on daemon `AskingChanged` so q1's EOF cancellation (and `notice_locked`
+    // insertion for console in `src/ask/window.rs::left`) is guaranteed processed
+    // before switching back to Questions.
     q1.kill().unwrap();
     q1.wait().unwrap();
+    hears(&mut window, &asking, &[console.session, w2.session]);
     window.shows("inspector-waiting-dot");
     assert_eq!(
         window.focused().as_deref(),
@@ -543,6 +593,7 @@ fn switching_to_questions_focuses_locked_notice_and_blocks_keys_while_unlocked_s
     );
     let _ = q3.kill();
     let _ = q3.wait();
+    drop(daemon);
 }
 
 #[test]
@@ -663,8 +714,8 @@ fn assert_shortcut_hint_untruncated(size: (f32, f32)) {
     // explicitly and any line limit must accommodate the full wrapped line count
     // (prevents a fake-green fix that leaves wrap unset or clamps lines).
     if single_w > hint_bounds.width {
-        let wrap = hint_wrap
-            .expect("shortcut hint exceeds box width and must explicitly enable wrapping");
+        let wrap =
+            hint_wrap.expect("shortcut hint exceeds box width and must explicitly enable wrapping");
         let (_, one_line_h) = fonts.measure_text("A", &hint_style, None);
         let needed_lines = (wrapped_h / one_line_h.max(1.)).ceil() as u16;
         if let Some(limit) = wrap.line_limit() {
