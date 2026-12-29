@@ -140,7 +140,7 @@ mod lock_tests;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LockTestPoint {
+pub(crate) enum LockTestPoint {
     PermitWaitEntered,
     PermitAfterWakeBeforeRetry,
     PermitReleasedAfterUnlock,
@@ -153,7 +153,7 @@ pub(super) enum LockTestPoint {
 }
 
 #[cfg(test)]
-pub(super) type LockTestHook = dyn Fn(LockTestPoint) + Send + Sync;
+pub(crate) type LockTestHook = dyn Fn(LockTestPoint) + Send + Sync;
 
 #[cfg(test)]
 std::thread_local! {
@@ -206,11 +206,11 @@ pub(super) fn fire_test_hook(hook: &Option<Arc<LockTestHook>>, point: LockTestPo
 }
 
 #[cfg(test)]
-pub(super) struct TestHookGuard(Option<Arc<LockTestHook>>);
+pub(crate) struct TestHookGuard(Option<Arc<LockTestHook>>);
 
 #[cfg(test)]
 impl TestHookGuard {
-    pub(super) fn install(hook: Arc<LockTestHook>) -> Self {
+    pub(crate) fn install(hook: Arc<LockTestHook>) -> Self {
         let prev = TEST_HOOK.with(|slot| slot.borrow_mut().replace(hook));
         Self(prev)
     }

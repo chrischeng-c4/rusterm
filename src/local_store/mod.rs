@@ -23,3 +23,5 @@ pub use handle::{
     Clock, FaultHook, FaultPoint, ManualClock, StoreHandle, StoreSpec, SystemClock, TxOutcome,
 };
 pub use lock::{CancelFlag, LockWait, StoreLock};
+#[cfg(test)]
+pub(crate) use lock::{LockTestHook, LockTestPoint, TestHookGuard};
