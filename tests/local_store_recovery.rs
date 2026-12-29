@@ -435,21 +435,19 @@ fn uncertain_commit_reconcile_success_returns_original_id_and_failure_stays_unkn
 }
 
 #[test]
-fn integrity_check_copy_refuses_same_or_existing_destination_without_modifying_files() {
-    let temp = TempDir::new("integrity-copy-guards");
+fn integrity_check_copy_refuses_same_path_without_modifying_source() {
+    let temp = TempDir::new("integrity-copy-same");
     let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(BASE_MS));
 
     for engine in BOTH_ENGINES {
         let dir = temp.sub(engine.as_str());
         let spec = task_spec(dir.clone(), engine);
-        let _init =
-            StoreHandle::init_new(spec, clock.clone(), TASK_SCHEMA, init_task_meta, None)
-                .expect("init");
+        let _init = StoreHandle::init_new(spec, clock.clone(), TASK_SCHEMA, init_task_meta, None)
+            .expect("init");
 
         let db_path = dir.join("handoff.sqlite3");
         let original_bytes = fs::read(&db_path).expect("read original db");
 
-        // Same source and destination must be refused without deleting or modifying src.
         let same_res = integrity_check_copy(&db_path, &db_path);
         assert!(
             same_res.is_err(),
@@ -460,8 +458,23 @@ fn integrity_check_copy_refuses_same_or_existing_destination_without_modifying_f
             original_bytes,
             "{engine:?}: source database must remain unchanged"
         );
+    }
+}
 
-        // Existing destination file must be refused without overwriting or deleting it.
+#[test]
+fn integrity_check_copy_refuses_existing_destination_without_modifying_files() {
+    let temp = TempDir::new("integrity-copy-existing");
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(BASE_MS));
+
+    for engine in BOTH_ENGINES {
+        let dir = temp.sub(engine.as_str());
+        let spec = task_spec(dir.clone(), engine);
+        let _init = StoreHandle::init_new(spec, clock.clone(), TASK_SCHEMA, init_task_meta, None)
+            .expect("init");
+
+        let db_path = dir.join("handoff.sqlite3");
+        let original_bytes = fs::read(&db_path).expect("read original db");
+
         let existing_copy = temp.sub(&format!("existing-{}.sqlite3", engine.as_str()));
         let sentinel = b"do-not-overwrite-sentinel";
         fs::write(&existing_copy, sentinel).expect("write sentinel");
@@ -477,6 +490,69 @@ fn integrity_check_copy_refuses_same_or_existing_destination_without_modifying_f
         );
         assert_eq!(
             fs::read(&db_path).expect("read db after existing-dest call"),
+            original_bytes,
+            "{engine:?}: source database must remain unchanged"
+        );
+    }
+}
+
+#[test]
+fn integrity_check_copy_refuses_symlink_destination_pointing_to_source() {
+    let temp = TempDir::new("integrity-copy-symlink");
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(BASE_MS));
+
+    for engine in BOTH_ENGINES {
+        let dir = temp.sub(engine.as_str());
+        let spec = task_spec(dir.clone(), engine);
+        let _init = StoreHandle::init_new(spec, clock.clone(), TASK_SCHEMA, init_task_meta, None)
+            .expect("init");
+
+        let db_path = dir.join("handoff.sqlite3");
+        let original_bytes = fs::read(&db_path).expect("read original db");
+
+        let link_copy = temp.sub(&format!("link-{}.sqlite3", engine.as_str()));
+        std::os::unix::fs::symlink(&db_path, &link_copy).expect("create symlink");
+        let link_res = integrity_check_copy(&db_path, &link_copy);
+        assert!(
+            link_res.is_err(),
+            "{engine:?}: integrity_check_copy must refuse symlink destination, got {link_res:?}"
+        );
+        let link_meta = fs::symlink_metadata(&link_copy).expect("symlink must still exist");
+        assert!(
+            link_meta.file_type().is_symlink(),
+            "{engine:?}: destination symlink must remain intact"
+        );
+        assert_eq!(
+            fs::read(&db_path).expect("read db after symlink-dest call"),
+            original_bytes,
+            "{engine:?}: source database must remain unchanged"
+        );
+    }
+}
+
+#[test]
+fn integrity_check_copy_succeeds_for_fresh_destination_without_modifying_source() {
+    let temp = TempDir::new("integrity-copy-fresh");
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(BASE_MS));
+
+    for engine in BOTH_ENGINES {
+        let dir = temp.sub(engine.as_str());
+        let spec = task_spec(dir.clone(), engine);
+        let _init = StoreHandle::init_new(spec, clock.clone(), TASK_SCHEMA, init_task_meta, None)
+            .expect("init");
+
+        let db_path = dir.join("handoff.sqlite3");
+        let original_bytes = fs::read(&db_path).expect("read original db");
+
+        let fresh_copy = temp.sub(&format!("fresh-{}.sqlite3", engine.as_str()));
+        let res = integrity_check_copy(&db_path, &fresh_copy);
+        assert_eq!(
+            res.expect("integrity_check_copy on fresh destination"),
+            "ok",
+            "{engine:?}: expected ok on fresh copy"
+        );
+        assert_eq!(
+            fs::read(&db_path).expect("read db after fresh copy check"),
             original_bytes,
             "{engine:?}: source database must remain unchanged"
         );
