@@ -410,10 +410,17 @@ fn fire_copy_test_hook(point: CopyTestPoint) {
 /// read-only `PRAGMA integrity_check` via `rusqlite` on the copy only.
 ///
 /// Atomically refuses same-path, already-existing, or symlink destinations and
-/// never deletes or overwrites files it did not create.
+/// records the created file's `(dev, ino)` identity to refuse opening or deleting
+/// a file that was replaced mid-check.
+///
+/// **Trust assumption / residual limitation**: `rusqlite::Connection::open_with_flags`
+/// accepts only a filesystem path (not a pre-opened `File` descriptor), and POSIX
+/// `unlink` cannot atomically compare `(dev, ino)` with removal. Callers should
+/// place `copy` inside a private `0700` directory owned by the current user so
+/// untrusted processes cannot swap the path between identity check and open/unlink.
 pub fn integrity_check_copy(src: &Path, copy: &Path) -> Result<String, StoreError> {
     use std::fs::{File, OpenOptions};
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     if src == copy {
         return Err(StoreError::InvalidInput(
@@ -421,6 +428,29 @@ pub fn integrity_check_copy(src: &Path, copy: &Path) -> Result<String, StoreErro
         ));
     }
     ensure_private_file(src)?;
+
+    // Check symlink before `create_new` because on POSIX/macOS `O_CREAT | O_EXCL`
+    // reports `EEXIST` for an existing symlink before `O_NOFOLLOW` reports `ELOOP`.
+    match fs::symlink_metadata(copy) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(StoreError::Forbidden(
+                "integrity check copy destination must not be a symlink".into(),
+            ));
+        }
+        Ok(_) => {
+            return Err(StoreError::Conflict(format!(
+                "refusing to overwrite existing integrity check copy '{}'",
+                copy.display()
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(StoreError::Io(format!(
+                "inspect integrity check copy destination: {err}"
+            )));
+        }
+    }
+
     let mut src_file = File::open(src)
         .map_err(|e| StoreError::Io(format!("open source database for integrity check: {e}")))?;
     let mut dst_file = OpenOptions::new()
@@ -440,14 +470,36 @@ pub fn integrity_check_copy(src: &Path, copy: &Path) -> Result<String, StoreErro
             _ => StoreError::Io(format!("create integrity check copy: {e}")),
         })?;
 
-    // Only clean up the copy path that this call atomically created.
-    struct RemoveCreated<'a>(&'a Path);
+    let created_meta = dst_file
+        .metadata()
+        .map_err(|e| StoreError::Io(format!("inspect created integrity check copy: {e}")))?;
+    let created_dev = created_meta.dev();
+    let created_ino = created_meta.ino();
+
+    // Only clean up the exact `(dev, ino)` regular file that this call created.
+    struct RemoveCreated<'a> {
+        path: &'a Path,
+        dev: u64,
+        ino: u64,
+    }
     impl Drop for RemoveCreated<'_> {
         fn drop(&mut self) {
-            let _ = fs::remove_file(self.0);
+            if let Ok(meta) = fs::symlink_metadata(self.path) {
+                if meta.file_type().is_file()
+                    && !meta.file_type().is_symlink()
+                    && meta.dev() == self.dev
+                    && meta.ino() == self.ino
+                {
+                    let _ = fs::remove_file(self.path);
+                }
+            }
         }
     }
-    let _cleanup = RemoveCreated(copy);
+    let _cleanup = RemoveCreated {
+        path: copy,
+        dev: created_dev,
+        ino: created_ino,
+    };
 
     std::io::copy(&mut src_file, &mut dst_file)
         .map_err(|e| StoreError::Io(format!("copy database for integrity check: {e}")))?;
@@ -459,6 +511,33 @@ pub fn integrity_check_copy(src: &Path, copy: &Path) -> Result<String, StoreErro
 
     #[cfg(test)]
     fire_copy_test_hook(CopyTestPoint::AfterCopySyncedBeforeOpen);
+
+    // Re-verify non-symlink and exact `(dev, ino)` identity before opening with rusqlite.
+    let verify_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(copy)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                StoreError::Forbidden(
+                    "integrity check copy was replaced with a symlink before open".into(),
+                )
+            } else {
+                StoreError::Io(format!("re-open integrity check copy: {e}"))
+            }
+        })?;
+    let verify_meta = verify_file
+        .metadata()
+        .map_err(|e| StoreError::Io(format!("inspect integrity check copy before open: {e}")))?;
+    if !verify_meta.file_type().is_file()
+        || verify_meta.dev() != created_dev
+        || verify_meta.ino() != created_ino
+    {
+        return Err(StoreError::Forbidden(
+            "integrity check copy was replaced before open".into(),
+        ));
+    }
+    drop(verify_file);
 
     let conn = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(map_rusqlite_err)?;
