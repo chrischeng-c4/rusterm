@@ -113,6 +113,12 @@ struct AppState {
     lost: bool,
     /// The window does not know `session_name`.
     older: bool,
+    /// Optional HOME used by the mock window when resolving relative `cwd`
+    /// for a workspace without a `folder`.
+    home_override: Option<PathBuf>,
+    /// If set, calling `workspace.list` flips selection to this workspace index
+    /// (exposes any TOCTOU race between `workspace.list` and `tab.open`).
+    select_after_list: Option<usize>,
     children: Vec<Arc<Mutex<Child>>>,
 }
 
@@ -140,6 +146,7 @@ impl App {
         fs::create_dir_all(&out).unwrap();
         script(&bin.join("claude"), STAYS);
         script(&bin.join("agy"), STAYS);
+        script(&bin.join("codex"), STAYS);
         let home = dir.join("home");
         fs::create_dir_all(&home).unwrap();
         let thread = thread::spawn(move || {
@@ -164,41 +171,141 @@ impl App {
                 let mut state = seen.lock().unwrap();
                 state.requests.push(request.clone());
                 let params = &request["params"];
-                let result = match request["method"].as_str().unwrap() {
-                    "workspace.list" => json!({ "workspaces": state.workspaces }),
-                    "tab.list" => json!({ "tabs": state.tabs }),
+                let reply = match request["method"].as_str().unwrap() {
+                    "workspace.list" => {
+                        let listed = json!({ "workspaces": state.workspaces });
+                        if let Some(next) = state.select_after_list {
+                            for (i, ws) in state.workspaces.iter_mut().enumerate() {
+                                ws["selected"] = json!(i == next);
+                            }
+                        }
+                        json!({"id": request["id"], "ok": true, "result": listed})
+                    }
+                    "tab.list" => {
+                        json!({"id": request["id"], "ok": true, "result": { "tabs": state.tabs }})
+                    }
                     "tab.open" if state.lost => continue,
                     "tab.open" => {
-                        if state.run_line {
-                            let mut shell = Command::new("/bin/sh");
-                            shell
-                                .args(["-c", params["cmd"].as_str().expect("a line")])
-                                .current_dir(params["cwd"].as_str().expect("a folder"))
-                                .alone()
-                                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-                                .env("HOME", &home)
-                                .env("OUT", &out)
-                                // So that a coverage run sees the program of the line.
-                                .envs(
-                                    std::env::var_os("LLVM_PROFILE_FILE")
-                                        .map(|v| ("LLVM_PROFILE_FILE", v)),
-                                )
-                                .envs(state.tab_env.clone())
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null());
-                            let child = Arc::new(Mutex::new(shell.spawn().expect("sh")));
-                            state.children.push(Arc::clone(&child));
-                            // Reaped as a shell reaps its program.
-                            thread::spawn(move || loop {
-                                if !matches!(child.lock().unwrap().try_wait(), Ok(None)) {
-                                    break;
-                                }
-                                thread::sleep(Duration::from_millis(10));
+                        let resolved_ws: Result<Option<&Value>, String> =
+                            match params.get("workspace") {
+                                None | Some(Value::Null) => Ok(state
+                                    .workspaces
+                                    .iter()
+                                    .find(|w| w["selected"] == true)
+                                    .or_else(|| state.workspaces.first())),
+                                Some(Value::Number(idx)) => idx
+                                    .as_u64()
+                                    .and_then(|i| state.workspaces.get(i as usize))
+                                    .map(Some)
+                                    .ok_or_else(|| format!("workspace not found: {idx}")),
+                                Some(Value::String(name)) => state
+                                    .workspaces
+                                    .iter()
+                                    .find(|w| w["name"] == name.as_str())
+                                    .or_else(|| {
+                                        name.parse::<usize>()
+                                            .ok()
+                                            .and_then(|i| state.workspaces.get(i))
+                                    })
+                                    .map(Some)
+                                    .ok_or_else(|| format!("workspace not found: {name:?}")),
+                                Some(_) => Err("invalid workspace selector".into()),
+                            };
+                        let win_home = state.home_override.as_deref().unwrap_or(&home);
+                        let resolved: Result<(String, PathBuf), String> =
+                            resolved_ws.and_then(|ws| {
+                                let ws_name = ws
+                                    .and_then(|w| w["name"].as_str())
+                                    .unwrap_or("ws")
+                                    .to_owned();
+                                let ws_folder = ws
+                                    .and_then(|w| w["folder"].as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(PathBuf::from);
+                                let base = ws_folder.as_deref().or(Some(win_home));
+                                let cwd = match params["cwd"].as_str() {
+                                    Some(raw) => {
+                                        let trimmed = raw.trim();
+                                        let expanded = if trimmed == "~" {
+                                            win_home.to_path_buf()
+                                        } else if let Some(rest) = trimmed.strip_prefix("~/") {
+                                            win_home.join(rest.trim_start_matches('/'))
+                                        } else if trimmed.starts_with('/') {
+                                            PathBuf::from(trimmed)
+                                        } else if let Some(b) = base {
+                                            b.join(trimmed)
+                                        } else {
+                                            return Err(format!("no base for {trimmed:?}"));
+                                        };
+                                        let meta = fs::metadata(&expanded).map_err(|e| {
+                                            format!("cannot access {expanded:?}: {e}")
+                                        })?;
+                                        if !meta.is_dir() {
+                                            return Err(format!("{expanded:?} is not a directory"));
+                                        }
+                                        fs::canonicalize(&expanded).map_err(|e| {
+                                            format!("cannot resolve {expanded:?}: {e}")
+                                        })?
+                                    }
+                                    None => base
+                                        .map(|b| {
+                                            fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf())
+                                        })
+                                        .unwrap_or_else(|| win_home.to_path_buf()),
+                                };
+                                Ok((ws_name, cwd))
                             });
+                        match resolved {
+                            Ok((ws_name, cwd)) => {
+                                if state.run_line {
+                                    if let Some(cmd) = params["cmd"].as_str() {
+                                        let mut shell = Command::new("/bin/sh");
+                                        shell
+                                            .args(["-c", cmd])
+                                            .current_dir(&cwd)
+                                            .alone()
+                                            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                                            .env("HOME", &home)
+                                            .env("OUT", &out)
+                                            // So that a coverage run sees the program of the line.
+                                            .envs(
+                                                std::env::var_os("LLVM_PROFILE_FILE")
+                                                    .map(|v| ("LLVM_PROFILE_FILE", v)),
+                                            )
+                                            .envs(state.tab_env.clone())
+                                            .stdin(Stdio::null())
+                                            .stdout(Stdio::null())
+                                            .stderr(Stdio::null());
+                                        let child =
+                                            Arc::new(Mutex::new(shell.spawn().expect("sh")));
+                                        state.children.push(Arc::clone(&child));
+                                        // Reaped as a shell reaps its program.
+                                        thread::spawn(move || loop {
+                                            if !matches!(child.lock().unwrap().try_wait(), Ok(None))
+                                            {
+                                                break;
+                                            }
+                                            thread::sleep(Duration::from_millis(10));
+                                        });
+                                    }
+                                }
+                                let name = (!state.older).then(|| params["session_name"].clone());
+                                let mut result = json!({
+                                    "session_id": 7,
+                                    "workspace": ws_name,
+                                    "path": cwd,
+                                    "reused": false,
+                                    "session_name": name,
+                                });
+                                if let Some(auth) = params["auth_source"].as_str() {
+                                    result["auth_source"] = json!(auth);
+                                }
+                                json!({"id": request["id"], "ok": true, "result": result})
+                            }
+                            Err(err) => {
+                                json!({"id": request["id"], "ok": false, "error": err, "outcome": "not_done"})
+                            }
                         }
-                        let name = (!state.older).then(|| params["session_name"].clone());
-                        json!({ "session_id": 7, "workspace": "ws", "session_name": name })
                     }
                     "tab.status" => {
                         let now = if state.states.len() > 1 {
@@ -206,11 +313,10 @@ impl App {
                         } else {
                             state.states.first().copied().unwrap_or("idle")
                         };
-                        json!({ "session_id": 7, "program": state.program, "status": now })
+                        json!({"id": request["id"], "ok": true, "result": { "session_id": 7, "program": state.program, "status": now }})
                     }
                     other => panic!("unexpected method {other}"),
                 };
-                let reply = json!({"id": request["id"], "ok": true, "result": result});
                 let _ = writeln!(stream, "{reply}");
             }
         });
@@ -848,7 +954,7 @@ fn what_is_wrong_in_the_request_is_said_before_anything_is_asked() {
         let error = world.run(&wanted).expect_err(part);
         assert!(error.contains(part), "{part} is not in {error}");
     };
-    refuse(&|r| r.agent = Some("codex".into()), "claude");
+    refuse(&|r| r.agent = Some("other".into()), "codex");
     refuse(&|r| r.name = "a/b".into(), "name");
     refuse(&|r| r.name = "-a".into(), "name");
     refuse(&|r| r.name = "a b".into(), "branch");
@@ -1414,13 +1520,13 @@ fn the_tool_and_the_command_take_agy() {
         serde_json::from_value(json!({"name": "fix", "agent": "agy"})).unwrap();
     let taken = new_work::request_from_tool(&args).unwrap();
     assert_eq!(taken.agent.as_deref(), Some("agy"));
-    assert_eq!(&new_work::AGENTS[..], ["claude", "agy"]);
+    assert_eq!(&new_work::AGENTS[..], ["claude", "agy", "codex"]);
     let mut out = Vec::new();
     let mut err = Vec::new();
     let line = words(&["rusterm", "help", "wt"]);
     rusterm::cli::run_with_io(&line, Path::new("/nonexistent"), None, &mut out, &mut err);
     let usage = String::from_utf8(out).unwrap();
-    assert!(usage.contains("[--agent claude|agy]"), "{usage}");
+    assert!(usage.contains("[--agent claude|agy|codex]"), "{usage}");
 }
 
 /// A `rusterm mcp` that runs since before #413 writes only the arguments, and
@@ -1544,4 +1650,1511 @@ fn a_tab_with_its_own_sign_in_still_starts_agy() {
     world.args();
     let program = fs::read_to_string(world.dir.join("out/program")).unwrap();
     assert!(program.ends_with("/agy"), "{program}");
+}
+
+/// A request for a `codex` (#440).
+fn codex(name: &str) -> Request {
+    Request {
+        agent: Some("codex".into()),
+        ..request(name)
+    }
+}
+
+fn codex_app(world: &World, states: Vec<&'static str>) {
+    world.app.set(|s| {
+        s.program = "codex".into();
+        s.states = states;
+    });
+}
+
+#[test]
+fn codex_gets_no_daemon_model_and_task_after_double_dash() {
+    let world = World::new();
+    let marker = world.dir.join("ran");
+    let task = format!(
+        "-p it's \"two\" $HOME `touch {m}` $(touch {m}); touch {m}\nsecond line\t\\ 漢字 ",
+        m = marker.display()
+    );
+    let mut asked = codex("fix");
+    asked.model = Some("gpt-5".into());
+    asked.prompt = Some(task.clone());
+    asked.background = true;
+    let made = world.run(&asked).expect("started");
+    assert_eq!(
+        world.args(),
+        [
+            "--no-daemon".to_owned(),
+            "--model=gpt-5".to_owned(),
+            "--".to_owned(),
+            task,
+        ]
+    );
+    assert!(!marker.exists());
+    let program = fs::read_to_string(world.dir.join("out/program")).unwrap();
+    assert!(program.ends_with("/codex"), "{program}");
+    assert_eq!(made.agent, "codex");
+    let line = world.app.opened().unwrap()["cmd"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!line.contains("second line") && line.len() < 512, "{line}");
+}
+
+#[test]
+fn codex_long_prompt_from_file_arrives_once() {
+    let world = World::new();
+    let task = "word $x 'y'\n".repeat(16_000);
+    assert!(task.len() > 180_000);
+    let file = world.dir.join("task.md");
+    fs::write(&file, &task).unwrap();
+    let mut asked = codex("fix");
+    asked.prompt_file = Some(file);
+    world.run(&asked).expect("started");
+    assert_eq!(
+        world.args(),
+        ["--no-daemon".to_owned(), "--".to_owned(), task]
+    );
+}
+
+#[test]
+fn codex_single_word_and_subcommand_prompts_stay_prompts() {
+    for prompt in ["resume", "fork", "-p"] {
+        let world = World::new();
+        let mut asked = codex("fix");
+        asked.prompt = Some(prompt.into());
+        world.run(&asked).expect("started");
+        assert_eq!(
+            world.args(),
+            ["--no-daemon".to_owned(), "--".to_owned(), prompt.to_owned()],
+            "{prompt}"
+        );
+    }
+}
+
+#[test]
+fn codex_without_task_gets_only_no_daemon_and_no_claude_or_agy_args() {
+    let world = World::new();
+    let launcher = world.dir.join("launcher");
+    script(&launcher, STAYS);
+    world.app.set(|s| {
+        s.tab_env = vec![
+            ("RUSTERM_AUTH_SOURCE".into(), "oauth".into()),
+            ("RUSTERM_CLAUDE".into(), launcher.display().to_string()),
+            ("RUSTERM_CLAUDE_SETTINGS".into(), "{}".into()),
+            ("RUSTERM_START_HOOK".into(), "7".into()),
+            (
+                "RUSTERM_AGENT_ARGS".into(),
+                r#"{"agy":{"args":["--add-dir","/a b"]}}"#.into(),
+            ),
+        ];
+    });
+    world.run(&codex("fix")).expect("started");
+    assert_eq!(world.args(), ["--no-daemon"]);
+    let program = fs::read_to_string(world.dir.join("out/program")).unwrap();
+    assert!(program.ends_with("/codex"), "{program}");
+
+    let off = World::new();
+    off.app
+        .set(|s| s.tab_env = vec![("RUSTERM_AGENT_CONTEXT".into(), "0".into())]);
+    off.run(&codex("fix")).expect("started");
+    assert_eq!(off.args(), ["--no-daemon"]);
+}
+
+#[test]
+fn codex_refuses_effort_before_making_anything() {
+    let world = World::new();
+    let mut asked = codex("fix");
+    asked.effort = Some("medium".into());
+    let error = world.run(&asked).expect_err("codex has no --effort");
+    assert!(
+        error.contains("codex") && error.contains("effort"),
+        "{error}"
+    );
+    assert!(world.app.methods().is_empty(), "{:?}", world.app.methods());
+    world.nothing_made();
+}
+
+/// (B5) `codex --effort` is refused before invoking `git` or any app RPC.
+#[test]
+fn codex_refuses_effort_before_calling_git_or_rpc() {
+    let world = World::new();
+    let fake_bin = world.dir.join("fake-git-bin");
+    let marker = world.dir.join("git-called");
+    script(
+        &fake_bin.join("git"),
+        &format!("printf called > '{}'\nexit 99", marker.display()),
+    );
+    let out = program(
+        &world,
+        &["wt", "new", "fix", "--agent", "codex", "--effort", "medium"],
+    )
+    .env("PATH", &fake_bin)
+    .output()
+    .expect("runs");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("codex") && stderr.contains("effort"),
+        "{stderr}"
+    );
+    assert!(
+        !marker.exists(),
+        "git must not be invoked before refusing --effort for codex"
+    );
+    assert!(world.app.methods().is_empty(), "{:?}", world.app.methods());
+    world.nothing_made();
+}
+
+#[test]
+fn a_codex_tab_is_named_as_a_claude_tab_is() {
+    let world = World::new();
+    let made = world.run(&codex("fix")).expect("started");
+    assert_eq!(made.session_name, "ws:fix");
+    assert_eq!(world.app.opened().unwrap()["session_name"], "ws:fix");
+    assert_eq!(made.json()["session_name"], "ws:fix");
+    assert_eq!(world.args(), ["--no-daemon"]);
+
+    let other = World::new();
+    let mut named = codex("fix");
+    named.session_name = Some("-x".into());
+    assert_eq!(other.run(&named).expect("started").session_name, "-x");
+    assert_eq!(other.app.opened().unwrap()["session_name"], "-x");
+
+    let older = World::new();
+    older.app.set(|s| s.older = true);
+    assert_eq!(older.run(&codex("fix")).expect("started").session_name, "");
+}
+
+#[test]
+fn a_codex_that_waits_at_a_trust_prompt_is_said_to_wait_without_answering() {
+    let world = World::new();
+    codex_app(&world, vec!["idle", "waiting"]);
+    let mut env = world.env();
+    env.settle = Duration::from_millis(600);
+    let made = new_work::run(&codex("fix"), &env).expect("started");
+    assert!(made.waits);
+    assert!(made.text().contains("waits for you"), "{}", made.text());
+    assert_eq!(made.json()["waits_for_user"], true);
+    let methods = world.app.methods();
+    assert!(
+        !methods.iter().any(|m| m == "tab.send" || m == "msg.send"),
+        "Rusterm never answers a trust prompt: {methods:?}"
+    );
+}
+
+#[test]
+fn a_codex_that_works_or_is_done_ends_the_wait_at_once() {
+    for end in ["running", "done"] {
+        let world = World::new();
+        codex_app(&world, vec!["waiting", end]);
+        let mut env = world.env();
+        env.settle = Duration::from_secs(60);
+        let began = Instant::now();
+        let made = new_work::run(&codex("fix"), &env).expect("started");
+        assert!(began.elapsed() < Duration::from_secs(15), "{end}");
+        assert_eq!(made.json().get("waits_for_user"), None, "{end}");
+    }
+}
+
+#[test]
+fn a_codex_that_reports_a_failure_is_said_to_have_failed() {
+    let world = World::new();
+    codex_app(&world, vec!["failed"]);
+    let mut env = world.env();
+    env.settle = Duration::from_secs(60);
+    let began = Instant::now();
+    let error = new_work::run(&codex("fix"), &env).expect_err("failed");
+    assert!(began.elapsed() < Duration::from_secs(15));
+    assert!(error.contains("codex reported a failure"), "{error}");
+    let still = "It may still run in the tab; read the tab before you start the work again.";
+    assert!(error.contains(still), "{error}");
+    assert!(
+        error.contains("#7") && error.contains("branch fix"),
+        "{error}"
+    );
+    assert!(world.dir.join("repo/main-wt/fix").is_dir());
+}
+
+#[test]
+fn a_codex_that_is_not_installed_or_exits_at_once_is_an_error() {
+    let world = World::new();
+    fs::remove_file(world.dir.join("bin/codex")).unwrap();
+    let error = new_work::run(&codex("fix"), &world.env()).unwrap_err();
+    assert!(error.contains("codex is not installed"), "{error}");
+    assert!(
+        error.contains("#7") && error.contains("branch fix"),
+        "{error}"
+    );
+
+    let exits = World::new();
+    script(&exits.dir.join("bin/codex"), "exit 2");
+    let mut env = exits.env();
+    env.settle = Duration::from_secs(3);
+    let error = new_work::run(&codex("fix"), &env).unwrap_err();
+    assert!(error.contains("codex ended"), "{error}");
+    assert!(
+        error.contains("#7") && error.contains("branch fix"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_tool_cli_help_and_skill_take_codex() {
+    let args: Map<String, Value> = serde_json::from_value(json!({
+        "name": "fix",
+        "agent": "codex",
+        "model": "gpt-5",
+        "prompt": "do it"
+    }))
+    .unwrap();
+    let taken = new_work::request_from_tool(&args).unwrap();
+    assert_eq!(taken.agent.as_deref(), Some("codex"));
+    assert_eq!(taken.model.as_deref(), Some("gpt-5"));
+    assert_eq!(taken.prompt.as_deref(), Some("do it"));
+
+    let tools = rusterm::mcp::tool_definitions();
+    let tool = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == new_work::TOOL)
+        .expect("the tool is listed");
+    assert_eq!(
+        tool["inputSchema"]["properties"]["agent"]["enum"],
+        json!(["claude", "agy", "codex"])
+    );
+    let desc = tool["description"].as_str().unwrap().to_lowercase();
+    assert!(desc.contains("codex"), "{desc}");
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let line = words(&["rusterm", "help", "agent"]);
+    rusterm::cli::run_with_io(&line, Path::new("/nonexistent"), None, &mut out, &mut err);
+    let guide = String::from_utf8(out).unwrap();
+    assert!(guide.contains("--agent claude|agy|codex"), "{guide}");
+
+    let skill = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin/skills/new-wt/SKILL.md"),
+    )
+    .expect("the skill");
+    assert!(skill.contains("codex"), "{skill}");
+}
+
+/// (#444) Codex and `agy` do not auto-discover Claude Code's plugin skills;
+/// `rusterm help wt` exposes the embedded `SKILL.md` offline (no window, no
+/// agent settings) with explicit `--agent` examples and no `--effort` on codex.
+#[test]
+fn help_wt_exposes_embedded_skill_offline_for_all_agents() {
+    let raw_skill = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin/skills/new-wt/SKILL.md"),
+    )
+    .expect("SKILL.md");
+    let body = raw_skill
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .expect("YAML frontmatter")
+        .1
+        .trim();
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let line = words(&["rusterm", "help", "wt"]);
+    let code =
+        rusterm::cli::run_with_io(&line, Path::new("/nonexistent"), None, &mut out, &mut err);
+    assert_eq!(code, Some(0));
+    let help = String::from_utf8(out).unwrap();
+    assert!(
+        help.contains(body),
+        "`rusterm help wt` must include the embedded SKILL.md body"
+    );
+
+    // Explicit `--agent` examples for all three agents, and codex omits `--effort`.
+    assert!(body.contains("--agent claude"), "{body}");
+    assert!(body.contains("--agent agy"), "{body}");
+    let codex_line = body
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("rusterm wt new ") && line.contains("--agent codex"))
+        .expect("SKILL.md must include an explicit `rusterm wt new ... --agent codex` example");
+    assert!(
+        !codex_line.contains("--effort"),
+        "codex example must omit --effort: {codex_line}"
+    );
+    let lower = body.to_lowercase();
+    assert!(
+        lower.contains("authorized") || lower.contains("requested"),
+        "SKILL.md must require authorization: {body}"
+    );
+}
+
+#[test]
+fn wt_exec_starts_codex_once_and_never_falls_back_to_claude_after_cleanup() {
+    let world = World::new();
+    let launch = world.dir.join("launch");
+    fs::create_dir_all(&launch).unwrap();
+    fs::write(launch.join("agent"), "codex").unwrap();
+    fs::write(
+        launch.join("launch.json"),
+        r#"["--no-daemon","--","resume"]"#,
+    )
+    .unwrap();
+    let bin = world.dir.join("bin");
+    let status = program(&world, &["wt", "exec", launch.to_str().unwrap()])
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("OUT", world.dir.join("out"))
+        .status()
+        .expect("runs");
+    assert!(status.success(), "{status}");
+    assert_eq!(world.args(), ["--no-daemon", "--", "resume"]);
+    let program_ran = fs::read_to_string(world.dir.join("out/program")).unwrap();
+    assert!(program_ran.ends_with("/codex"), "{program_ran}");
+
+    // Second exec after launch.json is consumed starts nothing, even if agent is gone.
+    fs::remove_file(world.dir.join("out/args")).unwrap();
+    fs::remove_file(world.dir.join("out/program")).unwrap();
+    let _ = fs::remove_file(launch.join("agent"));
+    let second = program(&world, &["wt", "exec", launch.to_str().unwrap()])
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("OUT", world.dir.join("out"))
+        .status()
+        .expect("runs");
+    assert_eq!(second.code(), Some(1));
+    assert!(!world.dir.join("out/program").exists());
+}
+
+/// (#441, #444, #422) `wt exec` deduplicates isolation flags listed in
+/// `once_flags`, injects start hooks once when integration is on, keeps
+/// isolation without hooks when integration is off, and never mistakes a task
+/// after `--` for an isolation flag.
+#[test]
+fn wt_new_agy_and_codex_deduplicate_isolation_and_inject_hook_once() {
+    let agent_args = json!({
+        "agy": {
+            "args": ["--no-server", "--add-dir", "/a b"],
+            "once_flags": ["--no-server"],
+            "flags": ["--no-server"],
+            "values": [],
+            "task": false
+        },
+        "codex": {
+            "args": ["--no-daemon"],
+            "once_flags": ["--no-daemon"],
+            "more": {
+                "args": ["-c", "hooks.SessionStart=[{hooks=[{type=\"command\",command=\"sh '/a b/start' codex\"}]}]"],
+                "unless": ["hooks"]
+            },
+            "flags": ["--no-daemon"],
+            "values": ["-c"],
+            "task": true
+        }
+    })
+    .to_string();
+
+    // agy: integration ON -> `--add-dir` once, `--no-server` once (not duplicated).
+    let agy_on = World::new();
+    agy_on.app.set(|s| {
+        s.tab_env = vec![("RUSTERM_AGENT_ARGS".into(), agent_args.clone())];
+    });
+    let mut agy_req = agy("fix");
+    agy_req.prompt = Some("--no-server".into());
+    agy_on.run(&agy_req).expect("started");
+    assert_eq!(
+        agy_on.args(),
+        [
+            "--add-dir",
+            "/a b",
+            "--no-server",
+            "--prompt-interactive=--no-server",
+        ]
+    );
+
+    // agy: integration OFF -> keeps `--no-server`, no `--add-dir`.
+    let agy_off = World::new();
+    agy_off.app.set(|s| {
+        s.tab_env = vec![
+            ("RUSTERM_AGENT_ARGS".into(), agent_args.clone()),
+            ("RUSTERM_AGENT_CONTEXT".into(), "0".into()),
+        ];
+    });
+    agy_off.run(&agy("fix")).expect("started");
+    assert_eq!(agy_off.args(), ["--no-server"]);
+
+    // codex: integration ON -> `-c hooks.SessionStart=...` once, `--no-daemon` once,
+    // task `--no-daemon` after `--` preserved intact.
+    let codex_on = World::new();
+    codex_on.app.set(|s| {
+        s.tab_env = vec![("RUSTERM_AGENT_ARGS".into(), agent_args.clone())];
+    });
+    let mut codex_req = codex("fix");
+    codex_req.model = Some("gpt-5".into());
+    codex_req.prompt = Some("--no-daemon".into());
+    codex_on.run(&codex_req).expect("started");
+    assert_eq!(
+        codex_on.args(),
+        [
+            "-c",
+            "hooks.SessionStart=[{hooks=[{type=\"command\",command=\"sh '/a b/start' codex\"}]}]",
+            "--no-daemon",
+            "--model=gpt-5",
+            "--",
+            "--no-daemon",
+        ]
+    );
+
+    // codex: integration OFF -> keeps `--no-daemon`, no `-c` hook.
+    let codex_off = World::new();
+    codex_off.app.set(|s| {
+        s.tab_env = vec![
+            ("RUSTERM_AGENT_ARGS".into(), agent_args.clone()),
+            ("RUSTERM_AGENT_CONTEXT".into(), "0".into()),
+        ];
+    });
+    codex_off.run(&codex_req).expect("started");
+    assert_eq!(
+        codex_off.args(),
+        ["--no-daemon", "--model=gpt-5", "--", "--no-daemon"]
+    );
+
+    // wt exec directly with task `--no-daemon` only after `--`: must NOT treat
+    // the task after `--` as an existing `--no-daemon` flag.
+    let world = World::new();
+    let launch = world.dir.join("launch-task");
+    fs::create_dir_all(&launch).unwrap();
+    fs::write(launch.join("agent"), "codex").unwrap();
+    fs::write(launch.join("launch.json"), r#"["--","--no-daemon"]"#).unwrap();
+    let bin = world.dir.join("bin");
+    let status = program(&world, &["wt", "exec", launch.to_str().unwrap()])
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("OUT", world.dir.join("out"))
+        .env("RUSTERM_AGENT_ARGS", &agent_args)
+        .status()
+        .expect("runs");
+    assert!(status.success(), "{status}");
+    assert_eq!(
+        world.args(),
+        [
+            "--no-daemon",
+            "-c",
+            "hooks.SessionStart=[{hooks=[{type=\"command\",command=\"sh '/a b/start' codex\"}]}]",
+            "--",
+            "--no-daemon",
+        ]
+    );
+}
+
+/// (#494) `rusterm tab open --cwd <dir> --agent claude|agy|codex` starts each
+/// agent in an existing plain folder or linked worktree without calling `git`.
+#[test]
+fn tab_open_agent_starts_all_three_in_plain_and_worktree_dirs_without_calling_git() {
+    let agent_args = json!({
+        "agy": {
+            "args": ["--no-server", "--add-dir", "/a b"],
+            "once_flags": ["--no-server"],
+            "flags": ["--no-server"],
+            "values": [],
+            "task": false
+        },
+        "codex": {
+            "args": ["--no-daemon"],
+            "once_flags": ["--no-daemon"],
+            "more": {
+                "args": ["-c", "hooks.SessionStart=[{hooks=[{type=\"command\",command=\"sh '/a b/start' codex\"}]}]"],
+                "unless": ["hooks"]
+            },
+            "flags": ["--no-daemon"],
+            "values": ["-c"],
+            "task": true
+        }
+    })
+    .to_string();
+
+    for (agent, expected_prefix) in [
+        ("claude", vec!["--name=existing-pane", "--append-system-prompt"]),
+        ("agy", vec!["--add-dir", "/a b", "--no-server"]),
+        (
+            "codex",
+            vec![
+                "-c",
+                "hooks.SessionStart=[{hooks=[{type=\"command\",command=\"sh '/a b/start' codex\"}]}]",
+                "--no-daemon",
+            ],
+        ),
+    ] {
+        let world = World::new();
+        let plain = world.dir.join("plain-folder");
+        fs::create_dir_all(&plain).unwrap();
+        let fake_git = world.dir.join("fake-git");
+        let git_marker = world.dir.join("git-called");
+        script(
+            &fake_git.join("git"),
+            &format!("printf called > '{}'\nexit 99", git_marker.display()),
+        );
+        world.app.set(|s| {
+            s.program = agent.into();
+            s.states = vec!["running"];
+            s.tab_env = vec![("RUSTERM_AGENT_ARGS".into(), agent_args.clone())];
+        });
+        let out = program(
+            &world,
+            &[
+                "tab",
+                "open",
+                "--cwd",
+                plain.to_str().unwrap(),
+                "--agent",
+                agent,
+                "--ws",
+                "ws",
+                "--auth-source",
+                "native",
+                "--session-name",
+                "existing-pane",
+                "--bg",
+                "--json",
+            ],
+        )
+        .env("PATH", &fake_git)
+        .output()
+        .unwrap();
+        assert!(out.status.success(), "{agent}: {out:?}");
+        assert!(!git_marker.exists(), "{agent} must not invoke git");
+        let made: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(made["session_id"], 7);
+        assert_eq!(made["workspace"], "ws");
+        assert_eq!(made["reused"], false);
+        assert_eq!(made["auth_source"], "native");
+        assert_eq!(made["session_name"], "existing-pane");
+        assert_eq!(made["agent"], agent);
+        assert_eq!(made["path"], json!(plain));
+
+        let opened = world.app.opened().expect("tab.open");
+        assert_eq!(opened["cwd"], json!(plain));
+        assert_eq!(opened["focus"], false);
+        assert_eq!(opened["auth_source"], "native");
+        assert_eq!(opened["session_name"], "existing-pane");
+        assert_eq!(opened.get("reuse_existing"), None);
+        assert_eq!(opened.get("worktree"), None);
+
+        let args = world.args();
+        assert_eq!(&args[..expected_prefix.len()], expected_prefix.as_slice(), "{agent}: {args:?}");
+        let cwd = fs::read_to_string(world.dir.join("out/cwd")).unwrap();
+        assert_eq!(Path::new(cwd.trim()), plain);
+        let ran = fs::read_to_string(world.dir.join("out/program")).unwrap();
+        assert!(ran.ends_with(&format!("/{agent}")), "{ran}");
+    }
+
+    // Linked Git worktree with integration OFF (`RUSTERM_AGENT_CONTEXT=0`) and
+    // no `--session-name`: `claude` omits `--name`, `codex` keeps `--no-daemon`
+    // with no hook, and branch/worktree are untouched.
+    let world = World::new();
+    let linked = world.dir.join("linked-wt");
+    git(
+        &world.main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let head_before = git(&linked, &["rev-parse", "HEAD"]);
+    world.app.set(|s| {
+        s.program = "codex".into();
+        s.states = vec!["running"];
+        s.tab_env = vec![
+            ("RUSTERM_AGENT_ARGS".into(), agent_args),
+            ("RUSTERM_AGENT_CONTEXT".into(), "0".into()),
+        ];
+    });
+    let out = program(
+        &world,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            linked.to_str().unwrap(),
+            "--agent",
+            "codex",
+            "--json",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(world.args(), ["--no-daemon"]);
+    assert_eq!(git(&linked, &["branch", "--show-current"]), "linked");
+    assert_eq!(git(&linked, &["rev-parse", "HEAD"]), head_before);
+}
+
+/// (#494) Long and special-character prompts arrive once via `wt exec`.
+#[test]
+fn tab_open_agent_delivers_long_and_special_prompt_once() {
+    let world = World::new();
+    let plain = world.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    let marker = world.dir.join("ran");
+    let task = format!(
+        "-p it's \"two\" $HOME `touch {m}`\nsecond line\t\\ 漢字\n",
+        m = marker.display()
+    ) + &"word 'x'\n".repeat(20_000);
+    assert!(task.len() > 180_000);
+    let file = world.dir.join("task.md");
+    fs::write(&file, &task).unwrap();
+    world.app.set(|s| {
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
+    let out = program(
+        &world,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            plain.to_str().unwrap(),
+            "--agent",
+            "codex",
+            "--model",
+            "gpt-5",
+            "--prompt-file",
+            file.to_str().unwrap(),
+            "--json",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!marker.exists());
+    assert_eq!(
+        world.args(),
+        [
+            "--no-daemon".to_owned(),
+            "--model=gpt-5".to_owned(),
+            "--".to_owned(),
+            task,
+        ]
+    );
+    let line = world.app.opened().unwrap()["cmd"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!line.contains("second line") && line.len() < 512, "{line}");
+    let left: Vec<_> = fs::read_dir(world.dir.join("tmp")).unwrap().collect();
+    assert!(left.is_empty(), "launch dir must be cleaned: {left:?}");
+}
+
+/// (#494) Missing/invalid cwd, conflicting flags, and bad options fail before
+/// any RPC or side effect.
+#[test]
+fn tab_open_agent_rejects_missing_or_invalid_cwd_and_conflicts_before_rpc() {
+    let world = World::new();
+    let plain = world.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    let file = world.dir.join("not-a-dir");
+    fs::write(&file, "x").unwrap();
+    let p = plain.to_str().unwrap();
+    let f = file.to_str().unwrap();
+
+    for (args, expected) in [
+        (&["tab", "open", "--agent", "codex"][..], "cwd"),
+        (&["tab", "open", "--cwd", "", "--agent", "codex"], "cwd"),
+        (&["tab", "open", "--cwd", "   ", "--agent", "codex"], "cwd"),
+        (
+            &[
+                "tab",
+                "open",
+                "--cwd",
+                "/nonexistent/rusterm-494",
+                "--agent",
+                "codex",
+            ],
+            "cwd",
+        ),
+        (
+            &["tab", "open", "--cwd", f, "--agent", "codex"],
+            "directory",
+        ),
+        (
+            &["tab", "open", "--cwd", p, "--agent", "codex", "--cmd", "ls"],
+            "--cmd",
+        ),
+        (
+            &["tab", "open", "--cwd", p, "--agent", "codex", "--reuse"],
+            "--reuse",
+        ),
+        (
+            &[
+                "tab",
+                "open",
+                "--cwd",
+                p,
+                "--agent",
+                "codex",
+                "--worktree",
+                "wt",
+            ],
+            "--worktree",
+        ),
+        (
+            &[
+                "tab", "open", "--cwd", p, "--agent", "codex", "--branch", "b",
+            ],
+            "--branch",
+        ),
+        (
+            &[
+                "tab", "open", "--cwd", p, "--agent", "codex", "--base", "main",
+            ],
+            "--base",
+        ),
+        (&["tab", "open", "--cwd", p, "--agent", "other"], "codex"),
+        (
+            &[
+                "tab", "open", "--cwd", p, "--agent", "codex", "--effort", "medium",
+            ],
+            "effort",
+        ),
+        (&["tab", "open", "--cwd", p, "--model", "gpt-5"], "--agent"),
+        (&["tab", "open", "--cwd", p, "--effort", "low"], "--agent"),
+        (&["tab", "open", "--cwd", p, "--prompt", "hi"], "--agent"),
+        (
+            &[
+                "tab",
+                "open",
+                "--cwd",
+                p,
+                "--agent",
+                "codex",
+                "--prompt",
+                "a",
+                "--prompt-file",
+                f,
+            ],
+            "--prompt-file",
+        ),
+    ] {
+        let out = program(&world, args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr).to_lowercase();
+        assert!(err.contains(expected), "{args:?}: {err}");
+    }
+    assert!(world.app.methods().is_empty(), "{:?}", world.app.methods());
+}
+
+/// (#494) Waiting, timeout, failure, missing executable, and unknown outcome reporting.
+#[test]
+fn tab_open_agent_reports_waiting_failure_missing_bin_and_unknown() {
+    // Waiting at trust prompt -> waits_for_user: true, no input sent.
+    let waiting = World::new();
+    let plain = waiting.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    codex_app(&waiting, vec!["idle", "waiting"]);
+    let mut env = waiting.env();
+    env.settle = Duration::from_millis(600);
+    let req = new_work::TabOpenRequest {
+        cwd: plain.to_str().unwrap().into(),
+        agent: "codex".into(),
+        ..new_work::TabOpenRequest::default()
+    };
+    let made = new_work::open_in_folder(&req, &env).expect("started");
+    assert!(made.waits);
+    assert_eq!(made.json()["waits_for_user"], true);
+    assert!(made.text().contains("waits for you"), "{}", made.text());
+    assert!(
+        !waiting
+            .app
+            .methods()
+            .iter()
+            .any(|m| m == "tab.send" || m == "msg.send"),
+        "{:?}",
+        waiting.app.methods()
+    );
+
+    // Timeout when tab never runs the line -> error naming tab, launch dir cleaned.
+    let timed_out = World::new();
+    let plain = timed_out.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    timed_out.app.set(|s| s.run_line = false);
+    let mut env = timed_out.env();
+    env.launch_limit = Duration::from_millis(500);
+    let req = new_work::TabOpenRequest {
+        cwd: plain.to_str().unwrap().into(),
+        agent: "codex".into(),
+        ..new_work::TabOpenRequest::default()
+    };
+    let err = new_work::open_in_folder(&req, &env).expect_err("timed out");
+    assert!(err.contains("did not start") && err.contains("#7"), "{err}");
+    let late_line = timed_out.app.opened().unwrap()["cmd"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let late = Command::new("/bin/sh")
+        .args(["-c", &late_line])
+        .alone()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", timed_out.dir.join("bin").display()),
+        )
+        .env("OUT", timed_out.dir.join("out"))
+        .env("HOME", timed_out.dir.join("home"))
+        .output()
+        .unwrap();
+    assert!(!late.status.success());
+    assert!(!timed_out.dir.join("out/args").exists());
+
+    // Reported failure -> exit 1 naming tab, folder stays intact.
+    let failed = World::new();
+    let plain = failed.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    codex_app(&failed, vec!["failed"]);
+    let out = program(
+        &failed,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            plain.to_str().unwrap(),
+            "--agent",
+            "codex",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("codex reported a failure") && err.contains("#7"),
+        "{err}"
+    );
+    assert!(plain.is_dir());
+
+    // Missing executable -> exit 1 naming missing binary and tab.
+    let missing = World::new();
+    let plain = missing.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    fs::remove_file(missing.dir.join("bin/codex")).unwrap();
+    let out = program(
+        &missing,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            plain.to_str().unwrap(),
+            "--agent",
+            "codex",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("codex is not installed") && err.contains("#7"),
+        "{err}"
+    );
+
+    // Lost tab.open -> exit 3 with outcome: unknown.
+    let lost = World::new();
+    let plain = lost.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    lost.app.set(|s| s.lost = true);
+    let out = program(
+        &lost,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            plain.to_str().unwrap(),
+            "--agent",
+            "codex",
+            "--json",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(said["outcome"], "unknown");
+}
+
+/// (#494) MCP `rusterm_open_tab` supports `agent` with CLI parity while keeping
+/// plain `rusterm_open_tab` unchanged.
+#[test]
+fn mcp_open_tab_with_agent_matches_cli_and_preserves_plain_open_tab() {
+    let tools = rusterm::mcp::tool_definitions();
+    let tool = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "rusterm_open_tab")
+        .expect("rusterm_open_tab listed");
+    let props = &tool["inputSchema"]["properties"];
+    assert_eq!(props["agent"]["enum"], json!(["claude", "agy", "codex"]));
+    assert!(props["model"].is_object());
+    assert_eq!(
+        props["effort"]["enum"],
+        json!(["low", "medium", "high", "xhigh", "max"])
+    );
+    assert!(props["prompt"].is_object());
+
+    let world = World::new();
+    let plain = world.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    world.app.set(|s| {
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
+    let mut child = program(&world, &["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (id, arguments) in [
+        // 0: valid agent launch with integer workspace selector
+        json!({
+            "workspace": 0,
+            "cwd": plain,
+            "agent": "codex",
+            "model": "gpt-5",
+            "prompt": "-p\nline2",
+            "session_name": "mcp-ex",
+            "focus": false
+        }),
+        // 1: missing cwd -> not_done
+        json!({"agent": "codex"}),
+        // 2: conflict with reuse_existing -> not_done
+        json!({"cwd": plain, "agent": "codex", "reuse_existing": true}),
+        // 3: conflict with cmd -> not_done
+        json!({"cwd": plain, "agent": "codex", "cmd": "ls"}),
+        // 4: codex + effort -> not_done
+        json!({"cwd": plain, "agent": "codex", "effort": "medium"}),
+        // 5: wrong type -> not_done
+        json!({"cwd": plain, "agent": 3}),
+        // 6: model without agent -> not_done
+        json!({"cwd": plain, "model": "gpt-5"}),
+        // 7: plain rusterm_open_tab without agent still works
+        json!({"cwd": plain, "focus": false}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": "rusterm_open_tab", "arguments": arguments}
+        });
+        writeln!(stdin, "{call}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let answers: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(answers.len(), 8, "{answers:?}");
+    assert_eq!(answers[0]["result"]["isError"], false, "{:?}", answers[0]);
+    let made: Value =
+        serde_json::from_str(answers[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(made["session_id"], 7);
+    assert_eq!(made["agent"], "codex");
+    assert_eq!(made["session_name"], "mcp-ex");
+    assert_eq!(
+        world.args(),
+        ["--no-daemon", "--model=gpt-5", "--", "-p\nline2"]
+    );
+    for (idx, answer) in answers[1..=6].iter().enumerate() {
+        let case = idx + 1;
+        assert_eq!(answer["result"]["isError"], true, "case {case}: {answer:?}");
+        assert_eq!(
+            answer["result"]["structuredContent"]["outcome"], "not_done",
+            "case {case}: {answer:?}"
+        );
+    }
+    assert_eq!(answers[7]["result"]["isError"], false, "{:?}", answers[7]);
+}
+
+/// (#494) Help, guide, brief and SKILL.md cover both `wt new` and `tab open --agent`.
+#[test]
+fn help_guide_brief_and_skill_cover_tab_open_agent_and_model_scope() {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let line = words(&["rusterm", "help", "tab"]);
+    rusterm::cli::run_with_io(&line, Path::new("/nonexistent"), None, &mut out, &mut err);
+    let tab_help = String::from_utf8(out).unwrap();
+    assert!(tab_help.contains("--agent claude|agy|codex"), "{tab_help}");
+
+    // Ordinary `tab open` without `--agent` stays a normal RPC.
+    let parsed = rusterm::cli::parse_command(
+        &words(&[
+            "rusterm", "tab", "open", "--cwd", "/tmp", "--cmd", "echo hi", "--reuse", "--bg",
+            "--json",
+        ]),
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(parsed, rusterm::cli::Command::Rpc(_)));
+
+    let skill = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin/skills/new-wt/SKILL.md"),
+    )
+    .expect("SKILL.md");
+    let lower = skill.to_lowercase();
+    assert!(
+        lower.contains("optional") || lower.contains("omit"),
+        "SKILL.md should state model/effort are optional: {skill}"
+    );
+    assert!(
+        lower.contains("pick one") || lower.contains("one of"),
+        "SKILL.md should state to run one of the three examples: {skill}"
+    );
+}
+
+/// (#494) Relative `cwd` resolves against target `workspace.folder` (matching
+/// `tab.open`), never the caller's process directory.
+#[test]
+fn tab_open_agent_resolves_relative_cwd_against_target_workspace_not_caller() {
+    let world = World::new();
+    let caller_dir = world.dir.join("caller");
+    let ws_dir = world.dir.join("target-ws");
+    fs::create_dir_all(caller_dir.join("shared")).unwrap();
+    fs::create_dir_all(ws_dir.join("shared")).unwrap();
+    let ws = workspace("ws", &ws_dir, "grouped");
+    world.app.set(|s| {
+        s.workspaces = vec![ws];
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
+
+    // CLI from `caller_dir` asking for relative `shared` in workspace `ws`.
+    let out = program(
+        &world,
+        &[
+            "tab", "open", "--ws", "ws", "--cwd", "shared", "--agent", "codex", "--prompt",
+            "check", "--json",
+        ],
+    )
+    .current_dir(&caller_dir)
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let expected = fs::canonicalize(ws_dir.join("shared")).unwrap();
+    let made: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(made["path"], json!(expected));
+    let actual_cwd = fs::read_to_string(world.dir.join("out/cwd")).unwrap();
+    assert_eq!(Path::new(actual_cwd.trim()), expected);
+    assert_eq!(world.args(), ["--no-daemon", "--", "check"]);
+
+    // MCP from `caller_dir` asking for relative `shared` in workspace `ws`.
+    let mcp_world = World::new();
+    let caller2 = mcp_world.dir.join("caller");
+    let ws2 = mcp_world.dir.join("target-ws");
+    fs::create_dir_all(caller2.join("shared")).unwrap();
+    fs::create_dir_all(ws2.join("shared")).unwrap();
+    let ws_entry = workspace("ws", &ws2, "grouped");
+    mcp_world.app.set(|s| {
+        s.workspaces = vec![ws_entry];
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
+    let mut child = program(&mcp_world, &["mcp"])
+        .current_dir(&caller2)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "rusterm_open_tab",
+            "arguments": {
+                "workspace": "ws",
+                "cwd": "shared",
+                "agent": "codex",
+                "prompt": "mcp-check"
+            }
+        }
+    });
+    writeln!(stdin, "{call}").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["result"]["isError"], false, "{answer:?}");
+    let made2: Value =
+        serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let expected2 = fs::canonicalize(ws2.join("shared")).unwrap();
+    assert_eq!(made2["path"], json!(expected2));
+    let actual_cwd2 = fs::read_to_string(mcp_world.dir.join("out/cwd")).unwrap();
+    assert_eq!(Path::new(actual_cwd2.trim()), expected2);
+    assert_eq!(mcp_world.args(), ["--no-daemon", "--", "mcp-check"]);
+}
+
+/// (#494) Raw or symlink-resolved paths with trailing whitespace are rejected
+/// before opening a tab so `tab.open` cannot trim them into a sibling folder.
+#[test]
+fn tab_open_agent_rejects_trailing_whitespace_dir_and_symlink_target() {
+    let world = World::new();
+    let plain = world.dir.join("dir");
+    let spaced = world.dir.join("dir ");
+    let link = world.dir.join("link-to-spaced");
+    fs::create_dir_all(&plain).unwrap();
+    fs::create_dir_all(&spaced).unwrap();
+    symlink(&spaced, &link).unwrap();
+
+    for path in [&spaced, &link] {
+        let out = program(
+            &world,
+            &[
+                "tab",
+                "open",
+                "--cwd",
+                path.to_str().unwrap(),
+                "--agent",
+                "codex",
+            ],
+        )
+        .output()
+        .unwrap();
+        assert!(!out.status.success(), "{path:?}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr).to_lowercase();
+        assert!(err.contains("whitespace"), "{path:?}: {err}");
+    }
+
+    // Same via MCP for both raw trailing-space path and symlink to it.
+    let mut child = program(&world, &["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (id, path) in [&spaced, &link].into_iter().enumerate() {
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "rusterm_open_tab",
+                "arguments": {"cwd": path, "agent": "codex"}
+            }
+        });
+        writeln!(stdin, "{call}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let answers: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    for answer in &answers {
+        assert_eq!(answer["result"]["isError"], true, "{answer:?}");
+        assert_eq!(
+            answer["result"]["structuredContent"]["outcome"], "not_done",
+            "{answer:?}"
+        );
+    }
+    assert_eq!(world.app.opened(), None);
+}
+
+/// (#494) `~//tmp` must stay under `HOME` (matching `expand_dir_path`), never
+/// drop `HOME` and open `/tmp`.
+#[test]
+fn tab_open_agent_tilde_double_slash_stays_under_home_never_tmp() {
+    let world = World::new();
+    let empty_home = world.dir.join("empty-home");
+    fs::create_dir_all(&empty_home).unwrap();
+
+    let out = program(
+        &world,
+        &["tab", "open", "--cwd", "~//tmp", "--agent", "codex"],
+    )
+    .env("HOME", &empty_home)
+    .output()
+    .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(world.app.opened(), None);
+
+    let mut child = program(&world, &["mcp"])
+        .env("HOME", &empty_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "rusterm_open_tab",
+            "arguments": {"cwd": "~//tmp", "agent": "codex"}
+        }
+    });
+    writeln!(stdin, "{call}").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["result"]["isError"], true, "{answer:?}");
+    assert_eq!(answer["result"]["structuredContent"]["outcome"], "not_done");
+    assert_eq!(world.app.opened(), None);
+}
+
+/// (#494) Immediate exit on CLI and unknown outcome on MCP `rusterm_open_tab`.
+#[test]
+fn tab_open_agent_reports_immediate_exit_and_mcp_unknown_outcome() {
+    // Immediate exit -> exit 1 naming agent and tab, folder untouched.
+    let exits = World::new();
+    let plain = exits.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    script(&exits.dir.join("bin/codex"), "exit 2");
+    let out = program(
+        &exits,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            plain.to_str().unwrap(),
+            "--agent",
+            "codex",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("codex ended") && err.contains("#7"), "{err}");
+    assert!(plain.is_dir());
+
+    // Lost tab.open via MCP -> isError: true with outcome: unknown.
+    let lost = World::new();
+    let plain = lost.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    lost.app.set(|s| s.lost = true);
+    let mut child = program(&lost, &["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "rusterm_open_tab",
+            "arguments": {"cwd": plain, "agent": "codex"}
+        }
+    });
+    writeln!(stdin, "{call}").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["result"]["isError"], true, "{answer:?}");
+    assert_eq!(
+        answer["result"]["structuredContent"]["outcome"], "unknown",
+        "{answer:?}"
+    );
+}
+
+/// (#494) Integer workspace `1` selects index 1, never a workspace named `"1"`.
+#[test]
+fn tab_open_agent_integer_workspace_beats_same_named_workspace() {
+    let world = World::new();
+    let named_one = world.dir.join("ws-named-1");
+    let index_one = world.dir.join("ws-index-1");
+    fs::create_dir_all(named_one.join("sub")).unwrap();
+    fs::create_dir_all(index_one.join("sub")).unwrap();
+    let ws0 = json!({"index": 0, "name": "1", "folder": named_one, "selected": true, "worktree_layout": "grouped"});
+    let ws1 = json!({"index": 1, "name": "real-one", "folder": index_one, "selected": false, "worktree_layout": "grouped"});
+    world.app.set(|s| {
+        s.workspaces = vec![ws0, ws1];
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
+
+    // CLI `--ws 1` sends integer `1` directly to `tab.open` (no workspace.list).
+    let out = program(
+        &world,
+        &[
+            "tab", "open", "--ws", "1", "--cwd", "sub", "--agent", "codex", "--json",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let expected = fs::canonicalize(index_one.join("sub")).unwrap();
+    let made: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(made["workspace"], "real-one");
+    assert_eq!(made["path"], json!(expected));
+    let actual_cwd = fs::read_to_string(world.dir.join("out/cwd")).unwrap();
+    assert_eq!(Path::new(actual_cwd.trim()), expected);
+    assert!(
+        !world.app.methods().iter().any(|m| m == "workspace.list"),
+        "must not issue extra workspace.list: {:?}",
+        world.app.methods()
+    );
+
+    // MCP `workspace: 1` selects index 1 too.
+    let mcp_world = World::new();
+    let n1 = mcp_world.dir.join("ws-named-1");
+    let i1 = mcp_world.dir.join("ws-index-1");
+    fs::create_dir_all(n1.join("sub")).unwrap();
+    fs::create_dir_all(i1.join("sub")).unwrap();
+    let ws0 = json!({"index": 0, "name": "1", "folder": n1, "selected": true, "worktree_layout": "grouped"});
+    let ws1 = json!({"index": 1, "name": "real-one", "folder": i1, "selected": false, "worktree_layout": "grouped"});
+    mcp_world.app.set(|s| {
+        s.workspaces = vec![ws0, ws1];
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
+    let mut child = program(&mcp_world, &["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "rusterm_open_tab",
+            "arguments": {"workspace": 1, "cwd": "sub", "agent": "codex"}
+        }
+    });
+    writeln!(stdin, "{call}").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["result"]["isError"], false, "{answer:?}");
+    let made: Value =
+        serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let expected2 = fs::canonicalize(i1.join("sub")).unwrap();
+    assert_eq!(made["workspace"], "real-one");
+    assert_eq!(made["path"], json!(expected2));
+    let actual_cwd = fs::read_to_string(mcp_world.dir.join("out/cwd")).unwrap();
+    assert_eq!(Path::new(actual_cwd.trim()), expected2);
+    assert!(
+        !mcp_world
+            .app
+            .methods()
+            .iter()
+            .any(|m| m == "workspace.list"),
+        "{:?}",
+        mcp_world.app.methods()
+    );
+}
+
+/// (#494) Relative `cwd` without `--ws` does not call `workspace.list` before
+/// `tab.open`, so a focus/sort change cannot race between two RPCs.
+#[test]
+fn tab_open_agent_relative_cwd_avoids_workspace_list_focus_race() {
+    let world = World::new();
+    let ws_a = world.dir.join("ws-a");
+    let ws_b = world.dir.join("ws-b");
+    fs::create_dir_all(ws_a.join("sub")).unwrap();
+    fs::create_dir_all(ws_b.join("sub")).unwrap();
+    let w0 = json!({"index": 0, "name": "ws-a", "folder": ws_a, "selected": true, "worktree_layout": "grouped"});
+    let w1 = json!({"index": 1, "name": "ws-b", "folder": ws_b, "selected": false, "worktree_layout": "grouped"});
+    world.app.set(|s| {
+        s.workspaces = vec![w0, w1];
+        s.select_after_list = Some(1);
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
+    let out = program(
+        &world,
+        &["tab", "open", "--cwd", "sub", "--agent", "codex", "--json"],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let expected = fs::canonicalize(ws_a.join("sub")).unwrap();
+    let actual_cwd = fs::read_to_string(world.dir.join("out/cwd")).unwrap();
+    assert_eq!(Path::new(actual_cwd.trim()), expected);
+    assert!(
+        !world.app.methods().iter().any(|m| m == "workspace.list"),
+        "{:?}",
+        world.app.methods()
+    );
+}
+
+/// (#494) When the target workspace has no `folder`, relative `cwd` falls back
+/// to the window's `HOME` (matching `shell_commands.rs:193`), instead of failing.
+#[test]
+fn tab_open_agent_relative_cwd_falls_back_to_home_when_workspace_has_no_folder() {
+    let world = World::new();
+    let win_home = world.dir.join("win-home");
+    fs::create_dir_all(win_home.join("sub")).unwrap();
+    let ws_no_folder = json!({"index": 0, "name": "ws", "selected": true});
+    world.app.set(|s| {
+        s.workspaces = vec![ws_no_folder];
+        s.home_override = Some(win_home.clone());
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
+    let out = program(
+        &world,
+        &["tab", "open", "--cwd", "sub", "--agent", "codex", "--json"],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let expected = fs::canonicalize(win_home.join("sub")).unwrap();
+    let made: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(made["path"], json!(expected));
+    let actual_cwd = fs::read_to_string(world.dir.join("out/cwd")).unwrap();
+    assert_eq!(Path::new(actual_cwd.trim()), expected);
+}
+
+/// (#494) Timeout path with short `Env.launch_limit`: does not retry `tab.open`
+/// and removes the launch dir so a late `wt exec` starts nothing.
+#[test]
+fn tab_open_agent_timeout_does_not_retry_and_cleans_launch_dir() {
+    let world = World::new();
+    let plain = world.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    world.app.set(|s| s.run_line = false);
+    let mut env = world.env();
+    env.launch_limit = Duration::from_millis(500);
+    let req = new_work::TabOpenRequest {
+        cwd: plain.to_str().unwrap().into(),
+        agent: "codex".into(),
+        ..new_work::TabOpenRequest::default()
+    };
+    let err = new_work::open_in_folder(&req, &env).expect_err("timed out");
+    assert!(
+        err.contains("did not start") && err.contains("#7") && err.contains("Folder untouched"),
+        "{err}"
+    );
+    let opens = world
+        .app
+        .methods()
+        .into_iter()
+        .filter(|m| m == "tab.open")
+        .count();
+    assert_eq!(opens, 1, "must not retry tab.open automatically");
+    let late_line = world.app.opened().unwrap()["cmd"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let late = Command::new("/bin/sh")
+        .args(["-c", &late_line])
+        .alone()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", world.dir.join("bin").display()),
+        )
+        .env("OUT", world.dir.join("out"))
+        .env("HOME", world.dir.join("home"))
+        .output()
+        .unwrap();
+    assert!(!late.status.success());
+    assert!(!world.dir.join("out/args").exists());
 }

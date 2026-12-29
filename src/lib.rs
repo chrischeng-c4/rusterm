@@ -7236,7 +7236,7 @@ fn required_session_id(params: &serde_json::Value) -> Result<SessionId, String> 
         .ok_or_else(|| "missing or invalid required parameter 'session_id'".to_owned())
 }
 
-fn expand_dir_path(
+pub(crate) fn expand_dir_path(
     raw: &str,
     home: Option<&Path>,
     relative_base: Option<&Path>,
