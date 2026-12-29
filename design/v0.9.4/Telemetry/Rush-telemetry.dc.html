@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Rush telemetry and concurrency gate</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Public+Sans:wght@400;500;600;700&amp;family=Roboto+Flex:opsz,wght@8..144,400;8..144,500;8..144,600&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+*,::before,::after{box-sizing:border-box;border:0 solid #e5e7eb}
+h1,h2,h3,h4,h5,h6,p,figure,blockquote,dl,dd,pre{margin:0;font-size:inherit;font-weight:inherit}
+button,input,select,textarea{font:inherit;color:inherit;margin:0;letter-spacing:inherit}
+button{background:transparent;padding:0;cursor:pointer;text-align:inherit}
+ul,ol{list-style:none;margin:0;padding:0}a{color:inherit;text-decoration:inherit}
+img,svg,video{display:block;max-width:100%}kbd,code,pre{font-family:ui-monospace,monospace;font-size:1em}
+*,::before,::after{--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000}
+:root{--md-surface-lowest:#0a1419;--md-surface-low:#111e24;--md-surface:#15242b;--md-surface-high:#1d2f38;--md-surface-highest:#253b46;--md-on-surface:#e1eef4;--md-on-surface-variant:#94adb8;--md-outline:#516873;--md-secondary-container:#1f3c4a;--md-on-secondary-container:#b8e4f7;--md-status-waiting:#FFB95F;--md-status-done:#4EE6AA;--md-status-error:#FFB4AB;--md-term-green:#7DDBA3;--md-term-yellow:#F2C36B;--md-term-magenta:#DDB8FF;--md-term-cyan:#7FD8DC}
+.focus-ring:focus-visible{outline:3px solid var(--md-on-secondary-container)!important;outline-offset:2px!important}
+.no-scrollbar::-webkit-scrollbar{display:none!important}
+.hover\:bg-primary\/10:hover{background-color:rgb(56 189 248 / 0.1)!important}
+.hover\:bg-primary\/15:hover{background-color:rgb(56 189 248 / 0.15)!important}
+.hover\:bg-primary\/20:hover{background-color:rgb(56 189 248 / 0.2)!important}
+.hover\:bg-primary\/5:hover{background-color:rgb(56 189 248 / 0.05)!important}
+.hover\:text-primary:hover{--tw-text-opacity:1!important;color:rgb(56 189 248 / var(--tw-text-opacity, 1))!important}
+.hover\:underline:hover{text-decoration-line:underline!important}
+.focus\:ring-0:focus{--tw-ring-offset-shadow:var(--tw-ring-inset) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color)!important;--tw-ring-shadow:var(--tw-ring-inset) 0 0 0 calc(0px + var(--tw-ring-offset-width)) var(--tw-ring-color)!important;box-shadow:var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow, 0 0 #0000)!important}
+</style>
+</helmet>
+<div style="line-height:1.5;display:flex;user-select:none;flex-direction:column;overflow:hidden;font-family:&quot;Roboto Flex&quot;, &quot;Public Sans&quot;, system-ui, -apple-system, sans-serif;background-color:var(--md-surface-low);color:var(--md-on-surface);-webkit-font-smoothing:antialiased;width:1280px;height:1024px;position:relative;box-sizing:border-box">
+
+
+<header style="display:flex;height:3rem;width:100%;flex-shrink:0;align-items:center;justify-content:space-between;padding-left:1rem;padding-right:1rem;background-color:var(--md-surface-low)">
+
+<div style="display:flex;align-items:center;gap:1rem">
+<div aria-label="Window controls" style="display:flex;align-items:center;gap:0.5rem">
+<span style="display:inline-block;height:0.75rem;width:0.75rem;border-radius:9999px;background-color: #FF5F57"></span>
+<span style="display:inline-block;height:0.75rem;width:0.75rem;border-radius:9999px;background-color: #FEBC2E"></span>
+<span style="display:inline-block;height:0.75rem;width:0.75rem;border-radius:9999px;background-color: #28C840"></span>
+</div>
+<div style="display:flex;align-items:center;gap:0.5rem">
+<span class="material-symbols-outlined" style="--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1));font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;font-size:20px;line-height:1;vertical-align:middle">terminal</span>
+<span style="font-size:0.875rem;line-height:1.25rem;font-weight:500;letter-spacing:-0.025em;color:var(--md-on-surface)">Rusterm</span>
+</div>
+</div>
+
+<div style="display:flex;align-items:center;gap:0.5rem;font-size:0.75rem;line-height:1rem">
+<span style="display:inline-flex;align-items:center;gap:0.375rem;border-radius:9999px;background-color:rgb(56 189 248 / 0.1);padding-left:0.625rem;padding-right:0.625rem;padding-top:0.25rem;padding-bottom:0.25rem;font-weight:500;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1))">
+<span class="material-symbols-outlined" style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">play_arrow</span>
+<span>6 running</span>
+</span>
+<span style="display:inline-flex;align-items:center;gap:0.375rem;border-radius:9999px;padding-left:0.625rem;padding-right:0.625rem;padding-top:0.25rem;padding-bottom:0.25rem;font-weight:500;color:var(--md-status-waiting);background-color:rgba(255, 185, 95, 0.14)">
+<span class="material-symbols-outlined" style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">hourglass_empty</span>
+<span>2 waiting</span>
+</span>
+<span style="display:inline-flex;align-items:center;gap:0.375rem;border-radius:9999px;padding-left:0.625rem;padding-right:0.625rem;padding-top:0.25rem;padding-bottom:0.25rem;font-weight:500;color:var(--md-status-done);background-color:rgba(78, 230, 170, 0.14)">
+<span class="material-symbols-outlined" style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">check_circle</span>
+<span>11 done</span>
+</span>
+</div>
+
+<div style="display:flex;align-items:center;gap:0.5rem">
+<button id="system-health-pill" type="button" class="focus-ring hover:bg-primary/15" style="display:inline-flex;align-items:center;gap:0.375rem;border-radius:9999px;padding-left:0.75rem;padding-right:0.75rem;padding-top:0.375rem;padding-bottom:0.375rem;font-size:0.75rem;line-height:1rem;font-weight:500;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;color:var(--md-status-waiting);background-color:rgba(255, 185, 95, 0.14)"><span class="material-symbols-outlined" style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">warning</span><span>CPU 38% · Mem 46.2G · Disk 49.6G</span></button><button aria-pressed="true" id="rush-pill-btn" type="button" class="focus-ring hover:bg-primary/20" style="display:inline-flex;align-items:center;gap:0.5rem;border-radius:9999px;padding-left:0.75rem;padding-right:0.75rem;padding-top:0.375rem;padding-bottom:0.375rem;font-size:0.75rem;line-height:1rem;font-weight:500;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;background-color:var(--md-secondary-container);color:var(--md-on-secondary-container)">
+<span class="material-symbols-outlined" style="font-size:20px;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1));font-variation-settings:'FILL' 1, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">bolt</span>
+<span id="rush-pill-text">rush 97.2% · Gate 3/6 · 1 queued</span>
+</button>
+</div>
+</header>
+
+<div style="display:flex;min-height:0px;flex:1 1 0%;overflow:hidden">
+
+<aside style="display:flex;height:100%;width:16rem;flex-shrink:0;flex-direction:column;justify-content:space-between;padding-left:0.75rem;padding-right:0.75rem;padding-top:0.75rem;padding-bottom:0.75rem;background-color:var(--md-surface-low)">
+<div style="display:flex;min-height:0px;flex-direction:column;gap:0.75rem">
+
+<div style="display:flex;align-items:center;gap:0.5rem">
+<div style="position:relative;flex:1 1 0%">
+<span class="material-symbols-outlined" style="position:absolute;left:0.625rem;top:50%;--tw-translate-y:-50%;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y));font-size:20px;color:var(--md-on-surface-variant);font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">search</span>
+<input aria-label="Filter workspaces" placeholder="Filter workspaces" type="text" class="focus-ring focus:ring-0" style="appearance:none;background-color:#fff;border-color:#6b7280;border-width:0px;border-radius:9999px;padding-top:0.5rem;padding-right:0.75rem;padding-bottom:0.5rem;padding-left:2rem;font-size:0.75rem;line-height:1rem;--tw-shadow:0 0 #0000;height:2.25rem;width:100%;color:var(--md-on-surface)">
+</div>
+<button title="New Workspace" type="button" class="focus-ring" style="display:flex;height:2.25rem;width:2.25rem;flex-shrink:0;align-items:center;justify-content:center;border-radius:9999px;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;background-color:var(--md-surface-high);color:var(--md-on-surface-variant)">
+<span class="material-symbols-outlined" style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">add</span>
+</button>
+</div>
+
+<div style="display:flex;align-items:center;justify-content:space-between;padding-left:0.5rem;padding-right:0.5rem;padding-top:0.25rem">
+<span style="font-size:11px;font-weight:500;letter-spacing:0.025em;color:var(--md-on-surface-variant)">Workspaces</span>
+<span style="font-size:11px;color:var(--md-outline)">4 active sessions</span>
+</div>
+
+<nav aria-label="Workspaces" style="display:flex;flex-direction:column;gap:0.25rem">
+<button type="button" class="focus-ring" style="display:flex;align-items:center;justify-content:space-between;border-radius:9999px;padding-left:0.875rem;padding-right:0.875rem;padding-top:0.5rem;padding-bottom:0.5rem;font-size:0.875rem;line-height:1.25rem;font-weight:500;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;background-color:var(--md-secondary-container);color:var(--md-on-secondary-container)">
+<span style="display:flex;align-items:center;gap:0.625rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+<span class="material-symbols-outlined" style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">terminal</span>
+<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">rusterm</span>
+</span>
+<span style="display:flex;align-items:center;gap:0.25rem;font-size:11px">
+<span style="border-radius:9999px;background-color:rgb(56 189 248 / 0.2);padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1))">3</span>
+<span style="border-radius:9999px;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;color:var(--md-status-waiting);background-color:rgba(255, 185, 95, 0.14)">1</span>
+<span style="border-radius:9999px;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;color:var(--md-status-done);background-color:rgba(78, 230, 170, 0.14)">5</span>
+</span>
+</button>
+<button type="button" class="focus-ring hover:bg-primary/10" style="display:flex;align-items:center;justify-content:space-between;border-radius:9999px;padding-left:0.875rem;padding-right:0.875rem;padding-top:0.5rem;padding-bottom:0.5rem;font-size:0.875rem;line-height:1.25rem;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;color:var(--md-on-surface-variant)">
+<span style="display:flex;align-items:center;gap:0.625rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+<span class="material-symbols-outlined" style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">dns</span>
+<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">rush</span>
+</span>
+<span style="display:flex;align-items:center;gap:0.25rem;font-size:11px">
+<span style="border-radius:9999px;background-color:rgb(56 189 248 / 0.15);padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1))">2</span>
+<span style="border-radius:9999px;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;color:var(--md-status-done);background-color:rgba(78, 230, 170, 0.14)">4</span>
+</span>
+</button>
+<button type="button" class="focus-ring hover:bg-primary/10" style="display:flex;align-items:center;justify-content:space-between;border-radius:9999px;padding-left:0.875rem;padding-right:0.875rem;padding-top:0.5rem;padding-bottom:0.5rem;font-size:0.875rem;line-height:1.25rem;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;color:var(--md-on-surface-variant)">
+<span style="display:flex;align-items:center;gap:0.625rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+<span class="material-symbols-outlined" style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">security</span>
+<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">weave</span>
+</span>
+<span style="display:flex;align-items:center;gap:0.25rem;font-size:11px">
+<span style="border-radius:9999px;background-color:rgb(56 189 248 / 0.15);padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1))">1</span>
+<span style="border-radius:9999px;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;color:var(--md-status-waiting);background-color:rgba(255, 185, 95, 0.14)">1</span>
+</span>
+</button>
+<button type="button" class="focus-ring hover:bg-primary/10" style="display:flex;align-items:center;justify-content:space-between;border-radius:9999px;padding-left:0.875rem;padding-right:0.875rem;padding-top:0.5rem;padding-bottom:0.5rem;font-size:0.875rem;line-height:1.25rem;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;color:var(--md-on-surface-variant)">
+<span style="display:flex;align-items:center;gap:0.625rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+<span class="material-symbols-outlined" style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">description</span>
+<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">surface</span>
+</span>
+<span style="display:flex;align-items:center;gap:0.25rem;font-size:11px">
+<span style="border-radius:9999px;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;color:var(--md-status-done);background-color:rgba(78, 230, 170, 0.14)">2</span>
+</span>
+</button>
+</nav>
+</div>
+
+<div style="padding-top:0.5rem">
+<button type="button" class="focus-ring" style="display:flex;width:100%;align-items:center;gap:0.75rem;border-radius:9999px;padding-left:0.875rem;padding-right:0.875rem;padding-top:0.5rem;padding-bottom:0.5rem;font-size:0.875rem;line-height:1.25rem;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;color:var(--md-on-surface-variant)">
+<span class="material-symbols-outlined" style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">settings</span>
+<span>Settings</span>
+</button>
+</div>
+</aside>
+
+<div style="display:flex;min-height:0px;min-width:0px;flex:1 1 0%;flex-direction:column;padding-bottom:0.5rem;padding-right:0.5rem">
+
+<div style="display:flex;flex-shrink:0;flex-direction:column;gap:0.375rem;padding-left:0.5rem;padding-right:0.5rem;padding-bottom:0.5rem">
+
+<div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem">
+<div class="no-scrollbar" style="display:flex;align-items:center;gap:0.375rem;overflow-x:auto;-ms-overflow-style:none;scrollbar-width:none">
+<button type="button" class="focus-ring" style="display:inline-flex;height:2.25rem;flex-shrink:0;align-items:center;gap:0.5rem;border-radius:9999px;padding-left:0.875rem;padding-right:0.875rem;font-size:0.75rem;line-height:1rem;font-weight:500;background-color:var(--md-secondary-container);color:var(--md-on-secondary-container)">
+<span class="material-symbols-outlined" style="font-size:20px;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1));font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">play_arrow</span>
+<span>spawn_hundreds_agents</span>
+<span class="material-symbols-outlined" style="margin-left:0.25rem;font-size:20px;color:var(--md-on-surface-variant);font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">close</span>
+</button>
+<button type="button" class="focus-ring" style="display:inline-flex;height:2.25rem;flex-shrink:0;align-items:center;gap:0.5rem;border-radius:9999px;padding-left:0.875rem;padding-right:0.875rem;font-size:0.75rem;line-height:1rem;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;background-color:var(--md-surface-high);color:var(--md-on-surface-variant)">
+<span class="material-symbols-outlined" style="font-size:20px;color:var(--md-status-waiting);font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">hourglass_empty</span>
+<span>daemon-rpc</span>
+<span class="material-symbols-outlined" style="margin-left:0.25rem;font-size:20px;color:var(--md-outline);font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">close</span>
+</button>
+<button type="button" class="focus-ring" style="display:inline-flex;height:2.25rem;flex-shrink:0;align-items:center;gap:0.5rem;border-radius:9999px;padding-left:0.875rem;padding-right:0.875rem;font-size:0.75rem;line-height:1rem;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;background-color:var(--md-surface-high);color:var(--md-on-surface-variant)">
+<span class="material-symbols-outlined" style="font-size:20px;color:var(--md-status-done);font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">check_circle</span>
+<span>gh-pool</span>
+<span class="material-symbols-outlined" style="margin-left:0.25rem;font-size:20px;color:var(--md-outline);font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">close</span>
+</button>
+<button title="New Tab" type="button" class="focus-ring" style="display:flex;height:2rem;width:2rem;flex-shrink:0;align-items:center;justify-content:center;border-radius:9999px;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;background-color:var(--md-surface-high);color:var(--md-on-surface-variant)">
+<span class="material-symbols-outlined" style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">add</span>
+</button>
+</div>
+<button type="button" class="focus-ring" style="display:flex;height:2rem;flex-shrink:0;align-items:center;gap:0.25rem;border-radius:9999px;padding-left:0.625rem;padding-right:0.625rem;font-size:0.75rem;line-height:1rem;font-weight:500;background-color:var(--md-surface-high);color:var(--md-on-surface-variant)">
+<span class="material-symbols-outlined" style="font-size:20px;font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">layers</span>
+<span>3</span>
+</button>
+</div>
+
+<div style="display:flex;height:36px;flex-shrink:0;align-items:center;overflow:hidden;padding:0 12px"><span style="white-space:nowrap;font-family:'JetBrains Mono',monospace;font-size:12px;line-height:16px;color:#8b9da7">~/worktrees/rusterm/spawn_hundreds_agents</span><span style="margin-left:4px;display:flex;height:24px;flex-shrink:0;align-items:center;border-radius:8px;padding:0 10px;background:#1a2f38;color:#e1e8ec;font-size:11px;font-weight:500">spawn_hundreds_agents</span><span style="flex:1"></span><button type="button" aria-label="Toggle Inspector" style="display:flex;width:32px;height:32px;flex-shrink:0;align-items:center;justify-content:center;border-radius:16px;background:#0f1d23;color:#8b9da7"><svg aria-hidden="true" viewBox="0 0 24 24" style="width:18px;height:18px" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h6v8H4zM4 16h6v4H4zM14 4h6v4h-6zM14 12h6v8h-6z"></path></svg></button></div>
+</div>
+
+<main style="display:flex;min-height:0px;flex:1 1 0%;flex-direction:column;gap:1rem;overflow-y:auto;border-radius:1rem;padding:1rem;background-color:var(--md-surface-lowest)">
+<div style="display:flex;flex-shrink:0;justify-content:flex-end"><button type="button" style="display:flex;height:32px;align-items:center;border-radius:16px;padding:0 14px;background:#1e3a4a;color:#cde7f5;font-size:13px;font-weight:500">Back to Terminal</button></div>
+
+<section aria-label="Host Hardware" style="display:grid;grid-template-columns:repeat(4, minmax(0, 1fr));gap:0.75rem"><div style="display:flex;flex-direction:column;justify-content:space-between;gap:0.375rem;border-radius:1rem;padding:0.875rem;background-color:var(--md-surface-low)"><div style="display:flex;align-items:center;justify-content:space-between"><span style="font-size:0.75rem;line-height:1rem;font-weight:500;color:var(--md-on-surface-variant)">Host CPU</span><span class="material-symbols-outlined" style="font-size:20px;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1));font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">developer_board</span></div><div style="font-size:1.25rem;line-height:1.75rem;font-weight:600;letter-spacing:-0.025em;color:var(--md-on-surface)">38%</div><div style="font-size:0.75rem;line-height:1rem;color:var(--md-on-surface-variant)">26% user · 12% sys</div></div><div style="display:flex;flex-direction:column;justify-content:space-between;gap:0.375rem;border-radius:1rem;padding:0.875rem;background-color:var(--md-surface-low)"><div style="display:flex;align-items:center;justify-content:space-between"><span style="font-size:0.75rem;line-height:1rem;font-weight:500;color:var(--md-on-surface-variant)">Apple GPU</span><span class="material-symbols-outlined" style="font-size:20px;color:var(--md-status-done);font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">memory</span></div><div style="font-size:1.25rem;line-height:1.75rem;font-weight:600;letter-spacing:-0.025em;color:var(--md-on-surface)">14%</div><div style="font-size:0.75rem;line-height:1rem;color:var(--md-on-surface-variant)">1.2 GB wired · Idle &lt;20%</div></div><div style="display:flex;flex-direction:column;justify-content:space-between;gap:0.375rem;border-radius:1rem;padding:0.875rem;background-color:var(--md-surface-low)"><div style="display:flex;align-items:center;justify-content:space-between"><span style="font-size:0.75rem;line-height:1rem;font-weight:500;color:var(--md-on-surface-variant)">Memory</span><span class="material-symbols-outlined" style="font-size:20px;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1));font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">sd_storage</span></div><div style="font-size:1.25rem;line-height:1.75rem;font-weight:600;letter-spacing:-0.025em;color:var(--md-on-surface)">46.2 / 64 GB</div><div style="font-size:0.75rem;line-height:1rem;color:var(--md-on-surface-variant)">Swap 0.4 GB · Pressure Normal</div></div><div style="display:flex;flex-direction:column;justify-content:space-between;gap:0.375rem;border-radius:1rem;padding:0.875rem;background-color:var(--md-surface-low)"><div style="display:flex;align-items:center;justify-content:space-between"><span style="font-size:0.75rem;line-height:1rem;font-weight:500;color:var(--md-on-surface-variant)">Disk</span><span class="material-symbols-outlined" style="font-size:20px;color:var(--md-status-waiting);font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">hard_drive</span></div><div style="font-size:1.25rem;line-height:1.75rem;font-weight:600;letter-spacing:-0.025em;color:var(--md-status-waiting)">49.6 GB free</div><div style="font-size:0.75rem;line-height:1rem;color:var(--md-on-surface-variant)">Read 184 MB/s · Write 92 MB/s</div></div></section><div style="display:flex;flex-shrink:0;flex-direction:column;gap:4px;font-size:11px;line-height:16px;color:#8b9da7"><div style="display:flex;align-items:center;gap:6px"><button type="button" style="border-radius:8px;padding:6px;font-size:11px;line-height:16px;background:#1e3a4a;color:#cde7f5">30m</button><button type="button" style="border-radius:8px;padding:6px;font-size:11px;line-height:16px;background:#1a2f38;color:#e1e8ec">1h</button><button type="button" style="border-radius:8px;padding:6px;font-size:11px;line-height:16px;background:#1a2f38;color:#e1e8ec">24h</button><button type="button" style="border-radius:8px;padding:6px;font-size:11px;line-height:16px;background:#1a2f38;color:#e1e8ec">7d</button><button type="button" style="border-radius:8px;padding:6px;font-size:11px;line-height:16px;background:#1a2f38;color:#e1e8ec">Since upgrade</button><span style="flex:1"></span><span>30 / 30 min · M1 +0.4 pp · M2 +1.1 pp</span><span style="color:#38bdf8">synced</span></div><div style="display:flex;height:26px;gap:3px"><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:18px;background:#4ee6aa"></span><span style="flex:1;height:14px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:19px;background:#4ee6aa"></span><span style="flex:1;height:19px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:20px;background:#4ee6aa"></span><span style="flex:1;height:16px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:21px;background:#4ee6aa"></span><span style="flex:1;height:21px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:22px;background:#4ee6aa"></span><span style="flex:1;height:18px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:23px;background:#4ee6aa"></span><span style="flex:1;height:15px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:18px;background:#4ee6aa"></span><span style="flex:1;height:20px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:19px;background:#4ee6aa"></span><span style="flex:1;height:17px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:20px;background:#4ee6aa"></span><span style="flex:1;height:14px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:21px;background:#4ee6aa"></span><span style="flex:1;height:19px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:22px;background:#4ee6aa"></span><span style="flex:1;height:16px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:23px;background:#4ee6aa"></span><span style="flex:1;height:21px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:18px;background:#4ee6aa"></span><span style="flex:1;height:18px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:19px;background:#4ee6aa"></span><span style="flex:1;height:15px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:20px;background:#4ee6aa"></span><span style="flex:1;height:20px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:21px;background:#4ee6aa"></span><span style="flex:1;height:17px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:22px;background:#4ee6aa"></span><span style="flex:1;height:14px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:23px;background:#4ee6aa"></span><span style="flex:1;height:19px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:18px;background:#4ee6aa"></span><span style="flex:1;height:16px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:19px;background:#4ee6aa"></span><span style="flex:1;height:21px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:20px;background:#4ee6aa"></span><span style="flex:1;height:18px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:21px;background:#4ee6aa"></span><span style="flex:1;height:15px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:22px;background:#4ee6aa"></span><span style="flex:1;height:20px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:23px;background:#4ee6aa"></span><span style="flex:1;height:17px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:18px;background:#4ee6aa"></span><span style="flex:1;height:14px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:19px;background:#4ee6aa"></span><span style="flex:1;height:19px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:20px;background:#4ee6aa"></span><span style="flex:1;height:16px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:21px;background:#4ee6aa"></span><span style="flex:1;height:21px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:22px;background:#4ee6aa"></span><span style="flex:1;height:18px;background:#38bdf8"></span></span><span style="display:flex;flex:1;height:26px;align-items:flex-end;gap:1px"><span style="flex:1;height:23px;background:#4ee6aa"></span><span style="flex:1;height:15px;background:#38bdf8"></span></span></div><div style="display:flex;gap:8px;overflow:hidden;white-space:nowrap"><span style="color:#4ee6aa">M1</span><span style="color:#38bdf8">M2</span><span style="color:#ffb95f">Upgrade</span><span>Shaded gaps</span><span>vs prior 30 min · CPU +0.12s · fallback -2</span><span style="font-family:'JetBrains Mono',monospace;color:#e1e8ec">a1b2c3d/a1b2c3d · 1420 calls · M1 97.2% · M2 89.4%</span></div></div>
+<section aria-label="Rush Telemetry Summary" style="display:grid;grid-template-columns:repeat(4, minmax(0, 1fr));gap:0.75rem">
+
+<div style="display:flex;flex-direction:column;justify-content:space-between;gap:0.5rem;border-radius:1rem;padding:1rem;background-color:var(--md-surface-low)">
+<div style="display:flex;align-items:center;justify-content:space-between">
+<span style="font-size:0.75rem;line-height:1rem;font-weight:500;color:var(--md-on-surface-variant)">Shell-Free M1 Rate</span>
+<span class="material-symbols-outlined" style="font-size:20px;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1));font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">bolt</span>
+</div>
+<div style="font-size:1.5rem;line-height:2rem;font-weight:600;letter-spacing:-0.025em;color:var(--md-on-surface)">97.2%</div>
+<div style="font-size:0.75rem;line-height:1rem;color:var(--md-on-surface-variant)">1380 / 1420 calls bypassed zsh · 0 blocked</div>
+</div>
+
+<div style="display:flex;flex-direction:column;justify-content:space-between;gap:0.5rem;border-radius:1rem;padding:1rem;background-color:var(--md-surface-low)">
+<div style="display:flex;align-items:center;justify-content:space-between">
+<span style="font-size:0.75rem;line-height:1rem;font-weight:500;color:var(--md-on-surface-variant)">In-Process M2 Rate</span>
+<span class="material-symbols-outlined" style="font-size:20px;color:var(--md-status-done);font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">memory</span>
+</div>
+<div style="font-size:1.5rem;line-height:2rem;font-weight:600;letter-spacing:-0.025em;color:var(--md-on-surface)">89.4%</div>
+<div style="font-size:0.75rem;line-height:1rem;color:var(--md-on-surface-variant)">980 builtins &amp; tools · 180 pooled gh</div>
+</div>
+
+<div style="display:flex;flex-direction:column;justify-content:space-between;gap:0.5rem;border-radius:1rem;padding:1rem;background-color:var(--md-surface-low)">
+<div style="display:flex;align-items:center;justify-content:space-between">
+<span style="font-size:0.75rem;line-height:1rem;font-weight:500;color:var(--md-on-surface-variant)">CPU time</span>
+<span class="material-symbols-outlined" style="font-size:20px;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1));font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">speed</span>
+</div>
+<div style="font-size:1.5rem;line-height:2rem;font-weight:600;letter-spacing:-0.025em;color:var(--md-on-surface)">3.40 s</div>
+<div style="font-size:0.75rem;line-height:1rem;color:var(--md-on-surface-variant)">16.8s wall · 122 ext · 40 fallback</div>
+</div>
+
+<div style="display:flex;flex-direction:column;justify-content:space-between;gap:0.5rem;border-radius:1rem;padding:1rem;background-color:var(--md-surface-low)">
+<div style="display:flex;align-items:center;justify-content:space-between">
+<span style="font-size:0.75rem;line-height:1rem;font-weight:500;color:var(--md-on-surface-variant)">Heavy Build Gate</span>
+<div style="display:flex;align-items:center;gap:0.25rem">
+<button aria-label="Decrease concurrency limit" id="gate-dec" type="button" class="focus-ring hover:text-primary" style="display:flex;height:1.5rem;width:1.5rem;align-items:center;justify-content:center;border-radius:9999px;font-size:0.75rem;line-height:1rem;font-weight:500;background-color:var(--md-surface-high);color:var(--md-on-surface)">-</button>
+<button aria-label="Increase concurrency limit" id="gate-inc" type="button" class="focus-ring hover:text-primary" style="display:flex;height:1.5rem;width:1.5rem;align-items:center;justify-content:center;border-radius:9999px;font-size:0.75rem;line-height:1rem;font-weight:500;background-color:var(--md-surface-high);color:var(--md-on-surface)">+</button>
+</div>
+</div>
+<div id="gate-metric" style="font-size:1.5rem;line-height:2rem;font-weight:600;letter-spacing:-0.025em;color:var(--md-on-surface)">3 / 6 active</div>
+<div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem">
+<span style="font-size:0.75rem;line-height:1rem;color:var(--md-status-waiting)">1 queued · 420 ms wait</span>
+<button id="reset-stats-btn" type="button" class="focus-ring hover:underline" style="font-size:0.75rem;line-height:1rem;font-weight:500;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1))">Reset Stats</button>
+</div>
+</div>
+</section>
+
+<section style="display:grid;min-height:0px;flex:1 1 0%;grid-template-columns:repeat(12, minmax(0, 1fr));gap:0.75rem">
+
+<div style="display:flex;min-height:0px;flex-direction:column;border-radius:1rem;padding:1rem;background-color:var(--md-surface-low);grid-column:span 8 / span 8">
+<div style="display:flex;align-items:center;justify-content:space-between;padding-bottom:0.75rem">
+<h2 style="font-size:0.875rem;line-height:1.25rem;font-weight:500;color:var(--md-on-surface)">Top Command Forms</h2>
+<span style="font-size:11px;color:var(--md-on-surface-variant)">9 shapes · cumulative</span>
+</div>
+<div style="flex:1 1 0%;overflow-x:auto">
+<table style="width:100%;border-collapse:collapse;text-align:left">
+<thead>
+<tr style="font-size:11px;font-weight:500;color:var(--md-on-surface-variant)">
+<th style="padding-bottom:0.5rem;padding-right:0.75rem;font-weight:500">Command Shape</th>
+<th style="padding-left:0.5rem;padding-right:0.5rem;padding-bottom:0.5rem;font-weight:500">Route</th>
+<th style="padding-left:0.5rem;padding-right:0.5rem;padding-bottom:0.5rem;text-align:right;font-weight:500">Calls</th>
+<th style="padding-left:0.5rem;padding-right:0.5rem;padding-bottom:0.5rem;text-align:right;font-weight:500">Total CPU</th>
+<th style="padding-bottom:0.5rem;padding-left:0.5rem;text-align:right;font-weight:500">Max Wall</th>
+</tr>
+</thead>
+<tbody style="font-size:0.75rem;line-height:1rem">
+<tr class="hover:bg-primary/5" style="height:2.25rem;border-radius:0.5rem">
+<td style="padding-right:0.75rem;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">grep -rn | head -n</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem"><span style="border-radius:9999px;padding-left:0.5rem;padding-right:0.5rem;padding-top:0.125rem;padding-bottom:0.125rem;font-size:11px;color:var(--md-status-done);background-color:rgba(78, 230, 170, 0.14)">in-proc</span></td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">412</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">184 ms</td>
+<td style="padding-left:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">4.2 ms</td>
+</tr>
+<tr class="hover:bg-primary/5" style="height:2.25rem;border-radius:0.5rem">
+<td style="padding-right:0.75rem;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">gh pr checks --json</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem"><span style="border-radius:9999px;background-color:rgb(56 189 248 / 0.15);padding-left:0.5rem;padding-right:0.5rem;padding-top:0.125rem;padding-bottom:0.125rem;font-size:11px;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1))">daemon</span></td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">180</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">620 ms</td>
+<td style="padding-left:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">38.0 ms</td>
+</tr>
+<tr class="hover:bg-primary/5" style="height:2.25rem;border-radius:0.5rem">
+<td style="padding-right:0.75rem;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">git status --short</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem"><span style="border-radius:9999px;padding-left:0.5rem;padding-right:0.5rem;padding-top:0.125rem;padding-bottom:0.125rem;font-size:11px;color:var(--md-status-done);background-color:rgba(78, 230, 170, 0.14)">in-proc</span></td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">164</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">92 ms</td>
+<td style="padding-left:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">3.1 ms</td>
+</tr>
+<tr class="hover:bg-primary/5" style="height:2.25rem;border-radius:0.5rem">
+<td style="padding-right:0.75rem;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">cargo test --tests</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem"><span style="border-radius:9999px;padding-left:0.5rem;padding-right:0.5rem;padding-top:0.125rem;padding-bottom:0.125rem;font-size:11px;background-color:var(--md-surface-high);color:var(--md-on-surface-variant)">ext</span></td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">94</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">1,410 ms</td>
+<td style="padding-left:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">420.0 ms</td>
+</tr>
+<tr class="hover:bg-primary/5" style="height:2.25rem;border-radius:0.5rem">
+<td style="padding-right:0.75rem;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">shasum -a 256</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem"><span style="border-radius:9999px;padding-left:0.5rem;padding-right:0.5rem;padding-top:0.125rem;padding-bottom:0.125rem;font-size:11px;color:var(--md-status-done);background-color:rgba(78, 230, 170, 0.14)">in-proc</span></td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">88</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">41 ms</td>
+<td style="padding-left:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">1.8 ms</td>
+</tr>
+<tr class="hover:bg-primary/5" style="height:2.25rem;border-radius:0.5rem">
+<td style="padding-right:0.75rem;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">rg --files-with-matches</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem"><span style="border-radius:9999px;background-color:rgb(56 189 248 / 0.15);padding-left:0.5rem;padding-right:0.5rem;padding-top:0.125rem;padding-bottom:0.125rem;font-size:11px;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1))">daemon</span></td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">76</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">118 ms</td>
+<td style="padding-left:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">6.4 ms</td>
+</tr>
+<tr class="hover:bg-primary/5" style="height:2.25rem;border-radius:0.5rem">
+<td style="padding-right:0.75rem;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">jq -r '.[] | .name'</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem"><span style="border-radius:9999px;padding-left:0.5rem;padding-right:0.5rem;padding-top:0.125rem;padding-bottom:0.125rem;font-size:11px;color:var(--md-status-done);background-color:rgba(78, 230, 170, 0.14)">in-proc</span></td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">62</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">29 ms</td>
+<td style="padding-left:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">1.4 ms</td>
+</tr>
+<tr class="hover:bg-primary/5" style="height:2.25rem;border-radius:0.5rem">
+<td style="padding-right:0.75rem;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">sed -n '1,40p'</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem"><span style="border-radius:9999px;padding-left:0.5rem;padding-right:0.5rem;padding-top:0.125rem;padding-bottom:0.125rem;font-size:11px;color:var(--md-status-done);background-color:rgba(78, 230, 170, 0.14)">in-proc</span></td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">54</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">16 ms</td>
+<td style="padding-left:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">0.9 ms</td>
+</tr>
+<tr class="hover:bg-primary/5" style="height:2.25rem;border-radius:0.5rem">
+<td style="padding-right:0.75rem;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">wc -l src/**/*.rs</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem"><span style="border-radius:9999px;padding-left:0.5rem;padding-right:0.5rem;padding-top:0.125rem;padding-bottom:0.125rem;font-size:11px;color:var(--md-status-waiting);background-color:rgba(255, 185, 95, 0.14)">zsh</span></td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">40</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">310 ms</td>
+<td style="padding-left:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">24.5 ms</td>
+</tr>
+<tr class="hover:bg-primary/5" style="height:2.25rem;border-radius:0.5rem">
+<td style="padding-right:0.75rem;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">cargo clippy --all-targets</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem"><span style="border-radius:9999px;padding-left:0.5rem;padding-right:0.5rem;padding-top:0.125rem;padding-bottom:0.125rem;font-size:11px;background-color:var(--md-surface-high);color:var(--md-on-surface-variant)">ext</span></td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface)">28</td>
+<td style="padding-left:0.5rem;padding-right:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">580 ms</td>
+<td style="padding-left:0.5rem;text-align:right;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-on-surface-variant)">310.0 ms</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+
+<div style="display:flex;min-height:0px;flex-direction:column;gap:0.75rem;grid-column:span 4 / span 4"><div style="display:flex;flex-direction:column;gap:0.625rem;border-radius:1rem;padding:1rem;background-color:var(--md-surface-low)"><div style="display:flex;align-items:center;justify-content:space-between"><h2 style="font-size:0.875rem;line-height:1.25rem;font-weight:500;color:var(--md-on-surface)">Session Swarm Resources</h2></div><div style="display:flex;flex-direction:column;gap:0.375rem;font-size:0.75rem;line-height:1rem;font-family:&quot;JetBrains Mono&quot;, monospace"><div style="display:flex;align-items:center;justify-content:space-between;border-radius:1rem;padding-left:0.75rem;padding-right:0.75rem;padding-top:0.375rem;padding-bottom:0.375rem;background-color:var(--md-surface-high);color:var(--md-on-surface)"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">spawn_hundreds_agents</span><span style="flex-shrink:0;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1))">14p · 142% · 1.8G</span></div><div style="display:flex;align-items:center;justify-content:space-between;border-radius:1rem;padding-left:0.75rem;padding-right:0.75rem;padding-top:0.375rem;padding-bottom:0.375rem;background-color:var(--md-surface-high);color:var(--md-on-surface)"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">daemon-rpc</span><span style="flex-shrink:0;color:var(--md-status-waiting)">6p · 48% · 0.7G</span></div><div style="display:flex;align-items:center;justify-content:space-between;border-radius:1rem;padding-left:0.75rem;padding-right:0.75rem;padding-top:0.375rem;padding-bottom:0.375rem;background-color:var(--md-surface-high);color:var(--md-on-surface)"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">gh-pool</span><span style="flex-shrink:0;color:var(--md-status-done)">2p · 4% · 0.2G</span></div><div style="height:22px;flex-shrink:0"></div><div style="height:22px;flex-shrink:0"></div><div style="height:22px;flex-shrink:0"></div></div></div>
+
+<div style="display:flex;flex-direction:column;gap:0.75rem;border-radius:1rem;padding:1rem;background-color:var(--md-surface-low)">
+<div style="display:flex;align-items:center;justify-content:space-between">
+<h2 style="font-size:0.875rem;line-height:1.25rem;font-weight:500;color:var(--md-on-surface)">Fallback Reasons</h2>
+
+</div>
+<div style="display:flex;flex-direction:column;gap:0.5rem;font-size:0.75rem;line-height:1rem">
+<div style="display:flex;align-items:center;justify-content:space-between;border-radius:1rem;padding-left:0.75rem;padding-right:0.75rem;padding-top:0.5rem;padding-bottom:0.5rem;background-color:var(--md-surface-high)">
+<span style="color:var(--md-on-surface)">zsh parameter expansion flags</span>
+<span style="font-weight:500;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-status-waiting)">18</span>
+</div>
+<div style="display:flex;align-items:center;justify-content:space-between;border-radius:1rem;padding-left:0.75rem;padding-right:0.75rem;padding-top:0.5rem;padding-bottom:0.5rem;background-color:var(--md-surface-high)">
+<span style="color:var(--md-on-surface)">unproven bash array</span>
+<span style="font-weight:500;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-status-waiting)">7</span>
+</div>
+<div style="display:flex;align-items:center;justify-content:space-between;border-radius:1rem;padding-left:0.75rem;padding-right:0.75rem;padding-top:0.5rem;padding-bottom:0.5rem;background-color:var(--md-surface-high)">
+<span style="color:var(--md-on-surface)">hook /bin/sh</span>
+<span style="font-weight:500;font-family:&quot;JetBrains Mono&quot;, monospace;color:var(--md-status-waiting)">5</span>
+</div>
+</div>
+</div>
+
+<div style="display:flex;flex:1 1 0%;flex-direction:column;justify-content:space-between;gap:0.75rem;border-radius:1rem;padding:1rem;background-color:var(--md-surface-low)">
+<div style="display:flex;flex-direction:column;gap:0.5rem">
+<div style="display:flex;align-items:center;justify-content:space-between">
+<div style="display:flex;align-items:center;gap:0.5rem">
+<span class="material-symbols-outlined" style="font-size:20px;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1));font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">bug_report</span>
+<h2 style="font-size:0.875rem;line-height:1.25rem;font-weight:500;color:var(--md-on-surface)">Session Debug Trace</h2>
+</div>
+<button aria-checked="false" id="debug-toggle-btn" role="switch" type="button" class="focus-ring" style="border-radius:9999px;padding-left:0.75rem;padding-right:0.75rem;padding-top:0.25rem;padding-bottom:0.25rem;font-size:0.75rem;line-height:1rem;font-weight:500;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms;background-color:var(--md-surface-high);color:var(--md-on-surface-variant)">
+                    OFF
+                  </button>
+</div>
+
+</div>
+<div style="display:flex;align-items:flex-start;gap:0.5rem;border-radius:1rem;padding-left:0.75rem;padding-right:0.75rem;padding-top:0.625rem;padding-bottom:0.625rem;font-size:11px;background-color:var(--md-surface-high);color:var(--md-on-surface-variant)">
+<span class="material-symbols-outlined" style="flex-shrink:0;font-size:20px;--tw-text-opacity:1;color:rgb(56 189 248 / var(--tw-text-opacity, 1));font-variation-settings:'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;line-height:1;vertical-align:middle">shield</span>
+<span>Anonymized shapes only by default; tokens redacted</span>
+</div>
+</div>
+</div>
+</section>
+</main>
+</div>
+</div>
+
+<footer style="display:flex;height:2rem;flex-shrink:0;align-items:center;justify-content:space-between;padding-left:1rem;padding-right:1rem;font-size:11px;background-color:var(--md-surface-low);color:var(--md-on-surface-variant)">
+<div class="no-scrollbar" style="display:flex;align-items:center;gap:1rem;overflow-x:auto;-ms-overflow-style:none;scrollbar-width:none">
+<span style="display:inline-flex;flex-shrink:0;align-items:center;gap:0.375rem"><kbd style="border-radius:0.5rem;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;font-size:10px;font-family:&quot;JetBrains Mono&quot;, monospace;background-color:var(--md-surface-high);color:var(--md-on-surface)">⌘T</kbd> New tab</span>
+<span style="display:inline-flex;flex-shrink:0;align-items:center;gap:0.375rem"><kbd style="border-radius:0.5rem;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;font-size:10px;font-family:&quot;JetBrains Mono&quot;, monospace;background-color:var(--md-surface-high);color:var(--md-on-surface)">⌘← →</kbd> Switch tab</span>
+<span style="display:inline-flex;flex-shrink:0;align-items:center;gap:0.375rem"><kbd style="border-radius:0.5rem;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;font-size:10px;font-family:&quot;JetBrains Mono&quot;, monospace;background-color:var(--md-surface-high);color:var(--md-on-surface)">⌘P</kbd> Go to tab</span>
+<span style="display:inline-flex;flex-shrink:0;align-items:center;gap:0.375rem"><kbd style="border-radius:0.5rem;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;font-size:10px;font-family:&quot;JetBrains Mono&quot;, monospace;background-color:var(--md-surface-high);color:var(--md-on-surface)">⌘1-9</kbd> Workspace</span>
+<span style="display:inline-flex;flex-shrink:0;align-items:center;gap:0.375rem"><kbd style="border-radius:0.5rem;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;font-size:10px;font-family:&quot;JetBrains Mono&quot;, monospace;background-color:var(--md-surface-high);color:var(--md-on-surface)">⌘J</kbd> Next waiting</span>
+<span style="display:inline-flex;flex-shrink:0;align-items:center;gap:0.375rem"><kbd style="border-radius:0.5rem;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;font-size:10px;font-family:&quot;JetBrains Mono&quot;, monospace;background-color:var(--md-surface-high);color:var(--md-on-surface)">⌘F</kbd> Find</span>
+<span style="display:inline-flex;flex-shrink:0;align-items:center;gap:0.375rem"><kbd style="border-radius:0.5rem;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;font-size:10px;font-family:&quot;JetBrains Mono&quot;, monospace;background-color:var(--md-surface-high);color:var(--md-on-surface)">⌘I</kbd> Inspector</span>
+<span style="display:inline-flex;flex-shrink:0;align-items:center;gap:0.375rem"><kbd style="border-radius:0.5rem;padding-left:0.375rem;padding-right:0.375rem;padding-top:0.125rem;padding-bottom:0.125rem;font-size:10px;font-family:&quot;JetBrains Mono&quot;, monospace;background-color:var(--md-surface-high);color:var(--md-on-surface)">Esc</kbd> Terminal</span>
+</div>
+<span style="display:inline;color:var(--md-outline)">132 × 38</span>
+</footer>
+
+
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":1024}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

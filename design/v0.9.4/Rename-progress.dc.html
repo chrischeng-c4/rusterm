@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Rusterm, move: progress</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Roboto+Flex:opsz,wght@8..144,400;8..144,500;8..144,600&amp;display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+*,::before,::after{box-sizing:border-box;border:0 solid #e5e7eb}
+button{font:inherit;color:inherit;background:transparent;border:0;margin:0;padding:0;cursor:pointer}
+.ms{font-family:'Material Symbols Outlined';font-variation-settings:'FILL' 0,'wght' 400,'GRAD' 0,'opsz' 20;line-height:1;user-select:none;display:inline-block}
+</style>
+</helmet>
+<div style="font-family:'Roboto Flex',sans-serif;background:#070d11;color:#e1e9ee;width:1280px;height:1024px;overflow:hidden;position:relative;display:flex;align-items:center;justify-content:center">
+<div role="application" aria-label="Rusterm window" style="position:relative;width:1280px;height:800px;border-radius:24px;overflow:hidden;background:#121d24;display:flex;align-items:center;justify-content:center">
+<div style="position:absolute;left:16px;top:18px;display:flex;gap:8px"><span style="width:12px;height:12px;border-radius:9999px;background:#ff5f57"></span><span style="width:12px;height:12px;border-radius:9999px;background:#febc2e"></span><span style="width:12px;height:12px;border-radius:9999px;background:#28c840"></span></div>
+<div style="display:flex;flex-direction:column;gap:18px;align-items:flex-start;width:600px"><div style="display:flex;align-items:center;justify-content:center;width:56px;height:56px;border-radius:20px;background:#1e3a4a"><span class="ms" aria-hidden="true" style="font-size:28px;color:#cde7f5">drive_file_move</span></div><span style="font-size:22px;line-height:31px;font-weight:500">Moving your tabs to Rusterm</span><span style="font-size:14px;line-height:20px;color:#9aaab5;max-width:560px">Keep this window open, and do not open Hangar until this is finished.</span><div style="display:flex;flex-direction:column;gap:12px;padding:16px 18px;border-radius:16px;background:#091116;width:560px"><div style="display:flex;gap:10px;align-items:center"><span class="ms" aria-hidden="true" style="font-size:18px;color:#4EE6AA">check_circle</span><span style="font-size:13px;line-height:18px;color:#e1e9ee;font-weight:400">Workspaces and settings copied</span></div><div style="display:flex;gap:10px;align-items:center"><span class="ms" aria-hidden="true" style="font-size:18px;color:#4EE6AA">check_circle</span><span style="font-size:13px;line-height:18px;color:#e1e9ee;font-weight:400">Claude conversations saved</span></div><div style="display:flex;gap:10px;align-items:center"><span class="ms" aria-hidden="true" style="font-size:18px;color:#8ed0ff">progress_activity</span><span style="font-size:13px;line-height:18px;color:#e1e9ee;font-weight:500">Stopping 9 tabs… This can take up to 30 seconds.</span></div><div style="display:flex;gap:10px;align-items:center"><span class="ms" aria-hidden="true" style="font-size:18px;color:#52646e">radio_button_unchecked</span><span style="font-size:13px;line-height:18px;color:#9aaab5;font-weight:400">Start the service that runs your tabs (rustermd)</span></div><div style="display:flex;gap:10px;align-items:center"><span class="ms" aria-hidden="true" style="font-size:18px;color:#52646e">radio_button_unchecked</span><span style="font-size:13px;line-height:18px;color:#9aaab5;font-weight:400">Open your tabs again</span></div></div><span style="font-size:12px;line-height:17px;color:#9aaab5;max-width:560px">If this window closes, open Rusterm again.</span></div>
+</div>
+<div style="position:absolute;left:0;right:0;bottom:40px;display:flex;justify-content:center"><span style="font-family:'JetBrains Mono',monospace;font-size:12px;color:#9aaab5">No buttons: the tabs are already stopping · the copy is made and checked before the first tab stops</span></div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":1024}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

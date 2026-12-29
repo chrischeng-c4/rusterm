@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Quit dialog with Restart Rusterm</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Roboto+Flex:opsz,wght@8..144,400;8..144,500;8..144,600&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+*,::before,::after{box-sizing:border-box;border:0 solid #e5e7eb}
+button{font:inherit;color:inherit;background:transparent;border:0;margin:0;padding:0;cursor:pointer}
+</style>
+</helmet>
+<div style="font-family:'Roboto Flex',sans-serif;background:#070d11;color:#e1e9ee;width:1280px;height:1024px;box-sizing:border-box;overflow:hidden;position:relative;display:flex;align-items:center;justify-content:center">
+<div style="position:relative;width:1280px;height:800px;border-radius:24px;overflow:hidden;background:#121d24">
+<div style="position:absolute;left:16px;top:18px;display:flex;gap:8px;align-items:center"><span style="width:12px;height:12px;border-radius:9999px;background:#ff5f57"></span><span style="width:12px;height:12px;border-radius:9999px;background:#febc2e"></span><span style="width:12px;height:12px;border-radius:9999px;background:#28c840"></span></div>
+<div style="position:absolute;inset:0;background:rgba(0,0,0,0.6)"></div>
+<div role="dialog" aria-label="離開 Rusterm？" style="position:absolute;left:370px;top:270px;width:540px;box-sizing:border-box;padding:24px;display:flex;flex-direction:column;gap:14px;border-radius:28px;background:#24262b;color:#e1e9ee">
+<span style="font-size:20px;line-height:28px;font-weight:500">離開 Rusterm？</span>
+<span style="font-size:13px;line-height:19px;color:#9aaab5">目前有執行中的終端機 session。選擇「僅關閉視窗」會讓 rustermd 在背景保持所有程式運作，下次啟動 Rusterm 時自動無縫接回。</span>
+<div style="display:flex;align-items:center;gap:8px;height:32px;border-radius:16px;padding:0 12px;background:#2e3238;align-self:flex-start"><span style="width:8px;height:8px;border-radius:9999px;background:#4EE6AA"></span><span style="font-family:'JetBrains Mono',monospace;font-size:12px;color:#e1e9ee">rustermd • live (PID 4120) · 9 個執行中 Sessions</span></div>
+<div style="height:4px"></div>
+<div style="display:flex;align-items:center;gap:8px">
+<button type="button" style="height:36px;border-radius:18px;padding:0 14px;color:#9aaab5;font-size:13px;font-weight:500">取消</button>
+<span style="flex:1"></span>
+<button type="button" style="height:36px;border-radius:18px;padding:0 14px;border:1px solid #FFB4AB;color:#FFB4AB;font-size:13px;font-weight:500">全部停止並離開</button>
+<button type="button" style="height:36px;border-radius:18px;padding:0 16px;background:#8ed0ff;color:#0b2538;font-size:13px;font-weight:500">僅關閉視窗（保留 Sessions）</button>
+</div>
+<div style="display:flex;flex-direction:column;gap:8px;padding-top:6px;border-top:1px solid #3a3e45">
+<span style="font-size:12px;line-height:17px;color:#9aaab5">重新啟動會關閉視窗並重新開啟 Rusterm。所有分頁留在 rustermd 中，不會停止，也不會重新啟動。</span>
+<button type="button" style="height:36px;border-radius:18px;padding:0 16px;background:#1e3a4a;color:#cde7f5;font-size:13px;font-weight:500;align-self:stretch">重新啟動 Rusterm</button>
+</div>
+</div>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":1024}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>
