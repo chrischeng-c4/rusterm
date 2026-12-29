@@ -417,7 +417,6 @@ fn go_to_console_unlocks_notice_and_arms_220ms_guard_for_both_locked_and_unlocke
     window.open_questions();
     window.shows("ask-forwarded");
     window.press("ask-go-console");
-    window.harness.settle(Duration::from_millis(50), LIMIT);
     window.harness.draw();
 
     // Must unlock into q2's option AND arm the 220ms confirmation guard so
@@ -452,7 +451,6 @@ fn go_to_console_unlocks_notice_and_arms_220ms_guard_for_both_locked_and_unlocke
     window.open_questions();
     window.shows("ask-forwarded");
     window.press("ask-go-console");
-    window.harness.settle(Duration::from_millis(50), LIMIT);
     window.harness.draw();
 
     assert_eq!(window.focused().as_deref(), Some("ask-option-0"));
