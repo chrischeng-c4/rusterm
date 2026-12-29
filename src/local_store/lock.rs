@@ -1,6 +1,6 @@
 //! Deadline-bounded, cancellable in-process and cross-process store locking.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
@@ -68,8 +68,14 @@ impl LockWait {
     }
 }
 
+struct ProcessLockState {
+    held: bool,
+    next_id: u64,
+    waiters: VecDeque<u64>,
+}
+
 struct ProcessLockEntry {
-    held: Mutex<bool>,
+    state: Mutex<ProcessLockState>,
     cv: Condvar,
 }
 
@@ -79,14 +85,14 @@ struct ProcessPermit {
 
 impl Drop for ProcessPermit {
     fn drop(&mut self) {
-        let mut held = self
+        let mut state = self
             .entry
-            .held
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *held = false;
-        self.entry.cv.notify_one();
-        drop(held);
+        state.held = false;
+        self.entry.cv.notify_all();
+        drop(state);
         #[cfg(test)]
         fire_test_hook(
             &current_test_hook(),
@@ -104,7 +110,11 @@ fn process_lock_for(path: &Path) -> Arc<ProcessLockEntry> {
         .entry(key)
         .or_insert_with(|| {
             Arc::new(ProcessLockEntry {
-                held: Mutex::new(false),
+                state: Mutex::new(ProcessLockState {
+                    held: false,
+                    next_id: 0,
+                    waiters: VecDeque::new(),
+                }),
                 cv: Condvar::new(),
             })
         })
@@ -202,6 +212,29 @@ impl Drop for TestHookGuard {
     }
 }
 
+struct QueueGuard {
+    entry: Arc<ProcessLockEntry>,
+    id: u64,
+    active: bool,
+}
+
+impl Drop for QueueGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = self
+            .entry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pos) = state.waiters.iter().position(|&w| w == self.id) {
+            state.waiters.remove(pos);
+            self.entry.cv.notify_all();
+        }
+    }
+}
+
 fn acquire_process_permit(
     path: &Path,
     deadline: Instant,
@@ -210,49 +243,93 @@ fn acquire_process_permit(
     #[cfg(test)]
     let hook = current_test_hook();
     let entry = process_lock_for(path);
-    let mut held = entry
-        .held
+    // Declared BEFORE locking `entry.state` so on panic unwind `state` drops first
+    // and `QueueGuard::drop` can safely re-lock `entry.state` without deadlocking.
+    let mut queue_guard = QueueGuard {
+        entry: entry.clone(),
+        id: 0,
+        active: false,
+    };
+    let mut state = entry
+        .state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    while *held {
+
+    // Fast path: only allowed when no one holds the permit AND no waiter is already queued.
+    if !state.held && state.waiters.is_empty() {
+        #[cfg(test)]
+        fire_test_hook(&hook, LockTestPoint::AfterPermitAcquiredBeforeCheck);
+        wait.check_cancelled()?;
+        if clock_now() >= deadline {
+            return Err(StoreError::Busy("in-process store lock busy".into()));
+        }
+        state.held = true;
+        drop(state);
+        return Ok(ProcessPermit { entry });
+    }
+
+    // Queued path: strict FIFO arrival order; `QueueGuard` removes our ticket and wakes
+    // the next waiter on cancellation, timeout, error return, or panic unwind.
+    let my_id = state.next_id;
+    state.next_id = state.next_id.wrapping_add(1);
+    state.waiters.push_back(my_id);
+    queue_guard.id = my_id;
+    queue_guard.active = true;
+
+    while state.held || state.waiters.front().copied() != Some(my_id) {
         #[cfg(test)]
         fire_test_hook(&hook, LockTestPoint::PermitWaitEntered);
-        wait.check_cancelled()?;
+        if let Err(err) = wait.check_cancelled() {
+            drop(state);
+            drop(queue_guard);
+            return Err(err);
+        }
         let now = clock_now();
         if now >= deadline {
+            drop(state);
+            drop(queue_guard);
             return Err(StoreError::Busy("in-process store lock busy".into()));
         }
         let slice = (deadline - now).min(Duration::from_millis(10));
         let (next, _) = entry
             .cv
-            .wait_timeout(held, slice)
+            .wait_timeout(state, slice)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         #[cfg(test)]
         {
             if hook.is_some() {
                 drop(next);
                 fire_test_hook(&hook, LockTestPoint::PermitAfterWakeBeforeRetry);
-                held = entry
-                    .held
+                state = entry
+                    .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             } else {
-                held = next;
+                state = next;
             }
         }
         #[cfg(not(test))]
         {
-            held = next;
+            state = next;
         }
     }
+
     #[cfg(test)]
     fire_test_hook(&hook, LockTestPoint::AfterPermitAcquiredBeforeCheck);
-    wait.check_cancelled()?;
+    if let Err(err) = wait.check_cancelled() {
+        drop(state);
+        drop(queue_guard);
+        return Err(err);
+    }
     if clock_now() >= deadline {
+        drop(state);
+        drop(queue_guard);
         return Err(StoreError::Busy("in-process store lock busy".into()));
     }
-    *held = true;
-    drop(held);
+    state.waiters.pop_front();
+    state.held = true;
+    queue_guard.active = false;
+    drop(state);
     Ok(ProcessPermit { entry })
 }
 
