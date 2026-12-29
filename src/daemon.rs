@@ -628,6 +628,26 @@ pub(crate) struct ManagedLoopTabPort {
 }
 
 impl ManagedLoopTabPort {
+    fn live_conversation_id(&self, live_job: Option<crate::loops::JobIdentity>) -> Option<String> {
+        let producer = self
+            .session
+            .conversation_producer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        match producer {
+            // Live producer is authoritative: if it returns None, NEVER fall back
+            // to any previously stored conversation_id.
+            Some(f) => f(live_job),
+            None => self
+                .session
+                .conversation_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        }
+    }
+
     fn release_owned_lock(&self) {
         *self
             .session
@@ -691,12 +711,7 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
             BoxState::Empty
         };
 
-        let conversation_id = self
-            .session
-            .conversation_id
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let conversation_id = self.live_conversation_id(live_job);
 
         TabObservation {
             channel: crate::instance_name().to_owned(),
@@ -733,12 +748,7 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let half_written = self.session.transport.user_half_written();
-        let conversation_id = self
-            .session
-            .conversation_id
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let conversation_id = self.live_conversation_id(live_job);
         crate::loops::PreEnterObservation {
             channel: crate::instance_name().to_owned(),
             profile: self.session.binding.profile_id.clone(),
@@ -825,7 +835,6 @@ struct ManagedSession {
     /// Trusted active conversation ID for this session (`None` fails closed).
     conversation_id: Mutex<Option<String>>,
     /// Private producer hook for live conversation resolution (never exposed over RPC).
-    #[allow(dead_code)]
     conversation_producer: Mutex<Option<LoopConversationProducer>>,
     /// True while this session holds an active loop paste awaiting single-use Enter.
     loop_delivery_active: Mutex<bool>,
@@ -1146,14 +1155,19 @@ impl DaemonState {
         self.bump_status_notifier();
     }
 
-    /// Installs a private live conversation producer hook (stub no-op during RED;
-    /// never exposed over RPC).
+    /// Installs a private live conversation producer hook (never exposed over RPC).
     #[cfg(test)]
     pub(crate) fn set_loop_conversation_producer(
         &self,
-        _id: SessionId,
-        _producer: Option<LoopConversationProducer>,
+        id: SessionId,
+        producer: Option<LoopConversationProducer>,
     ) {
+        if let Some(session) = self.get_managed(id) {
+            *session
+                .conversation_producer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = producer;
+        }
     }
 
     /// Records the trusted active conversation ID for a session (`None` fails closed).
@@ -3371,7 +3385,9 @@ mod tests {
         let active_cb = Arc::clone(&active);
         state.set_loop_conversation_producer(
             info.id,
-            Some(Arc::new(move |_job| active_cb.lock().expect("lock").clone())),
+            Some(Arc::new(move |_job| {
+                active_cb.lock().expect("lock").clone()
+            })),
         );
 
         // Initial trusted conversation ID must come from the live producer.

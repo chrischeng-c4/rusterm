@@ -54,7 +54,8 @@ fn job(job_id: u32, generation: u64) -> JobIdentity {
 #[test]
 fn agy_requires_single_foreground_presence_lock() {
     let source = Arc::new(FakeSource::default());
-    let resolver = ConversationResolver::new(Arc::clone(&source) as Arc<dyn LiveConversationSource>);
+    let resolver =
+        ConversationResolver::new(Arc::clone(&source) as Arc<dyn LiveConversationSource>);
 
     // Valid: single foreground agy holding exactly one presence lock.
     let mut ok = base_record(AgentKind::Agy, 7, 7, 1_000);
@@ -92,7 +93,8 @@ fn agy_requires_single_foreground_presence_lock() {
 #[test]
 fn claude_requires_matching_interactive_pid_metadata() {
     let source = Arc::new(FakeSource::default());
-    let resolver = ConversationResolver::new(Arc::clone(&source) as Arc<dyn LiveConversationSource>);
+    let resolver =
+        ConversationResolver::new(Arc::clone(&source) as Arc<dyn LiveConversationSource>);
 
     let mut ok = base_record(AgentKind::Claude, 9, 9, 2_000);
     ok.claude_session_id = Some("claude-sess-1".into());
@@ -125,7 +127,8 @@ fn claude_requires_matching_interactive_pid_metadata() {
 #[test]
 fn codex_requires_no_daemon_and_single_writer_lock() {
     let source = Arc::new(FakeSource::default());
-    let resolver = ConversationResolver::new(Arc::clone(&source) as Arc<dyn LiveConversationSource>);
+    let resolver =
+        ConversationResolver::new(Arc::clone(&source) as Arc<dyn LiveConversationSource>);
 
     let mut ok = base_record(AgentKind::Codex, 11, 11, 3_000);
     ok.no_daemon = true;
@@ -163,7 +166,8 @@ fn codex_requires_no_daemon_and_single_writer_lock() {
 #[test]
 fn conversation_switch_same_pgid_same_gen_and_new_gen_reverify() {
     let source = Arc::new(FakeSource::default());
-    let resolver = ConversationResolver::new(Arc::clone(&source) as Arc<dyn LiveConversationSource>);
+    let resolver =
+        ConversationResolver::new(Arc::clone(&source) as Arc<dyn LiveConversationSource>);
 
     let mut first = base_record(AgentKind::Agy, 42, 42, 5_000);
     first.presence_locks = vec!["conv-a".into()];
