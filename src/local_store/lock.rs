@@ -105,11 +105,100 @@ fn process_lock_for(path: &Path) -> Arc<ProcessLockEntry> {
         .clone()
 }
 
+#[cfg(test)]
+#[path = "lock_tests.rs"]
+mod lock_tests;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LockTestPoint {
+    AfterPermitAcquiredBeforeCheck,
+    AfterFastFlockAcquired,
+    AfterContendedFlockAcquired,
+    HelperSpawned,
+    HelperExited,
+}
+
+#[cfg(test)]
+pub(super) type LockTestHook = dyn Fn(LockTestPoint) + Send + Sync;
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_HOOK: std::cell::RefCell<Option<Arc<LockTestHook>>> = const { std::cell::RefCell::new(None) };
+    static TEST_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_test_now(now: Option<Instant>) {
+    TEST_NOW.with(|slot| slot.set(now));
+}
+
+#[cfg(test)]
+pub(super) struct TestNowGuard(Option<Instant>);
+
+#[cfg(test)]
+impl TestNowGuard {
+    pub(super) fn capture() -> Self {
+        Self(TEST_NOW.with(|slot| slot.get()))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestNowGuard {
+    fn drop(&mut self) {
+        TEST_NOW.with(|slot| slot.set(self.0));
+    }
+}
+
+pub(super) fn clock_now() -> Instant {
+    #[cfg(test)]
+    {
+        if let Some(t) = TEST_NOW.with(|slot| slot.get()) {
+            return t;
+        }
+    }
+    Instant::now()
+}
+
+#[cfg(test)]
+pub(super) fn current_test_hook() -> Option<Arc<LockTestHook>> {
+    TEST_HOOK.with(|slot| slot.borrow().clone())
+}
+
+#[cfg(test)]
+pub(super) fn fire_test_hook(hook: &Option<Arc<LockTestHook>>, point: LockTestPoint) {
+    if let Some(ref f) = hook {
+        f(point);
+    }
+}
+
+#[cfg(test)]
+pub(super) struct TestHookGuard(Option<Arc<LockTestHook>>);
+
+#[cfg(test)]
+impl TestHookGuard {
+    pub(super) fn install(hook: Arc<LockTestHook>) -> Self {
+        let prev = TEST_HOOK.with(|slot| slot.borrow_mut().replace(hook));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestHookGuard {
+    fn drop(&mut self) {
+        TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = self.0.take();
+        });
+    }
+}
+
 fn acquire_process_permit(
     path: &Path,
     deadline: Instant,
     wait: &LockWait,
 ) -> Result<ProcessPermit, StoreError> {
+    #[cfg(test)]
+    let hook = current_test_hook();
     let entry = process_lock_for(path);
     let mut held = entry
         .held
@@ -117,7 +206,7 @@ fn acquire_process_permit(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     while *held {
         wait.check_cancelled()?;
-        let now = Instant::now();
+        let now = clock_now();
         if now >= deadline {
             return Err(StoreError::Busy("in-process store lock busy".into()));
         }
@@ -128,6 +217,8 @@ fn acquire_process_permit(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         held = next;
     }
+    #[cfg(test)]
+    fire_test_hook(&hook, LockTestPoint::AfterPermitAcquiredBeforeCheck);
     wait.check_cancelled()?;
     *held = true;
     drop(held);
@@ -176,7 +267,7 @@ pub struct StoreLock {
 
 impl StoreLock {
     pub fn acquire(dir: &Path, lock_file: &str, wait: &LockWait) -> Result<Self, StoreError> {
-        Self::acquire_until(dir, lock_file, wait, Instant::now() + wait.timeout)
+        Self::acquire_until(dir, lock_file, wait, clock_now() + wait.timeout)
     }
 
     pub fn acquire_until(
@@ -186,6 +277,8 @@ impl StoreLock {
         deadline: Instant,
     ) -> Result<Self, StoreError> {
         wait.check_cancelled()?;
+        #[cfg(test)]
+        let hook = current_test_hook();
         ensure_private_dir(dir)?;
         let lock_path = dir.join(lock_file);
         let permit = acquire_process_permit(&lock_path, deadline, wait)?;
@@ -195,6 +288,8 @@ impl StoreLock {
         // SAFETY: `file.as_raw_fd()` is a valid open descriptor owned by `file`.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc == 0 {
+            #[cfg(test)]
+            fire_test_hook(&hook, LockTestPoint::AfterFastFlockAcquired);
             return Ok(Self {
                 file,
                 _permit: permit,
@@ -219,9 +314,23 @@ impl StoreLock {
         ));
         let state_bg = state.clone();
         let path_bg = lock_path;
+        #[cfg(test)]
+        let hook_bg = hook.clone();
         std::thread::Builder::new()
             .name("local-store-flock".into())
             .spawn(move || {
+                #[cfg(test)]
+                struct ExitNotifier(Option<Arc<LockTestHook>>);
+                #[cfg(test)]
+                impl Drop for ExitNotifier {
+                    fn drop(&mut self) {
+                        fire_test_hook(&self.0, LockTestPoint::HelperExited);
+                    }
+                }
+                #[cfg(test)]
+                fire_test_hook(&hook_bg, LockTestPoint::HelperSpawned);
+                #[cfg(test)]
+                let _exit = ExitNotifier(hook_bg);
                 let res = (|| -> Result<File, StoreError> {
                     let f = open_lock_file(&path_bg)?;
                     loop {
@@ -257,6 +366,8 @@ impl StoreLock {
             if let Some(res) = guard.result.take() {
                 drop(guard);
                 let file = res?;
+                #[cfg(test)]
+                fire_test_hook(&hook, LockTestPoint::AfterContendedFlockAcquired);
                 return Ok(Self {
                     file,
                     _permit: permit,
@@ -266,7 +377,7 @@ impl StoreLock {
                 guard.abandoned = true;
                 return Err(cancel_err);
             }
-            let now = Instant::now();
+            let now = clock_now();
             if now >= deadline {
                 guard.abandoned = true;
                 return Err(StoreError::Busy(
