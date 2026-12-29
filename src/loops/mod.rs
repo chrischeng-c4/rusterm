@@ -7,6 +7,7 @@ pub use store::FileLoopStore;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Minimum allowed loop interval (1 minute).
 pub const MIN_INTERVAL_MS: u64 = 60_000;
@@ -332,10 +333,42 @@ struct ActiveTicket {
     invalidated_reason: Option<&'static str>,
 }
 
+#[derive(Debug, Default)]
+struct BarrierSeq(AtomicU64);
+
+impl BarrierSeq {
+    fn new(val: u64) -> Self {
+        Self(AtomicU64::new(val))
+    }
+
+    fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn raise(&self, val: u64) {
+        self.0.fetch_max(val, Ordering::Relaxed);
+    }
+}
+
+impl Clone for BarrierSeq {
+    fn clone(&self) -> Self {
+        Self::new(self.get())
+    }
+}
+
+impl PartialEq for BarrierSeq {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Eq for BarrierSeq {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TabTurnBarrier {
     delivered_job: Option<JobIdentity>,
     delivered_report_seq: u64,
+    new_working_seq: BarrierSeq,
 }
 
 /// Pure in-memory scheduler & state machine driven by an injected fake clock.
@@ -346,6 +379,7 @@ pub struct LoopEngine {
     next_attempt_id: u64,
     active_tickets: BTreeMap<u64, ActiveTicket>,
     tab_barriers: BTreeMap<String, TabTurnBarrier>,
+    held_tabs: BTreeSet<String>,
 }
 
 impl Default for LoopEngine {
@@ -356,6 +390,7 @@ impl Default for LoopEngine {
             next_attempt_id: 1,
             active_tickets: BTreeMap::new(),
             tab_barriers: BTreeMap::new(),
+            held_tabs: BTreeSet::new(),
         }
     }
 }
@@ -626,6 +661,9 @@ impl LoopEngine {
         record.paused_individual = true;
         clear_pending(&mut record);
         record.waiting_reason = None;
+        if record.pending_review {
+            self.held_tabs.insert(record.binding.tab_id.clone());
+        }
         self.bump_counters_for(&record);
         self.records.push(record);
         Ok(())
@@ -648,7 +686,9 @@ impl LoopEngine {
         if is_paused(&self.records[idx]) {
             return Err(LoopError::Paused);
         }
-        if self.records[idx].pending_review {
+        if self.records[idx].pending_review
+            || self.held_tabs.contains(&self.records[idx].binding.tab_id)
+        {
             return Err(LoopError::PendingReview);
         }
 
@@ -678,7 +718,9 @@ impl LoopEngine {
         if is_paused(&self.records[idx]) {
             return Err(LoopError::Paused);
         }
-        if self.records[idx].pending_review {
+        if self.records[idx].pending_review
+            || self.held_tabs.contains(&self.records[idx].binding.tab_id)
+        {
             return Err(LoopError::PendingReview);
         }
         if matches!(
@@ -748,30 +790,6 @@ impl LoopEngine {
             },
         );
         Ok(ticket)
-    }
-
-    /// Complete a delivery using the exact single-use [`DeliveryTicket`] minted
-    /// by [`Self::begin_delivery`]. Callers cannot supply target or expected
-    /// job fields. Thin wrapper for synthetic tests; production daemon code
-    /// must call [`Self::finish_delivery_with_confirm`].
-    pub fn finish_delivery(
-        &mut self,
-        ticket: DeliveryTicket,
-        pre_enter: &PreEnterObservation,
-        paste_ok: bool,
-        buffered_human_keys: Vec<u8>,
-        now_ms: u64,
-        store: &dyn LoopStore,
-    ) -> Result<DeliveryOutcome, LoopError> {
-        self.finish_delivery_with_confirm(
-            ticket,
-            pre_enter,
-            paste_ok,
-            buffered_human_keys,
-            now_ms,
-            store,
-            || EnterConfirm::Confirmed,
-        )
     }
 
     /// Two-phase delivery completion with an injected Enter-confirmation
@@ -909,6 +927,7 @@ impl LoopEngine {
             TabTurnBarrier {
                 delivered_job: Some(active.expected_job),
                 delivered_report_seq: active.begin_report_seq,
+                new_working_seq: BarrierSeq::new(0),
             },
         );
         Ok(DeliveryOutcome {
@@ -941,18 +960,28 @@ impl LoopEngine {
             UnknownResolution::MarkNotSent => (AttemptOutcome::Blocked, "人工確認未送出，恢復排程"),
         };
 
-        let rec = &mut self.records[idx];
-        rec.pending_review = false;
-        clear_pending(rec);
-        rec.waiting_reason = None;
-        rec.next_due_ms = now_ms.saturating_add(rec.interval_ms);
-        rec.attempts.push(DeliveryAttempt {
-            attempt_id,
-            at_ms: now_ms,
-            source: AttemptSource::Manual,
-            outcome,
-            reason: reason.into(),
-        });
+        let tab_id = {
+            let rec = &mut self.records[idx];
+            rec.pending_review = false;
+            clear_pending(rec);
+            rec.waiting_reason = None;
+            rec.next_due_ms = now_ms.saturating_add(rec.interval_ms);
+            rec.attempts.push(DeliveryAttempt {
+                attempt_id,
+                at_ms: now_ms,
+                source: AttemptSource::Manual,
+                outcome,
+                reason: reason.into(),
+            });
+            rec.binding.tab_id.clone()
+        };
+        let still_held = self
+            .records
+            .iter()
+            .any(|r| r.binding.tab_id == tab_id && r.pending_review);
+        if !still_held {
+            self.held_tabs.remove(&tab_id);
+        }
         Ok(())
     }
 
@@ -990,6 +1019,7 @@ impl LoopEngine {
         validate_loaded_records(&records).map_err(LoopError::StoreFailed)?;
         self.active_tickets.clear();
         self.tab_barriers.clear();
+        self.held_tabs.clear();
         for rec in &mut records {
             let mut had_in_flight = false;
             for att in &mut rec.attempts {
@@ -1007,6 +1037,9 @@ impl LoopEngine {
                 // previous process cannot permanently suppress wake-ups.
                 rec.waiting_reason = None;
             }
+            if rec.pending_review {
+                self.held_tabs.insert(rec.binding.tab_id.clone());
+            }
             if let Some(seq) = rec.last_delivered_report_seq {
                 let entry = self
                     .tab_barriers
@@ -1014,6 +1047,7 @@ impl LoopEngine {
                     .or_insert(TabTurnBarrier {
                         delivered_job: None,
                         delivered_report_seq: seq,
+                        new_working_seq: BarrierSeq::new(0),
                     });
                 entry.delivered_report_seq = entry.delivered_report_seq.max(seq);
             }
@@ -1041,7 +1075,12 @@ impl LoopEngine {
             }
         }
 
-        // 2. Active delivery already in flight on this tab -> WAIT.
+        // 2. Whole-tab unknown hold or active delivery already in flight -> WAIT.
+        if self.held_tabs.contains(&rec.binding.tab_id) {
+            return GateDecision::Wait {
+                reason: "此分頁有待查投遞（不重送）".into(),
+            };
+        }
         if self
             .active_tickets
             .values()
@@ -1079,7 +1118,8 @@ impl LoopEngine {
             };
         }
 
-        // 4. Post-send completion barrier (must see a newer report_seq after last delivery).
+        // 4. Post-send completion barrier: require a newer Working -> Done
+        // transition (or a provably new foreground job generation).
         if !obs.previous_turn_completed {
             return GateDecision::Wait {
                 reason: "等待前一輪完成".into(),
@@ -1088,10 +1128,18 @@ impl LoopEngine {
         if let Some(barrier) = self.tab_barriers.get(&rec.binding.tab_id) {
             let same_or_unknown_job =
                 barrier.delivered_job.is_none() || obs.live_job == barrier.delivered_job;
-            if same_or_unknown_job && obs.report_seq <= barrier.delivered_report_seq {
-                return GateDecision::Wait {
-                    reason: "等待前一輪完成".into(),
-                };
+            if same_or_unknown_job {
+                if obs.status == Some(AgentStatus::Working)
+                    && obs.report_seq > barrier.delivered_report_seq
+                {
+                    barrier.new_working_seq.raise(obs.report_seq);
+                }
+                let working_seq = barrier.new_working_seq.get();
+                if working_seq <= barrier.delivered_report_seq || obs.report_seq <= working_seq {
+                    return GateDecision::Wait {
+                        reason: "等待前一輪完成".into(),
+                    };
+                }
             }
         }
 
@@ -1221,6 +1269,7 @@ impl LoopEngine {
         let rec = &mut self.records[idx];
         rec.pending_review = true;
         rec.waiting_reason = Some("待查（不重送）".into());
+        self.held_tabs.insert(rec.binding.tab_id.clone());
         if let Some(att) = rec.attempts.iter_mut().find(|a| a.attempt_id == attempt_id) {
             att.at_ms = now_ms;
             att.outcome = AttemptOutcome::UnknownAfterCrash;

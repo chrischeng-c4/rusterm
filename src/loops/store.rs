@@ -57,6 +57,7 @@ impl FileLoopStore {
             drop(file);
             fs::rename(&temp_path, &self.path)
                 .map_err(|e| LoopError::StoreFailed(format!("atomic rename failed: {e}")))?;
+            sync_parent_dir(parent)?;
             Ok(())
         })();
 
@@ -117,6 +118,24 @@ fn set_mode_0600(file: &File, _path: &Path) -> Result<(), LoopError> {
 
 #[cfg(not(unix))]
 fn set_mode_0600(_file: &File, _path: &Path) -> Result<(), LoopError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(parent: &Path) -> Result<(), LoopError> {
+    let dir_path = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let dir = File::open(dir_path)
+        .map_err(|e| LoopError::StoreFailed(format!("open store dir failed: {e}")))?;
+    dir.sync_all()
+        .map_err(|e| LoopError::StoreFailed(format!("sync store dir failed: {e}")))
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_parent: &Path) -> Result<(), LoopError> {
     Ok(())
 }
 
