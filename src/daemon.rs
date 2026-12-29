@@ -606,8 +606,6 @@ pub(crate) type LoopConversationProducer =
 
 /// Safety bound for human keystrokes buffered while a per-tab delivery lock is held.
 const MAX_BUFFERED_HUMAN_KEYS: usize = 64 * 1024;
-/// Bounded retry window when replaying buffered human keys hits `WouldBlock`.
-const HUMAN_KEY_REPLAY_BUDGET: Duration = Duration::from_millis(50);
 
 /// Exclusive per-tab RAII delivery lock shared across loops and daemon deliveries.
 /// Automatically replays buffered human keys before releasing the lock on drop.
@@ -1199,7 +1197,6 @@ impl ManagedSession {
 
     fn replay_and_unlock_held(&self, mut held: MutexGuard<'_, bool>) -> Vec<u8> {
         let mut replayed = Vec::new();
-        let deadline = Instant::now() + HUMAN_KEY_REPLAY_BUDGET;
         loop {
             let next_batch = self
                 .buffered_human_keys
@@ -1214,15 +1211,14 @@ impl ManagedSession {
                     replayed.extend_from_slice(&batch);
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    // Only reachable when the bounded 64 KiB replay reserve is
+                    // also full: retain the batch in order without sleeping or
+                    // spinning on UI/daemon paths.
                     self.buffered_human_keys
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .push_front(batch);
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    thread::sleep((deadline - now).min(Duration::from_millis(5)));
+                    break;
                 }
                 Err(err) => {
                     // Permanent write failure (e.g. BrokenPipe): never spin or log
@@ -2576,74 +2572,65 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
                     };
                 }
             };
-            {
-                let held = session
-                    .loop_delivery_held
+            // Hold `loop_delivery_held` across lock check, leftover flush, and
+            // `write_user` so no loop delivery can ever interleave between
+            // checking `*held == false` and placing the key into the PTY FIFO.
+            let _held = session
+                .loop_delivery_held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if *_held {
+                let mut q = session
+                    .buffered_human_keys
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                if *held {
-                    let mut q = session
-                        .buffered_human_keys
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    let used: usize = q.iter().map(Vec::len).sum();
-                    if used.saturating_add(bytes.len()) > MAX_BUFFERED_HUMAN_KEYS {
+                let used: usize = q.iter().map(Vec::len).sum();
+                if used.saturating_add(bytes.len()) > MAX_BUFFERED_HUMAN_KEYS {
+                    return DaemonResponse::Error {
+                        message: "buffered human key queue is full".into(),
+                    };
+                }
+                let non_empty = !bytes.is_empty();
+                q.push_back(bytes);
+                drop(q);
+                if non_empty {
+                    session.transport.record_buffered_user_input_seq();
+                }
+                return DaemonResponse::Ok;
+            }
+            // If an extreme full-reserve WouldBlock left un-replayed batches,
+            // flush them in exact order first. On error, NEVER retain or count
+            // the new `bytes` while returning `DaemonResponse::Error`.
+            loop {
+                let next_batch = session
+                    .buffered_human_keys
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_front();
+                let Some(batch) = next_batch else {
+                    break;
+                };
+                match session.transport.write_buffered_user_replay(&batch) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        session
+                            .buffered_human_keys
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push_front(batch);
                         return DaemonResponse::Error {
-                            message: "buffered human key queue is full".into(),
+                            message: "terminal input queue temporarily full; retry later".into(),
                         };
                     }
-                    let non_empty = !bytes.is_empty();
-                    q.push_back(bytes);
-                    drop(q);
-                    if non_empty {
-                        session.transport.record_buffered_user_input_seq();
-                    }
-                    return DaemonResponse::Ok;
-                }
-                // If an earlier WouldBlock left un-replayed batches, flush them
-                // in exact order while holding `held` so new keys never overtake.
-                loop {
-                    let next_batch = session
-                        .buffered_human_keys
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .pop_front();
-                    let Some(batch) = next_batch else {
-                        break;
-                    };
-                    match session.transport.write_buffered_user_replay(&batch) {
-                        Ok(()) => {}
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                            let mut q = session
-                                .buffered_human_keys
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner);
-                            q.push_front(batch);
-                            let used: usize = q.iter().map(Vec::len).sum();
-                            if used.saturating_add(bytes.len()) <= MAX_BUFFERED_HUMAN_KEYS {
-                                let non_empty = !bytes.is_empty();
-                                q.push_back(bytes);
-                                drop(q);
-                                if non_empty {
-                                    session.transport.record_buffered_user_input_seq();
-                                }
-                            }
-                            return DaemonResponse::Error {
-                                message:
-                                    "terminal input queue temporarily full; buffered keys retained"
-                                        .into(),
-                            };
-                        }
-                        Err(err) => {
-                            session
-                                .buffered_human_keys
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .clear();
-                            return DaemonResponse::Error {
-                                message: err.to_string(),
-                            };
-                        }
+                    Err(err) => {
+                        session
+                            .buffered_human_keys
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clear();
+                        return DaemonResponse::Error {
+                            message: err.to_string(),
+                        };
                     }
                 }
             }
@@ -5367,32 +5354,48 @@ mod tests {
                 bytes_b64: BASE64.encode(b"b"),
             },
         );
-        session
-            .transport
-            .terminal()
-            .set_test_force_would_block(false);
-
-        let leftover_len: usize = session
+        let session_queue_bytes: Vec<u8> = session
             .buffered_human_keys
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .map(Vec::len)
-            .sum();
+            .flat_map(|b| b.iter().copied())
+            .collect();
+        let reserve_bytes = session.transport.terminal().test_deferred_replay_bytes();
 
         if matches!(r2, DaemonResponse::Error { .. }) {
             // If caller receives an error (and may retry `b`), `b` must NOT
-            // have been silently retained and counted in the queue already.
+            // have been retained or counted in either queue layer, while the
+            // earlier accepted `a` stays preserved intact once.
             assert_eq!(
                 transport.user_input_seq(),
                 seq_after_a,
                 "rejected WriteUser must not increment user_input_seq while returning Error"
             );
-            assert_eq!(
-                leftover_len, 1,
-                "rejected WriteUser must not retain `b` alongside `a` when returning Error"
+            assert!(
+                session_queue_bytes.is_empty(),
+                "session buffered_human_keys must not retain rejected `b`"
             );
+            assert_eq!(
+                reserve_bytes, b"a",
+                "Terminal.deferred_replay must retain exactly the earlier accepted `a` (no `b`)"
+            );
+            // Unblock FIFO with no new WriteUser: synthetic PTY must receive only `a` once.
+            session
+                .transport
+                .terminal()
+                .set_test_force_would_block(false);
+            let received = capture.wait_for_len(1, Duration::from_secs(1));
+            assert_eq!(
+                received, b"a",
+                "PTY must receive only `a` once after unblocking"
+            );
+            assert_eq!(transport.user_input_seq(), seq_after_a);
         } else {
+            session
+                .transport
+                .terminal()
+                .set_test_force_would_block(false);
             let received = capture.wait_for_len(2, Duration::from_secs(1));
             assert_eq!(received, b"ab");
             assert_eq!(transport.user_input_seq(), seq_before + 2);

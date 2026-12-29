@@ -166,8 +166,14 @@ fn clamp(columns: u16, rows: u16) -> Size {
     }
 }
 
+/// Bounded reserve inside [`Input`] for already-accepted human keystrokes that
+/// hit temporary `WouldBlock` during loop-delivery replay; flushed in FIFO
+/// order by `Io::write` on `EVFILT_WRITE` / `queue.wake()`.
+const REPLAY_RESERVE_LIMIT: usize = 64 * 1024;
+
 struct Input {
     bytes: VecDeque<u8>,
+    deferred_replay: VecDeque<u8>,
     closed: bool,
     /// How many writes there were.
     seq: u64,
@@ -179,6 +185,7 @@ impl Default for Input {
     fn default() -> Self {
         Self {
             bytes: VecDeque::new(),
+            deferred_replay: VecDeque::new(),
             closed: false,
             seq: 0,
             // Nothing typed yet.
@@ -263,6 +270,7 @@ impl Shared {
         let mut input = self.input();
         input.closed = true;
         input.bytes = VecDeque::new();
+        input.deferred_replay = VecDeque::new();
     }
 
     fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
@@ -274,10 +282,37 @@ impl Shared {
         if self.force_would_block.load(Ordering::Acquire) {
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
-        if input.bytes.len() + bytes.len() > INPUT_LIMIT {
+        if !input.deferred_replay.is_empty() || input.bytes.len() + bytes.len() > INPUT_LIMIT {
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
         input.take(bytes);
+        drop(input);
+        self.queue.wake();
+        Ok(())
+    }
+
+    fn write_reserved_replay(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut input = self.input();
+        if input.closed {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        #[cfg(test)]
+        let blocked = self.force_would_block.load(Ordering::Acquire);
+        #[cfg(not(test))]
+        let blocked = false;
+        if !blocked
+            && input.deferred_replay.is_empty()
+            && input.bytes.len() + bytes.len() <= INPUT_LIMIT
+        {
+            input.take(bytes);
+            drop(input);
+            self.queue.wake();
+            return Ok(());
+        }
+        if input.deferred_replay.len().saturating_add(bytes.len()) > REPLAY_RESERVE_LIMIT {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        input.deferred_replay.extend(bytes);
         drop(input);
         self.queue.wake();
         Ok(())
@@ -424,6 +459,13 @@ impl Terminal {
         self.shared.write(bytes)
     }
 
+    /// Queues an already-accepted human replay batch into the PTY FIFO, falling
+    /// back to the bounded [`REPLAY_RESERVE_LIMIT`] buffer on temporary
+    /// `WouldBlock` so `Io::write` flushes it automatically on `EVFILT_WRITE`.
+    pub(crate) fn write_reserved_replay(&self, bytes: &[u8]) -> std::io::Result<()> {
+        self.shared.write_reserved_replay(bytes)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_test_force_would_block(&self, blocked: bool) {
         self.shared
@@ -432,6 +474,16 @@ impl Terminal {
         if !blocked {
             self.shared.queue.wake();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_deferred_replay_bytes(&self) -> Vec<u8> {
+        self.shared
+            .input()
+            .deferred_replay
+            .iter()
+            .copied()
+            .collect()
     }
 
     /// Returns a lightweight cloneable writer handle for asynchronous PTY writes.

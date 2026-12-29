@@ -185,6 +185,18 @@ impl Io {
             return;
         }
         let mut input = self.shared.input();
+        #[cfg(test)]
+        let blocked = self.shared.force_would_block.load(Ordering::Acquire);
+        #[cfg(not(test))]
+        let blocked = false;
+        if !blocked {
+            let input = &mut *input;
+            while !input.deferred_replay.is_empty() && input.bytes.len() < super::INPUT_LIMIT {
+                let space = super::INPUT_LIMIT - input.bytes.len();
+                let take = space.min(input.deferred_replay.len());
+                input.bytes.extend(input.deferred_replay.drain(..take));
+            }
+        }
         let mut master = &self.shared.master;
         while !input.bytes.is_empty() {
             let (front, _) = input.bytes.as_slices();
@@ -194,10 +206,13 @@ impl Io {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 // The program side is closing. The next read sees it.
-                Err(_) => input.bytes.clear(),
+                Err(_) => {
+                    input.bytes.clear();
+                    input.deferred_replay.clear();
+                }
             }
         }
-        let pending = !input.bytes.is_empty();
+        let pending = !input.bytes.is_empty() || !input.deferred_replay.is_empty();
         drop(input);
         self.shared
             .queue

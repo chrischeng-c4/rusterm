@@ -314,10 +314,11 @@ impl InProcessTransport {
     }
 
     /// Replays one previously buffered (already `user_input_seq`-counted)
-    /// human input batch into the PTY FIFO while preserving per-batch
+    /// human input batch into the PTY FIFO (using its bounded `EVFILT_WRITE`
+    /// replay reserve on temporary `WouldBlock`) while preserving per-batch
     /// `half_written` tracking and avoiding duplicate sequence increments.
     pub(crate) fn write_buffered_user_replay(&self, bytes: &[u8]) -> io::Result<()> {
-        self.terminal.write(bytes)?;
+        self.terminal.write_reserved_replay(bytes)?;
         let status = self.terminal.program_status();
         if status.is_none_or(|status| status.state != State::Blocked) {
             let half = half_written_after(self.half_written.load(Ordering::Acquire), bytes);
