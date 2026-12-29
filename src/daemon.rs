@@ -3673,4 +3673,207 @@ mod tests {
         );
         state.shutdown();
     }
+
+    fn spawn_responder_claude_box_in_daemon(
+        after_enter_printf: &str,
+    ) -> (Arc<DaemonState>, SessionInfo) {
+        let state = Arc::new(DaemonState::new());
+        let edge = "─".repeat(80);
+        // Draws a real Claude Code box containing "hello loop", waits until
+        // Enter (\r) arrives, then emits `after_enter_printf` and stays alive.
+        let script = format!(
+            "printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ hello loop\\r\\n%s\\r\\nready\\033[2;13H' '{edge}' '{edge}'; \
+             IFS= read -r _unused; \
+             printf {after_enter_printf}; \
+             exec /bin/cat"
+        );
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args(["-c", &script]);
+        options.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn synthetic responder in daemon");
+        let session = state.get_managed(info.id).expect("managed session");
+        let notifier = state.status_notifier();
+        let (lock, cv) = &*notifier;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while !session.transport.terminal().bracketed_paste_enabled() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = (deadline - now).min(Duration::from_millis(20));
+            let (next, _) = cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+        }
+        assert!(session.transport.terminal().bracketed_paste_enabled());
+        (state, info)
+    }
+
+    #[test]
+    fn managed_port_enter_confirms_only_on_empty_box_and_new_root_working() {
+        use crate::loops::{EnterConfirm, LoopTabPort};
+
+        let edge = "─".repeat(80);
+        let after = format!(
+            "'\\033]7501;state=working:app=claude-code\\007\\033[2J\\033[H{edge}\\r\\n❯ \\r\\n{edge}\\r\\nworking\\033[2;3H'"
+        );
+        let (state, info) = spawn_responder_claude_box_in_daemon(&after);
+        let port = state.loop_tab_port(info.id).expect("port");
+        let before_seq = port.observe().report_seq;
+        port.paste_only("hello loop").expect("paste ok");
+
+        let (confirm, seq) = port.confirm_and_submit_enter();
+        assert_eq!(
+            confirm,
+            EnterConfirm::Confirmed,
+            "cleared box plus new root Working report must confirm Enter once"
+        );
+        assert!(seq > before_seq);
+        let _keys = port.drain_buffered_human_keys();
+        state.shutdown();
+    }
+
+    #[test]
+    fn managed_port_enter_ignores_unrelated_idle_report_while_text_remains_in_box() {
+        use crate::loops::{EnterConfirm, LoopTabPort};
+
+        // Emits a new Idle report on Enter, while "hello loop" REMAINS in the box.
+        let after = "'\\033]7501;state=idle:app=claude-code\\007'";
+        let (state, info) = spawn_responder_claude_box_in_daemon(after);
+        let port = state.loop_tab_port(info.id).expect("port");
+        port.paste_only("hello loop").expect("paste ok");
+
+        let (confirm, _seq) = port.confirm_and_submit_enter();
+        assert_eq!(
+            confirm,
+            EnterConfirm::Unknown,
+            "new Idle report while pasted text stays in box must return Unknown"
+        );
+        let _keys = port.drain_buffered_human_keys();
+        state.shutdown();
+    }
+
+    #[test]
+    fn managed_port_enter_requires_new_root_working_not_just_cleared_box() {
+        use crate::loops::{EnterConfirm, LoopTabPort};
+
+        let edge = "─".repeat(80);
+        // Clears box to empty on Enter WITHOUT emitting any new Working report.
+        let after = format!("'\\033[2J\\033[H{edge}\\r\\n❯ \\r\\n{edge}\\r\\nready\\033[2;3H'");
+        let (state, info) = spawn_responder_claude_box_in_daemon(&after);
+        let port = state.loop_tab_port(info.id).expect("port");
+        port.paste_only("hello loop").expect("paste ok");
+
+        let (confirm, _seq) = port.confirm_and_submit_enter();
+        assert_eq!(
+            confirm,
+            EnterConfirm::Unknown,
+            "empty box without a new root Working report must return Unknown"
+        );
+        let _keys = port.drain_buffered_human_keys();
+        state.shutdown();
+    }
+
+    #[test]
+    fn managed_port_enter_rejects_subtask_only_working_even_when_box_cleared() {
+        use crate::loops::{EnterConfirm, LoopTabPort};
+
+        let edge = "─".repeat(80);
+        // Clears box and emits ONLY a subtask Working (no new root Working).
+        let after = format!(
+            "'\\033]7501;id=sub1:state=working:app=claude-code\\007\\033[2J\\033[H{edge}\\r\\n❯ \\r\\n{edge}\\r\\nworking\\033[2;3H'"
+        );
+        let (state, info) = spawn_responder_claude_box_in_daemon(&after);
+        let port = state.loop_tab_port(info.id).expect("port");
+        port.paste_only("hello loop").expect("paste ok");
+
+        let (confirm, _seq) = port.confirm_and_submit_enter();
+        assert_eq!(
+            confirm,
+            EnterConfirm::Unknown,
+            "subtask-only Working without a new root Working must return Unknown"
+        );
+        let _keys = port.drain_buffered_human_keys();
+        state.shutdown();
+    }
+
+    #[test]
+    fn managed_port_pre_enter_waits_briefly_for_delayed_verbatim_echo() {
+        use crate::loops::LoopTabPort;
+
+        let state = Arc::new(DaemonState::new());
+        let edge = "─".repeat(80);
+        // Draws an empty box first with PTY echo/canonical mode disabled and a
+        // bounded read timeout (2.0s). Only after reading the exact 22-byte
+        // bracketed paste (`\x1b[200~hello loop\x1b[201~`) without waiting for
+        // Enter does it wait 40ms and render "❯ hello loop".
+        let script = format!(
+            "stty -echo -icanon -isig min 0 time 20; \
+             printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ \\r\\n%s\\r\\nready\\033[2;3H' '{edge}' '{edge}'; \
+             got=$(dd bs=1 count=22 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
+             if [ \"$got\" = '1b5b3230307e68656c6c6f206c6f6f701b5b3230317e' ]; then \
+               sleep 0.04; \
+               printf '\\033[2J\\033[H%s\\r\\n❯ hello loop\\r\\n%s\\r\\nready\\033[2;13H' '{edge}' '{edge}'; \
+             else \
+               printf '\\033[2J\\033[H%s\\r\\n❯ PASTE_MISMATCH\\r\\n%s\\r\\nready\\033[2;17H' '{edge}' '{edge}'; \
+             fi; \
+             exec /bin/cat"
+        );
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args(["-c", &script]);
+        options.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn delayed echo responder");
+        let session = state.get_managed(info.id).expect("managed session");
+        let notifier = state.status_notifier();
+        let (lock, cv) = &*notifier;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while !session.transport.terminal().bracketed_paste_enabled() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = (deadline - now).min(Duration::from_millis(20));
+            let (next, _) = cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+        }
+        drop(guard);
+        assert!(session.transport.terminal().bracketed_paste_enabled());
+
+        let port = state.loop_tab_port(info.id).expect("port");
+        assert!(
+            !port
+                .pre_enter_observe("hello loop")
+                .pasted_text_matches_verbatim,
+            "fake TUI must not render expected text before receiving bracketed paste"
+        );
+        port.paste_only("hello loop").expect("paste ok");
+        assert!(
+            port.pre_enter_observe("hello loop")
+                .pasted_text_matches_verbatim,
+            "bounded wait inside pre_enter_observe must catch short delayed verbatim echo"
+        );
+        assert!(
+            !port
+                .pre_enter_observe("different text")
+                .pasted_text_matches_verbatim,
+            "different non-empty text must never pass pre_enter_observe"
+        );
+        let _keys = port.drain_buffered_human_keys();
+        state.shutdown();
+    }
 }
