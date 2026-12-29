@@ -1762,8 +1762,10 @@ impl Rusterm {
     /// The folder of the changes line, only while the line can be seen.
     fn counted_folder(&self) -> Option<PathBuf> {
         let session = self.inspected()?;
-        // The Processes page of an agent tab has no changes line.
-        let shown = session.program == Program::Shell
+        // The Processes page of an agent tab and the Questions page of an
+        // agent or asking shell tab have no changes line.
+        let shown = (session.program == Program::Shell
+            && !(session.asking && self.inspector_page == process_page::InspectorPage::Questions))
             || self.inspector_page == process_page::InspectorPage::Overview;
         session.path.clone().filter(|_| shown)
     }
