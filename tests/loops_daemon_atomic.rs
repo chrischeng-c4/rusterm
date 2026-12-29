@@ -470,8 +470,8 @@ fn pre_enter_intent_persists_latest_seq_and_job_before_enter_callback() {
     });
 
     // Capture the latest durable snapshot AT THE ENTRY of confirm_and_submit_enter.
-    let captured_in_enter: Arc<Mutex<Option<(AttemptOutcome, Option<JobIdentity>, Option<u64>)>>> =
-        Arc::new(Mutex::new(None));
+    type CapturedIntent = (AttemptOutcome, Option<JobIdentity>, Option<u64>);
+    let captured_in_enter: Arc<Mutex<Option<CapturedIntent>>> = Arc::new(Mutex::new(None));
     let store_in_enter = Arc::clone(&store);
     let captured_clone = Arc::clone(&captured_in_enter);
     port.set_on_confirm_entry(move || {
@@ -511,10 +511,9 @@ fn pre_enter_intent_persists_latest_seq_and_job_before_enter_callback() {
         .saves()
         .into_iter()
         .find(|s| {
-            s.records[0]
-                .attempts
-                .last()
-                .is_some_and(|att| att.outcome == AttemptOutcome::InFlight && att.report_seq == Some(15))
+            s.records[0].attempts.last().is_some_and(|att| {
+                att.outcome == AttemptOutcome::InFlight && att.report_seq == Some(15)
+            })
         })
         .expect("durable pre-Enter InFlight snapshot with seq=15");
     let mut restarted = LoopEngine::new();
@@ -568,8 +567,14 @@ fn pre_enter_intent_save_failure_sends_zero_enter_and_preserves_keys_and_hold() 
         "failed pre-Enter intent save must submit 0 Enter"
     );
     assert!(!res.outcome.sent_enter);
-    assert_eq!(res.outcome.attempt.outcome, AttemptOutcome::UnknownAfterCrash);
-    assert_eq!(res.outcome.returned_human_keys, b"intent-fail-keys".to_vec());
+    assert_eq!(
+        res.outcome.attempt.outcome,
+        AttemptOutcome::UnknownAfterCrash
+    );
+    assert_eq!(
+        res.outcome.returned_human_keys,
+        b"intent-fail-keys".to_vec()
+    );
     assert!(driver.engine().get(&a.id).expect("a").pending_review);
     assert_eq!(
         driver.deliver_due_once(&b.id, AttemptSource::Scheduled, 60_100, &port),

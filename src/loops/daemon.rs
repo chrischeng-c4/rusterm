@@ -99,6 +99,7 @@ impl DaemonLoopDriver {
         let paste_ok = port.paste_only(&prompt).is_ok();
         after_paste(&mut self.engine, port);
         let pre_enter = port.pre_enter_observe(&prompt);
+        let pre_enter_seq = port.observe().report_seq;
 
         let enter_report_seq = Cell::new(None);
         let mut outcome = self.engine.finish_delivery_with_confirm_and_seq(
@@ -108,6 +109,7 @@ impl DaemonLoopDriver {
             Vec::new(),
             now_ms,
             self.store.as_ref(),
+            Some(pre_enter_seq),
             || {
                 let (confirm, seq) = port.confirm_and_submit_enter();
                 enter_report_seq.set(Some(seq));

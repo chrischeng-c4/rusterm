@@ -962,13 +962,15 @@ impl LoopEngine {
             buffered_human_keys,
             now_ms,
             store,
+            None,
             || (confirm_enter(), None),
         )
     }
 
-    /// Internal single-atomic-save variant capturing the Enter-time raw OSC 7501
-    /// `report_seq` directly into the one `Delivered` snapshot (never saving a
-    /// stale pre-paste `Delivered` first).
+    /// Internal single-atomic-save variant that persists the updated pre-Enter
+    /// `InFlight` intent (latest job generation and raw `report_seq`) before
+    /// invoking `confirm_enter`, then captures the Enter-time raw OSC 7501
+    /// `report_seq` directly into the one `Delivered` snapshot.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_delivery_with_confirm_and_seq<F>(
         &mut self,
@@ -978,6 +980,7 @@ impl LoopEngine {
         buffered_human_keys: Vec<u8>,
         now_ms: u64,
         store: &dyn LoopStore,
+        pre_enter_report_seq: Option<u64>,
         confirm_enter: F,
     ) -> Result<DeliveryOutcome, LoopError>
     where
@@ -1041,10 +1044,42 @@ impl LoopEngine {
             });
         }
 
+        let mut intent_seq = active.begin_report_seq;
+        if let Some(latest_seq) = pre_enter_report_seq {
+            intent_seq = intent_seq.max(latest_seq);
+            let mut intent_snapshot = self.snapshot();
+            if let Some(att) = intent_snapshot.records[idx]
+                .attempts
+                .iter_mut()
+                .find(|a| a.attempt_id == ticket.attempt_id)
+            {
+                att.expected_job = Some(active.expected_job);
+                att.report_seq = Some(intent_seq);
+            }
+            if store.save(&intent_snapshot).is_err() {
+                self.last_unknown_report_seq
+                    .insert(ticket.loop_id.clone(), intent_seq);
+                let attempt = self.mark_attempt_unknown(
+                    idx,
+                    ticket.attempt_id,
+                    now_ms,
+                    "保存 Enter 前投遞意向失敗，未送出 Enter",
+                );
+                let _ = store.save(&self.snapshot());
+                return Ok(DeliveryOutcome {
+                    attempt,
+                    sent_enter: false,
+                    cleared_input: false,
+                    returned_human_keys: buffered_human_keys,
+                });
+            }
+            self.records = intent_snapshot.records;
+            self.last_unknown_report_seq
+                .insert(ticket.loop_id.clone(), intent_seq);
+        }
+
         let (confirm, enter_seq_opt) = confirm_enter();
-        let final_seq = enter_seq_opt
-            .unwrap_or(active.begin_report_seq)
-            .max(active.begin_report_seq);
+        let final_seq = enter_seq_opt.unwrap_or(intent_seq).max(intent_seq);
         match confirm {
             EnterConfirm::Confirmed => {}
             EnterConfirm::NotSent => {
