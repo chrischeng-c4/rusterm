@@ -1595,6 +1595,32 @@ impl DaemonState {
 
     /// Installs a private live conversation producer hook (never exposed over RPC).
     #[cfg(test)]
+    pub(crate) fn set_test_after_control_paste_hook(
+        &self,
+        id: SessionId,
+        hook: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        if let Some(session) = self.get_managed(id) {
+            session.transport.set_test_after_control_paste_hook(hook);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_dispatch_write_user(
+        self: &Arc<Self>,
+        id: SessionId,
+        bytes: &[u8],
+    ) -> DaemonResponse {
+        dispatch_request(
+            self,
+            DaemonRequest::WriteUser {
+                id,
+                bytes_b64: BASE64.encode(bytes),
+            },
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_loop_conversation_producer(
         &self,
         id: SessionId,

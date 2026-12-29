@@ -264,6 +264,8 @@ pub struct InProcessTransport {
     half_written: Arc<AtomicBool>,
     /// The input behind a [`SessionTransport::hold_input`] that goes on.
     held: Arc<Mutex<Option<VecDeque<Later>>>>,
+    #[cfg(test)]
+    after_control_paste_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
 }
 
 type Later = Box<dyn FnOnce(&InProcessTransport) -> io::Result<()> + Send>;
@@ -279,11 +281,21 @@ impl InProcessTransport {
             user_input_seq: Arc::default(),
             half_written: Arc::default(),
             held: Arc::default(),
+            #[cfg(test)]
+            after_control_paste_hook: Arc::default(),
         }
     }
 
     pub fn terminal(&self) -> &Arc<Terminal> {
         &self.terminal
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_after_control_paste_hook(&self, hook: Option<Box<dyn FnOnce() + Send>>) {
+        *self
+            .after_control_paste_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
     }
 }
 
@@ -412,6 +424,17 @@ impl SessionTransport for InProcessTransport {
         let bracketed = self.terminal.bracketed_paste_enabled();
         let bytes = input::paste(text, bracketed);
         self.terminal.write(&bytes)?;
+        #[cfg(test)]
+        {
+            let hook = self
+                .after_control_paste_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         if submit {
             let weak = Arc::downgrade(&self.terminal);
             let _ = std::thread::Builder::new()
