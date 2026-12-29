@@ -599,6 +599,38 @@ pub enum DaemonEvent {
     ShuttingDown,
 }
 
+/// Production [`crate::loops::LoopTabPort`] wrapper around a real
+/// [`ManagedSession`]. Currently a minimal fail-closed stub for Batch 1 RED.
+#[cfg(test)]
+pub(crate) struct ManagedLoopTabPort {
+    _session: Arc<ManagedSession>,
+}
+
+#[cfg(test)]
+impl crate::loops::LoopTabPort for ManagedLoopTabPort {
+    fn observe(&self) -> crate::loops::TabObservation {
+        unreachable!("ManagedLoopTabPort::observe not yet implemented")
+    }
+
+    fn pre_enter_observe(&self, _expected_text: &str) -> crate::loops::PreEnterObservation {
+        unreachable!("ManagedLoopTabPort::pre_enter_observe not yet implemented")
+    }
+
+    fn paste_only(&self, _text: &str) -> Result<(), crate::loops::LoopError> {
+        Err(crate::loops::LoopError::Unimplemented(
+            "ManagedLoopTabPort::paste_only",
+        ))
+    }
+
+    fn confirm_and_submit_enter(&self) -> (crate::loops::EnterConfirm, u64) {
+        (crate::loops::EnterConfirm::Unknown, 0)
+    }
+
+    fn drain_buffered_human_keys(&self) -> Vec<u8> {
+        Vec::new()
+    }
+}
+
 pub type DaemonEventListener = Arc<dyn Fn(DaemonEvent) + Send + Sync>;
 
 struct ManagedSession {
@@ -874,6 +906,24 @@ impl DaemonState {
     pub fn get_transport(&self, id: SessionId) -> Option<Arc<dyn SessionTransport>> {
         self.get_managed(id)
             .map(|s| s.transport.clone() as Arc<dyn SessionTransport>)
+    }
+
+    /// Records the source tab's question panel state for loop safety gates
+    /// (stub no-op during RED; unrecorded tabs fail closed as `Unverifiable`).
+    #[cfg(test)]
+    pub(crate) fn set_loop_question_state(
+        &self,
+        _id: SessionId,
+        _state: crate::loops::QuestionState,
+    ) {
+    }
+
+    /// Returns a [`crate::loops::LoopTabPort`] backed by the real
+    /// [`ManagedSession`] and its shared per-tab lock, or `None` until
+    /// implemented (fail-closed).
+    #[cfg(test)]
+    pub(crate) fn loop_tab_port(&self, _id: SessionId) -> Option<ManagedLoopTabPort> {
+        None
     }
 
     pub fn save_layout(&self, layout: DaemonLayout) {
@@ -2617,5 +2667,138 @@ mod tests {
         let (told, overdue) = std::sync::mpsc::channel();
         watch_stop(&state, Duration::ZERO, move || told.send(()).unwrap()).unwrap();
         overdue.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    fn spawn_cat_in_daemon() -> (Arc<DaemonState>, SessionInfo) {
+        let state = Arc::new(DaemonState::new());
+        let mut options = SpawnOptions::new("/bin/cat", "/tmp");
+        options.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn isolated /bin/cat in daemon");
+        (state, info)
+    }
+
+    #[test]
+    fn managed_session_loop_port_observes_source_question_states_fail_closed() {
+        use crate::loops::{LoopTabPort, QuestionState};
+
+        let (state, info) = spawn_cat_in_daemon();
+        let port = state
+            .loop_tab_port(info.id)
+            .expect("loop_tab_port implemented");
+
+        // Unrecorded question state must fail closed as Unverifiable.
+        assert_eq!(port.observe().question, QuestionState::Unverifiable);
+
+        for q in [
+            QuestionState::OpenHere,
+            QuestionState::RoutedToConsole,
+            QuestionState::Folded,
+            QuestionState::None,
+        ] {
+            state.set_loop_question_state(info.id, q);
+            assert_eq!(
+                port.observe().question,
+                q,
+                "question state {q:?} must be preserved without downgrading to None"
+            );
+        }
+        state.shutdown();
+    }
+
+    #[test]
+    fn managed_session_loop_port_blocks_half_written_and_whitespace_drafts() {
+        use crate::loops::{BoxState, LoopTabPort};
+
+        let (state, info) = spawn_cat_in_daemon();
+        let port = state
+            .loop_tab_port(info.id)
+            .expect("loop_tab_port implemented");
+        let transport = state.get_transport(info.id).expect("transport");
+
+        transport.write_user(b"abc").expect("partial input");
+        assert_ne!(
+            port.observe().box_state,
+            BoxState::Empty,
+            "half-written input must block loop delivery"
+        );
+
+        transport.write_user(b"\r").expect("submit partial");
+        transport.write_user(b"   ").expect("whitespace draft");
+        assert_ne!(
+            port.observe().box_state,
+            BoxState::Empty,
+            "whitespace-only draft must remain blocked and untouched"
+        );
+        state.shutdown();
+    }
+
+    #[test]
+    fn managed_session_loop_port_paste_and_enter_do_not_bump_user_seq() {
+        use crate::loops::LoopTabPort;
+
+        let (state, info) = spawn_cat_in_daemon();
+        let port = state
+            .loop_tab_port(info.id)
+            .expect("loop_tab_port implemented");
+        let transport = state.get_transport(info.id).expect("transport");
+        let seq_before = transport.user_input_seq();
+
+        port.paste_only("hello daemon")
+            .expect("paste_only succeeds");
+        assert_eq!(transport.user_input_seq(), seq_before);
+
+        let (_confirm, _seq) = port.confirm_and_submit_enter();
+        assert_eq!(transport.user_input_seq(), seq_before);
+
+        let _keys = port.drain_buffered_human_keys();
+        state.shutdown();
+    }
+
+    #[test]
+    fn managed_session_loop_port_rejects_multiline_paste_when_bracketed_paste_is_off() {
+        use crate::loops::LoopTabPort;
+
+        let (state, info) = spawn_cat_in_daemon();
+        let port = state
+            .loop_tab_port(info.id)
+            .expect("loop_tab_port implemented");
+        let session = state.get_managed(info.id).expect("managed session");
+        assert!(
+            !session.transport.terminal().bracketed_paste_enabled(),
+            "fresh /bin/cat must start with bracketed paste disabled"
+        );
+
+        let res = port.paste_only("line-1\nline-2");
+        assert!(
+            res.is_err(),
+            "paste_only must refuse multi-line text when bracketed paste mode is off"
+        );
+        state.shutdown();
+    }
+
+    #[test]
+    fn managed_session_loop_port_rejects_enter_without_holding_per_tab_lock() {
+        use crate::loops::{EnterConfirm, LoopTabPort};
+
+        let (state, info) = spawn_cat_in_daemon();
+        let port = state
+            .loop_tab_port(info.id)
+            .expect("loop_tab_port implemented");
+
+        // Calling confirm_and_submit_enter without an active paste/lock must NOT send Enter.
+        let (confirm, _seq) = port.confirm_and_submit_enter();
+        assert_ne!(
+            confirm,
+            EnterConfirm::Confirmed,
+            "must never confirm Enter when the per-tab delivery lock/paste is not held"
+        );
+        let _keys = port.drain_buffered_human_keys();
+        state.shutdown();
     }
 }

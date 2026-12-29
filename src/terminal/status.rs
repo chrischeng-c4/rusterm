@@ -1735,4 +1735,23 @@ mod tests {
             "unrelated record report must not make stale Done appear newer"
         );
     }
+
+    #[test]
+    fn loop_status_snapshot_rejects_subtask_only_done_without_root_record() {
+        let mut all = Records::default();
+        all.apply(parsed("id=sub1:state=done:app=agy").unwrap(), Some(7));
+        all.jobs(
+            SHELL,
+            &Seen {
+                group: 7,
+                processes: vec![runs(7, 1_000)],
+            },
+        );
+
+        assert!(
+            all.loop_status_snapshot(Some((7, 1_000)))
+                .is_none_or(|s| s.state != Some(State::Done)),
+            "subtask-only Done without a root foreground record must not release loops"
+        );
+    }
 }
