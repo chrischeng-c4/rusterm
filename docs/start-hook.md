@@ -131,10 +131,10 @@ folder could fail. Nothing was written to the settings of an agent.
 - `agy` started by its full path or from another shell: no text.
 - `codex` with any hook on the line, for example only a `PreToolUse`: no text.
 - A second interactive Rush that is started inside a tab: with Rush v0.9.1 to
-  v0.9.3, a `claude` there gets the text twice (seen with Rush v0.9.1 and
-  v0.9.2). Rush v0.9.4 ([rush#366](https://github.com/chrischeng-c4/rush/issues/366))
-  takes `RUSTERM_START_HOOK` into account and avoids the duplicate; already-open
-  shells keep their old environment.
+  v0.9.3, a `claude` there gets the text twice. Seen with Rush v0.9.1 and
+  v0.9.2. Rush v0.9.4 reads `RUSTERM_START_HOOK` and avoids the duplicate
+  ([rush#366](https://github.com/chrischeng-c4/rush/issues/366)). Already-open
+  tabs keep their original environment.
 - With the shared server of `agy` or `codex`, the hook would decide by the
   environment of the server, not of the tab ([agy.md](agy.md)). Rusterm does not
   add its arguments to a line with `agy --server`.
@@ -152,8 +152,7 @@ folder could fail. Nothing was written to the settings of an agent.
 
 ## What Rusterm tells Rush
 
-Implemented in Rush v0.9.4 ([rush#366](https://github.com/chrischeng-c4/rush/issues/366)). Nothing of it needs a change in an older Rusterm:
-without the variable Rush behaves as before. With Rusterm 0.9.4 and paired Rush 0.9.4, typing `agy` or `codex` directly in a new integrated tab receives `RUSTERM_AGENT_ARGS`; for an existing directory use `rusterm tab open --cwd <dir> --agent <agent>`, and for a new worktree use `rusterm wt new`. Earlier Rush versions (v0.9.3 and older) and already-open shells keep their old environment and do not apply it; see [agent-launch.md](agent-launch.md) for the shared launch boundaries.
+Implemented in Rush v0.9.4 ([rush#366](https://github.com/chrischeng-c4/rush/issues/366)). Without the variable, Rush behaves as before. In a new integrated Rush 0.9.4 tab, typing `agy` or `codex` gets the launch arguments automatically. For an existing directory, use `rusterm tab open --cwd <dir> --agent <agent>`. For a new worktree, use `rusterm wt new`. Rush v0.9.3 and older do not add arguments from `RUSTERM_AGENT_ARGS`. Already-open tabs keep their original environment. See [agent-launch.md](agent-launch.md) for the shared launch rules.
 
 Rusterm starts no `agy` or `codex` that the user types, so Rush adds the
 arguments that bring the hook in. Which arguments, and which command lines get
@@ -304,11 +303,11 @@ signed-in `agy`).
 
 ### What Rusterm puts in it
 
-From `agy --help` of 1.6.4 and `codex --help` of 0.180.0. Both `agy` and `codex`
-entries are emitted by Rusterm when the integration switch is on (`#422`, `#441`,
-`#444`); typed `agy` and `codex` commands in a new integrated Rush 0.9.4 tab
-apply them via [rush#366](https://github.com/chrischeng-c4/rush/issues/366) (see
-[agent-launch.md](agent-launch.md)).
+From `agy --help` of 1.6.4 and `codex --help` of 0.180.0. Rusterm emits both
+`agy` and `codex` entries when the integration switch is on (`#422`, `#441`,
+`#444`). Rush 0.9.4 applies them to typed `agy` and `codex` commands in new
+integrated tabs via [rush#366](https://github.com/chrischeng-c4/rush/issues/366).
+See [agent-launch.md](agent-launch.md).
 
 **`agy`**, `task` false.
 

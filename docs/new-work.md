@@ -135,4 +135,4 @@ Decided by the owner on 2026-12-22: **one switch** controls both the Rusterm ski
 
 ## Not in this
 
-Removing worktrees, and a button in the app (#75). To launch an agent in an existing directory without creating a worktree, use `rusterm tab open --cwd <dir> --agent <agent>` ([agent-launch.md](agent-launch.md)). With Rusterm 0.9.4 and paired Rush 0.9.4 ([rush#366](https://github.com/chrischeng-c4/rush/issues/366)), typing `agy` or `codex` directly in a new integrated tab injects the isolation flags and start hooks automatically (already-open shells keep their old environment).
+Removing worktrees, and a button in the app (#75). To start an agent in an existing directory without a new worktree, run `rusterm tab open --cwd <dir> --agent <agent>`. In a new integrated Rush 0.9.4 tab, typing `agy` or `codex` adds the isolation flags and start hooks automatically via [rush#366](https://github.com/chrischeng-c4/rush/issues/366). Already-open tabs keep their original environment. See [agent-launch.md](agent-launch.md).
