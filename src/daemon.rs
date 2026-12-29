@@ -713,6 +713,10 @@ fn read_loop_input_box(session: &ManagedSession) -> Option<LoopInputBox> {
     }
 }
 
+/// Bounded wait for a short delayed verbatim paste echo inside `pre_enter_observe`.
+const PRE_ENTER_ECHO_TIMEOUT: Duration = Duration::from_millis(150);
+const PRE_ENTER_ECHO_POLL: Duration = Duration::from_millis(10);
+
 /// Bounded wait for a verifiable submit receipt after sending `\r`.
 const ENTER_CONFIRM_TIMEOUT: Duration = Duration::from_millis(250);
 const ENTER_CONFIRM_POLL: Duration = Duration::from_millis(10);
@@ -790,41 +794,73 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
         use crate::input_box::Content;
         use crate::loops::{JobIdentity, QuestionState};
 
-        let snap = self.session.transport.terminal().loop_status_snapshot(None);
-        let live_job = snap
-            .and_then(|s| s.job_id.zip(s.job_generation))
-            .map(|(job_id, generation)| JobIdentity { job_id, generation });
-        let question = *self
-            .session
-            .question_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let half_written = self.session.transport.user_half_written();
-        let conversation_id = self.live_conversation_id(live_job);
-        let box_now = read_loop_input_box(&self.session);
-        let pasted_text_matches_verbatim = matches!(
-            box_now.as_ref(),
-            Some(b)
-                if !b.menu
-                    && !b.shell
-                    && !b.cut
-                    && !b.stashed
-                    && matches!(&b.content, Content::Draft(text) if text == expected_text)
-        );
-        let box_blocked = matches!(
-            box_now.as_ref(),
-            Some(b) if b.menu || b.shell || b.stashed || matches!(b.content, Content::Shell)
-        );
-        crate::loops::PreEnterObservation {
-            channel: crate::instance_name().to_owned(),
-            profile: self.session.binding.profile_id.clone(),
-            tab_id: self.session.tab_id.clone(),
-            conversation_id,
-            live_job,
-            pasted_text_matches_verbatim,
-            new_prompt_or_menu_or_shell: question != QuestionState::None
-                || half_written
-                || box_blocked,
+        let deadline = Instant::now() + PRE_ENTER_ECHO_TIMEOUT;
+        let mut initial_identity: Option<(Option<JobIdentity>, Option<String>)> = None;
+        loop {
+            let snap = self.session.transport.terminal().loop_status_snapshot(None);
+            let live_job = snap
+                .and_then(|s| s.job_id.zip(s.job_generation))
+                .map(|(job_id, generation)| JobIdentity { job_id, generation });
+            let question = *self
+                .session
+                .question_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let half_written = self.session.transport.user_half_written();
+            let conversation_id = self.live_conversation_id(live_job);
+            let box_now = read_loop_input_box(&self.session);
+            let pasted_text_matches_verbatim = matches!(
+                box_now.as_ref(),
+                Some(b)
+                    if !b.menu
+                        && !b.shell
+                        && !b.cut
+                        && !b.stashed
+                        && matches!(&b.content, Content::Draft(text) if text == expected_text)
+            );
+            let box_blocked = matches!(
+                box_now.as_ref(),
+                Some(b) if b.menu || b.shell || b.stashed || matches!(b.content, Content::Shell)
+            );
+            let prompt_or_menu_or_shell =
+                question != QuestionState::None || half_written || box_blocked;
+            let current_identity = (live_job, conversation_id.clone());
+            let identity_changed = initial_identity
+                .as_ref()
+                .is_some_and(|prev| *prev != current_identity);
+            if initial_identity.is_none() {
+                initial_identity = Some(current_identity);
+            }
+
+            // Wait briefly ONLY while the recognized input box is still empty
+            // (not yet painted after a real paste) and no gate condition failed.
+            // Immediately fail closed on unknown, mismatch, cut, stashed, menu,
+            // shell, question, half-written input, or identity change.
+            let waiting_for_echo = !pasted_text_matches_verbatim
+                && !prompt_or_menu_or_shell
+                && !identity_changed
+                && matches!(
+                    box_now.as_ref(),
+                    Some(b)
+                        if !b.menu
+                            && !b.shell
+                            && !b.cut
+                            && !b.stashed
+                            && matches!(b.content, Content::Empty)
+                );
+            let now = Instant::now();
+            if !waiting_for_echo || now >= deadline {
+                return crate::loops::PreEnterObservation {
+                    channel: crate::instance_name().to_owned(),
+                    profile: self.session.binding.profile_id.clone(),
+                    tab_id: self.session.tab_id.clone(),
+                    conversation_id,
+                    live_job,
+                    pasted_text_matches_verbatim,
+                    new_prompt_or_menu_or_shell: prompt_or_menu_or_shell,
+                };
+            }
+            thread::sleep((deadline - now).min(PRE_ENTER_ECHO_POLL));
         }
     }
 
@@ -858,6 +894,7 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
 
     fn confirm_and_submit_enter(&self) -> (crate::loops::EnterConfirm, u64) {
         use crate::input_box::Content;
+        use crate::terminal::State;
 
         let mut active = self
             .session
@@ -872,6 +909,7 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
 
         let before = self.session.transport.terminal().loop_status_snapshot(None);
         let before_seq = before.as_ref().map_or(0, |s| s.report_seq);
+        let before_job = before.as_ref().and_then(|s| s.job_id.zip(s.job_generation));
         if self
             .session
             .transport
@@ -881,25 +919,40 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
             return (crate::loops::EnterConfirm::Unknown, before_seq);
         }
 
-        // PTY write Ok(()) only means bytes were queued. Require a verifiable
-        // receipt (newer raw report_seq or cleared recognized input box) within
-        // a bounded window; otherwise return Unknown without retrying Enter.
+        // Without a verifiable foreground job identity before Enter, we can
+        // never prove the same job accepted it; fail closed as Unknown.
+        let Some(expected_job) = before_job else {
+            return (crate::loops::EnterConfirm::Unknown, before_seq);
+        };
+
+        // PTY write Ok(()) only means bytes were queued. Require ALL of:
+        // 1. Same foreground (job_id, job_generation).
+        // 2. Fresh root Working report (report_seq > before_seq, !from_ack).
+        // 3. Recognized input box cleared to Empty (no menu/shell/cut/stashed).
+        // Otherwise return Unknown without retrying Enter.
         let deadline = Instant::now() + ENTER_CONFIRM_TIMEOUT;
         loop {
             if let Some(snap) = self.session.transport.terminal().loop_status_snapshot(None) {
-                if snap.report_seq > before_seq {
-                    return (crate::loops::EnterConfirm::Confirmed, snap.report_seq);
+                let current_job = snap.job_id.zip(snap.job_generation);
+                if current_job != Some(expected_job) {
+                    return (crate::loops::EnterConfirm::Unknown, before_seq);
                 }
-            }
-            if let Some(b) = read_loop_input_box(&self.session) {
-                if !b.menu && !b.shell && matches!(b.content, Content::Empty) {
-                    let seq = self
-                        .session
-                        .transport
-                        .terminal()
-                        .loop_status_snapshot(None)
-                        .map_or(before_seq, |s| s.report_seq);
-                    return (crate::loops::EnterConfirm::Confirmed, seq);
+                let fresh_root_working = snap.report_seq > before_seq
+                    && !snap.from_ack
+                    && snap.state == Some(State::Working);
+                if fresh_root_working {
+                    let box_cleared = matches!(
+                        read_loop_input_box(&self.session).as_ref(),
+                        Some(b)
+                            if !b.menu
+                                && !b.shell
+                                && !b.cut
+                                && !b.stashed
+                                && matches!(b.content, Content::Empty)
+                    );
+                    if box_cleared {
+                        return (crate::loops::EnterConfirm::Confirmed, snap.report_seq);
+                    }
                 }
             }
             let now = Instant::now();
@@ -3674,20 +3727,79 @@ mod tests {
         state.shutdown();
     }
 
+    fn box_state_kind(state: &crate::loops::BoxState) -> &'static str {
+        use crate::loops::BoxState;
+        match state {
+            BoxState::Empty => "empty",
+            BoxState::Draft(_) => "draft",
+            BoxState::HalfLine => "half_line",
+            BoxState::Menu => "menu",
+            BoxState::ShellMode => "shell",
+            BoxState::Unknown => "unknown",
+        }
+    }
+
+    fn wait_for_responder_ready(
+        state: &Arc<DaemonState>,
+        info: &SessionInfo,
+        expect_empty: bool,
+    ) -> crate::loops::TabObservation {
+        use crate::loops::{BoxState, LoopTabPort};
+
+        let session = state.get_managed(info.id).expect("managed session");
+        let port = state.loop_tab_port(info.id).expect("port");
+        let notifier = state.status_notifier();
+        let (lock, cv) = &*notifier;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let bp = session.transport.terminal().bracketed_paste_enabled();
+            let obs = port.observe();
+            let box_ready = if expect_empty {
+                matches!(obs.box_state, BoxState::Empty)
+            } else {
+                matches!(obs.box_state, BoxState::Draft(ref s) if s == "hello loop")
+            };
+            if bp && obs.live_job.is_some() && obs.report_seq > 0 && box_ready {
+                return obs;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                panic!(
+                    "synthetic responder not ready within 2s: bp={bp}, has_live_job={}, report_seq={}, box_kind={}",
+                    obs.live_job.is_some(),
+                    obs.report_seq,
+                    box_state_kind(&obs.box_state),
+                );
+            }
+            let remaining = (deadline - now).min(Duration::from_millis(20));
+            let (next, _) = cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+        }
+    }
+
     fn spawn_responder_claude_box_in_daemon(
         after_enter_printf: &str,
     ) -> (Arc<DaemonState>, SessionInfo) {
         let state = Arc::new(DaemonState::new());
         let edge = "─".repeat(80);
-        // Draws a real Claude Code box containing "hello loop", waits until
-        // Enter (\r) arrives, then emits `after_enter_printf` and stays alive.
-        let script = format!(
+        // Launch the synthetic TUI inside an independent foreground process
+        // group via `set -m` so OSC 7501 reports carry a real non-shell
+        // `sender` (PGID) and verifiable `leader_born` generation.
+        let inner = format!(
             "printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ hello loop\\r\\n%s\\r\\nready\\033[2;13H' '{edge}' '{edge}'; \
              IFS= read -r _unused; \
              printf {after_enter_printf}; \
              exec /bin/cat"
         );
-        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args(["-c", &script]);
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
+            "-c",
+            "set -m; /bin/sh -c \"$1\" rusterm-fg",
+            "rusterm-shell",
+            &inner,
+        ]);
         options.alone();
         let info = state
             .spawn_session(SpawnSessionRequest::from_options(
@@ -3696,23 +3808,7 @@ mod tests {
                 false,
             ))
             .expect("spawn synthetic responder in daemon");
-        let session = state.get_managed(info.id).expect("managed session");
-        let notifier = state.status_notifier();
-        let (lock, cv) = &*notifier;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        while !session.transport.terminal().bracketed_paste_enabled() {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let remaining = (deadline - now).min(Duration::from_millis(20));
-            let (next, _) = cv
-                .wait_timeout(guard, remaining)
-                .unwrap_or_else(PoisonError::into_inner);
-            guard = next;
-        }
-        assert!(session.transport.terminal().bracketed_paste_enabled());
+        let _obs = wait_for_responder_ready(&state, &info, false);
         (state, info)
     }
 
@@ -3725,15 +3821,25 @@ mod tests {
             "'\\033]7501;state=working:app=claude-code\\007\\033[2J\\033[H{edge}\\r\\n❯ \\r\\n{edge}\\r\\nworking\\033[2;3H'"
         );
         let (state, info) = spawn_responder_claude_box_in_daemon(&after);
+        state.apply_asking_snapshot(Some(&[]));
         let port = state.loop_tab_port(info.id).expect("port");
-        let before_seq = port.observe().report_seq;
+        let before = port.observe();
+        assert_eq!(before.question, crate::loops::QuestionState::None);
+        assert!(before.live_job.is_some());
+        let before_seq = before.report_seq;
         port.paste_only("hello loop").expect("paste ok");
 
         let (confirm, seq) = port.confirm_and_submit_enter();
+        let after_obs = port.observe();
+        assert_eq!(
+            after_obs.live_job, before.live_job,
+            "responder must keep same foreground job and generation"
+        );
         assert_eq!(
             confirm,
             EnterConfirm::Confirmed,
-            "cleared box plus new root Working report must confirm Enter once"
+            "cleared box plus new root Working report must confirm Enter once (seq={seq}, before_seq={before_seq}, box_kind={})",
+            box_state_kind(&after_obs.box_state),
         );
         assert!(seq > before_seq);
         let _keys = port.drain_buffered_human_keys();
@@ -3748,9 +3854,17 @@ mod tests {
         let after = "'\\033]7501;state=idle:app=claude-code\\007'";
         let (state, info) = spawn_responder_claude_box_in_daemon(after);
         let port = state.loop_tab_port(info.id).expect("port");
+        let before = port.observe();
+        assert!(before.live_job.is_some());
         port.paste_only("hello loop").expect("paste ok");
 
         let (confirm, _seq) = port.confirm_and_submit_enter();
+        let after_obs = port.observe();
+        assert_eq!(after_obs.live_job, before.live_job);
+        assert!(
+            after_obs.report_seq > before.report_seq,
+            "fixture must actually read Enter and emit a newer Idle report"
+        );
         assert_eq!(
             confirm,
             EnterConfirm::Unknown,
@@ -3762,16 +3876,27 @@ mod tests {
 
     #[test]
     fn managed_port_enter_requires_new_root_working_not_just_cleared_box() {
-        use crate::loops::{EnterConfirm, LoopTabPort};
+        use crate::loops::{BoxState, EnterConfirm, LoopTabPort};
 
         let edge = "─".repeat(80);
         // Clears box to empty on Enter WITHOUT emitting any new Working report.
         let after = format!("'\\033[2J\\033[H{edge}\\r\\n❯ \\r\\n{edge}\\r\\nready\\033[2;3H'");
         let (state, info) = spawn_responder_claude_box_in_daemon(&after);
+        state.apply_asking_snapshot(Some(&[]));
         let port = state.loop_tab_port(info.id).expect("port");
+        let before = port.observe();
+        assert_eq!(before.question, crate::loops::QuestionState::None);
+        assert!(before.live_job.is_some());
         port.paste_only("hello loop").expect("paste ok");
 
         let (confirm, _seq) = port.confirm_and_submit_enter();
+        let after_obs = port.observe();
+        assert_eq!(after_obs.live_job, before.live_job);
+        assert!(
+            matches!(after_obs.box_state, BoxState::Empty),
+            "fixture must actually read Enter and clear box (got {})",
+            box_state_kind(&after_obs.box_state),
+        );
         assert_eq!(
             confirm,
             EnterConfirm::Unknown,
@@ -3783,7 +3908,7 @@ mod tests {
 
     #[test]
     fn managed_port_enter_rejects_subtask_only_working_even_when_box_cleared() {
-        use crate::loops::{EnterConfirm, LoopTabPort};
+        use crate::loops::{BoxState, EnterConfirm, LoopTabPort};
 
         let edge = "─".repeat(80);
         // Clears box and emits ONLY a subtask Working (no new root Working).
@@ -3791,10 +3916,21 @@ mod tests {
             "'\\033]7501;id=sub1:state=working:app=claude-code\\007\\033[2J\\033[H{edge}\\r\\n❯ \\r\\n{edge}\\r\\nworking\\033[2;3H'"
         );
         let (state, info) = spawn_responder_claude_box_in_daemon(&after);
+        state.apply_asking_snapshot(Some(&[]));
         let port = state.loop_tab_port(info.id).expect("port");
+        let before = port.observe();
+        assert_eq!(before.question, crate::loops::QuestionState::None);
+        assert!(before.live_job.is_some());
         port.paste_only("hello loop").expect("paste ok");
 
         let (confirm, _seq) = port.confirm_and_submit_enter();
+        let after_obs = port.observe();
+        assert_eq!(after_obs.live_job, before.live_job);
+        assert!(
+            matches!(after_obs.box_state, BoxState::Empty),
+            "fixture must actually read Enter and clear box (got {})",
+            box_state_kind(&after_obs.box_state),
+        );
         assert_eq!(
             confirm,
             EnterConfirm::Unknown,
@@ -3810,23 +3946,29 @@ mod tests {
 
         let state = Arc::new(DaemonState::new());
         let edge = "─".repeat(80);
-        // Draws an empty box first with PTY echo/canonical mode disabled and a
+        // Launch inside an independent foreground process group (`set -m`),
+        // draw an empty box first with PTY echo/canonical mode disabled and a
         // bounded read timeout (2.0s). Only after reading the exact 22-byte
         // bracketed paste (`\x1b[200~hello loop\x1b[201~`) without waiting for
-        // Enter does it wait 40ms and render "❯ hello loop".
-        let script = format!(
-            "stty -echo -icanon -isig min 0 time 20; \
+        // Enter does it wait 40ms and update row 2 in-place (no full-screen clear).
+        let inner = format!(
+            "stty -echo -icanon -isig min 0 time 20 || {{ printf '\\033[2;1H\\033[K❯ STTY_FAILED\\033[2;14H'; exit 1; }}; \
              printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ \\r\\n%s\\r\\nready\\033[2;3H' '{edge}' '{edge}'; \
              got=$(dd bs=1 count=22 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
              if [ \"$got\" = '1b5b3230307e68656c6c6f206c6f6f701b5b3230317e' ]; then \
                sleep 0.04; \
-               printf '\\033[2J\\033[H%s\\r\\n❯ hello loop\\r\\n%s\\r\\nready\\033[2;13H' '{edge}' '{edge}'; \
+               printf '\\033[2;1H\\033[K❯ hello loop\\033[2;13H'; \
              else \
-               printf '\\033[2J\\033[H%s\\r\\n❯ PASTE_MISMATCH\\r\\n%s\\r\\nready\\033[2;17H' '{edge}' '{edge}'; \
+               printf '\\033[2;1H\\033[K❯ PASTE_MISMATCH\\033[2;17H'; \
              fi; \
              exec /bin/cat"
         );
-        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args(["-c", &script]);
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
+            "-c",
+            "set -m; /bin/sh -c \"$1\" rusterm-fg",
+            "rusterm-shell",
+            &inner,
+        ]);
         options.alone();
         let info = state
             .spawn_session(SpawnSessionRequest::from_options(
@@ -3835,37 +3977,41 @@ mod tests {
                 false,
             ))
             .expect("spawn delayed echo responder");
-        let session = state.get_managed(info.id).expect("managed session");
-        let notifier = state.status_notifier();
-        let (lock, cv) = &*notifier;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        while !session.transport.terminal().bracketed_paste_enabled() {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let remaining = (deadline - now).min(Duration::from_millis(20));
-            let (next, _) = cv
-                .wait_timeout(guard, remaining)
-                .unwrap_or_else(PoisonError::into_inner);
-            guard = next;
-        }
-        drop(guard);
-        assert!(session.transport.terminal().bracketed_paste_enabled());
+        let before = wait_for_responder_ready(&state, &info, true);
+        // Fresh sessions start with QuestionState::Unverifiable (fail-closed).
+        // Inject an explicit synthetic snapshot confirming no open questions.
+        state.apply_asking_snapshot(Some(&[]));
 
         let port = state.loop_tab_port(info.id).expect("port");
+        assert_eq!(port.observe().question, crate::loops::QuestionState::None);
+        let pre_before = port.pre_enter_observe("hello loop");
         assert!(
-            !port
-                .pre_enter_observe("hello loop")
-                .pasted_text_matches_verbatim,
-            "fake TUI must not render expected text before receiving bracketed paste"
+            !pre_before.new_prompt_or_menu_or_shell,
+            "baseline with explicit empty asking snapshot must not be blocked"
+        );
+        assert!(
+            !pre_before.pasted_text_matches_verbatim,
+            "fake TUI must not render expected text before receiving bracketed paste (has_live_job={}, report_seq={}, box_kind={})",
+            pre_before.live_job.is_some(),
+            before.report_seq,
+            box_state_kind(&port.observe().box_state),
         );
         port.paste_only("hello loop").expect("paste ok");
+        let pre_after = port.pre_enter_observe("hello loop");
+        let obs_after = port.observe();
         assert!(
-            port.pre_enter_observe("hello loop")
-                .pasted_text_matches_verbatim,
-            "bounded wait inside pre_enter_observe must catch short delayed verbatim echo"
+            !pre_after.new_prompt_or_menu_or_shell,
+            "delayed echo check must remain unblocked (box_kind={}, has_live_job={})",
+            box_state_kind(&obs_after.box_state),
+            obs_after.live_job.is_some(),
+        );
+        assert!(
+            pre_after.pasted_text_matches_verbatim,
+            "bounded wait inside pre_enter_observe must catch short delayed verbatim echo (box_kind={}, report_seq={}, has_live_job={}, blocked={})",
+            box_state_kind(&obs_after.box_state),
+            obs_after.report_seq,
+            obs_after.live_job.is_some(),
+            pre_after.new_prompt_or_menu_or_shell,
         );
         assert!(
             !port
