@@ -66,6 +66,18 @@ impl BlockKind {
     }
 }
 
+/// Raw OSC 7501 snapshot for loop delivery gates (never derived from acked UI state).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoopStatusSnapshot {
+    pub report_seq: u64,
+    pub state: Option<State>,
+    pub from_ack: bool,
+    pub any_working_or_blocked: bool,
+    /// Process group (`sender`) and leader start timestamp (`born_us`) when known.
+    pub job_id: Option<u32>,
+    pub job_generation: Option<u64>,
+}
+
 /// The most urgent record of a terminal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramStatus {
@@ -697,6 +709,16 @@ impl Records {
 
     pub fn keeps_any(&self) -> bool {
         !self.kept.is_empty()
+    }
+
+    /// Returns the raw loop-gate status snapshot, or `None` until implemented
+    /// (fail-closed).
+    #[allow(dead_code)]
+    pub fn loop_status_snapshot(
+        &self,
+        _expected_job: Option<(i32, u64)>,
+    ) -> Option<LoopStatusSnapshot> {
+        None
     }
 
     /// Whether something of the job `job` is kept.
@@ -1520,5 +1542,70 @@ mod tests {
         let long_csi = format!("\x1b[>{}u", "1".repeat(CSI_LIMIT + 8));
         assert!(scan_all(long_csi.as_bytes()).is_empty());
         assert!(scan_all(b"\x1b[1\x01u").is_empty());
+    }
+
+    #[test]
+    fn loop_status_snapshot_tracks_raw_seq_and_blocks_post_ack_idle() {
+        let mut all = Records::default();
+        all.apply(parsed("state=working:app=agy").unwrap(), Some(42));
+        all.apply(parsed("state=done:app=agy").unwrap(), Some(42));
+
+        let done = all
+            .loop_status_snapshot(None)
+            .expect("loop_status_snapshot implemented");
+        assert_eq!(done.report_seq, 2);
+        assert_eq!(done.state, Some(State::Done));
+        assert!(!done.from_ack);
+
+        // Once seen() converts Done -> Idle, loops MUST see from_ack == true.
+        all.seen();
+        let acked = all
+            .loop_status_snapshot(None)
+            .expect("loop_status_snapshot after seen");
+        assert_eq!(acked.report_seq, 2);
+        assert_eq!(acked.state, Some(State::Idle));
+        assert!(acked.from_ack);
+
+        // A genuinely new Working -> Idle report clears from_ack and advances report_seq.
+        all.apply(parsed("state=working:app=agy").unwrap(), Some(42));
+        all.apply(parsed("state=idle:app=agy").unwrap(), Some(42));
+        let fresh_idle = all
+            .loop_status_snapshot(None)
+            .expect("loop_status_snapshot after fresh idle");
+        assert_eq!(fresh_idle.report_seq, 4);
+        assert_eq!(fresh_idle.state, Some(State::Idle));
+        assert!(!fresh_idle.from_ack);
+    }
+
+    #[test]
+    fn loop_status_snapshot_flags_any_working_or_blocked_subtask() {
+        let all_working = records(&["state=done:app=agy", "id=sub1:state=working"]);
+        let snap_working = all_working
+            .loop_status_snapshot(None)
+            .expect("loop_status_snapshot implemented");
+        assert!(snap_working.any_working_or_blocked);
+
+        let all_blocked = records(&["state=done:app=agy", "id=sub2:state=blocked:kind=question"]);
+        let snap_blocked = all_blocked
+            .loop_status_snapshot(None)
+            .expect("loop_status_snapshot implemented");
+        assert!(snap_blocked.any_working_or_blocked);
+    }
+
+    #[test]
+    fn loop_status_snapshot_detects_pid_reuse_with_different_born_generation() {
+        let all = job_reports("state=done:app=agy", &[runs(42, 1_000)]);
+        let matching = all
+            .loop_status_snapshot(Some((42, 1_000)))
+            .expect("loop_status_snapshot matching");
+        assert_eq!(matching.job_id, Some(42));
+        assert_eq!(matching.job_generation, Some(1_000));
+
+        // Same PID 42 with a different start timestamp (2_000) MUST NOT match 1_000.
+        let reused = all.loop_status_snapshot(Some((42, 2_000)));
+        assert!(
+            reused.is_none_or(|s| s.job_generation != Some(2_000)),
+            "PID reuse with a different born timestamp must not match expected generation"
+        );
     }
 }

@@ -228,6 +228,31 @@ pub trait SessionTransport: Send + Sync {
     /// False while the screen is one from before the session was hidden, and
     /// changed since. A click must not act on it.
     fn is_current(&self) -> bool;
+
+    /// Controlled two-phase loop paste (bracketed paste only; no 35 ms blind
+    /// Enter, no `Ctrl+S` draft stashing, no Backspace clearing of whitespace).
+    /// Fails closed with `Unsupported` until implemented.
+    fn loop_paste_only(&self, _text: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "two-phase loop paste not implemented",
+        ))
+    }
+
+    /// Submits one `\r` only after the caller has re-verified foreground
+    /// identity, verbatim paste, and input state under the per-tab lock.
+    /// Fails closed with `Unsupported` until implemented.
+    fn loop_submit_enter_if_locked(&self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "two-phase loop enter not implemented",
+        ))
+    }
+
+    /// Whether the user's last keystroke left a half-written line (fail-closed `true`).
+    fn user_half_written(&self) -> bool {
+        true
+    }
 }
 
 /// In-process [`SessionTransport`] backed directly by a local [`Terminal`].
@@ -533,5 +558,64 @@ impl SessionTransport for InProcessTransport {
 
     fn is_current(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::home::Alone;
+    use crate::terminal::SpawnOptions;
+
+    fn spawn_cat_transport() -> InProcessTransport {
+        let mut opts = SpawnOptions::new("/bin/cat", "/tmp");
+        opts.alone();
+        let terminal = Terminal::spawn(opts, || {}).expect("spawn isolated /bin/cat");
+        InProcessTransport::new(terminal)
+    }
+
+    #[test]
+    fn in_process_two_phase_loop_paste_and_enter_do_not_blind_submit_or_bump_user_seq() {
+        let transport = spawn_cat_transport();
+        let seq_before = transport.user_input_seq();
+
+        transport
+            .loop_paste_only("hello loop")
+            .expect("loop_paste_only implemented");
+        assert_eq!(
+            transport.user_input_seq(),
+            seq_before,
+            "loop_paste_only must not increment user_input_seq"
+        );
+
+        transport
+            .loop_submit_enter_if_locked()
+            .expect("loop_submit_enter_if_locked implemented");
+        assert_eq!(
+            transport.user_input_seq(),
+            seq_before,
+            "loop_submit_enter_if_locked must not increment user_input_seq"
+        );
+        transport.terminate();
+    }
+
+    #[test]
+    fn in_process_user_half_written_tracks_incomplete_and_submitted_lines() {
+        let transport = spawn_cat_transport();
+        assert!(
+            !transport.user_half_written(),
+            "fresh terminal must not report half_written"
+        );
+
+        transport.write_user(b"abc").expect("write partial");
+        assert!(transport.user_half_written());
+
+        // Whitespace-only input must remain untouched (never auto-cleared) and tracked.
+        transport.write_user(b"\r").expect("submit");
+        assert!(!transport.user_half_written());
+
+        transport.write_user(b"   ").expect("whitespace draft");
+        assert!(transport.user_half_written());
+        transport.terminate();
     }
 }
