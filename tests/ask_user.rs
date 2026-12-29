@@ -2447,9 +2447,12 @@ fn arrow_up_down_moves_within_question_and_left_right_switches_questions_with_im
 
     // Draft own answer + focus index survive ArrowRight -> ArrowRight -> ArrowLeft -> ArrowLeft.
     write_own(&mut window, "Custom scope");
+    // All arrows stay inside the own-answer field (never jump to options).
     window.key(Key::ArrowUp, Modifiers::default());
-    assert_eq!(window.focused().as_deref(), Some("ask-option-2"));
-    window.key(Key::ArrowUp, Modifiers::default());
+    assert_eq!(window.focused().as_deref(), Some("ask-own"));
+    // Return focus to options via Cmd+J, then move to option 1.
+    window.key(Key::Character("j".into()), command_j());
+    window.key(Key::ArrowDown, Modifiers::default());
     assert_eq!(window.focused().as_deref(), Some("ask-option-1"));
 
     window.key(Key::ArrowRight, Modifiers::default());
@@ -2531,9 +2534,9 @@ fn multiple_choice_enter_adds_focused_item_without_clearing_and_next_keeps_exist
     window.key(Key::Enter, Modifiers::default());
     assert!(window.texts().contains("When should notifications fire?"));
 
-    // Toggle option 0 via Space, focus unchecked option 1 via ArrowDown, press Enter:
+    // Toggle option 0 via native Key::Space (down + up), focus unchecked option 1 via ArrowDown, press Enter:
     // adds option 1 without removing option 0, and advances to Q3!
-    window.key(Key::Character(" ".into()), Modifiers::default());
+    press_and_release_space(&mut window);
     window.key(Key::ArrowDown, Modifiers::default());
     window.key(Key::Enter, Modifiers::default());
     assert!(window.texts().contains("How much detail to show?"));
@@ -2766,4 +2769,613 @@ fn options_stack_vertically_on_wide_windows_with_compact_rows_and_shortcut_hints
     }
     window.press("ask-close");
     window.answer_of(asked_long);
+}
+
+fn stroke_key(
+    window: &mut Window,
+    key: Key,
+    text: Option<&str>,
+    modifiers: Modifiers,
+    repeat: bool,
+) -> surface_app::KeyOutcome {
+    let mut stroke = surface_app::KeyStroke::new(Some(key), modifiers).with_repeat(repeat);
+    if let Some(t) = text {
+        stroke = stroke.with_text(t);
+    }
+    let outcome = window
+        .harness
+        .runtime_mut()
+        .key_stroke(&stroke, || None)
+        .expect("key_stroke");
+    if let surface_app::KeyOutcome::Dispatch(ref ev) = outcome {
+        window
+            .harness
+            .runtime_mut()
+            .dispatch(ev.clone())
+            .expect("dispatch");
+    }
+    window.harness.settle(Duration::from_millis(20), LIMIT);
+    window.harness.draw();
+    outcome
+}
+
+fn release_key(window: &mut Window, key: Key) {
+    window.harness.runtime_mut().release_key(&key);
+    window.harness.settle(Duration::from_millis(20), LIMIT);
+    window.harness.draw();
+}
+
+fn focus_id(window: &mut Window, id: &str) {
+    let runtime = window.harness.runtime_mut();
+    runtime.queue().focus(id);
+    runtime.flush().expect("flush focus");
+    window.harness.draw();
+    assert_eq!(window.focused().as_deref(), Some(id), "expected focus on {id}");
+}
+
+fn press_and_release_space(window: &mut Window) {
+    stroke_key(window, Key::Space, Some(" "), Modifiers::default(), false);
+    release_key(window, Key::Space);
+}
+
+#[test]
+fn single_question_click_focuses_answer_and_allows_repick() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &login());
+    window.shows("ask-panel");
+
+    window.press("ask-option-0");
+    assert!(window.has("ask-panel"), "clicking must not send immediately");
+    assert_eq!(
+        window.focused().as_deref(),
+        Some("ask-send"),
+        "single-question single-choice click must focus Answer"
+    );
+
+    // User can still change the choice before pressing Answer.
+    window.press("ask-option-1");
+    assert!(window.has("ask-panel"), "re-pick must not send immediately");
+    assert_eq!(window.focused().as_deref(), Some("ask-send"));
+
+    window.press("ask-send");
+    let answer = window.answer_of(asked);
+    assert_eq!(answer["answers"][0]["chosen"], json!(["Email"]));
+}
+
+#[test]
+fn native_space_and_enter_respect_confirmation_guards_and_act_once() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &login());
+    window.shows("ask-panel");
+
+    // Single-question confirmation (Answer): Enter picks option 0 and focuses ask-send.
+    window.key(Key::Character("j".into()), command_j());
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    assert!(window.has("ask-panel"));
+    assert_eq!(window.focused().as_deref(), Some("ask-send"));
+
+    // Within 220ms guard: plain Enter, repeat Enter, and native Space down+repeat+up must NOT send.
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), true);
+    stroke_key(
+        &mut window,
+        Key::Space,
+        Some(" "),
+        Modifiers::default(),
+        false,
+    );
+    stroke_key(
+        &mut window,
+        Key::Space,
+        Some(" "),
+        Modifiers::default(),
+        true,
+    );
+    release_key(&mut window, Key::Space);
+    assert!(
+        window.has("ask-panel"),
+        "plain Enter, repeat Enter, and native Space must not bypass single-question guard"
+    );
+
+    // After 250ms: held Enter repeat STILL must not send.
+    let_pass(&mut window, Duration::from_millis(250));
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), true);
+    assert!(
+        window.has("ask-panel"),
+        "held Enter repeat must not submit after guard expires"
+    );
+
+    // After guard expires, native Space press + release submits once.
+    press_and_release_space(&mut window);
+    let answer = window.answer_of(asked);
+    assert_eq!(answer["answers"][0]["chosen"], json!(["Google"]));
+
+    // Multi-question: native Space on single-choice Q1 advances once to Q2 (not Q3).
+    let asked = caller.ask(&[], &three_questions());
+    window.shows("ask-panel");
+    window.key(Key::Character("j".into()), command_j());
+    press_and_release_space(&mut window);
+    assert!(
+        window.texts().contains("When should notifications fire?"),
+        "native Space on Q1 must advance once to Q2: {}",
+        window.texts()
+    );
+
+    // Complete Q2 and Q3 to enter Review, then test immediate guards on Review.
+    window.press("ask-option-0");
+    window.press("ask-send");
+    window.press("ask-option-0");
+    window.shows("ask-row-2");
+    assert_eq!(window.focused().as_deref(), Some("ask-send"));
+
+    // Within 220ms of entering Review: plain Enter, repeat Enter, and native Space must NOT send.
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), true);
+    stroke_key(
+        &mut window,
+        Key::Space,
+        Some(" "),
+        Modifiers::default(),
+        false,
+    );
+    stroke_key(
+        &mut window,
+        Key::Space,
+        Some(" "),
+        Modifiers::default(),
+        true,
+    );
+    release_key(&mut window, Key::Space);
+    assert!(
+        window.has("ask-panel"),
+        "plain Enter, repeat Enter, and native Space must not bypass Review guard"
+    );
+
+    // After 250ms: native Space press + release submits once.
+    let_pass(&mut window, Duration::from_millis(250));
+    press_and_release_space(&mut window);
+    let answer = window.answer_of(asked);
+    assert_eq!(answer["result"], "answered");
+}
+
+#[test]
+fn review_top_tabs_edit_with_backup_cancel_lock_and_return_guard() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &three_questions());
+    window.shows("ask-panel");
+
+    window.press("ask-option-0");
+    window.press("ask-option-0");
+    write_own(&mut window, "Keep this note");
+    window.press("ask-send");
+    window.press("ask-option-0");
+    window.shows("ask-row-2");
+
+    // Click top tab ask-tab-1 from Review -> enters edit mode with backup and lock.
+    window.press("ask-tab-1");
+    window.shows("ask-cancel");
+    assert!(window.texts().contains("When should notifications fire?"));
+
+    // Top tabs and ArrowLeft/ArrowRight must stay locked during edit mode.
+    window.key(Key::ArrowLeft, Modifiers::default());
+    assert!(window.texts().contains("When should notifications fire?"));
+    let _ = window.harness.runtime_mut().activate("ask-tab-0");
+    window.harness.draw();
+    assert!(window.texts().contains("When should notifications fire?"));
+
+    // Modify picks and own answer, then Cancel -> restores both and arms return guard.
+    window.press("ask-option-0"); // uncheck Waiting
+    window.press("ask-option-2"); // check Failed
+    write_own(&mut window, "Temporary change");
+    window.press("ask-cancel");
+    window.shows("ask-row-2");
+    assert!(
+        window.texts().contains("Waiting, Keep this note"),
+        "Cancel from tab-edit must restore picks and own answer: {}",
+        window.texts()
+    );
+
+    // Returning to Review via Cancel must arm Enter/Space guard.
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    press_and_release_space(&mut window);
+    assert!(
+        window.has("ask-panel"),
+        "Returning to Review via Cancel must guard against immediate Enter/Space"
+    );
+
+    // Verify own answer is truly cleared (not written as empty) when single-choice option is picked.
+    window.press("ask-tab-0");
+    window.shows("ask-cancel");
+    write_own(&mut window, "Draft custom");
+    window.press("ask-option-1");
+    window.shows("ask-row-2");
+    // Returning to Review via update must also guard against immediate Enter/Space.
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    press_and_release_space(&mut window);
+    assert!(
+        window.has("ask-panel"),
+        "Returning to Review via update must guard against immediate Enter/Space"
+    );
+
+    // Re-open Q1 and confirm the own-answer field is actually empty.
+    window.press("ask-tab-0");
+    window.shows("ask-own");
+    window.harness.runtime_mut().activate("ask-own").unwrap();
+    window.harness.draw();
+    let snap = window
+        .harness
+        .runtime()
+        .input_snapshot()
+        .expect("ask-own snapshot");
+    assert_eq!(snap.value, "", "own-answer field must be genuinely empty");
+    window.press("ask-cancel");
+    window.shows("ask-row-2");
+
+    let_pass(&mut window, Duration::from_millis(250));
+    window.press("ask-send");
+    let answer = window.answer_of(asked);
+    assert_eq!(
+        answer["answers"][0],
+        json!({"name": "Scope", "chosen": ["All"], "own": null})
+    );
+    assert_eq!(
+        answer["answers"][1],
+        json!({"name": "Timing", "chosen": ["Waiting"], "own": "Keep this note"})
+    );
+}
+
+#[test]
+fn non_input_controls_support_arrows_and_digits_while_own_field_keeps_arrows_and_ime() {
+    use surface_app::{Event, ImeEvent, KeyOutcome};
+
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &three_questions());
+    window.shows("ask-panel");
+
+    // Non-input controls: ask-tab-0 supports ArrowRight/Left and digits.
+    focus_id(&mut window, "ask-tab-0");
+    stroke_key(
+        &mut window,
+        Key::Character("2".into()),
+        Some("2"),
+        Modifiers::default(),
+        false,
+    );
+    assert_eq!(window.focused().as_deref(), Some("ask-option-1"));
+    focus_id(&mut window, "ask-tab-0");
+    stroke_key(
+        &mut window,
+        Key::ArrowRight,
+        None,
+        Modifiers::default(),
+        false,
+    );
+    assert!(
+        window.texts().contains("When should notifications fire?"),
+        "ArrowRight from ask-tab-0 must switch to Q2"
+    );
+
+    // On Q2 (multi-choice), ask-back supports digits (toggle+focus) and ArrowLeft/ArrowRight.
+    focus_id(&mut window, "ask-back");
+    stroke_key(
+        &mut window,
+        Key::Character("2".into()),
+        Some("2"),
+        Modifiers::default(),
+        false,
+    );
+    assert_eq!(window.focused().as_deref(), Some("ask-option-1"));
+    assert!(window.texts().contains("1 chosen"));
+
+    focus_id(&mut window, "ask-back");
+    stroke_key(
+        &mut window,
+        Key::ArrowRight,
+        None,
+        Modifiers::default(),
+        false,
+    );
+    assert!(
+        window.texts().contains("How much detail to show?"),
+        "ArrowRight from ask-back must switch to Q3"
+    );
+
+    // From Q3 back to Q2, ask-send (Next) supports ArrowLeft/Right and digits.
+    stroke_key(
+        &mut window,
+        Key::ArrowLeft,
+        None,
+        Modifiers::default(),
+        false,
+    );
+    assert!(window.texts().contains("When should notifications fire?"));
+    focus_id(&mut window, "ask-send");
+    stroke_key(
+        &mut window,
+        Key::Character("3".into()),
+        Some("3"),
+        Modifiers::default(),
+        false,
+    );
+    assert!(
+        window.texts().contains("2 chosen"),
+        "Digit from ask-send on multi-choice must toggle option 3"
+    );
+    focus_id(&mut window, "ask-send");
+    stroke_key(
+        &mut window,
+        Key::ArrowLeft,
+        None,
+        Modifiers::default(),
+        false,
+    );
+    assert!(
+        window.texts().contains("Which tabs need notifications?"),
+        "ArrowLeft from ask-send must switch to Q1"
+    );
+
+    // Own-answer field: all 4 arrow keys stay with text cursor; ArrowLeft moves caret inside text.
+    write_own(&mut window, "ab");
+    stroke_key(
+        &mut window,
+        Key::ArrowLeft,
+        None,
+        Modifiers::default(),
+        false,
+    );
+    types(&mut window, "X");
+    let val = window
+        .harness
+        .runtime()
+        .input_snapshot()
+        .expect("own input")
+        .value;
+    assert_eq!(val, "aXb", "ArrowLeft inside ask-own must move text cursor");
+    for arrow in [
+        Key::ArrowRight,
+        Key::ArrowUp,
+        Key::ArrowDown,
+        Key::ArrowLeft,
+    ] {
+        stroke_key(&mut window, arrow, None, Modifiers::default(), false);
+        assert_eq!(
+            window.focused().as_deref(),
+            Some("ask-own"),
+            "all arrows inside ask-own must keep focus in the text field"
+        );
+    }
+
+    // Complete answers to reach Review, test ask-back ArrowLeft/ArrowRight on Review and digits ignored on Review.
+    window.press("ask-option-0");
+    window.press("ask-send"); // Q2 already has 2 chosen -> Q3
+    window.press("ask-option-0"); // Q3 -> Review
+    window.shows("ask-row-2");
+    focus_id(&mut window, "ask-back");
+    stroke_key(
+        &mut window,
+        Key::Character("1".into()),
+        Some("1"),
+        Modifiers::default(),
+        false,
+    );
+    assert!(
+        window.has("ask-row-2"),
+        "digits must do nothing on Review"
+    );
+    stroke_key(
+        &mut window,
+        Key::ArrowRight,
+        None,
+        Modifiers::default(),
+        false,
+    );
+    assert!(
+        window.has("ask-row-2"),
+        "ArrowRight on Review must stay on Review"
+    );
+    stroke_key(
+        &mut window,
+        Key::ArrowLeft,
+        None,
+        Modifiers::default(),
+        false,
+    );
+    assert!(
+        window.texts().contains("How much detail to show?"),
+        "ArrowLeft from ask-back on Review must return to Q3"
+    );
+
+    // Edit Q1 from Review -> ask-cancel supports digits and locks ArrowLeft/ArrowRight.
+    window.press("ask-option-0");
+    window.shows("ask-row-2");
+    window.press("ask-row-0");
+    window.shows("ask-cancel");
+    focus_id(&mut window, "ask-cancel");
+    stroke_key(
+        &mut window,
+        Key::ArrowRight,
+        None,
+        Modifiers::default(),
+        false,
+    );
+    assert!(
+        window.texts().contains("Which tabs need notifications?"),
+        "ArrowRight from ask-cancel must stay locked during edit"
+    );
+    stroke_key(
+        &mut window,
+        Key::Character("2".into()),
+        Some("2"),
+        Modifiers::default(),
+        false,
+    );
+    assert_eq!(
+        window.focused().as_deref(),
+        Some("ask-option-1"),
+        "Digit from ask-cancel must focus option 2"
+    );
+    window.press("ask-cancel");
+    window.press("ask-close");
+    window.answer_of(asked);
+
+    // Single-choice question with option already picked + empty own-answer field:
+    // Enter in empty ask-own must NOT send or advance with the old option!
+    let asked = caller.ask(&[], &login());
+    window.shows("ask-panel");
+    window.press("ask-option-0");
+    window.harness.runtime_mut().activate("ask-own").unwrap();
+    window.harness.draw();
+    let snap = window
+        .harness
+        .runtime()
+        .input_snapshot()
+        .expect("ask-own snapshot");
+    assert_eq!(snap.value, "");
+    let_pass(&mut window, Duration::from_millis(250));
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    assert!(
+        window.has("ask-panel"),
+        "Enter in empty ask-own on single-question must not submit old picked option"
+    );
+
+    // IME Preedit owns Enter; Commit keeps text without sending.
+    window
+        .harness
+        .runtime_mut()
+        .dispatch(Event::Ime(ImeEvent::Preedit {
+            text: "ㄇㄚ".to_owned(),
+            selection: None,
+        }))
+        .expect("ime preedit");
+    window.harness.draw();
+    let outcome = stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    assert!(
+        matches!(outcome, KeyOutcome::Composing),
+        "IME Preedit must own Enter: {outcome:?}"
+    );
+    assert!(window.has("ask-panel"));
+    window
+        .harness
+        .runtime_mut()
+        .dispatch(Event::Ime(ImeEvent::Commit("用郵件".to_owned())))
+        .expect("ime commit");
+    window.harness.draw();
+    assert!(window.has("ask-panel"), "IME Commit must not advance/send");
+    assert_eq!(
+        window
+            .harness
+            .runtime()
+            .input_snapshot()
+            .expect("own snapshot")
+            .value,
+        "用郵件"
+    );
+    window.press("ask-close");
+    window.answer_of(asked);
+
+    // Multi-question single-choice with option picked + empty own field -> Enter must not advance!
+    let asked = caller.ask(&[], &three_questions());
+    window.shows("ask-panel");
+    window.press("ask-option-0"); // Q1 -> Q2
+    window.key(Key::ArrowLeft, Modifiers::default()); // back to Q1 (option 0 picked, own empty)
+    window.harness.runtime_mut().activate("ask-own").unwrap();
+    window.harness.draw();
+    assert_eq!(
+        window
+            .harness
+            .runtime()
+            .input_snapshot()
+            .expect("own snapshot")
+            .value,
+        ""
+    );
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    assert!(
+        window.texts().contains("Which tabs need notifications?"),
+        "Enter in empty ask-own on multi-question single-choice must not advance with old pick"
+    );
+    window.press("ask-close");
+    window.answer_of(asked);
+}
+
+#[test]
+fn tab_option_focus_is_remembered_across_question_switches() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &three_questions());
+    window.shows("ask-panel");
+
+    window.key(Key::Character("j".into()), command_j());
+    assert_eq!(window.focused().as_deref(), Some("ask-option-0"));
+
+    // Tab to option 1, ArrowRight -> Q2, ArrowLeft -> Q1: must remember option 1.
+    stroke_key(&mut window, Key::Tab, None, Modifiers::default(), false);
+    assert_eq!(window.focused().as_deref(), Some("ask-option-1"));
+    stroke_key(
+        &mut window,
+        Key::ArrowRight,
+        None,
+        Modifiers::default(),
+        false,
+    );
+    assert!(window.texts().contains("When should notifications fire?"));
+    stroke_key(
+        &mut window,
+        Key::ArrowLeft,
+        None,
+        Modifiers::default(),
+        false,
+    );
+    assert_eq!(
+        window.focused().as_deref(),
+        Some("ask-option-1"),
+        "Tab focus on option 1 must survive ArrowRight/ArrowLeft"
+    );
+
+    // Tab to option 2, click ask-tab-1 -> Q2, click ask-tab-0 -> Q1: must remember option 2.
+    stroke_key(&mut window, Key::Tab, None, Modifiers::default(), false);
+    assert_eq!(window.focused().as_deref(), Some("ask-option-2"));
+    window.press("ask-tab-1");
+    window.press("ask-tab-0");
+    assert_eq!(
+        window.focused().as_deref(),
+        Some("ask-option-2"),
+        "Tab focus on option 2 must survive top-tab switch"
+    );
+
+    // Also verify direct Event::FocusNext (platform Tab without Key::Tab on_key).
+    focus_id(&mut window, "ask-option-0");
+    window
+        .harness
+        .runtime_mut()
+        .dispatch(surface_app::Event::FocusNext { reverse: false })
+        .expect("FocusNext");
+    window.harness.draw();
+    assert_eq!(window.focused().as_deref(), Some("ask-option-1"));
+    stroke_key(
+        &mut window,
+        Key::ArrowRight,
+        None,
+        Modifiers::default(),
+        false,
+    );
+    stroke_key(
+        &mut window,
+        Key::ArrowLeft,
+        None,
+        Modifiers::default(),
+        false,
+    );
+    assert_eq!(
+        window.focused().as_deref(),
+        Some("ask-option-1"),
+        "Event::FocusNext focus on option 1 must survive ArrowRight/ArrowLeft"
+    );
+
+    window.press("ask-close");
+    window.answer_of(asked);
 }
