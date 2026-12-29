@@ -140,7 +140,20 @@ pub enum CheckedRevision {
 impl CheckedRevision {
     /// Canonical revision key used for exact equality checks during review.
     pub fn key(&self) -> String {
-        unimplemented!("batch 1 TDD stub: CheckedRevision::key")
+        match self {
+            Self::Code {
+                branch, commit_sha, ..
+            } => format!("code:{branch}:{}", commit_sha.to_ascii_lowercase()),
+            Self::Artifact {
+                relative_path,
+                sha256,
+                ..
+            } => format!(
+                "artifact:{}:{}",
+                relative_path.to_string_lossy(),
+                sha256.to_ascii_lowercase()
+            ),
+        }
     }
 }
 
@@ -328,26 +341,114 @@ pub enum RetentionReason {
 impl RetentionReason {
     /// Concise Traditional Chinese reason suitable for the user-facing UI.
     pub fn plain_label(self) -> &'static str {
-        unimplemented!("batch 1 TDD stub: RetentionReason::plain_label")
+        match self {
+            Self::IsConsole => "工作區主控分頁",
+            Self::IsPinned => "已釘選分頁",
+            Self::IsShell => "一般終端分頁",
+            Self::IsPrivateTty => "暫時互動終端",
+            Self::LazyOrResumingTab => "分頁尚未啟動或正在接回",
+            Self::DefaultBranch => "目前位在主分支",
+            Self::DetachedHead => "目前不在具名分支上",
+            Self::NoReceipt => "尚未有已驗收的交件",
+            Self::NotLatestAssignment => "不是此分頁最新的任務",
+            Self::PendingReview => "等待主控確認",
+            Self::ReturnedDelivery => "已退回修改",
+            Self::BlockedReport => "目前卡住，等待協助",
+            Self::MultiTaskOpen => "同一分頁還有另一項待驗收工作",
+            Self::UnknownIdentity => "無法確認分頁與對話身分",
+            Self::StaleInstance => "分頁狀態已變更，先前確認不再適用",
+            Self::TabReopened => "分頁已重新開啟",
+            Self::ConversationReplaced => "已開始新對話",
+            Self::ConsoleChanged => "工作區主控已變更",
+            Self::InputSeqChanged => "關閉前偵測到新的輸入",
+            Self::DirtyWorktree => "還有未提交的變更",
+            Self::WorktreeCheckFailed => "目前無法確認資料夾狀態",
+            Self::NewCommitAfterReview => "驗收後又有新的提交",
+            Self::PrNotMerged => "合併請求尚未合併",
+            Self::RevisionNotInMergedPr => "已合併的請求未包含目前提交",
+            Self::PrLookupFailed => "目前無法確認合併狀態",
+            Self::ArtifactMissingOrUnverifiable => "沒有已保存的成品檔案",
+            Self::ArtifactHashMismatch => "成品檔案內容與驗收時不一致",
+            Self::AgentActive => "還在工作",
+            Self::PendingAskUser => "有等待回答的問題",
+            Self::PendingLoopOrCron => "有排程工作進行中",
+            Self::BackgroundProcessActive => "還有背景工作執行中",
+            Self::HeldTextPending => "有等待送出的訊息",
+            Self::UnsentDraftOrInput => "有尚未送出的輸入",
+            Self::InputBoxUnreadable => "目前無法確認輸入框狀態",
+            Self::DaemonUnreachable => "目前無法連線取得分頁狀態",
+            Self::StoreError => "目前無法讀取驗收紀錄",
+            Self::UndoPoolLiveFull => "最近關閉的可復原分頁已達 20 個上限",
+        }
     }
 }
 
+fn is_forbidden_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
 /// Unknown, empty, or missing identifiers MUST NEVER compare equal.
-pub fn strict_ids_equal(_left: Option<&str>, _right: Option<&str>) -> bool {
-    unimplemented!("batch 1 TDD stub: strict_ids_equal")
+pub fn strict_ids_equal(left: Option<&str>, right: Option<&str>) -> bool {
+    match (left, right) {
+        (Some(a), Some(b)) => {
+            let a = a.trim();
+            let b = b.trim();
+            !a.is_empty() && !b.is_empty() && a == b
+        }
+        _ => false,
+    }
 }
 
 /// Validates a non-empty bounded identifier with no control or bidi characters.
-pub fn validate_id(_value: &str) -> Result<(), ReceiptError> {
-    unimplemented!("batch 1 TDD stub: validate_id")
+pub fn validate_id(value: &str) -> Result<(), ReceiptError> {
+    if value.trim().is_empty() {
+        return Err(ReceiptError::InvalidInput("empty identifier"));
+    }
+    if value.len() > MAX_ID_LEN {
+        return Err(ReceiptError::InvalidInput("identifier too long"));
+    }
+    if value.chars().any(is_forbidden_char) {
+        return Err(ReceiptError::InvalidInput(
+            "identifier contains forbidden characters",
+        ));
+    }
+    Ok(())
 }
 
 /// Validates user-facing bounded text with no control or bidi override characters.
-pub fn validate_text(_value: &str, _allow_empty: bool) -> Result<(), ReceiptError> {
-    unimplemented!("batch 1 TDD stub: validate_text")
+pub fn validate_text(value: &str, allow_empty: bool) -> Result<(), ReceiptError> {
+    if !allow_empty && value.trim().is_empty() {
+        return Err(ReceiptError::InvalidInput("empty text"));
+    }
+    if value.len() > MAX_TEXT_LEN {
+        return Err(ReceiptError::InvalidInput("text too long"));
+    }
+    if value.chars().any(is_forbidden_char) {
+        return Err(ReceiptError::InvalidInput(
+            "text contains forbidden characters",
+        ));
+    }
+    Ok(())
 }
 
-/// Validates lowercase/uppercase hex SHA strings (7..=64 hex chars for git, 64 for sha256).
-pub fn validate_hex_digest(_value: &str, _exact_len: Option<usize>) -> Result<(), ReceiptError> {
-    unimplemented!("batch 1 TDD stub: validate_hex_digest")
+/// Validates hex SHA strings (7..=64 hex chars for git, or exact length when provided).
+pub fn validate_hex_digest(value: &str, exact_len: Option<usize>) -> Result<(), ReceiptError> {
+    if let Some(expected) = exact_len {
+        if value.len() != expected {
+            return Err(ReceiptError::InvalidInput("digest length mismatch"));
+        }
+    } else if !(7..=64).contains(&value.len()) {
+        return Err(ReceiptError::InvalidInput("digest length out of range"));
+    }
+    if !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ReceiptError::InvalidInput("digest is not hexadecimal"));
+    }
+    Ok(())
 }

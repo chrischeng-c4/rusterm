@@ -1,12 +1,13 @@
 //! Close-eligibility evaluator, selection state, and two-phase close gate (#503).
 
-use super::git_verify::PrVerifier;
+use super::git_verify::{verify_code_delivery, verify_non_code_artifact, PrVerifier};
 use super::model::{
-    AgentKind, LiveAgentInstance, ReceiptError, ResumeSupport, RetentionReason, UNDO_POOL_LIMIT,
+    strict_ids_equal, AgentKind, CheckedRevision, LiveAgentInstance, ReceiptError, ResumeSupport,
+    RetentionReason, TaskState, UNDO_POOL_LIMIT,
 };
 use super::service::TaskReceiptService;
 use super::store::ReceiptStore;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,16 +114,23 @@ impl SelectionState {
         }
     }
 
-    pub fn toggle(&mut self, _tab_id: &str, _eligible: &CloseListSnapshot) {
-        unimplemented!("batch 1 TDD stub: SelectionState::toggle")
+    pub fn toggle(&mut self, tab_id: &str, eligible: &CloseListSnapshot) {
+        if self.selected.contains(tab_id) {
+            self.selected.remove(tab_id);
+        } else if eligible.eligible.iter().any(|t| t.tab_id == tab_id) {
+            self.selected.insert(tab_id.to_owned());
+        }
     }
 
-    pub fn select_all_eligible(&mut self, _eligible: &CloseListSnapshot) {
-        unimplemented!("batch 1 TDD stub: SelectionState::select_all_eligible")
+    pub fn select_all_eligible(&mut self, eligible: &CloseListSnapshot) {
+        self.selected.clear();
+        for tab in &eligible.eligible {
+            self.selected.insert(tab.tab_id.clone());
+        }
     }
 
     pub fn clear(&mut self) {
-        unimplemented!("batch 1 TDD stub: SelectionState::clear")
+        self.selected.clear();
     }
 
     pub fn selected_ids(&self) -> Vec<String> {
@@ -131,8 +139,33 @@ impl SelectionState {
 
     /// Preserves selections that remain eligible after returning from a tab view,
     /// dropping any invalidated tab with its fresh retention reasons.
-    pub fn recompute_on_return(&mut self, _fresh: &CloseListSnapshot) -> RecomputeReport {
-        unimplemented!("batch 1 TDD stub: SelectionState::recompute_on_return")
+    pub fn recompute_on_return(&mut self, fresh: &CloseListSnapshot) -> RecomputeReport {
+        let eligible_set: BTreeSet<&str> =
+            fresh.eligible.iter().map(|t| t.tab_id.as_str()).collect();
+        let retained_map: BTreeMap<&str, &[RetentionReason]> = fresh
+            .retained
+            .iter()
+            .map(|r| (r.tab_id.as_str(), r.reasons.as_slice()))
+            .collect();
+
+        let mut kept = Vec::new();
+        let mut dropped = Vec::new();
+        let prior: Vec<String> = self.selected.iter().cloned().collect();
+        self.selected.clear();
+
+        for id in prior {
+            if eligible_set.contains(id.as_str()) {
+                self.selected.insert(id.clone());
+                kept.push(id);
+            } else {
+                let reasons = retained_map
+                    .get(id.as_str())
+                    .map(|s| (*s).to_vec())
+                    .unwrap_or_else(|| vec![RetentionReason::StaleInstance]);
+                dropped.push((id, reasons));
+            }
+        }
+        RecomputeReport { kept, dropped }
     }
 }
 
@@ -146,8 +179,13 @@ pub struct UndoPoolEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CloseGateResult {
-    SoftClosed { tab_id: String },
-    Skipped { tab_id: String, reasons: Vec<RetentionReason> },
+    SoftClosed {
+        tab_id: String,
+    },
+    Skipped {
+        tab_id: String,
+        reasons: Vec<RetentionReason>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,7 +208,7 @@ pub struct FakeTerminalOwner {
 }
 
 struct FakeOwnerInner {
-    tabs: std::collections::BTreeMap<String, LiveTabSnapshot>,
+    tabs: BTreeMap<String, LiveTabSnapshot>,
     undo_pool: Vec<UndoPoolEntry>,
     closed_tabs: Vec<String>,
 }
@@ -195,11 +233,19 @@ impl FakeTerminalOwner {
     }
 
     pub fn closed_tabs(&self) -> Vec<String> {
-        self.inner.lock().expect("fake owner lock").closed_tabs.clone()
+        self.inner
+            .lock()
+            .expect("fake owner lock")
+            .closed_tabs
+            .clone()
     }
 
     pub fn undo_pool(&self) -> Vec<UndoPoolEntry> {
-        self.inner.lock().expect("fake owner lock").undo_pool.clone()
+        self.inner
+            .lock()
+            .expect("fake owner lock")
+            .undo_pool
+            .clone()
     }
 
     pub fn pool_limit(&self) -> usize {
@@ -207,28 +253,429 @@ impl FakeTerminalOwner {
     }
 }
 
+fn push_unique(reasons: &mut Vec<RetentionReason>, reason: RetentionReason) {
+    if !reasons.contains(&reason) {
+        reasons.push(reason);
+    }
+}
+
+fn check_live_safety(tab: &LiveTabSnapshot, reasons: &mut Vec<RetentionReason>) {
+    if tab.is_console {
+        push_unique(reasons, RetentionReason::IsConsole);
+    }
+    if tab.pinned {
+        push_unique(reasons, RetentionReason::IsPinned);
+    }
+    if tab.is_shell {
+        push_unique(reasons, RetentionReason::IsShell);
+    }
+    if tab.is_private_tty {
+        push_unique(reasons, RetentionReason::IsPrivateTty);
+    }
+    if tab.lazy_or_resuming_217 {
+        push_unique(reasons, RetentionReason::LazyOrResumingTab);
+    }
+    if !tab.daemon_reachable {
+        push_unique(reasons, RetentionReason::DaemonUnreachable);
+    }
+    if !matches!(tab.agent_state, AgentLiveState::Idle | AgentLiveState::Done)
+        || tab.subtasks > 0
+        || tab.has_stopped_job
+    {
+        push_unique(reasons, RetentionReason::AgentActive);
+    }
+    if tab.asking_user {
+        push_unique(reasons, RetentionReason::PendingAskUser);
+    }
+    if tab.has_pending_loop_or_cron {
+        push_unique(reasons, RetentionReason::PendingLoopOrCron);
+    }
+    if tab.has_background_or_detached_process {
+        push_unique(reasons, RetentionReason::BackgroundProcessActive);
+    }
+    if tab.has_held_text {
+        push_unique(reasons, RetentionReason::HeldTextPending);
+    }
+    match tab.input_box {
+        InputBoxState::EmptyReadable => {}
+        InputBoxState::HasDraft
+        | InputBoxState::HasStashedDraft
+        | InputBoxState::ShellMode
+        | InputBoxState::MenuOpen => push_unique(reasons, RetentionReason::UnsentDraftOrInput),
+        InputBoxState::Unreadable => push_unique(reasons, RetentionReason::InputBoxUnreadable),
+    }
+}
+
+fn check_instance_matches(
+    tab: &LiveTabSnapshot,
+    expected_epoch: u64,
+    expected_instance: &LiveAgentInstance,
+    expected_input_seq: u64,
+    reasons: &mut Vec<RetentionReason>,
+) {
+    if tab.tab_reopen_epoch != expected_epoch {
+        push_unique(reasons, RetentionReason::TabReopened);
+    }
+    let Some(live) = tab.live_instance.as_ref() else {
+        push_unique(reasons, RetentionReason::UnknownIdentity);
+        return;
+    };
+    if live.shell_pid == 0
+        || live.shell_started_us == 0
+        || live.agent_pid == 0
+        || live.agent_started_us == 0
+        || live.conversation_id.is_none()
+        || expected_instance.conversation_id.is_none()
+    {
+        push_unique(reasons, RetentionReason::UnknownIdentity);
+        return;
+    }
+    if !strict_ids_equal(
+        live.conversation_id.as_deref(),
+        expected_instance.conversation_id.as_deref(),
+    ) {
+        push_unique(reasons, RetentionReason::ConversationReplaced);
+    }
+    if live.shell_pid != expected_instance.shell_pid
+        || live.shell_started_us != expected_instance.shell_started_us
+        || live.agent_pid != expected_instance.agent_pid
+        || live.agent_started_us != expected_instance.agent_started_us
+        || live.agent_kind != expected_instance.agent_kind
+    {
+        push_unique(reasons, RetentionReason::StaleInstance);
+    }
+    if tab.input_seq != expected_input_seq {
+        push_unique(reasons, RetentionReason::InputSeqChanged);
+    }
+}
+
 impl TerminalOwnerGate for FakeTerminalOwner {
-    fn check_and_soft_close(&self, _expected: &EligibleTab) -> CloseGateResult {
-        unimplemented!("batch 1 TDD stub: FakeTerminalOwner::check_and_soft_close")
+    fn check_and_soft_close(&self, expected: &EligibleTab) -> CloseGateResult {
+        let mut guard = self.inner.lock().expect("fake owner lock");
+        let Some(live_tab) = guard.tabs.get(&expected.tab_id) else {
+            return CloseGateResult::Skipped {
+                tab_id: expected.tab_id.clone(),
+                reasons: vec![RetentionReason::UnknownIdentity],
+            };
+        };
+
+        let mut reasons = Vec::new();
+        check_live_safety(live_tab, &mut reasons);
+        check_instance_matches(
+            live_tab,
+            expected.expected_epoch,
+            &expected.expected_instance,
+            expected.expected_input_seq,
+            &mut reasons,
+        );
+
+        // Hard 20-slot soft-close live-terminal protection: never evict a live parked PTY.
+        if guard.undo_pool.len() >= UNDO_POOL_LIMIT {
+            let can_evict_cold = guard
+                .undo_pool
+                .first()
+                .is_some_and(|oldest| !oldest.has_live_terminal);
+            if !can_evict_cold {
+                push_unique(&mut reasons, RetentionReason::UndoPoolLiveFull);
+            }
+        }
+
+        if !reasons.is_empty() {
+            return CloseGateResult::Skipped {
+                tab_id: expected.tab_id.clone(),
+                reasons,
+            };
+        }
+
+        if guard.undo_pool.len() >= UNDO_POOL_LIMIT {
+            guard.undo_pool.remove(0);
+        }
+        guard.undo_pool.push(UndoPoolEntry {
+            tab_id: expected.tab_id.clone(),
+            has_live_terminal: true,
+        });
+        guard.tabs.remove(&expected.tab_id);
+        guard.closed_tabs.push(expected.tab_id.clone());
+        CloseGateResult::SoftClosed {
+            tab_id: expected.tab_id.clone(),
+        }
     }
 }
 
 /// Phase A (non-atomic) evaluation of all candidate tabs.
 pub fn evaluate_candidates<S: ReceiptStore>(
-    _service: &TaskReceiptService<S>,
-    _pr_verifier: &dyn PrVerifier,
-    _tabs: &[LiveTabSnapshot],
+    service: &TaskReceiptService<S>,
+    pr_verifier: &dyn PrVerifier,
+    tabs: &[LiveTabSnapshot],
 ) -> CloseListSnapshot {
-    unimplemented!("batch 1 TDD stub: evaluate_candidates")
+    if let Err(err) = service.store().health_check() {
+        let retained = tabs
+            .iter()
+            .map(|t| RetainedTab {
+                tab_id: t.tab_id.clone(),
+                tab_name: t.tab_name.clone(),
+                agent_kind: t.agent_kind,
+                reasons: vec![RetentionReason::StoreError],
+            })
+            .collect();
+        return CloseListSnapshot {
+            eligible: Vec::new(),
+            retained,
+            store_error: Some(err),
+        };
+    }
+
+    let mut eligible = Vec::new();
+    let mut retained = Vec::new();
+
+    for tab in tabs {
+        let mut reasons = Vec::new();
+        check_live_safety(tab, &mut reasons);
+
+        let all_tasks = match service.store().tasks_for_tab(&tab.profile_id, &tab.tab_id) {
+            Ok(list) => list,
+            Err(_) => {
+                push_unique(&mut reasons, RetentionReason::StoreError);
+                retained.push(RetainedTab {
+                    tab_id: tab.tab_id.clone(),
+                    tab_name: tab.tab_name.clone(),
+                    agent_kind: tab.agent_kind,
+                    reasons,
+                });
+                continue;
+            }
+        };
+
+        let latest_task = match service
+            .store()
+            .latest_task_for_tab(&tab.profile_id, &tab.tab_id)
+        {
+            Ok(opt) => opt,
+            Err(_) => {
+                push_unique(&mut reasons, RetentionReason::StoreError);
+                retained.push(RetainedTab {
+                    tab_id: tab.tab_id.clone(),
+                    tab_name: tab.tab_name.clone(),
+                    agent_kind: tab.agent_kind,
+                    reasons,
+                });
+                continue;
+            }
+        };
+
+        let Some(task) = latest_task else {
+            push_unique(&mut reasons, RetentionReason::NoReceipt);
+            retained.push(RetainedTab {
+                tab_id: tab.tab_id.clone(),
+                tab_name: tab.tab_name.clone(),
+                agent_kind: tab.agent_kind,
+                reasons,
+            });
+            continue;
+        };
+
+        // Multi-task safety: any newer/unaccepted task on this tab keeps it open.
+        if all_tasks.iter().any(|t| {
+            t.task_id != task.task_id
+                && matches!(
+                    t.state,
+                    TaskState::Assigned
+                        | TaskState::Submitted
+                        | TaskState::Blocked
+                        | TaskState::Returned
+                )
+        }) {
+            push_unique(&mut reasons, RetentionReason::MultiTaskOpen);
+        }
+
+        if !strict_ids_equal(
+            tab.workspace_console_tab_id.as_deref(),
+            Some(&task.intended_console_tab_id),
+        ) {
+            push_unique(&mut reasons, RetentionReason::ConsoleChanged);
+        }
+
+        match task.state {
+            TaskState::Accepted => {}
+            TaskState::Assigned => push_unique(&mut reasons, RetentionReason::NoReceipt),
+            TaskState::Submitted => push_unique(&mut reasons, RetentionReason::PendingReview),
+            TaskState::Returned => push_unique(&mut reasons, RetentionReason::ReturnedDelivery),
+            TaskState::Blocked => push_unique(&mut reasons, RetentionReason::BlockedReport),
+            TaskState::Invalidated => push_unique(&mut reasons, RetentionReason::StaleInstance),
+        }
+
+        if task.state != TaskState::Accepted && all_tasks.len() > 1 {
+            push_unique(&mut reasons, RetentionReason::MultiTaskOpen);
+        }
+
+        let Some(delivery_id) = task.latest_delivery_id.as_deref() else {
+            push_unique(&mut reasons, RetentionReason::NoReceipt);
+            retained.push(RetainedTab {
+                tab_id: tab.tab_id.clone(),
+                tab_name: tab.tab_name.clone(),
+                agent_kind: tab.agent_kind,
+                reasons,
+            });
+            continue;
+        };
+
+        let delivery = match service.store().get_delivery(&tab.profile_id, delivery_id) {
+            Ok(Some(d)) => d,
+            Ok(None) => {
+                push_unique(&mut reasons, RetentionReason::NoReceipt);
+                retained.push(RetainedTab {
+                    tab_id: tab.tab_id.clone(),
+                    tab_name: tab.tab_name.clone(),
+                    agent_kind: tab.agent_kind,
+                    reasons,
+                });
+                continue;
+            }
+            Err(_) => {
+                push_unique(&mut reasons, RetentionReason::StoreError);
+                retained.push(RetainedTab {
+                    tab_id: tab.tab_id.clone(),
+                    tab_name: tab.tab_name.clone(),
+                    agent_kind: tab.agent_kind,
+                    reasons,
+                });
+                continue;
+            }
+        };
+
+        if delivery.returned_terminal {
+            push_unique(&mut reasons, RetentionReason::ReturnedDelivery);
+        }
+
+        if let Some(decision_id) = task.latest_decision_id.as_deref() {
+            match service.store().get_decision(&tab.profile_id, decision_id) {
+                Ok(Some(dec)) => {
+                    if dec.delivery_id != delivery.delivery_id
+                        || dec.reviewed_revision_key != delivery.checked_revision.key()
+                        || !strict_ids_equal(
+                            Some(&dec.reviewer_tab_id),
+                            Some(&task.intended_console_tab_id),
+                        )
+                    {
+                        push_unique(&mut reasons, RetentionReason::StaleInstance);
+                    }
+                }
+                Ok(None) => push_unique(&mut reasons, RetentionReason::PendingReview),
+                Err(_) => push_unique(&mut reasons, RetentionReason::StoreError),
+            }
+        } else {
+            push_unique(&mut reasons, RetentionReason::PendingReview);
+        }
+
+        check_instance_matches(
+            tab,
+            delivery.binding.tab_reopen_epoch,
+            &delivery.binding.instance,
+            delivery.binding.input_seq,
+            &mut reasons,
+        );
+
+        let verify_reasons = match &delivery.checked_revision {
+            CheckedRevision::Code {
+                repo_root,
+                branch,
+                commit_sha,
+            } => verify_code_delivery(
+                repo_root,
+                branch,
+                commit_sha,
+                delivery.pr_hint.as_ref(),
+                pr_verifier,
+            ),
+            CheckedRevision::Artifact {
+                workspace_root,
+                relative_path,
+                sha256,
+            } => verify_non_code_artifact(workspace_root, relative_path, sha256),
+        };
+        for r in verify_reasons {
+            push_unique(&mut reasons, r);
+        }
+
+        if reasons.is_empty() {
+            eligible.push(EligibleTab {
+                tab_id: tab.tab_id.clone(),
+                tab_name: tab.tab_name.clone(),
+                agent_kind: tab.agent_kind,
+                resume_support: tab.agent_kind.resume_support(),
+                task_id: task.task_id,
+                assignment_id: task.assignment_id,
+                delivery_id: delivery.delivery_id,
+                expected_input_seq: delivery.binding.input_seq,
+                expected_epoch: delivery.binding.tab_reopen_epoch,
+                expected_instance: delivery.binding.instance,
+                summary: task.summary,
+            });
+        } else {
+            retained.push(RetainedTab {
+                tab_id: tab.tab_id.clone(),
+                tab_name: tab.tab_name.clone(),
+                agent_kind: tab.agent_kind,
+                reasons,
+            });
+        }
+    }
+
+    CloseListSnapshot {
+        eligible,
+        retained,
+        store_error: None,
+    }
 }
 
 /// Two-phase human-initiated soft-close execution (no force close, no auto close).
 pub fn execute_close_plan<S: ReceiptStore>(
-    _service: &TaskReceiptService<S>,
-    _pr_verifier: &dyn PrVerifier,
-    _tabs: &[LiveTabSnapshot],
-    _selection: &SelectionState,
-    _gate: &dyn TerminalOwnerGate,
+    service: &TaskReceiptService<S>,
+    pr_verifier: &dyn PrVerifier,
+    tabs: &[LiveTabSnapshot],
+    selection: &SelectionState,
+    gate: &dyn TerminalOwnerGate,
 ) -> CloseExecutionReport {
-    unimplemented!("batch 1 TDD stub: execute_close_plan")
+    let selected = selection.selected_ids();
+    if selected.is_empty() {
+        return CloseExecutionReport {
+            closed: Vec::new(),
+            skipped: Vec::new(),
+        };
+    }
+
+    // Phase A: non-atomic external re-evaluation of the selected subset.
+    let fresh = evaluate_candidates(service, pr_verifier, tabs);
+    let eligible_map: BTreeMap<&str, &EligibleTab> = fresh
+        .eligible
+        .iter()
+        .map(|e| (e.tab_id.as_str(), e))
+        .collect();
+    let retained_map: BTreeMap<&str, &[RetentionReason]> = fresh
+        .retained
+        .iter()
+        .map(|r| (r.tab_id.as_str(), r.reasons.as_slice()))
+        .collect();
+
+    let mut closed = Vec::new();
+    let mut skipped = Vec::new();
+
+    for id in selected {
+        let Some(candidate) = eligible_map.get(id.as_str()) else {
+            let reasons = retained_map
+                .get(id.as_str())
+                .map(|s| (*s).to_vec())
+                .unwrap_or_else(|| vec![RetentionReason::UnknownIdentity]);
+            skipped.push((id, reasons));
+            continue;
+        };
+
+        // Phase B: single serialized terminal-owner final commit gate.
+        match gate.check_and_soft_close(candidate) {
+            CloseGateResult::SoftClosed { tab_id } => closed.push(tab_id),
+            CloseGateResult::Skipped { tab_id, reasons } => skipped.push((tab_id, reasons)),
+        }
+    }
+
+    CloseExecutionReport { closed, skipped }
 }

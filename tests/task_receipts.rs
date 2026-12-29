@@ -137,7 +137,12 @@ impl MapPrVerifier {
 }
 
 impl PrVerifier for MapPrVerifier {
-    fn check_branch(&self, _repo_root: &Path, branch: &str, _hint: Option<&PrHint>) -> PrLookupOutcome {
+    fn check_branch(
+        &self,
+        _repo_root: &Path,
+        branch: &str,
+        _hint: Option<&PrHint>,
+    ) -> PrLookupOutcome {
         self.outcomes
             .lock()
             .expect("pr map lock")
@@ -158,7 +163,14 @@ fn instance(kind: AgentKind, seed: u32, conv: Option<&str>) -> LiveAgentInstance
     }
 }
 
-fn binding(tab_id: &str, kind: AgentKind, seed: u32, conv: Option<&str>, gen: u64, seq: u64) -> TabBinding {
+fn binding(
+    tab_id: &str,
+    kind: AgentKind,
+    seed: u32,
+    conv: Option<&str>,
+    gen: u64,
+    seq: u64,
+) -> TabBinding {
     TabBinding {
         tab_id: tab_id.to_owned(),
         tab_reopen_epoch: 1,
@@ -188,12 +200,7 @@ fn worker_caller(ws: &str, tab_binding: TabBinding) -> CallerContext {
     }
 }
 
-fn live_tab(
-    ws: &str,
-    console_id: &str,
-    tab_binding: &TabBinding,
-    name: &str,
-) -> LiveTabSnapshot {
+fn live_tab(ws: &str, console_id: &str, tab_binding: &TabBinding, name: &str) -> LiveTabSnapshot {
     LiveTabSnapshot {
         profile_id: "default".to_owned(),
         workspace_key: ws.to_owned(),
@@ -232,6 +239,7 @@ fn code_rev(repo: &Path, branch: &str, sha: &str) -> CheckedRevision {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assign_submit_accept(
     service: &TaskReceiptService<MemoryStore>,
     console_id: &str,
@@ -351,9 +359,17 @@ fn all_three_agents_share_full_flow_and_never_infer_codex_resume() {
     let mut repos = Vec::new();
 
     for (idx, (kind, branch, expected_resume)) in [
-        (AgentKind::Claude, "feat/claude-item", ResumeSupport::SupportedWithCaveat),
+        (
+            AgentKind::Claude,
+            "feat/claude-item",
+            ResumeSupport::SupportedWithCaveat,
+        ),
         (AgentKind::Agy, "feat/agy-item", ResumeSupport::LocalOnly),
-        (AgentKind::Codex, "feat/codex-item", ResumeSupport::NotSupported),
+        (
+            AgentKind::Codex,
+            "feat/codex-item",
+            ResumeSupport::NotSupported,
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -874,11 +890,13 @@ fn restart_snapshot_preserves_decisions_and_store_errors_fail_closed() {
 
     // Corrupt store fails closed (0 eligible).
     restored_service.store().set_corrupt(true);
-    let snap = evaluate_candidates(&restored_service, &verifier, &[tab.clone()]);
+    let snap = evaluate_candidates(&restored_service, &verifier, std::slice::from_ref(&tab));
     assert_eq!(snap.store_error, Some(ReceiptError::StoreCorrupt));
     assert!(snap.eligible.is_empty());
     assert_eq!(snap.retained.len(), 1);
-    assert!(snap.retained[0].reasons.contains(&RetentionReason::StoreError));
+    assert!(snap.retained[0]
+        .reasons
+        .contains(&RetentionReason::StoreError));
 
     // Unavailable store fails closed (0 eligible).
     restored_service.store().set_corrupt(false);
@@ -907,28 +925,20 @@ fn git_verification_supports_squash_merge_and_rejects_dirty_new_commit_or_bad_br
             head_oid: pr_head_sha.clone(),
         },
     )]);
-    assert!(verify_code_delivery(
-        dir.path(),
-        "feat/squash",
-        &feat_sha,
-        None,
-        &merged_verifier
-    )
-    .is_empty());
+    assert!(
+        verify_code_delivery(dir.path(), "feat/squash", &feat_sha, None, &merged_verifier)
+            .is_empty()
+    );
 
     // Open/draft PR blocked.
     let open_verifier = MapPrVerifier::new(vec![(
         "feat/squash",
         PrLookupOutcome::OpenOrDraft { pr_number: 201 },
     )]);
-    assert!(verify_code_delivery(
-        dir.path(),
-        "feat/squash",
-        &feat_sha,
-        None,
-        &open_verifier
-    )
-    .contains(&RetentionReason::PrNotMerged));
+    assert!(
+        verify_code_delivery(dir.path(), "feat/squash", &feat_sha, None, &open_verifier)
+            .contains(&RetentionReason::PrNotMerged)
+    );
 
     // Pending review blocked.
     let pending_verifier = MapPrVerifier::new(vec![(
@@ -977,45 +987,35 @@ fn git_verification_supports_squash_merge_and_rejects_dirty_new_commit_or_bad_br
 
     // Dirty untracked file blocked.
     fs::write(dir.path().join("untracked.tmp"), "wip\n").expect("untracked");
-    assert!(verify_code_delivery(
-        dir.path(),
-        "feat/squash",
-        &feat_sha,
-        None,
-        &merged_verifier
-    )
-    .contains(&RetentionReason::DirtyWorktree));
+    assert!(
+        verify_code_delivery(dir.path(), "feat/squash", &feat_sha, None, &merged_verifier)
+            .contains(&RetentionReason::DirtyWorktree)
+    );
     fs::remove_file(dir.path().join("untracked.tmp")).expect("rm untracked");
 
     // New local commit after review blocked.
     fs::write(dir.path().join("more.txt"), "new commit\n").expect("more");
     git(dir.path(), &["add", "more.txt"]);
     git(dir.path(), &["commit", "-m", "after review"]);
-    assert!(verify_code_delivery(
-        dir.path(),
-        "feat/squash",
-        &feat_sha,
-        None,
-        &merged_verifier
-    )
-    .contains(&RetentionReason::NewCommitAfterReview));
+    assert!(
+        verify_code_delivery(dir.path(), "feat/squash", &feat_sha, None, &merged_verifier)
+            .contains(&RetentionReason::NewCommitAfterReview)
+    );
 
     // Detached HEAD blocked.
     git(dir.path(), &["checkout", "--detach", &feat_sha]);
-    assert!(verify_code_delivery(
-        dir.path(),
-        "feat/squash",
-        &feat_sha,
-        None,
-        &merged_verifier
-    )
-    .contains(&RetentionReason::DetachedHead));
+    assert!(
+        verify_code_delivery(dir.path(), "feat/squash", &feat_sha, None, &merged_verifier)
+            .contains(&RetentionReason::DetachedHead)
+    );
 
     // Default branch blocked.
     git(dir.path(), &["checkout", "main"]);
     let main_sha = git(dir.path(), &["rev-parse", "HEAD"]);
-    assert!(verify_code_delivery(dir.path(), "main", &main_sha, None, &merged_verifier)
-        .contains(&RetentionReason::DefaultBranch));
+    assert!(
+        verify_code_delivery(dir.path(), "main", &main_sha, None, &merged_verifier)
+            .contains(&RetentionReason::DefaultBranch)
+    );
 }
 
 #[test]
@@ -1034,9 +1034,7 @@ fn cli_pr_verifier_works_with_stub_gh_and_glab_scripts() {
     let glab_ok = write_stub_script(
         dir.path(),
         "glab-ok",
-        &format!(
-            r#"echo '[{{"iid":77,"state":"merged","draft":false,"sha":"{sha}"}}]'"#
-        ),
+        &format!(r#"echo '[{{"iid":77,"state":"merged","draft":false,"sha":"{sha}"}}]'"#),
     );
     let verifier = CliPrVerifier {
         gh_path: gh_ok,
@@ -1105,20 +1103,26 @@ fn non_code_artifact_requires_saved_file_matching_sha256_and_blocks_escape() {
     assert!(verify_non_code_artifact(ws.path(), Path::new("docs/spec.md"), &digest).is_empty());
 
     // Missing file retained.
-    assert!(verify_non_code_artifact(ws.path(), Path::new("docs/missing.md"), &digest)
-        .contains(&RetentionReason::ArtifactMissingOrUnverifiable));
+    assert!(
+        verify_non_code_artifact(ws.path(), Path::new("docs/missing.md"), &digest)
+            .contains(&RetentionReason::ArtifactMissingOrUnverifiable)
+    );
 
     // Hash mismatch retained.
     let wrong_digest = "0".repeat(64);
-    assert!(verify_non_code_artifact(ws.path(), Path::new("docs/spec.md"), &wrong_digest)
-        .contains(&RetentionReason::ArtifactHashMismatch));
+    assert!(
+        verify_non_code_artifact(ws.path(), Path::new("docs/spec.md"), &wrong_digest)
+            .contains(&RetentionReason::ArtifactHashMismatch)
+    );
 
     // Symlink escape retained.
     let secret = outside.path().join("secret.md");
     fs::write(&secret, content).expect("write outside");
     std::os::unix::fs::symlink(&secret, docs_dir.join("escape.md")).expect("symlink");
-    assert!(verify_non_code_artifact(ws.path(), Path::new("docs/escape.md"), &digest)
-        .contains(&RetentionReason::ArtifactMissingOrUnverifiable));
+    assert!(
+        verify_non_code_artifact(ws.path(), Path::new("docs/escape.md"), &digest)
+            .contains(&RetentionReason::ArtifactMissingOrUnverifiable)
+    );
 }
 
 #[test]
@@ -1156,50 +1160,122 @@ fn anti_stale_non_signals_and_live_safety_protections_retain_tabs() {
     no_receipt_tab.issue_closed_only_signal = true;
     let nr_snap = evaluate_candidates(&service, &verifier, &[no_receipt_tab]);
     assert!(nr_snap.eligible.is_empty());
-    assert!(nr_snap.retained[0].reasons.contains(&RetentionReason::NoReceipt));
+    assert!(nr_snap.retained[0]
+        .reasons
+        .contains(&RetentionReason::NoReceipt));
 
     // Reopened tab, conversation replaced, unknown instance, input_seq changed, console changed.
-    let cases: Vec<(Box<dyn Fn(&mut LiveTabSnapshot)>, RetentionReason)> = vec![
-        (Box::new(|t| t.is_console = true), RetentionReason::IsConsole),
+    type LiveMutation = (Box<dyn Fn(&mut LiveTabSnapshot)>, RetentionReason);
+    let cases: Vec<LiveMutation> = vec![
+        (
+            Box::new(|t| t.is_console = true),
+            RetentionReason::IsConsole,
+        ),
         (Box::new(|t| t.pinned = true), RetentionReason::IsPinned),
         (Box::new(|t| t.is_shell = true), RetentionReason::IsShell),
-        (Box::new(|t| t.is_private_tty = true), RetentionReason::IsPrivateTty),
-        (Box::new(|t| t.lazy_or_resuming_217 = true), RetentionReason::LazyOrResumingTab),
-        (Box::new(|t| t.daemon_reachable = false), RetentionReason::DaemonUnreachable),
-        (Box::new(|t| t.tab_reopen_epoch = 2), RetentionReason::TabReopened),
-        (Box::new(|t| {
-            if let Some(inst) = &mut t.live_instance {
-                inst.conversation_id = Some("conv-replaced".to_owned());
-            }
-        }), RetentionReason::ConversationReplaced),
-        (Box::new(|t| t.live_instance = None), RetentionReason::UnknownIdentity),
-        (Box::new(|t| {
-            if let Some(inst) = &mut t.live_instance {
-                inst.conversation_id = None;
-            }
-        }), RetentionReason::UnknownIdentity),
-        (Box::new(|t| t.workspace_console_tab_id = Some("tab-new-console".to_owned())), RetentionReason::ConsoleChanged),
-        (Box::new(|t| t.input_seq += 1), RetentionReason::InputSeqChanged),
-        (Box::new(|t| t.agent_state = AgentLiveState::Working), RetentionReason::AgentActive),
-        (Box::new(|t| t.agent_state = AgentLiveState::Unknown), RetentionReason::AgentActive),
+        (
+            Box::new(|t| t.is_private_tty = true),
+            RetentionReason::IsPrivateTty,
+        ),
+        (
+            Box::new(|t| t.lazy_or_resuming_217 = true),
+            RetentionReason::LazyOrResumingTab,
+        ),
+        (
+            Box::new(|t| t.daemon_reachable = false),
+            RetentionReason::DaemonUnreachable,
+        ),
+        (
+            Box::new(|t| t.tab_reopen_epoch = 2),
+            RetentionReason::TabReopened,
+        ),
+        (
+            Box::new(|t| {
+                if let Some(inst) = &mut t.live_instance {
+                    inst.conversation_id = Some("conv-replaced".to_owned());
+                }
+            }),
+            RetentionReason::ConversationReplaced,
+        ),
+        (
+            Box::new(|t| t.live_instance = None),
+            RetentionReason::UnknownIdentity,
+        ),
+        (
+            Box::new(|t| {
+                if let Some(inst) = &mut t.live_instance {
+                    inst.conversation_id = None;
+                }
+            }),
+            RetentionReason::UnknownIdentity,
+        ),
+        (
+            Box::new(|t| t.workspace_console_tab_id = Some("tab-new-console".to_owned())),
+            RetentionReason::ConsoleChanged,
+        ),
+        (
+            Box::new(|t| t.input_seq += 1),
+            RetentionReason::InputSeqChanged,
+        ),
+        (
+            Box::new(|t| t.agent_state = AgentLiveState::Working),
+            RetentionReason::AgentActive,
+        ),
+        (
+            Box::new(|t| t.agent_state = AgentLiveState::Unknown),
+            RetentionReason::AgentActive,
+        ),
         (Box::new(|t| t.subtasks = 1), RetentionReason::AgentActive),
-        (Box::new(|t| t.has_stopped_job = true), RetentionReason::AgentActive),
-        (Box::new(|t| t.asking_user = true), RetentionReason::PendingAskUser),
-        (Box::new(|t| t.has_pending_loop_or_cron = true), RetentionReason::PendingLoopOrCron),
-        (Box::new(|t| t.has_background_or_detached_process = true), RetentionReason::BackgroundProcessActive),
-        (Box::new(|t| t.has_held_text = true), RetentionReason::HeldTextPending),
-        (Box::new(|t| t.input_box = InputBoxState::HasDraft), RetentionReason::UnsentDraftOrInput),
-        (Box::new(|t| t.input_box = InputBoxState::HasStashedDraft), RetentionReason::UnsentDraftOrInput),
-        (Box::new(|t| t.input_box = InputBoxState::ShellMode), RetentionReason::UnsentDraftOrInput),
-        (Box::new(|t| t.input_box = InputBoxState::MenuOpen), RetentionReason::UnsentDraftOrInput),
-        (Box::new(|t| t.input_box = InputBoxState::Unreadable), RetentionReason::InputBoxUnreadable),
+        (
+            Box::new(|t| t.has_stopped_job = true),
+            RetentionReason::AgentActive,
+        ),
+        (
+            Box::new(|t| t.asking_user = true),
+            RetentionReason::PendingAskUser,
+        ),
+        (
+            Box::new(|t| t.has_pending_loop_or_cron = true),
+            RetentionReason::PendingLoopOrCron,
+        ),
+        (
+            Box::new(|t| t.has_background_or_detached_process = true),
+            RetentionReason::BackgroundProcessActive,
+        ),
+        (
+            Box::new(|t| t.has_held_text = true),
+            RetentionReason::HeldTextPending,
+        ),
+        (
+            Box::new(|t| t.input_box = InputBoxState::HasDraft),
+            RetentionReason::UnsentDraftOrInput,
+        ),
+        (
+            Box::new(|t| t.input_box = InputBoxState::HasStashedDraft),
+            RetentionReason::UnsentDraftOrInput,
+        ),
+        (
+            Box::new(|t| t.input_box = InputBoxState::ShellMode),
+            RetentionReason::UnsentDraftOrInput,
+        ),
+        (
+            Box::new(|t| t.input_box = InputBoxState::MenuOpen),
+            RetentionReason::UnsentDraftOrInput,
+        ),
+        (
+            Box::new(|t| t.input_box = InputBoxState::Unreadable),
+            RetentionReason::InputBoxUnreadable,
+        ),
     ];
 
     for (mutate, expected_reason) in cases {
         let mut tab = live_tab(ws, console_id, &tb, "feat/safe");
         mutate(&mut tab);
         let snap = evaluate_candidates(&service, &verifier, &[tab]);
-        assert!(snap.eligible.is_empty(), "expected retained for {expected_reason:?}");
+        assert!(
+            snap.eligible.is_empty(),
+            "expected retained for {expected_reason:?}"
+        );
         assert!(
             snap.retained[0].reasons.contains(&expected_reason),
             "expected {expected_reason:?}, got {:?}",
@@ -1213,12 +1289,21 @@ fn anti_stale_non_signals_and_live_safety_protections_retain_tabs() {
     let snap_renamed = evaluate_candidates(&service, &verifier, &[renamed]);
     assert_eq!(snap_renamed.eligible.len(), 1);
 
-    let other_tb = binding("tab-different-uuid", AgentKind::Claude, 40, Some("conv-safe"), 1, 12);
+    let other_tb = binding(
+        "tab-different-uuid",
+        AgentKind::Claude,
+        40,
+        Some("conv-safe"),
+        1,
+        12,
+    );
     let mut reused_num = live_tab(ws, console_id, &other_tb, "feat/safe");
     reused_num.numeric_session_id = Some(10);
     let snap_reused = evaluate_candidates(&service, &verifier, &[reused_num]);
     assert!(snap_reused.eligible.is_empty());
-    assert!(snap_reused.retained[0].reasons.contains(&RetentionReason::NoReceipt));
+    assert!(snap_reused.retained[0]
+        .reasons
+        .contains(&RetentionReason::NoReceipt));
 
     // Multi-task on same tab: newer unaccepted task retains entire tab.
     let tb_gen2 = binding("tab-safe", AgentKind::Claude, 40, Some("conv-safe"), 2, 12);
@@ -1238,9 +1323,15 @@ fn anti_stale_non_signals_and_live_safety_protections_retain_tabs() {
             },
         )
         .expect("assign gen2");
-    let snap_multi = evaluate_candidates(&service, &verifier, &[live_tab(ws, console_id, &tb, "feat/safe")]);
+    let snap_multi = evaluate_candidates(
+        &service,
+        &verifier,
+        &[live_tab(ws, console_id, &tb, "feat/safe")],
+    );
     assert!(snap_multi.eligible.is_empty());
-    assert!(snap_multi.retained[0].reasons.contains(&RetentionReason::MultiTaskOpen));
+    assert!(snap_multi.retained[0]
+        .reasons
+        .contains(&RetentionReason::MultiTaskOpen));
 }
 
 #[test]
@@ -1342,10 +1433,7 @@ fn tab_switch_return_recomputes_and_phase_b_rejects_race_and_pool_overflow() {
         .iter()
         .all(|(_, rs)| rs.contains(&RetentionReason::UndoPoolLiveFull)));
     assert_eq!(tight_owner.undo_pool().len(), UNDO_POOL_LIMIT);
-    assert!(tight_owner
-        .undo_pool()
-        .iter()
-        .all(|e| e.has_live_terminal));
+    assert!(tight_owner.undo_pool().iter().all(|e| e.has_live_terminal));
 
     // Cold tombstones in the 20-slot pool do NOT block closing when oldest is already cold.
     let mut mixed_pool: Vec<UndoPoolEntry> = (0..UNDO_POOL_LIMIT)
