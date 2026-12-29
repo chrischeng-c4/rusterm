@@ -799,57 +799,284 @@ impl MailboxStore {
 
     pub fn register_route_at_rev(
         &self,
-        _profile_id: &str,
-        _tab_id: &str,
-        _workspace: &str,
-        _name: &str,
-        _numeric_session_id: Option<i64>,
-        _rev: i64,
+        profile_id: &str,
+        tab_id: &str,
+        workspace: &str,
+        name: &str,
+        numeric_session_id: Option<i64>,
+        rev: i64,
     ) -> Result<RouteInfo, MailboxError> {
-        Err(MailboxError::Unimplemented {
-            message: "register_route_at_rev not implemented".into(),
-        })
+        validate_non_empty("profile_id", profile_id)?;
+        validate_non_empty("tab_id", tab_id)?;
+        validate_non_empty("name", name)?;
+        if rev < 1 {
+            return Err(MailboxError::InvalidInput {
+                message: "route revision must be >= 1".into(),
+            });
+        }
+        let norm_tab = normalize_tab_id(tab_id);
+        let (mut route, bell_warning) = self.run_tx(
+            |_| true,
+            |engine, now_ms| {
+                let p_rows = engine.query(
+                    "SELECT active FROM mail_profiles WHERE profile_id = ?1",
+                    &[SqlValue::Text(profile_id.into())],
+                )?;
+                match p_rows.first() {
+                    Some(row) => {
+                        if req_i64(row, 0, "mail_profiles")? == 0 {
+                            return Err(MailboxError::Forbidden {
+                                message: "profile was deactivated and cannot be resurrected".into(),
+                            });
+                        }
+                    }
+                    None => {
+                        engine.execute(
+                            "INSERT INTO mail_profiles (profile_id, active, rev, updated_at_ms) VALUES (?1, 1, 1, ?2)",
+                            &[SqlValue::Text(profile_id.into()), SqlValue::Integer(now_ms)],
+                        )?;
+                    }
+                }
+                if let Some(existing) = load_route(engine, &norm_tab)? {
+                    if existing.profile_id != profile_id {
+                        return Err(MailboxError::Forbidden {
+                            message: "tab is permanently bound to another profile".into(),
+                        });
+                    }
+                    if rev <= existing.rev {
+                        return Err(MailboxError::Conflict {
+                            message: format!(
+                                "stale route revision {rev} <= current {}",
+                                existing.rev
+                            ),
+                        });
+                    }
+                    engine.execute(
+                        "UPDATE mail_routes SET workspace = ?1, name = ?2, numeric_session_id = ?3, state = 'open', rev = ?4, updated_at_ms = ?5 WHERE tab_id = ?6",
+                        &[
+                            SqlValue::Text(workspace.into()),
+                            SqlValue::Text(name.into()),
+                            numeric_session_id.map_or(SqlValue::Null, SqlValue::Integer),
+                            SqlValue::Integer(rev),
+                            SqlValue::Integer(now_ms),
+                            SqlValue::Text(norm_tab.clone()),
+                        ],
+                    )?;
+                } else {
+                    engine.execute(
+                        "INSERT INTO mail_routes (tab_id, profile_id, workspace, name, numeric_session_id, state, rev, updated_at_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7)",
+                        &[
+                            SqlValue::Text(norm_tab.clone()),
+                            SqlValue::Text(profile_id.into()),
+                            SqlValue::Text(workspace.into()),
+                            SqlValue::Text(name.into()),
+                            numeric_session_id.map_or(SqlValue::Null, SqlValue::Integer),
+                            SqlValue::Integer(rev),
+                            SqlValue::Integer(now_ms),
+                        ],
+                    )?;
+                }
+                load_route(engine, &norm_tab)?.ok_or_else(|| MailboxError::Corrupt {
+                    message: "registered route disappeared".into(),
+                })
+            },
+        )?;
+        route.bell_warning = bell_warning;
+        Ok(route)
     }
 
     pub fn rename_route_at_rev(
         &self,
-        _profile_id: &str,
-        _tab_id: &str,
-        _new_workspace: &str,
-        _new_name: &str,
-        _rev: i64,
+        profile_id: &str,
+        tab_id: &str,
+        new_workspace: &str,
+        new_name: &str,
+        rev: i64,
     ) -> Result<RouteInfo, MailboxError> {
-        Err(MailboxError::Unimplemented {
-            message: "rename_route_at_rev not implemented".into(),
-        })
+        validate_non_empty("new_name", new_name)?;
+        if rev < 1 {
+            return Err(MailboxError::InvalidInput {
+                message: "route revision must be >= 1".into(),
+            });
+        }
+        let norm_tab = normalize_tab_id(tab_id);
+        let (mut route, bell_warning) = self.run_tx(
+            |_| true,
+            |engine, now_ms| {
+                if !profile_is_active(engine, profile_id)? {
+                    return Err(MailboxError::Forbidden {
+                        message: "profile is inactive or unknown".into(),
+                    });
+                }
+                let route = load_route(engine, &norm_tab)?.ok_or_else(|| MailboxError::NotFound {
+                    message: "tab route not found".into(),
+                })?;
+                if route.profile_id != profile_id {
+                    return Err(MailboxError::Forbidden {
+                        message: "route belongs to another profile".into(),
+                    });
+                }
+                if rev <= route.rev {
+                    return Err(MailboxError::Conflict {
+                        message: format!("stale route revision {rev} <= current {}", route.rev),
+                    });
+                }
+                engine.execute(
+                    "UPDATE mail_routes SET workspace = ?1, name = ?2, rev = ?3, updated_at_ms = ?4 WHERE tab_id = ?5",
+                    &[
+                        SqlValue::Text(new_workspace.into()),
+                        SqlValue::Text(new_name.into()),
+                        SqlValue::Integer(rev),
+                        SqlValue::Integer(now_ms),
+                        SqlValue::Text(norm_tab.clone()),
+                    ],
+                )?;
+                load_route(engine, &norm_tab)?.ok_or_else(|| MailboxError::Corrupt {
+                    message: "renamed route disappeared".into(),
+                })
+            },
+        )?;
+        route.bell_warning = bell_warning;
+        Ok(route)
     }
 
     pub fn close_route_at_rev(
         &self,
-        _profile_id: &str,
-        _tab_id: &str,
-        _rev: i64,
+        profile_id: &str,
+        tab_id: &str,
+        rev: i64,
     ) -> Result<RouteInfo, MailboxError> {
-        Err(MailboxError::Unimplemented {
-            message: "close_route_at_rev not implemented".into(),
-        })
+        if rev < 1 {
+            return Err(MailboxError::InvalidInput {
+                message: "route revision must be >= 1".into(),
+            });
+        }
+        let norm_tab = normalize_tab_id(tab_id);
+        let (mut route, bell_warning) = self.run_tx(
+            |_| true,
+            |engine, now_ms| {
+                if !profile_is_active(engine, profile_id)? {
+                    return Err(MailboxError::Forbidden {
+                        message: "profile is inactive or unknown".into(),
+                    });
+                }
+                let route = load_route(engine, &norm_tab)?.ok_or_else(|| MailboxError::NotFound {
+                    message: "tab route not found".into(),
+                })?;
+                if route.profile_id != profile_id {
+                    return Err(MailboxError::Forbidden {
+                        message: "route belongs to another profile".into(),
+                    });
+                }
+                if rev <= route.rev {
+                    return Err(MailboxError::Conflict {
+                        message: format!("stale route revision {rev} <= current {}", route.rev),
+                    });
+                }
+                engine.execute(
+                    "UPDATE mail_routes SET state = 'closed', rev = ?1, updated_at_ms = ?2 WHERE tab_id = ?3",
+                    &[
+                        SqlValue::Integer(rev),
+                        SqlValue::Integer(now_ms),
+                        SqlValue::Text(norm_tab.clone()),
+                    ],
+                )?;
+                load_route(engine, &norm_tab)?.ok_or_else(|| MailboxError::Corrupt {
+                    message: "closed route disappeared".into(),
+                })
+            },
+        )?;
+        route.bell_warning = bell_warning;
+        Ok(route)
     }
 
     pub fn reopen_route_at_rev(
         &self,
-        _profile_id: &str,
-        _tab_id: &str,
-        _rev: i64,
+        profile_id: &str,
+        tab_id: &str,
+        rev: i64,
     ) -> Result<RouteInfo, MailboxError> {
-        Err(MailboxError::Unimplemented {
-            message: "reopen_route_at_rev not implemented".into(),
-        })
+        if rev < 1 {
+            return Err(MailboxError::InvalidInput {
+                message: "route revision must be >= 1".into(),
+            });
+        }
+        let norm_tab = normalize_tab_id(tab_id);
+        let (mut route, bell_warning) = self.run_tx(
+            |_| true,
+            |engine, now_ms| {
+                if !profile_is_active(engine, profile_id)? {
+                    return Err(MailboxError::Forbidden {
+                        message: "profile is inactive or unknown".into(),
+                    });
+                }
+                let route = load_route(engine, &norm_tab)?.ok_or_else(|| MailboxError::NotFound {
+                    message: "tab route not found".into(),
+                })?;
+                if route.profile_id != profile_id {
+                    return Err(MailboxError::Forbidden {
+                        message: "route belongs to another profile".into(),
+                    });
+                }
+                if rev <= route.rev {
+                    return Err(MailboxError::Conflict {
+                        message: format!("stale route revision {rev} <= current {}", route.rev),
+                    });
+                }
+                engine.execute(
+                    "UPDATE mail_routes SET state = 'open', rev = ?1, updated_at_ms = ?2 WHERE tab_id = ?3",
+                    &[
+                        SqlValue::Integer(rev),
+                        SqlValue::Integer(now_ms),
+                        SqlValue::Text(norm_tab.clone()),
+                    ],
+                )?;
+                load_route(engine, &norm_tab)?.ok_or_else(|| MailboxError::Corrupt {
+                    message: "reopened route disappeared".into(),
+                })
+            },
+        )?;
+        route.bell_warning = bell_warning;
+        Ok(route)
     }
 
-    pub fn deactivate_profile(&self, _profile_id: &str) -> Result<(), MailboxError> {
-        Err(MailboxError::Unimplemented {
-            message: "deactivate_profile not implemented".into(),
-        })
+    pub fn deactivate_profile(&self, profile_id: &str) -> Result<(), MailboxError> {
+        validate_non_empty("profile_id", profile_id)?;
+        self.run_tx(
+            |_| true,
+            |engine, now_ms| {
+                let p_rows = engine.query(
+                    "SELECT rev FROM mail_profiles WHERE profile_id = ?1",
+                    &[SqlValue::Text(profile_id.into())],
+                )?;
+                match p_rows.first() {
+                    Some(row) => {
+                        let next_rev = req_i64(row, 0, "mail_profiles")?.saturating_add(1);
+                        engine.execute(
+                            "UPDATE mail_profiles SET active = 0, rev = ?1, updated_at_ms = ?2 WHERE profile_id = ?3",
+                            &[
+                                SqlValue::Integer(next_rev),
+                                SqlValue::Integer(now_ms),
+                                SqlValue::Text(profile_id.into()),
+                            ],
+                        )?;
+                    }
+                    None => {
+                        engine.execute(
+                            "INSERT INTO mail_profiles (profile_id, active, rev, updated_at_ms) VALUES (?1, 0, 1, ?2)",
+                            &[SqlValue::Text(profile_id.into()), SqlValue::Integer(now_ms)],
+                        )?;
+                    }
+                }
+                engine.execute(
+                    "UPDATE mail_routes SET state = 'closed', rev = rev + 1, updated_at_ms = ?1 WHERE profile_id = ?2 AND state <> 'closed'",
+                    &[SqlValue::Integer(now_ms), SqlValue::Text(profile_id.into())],
+                )?;
+                Ok(())
+            },
+        )?;
+        Ok(())
     }
 
     pub fn send(

@@ -139,6 +139,10 @@ impl<'a> LockedStoreSession<'a> {
         V: Fn(&mut dyn SqlEngine, &FormatMarker) -> Result<(), StoreError>,
         F: FnOnce(&mut dyn SqlEngine) -> Result<T, StoreError>,
     {
+        self.wait.check_cancelled()?;
+        if Instant::now() >= self.deadline {
+            return Err(StoreError::Busy("store deadline elapsed".into()));
+        }
         let mut engine = self.handle.open_and_verify_with_wait(
             self.wait,
             self.deadline,
@@ -146,6 +150,10 @@ impl<'a> LockedStoreSession<'a> {
             &self.db_path,
             &verify_meta,
         )?;
+        self.wait.check_cancelled()?;
+        if Instant::now() >= self.deadline {
+            return Err(StoreError::Busy("store deadline elapsed".into()));
+        }
         op(&mut *engine)
     }
 
@@ -500,12 +508,16 @@ impl StoreHandle {
 
         for attempt in 0..max_attempts {
             wait.check_cancelled()?;
-            if attempt > 0 && Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 break;
             }
             let mut engine =
                 self.open_and_verify_with_wait(wait, deadline, marker, db_path, &verify_meta)?;
 
+            wait.check_cancelled()?;
+            if Instant::now() >= deadline {
+                break;
+            }
             let now_ms = fixed_now_ms.unwrap_or_else(|| self.clock.now_ms());
             match engine.execute("BEGIN", &[]) {
                 Ok(()) => {}
