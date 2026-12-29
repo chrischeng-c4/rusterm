@@ -182,7 +182,7 @@ When the shell of `workspace.create` does not start, the answer is an error and 
 
 | Method | Parameters | Result | Notes |
 |---|---|---|---|
-| `ask.user` | `questions` (1 to 4; see [ask-user.md](ask-user.md)) and the `_caller` of the tab | First `{"state":"waiting"}`, later `{"result":"answered","answers":[…]}` or `{"result":"not_answered","reason":…}`, each as a response line of its own with the id of the request; or one error | One dedicated connection per call, which the caller keeps open until the second line. Closing it takes the question away. The call does not count among the 32 concurrent clients. |
+| `ask.user` | `questions` (1 to 4; see [ask-user.md](ask-user.md)), optional `to` (same-workspace live console only; see [question-forwarding.md](question-forwarding.md)), and the `_caller` of the tab | First `{"state":"waiting"}`, later `{"result":"answered","answers":[…]}` or `{"result":"not_answered","reason":…}`, each as a response line of its own with the id of the request; or one error | One dedicated connection per call, which the caller keeps open until the second line. Closing it takes the question away. The call does not count among the 32 concurrent clients. |
 
 ### Cross-Session Messaging Methods
 
@@ -263,7 +263,7 @@ rusterm mcp
 
 ### A question for the user
 
-`rusterm ask [--timeout SECONDS]` reads the questions as JSON from stdin, shows them below the terminal of the tab that runs it, and writes the answer as JSON to stdout. The MCP tool `rusterm_ask_user` does the same. Both are for choices only, never for a permission. See [ask-user.md](ask-user.md).
+`rusterm ask [--timeout SECONDS] [--to <tab>]` reads the questions as JSON from stdin, shows them below the terminal of the tab that runs it (or the workspace's live console tab when configured; see [question-forwarding.md](question-forwarding.md)), and writes the answer as JSON to stdout. The MCP tool `rusterm_ask_user` does the same with an optional `to` field. Both are for choices only, never for a permission. See [ask-user.md](ask-user.md).
 
 ### Interactive terminal
 

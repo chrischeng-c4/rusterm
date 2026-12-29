@@ -38,8 +38,8 @@ use crate::{
     open_workspace_menu, open_workspace_settings, open_workspace_settings_for, reopen_closed_tab,
     request_close_workspace, request_close_workspace_at, select, set_current_tab_sort,
     set_workspace_sort_action, start_again, step_search, telemetry_view, toggle_pin_tab,
-    toggle_pin_workspace, toggle_workspace_sort_menu, update_search_query, Program, Rusterm,
-    Session, Shared, Status, Ui, Workspace,
+    toggle_pin_workspace, toggle_workspace_console, toggle_workspace_sort_menu,
+    update_search_query, Program, Rusterm, Session, Shared, Status, Ui, Workspace,
 };
 
 const SIDEBAR_WIDTH: f32 = 264.;
@@ -159,9 +159,15 @@ pub(crate) fn state_of(
         Some(ExitStatus::Signal(signal)) => (error, ERROR, format!("Exited by signal {signal}")),
         None => {
             let (icon, color) = status_look(session.shown_status());
-            let label = match session.asking {
-                true => "Waiting for your answer",
-                false => session.shown_status().label(),
+            let label = match (session.asking, session.forwarded_waiting) {
+                (true, _) => "Waiting for your answer",
+                (false, true) if session.has_independent_wait() => match session.block_kind {
+                    Some(crate::terminal::BlockKind::Permission) => "Waiting for permission",
+                    Some(crate::terminal::BlockKind::Auth) => "Waiting for sign-in",
+                    _ => session.shown_status().label(),
+                },
+                (false, true) => "Waiting in console",
+                (false, false) => session.shown_status().label(),
             };
             (icon, color, label.to_owned())
         }
@@ -1816,6 +1822,15 @@ fn tab_context_menu(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     let can_move_left = workspace.can_move_session(index, -1);
     let can_move_right = workspace.can_move_session(index, 1);
 
+    let is_console = workspace
+        .console_tab_id
+        .as_deref()
+        .is_some_and(|id| id == session.tab_id);
+    let console_label = if is_console {
+        "Unset console"
+    } else {
+        "Set as console"
+    };
     let mut entries = vec![
         DesktopMenuItem::new("tab-menu-pin", pin_label, toggle_pin_tab(state, ui, index))
             .leading_symbol(MaterialSymbol::Bookmark)
@@ -1836,6 +1851,15 @@ fn tab_context_menu(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
         )
         .leading_symbol(MaterialSymbol::ChevronRight)
         .disabled(!can_move_right)
+        .into_entry(),
+        DesktopMenuItem::new(
+            "tab-menu-console",
+            console_label,
+            toggle_workspace_console(state, ui, index),
+        )
+        .leading_symbol(MaterialSymbol::Terminal)
+        .checked(is_console)
+        .disabled(!is_console && session.tty_parent.is_some())
         .into_entry(),
     ];
     if !session.pinned {

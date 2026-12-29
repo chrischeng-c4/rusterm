@@ -66,11 +66,16 @@ pub(crate) fn ask(
     let request = json!({ "questions": input["questions"] });
     let mut params = request.clone();
     match asker {
-        // Only here may the request have no other field.
-        Asker::Command => super::parse(input)?,
+        // Only here may the request have `to`.
+        Asker::Command => {
+            if let Some(target) = super::parse_to(input)? {
+                params["to"] = target.into();
+            }
+            super::parse(input)?;
+        }
         Asker::Hook => {
             params[super::HOOK] = true.into();
-            super::parse_hook(&request)?
+            super::parse_hook(&request)?;
         }
     };
     crate::cli::add_caller(socket, &mut params)?;

@@ -145,7 +145,12 @@ fn entries(menu: &str, pinned: bool) -> Vec<&'static str> {
             "workspace-menu-move-up",
             "workspace-menu-move-down",
         ],
-        TAB => vec!["tab-menu-pin", "tab-menu-move-left", "tab-menu-move-right"],
+        TAB => vec![
+            "tab-menu-pin",
+            "tab-menu-move-left",
+            "tab-menu-move-right",
+            "tab-menu-console",
+        ],
         _ => vec![
             "profile-pick-0",
             "profile-pick-1",
