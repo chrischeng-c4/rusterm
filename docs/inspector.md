@@ -9,6 +9,8 @@ This document specifies the Tab Inspector, the right-hand panel that shows the s
 Profiles and the sign-in method are left out here. Profiles exist only in the open PR #66; they come after it.
 
 > **Approved.** The owner approved the six new artboards listed in section 10 on 2026-12-19. Condition: the top edge of the panel is at the level of the context row, as in the approved `Main-inspector`, and not lower as in the new artboards. The window code follows that rule.
+>
+> **Update (#501, approved 2026-12-29).** Canonical design in Folio `Rusterm Design`: `design-rusterm-ask-inspector-501` (`v1`, approved HTML SHA-256 prefix `6d3cdc48`); related designs `design-rusterm-ask-flow-466` (`v1`) and `design-rusterm-ask-forward-499` (`v1`). Agent questions move into the Tab Inspector (`Questions` page) so the terminal keeps its full row height; see [inspector-questions.md](inspector-questions.md). Agent tab page order becomes `Overview`, `Processes`, `Questions` (muted when empty on agent tabs; shown on shell tabs while asking, waiting in console, or showing a notice/return/confirmation), plus a reserved `Loops` slot for `#400` (still in design). `ChangesWorker`, `PullWorker`, and `Processes` detail stop while `Questions` is active (including shell tabs on `Questions` via `Rusterm::counted_folder()` in `src/lib.rs`). Below 60 columns, `#501` replaces the disabled narrow button with an on-demand right-side overlay (`⌘I` enabled, no PTY resize, `Return` + `Close` header buttons), wired in `src/view.rs`, `src/inspector.rs`, and `src/lib.rs`.
 
 ### State of #63
 
@@ -420,11 +422,11 @@ The reason for this structure is a bug in the re-attach path, which did not appl
 | Enter on "Start Claude" | Starts Claude (section 4) |
 | Close button | Closes the panel. Design id `inspector-close-btn`, label "Close Inspector" |
 
-Existing shortcuts are not changed. `Esc` is not used by the Inspector, because `Esc` belongs to the running program.
+Existing shortcuts are not changed. In wide docked mode when focus is in the terminal (outside `Questions` and narrow overlay mode), `Esc` is not used by the Inspector, because `Esc` belongs to the running program. For `Questions`, the narrow overlay, active confirmations, text editing, and IME composition, see section 6.2 below (priority: IME → confirmation → text edit → close overlay or return focus to the terminal).
 
 ### 6.2 Focus
 
-- Opening or closing the Inspector resizes the terminal and its PTY. Keyboard focus returns to the terminal (#63, criterion 4). Today the terminal already restores focus to `terminal-screen` (README).
+- In **wide docked** mode, opening or closing the Inspector resizes the terminal and its PTY. In **narrow overlay** mode (`< 60` columns, `#501`), opening or closing the temporary right-side overlay leaves the terminal width and PTY unchanged, and `Esc` inside the overlay follows IME → confirmation → text edit → close overlay. Keyboard focus returns to the terminal (#63, criterion 4). Today the terminal already restores focus to `terminal-screen` (README).
 - Focus is not moved into the Inspector when it opens, so typing still goes to the terminal. The session name field does not look focused unless it has keyboard focus. The artboards show it unfocused.
 
 ### 6.3 Ids
@@ -544,6 +546,8 @@ Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exis
 ## 10. Design artboards
 
 Canvas: "Rusterm Design", https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy. The existing artboards are not changed.
+
+> **Historical reference.** The Claude Design links below are kept as historical records for the previously approved artboards listed here (not all screens have moved to Folio). For the revised `#501` question-answering layout, follow the Folio `Rusterm Design` master design listed at the top of this document (`design-rusterm-ask-inspector-501` `v1`).
 
 Existing artboards used by this document:
 

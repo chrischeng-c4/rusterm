@@ -203,6 +203,21 @@ impl Window {
         self.until(id, |window| window.has(id));
     }
 
+    /// Explicitly opens the Tab Inspector (docked if wide, overlay if narrow),
+    /// waits for the Questions page tab to mount, and selects it. Never called
+    /// implicitly by wait helpers.
+    fn open_questions(&mut self) {
+        if !self.has("inspector-pane") {
+            self.press("inspector-toggle-btn");
+        }
+        self.shows("inspector-pane");
+        if !self.has("inspector-questions") {
+            self.shows("inspector-tab-questions");
+            self.press("inspector-tab-questions");
+        }
+        self.shows("inspector-questions");
+    }
+
     fn gone(&mut self, id: &str) {
         self.until(&format!("{id} stays"), |window| !window.has(id));
     }
@@ -336,6 +351,8 @@ fn a_click_picks_and_only_the_button_sends() {
     let caller = window.caller();
     let asked = caller.ask(&[], &login());
 
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     let texts = window.texts();
     for text in ["Which sign-in?", "Google", "About Email."] {
@@ -363,7 +380,11 @@ fn a_question_does_not_take_the_keyboard_and_command_j_goes_to_it() {
     window.harness.draw();
     let terminal = window.focused();
     let asked = caller.ask(&[], &login());
-    window.shows("ask-panel");
+    window.shows("inspector-waiting-dot");
+    assert!(
+        !window.has("ask-panel"),
+        "collapsed Inspector keeps question hidden"
+    );
     assert_eq!(window.focused(), terminal, "the keyboard stays");
 
     let command = Modifiers {
@@ -371,6 +392,7 @@ fn a_question_does_not_take_the_keyboard_and_command_j_goes_to_it() {
         ..Modifiers::default()
     };
     window.key(Key::Character("j".into()), command);
+    window.shows("ask-panel");
     let on_question = window.focused().expect("something has the keyboard");
     assert!(on_question.starts_with("ask-"), "{on_question}");
 
@@ -412,6 +434,8 @@ fn several_questions_are_listed_and_sent_together() {
         ]),
     );
 
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     // Single-choice Q1 advances directly on click without an extra Next click.
     window.press("ask-option-0");
     window.shows("ask-tab-1");
@@ -464,6 +488,8 @@ fn an_own_answer_takes_the_place_of_one_choice_and_joins_several() {
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &login());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.press("ask-option-0");
     write_own(&mut window, "先不要登入");
     window.key(Key::Enter, Modifiers::default());
@@ -494,6 +520,8 @@ fn an_input_method_writes_the_own_answer() {
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &login());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.press("ask-own");
     let mut ime = |event| {
         window
@@ -517,6 +545,8 @@ fn a_closed_question_is_not_answered() {
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &login());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.press("ask-close");
     assert_eq!(window.answer_of(asked), not_answered("dismissed"));
     window.gone("ask-panel");
@@ -528,6 +558,8 @@ fn a_folded_question_still_waits() {
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &login());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.press("ask-fold");
     window.shows("ask-open");
     assert!(!window.has("ask-option-0"));
@@ -544,7 +576,7 @@ fn a_tab_with_a_question_waits_for_the_user() {
     let before = window.status(&caller);
     assert_ne!(before, "waiting");
     let asked = caller.ask(&[], &login());
-    window.shows("ask-panel");
+    window.shows("inspector-waiting-dot");
     assert_eq!(window.status(&caller), "waiting");
     assert!(window.texts().contains("Next waiting, and its question"));
     let inspector = Modifiers {
@@ -562,6 +594,7 @@ fn a_tab_with_a_question_waits_for_the_user() {
         "tab.send",
         json!({"session_id": caller.session, "text": "echo more"}),
     );
+    window.open_questions();
     window.until("output", |w| w.has("ask-panel"));
     assert_eq!(window.status(&caller), "waiting");
     window.press("ask-close");
@@ -574,6 +607,8 @@ fn a_caller_that_ends_takes_its_question_with_it() {
     let mut window = Window::open();
     let caller = window.caller();
     let mut asked = caller.ask(&[], &login());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     asked.kill().unwrap();
     asked.wait().unwrap();
@@ -591,6 +626,8 @@ fn the_time_of_the_caller_ends_the_question() {
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&["--timeout", "3"], &login());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     assert_eq!(window.answer_of(asked), not_answered("timeout"));
     window.shows("ask-notice");
@@ -602,6 +639,8 @@ fn a_closed_tab_ends_its_question() {
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &login());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     window.rpc(
         "tab.close",
@@ -618,6 +657,10 @@ fn calls_of_one_tab_follow_each_other_and_only_four_wait() {
     for n in 1..=4 {
         let text = format!("Number {n}?");
         asked.push(caller.ask(&[], &call(&[question("N", &text, &["Yes", "No"])])));
+        if n == 1 {
+            window.shows("inspector-waiting-dot");
+            window.open_questions();
+        }
         // Each has arrived before the next one starts.
         window.until("the call", |w| w.has("ask-panel"));
         thread::sleep(Duration::from_millis(200));
@@ -676,13 +719,22 @@ fn the_panel_changes_the_size_of_the_terminal_once() {
         window.harness.take_wake(Duration::from_millis(50));
     }
     wait(&mut window, &caller, 0);
+    // Open the docked Inspector first (Overview on wide window). Opening the
+    // 320 px docked pane itself narrows the terminal once (1 WINCH). Settle that
+    // baseline first, then asking, viewing Questions, and answering must trigger
+    // zero additional terminal WINCH resizes (#501).
+    window.press("inspector-toggle-btn");
+    window.shows("inspector-pane");
+    wait(&mut window, &caller, 1);
     let asked = caller.ask(&[], &login());
+    window.shows("inspector-waiting-dot");
+    wait(&mut window, &caller, 1);
+    window.open_questions();
     window.shows("ask-panel");
     wait(&mut window, &caller, 1);
     window.press("ask-close");
     window.answer_of(asked);
-    // "The user closed it" has no notice, so the room comes back at once.
-    wait(&mut window, &caller, 2);
+    wait(&mut window, &caller, 1);
 }
 
 #[test]
@@ -690,6 +742,8 @@ fn a_question_that_waits_costs_the_window_nothing() {
     let mut window = Window::open();
     let caller = window.caller();
     let mut asked = caller.ask(&[], &login());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     window.harness.settle(Duration::from_millis(500), LIMIT);
     let before = window.harness.frame().clone();
@@ -811,6 +865,8 @@ fn a_line_break_in_a_question_or_an_explanation_becomes_a_blank() {
     input["questions"][0]["question"] = json!("Which\r\nsign-in?");
     input["questions"][0]["options"][0]["description"] = json!("No\tpasswords\u{2028}kept.");
     let asked = caller.ask(&[], &input);
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     let texts = window.texts();
     assert!(texts.contains("Which sign-in?"), "{texts}");
@@ -977,6 +1033,8 @@ fn the_tool_waits_for_the_answer_while_the_server_still_answers() {
     let caller = window.caller();
     let mut mcp = Mcp::start(&caller, &[]);
     mcp.send(tool_call(7, login()));
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     mcp.send(json!({"jsonrpc": "2.0", "id": 8, "method": "ping"}));
     assert_eq!(mcp.next(&mut window)["id"], 8);
@@ -996,6 +1054,8 @@ fn a_cancelled_call_and_a_closed_input_take_the_question_away() {
     let caller = window.caller();
     let mut mcp = Mcp::start(&caller, &[]);
     mcp.send(tool_call(7, login()));
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     mcp.send(
         json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
@@ -1010,7 +1070,9 @@ fn a_cancelled_call_and_a_closed_input_take_the_question_away() {
     // A server whose input closes takes its question with it.
     window.press("ask-notice-dismiss");
     mcp.send(tool_call(9, login()));
-    window.shows("ask-panel");
+    window.until("second MCP question", |w| {
+        w.has("ask-panel") && w.texts().contains("Which sign-in?")
+    });
     mcp.close();
     window.gone("ask-panel");
     window.shows("ask-notice");
@@ -1035,6 +1097,8 @@ fn let_pass(window: &mut Window, time: Duration) {
 /// Two calls of one tab, the first one shown.
 fn two_calls(window: &mut Window, caller: &Caller) -> (Child, Child) {
     let first = caller.ask(&[], &call(&[question("A", "Keep it?", &["Keep", "Move"])]));
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     let second = caller.ask(
         &[],
@@ -1135,6 +1199,8 @@ fn the_keyboard_stays_at_the_notice_of_the_last_question_until_it_is_closed() {
     window.harness.draw();
     let terminal = window.focused();
     let mut asked = caller.ask(&[], &login());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     let screen = window.screen(&caller);
     window.key(Key::Character("j".into()), command_j());
@@ -1219,6 +1285,8 @@ fn a_tab_that_was_closed_and_reopened_waits_for_nothing() {
     let caller = window.caller();
     let before = window.status(&caller);
     let asked = caller.ask(&[], &login());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     window.rpc("tab.open", json!({}));
     window.rpc("tab.close", json!({"session_id": caller.session}));
@@ -1234,6 +1302,8 @@ fn the_line_of_the_answer_goes_away() {
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &login());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.press("ask-option-0");
     window.press("ask-send");
     window.answer_of(asked);
@@ -1248,6 +1318,8 @@ fn an_own_answer_takes_no_control_characters() {
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &login());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     write_own(&mut window, "a\u{7}b\u{202e}c\u{1b}[2J");
     window.press("ask-send");
     assert_eq!(window.answer_of(asked)["answers"][0]["own"], "abc[2J");
@@ -1353,16 +1425,14 @@ fn measured(window: &mut Window, size: (f32, f32)) -> impl Fn(&Window, &str) -> 
     for font in rusterm::fonts() {
         fonts.add_font(font);
     }
-    // Not `resize`, which lays out with the cells of the harness. Another width
-    // first, so that nothing that the cells have measured is kept.
-    for width in [size.0 - 200., size.0] {
-        let runtime = window.harness.runtime_mut();
-        runtime.set_viewport(width, size.1).expect("a size");
-        for _ in 0..4 {
-            runtime
-                .render_extended(width, size.1, &mut fonts)
-                .expect("a frame");
-        }
+    // Lay out directly at the target viewport so we do not cross the 1116 px
+    // wide/narrow threshold and auto-collapse an already-open overlay (#501).
+    let runtime = window.harness.runtime_mut();
+    runtime.set_viewport(size.0, size.1).expect("a size");
+    for _ in 0..4 {
+        runtime
+            .render_extended(size.0, size.1, &mut fonts)
+            .expect("a frame");
     }
     |window: &Window, id: &str| {
         let runtime = window.harness.runtime();
@@ -1403,11 +1473,23 @@ fn the_measures_of_a_layout_grow_in_a_straight_line_with_the_texts() {
     let mut window = Window::open();
     let caller = window.caller();
     let without = measures_of_a_layout(&window);
+    let mut opened = false;
     let mut with = |options: usize| {
         let labels: Vec<_> = (1..=options).map(|n| format!("Way {n}")).collect();
         let labels: Vec<_> = labels.iter().map(String::as_str).collect();
         let asked = caller.ask(&[], &call(&[question("Way", "Which way?", &labels)]));
-        window.shows("ask-panel");
+        // After ask-close on a pure Shell tab, inspector-questions temporarily
+        // unmounts while inspector_page stays Questions, so waiting-dot stays hidden.
+        if !opened {
+            window.shows("inspector-waiting-dot");
+            window.open_questions();
+            opened = true;
+        }
+        window.until("question options", |w| {
+            w.has("ask-panel")
+                && w.texts().contains("Which way?")
+                && w.has(&format!("ask-option-{}", options - 1))
+        });
         let count = measures_of_a_layout(&window);
         window.press("ask-close");
         window.answer_of(asked);
@@ -1443,12 +1525,23 @@ fn long_texts_wrap_and_every_control_stays_in_the_window() {
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &call(&[one(1), one(2), one(3), one(4)]));
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
 
     for size in [(900., 600.), (1200., 800.)] {
+        window.harness.resize(size.0, size.1);
+        window.open_questions();
         let bounds = measured(&mut window, size);
         let panel = bounds(&window, "ask-panel");
-        assert!(panel.height <= size.1 * 0.55, "{size:?}: {panel:?}");
+        assert!(
+            panel.width <= 320.
+                && panel.x >= 0.
+                && panel.x + panel.width <= size.0
+                && panel.y >= 0.
+                && panel.y + panel.height <= size.1,
+            "{size:?}: {panel:?}"
+        );
         assert!(
             !window.has("ask-send"),
             "{size:?}: multi-question single choice has no Next button before own text"
@@ -1479,13 +1572,17 @@ fn long_texts_wrap_and_every_control_stays_in_the_window() {
     assert!(window.texts().contains("Enter"), "the key is named");
 
     window.harness.resize(900., 600.);
+    window.open_questions();
     for _ in 0..4 {
         window.press("ask-option-0");
     }
     window.shows("ask-row-3");
     let bounds = measured(&mut window, (900., 600.));
     let panel = bounds(&window, "ask-panel");
-    assert!(panel.height <= 600. * 0.55, "{panel:?}");
+    assert!(
+        panel.width <= 320. && panel.y + panel.height <= 600.,
+        "{panel:?}"
+    );
     for id in ["ask-close", "ask-send", "ask-back"] {
         let at = bounds(&window, id);
         assert!(at.y + at.height <= panel.y + panel.height, "{id}: {at:?}");
@@ -1499,14 +1596,26 @@ fn long_texts_wrap_and_every_control_stays_in_the_window() {
 
     // Long-text multi-choice question where Next (ask-send) is shown: verify
     // the full 4-direction bounds check for every control including ask-send.
+    // inspector_page is already Questions (though temporarily unmounted on Shell
+    // after ask-close), so wait directly for ask-panel and ask-send.
     let mut multi = one(1);
     multi["multiple"] = json!(true);
     let asked_multi = caller.ask(&[], &call(&[multi, one(2)]));
+    window.open_questions();
     window.shows("ask-send");
     for size in [(900., 600.), (1200., 800.)] {
+        window.harness.resize(size.0, size.1);
+        window.open_questions();
         let bounds = measured(&mut window, size);
         let panel = bounds(&window, "ask-panel");
-        assert!(panel.height <= size.1 * 0.55, "{size:?}: {panel:?}");
+        assert!(
+            panel.width <= 320.
+                && panel.x >= 0.
+                && panel.x + panel.width <= size.0
+                && panel.y >= 0.
+                && panel.y + panel.height <= size.1,
+            "{size:?}: {panel:?}"
+        );
         for id in ["ask-fold", "ask-close", "ask-own", "ask-send"] {
             let at = bounds(&window, id);
             assert!(
@@ -1563,8 +1672,9 @@ fn the_choice_with_the_keyboard_is_scrolled_into_view() {
             &["One", "Two", "Three", "Four"],
         )]),
     );
-    window.shows("ask-panel");
+    window.shows("inspector-waiting-dot");
     window.key(Key::Character("j".into()), command_j());
+    window.shows("ask-panel");
     assert!(!in_view(&window, "ask-option-3"), "the window is small");
     window.key(Key::Character("4".into()), Modifiers::default());
     assert_eq!(window.focused().as_deref(), Some("ask-option-3"));
@@ -1585,12 +1695,7 @@ fn the_choice_with_the_keyboard_is_scrolled_into_view() {
 fn a_small_window_gives_the_panel_more_and_keeps_six_rows_of_the_terminal() {
     let mut window = Window::open();
     let caller = window.caller();
-    let text = "Which of these ways? ".repeat(14);
-    let (mut first, second) = (
-        caller.ask(&[], &call(&[question("A", &text, &["Keep", "Move"])])),
-        caller.ask(&[], &call(&[question("B", &text, &["Delete", "Stay"])])),
-    );
-    window.shows("ask-panel");
+    window.harness.resize(900., 600.);
     let grid = format!("terminal-grid-{}", caller.session);
     // The default size of the font has lines of this height.
     let rows = 6. * 17.;
@@ -1598,17 +1703,45 @@ fn a_small_window_gives_the_panel_more_and_keeps_six_rows_of_the_terminal() {
         let bounds = measured(window, (900., 600.));
         bounds(window, id).height
     };
-    // 60 % of what the terminal and the panel share at 600.
-    let panel = height(&mut window, "ask-panel");
-    assert!((250. ..=290.).contains(&panel), "{panel}");
-    assert!(height(&mut window, &grid) >= rows);
+    let grid_before = height(&mut window, &grid);
+    assert!(grid_before >= rows);
 
-    // With a notice above the panel the rows stay too.
+    let text = "Which of these ways? ".repeat(14);
+    let (mut first, second) = (
+        caller.ask(&[], &call(&[question("A", &text, &["Keep", "Move"])])),
+        caller.ask(&[], &call(&[question("B", &text, &["Delete", "Stay"])])),
+    );
+    window.shows("inspector-waiting-dot");
+    assert!(
+        !window.has("ask-panel"),
+        "narrow overlay stays closed until opened"
+    );
+    window.open_questions();
+    window.shows("ask-panel");
+
+    // In narrow overlay mode, the Inspector floats over the right edge without
+    // compressing the terminal height or width (#501).
+    let bounds = measured(&mut window, (900., 600.));
+    let panel = bounds(&window, "ask-panel");
+    assert!(
+        panel.width <= 320.5 && panel.y + panel.height <= 600.5,
+        "{panel:?}"
+    );
+    let grid_with_panel = bounds(&window, &grid).height;
+    assert!(
+        (grid_with_panel - grid_before).abs() <= 0.5 && grid_with_panel >= rows,
+        "narrow overlay must not shrink terminal: before={grid_before}, with_panel={grid_with_panel}"
+    );
+
+    // With a notice above the panel the terminal rows stay unchanged too.
     let_pass(&mut window, Duration::from_millis(600));
     first.kill().unwrap();
     first.wait().unwrap();
     window.shows("ask-notice");
-    assert!(height(&mut window, &grid) >= rows);
+    assert!(
+        (height(&mut window, &grid) - grid_before).abs() <= 0.5,
+        "notice inside overlay must not shrink terminal"
+    );
     assert!(window
         .harness
         .runtime_mut()
@@ -1686,6 +1819,8 @@ fn a_long_answer_is_one_line_and_the_line_of_answers_stays_small() {
     let caller = window.caller();
     let one = |n: usize| question(&format!("Part {n}"), "Why?", &["One", "Two"]);
     let asked = caller.ask(&[], &call(&[one(1), one(2), one(3), one(4)]));
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     let long = "because of many things that take long to say ".repeat(40);
     for _ in 0..4 {
@@ -1695,6 +1830,8 @@ fn a_long_answer_is_one_line_and_the_line_of_answers_stays_small() {
     }
     window.press("ask-send");
     window.shows("ask-answered");
+    window.harness.resize(900., 600.);
+    window.open_questions();
     let bounds = measured(&mut window, (900., 600.));
     let line = bounds(&window, "ask-answered");
     // Four lines of 20 px and the frame.
@@ -1709,6 +1846,9 @@ fn a_long_name_of_a_question_is_one_line() {
     let caller = window.caller();
     let one = |n: usize| question(&format!("Sign-in of the web {n}"), "Why?", &["One", "Two"]);
     let asked = caller.ask(&[], &call(&[one(1), one(2), one(3), one(4)]));
+    window.harness.resize(900., 600.);
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     let size = measured(&mut window, (900., 600.));
     for n in 0..4 {
@@ -1727,7 +1867,11 @@ fn a_second_notice_keeps_the_text_of_the_first() {
     let caller = window.caller();
     for text in ["Keep the first?", "Keep the second?"] {
         let mut asked = caller.ask(&[], &call(&[question("A", text, &["Yes", "No"])]));
-        window.shows("ask-panel");
+        if !window.has("inspector-questions") {
+            window.shows("inspector-waiting-dot");
+            window.open_questions();
+        }
+        window.until(text, |w| w.has("ask-panel") && w.texts().contains(text));
         asked.kill().expect("the caller ends");
         asked.wait().expect("the caller ends");
         window.until("the question", |w| !w.has("ask-panel"));
@@ -1780,6 +1924,8 @@ fn the_scroll_bar_lies_over_no_text_of_a_question() {
         .collect();
     let one = json!({"name": "Way", "question": text, "options": options});
     let asked = caller.ask(&[], &call(&[one]));
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     let bounds = measured(&mut window, (1200., 800.));
     let area = bounds(&window, &scroller(&window));
@@ -1799,14 +1945,31 @@ fn the_header_of_long_names_stays_one_line() {
     let mut window = Window::open();
     let caller = window.caller();
     // 12 characters and 20, the most.
+    let mut opened = false;
     for name in ["Sign-in web ", "WWWWWWW of the web "] {
         let one = |n: usize| question(&format!("{name}{n}"), "Why?", &["One", "Two"]);
         let asked = caller.ask(&[], &call(&[one(1), one(2), one(3), one(4)]));
-        window.shows("ask-panel");
+        // After ask-close on a pure Shell tab, inspector_page stays Questions
+        // while inspector-questions temporarily unmounts, so waiting-dot stays hidden.
+        if !opened {
+            window.shows("inspector-waiting-dot");
+            window.open_questions();
+            opened = true;
+        }
+        window.until("header question", |w| {
+            w.has("ask-panel") && w.has("ask-tab-3")
+        });
         for size in [(1200., 800.), (1000., 700.), (900., 600.)] {
+            window.harness.resize(size.0, size.1);
+            window.open_questions();
             let bounds = measured(&mut window, size);
+            let panel = bounds(&window, "ask-panel");
             for id in ["ask-title", "ask-by"] {
                 let at = bounds(&window, id);
+                assert!(
+                    at.x + at.width <= panel.x + panel.width,
+                    "{size:?} {id} overflows panel: {at:?} in {panel:?}"
+                );
                 assert!(at.height <= 20., "{size:?} {id} wraps: {at:?}");
             }
             // The names are cut, not pushed out of the line.
@@ -1892,6 +2055,8 @@ fn a_question_of_claude_code_is_answered_in_the_window() {
         &[],
         &hook_input("AskUserQuestion", input.clone()).to_string(),
     );
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     // Single-choice Q1 advances directly to Q2 on click.
     window.press("ask-option-0");
     window.press("ask-option-0");
@@ -1920,6 +2085,8 @@ fn an_own_answer_goes_back_as_it_was_written() {
     let mut window = Window::open();
     let caller = window.caller();
     let hook = caller.hook(&[], &hook_input("AskUserQuestion", tea()).to_string());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.press("ask-own");
     let own = "neither, \"mate\" — 烏龍茶";
     types(&mut window, own);
@@ -1985,6 +2152,8 @@ fn a_question_that_the_user_closes_goes_back_to_claude_code() {
     let mut window = Window::open();
     let caller = window.caller();
     let hook = caller.hook(&[], &hook_input("AskUserQuestion", tea()).to_string());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.press("ask-close");
     says_nothing(&mut window, hook, "closed");
 }
@@ -1997,6 +2166,8 @@ fn a_question_near_the_limit_of_the_hook_goes_back_and_the_panel_says_so() {
         &["--timeout", "2"],
         &hook_input("AskUserQuestion", tea()).to_string(),
     );
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     says_nothing(&mut window, hook, "late");
     window.shows("ask-notice");
@@ -2121,6 +2292,7 @@ fn rustermd_hears_which_tabs_have_a_panel() {
     hears(&mut window, &asking, &[]);
     let asked = caller.ask(&[], &login());
     hears(&mut window, &asking, &[caller.session]);
+    window.open_questions();
     window.press("ask-close");
     window.answer_of(asked);
     hears(&mut window, &asking, &[]);
@@ -2188,9 +2360,12 @@ fn the_notice_of_the_judge_and_the_panel_both_show_their_buttons() {
         .notify_auto_nudge_fired(caller.session, notice.reason(), 1500);
     window.shows("auto-nudge-show");
     let asked = caller.ask(&[], &login());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     for (width, height) in [(1200., 800.), (900., 600.)] {
         window.harness.resize(width, height);
+        window.open_questions();
         window.harness.settle(Duration::from_millis(100), LIMIT);
         window.harness.draw();
         let bounds = |id: &str| {
@@ -2212,8 +2387,54 @@ fn the_notice_of_the_judge_and_the_panel_both_show_their_buttons() {
                 "{id} at {width}x{height}: {of:?}"
             );
         }
-        let apart = show.y + show.height <= panel.y || panel.y + panel.height <= show.y;
-        assert!(apart, "at {width}x{height}: {show:?} and {panel:?}");
+        let apart = show.y + show.height <= panel.y
+            || panel.y + panel.height <= show.y
+            || show.x + show.width <= panel.x
+            || panel.x + panel.width <= show.x;
+        if width >= 1116. {
+            assert!(apart, "at {width}x{height}: {show:?} and {panel:?}");
+        } else {
+            // In narrow overlay mode, confirm ask buttons are reachable while
+            // open, then close the overlay back to the terminal and verify the
+            // judge button is unobstructed and clickable with the pending ask
+            // and terminal focus preserved.
+            let term_id = format!("terminal-input-{}", caller.session);
+            window.press("inspector-return-btn");
+            window.gone("inspector-pane");
+            window.shows("inspector-waiting-dot");
+            assert_eq!(window.focused().as_deref(), Some(term_id.as_str()));
+            let shown_after = window.harness.runtime();
+            let show_node = shown_after
+                .dom()
+                .by_id("auto-nudge-show")
+                .expect("auto-nudge-show visible after closing overlay");
+            let show_after =
+                shown_after.computed().expect("a layout").nodes[show_node.index()].bounds;
+            assert!(
+                show_after.x >= 0.
+                    && show_after.y >= 0.
+                    && show_after.x + show_after.width <= width
+                    && show_after.y + show_after.height <= height
+                    && show_after.height >= 24.,
+                "auto-nudge-show after closing overlay: {show_after:?}"
+            );
+            assert!(
+                !window.has("inspector-pane"),
+                "overlay stays closed when inspecting judge button"
+            );
+            // Click `auto-nudge-show` and verify it opens the terminal search bar
+            // with the expected query prefix, then close search and verify focus
+            // returns to the terminal and the pending question stays intact.
+            window.press("auto-nudge-show");
+            window.shows("terminal-search-bar");
+            window.press("terminal-search-close");
+            window.gone("terminal-search-bar");
+            assert_eq!(window.focused().as_deref(), Some(term_id.as_str()));
+            // Re-open Questions and verify the waiting question is still intact.
+            window.open_questions();
+            window.shows("ask-panel");
+            assert!(window.has("ask-close") && window.has("ask-send"));
+        }
         if let Some(folder) = std::env::var_os("RUSTERM_TEST_PICTURES") {
             let file = PathBuf::from(folder).join(format!("judge-and-panel-{width}.bmp"));
             picture(&mut window, (width, height), &file);
@@ -2292,6 +2513,8 @@ fn the_hook_takes_longer_texts_than_the_command() {
         says_nothing(&mut window, hook, "too long");
     }
     let hook = caller.hook(&[], &with(600, 300));
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     if let Some(folder) = std::env::var_os("RUSTERM_TEST_PICTURES") {
         window.harness.resize(900., 600.);
@@ -2324,6 +2547,7 @@ fn a_question_that_went_back_is_no_panel_for_rustermd() {
     );
     hears(&mut window, &asking, &[caller.session]);
     says_nothing(&mut window, hook, "late");
+    window.open_questions();
     window.shows("ask-notice");
     hears(&mut window, &asking, &[]);
     daemon.shutdown();
@@ -2336,6 +2560,8 @@ fn a_notice_of_two_questions_says_went_back_only_when_both_did() {
     let mut window = Window::open();
     let caller = window.caller();
     let mut first = caller.ask(&[], &login());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     let hook = caller.hook(
         &["--timeout", "3"],
@@ -2359,6 +2585,7 @@ fn a_program_whose_script_is_gone_takes_its_question_with_it() {
     let mut window = Window::open();
     let caller = window.caller();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin/hooks/ask");
+    let mut opened = false;
     for signal in [libc::SIGTERM, libc::SIGKILL] {
         let mut command = Command::new("/bin/sh");
         command.alone();
@@ -2366,7 +2593,16 @@ fn a_program_whose_script_is_gone_takes_its_question_with_it() {
         command.arg(&script).env("RUSTERM_ASK_HOOK", BIN);
         let input = hook_input("AskUserQuestion", tea()).to_string();
         let mut run = start(&mut command, &input);
-        window.shows("ask-panel");
+        // After dismissing the first notice on a pure Shell tab, inspector_page
+        // stays Questions while inspector-questions unmounts, so waiting-dot stays hidden.
+        if !opened {
+            window.shows("inspector-waiting-dot");
+            window.open_questions();
+            opened = true;
+        }
+        window.until("hook prompt", |w| {
+            w.has("ask-panel") && w.texts().contains("Tea or coffee?")
+        });
         // To the script alone.
         // SAFETY: the id of a child of this test.
         unsafe { libc::kill(run.id() as libc::pid_t, signal) };
@@ -2461,6 +2697,8 @@ fn arrow_up_down_moves_within_question_and_left_right_switches_questions_with_im
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &three_questions());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
 
     window.key(Key::Character("j".into()), command_j());
@@ -2509,7 +2747,9 @@ fn arrow_up_down_moves_within_question_and_left_right_switches_questions_with_im
     // Fresh call: test ArrowRight + immediate Enter (0ms wait) on Q2, ArrowDown + immediate Enter on Q3,
     // and missing-answer jump-back to unanswered Q1!
     let asked = caller.ask(&[], &three_questions());
-    window.shows("ask-panel");
+    window.until("fresh three_questions", |w| {
+        w.has("ask-panel") && w.texts().contains("Which tabs need notifications?")
+    });
     window.key(Key::Character("j".into()), command_j());
     key_raw(
         &mut window,
@@ -2560,9 +2800,13 @@ fn multiple_choice_enter_adds_focused_item_without_clearing_and_next_keeps_exist
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &three_questions());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
 
     window.key(Key::Character("j".into()), command_j());
+    // Wait past the 220ms entry guard armed by ⌘J before testing Q1 Enter advance.
+    let_pass(&mut window, Duration::from_millis(260));
     // Q1: Enter picks option 0 and advances to Q2.
     window.key(Key::Enter, Modifiers::default());
     assert!(window.texts().contains("When should notifications fire?"));
@@ -2598,6 +2842,8 @@ fn review_edit_locks_step_switching_and_cancel_restores_picks_and_own_and_blocks
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &three_questions());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
 
     // Answer all 3 questions with multi-choice picks + own answer on Q2.
@@ -2694,6 +2940,8 @@ fn same_spot_rapid_double_click_is_blocked_while_different_spot_works_immediatel
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &three_questions());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
 
     let opt0 = live_bounds(&window, "ask-option-0");
@@ -2751,6 +2999,8 @@ fn same_spot_double_click_guards_back_cancel_review_tabs_next_and_ignores_stale_
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &three_questions());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
 
     // 1. Rapid double-click on Back from Q3 must NOT jump two questions to Q1.
@@ -2873,7 +3123,10 @@ fn same_spot_double_click_guards_back_cancel_review_tabs_next_and_ignores_stale_
     // 6. Stale coordinates: non-transitioning click or cancelled drag followed by
     // keyboard transition must NOT block an immediate pointer click at the same spot.
     let asked = caller.ask(&[], &three_questions());
-    window.shows("ask-panel");
+    // Questions page is already open here, so wait directly for the prompt.
+    window.until("stale coords Q1", |w| {
+        w.has("ask-panel") && w.texts().contains("Which tabs need notifications?")
+    });
     window.press("ask-option-0"); // Q1 -> Q2
     let_pass(&mut window, Duration::from_millis(420));
     let opt0 = live_bounds(&window, "ask-option-0");
@@ -2897,7 +3150,9 @@ fn same_spot_double_click_guards_back_cancel_review_tabs_next_and_ignores_stale_
 
     // Cancelled drag (down on Q1 opt0, up outside) + keyboard ArrowRight -> immediate click on Q2 opt0 works.
     let asked = caller.ask(&[], &three_questions());
-    window.shows("ask-panel");
+    window.until("cancelled drag Q1", |w| {
+        w.has("ask-panel") && w.texts().contains("Which tabs need notifications?")
+    });
     let opt0 = live_bounds(&window, "ask-option-0");
     let pos0 = (opt0.x + opt0.width / 2., opt0.y + opt0.height / 2.);
     pointer_event(&mut window, surface_app::PointerPhase::Down, pos0, 1);
@@ -2931,6 +3186,8 @@ fn held_pointer_or_space_across_question_switch_does_not_activate_new_question()
         question("Second", "Second single choice?", &["Gamma", "Delta"]),
     ]);
     let asked = caller.ask(&[], &two_single);
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
 
     // 1. Hold pointer down on Q1 ask-option-0 -> ArrowRight to Q2 -> release at same pos.
@@ -2958,8 +3215,12 @@ fn held_pointer_or_space_across_question_switch_does_not_activate_new_question()
 
     // 2. Space cross-question release on single-choice Q1 -> advances to Q2 -> release does NOT pick Q2.
     let asked = caller.ask(&[], &two_single);
-    window.shows("ask-panel");
+    window.until("second single pair", |w| {
+        w.has("ask-panel") && w.texts().contains("First single choice?")
+    });
     window.key(Key::Character("j".into()), command_j());
+    // Wait past the 220ms entry guard armed by ⌘J before pressing Space on Q1.
+    let_pass(&mut window, Duration::from_millis(260));
     stroke_key(
         &mut window,
         Key::Space,
@@ -2982,7 +3243,9 @@ fn held_pointer_or_space_across_question_switch_does_not_activate_new_question()
     let mut m2 = question("M2", "Multi two?", &["C", "D"]);
     m2["multiple"] = json!(true);
     let asked = caller.ask(&[], &call(&[m1, m2]));
-    window.shows("ask-panel");
+    window.until("multi pair", |w| {
+        w.has("ask-panel") && w.texts().contains("Multi one?")
+    });
     window.key(Key::Character("j".into()), command_j());
     stroke_key(
         &mut window,
@@ -3010,7 +3273,9 @@ fn held_pointer_or_space_across_question_switch_does_not_activate_new_question()
     // 4. Native Space-on-release button (ask-tab-0 on Q1 -> ArrowRight to Q2 -> release)
     // must NOT activate Q2's ask-tab-0 and jump back to Q1.
     let asked = caller.ask(&[], &two_single);
-    window.shows("ask-panel");
+    window.until("tab-0 release pair", |w| {
+        w.has("ask-panel") && w.texts().contains("First single choice?")
+    });
     focus_id(&mut window, "ask-tab-0");
     stroke_key(
         &mut window,
@@ -3063,6 +3328,8 @@ fn held_enter_repeat_after_submit_does_not_reach_terminal() {
     wait_line(&mut window, &caller, "READY");
 
     let asked = caller.ask(&[], &login());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     window.press("ask-option-0");
     assert_eq!(window.focused().as_deref(), Some("ask-send"));
@@ -3109,9 +3376,13 @@ fn options_stack_vertically_on_wide_windows_with_compact_rows_and_shortcut_hints
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &three_questions());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
 
     for size in [(1200., 800.), (900., 600.)] {
+        window.harness.resize(size.0, size.1);
+        window.open_questions();
         let bounds = measured(&mut window, size);
         let o0 = bounds(&window, "ask-option-0");
         let o1 = bounds(&window, "ask-option-1");
@@ -3124,29 +3395,13 @@ fn options_stack_vertically_on_wide_windows_with_compact_rows_and_shortcut_hints
             o0.height >= 42. && o1.height >= 42. && o2.height >= 42.,
             "{size:?}: Each option row must be at least 42px tall: {o0:?}, {o1:?}, {o2:?}"
         );
-        if size.0 >= 1200. {
-            assert!(
-                o0.height < 56. && o1.height < 56. && o2.height < 56.,
-                "Short options must stay compact on wide windows: {o0:?}, {o1:?}, {o2:?}"
-            );
-            let lbl = bounds(&window, "ask-option-0-label");
-            let desc = bounds(&window, "ask-option-0-desc");
-            assert!(
-                desc.x >= lbl.x + lbl.width - 1.,
-                "Wide short option description must sit beside its label: lbl={lbl:?}, desc={desc:?}"
-            );
-            assert!(
-                ((lbl.y + lbl.height / 2.) - (desc.y + desc.height / 2.)).abs() <= 4.,
-                "Wide short option label and description must share one row: lbl={lbl:?}, desc={desc:?}"
-            );
-        } else {
-            let lbl = bounds(&window, "ask-option-0-label");
-            let desc = bounds(&window, "ask-option-0-desc");
-            assert!(
-                desc.y >= lbl.y + lbl.height - 1.,
-                "Narrow short option description must wrap below its label: lbl={lbl:?}, desc={desc:?}"
-            );
-        }
+        // Inside the 320px Inspector, descriptions always wrap cleanly below labels (#501).
+        let lbl = bounds(&window, "ask-option-0-label");
+        let desc = bounds(&window, "ask-option-0-desc");
+        assert!(
+            desc.y >= lbl.y + lbl.height - 1.,
+            "{size:?}: Option description must wrap below its label inside Inspector: lbl={lbl:?}, desc={desc:?}"
+        );
         assert_eq!(font_size(&window, "ask-question"), 15., "{size:?}");
         assert_eq!(font_size(&window, "ask-option-0-label"), 13., "{size:?}");
         assert_eq!(font_size(&window, "ask-option-0-desc"), 12., "{size:?}");
@@ -3177,8 +3432,12 @@ fn options_stack_vertically_on_wide_windows_with_compact_rows_and_shortcut_hints
         ]
     })]);
     let asked_long = caller.ask(&[], &long_q);
-    window.shows("ask-panel");
+    window.until("long question", |w| {
+        w.has("ask-panel") && w.texts().contains("Which approach should we take?")
+    });
     for size in [(900., 600.), (1200., 800.)] {
+        window.harness.resize(size.0, size.1);
+        window.open_questions();
         let bounds = measured(&mut window, size);
         let o0 = bounds(&window, "ask-option-0");
         let o1 = bounds(&window, "ask-option-1");
@@ -3235,6 +3494,8 @@ fn modified_enter_and_space_do_not_bypass_guards_or_submit() {
 
     // 1. Single-choice option: modified Enter/Space must not pick or advance.
     let asked = caller.ask(&[], &three_questions());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     window.key(Key::Character("j".into()), command_j());
     assert_eq!(window.focused().as_deref(), Some("ask-option-0"));
@@ -3250,7 +3511,9 @@ fn modified_enter_and_space_do_not_bypass_guards_or_submit() {
 
     // 2. Single-question Answer (ask-send): modified Enter/Space must not submit inside or after guard.
     let asked = caller.ask(&[], &login());
-    window.shows("ask-panel");
+    window.until("single-question login", |w| {
+        w.has("ask-panel") && w.texts().contains("Which sign-in?")
+    });
     window.press("ask-option-0");
     assert_eq!(window.focused().as_deref(), Some("ask-send"));
     send_all_modified(&mut window, true);
@@ -3272,7 +3535,9 @@ fn modified_enter_and_space_do_not_bypass_guards_or_submit() {
 
     // 3. Multi-question Review (ask-send): modified Enter/Space must not submit inside or after guard.
     let asked = caller.ask(&[], &three_questions());
-    window.shows("ask-panel");
+    window.until("review three_questions", |w| {
+        w.has("ask-panel") && w.texts().contains("Which tabs need notifications?")
+    });
     window.press("ask-option-0");
     window.press("ask-option-0");
     window.press("ask-send");
@@ -3323,6 +3588,8 @@ fn held_enter_and_space_on_fold_close_and_send_do_not_leak_to_terminal() {
 
     // 1. Fold via held Enter -> trailing repeats must not reach terminal; normal Enter still works.
     let asked = caller.ask(&[], &login());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     focus_id(&mut window, "ask-fold");
     stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
@@ -3485,6 +3752,8 @@ fn tab_entry_from_outside_options_remembers_focused_option() {
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &three_questions());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
 
     // Shift+Tab from ask-own on Q1 (no Back button) -> ask-option-2 -> remembered after tab switch.
@@ -3499,8 +3768,15 @@ fn tab_entry_from_outside_options_remembers_focused_option() {
         "Shift+Tab from ask-own to last option must be remembered"
     );
 
-    // Tab from ask-close into ask-option-0 -> remembered after tab switch (replaces 2).
+    // Tab from ask-close walks through the second-row question tabs (320px Inspector)
+    // into ask-option-0, which is remembered after tab switch (replaces 2).
     focus_id(&mut window, "ask-close");
+    stroke_key(&mut window, Key::Tab, None, Modifiers::default(), false);
+    assert_eq!(window.focused().as_deref(), Some("ask-tab-0"));
+    stroke_key(&mut window, Key::Tab, None, Modifiers::default(), false);
+    assert_eq!(window.focused().as_deref(), Some("ask-tab-1"));
+    stroke_key(&mut window, Key::Tab, None, Modifiers::default(), false);
+    assert_eq!(window.focused().as_deref(), Some("ask-tab-2"));
     stroke_key(&mut window, Key::Tab, None, Modifiers::default(), false);
     assert_eq!(window.focused().as_deref(), Some("ask-option-0"));
     window.press("ask-tab-1");
@@ -3532,6 +3808,8 @@ fn tab_entry_from_outside_options_remembers_focused_option() {
     // Narrow (900x600): tabs sit in second row before ask-option-0.
     window.harness.resize(900., 600.);
     let asked = caller.ask(&[], &three_questions());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
     // Move remembered focus to option 2 first, then Tab from ask-tab-2 into ask-option-0.
     focus_id(&mut window, "ask-own");
@@ -3607,6 +3885,8 @@ fn single_question_click_focuses_answer_and_allows_repick() {
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &login());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
 
     window.press("ask-option-0");
@@ -3635,10 +3915,13 @@ fn native_space_and_enter_respect_confirmation_guards_and_act_once() {
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &login());
+    window.shows("inspector-waiting-dot");
+    window.key(Key::Character("j".into()), command_j());
     window.shows("ask-panel");
+    // Wait past the 220ms entry guard armed by ⌘J before testing Enter confirmation guard.
+    let_pass(&mut window, Duration::from_millis(260));
 
     // Single-question confirmation (Answer): Enter picks option 0 and focuses ask-send.
-    window.key(Key::Character("j".into()), command_j());
     stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
     assert!(window.has("ask-panel"));
     assert_eq!(window.focused().as_deref(), Some("ask-send"));
@@ -3681,8 +3964,12 @@ fn native_space_and_enter_respect_confirmation_guards_and_act_once() {
 
     // Multi-question: native Space on single-choice Q1 advances once to Q2 (not Q3).
     let asked = caller.ask(&[], &three_questions());
-    window.shows("ask-panel");
+    window.until("native space Q1", |w| {
+        w.has("ask-panel") && w.texts().contains("Which tabs need notifications?")
+    });
     window.key(Key::Character("j".into()), command_j());
+    // Wait past the 220ms entry guard armed by ⌘J before pressing Space on Q1.
+    let_pass(&mut window, Duration::from_millis(260));
     press_and_release_space(&mut window);
     assert!(
         window.texts().contains("When should notifications fire?"),
@@ -3732,6 +4019,8 @@ fn review_top_tabs_edit_with_backup_cancel_lock_and_return_guard() {
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &three_questions());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
 
     window.press("ask-option-0");
@@ -3821,6 +4110,8 @@ fn non_input_controls_support_arrows_and_digits_while_own_field_keeps_arrows_and
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &three_questions());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
 
     // Non-input controls: ask-tab-0 supports ArrowRight/Left and digits.
@@ -4063,7 +4354,9 @@ fn non_input_controls_support_arrows_and_digits_while_own_field_keeps_arrows_and
 
     // Multi-question single-choice with option picked + empty own field -> Enter must not advance!
     let asked = caller.ask(&[], &three_questions());
-    window.shows("ask-panel");
+    window.until("empty own multi", |w| {
+        w.has("ask-panel") && w.texts().contains("Which tabs need notifications?")
+    });
     window.press("ask-option-0"); // Q1 -> Q2
     window.key(Key::ArrowLeft, Modifiers::default()); // back to Q1 (option 0 picked, own empty)
     window.harness.runtime_mut().activate("ask-own").unwrap();
@@ -4091,6 +4384,8 @@ fn tab_option_focus_is_remembered_across_question_switches() {
     let mut window = Window::open();
     let caller = window.caller();
     let asked = caller.ask(&[], &three_questions());
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-panel");
 
     window.key(Key::Character("j".into()), command_j());

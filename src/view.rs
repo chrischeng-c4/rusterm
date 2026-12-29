@@ -329,6 +329,7 @@ pub fn window(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     .children(
         [top_bar(app, state, ui), body]
             .into_iter()
+            .chain(overlay_inspector_layer(app, state, ui))
             .chain(dialog(app, state, ui))
             .chain(crate::dialog::app_settings_dialog(app, state, ui))
             .chain(crate::hive_view::dialog(app, state, ui))
@@ -977,7 +978,7 @@ fn main_area(app: &Rusterm, state: Shared, ui: &Ui) -> V {
                         }
                         body.extend(terminal_area(workspace.selected, session, state, ui));
                     }
-                    if app.inspector_shown() {
+                    if app.inspector_shown() && !app.inspector_overlay() {
                         children.push(beside_inspector(app, session, body, state, ui));
                     } else {
                         children.extend(body);
@@ -1005,6 +1006,35 @@ fn main_area(app: &Rusterm, state: Shared, ui: &Ui) -> V {
         .shrink_to_fit_width()
         .shrink_to_fit_height();
     View::new(main).children([View::new(column).children(children), pad(MARGIN)])
+}
+
+/// Temporary narrow Inspector mounted at the `#window` layer so it can use
+/// the full viewport width (`min(320, viewport - 24)`) without being clipped
+/// by `#main` to the right of the sidebar, while staying below dialogs/menus.
+fn overlay_inspector_layer(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
+    if !app.inspector_overlay() {
+        return None;
+    }
+    let session = app.current()?.current()?;
+    let overlay_w = inspector::panel_width(app.window.0, false);
+    // `tab_index(-1)` keeps the overlay out of Tab order while making its
+    // background intercept hits so clicks cannot pass through to `#sidebar`
+    // or tabs behind it. Inner controls still hit first as descendants.
+    let panel = Node::new(Role::Group, "")
+        .id("inspector-overlay-background")
+        .tab_index(-1)
+        .styled(
+            Style::column()
+                .absolute(Insets {
+                    left: Length::Auto,
+                    right: Length::Px(MARGIN),
+                    top: Length::Px(TOP_BAR_HEIGHT + TAB_BAR_HEIGHT),
+                    bottom: Length::Px(32. + 4.),
+                })
+                .width(Length::Px(overlay_w)),
+        )
+        .shrink_to_fit_height();
+    Some(View::new(panel).children([inspector::panel(app, session, state, ui)]))
 }
 
 /// The context row and the terminal with the Inspector at their right. Its
@@ -1219,10 +1249,6 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
                 state.0.with(|rusterm| rusterm.filter_focused.set(false));
             });
             parts.extend(pane(body));
-            let asked = state
-                .0
-                .with(|rusterm| crate::ask::panel::view(rusterm, session, state, ui));
-            parts.extend(asked.into_iter().flatten());
             if let Some(sessions) = ui.as_ref().filter(|_| live.has_start_field()) {
                 parts.push(crate::typed_ahead::field_view(sessions, &session.tab_id));
             }
@@ -2044,8 +2070,8 @@ fn tab(
 }
 
 fn context_row(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> V {
-    // What the window, the sidebar, the margin and the panel leave.
-    let panel = if app.inspector_shown() {
+    // What the window, the sidebar, the margin and the docked panel leave.
+    let panel = if app.inspector_shown() && !app.inspector_overlay() {
         inspector::WIDTH + inspector::SPACE
     } else {
         0.

@@ -199,13 +199,14 @@ fn a_narrow_window_hides_the_panel_and_keeps_the_choice() {
     let mut window = wide("read a");
     open(&mut window);
     window.resize(NARROW.0, NARROW.1);
-    assert!(!window.has("inspector-pane"), "900 px");
-    assert_eq!(
-        window.name("inspector-toggle-btn"),
-        "Inspector unavailable: terminal too narrow"
-    );
-    // Neither the key nor the button changes the choice while it is hidden.
+    assert!(!window.has("inspector-pane"), "900 px auto-collapses");
+    assert_eq!(window.name("inspector-toggle-btn"), "Toggle Inspector");
+    // In narrow mode, Cmd+I opens the temporary overlay without losing the wide choice.
     window.chord("i");
+    assert!(window.has("inspector-pane"), "overlay opens on Cmd+I");
+    assert!(window.has("inspector-return-btn"));
+    window.press("inspector-return-btn");
+    assert!(!window.has("inspector-pane"), "overlay closes on Return");
     window.resize(WIDE.0, WIDE.1);
     assert!(window.has("inspector-pane"), "back when there is room");
     assert_eq!(window.name("inspector-toggle-btn"), "Toggle Inspector");
