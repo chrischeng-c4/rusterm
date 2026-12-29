@@ -2,8 +2,6 @@
 
 mod support;
 
-use std::time::Duration;
-
 use support::Window;
 
 const WIDE: (f32, f32) = (1280., 800.);
@@ -147,8 +145,7 @@ fn questions_page_survives_inspector_toggle_and_tab_switch() {
     window.chord("i");
     assert!(window.has("inspector-questions"));
 
-    window.press("session-1");
-    window.settle(Duration::from_millis(50));
+    window.chord("t");
     window.wait("second tab questions", |w| w.has("inspector-questions"));
     window.press("session-0");
     assert!(window.has("inspector-questions"));

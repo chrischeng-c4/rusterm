@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use surface::{Align, Color, Edges, Length, Node, Role, Style};
+use surface::{Align, Color, Edges, Insets, Length, Node, Role, Style};
 use surface_app::View;
 use surface_material::MaterialSymbol;
 use unicode_segmentation::UnicodeSegmentation;
@@ -51,6 +51,21 @@ const MIN_COLUMNS: f32 = 60.;
 const BESIDE: f32 = 264. + 8. + 16. + 32.;
 /// A cell of the terminal font is this share of the font size wide.
 const CELL: f32 = 0.6;
+
+/// Horizontal margin preserved beside the temporary narrow overlay Inspector.
+const OVERLAY_MARGIN: f32 = 24.;
+/// Width reserved for the compact Return button in narrow overlay mode.
+const RETURN_BUTTON_WIDTH: f32 = 60.;
+
+/// Panel width for the current window width: 320 px when docked, or clamped to
+/// leave a side margin when rendered as a narrow overlay.
+pub(crate) fn panel_width(window_width: f32, fits: bool) -> f32 {
+    if fits {
+        WIDTH
+    } else {
+        WIDTH.min((window_width - OVERLAY_MARGIN).max(0.))
+    }
+}
 
 /// Whether a window of `width` has room for the panel at this font size.
 pub(crate) fn fits(width: f32, font_size: f32) -> bool {
@@ -395,12 +410,39 @@ pub(crate) fn toggle_button(app: &Rusterm, state: Shared, ui: &Ui) -> V {
         "Inspector unavailable: terminal too narrow"
     };
     let art = symbol("inspector-toggle-symbol", MaterialSymbol::Dashboard, color);
+    let waiting = app
+        .current()
+        .and_then(crate::Workspace::current)
+        .is_some_and(|session| session.asking);
+    let on_questions = app.inspector_shown()
+        && app.inspector_page == crate::process_page::InspectorPage::Questions;
+    let mut children = vec![art];
+    if waiting && !on_questions {
+        let dot = V::new(
+            Node::new(Role::Group, "")
+                .id("inspector-waiting-dot")
+                .styled(
+                    Style::default()
+                        .absolute(Insets {
+                            left: Length::Auto,
+                            right: Length::Px(4.),
+                            top: Length::Px(4.),
+                            bottom: Length::Auto,
+                        })
+                        .width(Length::Px(6.))
+                        .height(Length::Px(6.))
+                        .radius(3.)
+                        .background(WAITING),
+                ),
+        );
+        children.push(dot);
+    }
     let button = V::new(
         crate::look::focusable(Role::Button, name, style)
             .id("inspector-toggle-btn")
             .disabled(!fits),
     )
-    .children([art]);
+    .children(children);
     if fits {
         button
             .cursor(surface_app::CursorStyle::Pointer)
@@ -447,7 +489,14 @@ fn subtitle(session: &Session, tab: Option<&Tab>) -> String {
     }
 }
 
-fn header(session: &Session, tab: Option<&Tab>, state: Shared, ui: &Ui) -> V {
+fn header(
+    session: &Session,
+    tab: Option<&Tab>,
+    overlay: bool,
+    content_width: f32,
+    state: Shared,
+    ui: &Ui,
+) -> V {
     let (art, color) = agent_look(session.program);
     let circle = group(
         "",
@@ -465,9 +514,14 @@ fn header(session: &Session, tab: Option<&Tab>, state: Shared, ui: &Ui) -> V {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    // Beside the icon and the close button, and the mark of a session name.
-    let words_room = CONTENT - 2. * 32. - 2. * HEADER_GAP;
-    let room = words_room - if named.is_some() { 22. } else { 0. };
+    let return_reserve = if overlay {
+        RETURN_BUTTON_WIDTH + HEADER_GAP
+    } else {
+        0.
+    };
+    // Beside the icon, optional Return button, and the close button.
+    let words_room = (content_width - 2. * 32. - 2. * HEADER_GAP - return_reserve).max(0.);
+    let room = (words_room - if named.is_some() { 22. } else { 0. }).max(0.);
     let title = medium(&fitted(session.display_name(), room, 14.), 14., ON_SURFACE);
     let title = match named {
         Some(name) => inline(
@@ -479,7 +533,7 @@ fn header(session: &Session, tab: Option<&Tab>, state: Shared, ui: &Ui) -> V {
         ),
         None => part("inspector-title", session.name(), Style::row(), [title]),
     };
-    // The words give way, never the close button.
+    // The words give way, never the close or return buttons.
     let words = Node::new(Role::Group, "")
         .shrink_to_fit_width()
         .styled(Style::column().grow(1.).clip(true));
@@ -503,11 +557,31 @@ fn header(session: &Session, tab: Option<&Tab>, state: Shared, ui: &Ui) -> V {
         MaterialSymbol::Close,
     )
     .on_press(close_inspector(state, ui));
-    group(
-        "",
-        Style::row().gap(HEADER_GAP).align(Align::Center),
-        [circle, words, close],
-    )
+    let mut items = vec![circle, words];
+    if overlay {
+        let ret = V::new(
+            crate::look::focusable(
+                Role::Button,
+                "Return to terminal",
+                Style::row()
+                    .width(Length::Px(RETURN_BUTTON_WIDTH))
+                    .height(Length::Px(28.))
+                    .radius(14.)
+                    .align(Align::Center)
+                    .justify(Align::Center)
+                    .background(SECONDARY_CONTAINER)
+                    .foreground(ON_SECONDARY_CONTAINER)
+                    .state_layer(ON_SECONDARY_CONTAINER),
+            )
+            .id("inspector-return-btn"),
+        )
+        .children([medium("Return", 11., ON_SECONDARY_CONTAINER)])
+        .cursor(surface_app::CursorStyle::Pointer)
+        .on_press(close_inspector(state, ui));
+        items.push(ret);
+    }
+    items.push(close);
+    group("", Style::row().gap(HEADER_GAP).align(Align::Center), items)
 }
 
 /// The words, the icon and the colors of the status line.
@@ -804,14 +878,61 @@ fn auto_ask(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     group("", Style::row(), [pill, spacer()])
 }
 
+/// The Questions page body shell inside the Inspector (`docs/inspector-questions.md`).
+/// Interactive request controls mount here after workspace console routing lands.
+pub(crate) fn questions_page(session: &Session) -> V {
+    let (title, title_color, body) = if session.asking {
+        (
+            "Waiting for your answer",
+            WAITING,
+            "A question from this tab is waiting for your answer.",
+        )
+    } else {
+        (
+            "No waiting question",
+            ON_SURFACE,
+            "Questions from this tab will appear here.",
+        )
+    };
+    let card = part(
+        "inspector-questions-card",
+        title,
+        Style::column()
+            .gap(6.)
+            .padding(12.)
+            .radius(12.)
+            .background(SURFACE_HIGH),
+        [
+            medium(title, 13., title_color),
+            text(body, 12., ON_SURFACE_VARIANT),
+        ],
+    );
+    part(
+        "inspector-questions",
+        "Questions",
+        Style::column().gap(10.),
+        [card],
+    )
+}
+
 /// The panel of `session`. A part without data is not there at all. The
 /// header stays; the parts below it scroll in a low window.
 pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> V {
     let tab = tab_of(session, ui);
+    let overlay = !app.inspector_fits();
+    let width = panel_width(app.window.0, !overlay);
+    let content_width = (width - 2. * PADDING).max(0.);
     let head = group(
         "",
         Style::column().padding(PADDING).shrink(0.),
-        [header(session, tab.as_ref(), state, ui)],
+        [header(
+            session,
+            tab.as_ref(),
+            overlay,
+            content_width,
+            state,
+            ui,
+        )],
     );
     let mut parts = Vec::new();
     parts.extend(status_line(app, session));
@@ -851,7 +972,7 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
         .id("inspector-pane")
         .styled(
             Style::column()
-                .width(Length::Px(WIDTH))
+                .width(Length::Px(width))
                 .grow(1.)
                 .radius(16.)
                 .clip(true)

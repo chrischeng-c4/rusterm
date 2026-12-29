@@ -420,8 +420,21 @@ fn mount_inspector(
                         let ui = None;
                         let toggle = crate::inspector::toggle_button(app, state, &ui);
                         let mut children = vec![toggle];
-                        if let Some(session) = app.current().and_then(Workspace::current) {
-                            children.push(crate::inspector::panel(app, session, state, &ui));
+                        if app.inspector_open {
+                            if let Some(session) = app.current().and_then(Workspace::current) {
+                                let panel_w = crate::inspector::panel_width(
+                                    app.window.0,
+                                    app.inspector_fits(),
+                                );
+                                let wrap = surface_app::View::new(
+                                    surface::Node::new(surface::Role::Group, "").styled(
+                                        surface::Style::column()
+                                            .width(surface::Length::Px(panel_w)),
+                                    ),
+                                )
+                                .children([crate::inspector::panel(app, session, state, &ui)]);
+                                children.push(wrap);
+                            }
                         }
                         surface_app::View::new(
                             surface::Node::new(surface::Role::Window, "test")
@@ -505,23 +518,20 @@ fn narrow_inspector_panel_clamps_width_and_shows_return_to_terminal_control() {
 
 #[test]
 fn shell_tab_shows_questions_tab_only_while_asking() {
-    let mut app = Rusterm::new(vec![Workspace::new(
-        "w",
-        vec![Session::new("~/dev/a", None, Program::Shell, Status::Idle)],
-    )]);
-    app.window = (1280., 800.);
-    app.inspector_open = true;
-    let (empty, kept) = mount_inspector(app);
+    let make = |asking: bool| {
+        let mut session = Session::new("~/dev/a", None, Program::Shell, Status::Idle);
+        session.asking = asking;
+        let mut app = Rusterm::new(vec![Workspace::new("w", vec![session])]);
+        app.window = (1280., 800.);
+        app.inspector_open = true;
+        app
+    };
+    let (empty, _) = mount_inspector(make(false));
     assert!(!has_id(&empty, "inspector-tab-questions"));
     assert!(!has_id(&empty, "inspector-tab-overview"));
     assert!(!has_id(&empty, "inspector-tab-processes"));
 
-    let mut asking = empty;
-    kept.borrow()
-        .unwrap()
-        .1
-        .update(|h| h.workspaces[0].sessions[0].asking = true);
-    asking.draw();
+    let (asking, _) = mount_inspector(make(true));
     assert!(has_id(&asking, "inspector-tab-overview"));
     assert!(has_id(&asking, "inspector-tab-questions"));
     assert!(!has_id(&asking, "inspector-tab-processes"));
@@ -532,10 +542,15 @@ fn toggle_button_shows_waiting_dot_when_asking_and_questions_not_visible() {
     let mut app = agent_app(1280., 800.);
     app.inspector_open = false;
     app.workspaces[0].sessions[0].asking = true;
-    let (mut harness, kept) = mount_inspector(app);
+    let (mut harness, _) = mount_inspector(app);
     assert!(has_id(&harness, "inspector-waiting-dot"));
+    assert!(!has_id(&harness, "inspector-pane"));
 
-    kept.borrow().unwrap().1.update(|h| h.inspector_open = true);
+    harness
+        .runtime_mut()
+        .activate("inspector-toggle-btn")
+        .unwrap();
+    harness.draw();
     harness.draw();
     assert!(
         has_id(&harness, "inspector-waiting-dot"),
@@ -546,6 +561,7 @@ fn toggle_button_shows_waiting_dot_when_asking_and_questions_not_visible() {
         .runtime_mut()
         .activate("inspector-tab-questions")
         .unwrap();
+    harness.draw();
     harness.draw();
     assert!(
         !has_id(&harness, "inspector-waiting-dot"),
