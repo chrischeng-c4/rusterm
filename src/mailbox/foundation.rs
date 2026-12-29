@@ -1,0 +1,94 @@
+//! Mailbox filesystem, locking, format-guard, and clock wrappers over `crate::local_store`.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::local_store::{self, LockWait, StoreLock};
+pub use crate::local_store::{Clock, FaultPoint, FormatStage, ManualClock, SystemClock};
+
+use super::types::{EngineKind, MailboxError, OpKind};
+
+pub const FORMAT_FILE: &str = "format";
+pub const LOCK_FILE: &str = "mail.lock";
+pub const BELL_FILE: &str = "bell";
+pub const DB_FILE: &str = "mail.sqlite3";
+
+pub type FaultHook = Arc<dyn Fn(FaultPoint) -> Result<(), MailboxError> + Send + Sync>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormatMarker {
+    pub channel: String,
+    pub engine: EngineKind,
+    pub db_id: String,
+    pub schema_version: u32,
+    pub min_writer_version: u32,
+    pub stage: FormatStage,
+}
+
+impl FormatMarker {
+    pub fn read(_dir: &Path) -> Result<Self, MailboxError> {
+        Err(MailboxError::unimplemented(
+            "mailbox::FormatMarker::read is not implemented yet",
+        ))
+    }
+
+    pub fn write_atomic(&self, _dir: &Path) -> Result<(), MailboxError> {
+        Err(MailboxError::unimplemented(
+            "mailbox::FormatMarker::write_atomic is not implemented yet",
+        ))
+    }
+}
+
+pub struct ChannelLock {
+    _inner: StoreLock,
+}
+
+impl ChannelLock {
+    pub fn acquire(dir: &Path, attempts: usize) -> Result<Self, MailboxError> {
+        let timeout =
+            std::time::Duration::from_millis((attempts.max(1) as u64).saturating_mul(100));
+        let inner = StoreLock::acquire(dir, LOCK_FILE, &LockWait::with_timeout(timeout))?;
+        Ok(Self { _inner: inner })
+    }
+}
+
+pub fn ensure_private_dir(path: &Path) -> Result<(), MailboxError> {
+    local_store::ensure_private_dir(path).map_err(Into::into)
+}
+
+pub fn ensure_private_file(path: &Path) -> Result<(), MailboxError> {
+    local_store::ensure_private_file(path).map_err(Into::into)
+}
+
+pub fn exclude_from_backup(path: &Path) -> Result<(), MailboxError> {
+    local_store::exclude_from_backup(path).map_err(Into::into)
+}
+
+pub fn is_excluded_from_backup(path: &Path) -> Result<bool, MailboxError> {
+    local_store::is_excluded_from_backup(path).map_err(Into::into)
+}
+
+pub fn read_bell_nonce(dir: &Path) -> Result<u64, MailboxError> {
+    local_store::read_bell_nonce(dir, BELL_FILE).map_err(Into::into)
+}
+
+pub fn random_id(prefix: &str) -> String {
+    local_store::random_id(prefix)
+}
+
+pub fn request_fingerprint(
+    _op: OpKind,
+    _profile_id: &str,
+    _from_tab_id: &str,
+    _target_or_reply: &str,
+    _wants_answer: bool,
+    _body_utf8: &str,
+) -> String {
+    String::new()
+}
+
+pub fn read_scope_digest(_profile_id: &str, _reader_tab_id: &str, _limit: usize) -> String {
+    String::new()
+}
