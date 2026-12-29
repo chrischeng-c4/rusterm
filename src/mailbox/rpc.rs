@@ -2226,4 +2226,620 @@ mod tests {
             "refused send after rename/hijack must not deliver to either old or new tab"
         );
     }
+
+    #[test]
+    fn send_aba_rename_and_ambiguous_enqueue_must_not_redirect_to_wrong_tab() {
+        const TAB_C_ID: &str = "00000000-0000-4000-8000-0000000000e5";
+        let temp = OwnedTempDir::new("aba-rename-ambiguous");
+        let store = init_store_pair(&temp);
+        store
+            .register_route(
+                TEST_PROFILE,
+                FIXED_RECIPIENT_ID,
+                "ws-tx",
+                "worker",
+                Some(30),
+            )
+            .expect("register B");
+        store
+            .register_route(TEST_PROFILE, TAB_C_ID, "ws-tx", "other", Some(40))
+            .expect("register C");
+
+        let pin_a = SpawnPin {
+            leader_pid: 4242,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let peer_a = PeerCred {
+            pid: 4242,
+            sid: 4242,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
+
+        let snap_worker_b = || LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: FIXED_RECIPIENT_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "worker".to_owned(),
+                    numeric_session_id: Some(30),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_C_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "other".to_owned(),
+                    numeric_session_id: Some(40),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        };
+        let snap_worker_c = || LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: FIXED_RECIPIENT_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "other".to_owned(),
+                    numeric_session_id: Some(30),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_C_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "worker".to_owned(),
+                    numeric_session_id: Some(40),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        };
+
+        // Case 1: Enqueue resolves "worker" -> B. While waiting on mail.lock, first
+        // reconcile sees "worker" -> C and persists that into DB. At
+        // AfterReconcileBeforeMailRpc, snapshot switches back to "worker" -> B.
+        // send must NOT verify B in memory yet deliver to C from stale DB!
+        let (step0_tx, step0_rx) = mpsc::sync_channel::<()>(1);
+        let step0_once = Arc::new(AtomicBool::new(false));
+        let (reconcile_tx, reconcile_rx) = mpsc::sync_channel::<()>(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(1);
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
+        let resume_for_hook = Arc::clone(&resume_rx);
+        let worker_hook: Arc<HubTestHook> = Arc::new(move |pt| match pt {
+            HubTestPoint::WorkerJobDequeued if !step0_once.swap(true, Ordering::SeqCst) => {
+                let _ = step0_tx.try_send(());
+            }
+            HubTestPoint::AfterReconcileBeforeMailRpc => {
+                let _ = reconcile_tx.try_send(());
+                let rx = resume_for_hook
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                rx.recv_timeout(WAIT_LIMIT)
+                    .expect("resume worker after ABA swap back");
+            }
+            _ => {}
+        });
+        let _worker_guard = HubTestHookGuard::install(worker_hook);
+        let hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
+
+        let lock_path = store.config().dir.join("mail.lock");
+        let lock_guard = FileLockGuard::lock_exclusive(&lock_path);
+
+        hub.update_snapshot(snap_worker_b());
+        step0_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must dequeue initial sync");
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(401),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": "worker",
+                    "body": "synthetic-aba-body",
+                    "key": "aba-send-1",
+                }),
+            },
+            reply: reply_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+
+        // Before first reconcile runs, flip "worker" to C so DB gets worker=C.
+        hub.update_snapshot(snap_worker_c());
+        drop(lock_guard);
+
+        reconcile_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must pause after reconciling worker=C");
+        // Flip memory snapshot back to worker=B before mail.send acquires lock #2.
+        hub.update_snapshot(snap_worker_b());
+        resume_tx.send(()).expect("resume worker");
+
+        let resp = reply_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("ABA mail.send must reply");
+        if resp.ok {
+            let to_tab_id = resp.result.as_ref().and_then(|v| v["to_tab_id"].as_str());
+            assert_eq!(
+                to_tab_id,
+                Some(FIXED_RECIPIENT_ID),
+                "ABA send must never verify B in memory yet deliver to C from DB: {resp:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_target_at_enqueue_must_not_deliver_after_disambiguation() {
+        const TAB_C_ID: &str = "00000000-0000-4000-8000-0000000000e5";
+        let temp = OwnedTempDir::new("ambiguous-enqueue");
+        let store = init_store_pair(&temp);
+        store
+            .register_route(
+                TEST_PROFILE,
+                FIXED_RECIPIENT_ID,
+                "ws-tx",
+                "worker",
+                Some(30),
+            )
+            .expect("register B");
+        store
+            .register_route(TEST_PROFILE, TAB_C_ID, "ws-tx", "worker", Some(40))
+            .expect("register C with same name");
+
+        let pin_a = SpawnPin {
+            leader_pid: 4242,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let peer_a = PeerCred {
+            pid: 4242,
+            sid: 4242,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
+        let hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
+
+        let lock_path = store.config().dir.join("mail.lock");
+        let lock_guard = FileLockGuard::lock_exclusive(&lock_path);
+        hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: FIXED_RECIPIENT_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "worker".to_owned(),
+                    numeric_session_id: Some(30),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_C_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "worker".to_owned(),
+                    numeric_session_id: Some(40),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        });
+
+        let (amb_tx, amb_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(402),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": "worker",
+                    "body": "synthetic-amb-body",
+                    "key": "amb-send-1",
+                }),
+            },
+            reply: amb_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+
+        // Disambiguate after enqueue by renaming C away before lock is released.
+        hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: FIXED_RECIPIENT_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "worker".to_owned(),
+                    numeric_session_id: Some(30),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_C_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "other".to_owned(),
+                    numeric_session_id: Some(40),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        });
+        drop(lock_guard);
+
+        let amb_resp = amb_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("ambiguous mail.send must reply");
+        assert!(
+            !amb_resp.ok,
+            "target that was ambiguous at enqueue must not silently deliver after becoming unique: {amb_resp:?}"
+        );
+    }
+
+    #[test]
+    fn keyed_send_replay_after_recipient_closed_renamed_or_removed_returns_original_id() {
+        const REUSE_ID: &str = "00000000-0000-4000-8000-0000000000f6";
+        let temp = OwnedTempDir::new("replay-target-changed");
+        let store = init_store_pair(&temp);
+        store
+            .register_route(
+                TEST_PROFILE,
+                FIXED_RECIPIENT_ID,
+                "ws-tx",
+                "worker",
+                Some(30),
+            )
+            .expect("register B");
+        store
+            .register_route(TEST_PROFILE, REUSE_ID, "ws-tx", "other", Some(40))
+            .expect("register reuse tab");
+
+        let pin_a = SpawnPin {
+            leader_pid: 4242,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let peer_a = PeerCred {
+            pid: 4242,
+            sid: 4242,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
+        let hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
+
+        let open_snap = LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: FIXED_RECIPIENT_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "worker".to_owned(),
+                    numeric_session_id: Some(30),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: REUSE_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "other".to_owned(),
+                    numeric_session_id: Some(40),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        };
+        hub.update_snapshot(open_snap);
+
+        let (seed_tx, seed_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(501),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "synthetic-replay-contract",
+                    "key": "replay-stable-1",
+                }),
+            },
+            reply: seed_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let seed_resp = seed_rx.recv_timeout(WAIT_LIMIT).expect("seed reply");
+        assert!(seed_resp.ok, "seed send must succeed: {seed_resp:?}");
+        let orig_id = seed_resp
+            .result
+            .as_ref()
+            .and_then(|v| v["message_id"].as_str())
+            .expect("original message_id")
+            .to_owned();
+
+        // Mark B closed, renamed, and reuse old name "worker" on REUSE_ID.
+        hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: FIXED_RECIPIENT_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "worker-closed".to_owned(),
+                    numeric_session_id: Some(30),
+                    open: false,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: REUSE_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "worker".to_owned(),
+                    numeric_session_id: Some(40),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        });
+
+        // Identical key/body replay MUST return original message_id with deduplicated=true.
+        let (rep_tx, rep_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(502),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "synthetic-replay-contract",
+                    "key": "replay-stable-1",
+                }),
+            },
+            reply: rep_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let rep_resp = rep_rx.recv_timeout(WAIT_LIMIT).expect("replay reply");
+        assert!(
+            rep_resp.ok,
+            "matching idempotent send replay must succeed even after target closed/renamed: {rep_resp:?}"
+        );
+        let rep_val = rep_resp.result.expect("replay result");
+        assert_eq!(rep_val["message_id"].as_str(), Some(orig_id.as_str()));
+        assert_eq!(rep_val["deduplicated"], json!(true));
+        assert_eq!(list_sent_ids(&store), vec![orig_id.clone()]);
+
+        // Mismatched fingerprint with same key MUST still fail with Conflict.
+        let (bad_tx, bad_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(503),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "synthetic-different-body",
+                    "key": "replay-stable-1",
+                }),
+            },
+            reply: bad_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let bad_resp = bad_rx.recv_timeout(WAIT_LIMIT).expect("mismatch reply");
+        assert!(
+            !bad_resp.ok,
+            "mismatched fingerprint replay must fail: {bad_resp:?}"
+        );
+        assert_eq!(list_sent_ids(&store), vec![orig_id]);
+    }
+
+    #[test]
+    fn reply_after_sender_closed_or_reopened_reflects_actual_tx_state() {
+        let temp = OwnedTempDir::new("reply-state-recheck");
+        let store = init_store_pair(&temp);
+
+        let pin_b = SpawnPin {
+            leader_pid: 5252,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let peer_b = PeerCred {
+            pid: 5252,
+            sid: 5252,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_b.pid).then_some(peer_b)));
+
+        let tab_b_ctx = || ActiveTabContext {
+            channel: TEST_CHANNEL.to_owned(),
+            profile_id: TEST_PROFILE.to_owned(),
+            tab_id: TAB_B.to_owned(),
+            workspace: "ws-tx".to_owned(),
+            name: "recipient".to_owned(),
+            numeric_session_id: Some(20),
+            open: true,
+            temporary_tty: false,
+        };
+
+        // A sends to B, and B reads the letter so B can reply.
+        let auth_a = LiveCallerAuthority {
+            resolve: || Ok(tab_a_context()),
+        };
+        let sent = handle_mail_rpc(
+            &store,
+            "mail.send",
+            &json!({ "to": "recipient", "body": "synthetic-orig", "wants_answer": true }),
+            &auth_a,
+            None,
+        )
+        .expect("A send to B");
+        let orig_id = sent["message_id"].as_str().expect("orig id").to_owned();
+        let auth_b = LiveCallerAuthority {
+            resolve: || Ok(tab_b_ctx()),
+        };
+        handle_mail_rpc(&store, "mail.read", &json!({ "limit": 10 }), &auth_b, None)
+            .expect("B read letter");
+
+        let make_snap = |tab_a_open: bool| LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: tab_a_open,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_B.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "recipient".to_owned(),
+                    numeric_session_id: Some(20),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_b_ctx(), Some(pin_b))],
+        };
+
+        // Case 1: Reconcile sees A open, then at AfterReconcileBeforeMailRpc A closes.
+        // Reply must still succeed to TAB_A and report recipient_closed == true.
+        let (hook_tx, hook_rx) = mpsc::sync_channel::<()>(1);
+        let hook_once = Arc::new(AtomicBool::new(false));
+        let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(1);
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
+        let resume_for_hook = Arc::clone(&resume_rx);
+        let worker_hook: Arc<HubTestHook> = Arc::new(move |pt| {
+            if pt == HubTestPoint::AfterReconcileBeforeMailRpc
+                && !hook_once.swap(true, Ordering::SeqCst)
+            {
+                let _ = hook_tx.try_send(());
+                let rx = resume_for_hook
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                rx.recv_timeout(WAIT_LIMIT)
+                    .expect("resume worker after closing A");
+            }
+        });
+        let _worker_guard = HubTestHookGuard::install(worker_hook);
+        let hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
+        hub.update_snapshot(make_snap(true));
+
+        let (rep_tx, rep_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(601),
+                method: "mail.reply".into(),
+                params: json!({
+                    "reply_to_id": orig_id,
+                    "body": "synthetic-reply-1",
+                    "key": "reply-state-1",
+                }),
+            },
+            reply: rep_tx,
+            tty_client: None,
+            peer_cred: Some(peer_b),
+            call: Call::default(),
+        });
+        hook_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must pause before reply tx");
+        hub.update_snapshot(make_snap(false));
+        resume_tx.send(()).expect("resume worker");
+
+        let rep = rep_rx.recv_timeout(WAIT_LIMIT).expect("reply result");
+        assert!(rep.ok, "reply to closed sender must succeed: {rep:?}");
+        let val = rep.result.expect("reply payload");
+        assert_eq!(val["to_tab_id"].as_str(), Some(TAB_A));
+        assert_eq!(
+            val["recipient_closed"],
+            json!(true),
+            "recipient_closed must reflect actual tx-time closed state: {val}"
+        );
+        let reply_id = val["message_id"].as_str().expect("reply id").to_owned();
+
+        // Same-key retry must still return single original reply_id.
+        let (retry_tx, retry_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(602),
+                method: "mail.reply".into(),
+                params: json!({
+                    "reply_to_id": orig_id,
+                    "body": "synthetic-reply-1",
+                    "key": "reply-state-1",
+                }),
+            },
+            reply: retry_tx,
+            tty_client: None,
+            peer_cred: Some(peer_b),
+            call: Call::default(),
+        });
+        let retry = retry_rx.recv_timeout(WAIT_LIMIT).expect("retry reply");
+        assert!(retry.ok, "same-key reply retry must succeed: {retry:?}");
+        let retry_val = retry.result.expect("retry payload");
+        assert_eq!(retry_val["message_id"].as_str(), Some(reply_id.as_str()));
+        assert_eq!(retry_val["deduplicated"], json!(true));
+    }
 }
