@@ -1,0 +1,511 @@
+//! End-to-end RED tests for real CLI (`mail`) and MCP (`rusterm_mail_*`) entry
+//! points wired through `rusterm::live_app_with_control` and independent tab PTYs (#502).
+//!
+//! Isolation rules:
+//! - Uses `tests/support/home.rs` (`Alone::alone()`) and atomic `0700` temp dirs.
+//! - Uses a real in-process app + control socket + two synthetic `/bin/sh` PTY tabs.
+//! - Runs the compiled `rusterm` binary inside each tab's own PTY session via a
+//!   private side-channel directory (never spoofing tab identity from controller env,
+//!   never spawning real agents, never opening a window).
+
+#[path = "support/home.rs"]
+mod home;
+#[path = "support/rusterm_bin.rs"]
+mod rusterm_bin;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use home::Alone;
+use rusterm::control::send_request;
+use rusterm::terminal::SpawnOptions;
+use rusterm::Launch;
+use serde_json::{json, Value};
+use surface_platform::Clipboard;
+use weave_desktop::testing::Harness;
+
+const RUST_BIN: &str = env!("CARGO_BIN_EXE_rusterm");
+const PATIENCE: Duration = Duration::from_secs(15);
+
+static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let base = home::home();
+        for _ in 0..1000 {
+            let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("mb-wire-{label}-{}-{n}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => {
+                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                        .expect("chmod 0700 temp dir");
+                    return Self(dir);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("atomic create_dir failed for {}: {err}", dir.display()),
+            }
+        }
+        panic!("exhausted unique temp dir attempts for {label}");
+    }
+
+    fn sub_private(&self, name: &str) -> PathBuf {
+        let path = self.0.join(name);
+        fs::create_dir(&path).expect("mkdir private sub");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod 0700 sub");
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if let Ok(meta) = fs::symlink_metadata(&self.0) {
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+}
+
+struct TabSideChannel {
+    dir: PathBuf,
+    seq: u64,
+}
+
+struct CmdResult {
+    exit_code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl TabSideChannel {
+    fn new(root: &TempDir, name: &str) -> Self {
+        let dir = root.sub_private(name);
+        Self { dir, seq: 0 }
+    }
+
+    /// Fixed `/bin/sh` loop that stays inside the tab's own PTY session,
+    /// executes commands submitted via `cmd.<seq>`, feeds `stdin.<seq>`,
+    /// and atomically publishes `status.<seq>`.
+    fn script(&self) -> String {
+        let dir = self.dir.to_string_lossy();
+        format!(
+            "echo ready > '{dir}/ready'; \
+             while true; do \
+               if [ -f '{dir}/quit' ]; then exit 0; fi; \
+               if [ -f '{dir}/next' ]; then \
+                 seq=$(cat '{dir}/next'); \
+                 rm -f '{dir}/next'; \
+                 sh '{dir}/cmd.'\"$seq\" < '{dir}/stdin.'\"$seq\" > '{dir}/stdout.'\"$seq\" 2> '{dir}/stderr.'\"$seq\"; \
+                 rc=$?; \
+                 printf '%s' \"$rc\" > '{dir}/status.'\"$seq\".tmp; \
+                 mv '{dir}/status.'\"$seq\".tmp '{dir}/status.'\"$seq\"; \
+               fi; \
+               sleep 0.02; \
+             done"
+        )
+    }
+
+    fn run_in_tab(
+        &mut self,
+        win: &mut ControlWindow,
+        shell_cmd: &str,
+        stdin_bytes: &[u8],
+    ) -> CmdResult {
+        self.seq += 1;
+        let seq = self.seq;
+        let cmd_path = self.dir.join(format!("cmd.{seq}"));
+        let stdin_path = self.dir.join(format!("stdin.{seq}"));
+        let stdout_path = self.dir.join(format!("stdout.{seq}"));
+        let stderr_path = self.dir.join(format!("stderr.{seq}"));
+        let status_path = self.dir.join(format!("status.{seq}"));
+        let next_tmp = self.dir.join("next.tmp");
+        let next_path = self.dir.join("next");
+
+        fs::write(&cmd_path, shell_cmd).expect("write tab cmd");
+        fs::write(&stdin_path, stdin_bytes).expect("write tab stdin");
+        fs::write(&next_tmp, seq.to_string()).expect("write next.tmp");
+        fs::rename(&next_tmp, &next_path).expect("publish next");
+
+        let deadline = Instant::now() + PATIENCE;
+        while !status_path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for tab command {seq} in {}",
+                self.dir.display()
+            );
+            win.harness.take_wake(Duration::from_millis(20));
+        }
+        let code_str = fs::read_to_string(&status_path).expect("read status");
+        let exit_code = code_str.trim().parse::<i32>().expect("parse exit code");
+        let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+        let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+        CmdResult {
+            exit_code,
+            stdout,
+            stderr,
+        }
+    }
+
+    fn stop(&self) {
+        let _ = fs::write(self.dir.join("quit"), "1");
+    }
+}
+
+/// Short private `0700` directory under `/tmp` created atomically so the Unix
+/// domain control socket stays well within macOS `SUN_LEN` (104 bytes).
+struct SocketDir(PathBuf);
+
+impl SocketDir {
+    fn new() -> Self {
+        for _ in 0..1000 {
+            let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = PathBuf::from(format!("/tmp/rmw-{}-{n}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => {
+                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                        .expect("chmod 0700 socket dir");
+                    return Self(dir);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("atomic create_dir failed for {}: {err}", dir.display()),
+            }
+        }
+        panic!("exhausted unique socket dir attempts");
+    }
+
+    fn socket_path(&self) -> PathBuf {
+        self.0.join("c.sock")
+    }
+}
+
+impl Drop for SocketDir {
+    fn drop(&mut self) {
+        if let Ok(meta) = fs::symlink_metadata(&self.0) {
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+}
+
+struct ControlWindow {
+    harness: Harness,
+    socket: PathBuf,
+    _socket_dir: SocketDir,
+}
+
+impl ControlWindow {
+    fn open(_temp: &TempDir, store_file: Option<PathBuf>) -> Self {
+        let socket_dir = SocketDir::new();
+        let socket = socket_dir.socket_path();
+        let sock_for_app = socket.clone();
+        let mut harness = Harness::open(1000., 600., move |wake| {
+            rusterm::live_app_with_control(
+                move || wake.wake(),
+                || {
+                    let mut opts = SpawnOptions::new("/bin/sh", "/tmp")
+                        .env("PATH", "/usr/bin:/bin")
+                        .env("PS1", "$ ");
+                    opts.alone();
+                    Ok(Launch {
+                        options: opts,
+                        fallback: false,
+                    })
+                },
+                Clipboard::memory(),
+                store_file,
+                sock_for_app,
+            )
+        });
+        harness.draw();
+        let deadline = Instant::now() + PATIENCE;
+        while !socket.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for control socket {}",
+                socket.display()
+            );
+            harness.take_wake(Duration::from_millis(10));
+        }
+        Self {
+            harness,
+            socket,
+            _socket_dir: socket_dir,
+        }
+    }
+
+    fn rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let sock = self.socket.clone();
+        let method_for_thread = method.to_owned();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let res = send_request(&sock, &method_for_thread, params);
+            let _ = tx.send(res);
+        });
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if let Ok(res) = rx.try_recv() {
+                return res;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for control RPC {method}"
+            );
+            self.harness.take_wake(Duration::from_millis(10));
+        }
+    }
+
+    fn rpc_ok(&mut self, method: &str, params: Value) -> Value {
+        self.rpc(method, params)
+            .unwrap_or_else(|err| panic!("RPC {method} failed: {err}"))
+    }
+
+    fn wait_file(&mut self, path: &Path) {
+        let deadline = Instant::now() + PATIENCE;
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {}",
+                path.display()
+            );
+            self.harness.take_wake(Duration::from_millis(20));
+        }
+    }
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn lookup_tab_id(win: &mut ControlWindow, session_id: u64) -> String {
+    let list = win.rpc_ok("tab.list", json!({}));
+    let tabs = list["tabs"].as_array().expect("tab.list tabs array");
+    let found = tabs
+        .iter()
+        .find(|t| t["session_id"].as_u64() == Some(session_id))
+        .unwrap_or_else(|| panic!("session {session_id} not found in tab.list: {list}"));
+    found["tab_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no tab_id for session {session_id}: {found}"))
+        .to_owned()
+}
+
+fn open_two_synthetic_tabs(
+    win: &mut ControlWindow,
+    temp: &TempDir,
+) -> ((u64, String, TabSideChannel), (u64, String, TabSideChannel)) {
+    let ch_a = TabSideChannel::new(temp, "tab-a");
+    let ch_b = TabSideChannel::new(temp, "tab-b");
+    let work_a = temp.sub_private("work-a");
+    let work_b = temp.sub_private("work-b");
+
+    let tab_a = win.rpc_ok(
+        "tab.open",
+        json!({ "cwd": work_a.to_string_lossy(), "name": "tab-a" }),
+    );
+    let sid_a = tab_a["session_id"].as_u64().expect("tab_a session_id");
+    let id_a = lookup_tab_id(win, sid_a);
+
+    let tab_b = win.rpc_ok(
+        "tab.open",
+        json!({ "cwd": work_b.to_string_lossy(), "name": "tab-b" }),
+    );
+    let sid_b = tab_b["session_id"].as_u64().expect("tab_b session_id");
+    let id_b = lookup_tab_id(win, sid_b);
+
+    // Start the isolated side-channel loop inside each tab's own PTY session.
+    win.rpc_ok(
+        "tab.send",
+        json!({ "session_id": sid_a, "text": format!("{}\n", ch_a.script()) }),
+    );
+    win.rpc_ok(
+        "tab.send",
+        json!({ "session_id": sid_b, "text": format!("{}\n", ch_b.script()) }),
+    );
+    win.wait_file(&ch_a.dir.join("ready"));
+    win.wait_file(&ch_b.dir.join("ready"));
+
+    ((sid_a, id_a, ch_a), (sid_b, id_b, ch_b))
+}
+
+#[test]
+fn tab_a_cli_send_and_tab_b_mcp_list_read_show_route_through_real_server() {
+    let temp = TempDir::new("send-mcp");
+    let store_file = temp.0.join("workspaces.json");
+    let mut win = ControlWindow::open(&temp, Some(store_file));
+    let ((_sid_a, _id_a, mut ch_a), (_sid_b, id_b, mut ch_b)) =
+        open_two_synthetic_tabs(&mut win, &temp);
+
+    let tabs_before = win.rpc_ok("tab.list", json!({}));
+    let canary = "E2E_WIRE_CANARY_4102";
+
+    // Tab A sends mail to Tab B using the real CLI binary inside Tab A's PTY.
+    let send_cmd = format!(
+        "RUSTERM_SOCKET={} {} mail send {} --key e2e-send-1 --json",
+        sh_quote(&win.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+        sh_quote(&id_b),
+    );
+    let send_res = ch_a.run_in_tab(&mut win, &send_cmd, canary.as_bytes());
+    assert_eq!(
+        send_res.exit_code, 0,
+        "Tab A CLI mail send must succeed; stdout='{}' stderr='{}'",
+        send_res.stdout, send_res.stderr
+    );
+    assert!(!send_res.stdout.contains(canary), "send stdout leaked body");
+    assert!(!send_res.stderr.contains(canary), "send stderr leaked body");
+    let send_json: Value = serde_json::from_str(send_res.stdout.trim()).expect("send JSON");
+    let message_id = send_json["message_id"]
+        .as_str()
+        .expect("send returned message_id")
+        .to_owned();
+
+    // Tab B runs the real MCP stdio binary inside Tab B's PTY.
+    let mcp_cmd = format!(
+        "RUSTERM_SOCKET={} {} mcp",
+        sh_quote(&win.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+    );
+    let mcp_input = format!(
+        "{}\n{}\n{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rusterm_mail_list","arguments":{"limit":10}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rusterm_mail_read","arguments":{"limit":10,"key":"e2e-read-1"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rusterm_mail_show","arguments":{"message_id":message_id}}}),
+    );
+    let mcp_res = ch_b.run_in_tab(&mut win, &mcp_cmd, mcp_input.as_bytes());
+    assert_eq!(
+        mcp_res.exit_code, 0,
+        "Tab B MCP stdio must exit 0; stderr='{}'",
+        mcp_res.stderr
+    );
+    let lines: Vec<Value> = mcp_res
+        .stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid MCP JSON-RPC line"))
+        .collect();
+    assert_eq!(lines.len(), 4, "expected 4 MCP responses, got {lines:?}");
+
+    let tools = lines[0]["result"]["tools"]
+        .as_array()
+        .expect("tools/list array");
+    for expected in [
+        "rusterm_mail_send",
+        "rusterm_mail_list",
+        "rusterm_mail_read",
+        "rusterm_mail_show",
+        "rusterm_mail_status",
+        "rusterm_mail_reply",
+        "rusterm_mail_withdraw",
+    ] {
+        assert!(
+            tools.iter().any(|t| t["name"] == expected),
+            "MCP tools/list missing {expected}"
+        );
+    }
+
+    assert_ne!(
+        lines[1]["result"]["isError"], true,
+        "list failed: {}",
+        lines[1]
+    );
+    let list_text = lines[1]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("list text");
+    assert!(!list_text.contains(canary), "MCP list leaked body");
+
+    assert_ne!(
+        lines[2]["result"]["isError"], true,
+        "read failed: {}",
+        lines[2]
+    );
+    let read_text = lines[2]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("read text");
+    assert!(read_text.contains(canary), "MCP read missing letter body");
+
+    assert_ne!(
+        lines[3]["result"]["isError"], true,
+        "show failed: {}",
+        lines[3]
+    );
+    let show_text = lines[3]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("show text");
+    assert!(show_text.contains(canary), "MCP show missing letter body");
+
+    // Verify no extra tabs were created and focus did not shift.
+    let tabs_after = win.rpc_ok("tab.list", json!({}));
+    assert_eq!(
+        tabs_before["tabs"].as_array().unwrap().len(),
+        tabs_after["tabs"].as_array().unwrap().len()
+    );
+    assert_eq!(tabs_before["focused"], tabs_after["focused"]);
+
+    ch_a.stop();
+    ch_b.stop();
+}
+
+#[test]
+fn controller_self_claimed_caller_id_cannot_send_or_read_mail() {
+    let temp = TempDir::new("spoof-reject");
+    let store_file = temp.0.join("workspaces.json");
+    let mut win = ControlWindow::open(&temp, Some(store_file));
+    let ((sid_a, id_a, ch_a), (_sid_b, id_b, ch_b)) = open_two_synthetic_tabs(&mut win, &temp);
+
+    // Controller runs the CLI binary OUTSIDE both tabs' PTY sessions while spoofing
+    // Tab A's tab_id and session_id in environment variables.
+    let mut spoof_cli = rusterm_bin::command(RUST_BIN);
+    spoof_cli
+        .env("RUSTERM_SOCKET", &win.socket)
+        .env("RUSTERM_TAB_ID", &id_a)
+        .env("RUSTERM_SESSION_ID", sid_a.to_string())
+        .args(["mail", "send", &id_b, "--json"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = spoof_cli.spawn().expect("spawn spoof CLI");
+    use std::io::Write;
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"spoofed-from-controller")
+        .expect("write spoof body");
+    let out = child.wait_with_output().expect("wait spoof CLI");
+    assert!(
+        !out.status.success(),
+        "controller-spoofed CLI mail send must be refused; stdout='{}' stderr='{}'",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Raw RPC mail.send carrying a forged `_caller` from outside any tab PTY must also fail.
+    let rpc_res = win.rpc(
+        "mail.send",
+        json!({
+            "to": id_b,
+            "body_utf8": "spoofed-rpc-body",
+            "wants_answer": false,
+            "_caller": {
+                "tab_id": id_a,
+                "session_id": sid_a,
+            }
+        }),
+    );
+    assert!(
+        rpc_res.is_err(),
+        "controller-forged RPC mail.send must be refused, got {rpc_res:?}"
+    );
+
+    ch_a.stop();
+    ch_b.stop();
+}
