@@ -2159,7 +2159,8 @@ mod tests {
         use surface_platform::Clipboard;
         use weave_desktop::WeaveApp;
         use weave_reactive::signal;
-        let kept: Rc<RefCell<Option<(Shared, Rc<Sessions>)>>> = Rc::default();
+        type KeptState = Rc<RefCell<Option<(Shared, Rc<Sessions>)>>>;
+        let kept: KeptState = Rc::default();
         let out = Rc::clone(&kept);
         let mut harness = weave_desktop::testing::Harness::open(1200., 800., move |wake| {
             WeaveApp::new(
