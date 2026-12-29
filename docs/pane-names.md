@@ -1,6 +1,6 @@
 # One name for each pane
 
-Issue: #471. Code: `src/pane_name.rs`.
+Issues: #471, #490. Code: `src/pane_name.rs`, `src/lib.rs` (`rpc_msg_send`).
 
 A **pane** is one terminal in a tab (the word of iTerm2 and tmux). Today a tab has exactly one pane. A pane can have a name. The name belongs to Rusterm, not to the agent, and is the same for `claude`, `agy`, `codex` and a shell. With one pane the tab shows the name of its pane; a split view will show the name of the pane in use.
 
@@ -44,15 +44,18 @@ A name that reads as a flag goes after `--` (options stand before it: all that f
 
 ## Where the name is shown
 
-Tab list, Go to tab, Inspector, tab settings, notifications, `tab list`, `tab status`, `tab closed`. The JSON field is `session_name`, as before.
+Tab list, Go to tab, Inspector, tab settings, notifications, `tab list`, `tab status`, `tab closed`, and `msg send` / `msg history`. The JSON field is `session_name`, as before.
 
 A notification is headed with the name of the pane, or the folder name when it has none. When two panes have the same name, the second line starts with the workspace.
+
+A message sent with `msg.send` (#490) heads its text with `[Message from <name> (#<id>)] `, using the current name of the sending pane in the same profile (the same `session_name` that `tab list` shows for `from_session_id`). An explicit `from_label` takes precedence over the pane name and keeps its full length (only leading/trailing whitespace, line breaks, control characters and direction marks are stripped; pane names keep their 128-byte limit). When the sending pane has no name or `from_session_id` is not found in the same profile, it keeps `rusterm` (`[Message from rusterm (#<id>)] `); a call without `from_session_id` (from outside) keeps `[Message from rusterm] `. If nothing remains after stripping unsafe characters and whitespace, it falls back as if empty. Message history (`msg.history`) stores the resolved `from_label` from the time of sending, so it matches the delivered header and keeps that name even if the sending pane is renamed later. No new UI is added.
 
 ## Which id each part uses
 
 | Part | Id |
 |---|---|
 | `tab rename`, `tab open --session-name`, finding by name | `session_id` (the pane) |
+| `msg.send` sender name | `from_session_id` (the pane, in the same profile) |
 | What Claude Code reports about its name | `session_id` (the terminal the process runs in) |
 | `workspaces.json` | the entry of the tab, by `tab_id`; with one pane the two are the same place |
 
