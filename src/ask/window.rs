@@ -2439,4 +2439,78 @@ mod tests {
             });
         }
     }
+
+    #[test]
+    fn origin_independent_permission_or_auth_wait_stays_waiting_while_plain_wait_dedupes() {
+        let console = live_tab("/tmp/c", Some("console"), 1);
+        let mut worker_perm = live_tab("/tmp/p", Some("worker-perm"), 2);
+        worker_perm.status = crate::Status::Waiting;
+        worker_perm.block_kind = Some(crate::terminal::BlockKind::Permission);
+        let mut worker_auth = live_tab("/tmp/a", Some("worker-auth"), 3);
+        worker_auth.status = crate::Status::Waiting;
+        worker_auth.block_kind = Some(crate::terminal::BlockKind::Auth);
+        let mut worker_q = live_tab("/tmp/q", Some("worker-q"), 4);
+        worker_q.status = crate::Status::Waiting;
+        worker_q.block_kind = Some(crate::terminal::BlockKind::Question);
+        let mut worker_plain = live_tab("/tmp/n", Some("worker-plain"), 5);
+        worker_plain.status = crate::Status::Waiting;
+        worker_plain.block_kind = None;
+        let ws = crate::Workspace::new(
+            "proj",
+            vec![console, worker_perm, worker_auth, worker_q, worker_plain],
+        );
+        let mut app = Rusterm::new(vec![ws]);
+        for origin in [2, 3, 4, 5] {
+            app.asks
+                .waiting
+                .push(make_waiting(&format!("fwd-{origin}"), origin, 1));
+        }
+        for id in [1, 2, 3, 4, 5] {
+            mark(&mut app, id);
+        }
+
+        assert_eq!(
+            app.workspaces[0].sessions[0].shown_status(),
+            crate::Status::Waiting
+        );
+        assert_eq!(
+            app.workspaces[0].sessions[1].shown_status(),
+            crate::Status::Waiting
+        );
+        assert_eq!(
+            app.workspaces[0].sessions[2].shown_status(),
+            crate::Status::Waiting
+        );
+        assert_eq!(
+            app.workspaces[0].sessions[3].shown_status(),
+            crate::Status::Running
+        );
+        assert_eq!(
+            app.workspaces[0].sessions[4].shown_status(),
+            crate::Status::Running
+        );
+        assert_eq!(app.workspaces[0].count(crate::Status::Waiting), 3);
+        assert_eq!(
+            crate::view::state_of(&app.workspaces[0].sessions[1], None).2,
+            "Waiting for permission"
+        );
+        assert_eq!(
+            crate::view::state_of(&app.workspaces[0].sessions[2], None).2,
+            "Waiting for sign-in"
+        );
+        assert_eq!(
+            crate::view::state_of(&app.workspaces[0].sessions[4], None).2,
+            "Waiting in console"
+        );
+
+        app.workspaces[0].selected = 4;
+        app.select_next_waiting();
+        assert_eq!(app.workspaces[0].selected, 0);
+        app.select_next_waiting();
+        assert_eq!(app.workspaces[0].selected, 1);
+        app.select_next_waiting();
+        assert_eq!(app.workspaces[0].selected, 2);
+        app.select_next_waiting();
+        assert_eq!(app.workspaces[0].selected, 0);
+    }
 }

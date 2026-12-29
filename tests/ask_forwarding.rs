@@ -3007,3 +3007,146 @@ fn workspace_close_and_process_exit_end_questions_without_stale_answer_or_daemon
 
     drop(daemon);
 }
+
+#[test]
+fn forwarded_origin_preserves_independent_permission_and_auth_waiting_visibility_cmd_j_inspector_and_counts(
+) {
+    let mut window = Window::open();
+    let console = window.first_caller();
+    let worker_perm = window.open_tab(Some("worker-perm"), false);
+    let worker_auth = window.open_tab(Some("worker-auth"), false);
+    let worker_plain = window.open_tab(Some("worker-plain"), false);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    for (caller, seq) in [
+        (
+            &worker_perm,
+            "printf '\\033]7501;state=blocked:kind=permission:app=claude-code\\007'",
+        ),
+        (
+            &worker_auth,
+            "printf '\\033]7501;state=blocked:kind=auth:app=agy\\007'",
+        ),
+        (
+            &worker_plain,
+            "printf '\\033]7501;state=blocked:kind=question:app=claude-code\\007'",
+        ),
+    ] {
+        window.rpc(
+            "tab.send",
+            json!({ "session_id": caller.session, "text": seq }),
+        );
+        let deadline = Instant::now() + LIMIT;
+        while window.status(caller) != "waiting" {
+            assert!(
+                Instant::now() < deadline,
+                "worker {} did not reach waiting",
+                caller.session
+            );
+            window.harness.take_wake(Duration::from_millis(20));
+            window.harness.draw();
+        }
+    }
+
+    let q_perm = worker_perm.ask(&[], &call(&[question("P", "Perm ask?", &["Yes", "No"])]));
+    let q_auth = worker_auth.ask(&[], &call(&[question("A", "Auth ask?", &["Yes", "No"])]));
+    let q_plain = worker_plain.ask(&[], &call(&[question("Q", "Plain ask?", &["Yes", "No"])]));
+    window.focus_tab(&console);
+    window.until("all 3 queued on console", |w| {
+        w.texts().contains("Pending 1 / 3")
+    });
+
+    let ws_list = window.rpc("workspace.list", json!({}));
+    assert_eq!(
+        ws_list["workspaces"][0]["waiting"],
+        json!(3),
+        "console + permission + auth must count as 3 waiting: {ws_list}"
+    );
+    assert!(
+        window.texts().contains("3 waiting"),
+        "top bar must show 3 waiting:\n{}",
+        window.texts()
+    );
+    assert_eq!(window.status(&console), "waiting");
+    assert_eq!(window.status(&worker_perm), "waiting");
+    assert_eq!(window.status(&worker_auth), "waiting");
+    assert_eq!(window.status(&worker_plain), "running");
+
+    // Inspector visibility for each forwarded origin.
+    window.press("inspector-toggle-btn");
+    window.shows("inspector-pane");
+
+    window.focus_tab(&worker_perm);
+    window.shows("inspector-status");
+    window.shows("ask-forwarded");
+    let perm_id = window
+        .harness
+        .runtime()
+        .dom()
+        .by_id("inspector-status")
+        .unwrap();
+    assert_eq!(
+        window.harness.runtime().snapshot().dom.nodes[perm_id.index()].name(),
+        "Waiting for permission"
+    );
+
+    window.focus_tab(&worker_auth);
+    window.shows("inspector-status");
+    window.shows("ask-forwarded");
+    let auth_id = window
+        .harness
+        .runtime()
+        .dom()
+        .by_id("inspector-status")
+        .unwrap();
+    assert_eq!(
+        window.harness.runtime().snapshot().dom.nodes[auth_id.index()].name(),
+        "Waiting for sign-in"
+    );
+
+    window.focus_tab(&worker_plain);
+    window.shows("inspector-status");
+    window.shows("ask-forwarded");
+    let plain_id = window
+        .harness
+        .runtime()
+        .dom()
+        .by_id("inspector-status")
+        .unwrap();
+    assert_eq!(
+        window.harness.runtime().snapshot().dom.nodes[plain_id.index()].name(),
+        "Running"
+    );
+
+    // Cmd+J cycles console -> worker_perm -> worker_auth -> console (skipping worker_plain).
+    window.key(Key::Character("j".into()), cmd_j());
+    assert_eq!(
+        window.rpc("tab.status", json!({ "session_id": console.session }))["active"],
+        json!(true)
+    );
+    window.key(Key::Character("j".into()), cmd_j());
+    assert_eq!(
+        window.rpc("tab.status", json!({ "session_id": worker_perm.session }))["active"],
+        json!(true)
+    );
+    window.key(Key::Character("j".into()), cmd_j());
+    assert_eq!(
+        window.rpc("tab.status", json!({ "session_id": worker_auth.session }))["active"],
+        json!(true)
+    );
+    window.key(Key::Character("j".into()), cmd_j());
+    assert_eq!(
+        window.rpc("tab.status", json!({ "session_id": console.session }))["active"],
+        json!(true)
+    );
+
+    // Answer all 3 queued questions on console.
+    for q in [q_perm, q_auth, q_plain] {
+        window.shows("ask-panel");
+        window.press("ask-option-0");
+        window.press("ask-send");
+        assert_eq!(window.answer_of(q)["result"], json!("answered"));
+        let_pass(&mut window, Duration::from_millis(600));
+    }
+}
