@@ -412,6 +412,9 @@ impl Asks {
         token: &str,
         step: Option<StepContext>,
     ) -> Option<&mut Waiting> {
+        if self.notice_locked.contains(&session) {
+            return None;
+        }
         let one = self.of_mut(session)?;
         Some(one).filter(|one| {
             one.token == token
@@ -428,6 +431,9 @@ impl Asks {
         generation: u64,
         step: Option<StepContext>,
     ) -> Option<&mut Waiting> {
+        if self.notice_locked.contains(&session) {
+            return None;
+        }
         let one = self.of_mut(session)?;
         Some(one).filter(|one| {
             one.token == token
@@ -589,16 +595,30 @@ pub(crate) fn handle_dead_session(
         mark(app, origin);
     }
 
-    // 2. Any request whose origin is `id` ends with `tab_closed`.
+    // 2. Snapshot each answering tab's current front token before removing `origin == id`.
+    let mut front_before: HashMap<SessionId, String> = HashMap::new();
+    for one in &app.asks.waiting {
+        front_before
+            .entry(one.answering)
+            .or_insert_with(|| one.token.clone());
+    }
+
+    // 3. Any request whose origin is `id` ends with `tab_closed`.
     let mut affected = Vec::new();
+    let mut affected_shown = HashSet::new();
     let prev = std::mem::take(&mut app.asks.waiting);
     for one in prev {
         if one.origin == id {
             let answering = one.answering;
+            let was_shown =
+                front_before.get(&answering).map(String::as_str) == Some(one.token.as_str());
             one.send(super::not_answered("tab_closed"));
             if answering != id {
-                app.asks.keep(&one, false);
                 affected.push(answering);
+                if was_shown {
+                    app.asks.keep(&one, false);
+                    affected_shown.insert(answering);
+                }
             }
         } else {
             app.asks.waiting.push(one);
@@ -607,7 +627,7 @@ pub(crate) fn handle_dead_session(
     affected.sort_unstable();
     affected.dedup();
     for tab in affected {
-        if app.asks.of(tab).is_some() {
+        if affected_shown.contains(&tab) && app.asks.of(tab).is_some() {
             app.asks.notice_locked.insert(tab);
             if let Some(line) = app.asks.freshen(tab) {
                 timers.push((tab, line));

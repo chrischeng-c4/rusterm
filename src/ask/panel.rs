@@ -327,17 +327,17 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
                 true => folded(one, &of),
                 false => open(app, session, one, &of),
             };
+            let locked = app.asks.notice_locked.contains(&id);
             let held = match app.asks.notices.contains_key(&id) {
                 true => HOLD,
                 false => &terminal,
             };
-            shown.push(match one.fresh {
-                // It has just taken the place of another one. A click was
-                // still meant for that, so nothing here takes one. A keyboard
-                // that was on that one stays here and not in the terminal,
-                // where its keys would answer the program.
-                Some(_) => panel.without_interaction(Some(held)),
-                None => panel,
+            shown.push(match one.fresh.is_some() || locked {
+                // It has just taken the place of another one, or the safe
+                // cancellation notice holds focus. A click or key meant for the
+                // previous question reaches neither this one nor the terminal.
+                true => panel.without_interaction(Some(held)),
+                false => panel,
             });
         }
         None => {

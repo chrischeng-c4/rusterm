@@ -595,7 +595,11 @@ fn caller_cancel_locks_safe_notice_and_cmd_j_jumps_directly_to_next_queued_quest
     // Even past the 500ms fresh guard, safe notice remains locked until ⌘J/Esc/dismiss.
     let_pass(&mut window, Duration::from_millis(600));
     assert!(
-        !window.has("ask-option-0"),
+        window
+            .harness
+            .runtime_mut()
+            .activate("ask-option-0")
+            .is_err(),
         "next queued question must remain locked under safe notice after 500ms"
     );
 
@@ -660,7 +664,7 @@ fn closing_queued_source_b_does_not_lock_currently_shown_source_a() {
     window.press("ask-send");
     assert_eq!(
         window.answer_of(qa),
-        json!({ "result": "answered", "answers": [{ "name": "A", "chosen": ["A1"], "own": "" }] })
+        json!({ "result": "answered", "answers": [{ "name": "A", "chosen": ["A1"], "own": null }] })
     );
 }
 
@@ -670,7 +674,7 @@ fn console_close_return_guards_500ms_then_answers_exact_once() {
     let wa = window.first_caller();
     let console = window.open_tab(Some("console"), false);
 
-    let asked = wa.ask(&[], &call(&[question("Ret", "Return me?", &["Yes", "No"])]));
+    let mut asked = wa.ask(&[], &call(&[question("Ret", "Return me?", &["Yes", "No"])]));
     window.focus_tab(&console);
     window.shows("ask-panel");
     window.write_own("exact-once-draft");
@@ -683,8 +687,12 @@ fn console_close_return_guards_500ms_then_answers_exact_once() {
     window.focus_tab(&wa);
     window.shows("ask-returned");
     assert!(
-        !window.has("ask-send"),
+        window.harness.runtime_mut().activate("ask-send").is_err(),
         "returned front question must be guarded from immediate interaction for 500ms"
+    );
+    assert!(
+        asked.try_wait().unwrap().is_none(),
+        "caller must still wait"
     );
     let_pass(&mut window, Duration::from_millis(600));
     window.press("ask-send");

@@ -1185,7 +1185,11 @@ fn the_notice_stays_above_the_next_question_and_its_answer() {
     assert!(window.texts().contains(GONE));
     let_pass(&mut window, Duration::from_millis(600));
     assert!(
-        !window.has("ask-option-0"),
+        window
+            .harness
+            .runtime_mut()
+            .activate("ask-option-0")
+            .is_err(),
         "next question stays locked under safe notice until Cmd+J"
     );
     assert!(window
