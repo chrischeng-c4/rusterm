@@ -329,6 +329,7 @@ pub fn window(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     .children(
         [top_bar(app, state, ui), body]
             .into_iter()
+            .chain(overlay_inspector_layer(app, state, ui))
             .chain(dialog(app, state, ui))
             .chain(crate::dialog::app_settings_dialog(app, state, ui))
             .chain(crate::hive_view::dialog(app, state, ui))
@@ -977,9 +978,7 @@ fn main_area(app: &Rusterm, state: Shared, ui: &Ui) -> V {
                         }
                         body.extend(terminal_area(workspace.selected, session, state, ui));
                     }
-                    if app.inspector_overlay() {
-                        children.push(overlay_inspector(app, session, body, state, ui));
-                    } else if app.inspector_shown() {
+                    if app.inspector_shown() && !app.inspector_overlay() {
                         children.push(beside_inspector(app, session, body, state, ui));
                     } else {
                         children.extend(body);
@@ -1009,30 +1008,28 @@ fn main_area(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     View::new(main).children([View::new(column).children(children), pad(MARGIN)])
 }
 
-/// The context row and the terminal at full width with a temporary narrow
-/// Inspector floating above the right edge so the terminal PTY never resizes.
-fn overlay_inspector(app: &Rusterm, session: &Session, body: Vec<V>, state: Shared, ui: &Ui) -> V {
-    let column = Node::new(Role::Group, "")
-        .styled(Style::column().grow(1.).clip(true))
-        .shrink_to_fit_width();
+/// Temporary narrow Inspector mounted at the `#window` layer so it can use
+/// the full viewport width (`min(320, viewport - 24)`) without being clipped
+/// by `#main` to the right of the sidebar, while staying below dialogs/menus.
+fn overlay_inspector_layer(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
+    if !app.inspector_overlay() {
+        return None;
+    }
+    let session = app.current()?.current()?;
     let overlay_w = inspector::panel_width(app.window.0, false);
     let panel = Node::new(Role::Group, "")
         .styled(
             Style::column()
                 .absolute(Insets {
                     left: Length::Auto,
-                    right: Length::Px(0.),
-                    top: Length::Px(0.),
-                    bottom: Length::Px(4.),
+                    right: Length::Px(MARGIN),
+                    top: Length::Px(TOP_BAR_HEIGHT + TAB_BAR_HEIGHT),
+                    bottom: Length::Px(32. + 4.),
                 })
                 .width(Length::Px(overlay_w)),
         )
         .shrink_to_fit_height();
-    let panel = View::new(panel).children([inspector::panel(app, session, state, ui)]);
-    let row = Node::new(Role::Group, "")
-        .styled(Style::row().grow(1.).clip(true))
-        .shrink_to_fit_height();
-    View::new(row).children([View::new(column).children(body), panel])
+    Some(View::new(panel).children([inspector::panel(app, session, state, ui)]))
 }
 
 /// The context row and the terminal with the Inspector at their right. Its
