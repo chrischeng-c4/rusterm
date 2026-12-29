@@ -29,6 +29,8 @@ const NARROW: f32 = 640.;
 const COMPACT_ROW_CHARS: usize = 56;
 /// Minimum height of each vertical option row.
 const OPTION_MIN_HEIGHT: f32 = 42.;
+/// Comfortable reading measure for stacked long option text on wide windows.
+const LONG_OPTION_MAX_WIDTH: f32 = 620.;
 /// What the sidebar and the Inspector take from the window.
 const SIDEBAR: f32 = 264.;
 /// What the window shows above and below the terminal and the panel.
@@ -268,14 +270,21 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
     ])
 }
 
+/// Text that takes as many lines as it needs, with an optional stable ID.
+fn wrapped_id(id: Option<&str>, content: &str, style: Style) -> V {
+    let mut node = Node::new(Role::Text, content)
+        .text_spans(vec![TextSpan::new(content)])
+        .styled(style)
+        .shrink_to_fit_width();
+    if let Some(id) = id {
+        node = node.id(id);
+    }
+    once(node)
+}
+
 /// Text that takes as many lines as it needs.
 fn wrapped(content: &str, style: Style) -> V {
-    once(
-        Node::new(Role::Text, content)
-            .text_spans(vec![TextSpan::new(content)])
-            .styled(style)
-            .shrink_to_fit_width(),
-    )
+    wrapped_id(None, content, style)
 }
 
 /// One line. A text node with `text` alone loses the foot of its letters at
@@ -937,14 +946,25 @@ fn choice(one: &Waiting, n: usize, of: &Of, is_narrow: bool) -> V {
         .as_deref()
         .map_or(0, |d| d.chars().count());
     let inline_row = !is_narrow && (choice.label.chars().count() + desc_chars <= COMPACT_ROW_CHARS);
+    let label_id = format!("ask-option-{n}-label");
+    let desc_id = format!("ask-option-{n}-desc");
 
     let content = if inline_row {
-        let mut items = vec![label(&choice.label, 13., ON_SURFACE, 500)];
+        let mut items = vec![once(
+            line_of(&choice.label, 13., ON_SURFACE, 500).id(&label_id),
+        )];
         if choice.recommended {
             items.push(chip("Recommended"));
         }
         if let Some(description) = &choice.description {
-            items.push(column(0., [plain(description, 12., about)]));
+            items.push(column(
+                0.,
+                [wrapped_id(
+                    Some(&desc_id),
+                    description,
+                    type_style(12., about, UI_FONT_FAMILY),
+                )],
+            ));
         }
         group(
             "",
@@ -958,7 +978,8 @@ fn choice(one: &Waiting, n: usize, of: &Of, is_narrow: bool) -> V {
     } else {
         let mut title_row = vec![column(
             2.,
-            [wrapped(
+            [wrapped_id(
+                Some(&label_id),
                 &choice.label,
                 type_style(13., ON_SURFACE, UI_FONT_FAMILY).font_weight(500),
             )],
@@ -968,9 +989,27 @@ fn choice(one: &Waiting, n: usize, of: &Of, is_narrow: bool) -> V {
         }
         let mut lines = vec![row(8., title_row)];
         if let Some(description) = &choice.description {
-            lines.push(plain(description, 12., about));
+            lines.push(wrapped_id(
+                Some(&desc_id),
+                description,
+                type_style(12., about, UI_FONT_FAMILY),
+            ));
         }
-        column(3., lines)
+        let mut col_style = Style::column().grow(1.).width(Length::Px(0.)).gap(4.);
+        col_style.max_width = Length::Px(LONG_OPTION_MAX_WIDTH);
+        let text_col = View::new(
+            Node::new(Role::Group, "")
+                .styled(col_style)
+                .shrink_to_fit_width(),
+        )
+        .children(lines);
+        let row_wrap = View::new(
+            Node::new(Role::Group, "")
+                .styled(Style::row().grow(1.).width(Length::Px(0.)))
+                .shrink_to_fit_width(),
+        )
+        .children([text_col]);
+        row_wrap
     };
 
     let number = medium(&(n + 1).to_string(), 12., ON_SURFACE_VARIANT);
@@ -1020,6 +1059,7 @@ fn choice(one: &Waiting, n: usize, of: &Of, is_narrow: bool) -> V {
     } else {
         Align::Start
     };
+    let vpad = if inline_row { 8. } else { 10. };
     let inside = group(
         "",
         Style::column()
@@ -1027,9 +1067,9 @@ fn choice(one: &Waiting, n: usize, of: &Of, is_narrow: bool) -> V {
             .width(Length::Px(0.))
             .justify(Align::Center),
         [
-            gap(8.),
+            gap(vpad),
             group("", Style::row().align(row_align), parts),
-            gap(8.),
+            gap(vpad),
         ],
     );
     let press_action = if question.multiple || count == 1 {

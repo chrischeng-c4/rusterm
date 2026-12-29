@@ -2757,7 +2757,7 @@ fn options_stack_vertically_on_wide_windows_with_compact_rows_and_shortcut_hints
         );
         assert!(
             o0.height > 60.,
-            "{size:?}: Long option must be taller than 60px: {o0:?}"
+            "{size:?}: Long option must be taller than 60px: {o0:?}, desc={desc:?}"
         );
         assert!(
             desc.height > 24.,
