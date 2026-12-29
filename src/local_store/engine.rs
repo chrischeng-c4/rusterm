@@ -358,19 +358,62 @@ pub fn open_engine(
     }
 }
 
-/// Copies a closed database file to `copy` and runs read-only `PRAGMA integrity_check`
-/// via `rusqlite` on the copy only. Never dual-opens the live database file.
+/// Copies a closed database file to a brand-new dedicated `copy` path and runs
+/// read-only `PRAGMA integrity_check` via `rusqlite` on the copy only.
+///
+/// Atomically refuses same-path, already-existing, or symlink destinations and
+/// never deletes or overwrites files it did not create.
 pub fn integrity_check_copy(src: &Path, copy: &Path) -> Result<String, StoreError> {
+    use std::fs::{File, OpenOptions};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if src == copy {
+        return Err(StoreError::InvalidInput(
+            "integrity check copy path must differ from source".into(),
+        ));
+    }
     ensure_private_file(src)?;
-    let _ = fs::remove_file(copy);
-    fs::copy(src, copy)
+    let mut src_file = File::open(src)
+        .map_err(|e| StoreError::Io(format!("open source database for integrity check: {e}")))?;
+    let mut dst_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(copy)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => StoreError::Conflict(format!(
+                "refusing to overwrite existing integrity check copy '{}'",
+                copy.display()
+            )),
+            _ if e.raw_os_error() == Some(libc::ELOOP) => StoreError::Forbidden(
+                "integrity check copy destination must not be a symlink".into(),
+            ),
+            _ => StoreError::Io(format!("create integrity check copy: {e}")),
+        })?;
+
+    // Only clean up the copy path that this call atomically created.
+    struct RemoveCreated<'a>(&'a Path);
+    impl Drop for RemoveCreated<'_> {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(self.0);
+        }
+    }
+    let _cleanup = RemoveCreated(copy);
+
+    std::io::copy(&mut src_file, &mut dst_file)
         .map_err(|e| StoreError::Io(format!("copy database for integrity check: {e}")))?;
+    dst_file
+        .sync_all()
+        .map_err(|e| StoreError::Io(format!("sync integrity check copy: {e}")))?;
+    drop(dst_file);
+    drop(src_file);
+
     let conn = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(map_rusqlite_err)?;
     let result: String = conn
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
         .map_err(map_rusqlite_err)?;
     drop(conn);
-    let _ = fs::remove_file(copy);
     Ok(result)
 }

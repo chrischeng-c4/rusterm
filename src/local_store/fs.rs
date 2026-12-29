@@ -1,6 +1,6 @@
 //! Private filesystem, side-file, atomic marker/bell, and fingerprinting primitives.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -212,8 +212,23 @@ pub fn refuse_existing_store_files(
 }
 
 pub fn sync_dir(dir: &Path) -> Result<(), StoreError> {
-    let file =
-        File::open(dir).map_err(|e| StoreError::Io(format!("open directory to sync: {e}")))?;
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| StoreError::Io(format!("inspect directory to sync: {e}")))?;
+    if meta.file_type().is_symlink() {
+        return Err(StoreError::Forbidden(
+            "sync_dir path must not be a symlink".into(),
+        ));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(StoreError::Forbidden(
+            "sync_dir path must be a directory".into(),
+        ));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .map_err(|e| StoreError::Io(format!("open directory to sync: {e}")))?;
     file.sync_all()
         .map_err(|e| StoreError::Io(format!("sync directory: {e}")))
 }

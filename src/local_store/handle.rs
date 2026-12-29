@@ -159,6 +159,7 @@ impl StoreHandle {
             for stmt in schema_statements {
                 engine.execute(stmt, &[])?;
             }
+            verify_required_tables_in(&spec.required_tables, &mut *engine)?;
             init_meta(&mut *engine, &marker, now_ms)?;
             Ok(())
         })();
@@ -357,19 +358,7 @@ impl StoreHandle {
     }
 
     fn verify_required_tables(&self, engine: &mut dyn SqlEngine) -> Result<(), StoreError> {
-        let rows = engine.query("SELECT name FROM sqlite_schema WHERE type = 'table'", &[])?;
-        let present: BTreeSet<String> = rows
-            .iter()
-            .filter_map(|r| r.first().and_then(SqlValue::as_text).map(str::to_owned))
-            .collect();
-        for required in &self.spec.required_tables {
-            if !present.contains(required) {
-                return Err(StoreError::IncompatibleFormat(format!(
-                    "required store table '{required}' missing"
-                )));
-            }
-        }
-        Ok(())
+        verify_required_tables_in(&self.spec.required_tables, engine)
     }
 
     /// Runs `op` inside a locked, rollback-journal transaction with bounded pre-commit
@@ -582,11 +571,17 @@ impl StoreHandle {
             ));
         };
 
-        if let Some(ref f) = self.fault {
-            f(FaultPoint::PostCommitPermissionCheck)?;
+        let post_commit_res = (|| -> Result<(), StoreError> {
+            if let Some(ref f) = self.fault {
+                f(FaultPoint::PostCommitPermissionCheck)?;
+            }
+            ensure_private_file(&db_path)?;
+            ensure_private_side_files(&self.spec.dir, &self.spec.db_file)?;
+            Ok(())
+        })();
+        if let Err(err) = post_commit_res {
+            return Err(StoreError::post_commit(err));
         }
-        ensure_private_file(&db_path)?;
-        ensure_private_side_files(&self.spec.dir, &self.spec.db_file)?;
 
         let (bell_nonce, bell_error) = if should_notify {
             let res = (|| -> Result<u64, StoreError> {
@@ -668,6 +663,25 @@ impl StoreHandle {
     {
         self.with_engine_checked_with_wait(&self.default_wait(), verify_meta, op)
     }
+}
+
+fn verify_required_tables_in(
+    required_tables: &[String],
+    engine: &mut dyn SqlEngine,
+) -> Result<(), StoreError> {
+    let rows = engine.query("SELECT name FROM sqlite_schema WHERE type = 'table'", &[])?;
+    let present: BTreeSet<String> = rows
+        .iter()
+        .filter_map(|r| r.first().and_then(SqlValue::as_text).map(str::to_owned))
+        .collect();
+    for required in required_tables {
+        if !present.contains(required) {
+            return Err(StoreError::IncompatibleFormat(format!(
+                "required store table '{required}' missing"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn sleep_cancellable(

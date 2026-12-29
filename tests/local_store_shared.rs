@@ -773,8 +773,12 @@ fn busy_root_causes_open_tables_post_commit_perms_and_timeout_cancel() {
             |_| Ok(None),
         );
         assert!(
-            matches!(perm_res, Err(StoreError::Forbidden(_))),
-            "{engine:?}: post-commit permission error must surface, got {perm_res:?}"
+            matches!(
+                perm_res,
+                Err(StoreError::PostCommit { ref cause })
+                    if matches!(cause.as_ref(), StoreError::Forbidden(msg) if msg.contains("post-commit chmod failed"))
+            ),
+            "{engine:?}: post-commit permission error must preserve committed state and Forbidden cause, got {perm_res:?}"
         );
 
         let reopen = StoreHandle::open_existing(spec.clone(), clock.clone(), verify_task_meta)

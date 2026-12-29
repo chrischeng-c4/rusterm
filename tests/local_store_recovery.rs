@@ -273,10 +273,14 @@ fn post_commit_permission_error_distinguishes_committed_state_and_retains_cause(
             |_| Ok(None),
         );
 
-        // Preserve Forbidden error and underlying cause verification.
+        // Preserve committed state, Forbidden error type, and underlying cause verification.
         assert!(
-            matches!(res, Err(StoreError::Forbidden(_))),
-            "{engine:?}: expected Forbidden preserving post-commit error, got {res:?}"
+            matches!(
+                res,
+                Err(StoreError::PostCommit { ref cause })
+                    if matches!(cause.as_ref(), StoreError::Forbidden(_))
+            ),
+            "{engine:?}: expected PostCommit wrapping Forbidden preserving post-commit error, got {res:?}"
         );
         let err_text = res.unwrap_err().to_string();
         assert!(

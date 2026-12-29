@@ -17,11 +17,22 @@ pub enum StoreError {
     Unsupported(String),
     Io(String),
     Storage(String),
+    /// The transaction is known to have committed durably, but a post-commit
+    /// step (such as permission hardening) failed. Retains the original cause.
+    PostCommit {
+        cause: Box<StoreError>,
+    },
 }
 
 impl StoreError {
     pub fn unimplemented(msg: impl Into<String>) -> Self {
         Self::Unimplemented(msg.into())
+    }
+
+    pub fn post_commit(cause: StoreError) -> Self {
+        Self::PostCommit {
+            cause: Box::new(cause),
+        }
     }
 
     pub fn is_busy(&self) -> bool {
@@ -44,8 +55,18 @@ impl fmt::Display for StoreError {
             | Self::Unsupported(m)
             | Self::Io(m)
             | Self::Storage(m) => write!(f, "{m}"),
+            Self::PostCommit { cause } => {
+                write!(f, "committed, but post-commit step failed: {cause}")
+            }
         }
     }
 }
 
-impl std::error::Error for StoreError {}
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::PostCommit { cause } => Some(cause.as_ref()),
+            _ => None,
+        }
+    }
+}
