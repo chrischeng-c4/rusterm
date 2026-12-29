@@ -559,6 +559,23 @@ impl SessionTransport for InProcessTransport {
     fn is_current(&self) -> bool {
         true
     }
+
+    fn loop_paste_only(&self, text: &str) -> io::Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let bracketed = self.terminal.bracketed_paste_enabled();
+        let bytes = input::paste(text, bracketed);
+        self.terminal.write(&bytes)
+    }
+
+    fn loop_submit_enter_if_locked(&self) -> io::Result<()> {
+        self.terminal.write(b"\r")
+    }
+
+    fn user_half_written(&self) -> bool {
+        self.half_written.load(Ordering::Acquire)
+    }
 }
 
 #[cfg(test)]

@@ -553,6 +553,19 @@ impl Terminal {
         self.shared.report_status();
     }
 
+    /// Raw OSC 7501 snapshot for loop delivery gates (fails closed when no
+    /// report exists or when `expected_job` does not match `(PGID, leader_born_us)`).
+    pub fn loop_status_snapshot(
+        &self,
+        expected_job: Option<(i32, u64)>,
+    ) -> Option<LoopStatusSnapshot> {
+        self.shared
+            .screen
+            .lock()
+            .records
+            .loop_status_snapshot(expected_job)
+    }
+
     /// `None` while the program runs.
     pub fn exit_status(&self) -> Option<ExitStatus> {
         self.shared.screen.lock().exit()

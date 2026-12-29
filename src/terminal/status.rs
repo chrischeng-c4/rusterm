@@ -549,6 +549,11 @@ struct Record {
     /// The job that sent the report. `None` for the shell itself.
     sender: Option<i32>,
     updated: u64,
+    /// True when `state` was converted from `Done`/`Error` to `Idle` by `seen()`.
+    from_ack: bool,
+    /// Start timestamp (`born_us`) of the PGID leader (`pid == sender`), kept
+    /// separately from terminal-holder `processes` so non-holder leaders stay verifiable.
+    leader_born: Option<u64>,
     /// The processes of the job that hold the terminal, by id and start, at
     /// the first look after the report. All of the job when none holds it.
     processes: Option<Vec<(i32, u64)>>,
@@ -623,6 +628,8 @@ impl Records {
             progress,
             sender,
             updated: self.reports,
+            from_ack: false,
+            leader_born: None,
             processes: None,
             stopped: false,
             left: false,
@@ -689,6 +696,7 @@ impl Records {
         for record in self.list.iter_mut().chain(&mut self.kept) {
             if record.state.is_a_result() {
                 record.state = State::Idle;
+                record.from_ack = true;
             }
         }
     }
@@ -711,14 +719,39 @@ impl Records {
         !self.kept.is_empty()
     }
 
-    /// Returns the raw loop-gate status snapshot, or `None` until implemented
-    /// (fail-closed).
-    #[allow(dead_code)]
+    /// Returns the raw loop-gate status snapshot, failing closed (`None`) when
+    /// no report exists or when `expected_job` does not match the recorded
+    /// `(PGID, leader born_us)` generation.
     pub fn loop_status_snapshot(
         &self,
-        _expected_job: Option<(i32, u64)>,
+        expected_job: Option<(i32, u64)>,
     ) -> Option<LoopStatusSnapshot> {
-        None
+        let record = self
+            .list
+            .iter()
+            .max_by_key(|record| (record.state, record.updated))?;
+        let any_working_or_blocked = self
+            .list
+            .iter()
+            .any(|r| matches!(r.state, State::Working | State::Blocked));
+        let job_id = record.sender.map(|job| job.unsigned_abs());
+        let job_generation = match expected_job {
+            Some((exp_pid, exp_born)) => {
+                if record.sender != Some(exp_pid) || record.leader_born != Some(exp_born) {
+                    return None;
+                }
+                Some(exp_born)
+            }
+            None => record.leader_born,
+        };
+        Some(LoopStatusSnapshot {
+            report_seq: record.updated,
+            state: Some(record.state),
+            from_ack: record.from_ack,
+            any_working_or_blocked,
+            job_id,
+            job_generation,
+        })
     }
 
     /// Whether something of the job `job` is kept.
@@ -782,6 +815,7 @@ impl Records {
             };
             if record.processes.is_none() {
                 let all = members(job);
+                record.leader_born = all.iter().find(|m| m.pid == job).map(|m| m.born);
                 let mut known: Vec<&Member> =
                     all.iter().filter(|m| look.holds_terminal(m.pid)).collect();
                 if known.is_empty() {
