@@ -5949,4 +5949,233 @@ mod tests {
         );
         state.shutdown();
     }
+
+    struct SocketDirGuard {
+        dir: PathBuf,
+        sock: PathBuf,
+    }
+
+    impl Drop for SocketDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.sock);
+            let _ = fs::remove_dir(&self.dir);
+        }
+    }
+
+    fn spawn_test_daemon_socket(
+        state: Arc<DaemonState>,
+        _label: &str,
+    ) -> (SocketDirGuard, Arc<AtomicBool>, JoinHandle<()>) {
+        use std::os::unix::fs::DirBuilderExt;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        // Keep socket path well under macOS SUN_LEN (104 bytes) using an
+        // atomic 0700 directory directly under /tmp with bounded retries.
+        let guard = (0..64)
+            .find_map(|_| {
+                let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                let dir = PathBuf::from(format!("/tmp/rlm-{}-{n}", std::process::id()));
+                match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                    Ok(()) => {
+                        let sock = dir.join("d.sock");
+                        Some(SocketDirGuard { dir, sock })
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("create 0700 socket dir failed: {e}"),
+                }
+            })
+            .expect("allocate unique 0700 /tmp socket dir");
+        let listener = UnixListener::bind(&guard.sock).expect("bind isolated uds socket");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking test listener");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let st = Arc::clone(&state);
+                        workers.push(thread::spawn(move || {
+                            let Ok(mut writer) = stream.try_clone() else {
+                                return;
+                            };
+                            let mut reader = BufReader::new(stream);
+                            let mut line = String::new();
+                            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                                let trimmed = line.trim_end();
+                                if !trimmed.is_empty() {
+                                    let req: DaemonRequest = match serde_json::from_str(trimmed) {
+                                        Ok(r) => r,
+                                        Err(_) => break,
+                                    };
+                                    let resp = dispatch_request(&st, req);
+                                    if write_json_line(&mut writer, &resp).is_err() {
+                                        break;
+                                    }
+                                }
+                                line.clear();
+                            }
+                        }));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+        (guard, stop, server)
+    }
+
+    fn spawn_empty_msg_capture_box(state: &Arc<DaemonState>, capture: &CaptureFile) -> SessionInfo {
+        let edge = "─".repeat(80);
+        // Independent foreground group, echo/canonical/CRNL disabled, bounded
+        // read timeout (2.0s). Every byte arriving on stdin is appended to
+        // positional "$1" via `tee -a`. Only after exact 15-byte bracketed
+        // `\x1b[200~MSG\x1b[201~` does it render `❯ MSG` in-place, and only
+        // after exact `0x0d` Enter does it clear the box and emit Working.
+        let inner = format!(
+            "stty -echo -icanon -isig -icrnl min 0 time 20 || {{ printf '\\033[2;1H\\033[K❯ STTY_FAILED\\033[2;14H'; exit 1; }}; \
+             printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ \\r\\n%s\\r\\nready\\033[2;3H' '{edge}' '{edge}'; \
+             got=$(dd bs=1 count=15 2>/dev/null | tee -a \"$1\" | od -An -tx1 | tr -d '[:space:]'); \
+             if [ \"$got\" = '1b5b3230307e4d53471b5b3230317e' ]; then \
+               printf '\\033[2;1H\\033[K❯ MSG\\033[2;6H'; \
+               enter=$(dd bs=1 count=1 2>/dev/null | tee -a \"$1\" | od -An -tx1 | tr -d '[:space:]'); \
+               if [ \"$enter\" = '0d' ]; then \
+                 printf '\\033]7501;state=working:app=claude-code\\007\\033[2;1H\\033[K❯ \\033[4;1H\\033[Kworking\\033[2;3H'; \
+               fi; \
+             fi; \
+             stty -echo -icanon -isig -icrnl min 1 time 0; \
+             exec /bin/cat >> \"$1\""
+        );
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
+            "-c",
+            "set -m; /bin/sh -c \"$1\" rusterm-fg \"$2\"",
+            "rusterm-shell",
+            &inner,
+            capture.path.to_str().expect("utf8 path"),
+        ]);
+        options.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn synthetic claude box");
+        let transport = state.get_transport(info.id).expect("transport");
+        let notifier = state.status_notifier();
+        let (lock, cv) = &*notifier;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while !(transport.snapshot().cursor_cell.is_some()
+            && crate::input_box::read(&transport.snapshot())
+                .is_some_and(|b| b.content == crate::input_box::Content::Empty))
+        {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next, _) = cv
+                .wait_timeout(guard, (deadline - now).min(Duration::from_millis(20)))
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+        }
+        assert!(
+            crate::input_box::read(&transport.snapshot())
+                .is_some_and(|b| b.content == crate::input_box::Content::Empty),
+            "synthetic box must be Empty before msg deliver test"
+        );
+        info
+    }
+
+    #[test]
+    fn msg_deliver_via_daemon_socket_must_not_buffer_as_human_write_user_while_loop_holds_lock() {
+        let capture = CaptureFile::new("msg-vs-loop");
+        let state = Arc::new(DaemonState::new());
+        let info = spawn_empty_msg_capture_box(&state, &capture);
+        let (sock_guard, stop, server) = spawn_test_daemon_socket(Arc::clone(&state), "msg-lock");
+
+        let client = Arc::new(
+            crate::daemon_client::DaemonClient::connect_any_version(&sock_guard.sock)
+                .expect("connect test daemon client"),
+        );
+        let remote = crate::daemon_client::DaemonSessionTransport::new(client, info.id);
+        let seq_before = state.get_transport(info.id).expect("t").user_input_seq();
+
+        let guard = state
+            .try_acquire_loop_delivery_lock(info.id)
+            .expect("acquire loop lock");
+
+        let msg = crate::deliver::Message {
+            text: "MSG".into(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now() - Duration::from_secs(1),
+            whom: crate::deliver::For::Anyone,
+            met: Default::default(),
+        };
+        let _answer = remote.deliver(msg);
+        let seq_after = state.get_transport(info.id).expect("t").user_input_seq();
+        drop(guard);
+
+        let received = capture.wait_for_len(1, Duration::from_millis(200));
+        stop.store(true, Ordering::Release);
+        drop(remote);
+        let _ = server.join();
+        state.shutdown();
+        drop(sock_guard);
+
+        assert_eq!(
+            seq_after, seq_before,
+            "programmatic msg.send over daemon socket must NOT be counted as human WriteUser"
+        );
+        assert!(
+            received.is_empty(),
+            "programmatic msg.send arriving while loop holds lock must NOT be buffered and replayed into PTY"
+        );
+    }
+
+    #[test]
+    fn msg_deliver_via_daemon_socket_positive_control_sends_verbatim_order() {
+        let capture = CaptureFile::new("msg-pos");
+        let state = Arc::new(DaemonState::new());
+        let info = spawn_empty_msg_capture_box(&state, &capture);
+        let (sock_guard, stop, server) = spawn_test_daemon_socket(Arc::clone(&state), "msg-pos");
+
+        let client = Arc::new(
+            crate::daemon_client::DaemonClient::connect_any_version(&sock_guard.sock)
+                .expect("connect test daemon client"),
+        );
+        let remote = crate::daemon_client::DaemonSessionTransport::new(client, info.id);
+
+        let msg = crate::deliver::Message {
+            text: "MSG".into(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now() - Duration::from_secs(1),
+            whom: crate::deliver::For::Anyone,
+            met: Default::default(),
+        };
+        let _answer = remote.deliver(msg);
+
+        let expected = b"\x1b[200~MSG\x1b[201~\r";
+        let received = capture.wait_for_len(expected.len(), Duration::from_secs(2));
+        stop.store(true, Ordering::Release);
+        drop(remote);
+        let _ = server.join();
+        state.shutdown();
+        drop(sock_guard);
+
+        assert_eq!(
+            received, expected,
+            "positive msg.send over daemon socket must deliver exact bracketed paste + Enter"
+        );
+    }
 }
