@@ -314,6 +314,16 @@ impl ScopedMailboxStore<'_> {
         self.store.list_with_wait(&self.wait, caller, sent, limit)
     }
 
+    pub fn list_with_bell(
+        &self,
+        caller: &CallerIdentity,
+        sent: bool,
+        limit: Option<usize>,
+    ) -> Result<(Vec<LetterSummary>, Option<String>), MailboxError> {
+        self.store
+            .list_with_wait_and_bell(&self.wait, caller, sent, limit)
+    }
+
     pub fn read(
         &self,
         caller: &CallerIdentity,
@@ -444,48 +454,6 @@ impl MailboxStore {
         self.run_tx_reconcile_with_wait(wait, Some(caller), op_notify, op, |_| Ok(None))
     }
 
-    fn run_retention_tx(
-        &self,
-        wait: &LockWait,
-        caller: &CallerIdentity,
-    ) -> Result<Option<String>, MailboxError> {
-        let mail_err: Mutex<Option<MailboxError>> = Mutex::new(None);
-        let outcome = self.handle.run_tx_reconcile_with_wait(
-            wait,
-            verify_mail_meta,
-            |engine, now_ms| {
-                *mail_err.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                if let Err(err) = self.verify_caller(engine, caller, true) {
-                    return Err(map_and_stash_lossy(&mail_err, err));
-                }
-                let changed = enforce_retention(
-                    engine,
-                    now_ms,
-                    &self.config.retention,
-                    Some(&caller.profile_id),
-                )?;
-                Ok((changed, changed))
-            },
-            |_| Ok(None),
-        );
-        match outcome {
-            Ok(tx) => {
-                if tx.bell_error.is_some() {
-                    self.record_bell_error(tx.bell_error.as_ref());
-                }
-                Ok(tx.bell_error)
-            }
-            Err(store_err) => {
-                if matches!(store_err, StoreError::Conflict(_)) {
-                    if let Some(merr) = mail_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
-                        return Err(merr);
-                    }
-                }
-                Err(store_err.into())
-            }
-        }
-    }
-
     fn run_tx_reconcile_with_wait<T, F, R>(
         &self,
         wait: &LockWait,
@@ -498,66 +466,125 @@ impl MailboxStore {
         F: Fn(&mut dyn SqlEngine, i64) -> Result<T, MailboxError>,
         R: FnOnce(&mut dyn SqlEngine) -> Result<Option<T>, MailboxError>,
     {
-        // Commit any due retention cleanup in its own transaction before running `op`
-        // so that a subsequent business error (`NotFound`/`Conflict`) cannot roll back
-        // already-expired body/metadata/key deletions. Only enter the retention write
-        // transaction when work is actually pending so fault hooks on `op` are not
-        // fired twice on the normal path.
-        let retention_bell = if let Some(caller) = retention_caller {
-            let now_ms = self.handle.clock().now_ms();
-            let pending =
-                self.handle
-                    .with_engine_checked_with_wait(wait, verify_mail_meta, |engine| {
-                        has_pending_retention(
-                            engine,
-                            now_ms,
-                            &self.config.retention,
-                            Some(&caller.profile_id),
-                        )
-                    })?;
-            if pending {
-                self.run_retention_tx(wait, caller)?
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let profile_scope = retention_caller.map(|c| c.profile_id.as_str());
+        // Acquire the store lock, request deadline, and clock snapshot once so the
+        // maintenance transaction and the requested operation share them without
+        // re-locking. Maintenance failures (`PostCommit`, `OutcomeUnknown`) are never
+        // reported as `Done` or `Unknown` for an operation that did not run.
         let mail_err: Mutex<Option<MailboxError>> = Mutex::new(None);
-        let outcome = self.handle.run_tx_reconcile_with_wait(
-            wait,
-            verify_mail_meta,
-            |engine, now_ms| {
-                *mail_err.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                let retention_changed =
-                    enforce_retention(engine, now_ms, &self.config.retention, profile_scope)?;
-                match op(engine, now_ms) {
-                    Ok(v) => {
-                        let notify = op_notify(&v) || retention_changed;
-                        Ok((v, notify))
+        let outcome = self.handle.with_lock_and_deadline(wait, |session| {
+            let mut maint_bell: Option<String> = None;
+            let mut maint_abort: Option<MailboxError> = None;
+
+            if let Some(caller) = retention_caller {
+                let pending = session.inspect(verify_mail_meta, |engine| {
+                    has_pending_retention(
+                        engine,
+                        session.now_ms(),
+                        &self.config.retention,
+                        Some(&caller.profile_id),
+                    )
+                })?;
+                if pending {
+                    let m_mail_err: Mutex<Option<MailboxError>> = Mutex::new(None);
+                    let m_res = session.run_tx_reconcile(
+                        verify_mail_meta,
+                        |engine, now_ms| {
+                            *m_mail_err.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                            if let Err(err) = self.verify_caller(engine, caller, true) {
+                                return Err(map_and_stash_lossy(&m_mail_err, err));
+                            }
+                            let changed = enforce_retention(
+                                engine,
+                                now_ms,
+                                &self.config.retention,
+                                Some(&caller.profile_id),
+                            )?;
+                            Ok((changed, changed))
+                        },
+                        |_| Ok(None),
+                    );
+                    match m_res {
+                        Ok(mtx) => {
+                            maint_bell = mtx.bell_error;
+                        }
+                        Err(StoreError::PostCommit { cause }) => {
+                            maint_abort = Some(MailboxError::Io {
+                                message: format!(
+                                    "maintenance post-commit failed before operation: {cause}"
+                                ),
+                            });
+                        }
+                        Err(StoreError::OutcomeUnknown(reason)) => {
+                            maint_abort = Some(MailboxError::Io {
+                                message: format!(
+                                    "maintenance outcome unknown before operation: {reason}"
+                                ),
+                            });
+                        }
+                        Err(store_err) => {
+                            if matches!(store_err, StoreError::Conflict(_)) {
+                                if let Some(merr) =
+                                    m_mail_err.into_inner().unwrap_or_else(|p| p.into_inner())
+                                {
+                                    return Err(map_and_stash_lossy(&mail_err, merr));
+                                }
+                            }
+                            return Err(store_err);
+                        }
                     }
-                    Err(err) => Err(map_and_stash_lossy(&mail_err, err)),
                 }
-            },
-            |engine| {
-                *mail_err.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                match reconcile(engine) {
-                    Ok(Some(v)) => {
-                        let notify = op_notify(&v);
-                        Ok(Some((v, notify)))
+            }
+
+            if let Some(err) = maint_abort {
+                return Ok((Err(err), maint_bell));
+            }
+
+            let profile_scope = retention_caller.map(|c| c.profile_id.as_str());
+            let op_res = session.run_tx_reconcile(
+                verify_mail_meta,
+                |engine, now_ms| {
+                    *mail_err.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    let retention_changed =
+                        enforce_retention(engine, now_ms, &self.config.retention, profile_scope)?;
+                    match op(engine, now_ms) {
+                        Ok(v) => {
+                            let notify = op_notify(&v) || retention_changed;
+                            Ok((v, notify))
+                        }
+                        Err(err) => Err(map_and_stash_lossy(&mail_err, err)),
                     }
-                    Ok(None) => Ok(None),
-                    Err(err) => Err(map_and_stash_lossy(&mail_err, err)),
-                }
-            },
-        );
+                },
+                |engine| {
+                    *mail_err.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    match reconcile(engine) {
+                        Ok(Some(v)) => {
+                            let notify = op_notify(&v);
+                            Ok(Some((v, notify)))
+                        }
+                        Ok(None) => Ok(None),
+                        Err(err) => Err(map_and_stash_lossy(&mail_err, err)),
+                    }
+                },
+            );
+            Ok((op_res.map_err(Into::into), maint_bell))
+        });
+
         match outcome {
-            Ok(tx) => {
-                let bell = tx.bell_error.or(retention_bell);
+            Ok((Ok(tx), maint_bell)) => {
+                let bell = tx.bell_error.or(maint_bell);
                 self.record_bell_error(bell.as_ref());
                 Ok((tx.value, bell))
+            }
+            Ok((Err(op_err), maint_bell)) => {
+                if maint_bell.is_some() {
+                    self.record_bell_error(maint_bell.as_ref());
+                }
+                if let Some(merr) = mail_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                    if matches!(op_err, MailboxError::Conflict { .. }) {
+                        return Err(merr);
+                    }
+                }
+                Err(op_err)
             }
             Err(store_err) => {
                 if matches!(store_err, StoreError::Conflict(_)) {
@@ -1316,9 +1343,20 @@ impl MailboxStore {
         sent: bool,
         limit: Option<usize>,
     ) -> Result<Vec<LetterSummary>, MailboxError> {
+        self.list_with_wait_and_bell(wait, caller, sent, limit)
+            .map(|(letters, _)| letters)
+    }
+
+    pub(crate) fn list_with_wait_and_bell(
+        &self,
+        wait: &LockWait,
+        caller: &CallerIdentity,
+        sent: bool,
+        limit: Option<usize>,
+    ) -> Result<(Vec<LetterSummary>, Option<String>), MailboxError> {
         let limit = limit.unwrap_or(50).min(1000);
         let norm_caller = normalize_tab_id(&caller.tab_id);
-        let (letters, _) = self.run_tx_with_wait(
+        self.run_tx_with_wait(
             wait,
             caller,
             |_| false,
@@ -1344,8 +1382,7 @@ impl MailboxStore {
                 }
                 Ok(out)
             },
-        )?;
-        Ok(letters)
+        )
     }
 
     pub fn read(
@@ -1451,6 +1488,7 @@ impl MailboxStore {
                         body_utf8: Some(body),
                         body_purged: false,
                         body_status: BodyStatus::Available,
+                        bell_warning: None,
                     });
                 }
 
@@ -1472,12 +1510,7 @@ impl MailboxStore {
                             SqlValue::Text(ids_json),
                             SqlValue::Integer(now_ms),
                             SqlValue::Integer(
-                                now_ms.saturating_add(
-                                    self.config
-                                        .retention
-                                        .read_after_thread_last_ms
-                                        .saturating_add(self.config.retention.metadata_retention_ms),
-                                ),
+                                now_ms.saturating_add(self.config.retention.metadata_retention_ms),
                             ),
                         ],
                     )?;
@@ -1525,7 +1558,7 @@ impl MailboxStore {
     ) -> Result<LetterView, MailboxError> {
         validate_non_empty("message_id", message_id)?;
         let norm_caller = normalize_tab_id(&caller.tab_id);
-        let (view, _) = self.run_tx_with_wait(
+        let (mut view, bell_warning) = self.run_tx_with_wait(
             wait,
             caller,
             |_| false,
@@ -1559,6 +1592,7 @@ impl MailboxStore {
                         body_utf8: None,
                         body_purged: true,
                         body_status: BodyStatus::Purged,
+                        bell_warning: None,
                     })
                 } else {
                     let body =
@@ -1572,10 +1606,12 @@ impl MailboxStore {
                         body_utf8: Some(body),
                         body_purged: false,
                         body_status: BodyStatus::Available,
+                        bell_warning: None,
                     })
                 }
             },
         )?;
+        view.bell_warning = bell_warning;
         Ok(view)
     }
 
@@ -1867,6 +1903,7 @@ fn load_read_batch_verified(
                         body_utf8: None,
                         body_purged: true,
                         body_status: BodyStatus::Purged,
+                        bell_warning: None,
                     });
                 } else {
                     let body = load_body(engine, &mid)?.ok_or_else(|| MailboxError::Corrupt {
@@ -1877,6 +1914,7 @@ fn load_read_batch_verified(
                         body_utf8: Some(body),
                         body_purged: false,
                         body_status: BodyStatus::Available,
+                        bell_warning: None,
                     });
                 }
             }
@@ -1906,6 +1944,7 @@ fn load_read_batch_verified(
                     body_utf8: None,
                     body_purged: true,
                     body_status: BodyStatus::MetadataRemoved,
+                    bell_warning: None,
                 });
             }
             Err(err) => return Err(err),
@@ -2077,32 +2116,62 @@ fn compute_thread_last_active_reply(
     Ok(map)
 }
 
+fn collect_expired_read_batches(
+    engine: &mut dyn SqlEngine,
+    now_ms: i64,
+    profile_id: Option<&str>,
+) -> Result<Vec<(String, String)>, StoreError> {
+    let rows = match profile_id {
+        Some(pid) => engine.query(
+            "SELECT reader_tab_id, read_key, ordered_message_ids_json, expires_at_ms
+             FROM mail_read_batches WHERE profile_id = ?1",
+            &[SqlValue::Text(pid.into())],
+        )?,
+        None => engine.query(
+            "SELECT reader_tab_id, read_key, ordered_message_ids_json, expires_at_ms
+             FROM mail_read_batches",
+            &[],
+        )?,
+    };
+    let mut expired = Vec::new();
+    for row in rows {
+        let reader_tab_id = req_text_s(&row, 0, "mail_read_batches")?;
+        let read_key = req_text_s(&row, 1, "mail_read_batches")?;
+        let ids_json = req_text_s(&row, 2, "mail_read_batches")?;
+        let expires_at_ms = req_i64_s(&row, 3, "mail_read_batches")?;
+        let ids: Vec<String> = serde_json::from_str(&ids_json)
+            .map_err(|e| StoreError::Corrupt(format!("corrupt read batch ids: {e}")))?;
+        if ids.is_empty() {
+            if expires_at_ms <= now_ms {
+                expired.push((reader_tab_id, read_key));
+            }
+            continue;
+        }
+        // Non-empty batches stay replayable until the last member message's metadata expires.
+        let mut any_alive = false;
+        for mid in &ids {
+            let exists = engine.query(
+                "SELECT 1 FROM mail_messages WHERE message_id = ?1 LIMIT 1",
+                &[SqlValue::Text(mid.clone())],
+            )?;
+            if !exists.is_empty() {
+                any_alive = true;
+                break;
+            }
+        }
+        if !any_alive {
+            expired.push((reader_tab_id, read_key));
+        }
+    }
+    Ok(expired)
+}
+
 fn has_pending_retention(
     engine: &mut dyn SqlEngine,
     now_ms: i64,
     retention: &RetentionPolicy,
     profile_id: Option<&str>,
 ) -> Result<bool, StoreError> {
-    let exp_batches = match profile_id {
-        Some(pid) => engine.query(
-            "SELECT COUNT(*) FROM mail_read_batches WHERE profile_id = ?1 AND expires_at_ms <= ?2",
-            &[SqlValue::Text(pid.into()), SqlValue::Integer(now_ms)],
-        )?,
-        None => engine.query(
-            "SELECT COUNT(*) FROM mail_read_batches WHERE expires_at_ms <= ?1",
-            &[SqlValue::Integer(now_ms)],
-        )?,
-    };
-    if exp_batches
-        .first()
-        .and_then(|r| r.first())
-        .and_then(SqlValue::as_i64)
-        .unwrap_or(0)
-        > 0
-    {
-        return Ok(true);
-    }
-
     let unread_cutoff = now_ms.saturating_sub(retention.unread_ttl_ms);
     let expiring = match profile_id {
         Some(pid) => engine.query(
@@ -2185,12 +2254,17 @@ fn has_pending_retention(
             &[SqlValue::Integer(now_ms)],
         )?,
     };
-    Ok(exp_keys
+    if exp_keys
         .first()
         .and_then(|r| r.first())
         .and_then(SqlValue::as_i64)
         .unwrap_or(0)
-        > 0)
+        > 0
+    {
+        return Ok(true);
+    }
+
+    Ok(!collect_expired_read_batches(engine, now_ms, profile_id)?.is_empty())
 }
 
 fn enforce_retention(
@@ -2200,35 +2274,6 @@ fn enforce_retention(
     profile_id: Option<&str>,
 ) -> Result<bool, StoreError> {
     let mut changed = false;
-
-    let exp_batches = match profile_id {
-        Some(pid) => engine.query(
-            "SELECT COUNT(*) FROM mail_read_batches WHERE profile_id = ?1 AND expires_at_ms <= ?2",
-            &[SqlValue::Text(pid.into()), SqlValue::Integer(now_ms)],
-        )?,
-        None => engine.query(
-            "SELECT COUNT(*) FROM mail_read_batches WHERE expires_at_ms <= ?1",
-            &[SqlValue::Integer(now_ms)],
-        )?,
-    };
-    let exp_batch_count = exp_batches
-        .first()
-        .and_then(|r| r.first())
-        .and_then(SqlValue::as_i64)
-        .unwrap_or(0);
-    if exp_batch_count > 0 {
-        match profile_id {
-            Some(pid) => engine.execute(
-                "DELETE FROM mail_read_batches WHERE profile_id = ?1 AND expires_at_ms <= ?2",
-                &[SqlValue::Text(pid.into()), SqlValue::Integer(now_ms)],
-            )?,
-            None => engine.execute(
-                "DELETE FROM mail_read_batches WHERE expires_at_ms <= ?1",
-                &[SqlValue::Integer(now_ms)],
-            )?,
-        }
-        changed = true;
-    }
 
     let unread_cutoff = now_ms.saturating_sub(retention.unread_ttl_ms);
     let expiring = match profile_id {
@@ -2364,6 +2409,14 @@ fn enforce_retention(
                 &[SqlValue::Integer(now_ms)],
             )?,
         }
+        changed = true;
+    }
+
+    for (reader_tab_id, read_key) in collect_expired_read_batches(engine, now_ms, profile_id)? {
+        engine.execute(
+            "DELETE FROM mail_read_batches WHERE reader_tab_id = ?1 AND read_key = ?2",
+            &[SqlValue::Text(reader_tab_id), SqlValue::Text(read_key)],
+        )?;
         changed = true;
     }
 

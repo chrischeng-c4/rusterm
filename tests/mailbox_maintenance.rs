@@ -271,8 +271,7 @@ fn failed_send_across_expiry_keeps_expiry_durable_and_no_partial_new_letter() {
         )
         .expect("open with mid-tx fault")
         .with_fault_hook(Arc::new(move |pt| {
-            if pt == FaultPoint::MidTransactionBeforeCommit
-                && !fired_c.swap(true, Ordering::SeqCst)
+            if pt == FaultPoint::MidTransactionBeforeCommit && !fired_c.swap(true, Ordering::SeqCst)
             {
                 hits_c.fetch_add(1, Ordering::SeqCst);
                 Err(MailboxError::Forbidden {
@@ -359,21 +358,19 @@ fn list_and_show_surface_bell_warning_when_maintenance_bell_fails_without_body_l
             clock.advance_ms(14 * DAY_MS);
 
             let hits_c = bell_hits.clone();
-            let store = MailboxStore::open_existing(
-                MailboxConfig::new(dir, CHANNEL, engine),
-                clock,
-            )
-            .expect("reopen with bell fault")
-            .with_fault_hook(Arc::new(move |pt| {
-                if pt == FaultPoint::PostCommitBeforeBell {
-                    hits_c.fetch_add(1, Ordering::SeqCst);
-                    Err(MailboxError::Io {
-                        message: bell_reason.into(),
-                    })
-                } else {
-                    Ok(())
-                }
-            }));
+            let store =
+                MailboxStore::open_existing(MailboxConfig::new(dir, CHANNEL, engine), clock)
+                    .expect("reopen with bell fault")
+                    .with_fault_hook(Arc::new(move |pt| {
+                        if pt == FaultPoint::PostCommitBeforeBell {
+                            hits_c.fetch_add(1, Ordering::SeqCst);
+                            Err(MailboxError::Io {
+                                message: bell_reason.into(),
+                            })
+                        } else {
+                            Ok(())
+                        }
+                    }));
             (store, kept)
         };
 
@@ -401,8 +398,7 @@ fn list_and_show_surface_bell_warning_when_maintenance_bell_fails_without_body_l
             String::from_utf8_lossy(&lh_err)
         );
         assert!(
-            lh_combined.to_ascii_lowercase().contains("bell")
-                && lh_combined.contains(bell_reason),
+            lh_combined.to_ascii_lowercase().contains("bell") && lh_combined.contains(bell_reason),
             "{engine:?}: human CLI list must expose bell warning, got: {lh_combined}"
         );
         assert!(
@@ -482,8 +478,7 @@ fn list_and_show_surface_bell_warning_when_maintenance_bell_fails_without_body_l
         let sh_err_str = String::from_utf8_lossy(&sh_err);
         let sh_combined = format!("{}\n{sh_err_str}", String::from_utf8_lossy(&sh_out));
         assert!(
-            sh_combined.to_ascii_lowercase().contains("bell")
-                && sh_combined.contains(bell_reason),
+            sh_combined.to_ascii_lowercase().contains("bell") && sh_combined.contains(bell_reason),
             "{engine:?}: human CLI show must expose bell warning, got: {sh_combined}"
         );
         assert!(

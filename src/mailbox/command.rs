@@ -187,7 +187,11 @@ impl fmt::Debug for MailCommand {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MailOutput {
     Send(SendResult),
-    List { letters: Vec<LetterSummary> },
+    List {
+        letters: Vec<LetterSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bell_warning: Option<String>,
+    },
     Read(ReadBatchResult),
     Show(LetterView),
     Status(StatusResult),
@@ -220,7 +224,14 @@ impl fmt::Debug for MailOutput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Send(r) => f.debug_tuple("Send").field(r).finish(),
-            Self::List { letters } => f.debug_struct("List").field("letters", letters).finish(),
+            Self::List {
+                letters,
+                bell_warning,
+            } => f
+                .debug_struct("List")
+                .field("letters", letters)
+                .field("bell_warning", bell_warning)
+                .finish(),
             Self::Read(batch) => {
                 let views: Vec<RedactedView<'_>> = batch.letters.iter().map(RedactedView).collect();
                 f.debug_struct("Read")
@@ -925,8 +936,12 @@ fn audit_for_ok(command: &MailCommand, output: &MailOutput) -> MailAuditRecord {
                 rec.body_bytes = Some(body_utf8.len());
             }
         }
-        MailOutput::List { letters } => {
+        MailOutput::List {
+            letters,
+            bell_warning,
+        } => {
             rec.count = Some(letters.len());
+            rec.bell_warning = bell_warning.clone();
         }
         MailOutput::Read(batch) => {
             rec.count = Some(batch.letters.len());
@@ -944,6 +959,7 @@ fn audit_for_ok(command: &MailCommand, output: &MailOutput) -> MailAuditRecord {
             rec.message_id = Some(view.summary.message_id.clone());
             rec.thread_id = Some(view.summary.thread_id.clone());
             rec.body_bytes = view.body_utf8.as_ref().map(String::len);
+            rec.bell_warning = view.bell_warning.clone();
         }
         MailOutput::Status(r) => {
             rec.message_id = Some(r.summary.message_id.clone());
@@ -1002,9 +1018,14 @@ pub fn execute_mail_command(
         } => scoped
             .send(&caller, to, body_utf8, *wants_answer, key.as_deref())
             .map(MailOutput::Send),
-        MailCommand::List { sent, limit } => scoped
-            .list(&caller, *sent, *limit)
-            .map(|letters| MailOutput::List { letters }),
+        MailCommand::List { sent, limit } => {
+            scoped
+                .list_with_bell(&caller, *sent, *limit)
+                .map(|(letters, bell_warning)| MailOutput::List {
+                    letters,
+                    bell_warning,
+                })
+        }
         MailCommand::Read { limit, key } => scoped
             .read(&caller, *limit, key.as_deref())
             .map(MailOutput::Read),
@@ -1090,7 +1111,7 @@ fn format_human_output(output: &MailOutput) -> String {
             r.state.as_str(),
             r.already_withdrawn
         ),
-        MailOutput::List { letters } => {
+        MailOutput::List { letters, .. } => {
             if letters.is_empty() {
                 return "no messages\n".to_owned();
             }
@@ -1157,7 +1178,8 @@ fn output_bell_warning(output: &MailOutput) -> Option<&str> {
         MailOutput::Read(r) => r.bell_warning.as_deref(),
         MailOutput::Status(r) => r.bell_warning.as_deref(),
         MailOutput::Withdraw(r) => r.bell_warning.as_deref(),
-        MailOutput::List { .. } | MailOutput::Show(_) => None,
+        MailOutput::List { bell_warning, .. } => bell_warning.as_deref(),
+        MailOutput::Show(view) => view.bell_warning.as_deref(),
     }
 }
 

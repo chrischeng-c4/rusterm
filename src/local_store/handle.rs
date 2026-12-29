@@ -116,6 +116,63 @@ pub struct StoreHandle {
     fault: Option<FaultHook>,
 }
 
+/// Holds one acquired `StoreLock`, one request deadline, and one clock snapshot
+/// so that an optional maintenance pre-step and the requested operation share the
+/// exact same lock acquisition and timestamp without re-locking.
+pub struct LockedStoreSession<'a> {
+    handle: &'a StoreHandle,
+    wait: &'a LockWait,
+    deadline: Instant,
+    now_ms: i64,
+    marker: FormatMarker,
+    db_path: PathBuf,
+    _lock: StoreLock,
+}
+
+impl<'a> LockedStoreSession<'a> {
+    pub fn now_ms(&self) -> i64 {
+        self.now_ms
+    }
+
+    pub fn inspect<T, V, F>(&self, verify_meta: V, op: F) -> Result<T, StoreError>
+    where
+        V: Fn(&mut dyn SqlEngine, &FormatMarker) -> Result<(), StoreError>,
+        F: FnOnce(&mut dyn SqlEngine) -> Result<T, StoreError>,
+    {
+        let mut engine = self.handle.open_and_verify_with_wait(
+            self.wait,
+            self.deadline,
+            &self.marker,
+            &self.db_path,
+            &verify_meta,
+        )?;
+        op(&mut *engine)
+    }
+
+    pub fn run_tx_reconcile<T, V, F, R>(
+        &self,
+        verify_meta: V,
+        op: F,
+        reconcile: R,
+    ) -> Result<TxOutcome<T>, StoreError>
+    where
+        V: Fn(&mut dyn SqlEngine, &FormatMarker) -> Result<(), StoreError>,
+        F: Fn(&mut dyn SqlEngine, i64) -> Result<(T, bool), StoreError>,
+        R: FnOnce(&mut dyn SqlEngine) -> Result<Option<(T, bool)>, StoreError>,
+    {
+        self.handle.run_tx_reconcile_locked(
+            self.wait,
+            self.deadline,
+            Some(self.now_ms),
+            &self.marker,
+            &self.db_path,
+            verify_meta,
+            op,
+            reconcile,
+        )
+    }
+}
+
 impl StoreHandle {
     pub fn init_new(
         spec: StoreSpec,
@@ -361,6 +418,28 @@ impl StoreHandle {
         verify_required_tables_in(&self.spec.required_tables, engine)
     }
 
+    /// Acquires the store lock once for `wait`, validates pre-open state, captures
+    /// a single clock snapshot `now_ms`, and passes a [`LockedStoreSession`] to `f`.
+    pub fn with_lock_and_deadline<T, F>(&self, wait: &LockWait, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&mut LockedStoreSession<'_>) -> Result<T, StoreError>,
+    {
+        let deadline = Instant::now() + wait.timeout;
+        let lock = self.acquire_lock_until(wait, deadline)?;
+        let (marker, db_path) = self.validate_pre_open()?;
+        let now_ms = self.clock.now_ms();
+        let mut session = LockedStoreSession {
+            handle: self,
+            wait,
+            deadline,
+            now_ms,
+            marker,
+            db_path,
+            _lock: lock,
+        };
+        f(&mut session)
+    }
+
     /// Runs `op` inside a locked, rollback-journal transaction with bounded pre-commit
     /// `Busy` retries, per-request [`LockWait`] timeout/cancellation, and in-lock
     /// fresh-open reconciliation on uncertain commit outcomes.
@@ -381,10 +460,40 @@ impl StoreHandle {
         R: FnOnce(&mut dyn SqlEngine) -> Result<Option<(T, bool)>, StoreError>,
     {
         let max_attempts = self.spec.busy_retry_attempts.max(1);
+        let _ = max_attempts;
         let deadline = Instant::now() + wait.timeout;
         let _lock = self.acquire_lock_until(wait, deadline)?;
         let (marker, db_path) = self.validate_pre_open()?;
+        self.run_tx_reconcile_locked(
+            wait,
+            deadline,
+            None,
+            &marker,
+            &db_path,
+            verify_meta,
+            op,
+            reconcile,
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn run_tx_reconcile_locked<T, V, F, R>(
+        &self,
+        wait: &LockWait,
+        deadline: Instant,
+        fixed_now_ms: Option<i64>,
+        marker: &FormatMarker,
+        db_path: &Path,
+        verify_meta: V,
+        op: F,
+        reconcile: R,
+    ) -> Result<TxOutcome<T>, StoreError>
+    where
+        V: Fn(&mut dyn SqlEngine, &FormatMarker) -> Result<(), StoreError>,
+        F: Fn(&mut dyn SqlEngine, i64) -> Result<(T, bool), StoreError>,
+        R: FnOnce(&mut dyn SqlEngine) -> Result<Option<(T, bool)>, StoreError>,
+    {
+        let max_attempts = self.spec.busy_retry_attempts.max(1);
         let mut committed: Option<(T, bool)> = None;
         let mut uncertain_reason: Option<String> = None;
         let mut last_busy: Option<String> = None;
@@ -395,9 +504,9 @@ impl StoreHandle {
                 break;
             }
             let mut engine =
-                self.open_and_verify_with_wait(wait, deadline, &marker, &db_path, &verify_meta)?;
+                self.open_and_verify_with_wait(wait, deadline, marker, db_path, &verify_meta)?;
 
-            let now_ms = self.clock.now_ms();
+            let now_ms = fixed_now_ms.unwrap_or_else(|| self.clock.now_ms());
             match engine.execute("BEGIN", &[]) {
                 Ok(()) => {}
                 Err(StoreError::Busy(message)) => {
@@ -575,7 +684,7 @@ impl StoreHandle {
             if let Some(ref f) = self.fault {
                 f(FaultPoint::PostCommitPermissionCheck)?;
             }
-            ensure_private_file(&db_path)?;
+            ensure_private_file(db_path)?;
             ensure_private_side_files(&self.spec.dir, &self.spec.db_file)?;
             Ok(())
         })();

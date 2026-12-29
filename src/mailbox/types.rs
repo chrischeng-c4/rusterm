@@ -125,7 +125,6 @@ pub struct RetentionPolicy {
     pub unread_ttl_ms: i64,
     pub read_after_thread_last_ms: i64,
     pub metadata_retention_ms: i64,
-    pub read_key_ttl_ms: i64,
 }
 
 impl Default for RetentionPolicy {
@@ -135,7 +134,6 @@ impl Default for RetentionPolicy {
             unread_ttl_ms: 14 * DAY_MS,
             read_after_thread_last_ms: 7 * DAY_MS,
             metadata_retention_ms: 30 * DAY_MS,
-            read_key_ttl_ms: DAY_MS,
         }
     }
 }
@@ -227,6 +225,8 @@ pub struct LetterView {
     pub body_purged: bool,
     #[serde(default)]
     pub body_status: BodyStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bell_warning: Option<String>,
 }
 
 impl fmt::Debug for LetterView {

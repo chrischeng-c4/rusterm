@@ -198,12 +198,12 @@ fn multi_message_batch_stays_replayable_until_last_member_metadata_expires() {
 
         // Day 43: m2 metadata is now past Day 42; batch ledger must be deleted.
         clock.set_ms(BASE_MS + 43 * DAY_MS);
-        let reopened_43 = MailboxStore::open_existing(
-            MailboxConfig::new(dir, CHANNEL, engine),
-            clock.clone(),
-        )
-        .expect("reopen day 43");
-        let _ = reopened_43.list(&c2, false, Some(10)).expect("trigger maint");
+        let reopened_43 =
+            MailboxStore::open_existing(MailboxConfig::new(dir, CHANNEL, engine), clock.clone())
+                .expect("reopen day 43");
+        let _ = reopened_43
+            .list(&c2, false, Some(10))
+            .expect("trigger maint");
         assert!(
             matches!(
                 reopened_43.status(&c1, &m2.message_id),
@@ -282,11 +282,9 @@ fn empty_read_batch_replays_same_day_without_claiming_new_and_expires_after_30_d
 
         // Day 30: empty batch processing status expires and is deleted.
         clock.set_ms(BASE_MS + 30 * DAY_MS);
-        let reopened_30 = MailboxStore::open_existing(
-            MailboxConfig::new(dir, CHANNEL, engine),
-            clock.clone(),
-        )
-        .expect("reopen day 30");
+        let reopened_30 =
+            MailboxStore::open_existing(MailboxConfig::new(dir, CHANNEL, engine), clock.clone())
+                .expect("reopen day 30");
         let _ = reopened_30.list(&c2, false, Some(10)).expect("list day 30");
         assert_eq!(
             reopened_30
