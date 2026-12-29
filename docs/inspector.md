@@ -9,6 +9,8 @@ This document specifies the Tab Inspector, the right-hand panel that shows the s
 Profiles and the sign-in method are left out here. Profiles exist only in the open PR #66; they come after it.
 
 > **Approved.** The owner approved the six new artboards listed in section 10 on 2026-12-19. Condition: the top edge of the panel is at the level of the context row, as in the approved `Main-inspector`, and not lower as in the new artboards. The window code follows that rule.
+>
+> **Update (#501, approved 2026-12-29).** Agent questions move into the Tab Inspector (`Questions` page) so the terminal keeps its full row height; see [inspector-questions.md](inspector-questions.md). Agent tab page order becomes `Overview`, `Processes`, `Questions` (muted when empty on agent tabs; shown on shell tabs only while asking), plus a reserved `Loops` slot for `#400` (still in design). `ChangesWorker`, `PullWorker`, and `Processes` detail stop while `Questions` is active. Below 60 columns, `#501` replaces the disabled narrow button with an on-demand right-side overlay (`⌘I` enabled, no PTY resize, `Return` + `Close` header buttons); full window/ask wiring follows `#500`.
 
 ### State of #63
 
