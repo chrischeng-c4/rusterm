@@ -97,7 +97,7 @@ Restarting Rusterm replaces the window, so a question that waits is lost there, 
 
 ## In the window
 
-All three agents use Folio as the standard home for UI design. On 2026-12-29 the owner approved the updated question flow in Folio project **Rusterm Design** as `rt-proto-466-html` v1 and workspace console forwarding as `rt-proto-499-html` v1. In this flow options stack in one column, a single choice moves on by itself, and the left and right arrows switch questions. The earlier Claude Design artboards `Next-question-*` on the page "Current: Telemetry and agents" of [Rusterm Design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) remain as historical reference only.
+All three agents use Folio as the standard home for UI design. On 2026-12-29 the owner approved the updated question flow in Folio project **Rusterm Design** as `design-rusterm-ask-flow-466` v1 and workspace console forwarding as `design-rusterm-ask-forward-499` v1. In this flow options stack in one column, a single choice moves on by itself, and the left and right arrows switch questions. The earlier Claude Design artboards `Next-question-*` on the page "Current: Telemetry and agents" of [Rusterm Design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) remain as historical reference only.
 
 - One place only: below the terminal of the tab that asked, or below the workspace's live console tab when one is configured ([question-forwarding.md](question-forwarding.md)). The Inspector shows only the state of its own tab, never a list.
 - Several calls of one tab are shown one after the other, the oldest first.
