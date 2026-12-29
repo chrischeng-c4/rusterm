@@ -211,10 +211,10 @@ impl Waiting {
         dist <= DOUBLE_CLICK_DIST || (click_count >= 2 && dist <= DOUBLE_CLICK_DIST * 2.0)
     }
 
-    pub(crate) fn enter_guarded(&self) -> bool {
+    pub(crate) fn enter_guarded(&self, now: Instant) -> bool {
         self.draft
             .enter_guard_until
-            .is_some_and(|until| Instant::now() < until)
+            .is_some_and(|until| now < until)
     }
 
     /// The labels that are chosen, and the own answer.
@@ -547,6 +547,17 @@ impl Asks {
         all
     }
 
+    /// Whether `session` has any visible content for the Inspector Questions page
+    /// (an active request, a read-only waiting card, a cancellation notice, a
+    /// return banner, or a brief answered confirmation).
+    pub(crate) fn has_tab_panel(&self, session: SessionId) -> bool {
+        self.of(session).is_some()
+            || self.forwarded_from(session).is_some()
+            || self.notices.contains_key(&session)
+            || self.returned.contains_key(&session)
+            || self.answered.contains_key(&session)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.waiting.is_empty()
     }
@@ -678,12 +689,22 @@ pub(crate) fn unlock_notice(app: &mut Rusterm, id: SessionId) -> bool {
     if !app.asks.notice_locked.remove(&id) {
         return false;
     }
+    let now = (app.clock)();
     if let Some(one) = app.asks.of_mut(id) {
         one.fresh = None;
-        one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
+        one.draft.enter_guard_until = Some(now + ENTER_GUARD);
         return true;
     }
     false
+}
+
+/// Arms the brief Enter confirmation guard on `id`'s front question after an
+/// explicit `⌘J` jump so a stray or held key cannot submit immediately.
+pub(crate) fn arm_enter_guard(app: &mut Rusterm, id: SessionId) {
+    let now = (app.clock)();
+    if let Some(one) = app.asks.of_mut(id) {
+        one.draft.enter_guard_until = Some(now + ENTER_GUARD);
+    }
 }
 
 /// Atomically cleans up or returns every question owned by or displayed on `id`.
@@ -1103,7 +1124,7 @@ fn record_transition_click(one: &mut Waiting, from_key: bool, pointer_control: O
     }
 }
 
-fn advance_from(one: &mut Waiting, from_key: bool, pointer_control: Option<&str>) {
+fn advance_from(one: &mut Waiting, from_key: bool, pointer_control: Option<&str>, now: Instant) {
     let count = one.questions.len();
     let at = one.draft.at;
     record_transition_click(one, from_key, pointer_control);
@@ -1119,11 +1140,11 @@ fn advance_from(one: &mut Waiting, from_key: bool, pointer_control: Option<&str>
                     "Please answer \"{}\" first.",
                     one.questions[i].name
                 ));
-                one.draft.enter_guard_until = from_key.then(|| Instant::now() + ENTER_GUARD);
+                one.draft.enter_guard_until = from_key.then(|| now + ENTER_GUARD);
             }
             None => {
                 one.draft.at = count;
-                one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
+                one.draft.enter_guard_until = Some(now + ENTER_GUARD);
             }
         }
         return;
@@ -1131,7 +1152,7 @@ fn advance_from(one: &mut Waiting, from_key: bool, pointer_control: Option<&str>
 
     if at + 1 < count {
         one.draft.at = at + 1;
-        one.draft.enter_guard_until = from_key.then(|| Instant::now() + ENTER_GUARD);
+        one.draft.enter_guard_until = from_key.then(|| now + ENTER_GUARD);
         return;
     }
 
@@ -1143,11 +1164,11 @@ fn advance_from(one: &mut Waiting, from_key: bool, pointer_control: Option<&str>
                 "Please answer \"{}\" first.",
                 one.questions[i].name
             ));
-            one.draft.enter_guard_until = from_key.then(|| Instant::now() + ENTER_GUARD);
+            one.draft.enter_guard_until = from_key.then(|| now + ENTER_GUARD);
         }
         None => {
             one.draft.at = count;
-            one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
+            one.draft.enter_guard_until = Some(now + ENTER_GUARD);
         }
     }
 }
@@ -1193,6 +1214,7 @@ pub(crate) fn act(
         if !live_pair {
             return;
         }
+        let now = (h.clock)();
         let console_dest = h.workspace_console_for_session(id).live();
         let Some(one) = (match generation {
             Some(g) => h.asks.shown_mut_gen(id, token, g, step),
@@ -1238,7 +1260,7 @@ pub(crate) fn act(
                 applied = true;
             }
             Act::ChooseAndGo { option, from_key } => {
-                if from_key && one.enter_guarded() {
+                if from_key && one.enter_guarded(now) {
                     return;
                 }
                 let Some(question) = one.questions.get(at) else {
@@ -1255,14 +1277,14 @@ pub(crate) fn act(
                     record_transition_click(one, from_key, pointer_control);
                     // Keep explicit final confirmation on a single-question call
                     // even after a pointer click (focus moves to Answer).
-                    one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
+                    one.draft.enter_guard_until = Some(now + ENTER_GUARD);
                 } else {
-                    advance_from(one, from_key, pointer_control);
+                    advance_from(one, from_key, pointer_control, now);
                 }
                 applied = true;
             }
             Act::AddAndGo { option } => {
-                if one.enter_guarded() {
+                if one.enter_guarded(now) {
                     return;
                 }
                 let Some(question) = one.questions.get(at) else {
@@ -1276,9 +1298,9 @@ pub(crate) fn act(
                 one.draft.notice = None;
                 if count == 1 {
                     record_transition_click(one, true, None);
-                    one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
+                    one.draft.enter_guard_until = Some(now + ENTER_GUARD);
                 } else {
-                    advance_from(one, true, None);
+                    advance_from(one, true, None, now);
                 }
                 applied = true;
             }
@@ -1300,7 +1322,7 @@ pub(crate) fn act(
                 applied = true;
             }
             Act::SubmitOwn => {
-                if one.enter_guarded() {
+                if one.enter_guarded(now) {
                     return;
                 }
                 let Some(question) = one.questions.get(at) else {
@@ -1319,7 +1341,7 @@ pub(crate) fn act(
                             mark(h, id);
                         }
                     } else {
-                        advance_from(one, true, None);
+                        advance_from(one, true, None, now);
                     }
                     applied = true;
                 } else if count == 1 {
@@ -1330,7 +1352,7 @@ pub(crate) fn act(
                         applied = true;
                     }
                 } else if one.is_answered(at) {
-                    advance_from(one, true, None);
+                    advance_from(one, true, None, now);
                     applied = true;
                 } else {
                     one.draft.notice =
@@ -1342,7 +1364,7 @@ pub(crate) fn act(
                 from_key,
                 submit_key,
             } if at == count || count == 1 => {
-                if from_key && one.enter_guarded() {
+                if from_key && one.enter_guarded(now) {
                     return;
                 }
                 if (0..count).all(|i| one.is_answered(i)) {
@@ -1363,11 +1385,11 @@ pub(crate) fn act(
                 }
             }
             Act::Go { from_key, .. } => {
-                if from_key && one.enter_guarded() {
+                if from_key && one.enter_guarded(now) {
                     return;
                 }
                 if one.is_answered(at) {
-                    advance_from(one, from_key, pointer_control);
+                    advance_from(one, from_key, pointer_control, now);
                 } else {
                     one.draft.notice =
                         Some("Choose at least one option or write your own answer.".to_owned());
@@ -1380,7 +1402,7 @@ pub(crate) fn act(
                     one.draft.picks[backup.at] = backup.picks;
                     one.draft.own[backup.at] = backup.own;
                     one.draft.at = count;
-                    one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
+                    one.draft.enter_guard_until = Some(now + ENTER_GUARD);
                 } else {
                     one.draft.at = at.saturating_sub(1);
                     one.draft.enter_guard_until = None;
@@ -1446,7 +1468,7 @@ pub(crate) fn act(
                 }
                 one.draft.at = count;
                 one.draft.notice = None;
-                one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
+                one.draft.enter_guard_until = Some(now + ENTER_GUARD);
                 applied = true;
             }
             Act::Fold(folded) => {
@@ -2856,5 +2878,274 @@ mod tests {
             rx.try_recv().is_err(),
             "caller must receive reply only once"
         );
+    }
+
+    fn open_active_panel_harness(
+        rusterm: Rusterm,
+    ) -> (weave_desktop::testing::Harness, Shared, Rc<Sessions>) {
+        use std::sync::Arc;
+        use surface::{Length, Node, Role, Style};
+        use surface_app::View;
+        use surface_platform::Clipboard;
+        use weave_desktop::WeaveApp;
+        use weave_reactive::signal;
+        type KeptState = Rc<RefCell<Option<(Shared, Rc<Sessions>)>>>;
+        let kept: KeptState = Rc::default();
+        let out = Rc::clone(&kept);
+        let mut harness = weave_desktop::testing::Harness::open(1200., 800., move |wake| {
+            WeaveApp::new(
+                move || wake.wake(),
+                move |cx| {
+                    let (woken, _) = cx.channel();
+                    let (answered, _) = cx.channel();
+                    let (telemetry_tx, _) = cx.channel();
+                    let (sys_tx, _) = cx.channel();
+                    let sessions = Rc::new(Sessions::new(
+                        || Err("no shell".to_owned()),
+                        Clipboard::memory(),
+                        woken,
+                        answered,
+                        telemetry_tx,
+                        sys_tx,
+                        Arc::new(|_, _| {}),
+                    ));
+                    let state = signal(rusterm);
+                    let ui = Some(Rc::clone(&sessions));
+                    let attach_sessions = Rc::clone(&sessions);
+                    cx.attach_queue(move |queue| {
+                        attach_sessions.attach(queue);
+                    });
+                    *out.borrow_mut() = Some((state, sessions));
+                    move || {
+                        let children = state.0.with(|app| {
+                            app.current()
+                                .and_then(|ws| ws.current())
+                                .and_then(|session| {
+                                    crate::ask::panel::view(app, session, state, &ui)
+                                })
+                                .unwrap_or_default()
+                        });
+                        View::new(
+                            Node::new(Role::Group, "ask-panel-test-root").styled(
+                                Style::column()
+                                    .width(Length::Px(1200.))
+                                    .height(Length::Px(800.)),
+                            ),
+                        )
+                        .children(children)
+                    }
+                },
+            )
+        });
+        harness.draw();
+        let (state, sessions) = kept.borrow_mut().take().expect("harness state");
+        (harness, state, sessions)
+    }
+
+    #[test]
+    fn go_to_console_enter_guard_respects_per_window_clock_for_locked_and_unlocked() {
+        use std::cell::Cell;
+        use surface_app::{Key, KeyPress, Modifiers};
+
+        assert_eq!(ENTER_GUARD, Duration::from_millis(220));
+
+        for locked in [false, true] {
+            let console = live_tab("/tmp/c", Some("console"), 1);
+            let console_tab_id = console.tab_id.clone();
+            let mut ws =
+                crate::Workspace::new("proj", vec![console, live_tab("/tmp/w", Some("worker"), 2)]);
+            ws.console_tab_id = Some(console_tab_id);
+            ws.selected = 1; // start on worker origin tab
+
+            let mut app = Rusterm::new(vec![ws]);
+            // Use a clock shifted 60s into the past so any remaining `Instant::now()`
+            // call in `arm_enter_guard` or guard expiry checks deterministically fails.
+            let t0 = Instant::now() - Duration::from_secs(60);
+            let now = Rc::new(Cell::new(t0));
+            let read_now = Rc::clone(&now);
+            app.clock = Rc::new(move || read_now.get());
+
+            let (mut w, rx) = make_waiting_rx(
+                if locked {
+                    "q-go-locked"
+                } else {
+                    "q-go-unlocked"
+                },
+                2,
+                1,
+            );
+            w.draft.picks[0].clear();
+            w.draft.own[0].clear();
+            app.asks.waiting.push(w);
+            if locked {
+                app.asks
+                    .notices
+                    .insert(1, vec!["Earlier cancelled question".to_owned()]);
+                app.asks.notice_locked.insert(1);
+            }
+
+            let (mut harness, state, _sessions) = open_active_panel_harness(app);
+            assert!(
+                harness.runtime().dom().by_id("ask-go-console").is_some(),
+                "locked={locked}: ask-go-console must render on origin tab"
+            );
+
+            // Navigate via `ask-go-console` at `t0`.
+            harness
+                .runtime_mut()
+                .activate("ask-go-console")
+                .expect("activate ask-go-console");
+            harness.runtime_mut().wake().expect("wake after go");
+            harness.draw();
+
+            state.0.with(|h| {
+                assert_eq!(
+                    h.workspaces[0].selected, 0,
+                    "locked={locked}: must switch to console tab"
+                );
+                assert!(
+                    !h.asks.notice_locked.contains(&1),
+                    "locked={locked}: notice_locked must be cleared"
+                );
+                let until = h
+                    .asks
+                    .of(1)
+                    .expect("waiting on console")
+                    .draft
+                    .enter_guard_until;
+                assert_eq!(
+                    until,
+                    Some(t0 + ENTER_GUARD),
+                    "locked={locked}: arm_enter_guard must use per-window app.clock"
+                );
+            });
+            assert_eq!(
+                harness.runtime().focused(),
+                Some("ask-option-0"),
+                "locked={locked}: focus must land on ask-option-0"
+            );
+
+            // At t0 (+0 ms): Enter and Space must both be blocked.
+            for key in [Key::Enter, Key::Space] {
+                harness
+                    .runtime_mut()
+                    .key(&KeyPress::new(key.clone(), Modifiers::default()))
+                    .expect("key at t0");
+                harness.runtime_mut().wake().expect("wake at t0");
+                harness.draw();
+                assert_eq!(
+                    harness.runtime().focused(),
+                    Some("ask-option-0"),
+                    "locked={locked}: {key:?} at +0ms must be blocked"
+                );
+                assert!(rx.try_recv().is_err(), "locked={locked}: no reply at +0ms");
+            }
+
+            // At t0 + 219 ms: Enter and Space must STILL be blocked.
+            now.set(t0 + Duration::from_millis(219));
+            for key in [Key::Enter, Key::Space] {
+                harness
+                    .runtime_mut()
+                    .key(&KeyPress::new(key.clone(), Modifiers::default()))
+                    .expect("key at 219ms");
+                harness.runtime_mut().wake().expect("wake at 219ms");
+                harness.draw();
+                assert_eq!(
+                    harness.runtime().focused(),
+                    Some("ask-option-0"),
+                    "locked={locked}: {key:?} at +219ms must stay blocked"
+                );
+                assert!(
+                    rx.try_recv().is_err(),
+                    "locked={locked}: no reply at +219ms"
+                );
+            }
+
+            // At t0 + 220 ms: Enter picks option 0, focuses ask-send, and arms
+            // the second 220 ms confirmation guard (`ChooseAndGo` single-question).
+            now.set(t0 + Duration::from_millis(220));
+            harness
+                .runtime_mut()
+                .key(&KeyPress::new(Key::Enter, Modifiers::default()))
+                .expect("enter pick at 220ms");
+            harness.runtime_mut().wake().expect("wake pick");
+            harness.draw();
+            assert_eq!(
+                harness.runtime().focused(),
+                Some("ask-send"),
+                "locked={locked}: Enter at +220ms must pick option and focus ask-send"
+            );
+            state.0.with(|h| {
+                let until = h
+                    .asks
+                    .of(1)
+                    .expect("waiting on console after pick")
+                    .draft
+                    .enter_guard_until;
+                assert_eq!(
+                    until,
+                    Some(t0 + ENTER_GUARD + ENTER_GUARD),
+                    "locked={locked}: ChooseAndGo must arm second 220ms guard using app.clock"
+                );
+            });
+
+            // Second confirmation guard: blocked at t0 + 220 ms and t0 + 439 ms.
+            for key in [Key::Enter, Key::Space] {
+                harness
+                    .runtime_mut()
+                    .key(&KeyPress::new(key.clone(), Modifiers::default()))
+                    .expect("send key at 220ms");
+                harness.runtime_mut().wake().expect("wake send at 220ms");
+                harness.draw();
+                assert_eq!(
+                    harness.runtime().focused(),
+                    Some("ask-send"),
+                    "locked={locked}: {key:?} on ask-send at +220ms must be blocked"
+                );
+                assert!(
+                    rx.try_recv().is_err(),
+                    "locked={locked}: no reply on ask-send at +220ms"
+                );
+            }
+            now.set(t0 + Duration::from_millis(439));
+            for key in [Key::Enter, Key::Space] {
+                harness
+                    .runtime_mut()
+                    .key(&KeyPress::new(key.clone(), Modifiers::default()))
+                    .expect("send key at 439ms");
+                harness.runtime_mut().wake().expect("wake send at 439ms");
+                harness.draw();
+                assert_eq!(
+                    harness.runtime().focused(),
+                    Some("ask-send"),
+                    "locked={locked}: {key:?} on ask-send at +439ms must stay blocked"
+                );
+                assert!(
+                    rx.try_recv().is_err(),
+                    "locked={locked}: no reply on ask-send at +439ms"
+                );
+            }
+
+            // At t0 + 440 ms: Enter submits exact-once.
+            now.set(t0 + Duration::from_millis(440));
+            harness
+                .runtime_mut()
+                .key(&KeyPress::new(Key::Enter, Modifiers::default()))
+                .expect("enter send at 440ms");
+            harness.runtime_mut().wake().expect("wake send at 440ms");
+            harness.draw();
+            let resp = rx.try_recv().expect("single answered reply at +440ms");
+            assert_eq!(
+                resp.result.as_ref().expect("ok"),
+                &json!({
+                    "result": "answered",
+                    "answers": [{ "name": "Q", "chosen": ["A"], "own": null }]
+                })
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "locked={locked}: reply must be sent exactly once"
+            );
+        }
     }
 }

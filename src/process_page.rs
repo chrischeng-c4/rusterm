@@ -11,7 +11,7 @@ use weave_desktop::{action, Action};
 use weave_reactive::{effect, ReadSignal};
 
 use crate::inspector::{memory, one_line, WHOLE, WIDTH};
-use crate::look::{ON_SURFACE, ON_SURFACE_VARIANT, PRIMARY, SURFACE_HIGH};
+use crate::look::{ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE, PRIMARY, SURFACE_HIGH, WAITING};
 use crate::processes::{ProcessRow, RowOrigin, TabProcesses};
 use crate::sessions::Sessions;
 use crate::view::{group, medium, mono, spacer, text, V};
@@ -24,12 +24,13 @@ const ROW: f32 = WIDTH - 2. * 16. - 2. * 12.;
 /// A column of the 12px mono font, and about one of the 11px tag.
 const COMMAND_COLUMN: f32 = 7.2;
 const TAG_COLUMN: f32 = 6.2;
-/// The page of an agent tab. One choice for the window, never saved.
+/// The page of an Inspector tab. One choice for the window, never saved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum InspectorPage {
     #[default]
     Overview,
     Processes,
+    Questions,
 }
 
 /// What one row says.
@@ -253,19 +254,29 @@ fn open_page((_, set_state): Shared, ui: &Ui, page: InspectorPage) -> Action {
     let ui = ui.clone();
     action(move || {
         let mut shown = None;
+        let mut locked_notice = false;
         set_state.update(|rusterm| {
             rusterm.inspector_page = page;
             shown = rusterm.shown_live();
+            if page == InspectorPage::Questions {
+                locked_notice = shown.is_some_and(|id| rusterm.asks.notice_locked.contains(&id));
+            }
         });
         if let Some(sessions) = &ui {
-            sessions.focus(shown);
+            if locked_notice {
+                sessions.focus_node("ask-notice");
+            } else {
+                sessions.focus(shown);
+            }
         }
     })
 }
 
-fn page_tab(id: &str, name: &str, open: bool, press: Action) -> V {
+fn page_tab(id: &str, name: &str, open: bool, muted: bool, waiting: bool, press: Action) -> V {
     let (color, line) = if open {
         (ON_SURFACE, PRIMARY)
+    } else if muted {
+        (OUTLINE, Color(0, 0, 0, 0))
     } else {
         (ON_SURFACE_VARIANT, Color(0, 0, 0, 0))
     };
@@ -273,6 +284,20 @@ fn page_tab(id: &str, name: &str, open: bool, press: Action) -> V {
         medium(name, 13., color)
     } else {
         text(name, 13., color)
+    };
+    let label = if waiting {
+        let dot = V::new(
+            Node::new(Role::Group, "").id(format!("{id}-dot")).styled(
+                Style::default()
+                    .width(Length::Px(6.))
+                    .height(Length::Px(6.))
+                    .radius(3.)
+                    .background(WAITING),
+            ),
+        );
+        group("", Style::row().gap(5.).align(Align::Center), [words, dot])
+    } else {
+        words
     };
     let underline = group(
         "",
@@ -291,25 +316,59 @@ fn page_tab(id: &str, name: &str, open: bool, press: Action) -> V {
         .id(id)
         .selected(open),
     )
-    .children([words, underline])
+    .children([label, underline])
     .cursor(surface_app::CursorStyle::Pointer)
     .on_press(press)
 }
 
-fn page_row(open: InspectorPage, state: Shared, ui: &Ui) -> V {
-    let tabs = [
-        (
-            "inspector-tab-overview",
-            "Overview",
-            InspectorPage::Overview,
-        ),
-        (
-            "inspector-tab-processes",
-            "Processes",
-            InspectorPage::Processes,
-        ),
-    ]
-    .map(|(id, name, page)| page_tab(id, name, open == page, open_page(state, ui, page)));
+fn page_row(open: InspectorPage, session: &Session, waiting: bool, state: Shared, ui: &Ui) -> V {
+    let tabs: Vec<V> = if session.program == Program::Shell {
+        vec![
+            page_tab(
+                "inspector-tab-overview",
+                "Overview",
+                open == InspectorPage::Overview,
+                false,
+                false,
+                open_page(state, ui, InspectorPage::Overview),
+            ),
+            page_tab(
+                "inspector-tab-questions",
+                "Questions",
+                open == InspectorPage::Questions,
+                !waiting,
+                waiting,
+                open_page(state, ui, InspectorPage::Questions),
+            ),
+        ]
+    } else {
+        vec![
+            page_tab(
+                "inspector-tab-overview",
+                "Overview",
+                open == InspectorPage::Overview,
+                false,
+                false,
+                open_page(state, ui, InspectorPage::Overview),
+            ),
+            page_tab(
+                "inspector-tab-processes",
+                "Processes",
+                open == InspectorPage::Processes,
+                false,
+                false,
+                open_page(state, ui, InspectorPage::Processes),
+            ),
+            page_tab(
+                "inspector-tab-questions",
+                "Questions",
+                open == InspectorPage::Questions,
+                !waiting,
+                waiting,
+                open_page(state, ui, InspectorPage::Questions),
+            ),
+        ]
+    };
     View::new(Node::new(Role::TabList, "Inspector pages").styled(
         Style::row().gap(16.).border_edges(
             Edges {
@@ -324,8 +383,27 @@ fn page_row(open: InspectorPage, state: Shared, ui: &Ui) -> V {
     .children(tabs)
 }
 
-/// Adds the page row below the status line of an agent tab. On the Processes
-/// page it replaces the parts of the overview.
+/// Whether `session` should show the Questions tab in the Inspector page bar.
+pub(crate) fn has_questions_tab(app: &Rusterm, session: &Session) -> bool {
+    session.program != Program::Shell
+        || session.asking
+        || session.forwarded_waiting
+        || session.live.is_some_and(|id| app.asks.has_tab_panel(id))
+}
+
+/// Whether `session` should display the amber waiting indicator on Questions.
+pub(crate) fn has_waiting_indicator(app: &Rusterm, session: &Session) -> bool {
+    session.asking
+        || session.forwarded_waiting
+        || session
+            .live
+            .is_some_and(|id| app.asks.notices.contains_key(&id))
+}
+
+/// Adds the page row below the status line of an agent tab, or of a shell tab
+/// that has a question, forwarded card, or notice. Returns `Some((row, page))`
+/// when `Questions` is active so the Inspector can pin header/footer outside
+/// the outer scroll container.
 pub(crate) fn pages(
     app: &Rusterm,
     session: &Session,
@@ -333,27 +411,46 @@ pub(crate) fn pages(
     ui: &Ui,
     below_status: usize,
     parts: &mut Vec<V>,
-) {
-    if session.program == Program::Shell {
-        return;
+) -> Option<(V, V)> {
+    if !has_questions_tab(app, session) {
+        return None;
     }
-    let row = page_row(app.inspector_page, state, ui);
-    if app.inspector_page != InspectorPage::Processes {
-        parts.insert(below_status, row);
-        return;
+    let waiting = has_waiting_indicator(app, session);
+    let effective =
+        if session.program == Program::Shell && app.inspector_page == InspectorPage::Processes {
+            InspectorPage::Overview
+        } else {
+            app.inspector_page
+        };
+    let row = page_row(effective, session, waiting, state, ui);
+    match effective {
+        InspectorPage::Overview => {
+            parts.insert(below_status, row);
+            None
+        }
+        InspectorPage::Processes => {
+            let tab = ui.as_ref().and_then(|sessions| {
+                sessions
+                    .processes()
+                    .into_iter()
+                    .find(|tab| tab.tab_id == session.tab_id)
+            });
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_micros() as u64);
+            parts.truncate(below_status);
+            parts.push(row);
+            parts.push(list(tab.as_ref(), now));
+            None
+        }
+        InspectorPage::Questions => {
+            parts.truncate(below_status);
+            Some((
+                row,
+                crate::inspector::questions_page(app, session, state, ui),
+            ))
+        }
     }
-    let tab = ui.as_ref().and_then(|sessions| {
-        sessions
-            .processes()
-            .into_iter()
-            .find(|tab| tab.tab_id == session.tab_id)
-    });
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_micros() as u64);
-    parts.truncate(below_status);
-    parts.push(row);
-    parts.push(list(tab.as_ref(), now));
 }
 
 /// Tells the sampler which tab is on the page, whenever that changes.

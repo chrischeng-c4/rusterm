@@ -436,7 +436,6 @@ fn no_key_reaches_the_terminal_while_the_field_is_drawn() {
     key(&mut app, Key::Escape);
     app.settle();
 
-    edit(&mut app);
     let question = serde_json::json!({"questions": [{
         "name": "Login",
         "question": "Which sign-in?",
@@ -445,26 +444,85 @@ fn no_key_reaches_the_terminal_while_the_field_is_drawn() {
             {"label": "Email", "description": "About Email."}
         ]
     }]});
-    let tab = app.ask("tab.list")["tabs"][1].clone();
-    let mut asked = Command::new(env!("CARGO_BIN_EXE_rusterm"))
-        .alone()
-        .env("RUSTERM_SOCKET", &app.control)
-        .env("RUSTERM_SESSION_ID", tab["session_id"].to_string())
-        .env(
-            "RUSTERM_PROFILE_ID",
-            tab["profile_id"].as_str().expect("a profile"),
-        )
-        .arg("ask")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("the command");
-    let input = asked.stdin.take().expect("its input");
-    std::io::Write::write_all(&mut { input }, question.to_string().as_bytes()).expect("asked");
+    let spawn_ask = |app: &mut App| {
+        let tab = app.ask("tab.list")["tabs"][1].clone();
+        let mut asked = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+            .alone()
+            .env("RUSTERM_SOCKET", &app.control)
+            .env("RUSTERM_SESSION_ID", tab["session_id"].to_string())
+            .env(
+                "RUSTERM_PROFILE_ID",
+                tab["profile_id"].as_str().expect("a profile"),
+            )
+            .arg("ask")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the command");
+        let input = asked.stdin.take().expect("its input");
+        std::io::Write::write_all(&mut { input }, question.to_string().as_bytes()).expect("asked");
+        asked
+    };
+
+    // Collapsed Inspector: arriving question shows waiting dot without stealing
+    // focus from FIELD or mounting a duplicate panel below the terminal.
+    edit(&mut app);
+    let mut warm = spawn_ask(&mut app);
+    wait(&mut app.harness, "the waiting dot", |h| {
+        h.runtime().dom().by_id("inspector-waiting-dot").is_some()
+    });
+    assert_eq!(
+        app.harness.runtime().focused(),
+        Some(FIELD),
+        "arriving question while collapsed must not steal focus from FIELD"
+    );
+    assert!(
+        !has(&app, "ask-panel"),
+        "collapsed Inspector must not mount ask-panel below the terminal"
+    );
+    no_key_passes_the_field(&mut app, "a waiting question while collapsed");
+
+    // Warm up the shell tab's Questions page, cancel warm ask, and dismiss notice.
+    key(&mut app, Key::Escape);
+    app.settle();
+    if !has(&app, "inspector-pane") {
+        click(&mut app, "inspector-toggle-btn", 1);
+    }
+    wait(&mut app.harness, "inspector pane", |h| {
+        h.runtime().dom().by_id("inspector-pane").is_some()
+    });
+    if !has(&app, "inspector-questions") {
+        wait(&mut app.harness, "questions tab", |h| {
+            h.runtime().dom().by_id("inspector-tab-questions").is_some()
+        });
+        click(&mut app, "inspector-tab-questions", 1);
+    }
+    wait(&mut app.harness, "questions page", |h| {
+        h.runtime().dom().by_id("inspector-questions").is_some()
+    });
+    let _ = warm.kill();
+    let _ = warm.wait();
+    wait(&mut app.harness, "cancel notice", |h| {
+        h.runtime().dom().by_id("ask-notice").is_some()
+    });
+    click(&mut app, "ask-notice-dismiss", 1);
+    wait(&mut app.harness, "notice gone", |h| {
+        h.runtime().dom().by_id("ask-notice").is_none()
+    });
+
+    // With Questions open, edit FIELD and send a second question: ask-panel
+    // mounts in the Inspector without stealing focus or leaking keys to PTY.
+    edit(&mut app);
+    let mut asked = spawn_ask(&mut app);
     wait(&mut app.harness, "the question", |h| {
         h.runtime().dom().by_id("ask-panel").is_some()
     });
+    assert_eq!(
+        app.harness.runtime().focused(),
+        Some(FIELD),
+        "arriving question with Questions open must not steal focus from FIELD"
+    );
     no_key_passes_the_field(&mut app, "a question");
     let _ = asked.kill();
     let _ = asked.wait();
