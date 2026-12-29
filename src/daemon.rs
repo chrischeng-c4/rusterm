@@ -670,11 +670,30 @@ impl ManagedLoopTabPort {
         self.session.replay_and_unlock_held(held)
     }
 
+    fn check_deliverable_status(
+        snap: &crate::terminal::LoopStatusSnapshot,
+    ) -> Result<(), &'static str> {
+        use crate::terminal::State;
+
+        if snap.from_ack {
+            return Err("ack-synthesized idle is not deliverable");
+        }
+        if snap.any_working_or_blocked {
+            return Err("agent or subtask is working or blocked");
+        }
+        match snap.state {
+            Some(State::Done | State::Idle) => Ok(()),
+            Some(State::Working | State::Blocked | State::Error) | None => {
+                Err("raw OSC 7501 state is not deliverable")
+            }
+        }
+    }
+
     fn verify_target_matches(
         &self,
         expected_binding: &crate::loops::LoopBinding,
         expected_job: crate::loops::JobIdentity,
-    ) -> Result<(), &'static str> {
+    ) -> Result<crate::terminal::LoopStatusSnapshot, &'static str> {
         let channel = crate::instance_name();
         if channel != expected_binding.channel
             || self.session.binding.profile_id != expected_binding.profile
@@ -703,7 +722,7 @@ impl ManagedLoopTabPort {
         {
             return Err("live conversation id changed or unverifiable");
         }
-        Ok(())
+        Ok(snap)
     }
 
     fn paste_only_checked(
@@ -756,22 +775,29 @@ impl ManagedLoopTabPort {
                 ));
             }
             if let Some((expected_binding, expected_job)) = expected {
-                if let Err(reason) = self.verify_target_matches(expected_binding, expected_job) {
-                    return Err(crate::loops::LoopError::StoreFailed(reason.into()));
-                }
+                let snap = self
+                    .verify_target_matches(expected_binding, expected_job)
+                    .map_err(|reason| crate::loops::LoopError::StoreFailed(reason.into()))?;
+                Self::check_deliverable_status(&snap)
+                    .map_err(|reason| crate::loops::LoopError::StoreFailed(reason.into()))?;
             } else {
-                let live_job = self
-                    .session
-                    .transport
-                    .terminal()
-                    .loop_status_snapshot(None)
-                    .and_then(|s| s.job_id.zip(s.job_generation))
+                let Some(snap) = self.session.transport.terminal().loop_status_snapshot(None)
+                else {
+                    return Err(crate::loops::LoopError::StoreFailed(
+                        "no verifiable foreground job".into(),
+                    ));
+                };
+                let live_job = snap
+                    .job_id
+                    .zip(snap.job_generation)
                     .map(|(job_id, generation)| JobIdentity { job_id, generation });
                 if live_job.is_none() {
                     return Err(crate::loops::LoopError::StoreFailed(
                         "no verifiable foreground job".into(),
                     ));
                 }
+                Self::check_deliverable_status(&snap)
+                    .map_err(|reason| crate::loops::LoopError::StoreFailed(reason.into()))?;
                 if self.live_conversation_id(live_job).is_none() {
                     return Err(crate::loops::LoopError::StoreFailed(
                         "no trusted live conversation id".into(),
@@ -853,10 +879,10 @@ impl ManagedLoopTabPort {
             if !box_matches {
                 return (crate::loops::EnterConfirm::NotSent, before_seq);
             }
-            if self
-                .verify_target_matches(expected_binding, exp_job)
-                .is_err()
-            {
+            let Ok(snap) = self.verify_target_matches(expected_binding, exp_job) else {
+                return (crate::loops::EnterConfirm::NotSent, before_seq);
+            };
+            if Self::check_deliverable_status(&snap).is_err() {
                 return (crate::loops::EnterConfirm::NotSent, before_seq);
             }
             exp_job
@@ -906,6 +932,13 @@ impl ManagedLoopTabPort {
                                 && matches!(b.content, Content::Empty)
                     );
                     if box_cleared {
+                        if let Some((expected_binding, _, _)) = expected {
+                            if self.live_conversation_id(Some(expected_job)).as_deref()
+                                != Some(expected_binding.conversation_id.as_str())
+                            {
+                                return (crate::loops::EnterConfirm::Unknown, before_seq);
+                            }
+                        }
                         return (crate::loops::EnterConfirm::Confirmed, snap.report_seq);
                     }
                 }
