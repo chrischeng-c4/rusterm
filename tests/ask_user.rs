@@ -379,6 +379,13 @@ fn a_question_does_not_take_the_keyboard_and_command_j_goes_to_it() {
     window.key(Key::Character("j".into()), command);
 
     window.key(Key::Character("2".into()), Modifiers::default());
+    // Single-choice number key focuses the option; Enter picks and focuses Answer
+    // for explicit final confirmation on a single-question call.
+    assert_eq!(window.focused().as_deref(), Some("ask-option-1"));
+    window.key(Key::Enter, Modifiers::default());
+    assert!(window.has("ask-panel"), "single question confirms explicitly");
+    assert_eq!(window.focused().as_deref(), Some("ask-send"));
+    let_pass(&mut window, Duration::from_millis(250));
     window.key(Key::Enter, Modifiers::default());
     let answer = window.answer_of(asked);
     assert_eq!(answer["answers"][0]["chosen"], json!(["Email"]));
@@ -402,8 +409,8 @@ fn several_questions_are_listed_and_sent_together() {
         ]),
     );
 
+    // Single-choice Q1 advances directly on click without an extra Next click.
     window.press("ask-option-0");
-    window.press("ask-send");
     window.shows("ask-tab-1");
     assert!(window.texts().contains("What to tell?"));
     window.press("ask-option-0");
@@ -412,19 +419,20 @@ fn several_questions_are_listed_and_sent_together() {
     window.press("ask-option-2");
     window.press("ask-back");
     assert!(window.texts().contains("Which sign-in?"));
+    // Updating Q1 single-choice advances straight back to Q2 (preserving Q2 picks).
     window.press("ask-option-1");
+    assert!(window.texts().contains("What to tell?"));
     window.press("ask-send");
-    window.press("ask-send");
+    // Q3 single-choice advances directly to the review list.
     window.press("ask-option-0");
-    window.press("ask-send");
 
-    // All answers once more. A click on one changes it.
+    // All answers once more. A click on one changes it and returns to review.
     window.shows("ask-row-2");
     assert!(window.texts().contains("Send these 3 answers?"));
     assert!(window.texts().contains("Paid, Sent"));
     window.press("ask-row-2");
     window.press("ask-option-1");
-    window.press("ask-send");
+    window.shows("ask-row-2");
     window.press("ask-send");
 
     let answer = window.answer_of(asked);
@@ -1417,7 +1425,7 @@ fn long_texts_wrap_and_every_control_stays_in_the_window() {
         let bounds = measured(&mut window, size);
         let panel = bounds(&window, "ask-panel");
         assert!(panel.height <= size.1 * 0.55, "{size:?}: {panel:?}");
-        for id in ["ask-fold", "ask-close", "ask-own", "ask-send"] {
+        for id in ["ask-fold", "ask-close", "ask-own"] {
             let at = bounds(&window, id);
             assert!(
                 at.x >= panel.x
@@ -1445,7 +1453,6 @@ fn long_texts_wrap_and_every_control_stays_in_the_window() {
     window.harness.resize(900., 600.);
     for _ in 0..4 {
         window.press("ask-option-0");
-        window.press("ask-send");
     }
     window.shows("ask-row-3");
     let bounds = measured(&mut window, (900., 600.));
@@ -1815,8 +1822,8 @@ fn a_question_of_claude_code_is_answered_in_the_window() {
         &[],
         &hook_input("AskUserQuestion", input.clone()).to_string(),
     );
+    // Single-choice Q1 advances directly to Q2 on click.
     window.press("ask-option-0");
-    window.press("ask-send");
     window.press("ask-option-0");
     window.press("ask-option-1");
     window.press("ask-send");
@@ -2346,4 +2353,317 @@ fn a_program_that_starts_without_a_parent_asks_nothing() {
     }
     assert_eq!(std::fs::read_to_string(&out).expect("its output"), "");
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+fn three_questions() -> Value {
+    let mut timing = question(
+        "Timing",
+        "When should notifications fire?",
+        &["Waiting", "Done", "Failed"],
+    );
+    timing["multiple"] = json!(true);
+    call(&[
+        question(
+            "Scope",
+            "Which tabs need notifications?",
+            &["Background", "All", "Pinned"],
+        ),
+        timing,
+        question(
+            "Detail",
+            "How much detail to show?",
+            &["Tab and status", "Event only", "Include workspace"],
+        ),
+    ])
+}
+
+fn key_raw(window: &mut Window, press: KeyPress) {
+    window
+        .harness
+        .runtime_mut()
+        .key(&press)
+        .expect("the key is taken");
+    window.harness.draw();
+}
+
+#[test]
+fn arrow_up_down_moves_within_question_and_left_right_switches_questions_with_immediate_enter() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &three_questions());
+    window.shows("ask-panel");
+
+    window.key(Key::Character("j".into()), command_j());
+    assert_eq!(window.focused().as_deref(), Some("ask-option-0"));
+
+    // ArrowLeft stops at Q1 without auto-filling.
+    window.key(Key::ArrowLeft, Modifiers::default());
+    assert!(window.texts().contains("Which tabs need notifications?"));
+
+    // ArrowDown / ArrowUp move within Q1 only (never switch questions).
+    window.key(Key::ArrowDown, Modifiers::default());
+    assert_eq!(window.focused().as_deref(), Some("ask-option-1"));
+    window.key(Key::ArrowDown, Modifiers::default());
+    assert_eq!(window.focused().as_deref(), Some("ask-option-2"));
+    window.key(Key::ArrowUp, Modifiers::default());
+    assert_eq!(window.focused().as_deref(), Some("ask-option-1"));
+    assert!(window.texts().contains("Which tabs need notifications?"));
+
+    // Draft own answer + focus index survive ArrowRight -> ArrowRight -> ArrowLeft -> ArrowLeft.
+    write_own(&mut window, "Custom scope");
+    window.key(Key::ArrowUp, Modifiers::default());
+    assert_eq!(window.focused().as_deref(), Some("ask-option-2"));
+    window.key(Key::ArrowUp, Modifiers::default());
+    assert_eq!(window.focused().as_deref(), Some("ask-option-1"));
+
+    window.key(Key::ArrowRight, Modifiers::default());
+    assert!(window.texts().contains("When should notifications fire?"));
+    window.key(Key::ArrowRight, Modifiers::default());
+    assert!(window.texts().contains("How much detail to show?"));
+    // ArrowRight stops at Q3 (never opens review or submits).
+    window.key(Key::ArrowRight, Modifiers::default());
+    assert!(window.texts().contains("How much detail to show?"));
+    assert!(!window.has("ask-row-0"));
+
+    // Switch back to Q1: custom text and remembered option focus (option 1) stay.
+    window.key(Key::ArrowLeft, Modifiers::default());
+    window.key(Key::ArrowLeft, Modifiers::default());
+    assert!(window.texts().contains("Which tabs need notifications?"));
+    assert!(window.texts().contains("Custom scope"));
+    assert_eq!(window.focused().as_deref(), Some("ask-option-1"));
+
+    // Clear Q1 own answer, then test ArrowRight + immediate Enter (0ms wait) on Q2!
+    write_own(&mut window, "");
+    window.key(Key::ArrowUp, Modifiers::default());
+    key_raw(&mut window, KeyPress::new(Key::ArrowRight, Modifiers::default()));
+    key_raw(&mut window, KeyPress::new(Key::Enter, Modifiers::default()));
+    window.harness.settle(Duration::from_millis(50), LIMIT);
+    window.harness.draw();
+    assert!(
+        window.texts().contains("How much detail to show?"),
+        "ArrowRight followed immediately by Enter must not be swallowed"
+    );
+
+    // Immediately ArrowDown + Enter on Q3 -> picks option 1, sees Q1 is unanswered, jumps back to Q1!
+    key_raw(&mut window, KeyPress::new(Key::ArrowDown, Modifiers::default()));
+    key_raw(&mut window, KeyPress::new(Key::Enter, Modifiers::default()));
+    window.harness.settle(Duration::from_millis(50), LIMIT);
+    window.harness.draw();
+    assert!(
+        window.texts().contains("Which tabs need notifications?"),
+        "Answering Q3 with Q1 missing must jump back to Q1"
+    );
+
+    // Fill Q1 via Enter -> advances to Q2, then ArrowRight to Q3 -> Enter -> Review -> confirm!
+    window.key(Key::Enter, Modifiers::default());
+    window.key(Key::ArrowRight, Modifiers::default());
+    window.key(Key::Enter, Modifiers::default());
+    window.shows("ask-row-2");
+    let_pass(&mut window, Duration::from_millis(250));
+    window.key(Key::Enter, Modifiers::default());
+    let answer = window.answer_of(asked);
+    assert_eq!(
+        answer,
+        answered(json!([
+            {"name": "Scope", "chosen": ["Pinned"], "own": null},
+            {"name": "Timing", "chosen": ["Waiting"], "own": null},
+            {"name": "Detail", "chosen": ["Event only"], "own": null},
+        ]))
+    );
+}
+
+#[test]
+fn multiple_choice_enter_adds_focused_item_without_clearing_and_next_keeps_existing() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &three_questions());
+    window.shows("ask-panel");
+
+    window.key(Key::Character("j".into()), command_j());
+    // Q1: Enter picks option 0 and advances to Q2.
+    window.key(Key::Enter, Modifiers::default());
+    assert!(window.texts().contains("When should notifications fire?"));
+
+    // Toggle option 0 via Space, focus unchecked option 1 via ArrowDown, press Enter:
+    // adds option 1 without removing option 0, and advances to Q3!
+    window.key(Key::Character(" ".into()), Modifiers::default());
+    window.key(Key::ArrowDown, Modifiers::default());
+    window.key(Key::Enter, Modifiers::default());
+    assert!(window.texts().contains("How much detail to show?"));
+
+    // Go back to Q2 via ArrowLeft, focus unchecked option 2, click Next (ask-send):
+    // must keep [Waiting, Done] and NOT add option 2 (Failed).
+    window.key(Key::ArrowLeft, Modifiers::default());
+    window.key(Key::ArrowDown, Modifiers::default());
+    assert_eq!(window.focused().as_deref(), Some("ask-option-2"));
+    window.press("ask-send");
+    assert!(window.texts().contains("How much detail to show?"));
+
+    // Q3 -> Review -> Send answers.
+    window.press("ask-option-0");
+    window.shows("ask-row-2");
+    window.press("ask-send");
+    let answer = window.answer_of(asked);
+    assert_eq!(
+        answer["answers"][1],
+        json!({"name": "Timing", "chosen": ["Waiting", "Done"], "own": null})
+    );
+}
+
+#[test]
+fn review_edit_locks_step_switching_and_cancel_restores_picks_and_own_and_blocks_repeat_enter() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &three_questions());
+    window.shows("ask-panel");
+
+    // Answer all 3 questions with multi-choice picks + own answer on Q2.
+    window.press("ask-option-0");
+    window.press("ask-option-0");
+    write_own(&mut window, "Keep original note");
+    window.press("ask-send");
+    window.press("ask-option-0");
+    window.shows("ask-row-2");
+
+    // Edit Q2 from Review.
+    window.press("ask-row-1");
+    window.shows("ask-cancel");
+    assert!(window.texts().contains("When should notifications fire?"));
+
+    // Step tabs and ArrowLeft/ArrowRight are locked during review edit mode.
+    window.key(Key::ArrowLeft, Modifiers::default());
+    assert!(
+        window.texts().contains("When should notifications fire?"),
+        "ArrowLeft must stay locked during review edit"
+    );
+    let _ = window.harness.runtime_mut().activate("ask-tab-0");
+    window.harness.draw();
+    assert!(
+        window.texts().contains("When should notifications fire?"),
+        "Top step tab must stay locked during review edit"
+    );
+
+    // Mutate picks and own answer, then press Cancel -> restores both!
+    window.press("ask-option-0"); // uncheck Waiting
+    window.press("ask-option-2"); // check Failed
+    write_own(&mut window, "Temporary edit");
+    window.press("ask-cancel");
+    window.shows("ask-row-2");
+    let texts = window.texts();
+    assert!(
+        texts.contains("Waiting, Keep original note"),
+        "Cancel must restore both original picks and own answer: {texts}"
+    );
+
+    // Held Enter repeat on Review must NOT submit.
+    let_pass(&mut window, Duration::from_millis(250));
+    key_raw(
+        &mut window,
+        KeyPress::new(Key::Enter, Modifiers::default()).with_repeat(true),
+    );
+    assert!(
+        window.has("ask-panel"),
+        "Held Enter repeat must not submit Review"
+    );
+
+    // Real single Enter on focused Send answers submits.
+    window.key(Key::Enter, Modifiers::default());
+    let answer = window.answer_of(asked);
+    assert_eq!(
+        answer["answers"][1],
+        json!({"name": "Timing", "chosen": ["Waiting"], "own": "Keep original note"})
+    );
+}
+
+#[test]
+fn same_spot_rapid_double_click_is_blocked_while_different_spot_works_immediately() {
+    use surface_app::{PointerButton, PointerInput, PointerPhase};
+
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &three_questions());
+    window.shows("ask-panel");
+
+    let click_at = |window: &mut Window, pos: (f32, f32), count: u8| {
+        let runtime = window.harness.runtime_mut();
+        let bounds = surface::Rect::new(pos.0 - 10., pos.1 - 10., 20., 20.);
+        let _ = runtime.dispatch_pointer_input(PointerInput {
+            phase: PointerPhase::Down,
+            button: Some(PointerButton::Primary),
+            position: pos,
+            bounds,
+            modifiers: Modifiers::default(),
+            click_count: count,
+        });
+        let _ = runtime.dispatch_pointer_input(PointerInput {
+            phase: PointerPhase::Up,
+            button: Some(PointerButton::Primary),
+            position: pos,
+            bounds,
+            modifiers: Modifiers::default(),
+            click_count: 0,
+        });
+        window.harness.draw();
+    };
+
+    let bounds = measured(&mut window, (1200., 800.));
+    let opt0 = bounds(&window, "ask-option-0");
+    let opt1 = bounds(&window, "ask-option-1");
+    let pos0 = (opt0.x + opt0.width / 2., opt0.y + opt0.height / 2.);
+    let pos1 = (opt1.x + opt1.width / 2., opt1.y + opt1.height / 2.);
+
+    // Click option 0 on Q1 -> advances to Q2.
+    click_at(&mut window, pos0, 1);
+    assert!(window.texts().contains("When should notifications fire?"));
+
+    // Immediate same-spot second click at pos0 -> must be blocked (option 0 stays unchecked).
+    click_at(&mut window, pos0, 2);
+    assert!(
+        window.texts().contains("0 chosen"),
+        "Same-spot rapid double-click must be blocked: {}",
+        window.texts()
+    );
+
+    // Immediate different-spot click at pos1 -> must work immediately (1 chosen)!
+    click_at(&mut window, pos1, 1);
+    assert!(
+        window.texts().contains("1 chosen"),
+        "Different-spot click must work immediately: {}",
+        window.texts()
+    );
+
+    window.press("ask-close");
+    window.answer_of(asked);
+}
+
+#[test]
+fn options_stack_vertically_on_wide_windows_with_compact_rows_and_shortcut_hints() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &three_questions());
+    window.shows("ask-panel");
+
+    let bounds = measured(&mut window, (1200., 800.));
+    let o0 = bounds(&window, "ask-option-0");
+    let o1 = bounds(&window, "ask-option-1");
+    let o2 = bounds(&window, "ask-option-2");
+    assert!(
+        o1.y >= o0.y + o0.height - 1. && o2.y >= o1.y + o1.height - 1.,
+        "Options must stack vertically on wide windows: {o0:?}, {o1:?}, {o2:?}"
+    );
+    assert!(
+        o0.height >= 42. && o1.height >= 42. && o2.height >= 42.,
+        "Each option row must be at least 42px tall: {o0:?}, {o1:?}, {o2:?}"
+    );
+    let t0 = bounds(&window, "ask-tab-0");
+    let t1 = bounds(&window, "ask-tab-1");
+    assert!(
+        (t0.y - t1.y).abs() < 2.,
+        "Question tabs must stay horizontal: {t0:?}, {t1:?}"
+    );
+    let texts = window.texts();
+    assert!(texts.contains("Options") && texts.contains("Switch"), "{texts}");
+
+    window.press("ask-close");
+    window.answer_of(asked);
 }
