@@ -678,7 +678,8 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
             .unwrap_or_else(|| "console".to_owned());
         let confirm_keys = of.clone();
         let cancel_keys = of.clone();
-        let confirm_act = of.does(Act::ForwardToConsole);
+        let seq = one.draft.confirm_forward_seq;
+        let confirm_act = of.does(Act::ForwardToConsole { seq, key: None });
         let cancel_act = of.act_and_focus(Act::CancelForwardConfirm, FocusAfter::FirstNode, None);
         let confirm_btn =
             word("ask-forward-confirm", "Forward", confirm_act).on_key(move |press| {
@@ -688,8 +689,25 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
                         FocusAfter::FirstNode,
                         None,
                     )),
-                    Key::Enter if unmodified(press) && !press.repeat => {
-                        Some(confirm_keys.does(Act::ForwardToConsole))
+                    Key::Enter if unmodified(press) => {
+                        if press.repeat {
+                            Some(confirm_keys.does(Act::Noop))
+                        } else {
+                            Some(confirm_keys.does(Act::ForwardToConsole {
+                                seq,
+                                key: Some(RepeatKey::Enter),
+                            }))
+                        }
+                    }
+                    Key::Space if unmodified(press) => {
+                        if press.repeat {
+                            Some(confirm_keys.does(Act::Noop))
+                        } else {
+                            Some(confirm_keys.does(Act::ForwardToConsole {
+                                seq,
+                                key: Some(RepeatKey::Space),
+                            }))
+                        }
                     }
                     _ => None,
                 }

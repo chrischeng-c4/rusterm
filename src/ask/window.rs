@@ -123,10 +123,18 @@ pub(crate) struct Draft {
     pub notice: Option<String>,
     /// True while confirming a manual **Forward to console** action (#499).
     pub confirming_forward: bool,
+    /// Monotonic token for each forward confirmation bar open/close so a stale
+    /// confirm action delivered after `Esc` is ignored (#499).
+    pub confirm_forward_seq: u64,
     pub folded: bool,
 }
 
 impl Waiting {
+    pub(crate) fn can_confirm_forward(&self, seq: u64) -> bool {
+        !self.is_forwarded()
+            && self.draft.confirming_forward
+            && self.draft.confirm_forward_seq == seq
+    }
     pub(crate) fn is_forwarded(&self) -> bool {
         self.origin != self.answering
     }
@@ -334,6 +342,8 @@ impl Asks {
         if from == to {
             return (Vec::new(), Vec::new());
         }
+        let from_front_before = self.of(from).map(|w| w.token.clone());
+        let to_front_before = self.of(to).map(|w| w.token.clone());
         let mut moved_origins = Vec::new();
         let mut timers = Vec::new();
         let mut stayed = Vec::with_capacity(self.waiting.len());
@@ -348,6 +358,7 @@ impl Asks {
                 one.draft.last_transition_click = None;
                 one.draft.enter_guard_until = None;
                 one.draft.confirming_forward = false;
+                one.draft.confirm_forward_seq = one.draft.confirm_forward_seq.saturating_add(1);
                 moved_origins.push(one.origin);
                 moved.push(one);
             } else {
@@ -357,8 +368,17 @@ impl Asks {
         stayed.extend(moved);
         self.waiting = stayed;
         if !moved_origins.is_empty() {
-            if let Some(line) = self.freshen(to) {
-                timers.push((to, line));
+            let from_front_after = self.of(from).map(|w| w.token.clone());
+            if from_front_after.is_some() && from_front_after != from_front_before {
+                if let Some(line) = self.freshen(from) {
+                    timers.push((from, line));
+                }
+            }
+            let to_front_after = self.of(to).map(|w| w.token.clone());
+            if to_front_after.is_some() && to_front_after != to_front_before {
+                if let Some(line) = self.freshen(to) {
+                    timers.push((to, line));
+                }
             }
         }
         (moved_origins, timers)
@@ -376,6 +396,16 @@ impl Asks {
         from: SessionId,
         reason: &str,
     ) -> (Vec<SessionId>, Vec<(SessionId, u64)>) {
+        let from_front_before = self.of(from).map(|w| w.token.clone());
+        let mut front_before: HashMap<SessionId, Option<String>> = HashMap::new();
+        for one in &self.waiting {
+            if one.answering == from && one.origin != from {
+                let origin = one.origin;
+                front_before
+                    .entry(origin)
+                    .or_insert_with(|| self.of(origin).map(|w| w.token.clone()));
+            }
+        }
         let mut returned_origins = Vec::new();
         let mut fresh_targets = Vec::new();
         let mut timers = Vec::new();
@@ -389,16 +419,29 @@ impl Asks {
                 one.draft.last_transition_click = None;
                 one.draft.enter_guard_until = None;
                 one.draft.confirming_forward = false;
+                one.draft.confirm_forward_seq = one.draft.confirm_forward_seq.saturating_add(1);
                 returned_origins.push(origin);
                 fresh_targets.push(origin);
                 self.returned.insert(origin, reason.to_owned());
             }
         }
+        if !returned_origins.is_empty() {
+            let from_front_after = self.of(from).map(|w| w.token.clone());
+            if from_front_after.is_some() && from_front_after != from_front_before {
+                if let Some(line) = self.freshen(from) {
+                    timers.push((from, line));
+                }
+            }
+        }
         fresh_targets.sort_unstable();
         fresh_targets.dedup();
         for target in fresh_targets {
-            if let Some(line) = self.freshen(target) {
-                timers.push((target, line));
+            let after = self.of(target).map(|w| w.token.clone());
+            let before = front_before.get(&target).and_then(Clone::clone);
+            if after.is_some() && after != before {
+                if let Some(line) = self.freshen(target) {
+                    timers.push((target, line));
+                }
             }
         }
         (returned_origins, timers)
@@ -944,7 +987,10 @@ pub(crate) enum Act {
     Fold(bool),
     StartForwardConfirm,
     CancelForwardConfirm,
-    ForwardToConsole,
+    ForwardToConsole {
+        seq: u64,
+        key: Option<RepeatKey>,
+    },
     Dismiss {
         from_enter: bool,
     },
@@ -1053,7 +1099,8 @@ pub(crate) fn act(
     let mut sent = None;
     let mut submitted_key = None;
     let mut next = None;
-    let mut forward_fresh = None;
+    let mut forwarded = false;
+    let mut forward_timers = Vec::new();
     shared.1.update(|h| {
         let console_dest = h.workspace_console_for_session(id).live();
         let Some(one) = (match generation {
@@ -1321,6 +1368,8 @@ pub(crate) fn act(
                     if let Some(dest) = console_dest {
                         if dest != id {
                             one.draft.confirming_forward = true;
+                            one.draft.confirm_forward_seq =
+                                one.draft.confirm_forward_seq.saturating_add(1);
                             one.draft.notice = None;
                             applied = true;
                         }
@@ -1333,23 +1382,28 @@ pub(crate) fn act(
             }
             Act::CancelForwardConfirm => {
                 one.draft.confirming_forward = false;
+                one.draft.confirm_forward_seq = one.draft.confirm_forward_seq.saturating_add(1);
                 applied = true;
             }
-            Act::ForwardToConsole => {
-                if one.is_forwarded() {
+            Act::ForwardToConsole { seq, key } => {
+                if !one.can_confirm_forward(seq) {
                     return;
                 }
                 let Some(dest) = console_dest else {
                     one.draft.confirming_forward = false;
+                    one.draft.confirm_forward_seq = one.draft.confirm_forward_seq.saturating_add(1);
                     one.draft.notice = Some("This workspace has no live console tab.".to_owned());
                     applied = true;
                     return;
                 };
                 if dest == id {
                     one.draft.confirming_forward = false;
+                    one.draft.confirm_forward_seq = one.draft.confirm_forward_seq.saturating_add(1);
                     applied = true;
                     return;
                 }
+                let src_front_before = h.asks.of(id).map(|w| w.token.clone());
+                let dest_front_before = h.asks.of(dest).map(|w| w.token.clone());
                 if let Some(pos) = h
                     .asks
                     .waiting
@@ -1361,18 +1415,30 @@ pub(crate) fn act(
                     moved.answering = dest;
                     moved.generation = moved.generation.saturating_add(1);
                     moved.draft.confirming_forward = false;
+                    moved.draft.confirm_forward_seq =
+                        moved.draft.confirm_forward_seq.saturating_add(1);
                     moved.clear_pending_pointer();
                     moved.presses.borrow_mut().handles.clear();
                     moved.draft.last_transition_click = None;
                     moved.draft.enter_guard_until = None;
                     h.asks.returned.remove(&origin);
-                    let was_empty = h.asks.of(dest).is_none();
                     h.asks.waiting.push(moved);
-                    if was_empty {
-                        forward_fresh = h.asks.freshen(dest).map(|line| (dest, line));
+                    let dest_front_after = h.asks.of(dest).map(|w| w.token.clone());
+                    if dest_front_after.is_some() && dest_front_after != dest_front_before {
+                        if let Some(line) = h.asks.freshen(dest) {
+                            forward_timers.push((dest, line));
+                        }
+                    }
+                    let src_front_after = h.asks.of(id).map(|w| w.token.clone());
+                    if src_front_after.is_some() && src_front_after != src_front_before {
+                        if let Some(line) = h.asks.freshen(id) {
+                            forward_timers.push((id, line));
+                        }
                     }
                     mark(h, id);
                     mark(h, dest);
+                    forwarded = true;
+                    submitted_key = key;
                     applied = true;
                 }
             }
@@ -1399,12 +1465,18 @@ pub(crate) fn act(
             next = h.asks.freshen(id);
         }
     });
-    if let Some((dest, line)) = forward_fresh {
-        sessions.after(dest, line, FRESH);
+    if forwarded {
+        for (tab, line) in forward_timers {
+            sessions.after(tab, line, FRESH);
+        }
         for woken in take_news(shared) {
             sessions.wake(woken);
         }
-        sessions.focus(Some(id));
+        if let Some(key) = submitted_key {
+            sessions.focus_after_key(id, key);
+        } else {
+            sessions.focus(Some(id));
+        }
         return applied;
     }
     let Some(answered) = sent else {
@@ -1792,5 +1864,26 @@ mod tests {
             timers.iter().any(|(tab, _)| *tab == 2),
             "return_forwarded_timed must return a FRESH timer for old console 2: {timers:?}"
         );
+    }
+
+    #[test]
+    fn stale_forward_confirm_after_esc_is_rejected() {
+        let mut w = make_waiting("local-q", 10, 10);
+        // Opening confirmation bumps confirm_forward_seq.
+        w.draft.confirming_forward = true;
+        w.draft.confirm_forward_seq = 1;
+        assert!(w.can_confirm_forward(1));
+
+        // Esc closes confirmation and bumps confirm_forward_seq.
+        w.draft.confirming_forward = false;
+        w.draft.confirm_forward_seq = 2;
+        assert!(!w.can_confirm_forward(1));
+        assert!(!w.can_confirm_forward(2));
+
+        // Re-opening confirmation bumps seq again; stale seq 1 stays rejected.
+        w.draft.confirming_forward = true;
+        w.draft.confirm_forward_seq = 3;
+        assert!(!w.can_confirm_forward(1));
+        assert!(w.can_confirm_forward(3));
     }
 }

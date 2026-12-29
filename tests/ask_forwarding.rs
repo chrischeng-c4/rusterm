@@ -1239,6 +1239,9 @@ fn manual_forward_guards_source_front_change_blocks_held_enter_space_pty_leak_an
     // must be guarded for 500ms before accepting interaction.
     window.focus_tab(&console);
     window.until("q1 on console", |w| w.texts().contains("First local?"));
+    window.until("local_c queued behind q1 and q2", |w| {
+        w.texts().contains("Pending 1 / 3")
+    });
     window.open_tab_menu(1);
     window.press("tab-menu-console");
     window.until("local_c exposed on console", |w| {
