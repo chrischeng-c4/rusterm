@@ -2,7 +2,7 @@
 
 Issue #499, part of #466. Builds on top of the keyboard and layout changes in #498.
 
-Owner-approved behavior (2026-12-29; Rusterm Design canvas update follows separately): **if a workspace has a live console tab, worker questions route to that console automatically; otherwise they stay in the asking tab**. Each workspace configures its console once. The user can stay in the workspace console (for example, a Codex console receiving questions from `agy` worker tabs) and answer incoming original questions in order without forwarding each question by hand.
+Owner-approved behavior (2026-12-29; all three agents use Folio for UI design, and #466 / #499 are approved in Folio project **Rusterm Design** as `rt-proto-466-html` v1 and `rt-proto-499-html` v1): **if a workspace has a live console tab, worker questions route to that console automatically; otherwise they stay in the asking tab**. Each workspace configures its console once. The user can stay in the workspace console (for example, a Codex console receiving questions from `agy` worker tabs) and answer incoming original questions in order without forwarding each question by hand.
 
 Each request reuses the existing `ask.user` request token (`_ask`) and held caller reply connection. Every answer or dismissal returns **exactly once** to its own original caller in the unchanged result format (`answered` or `not_answered`). The console agent never reads or repeats the question, and nothing is typed into any terminal.
 
