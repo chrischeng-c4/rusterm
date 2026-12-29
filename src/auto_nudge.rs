@@ -852,14 +852,32 @@ type SharedJudge = Arc<Mutex<Arc<dyn Judge>>>;
 type Calls = Arc<Mutex<Vec<thread::JoinHandle<()>>>>;
 
 /// Types `line` when the input box is empty, and says so to the window.
+/// Holds the shared per-tab delivery lock across the box re-check, paste,
+/// delayed Enter (`CONTROL_SUBMIT_DELAY`), and buffered human-key replay.
 fn type_line(state: &DaemonState, id: u64, line: &Line, debounce_ms: u64) {
+    let Some(_guard) = state.try_acquire_loop_delivery_lock(id) else {
+        return;
+    };
     let Some(transport) = state.get_transport(id) else {
         return;
     };
-    // With a draft in the box the user is writing already.
+    // Re-check input box while holding the delivery lock so a draft, menu,
+    // shell mode, cut box, or stashed draft that arrived before lock
+    // acquisition is never overwritten.
     let screen = transport.snapshot();
-    let empty = input_box::read(&screen).is_some_and(|b| b.content == Content::Empty);
-    if empty && transport.send_control_input(&line.prompt, true).is_ok() {
+    let empty = input_box::read(&screen).is_some_and(|b| {
+        b.content == Content::Empty && !b.shell && !b.stashed && !b.cut && !b.menu
+    });
+    if !empty {
+        return;
+    }
+    let res = transport
+        .send_control_input(&line.prompt, false)
+        .and_then(|()| {
+            thread::sleep(crate::transport::CONTROL_SUBMIT_DELAY);
+            transport.send_control_input("", true)
+        });
+    if res.is_ok() {
         state.notify_auto_nudge_fired(id, line.reason.clone(), debounce_ms);
     }
 }
