@@ -1,10 +1,14 @@
 //! Engine-neutral SQL abstraction over `rsqlite` and `rusqlite` (rollback journal mode).
 
+use std::fs;
 use std::path::Path;
 
+use rusqlite::types::{Value as RusqliteValue, ValueRef};
+use rusqlite::{params_from_iter, Connection, ErrorCode, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 use super::error::StoreError;
+use super::fs::ensure_private_file;
 
 /// Storage engine selected for an isolated store directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,20 +74,303 @@ pub trait SqlEngine {
     fn probe_capabilities(&mut self) -> EngineCapabilities;
 }
 
+fn probe_common(engine: &mut dyn SqlEngine) -> EngineCapabilities {
+    let journal_mode = engine
+        .query("PRAGMA journal_mode", &[])
+        .ok()
+        .and_then(|rows| {
+            rows.first()
+                .and_then(|r| r.first())
+                .and_then(SqlValue::as_text)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "unknown".into());
+    let supports_secure_delete = engine.query("PRAGMA secure_delete = ON", &[]).is_ok()
+        && engine
+            .query("PRAGMA secure_delete", &[])
+            .ok()
+            .and_then(|rows| {
+                rows.first()
+                    .and_then(|r| r.first())
+                    .and_then(SqlValue::as_i64)
+            })
+            == Some(1);
+    let supports_user_version = engine.query("PRAGMA user_version", &[]).is_ok();
+    let supports_busy_timeout = engine.query("PRAGMA busy_timeout = 100", &[]).is_ok();
+    let supports_integrity_check = engine.query("PRAGMA integrity_check", &[]).is_ok();
+    let supports_savepoint = engine.execute("SAVEPOINT ls_cap_probe", &[]).is_ok()
+        && engine.execute("RELEASE ls_cap_probe", &[]).is_ok();
+    if !supports_savepoint {
+        let _ = engine.execute("ROLLBACK TO ls_cap_probe", &[]);
+        let _ = engine.execute("RELEASE ls_cap_probe", &[]);
+    }
+    EngineCapabilities {
+        engine: engine.kind(),
+        journal_mode,
+        supports_secure_delete,
+        supports_user_version,
+        supports_busy_timeout,
+        supports_integrity_check,
+        supports_savepoint,
+    }
+}
+
+struct RsqliteEngine {
+    db: rsqlite::Database,
+}
+
+impl RsqliteEngine {
+    fn open(path: &Path) -> Result<Self, StoreError> {
+        let mut db = rsqlite::Database::open(path).map_err(map_rsqlite_err)?;
+        let mode = db
+            .query("PRAGMA journal_mode")
+            .map_err(map_rsqlite_err)?
+            .rows
+            .first()
+            .and_then(|r| r.first())
+            .and_then(|v| match v {
+                rsqlite::Value::Text(s) => Some(s.to_ascii_lowercase()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if mode != "delete" {
+            let set = db
+                .query("PRAGMA journal_mode = delete")
+                .map_err(map_rsqlite_err)?
+                .rows
+                .first()
+                .and_then(|r| r.first())
+                .and_then(|v| match v {
+                    rsqlite::Value::Text(s) => Some(s.to_ascii_lowercase()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if set != "delete" {
+                return Err(StoreError::Unsupported(format!(
+                    "expected rollback journal mode 'delete', got '{set}'"
+                )));
+            }
+        }
+        db.query("PRAGMA secure_delete = ON")
+            .map_err(map_rsqlite_err)?;
+        let sd = db
+            .query("PRAGMA secure_delete")
+            .map_err(map_rsqlite_err)?
+            .rows
+            .first()
+            .and_then(|r| r.first())
+            .and_then(|v| match v {
+                rsqlite::Value::Integer(n) => Some(*n),
+                _ => None,
+            });
+        if sd != Some(1) {
+            return Err(StoreError::Unsupported(format!(
+                "expected PRAGMA secure_delete == 1 on rsqlite connection, got {sd:?}"
+            )));
+        }
+        Ok(Self { db })
+    }
+}
+
+fn to_rsqlite(v: &SqlValue) -> rsqlite::Value {
+    match v {
+        SqlValue::Null => rsqlite::Value::Null,
+        SqlValue::Integer(n) => rsqlite::Value::Integer(*n),
+        SqlValue::Real(f) => rsqlite::Value::Real(*f),
+        SqlValue::Text(s) => rsqlite::Value::Text(s.clone()),
+        SqlValue::Blob(b) => rsqlite::Value::Blob(b.clone()),
+    }
+}
+
+fn from_rsqlite(v: rsqlite::Value) -> SqlValue {
+    match v {
+        rsqlite::Value::Null => SqlValue::Null,
+        rsqlite::Value::Integer(n) => SqlValue::Integer(n),
+        rsqlite::Value::Real(f) => SqlValue::Real(f),
+        rsqlite::Value::Text(s) => SqlValue::Text(s),
+        rsqlite::Value::Blob(b) => SqlValue::Blob(b),
+    }
+}
+
+fn map_rsqlite_err(err: rsqlite::Error) -> StoreError {
+    match err {
+        rsqlite::Error::Busy(m) => StoreError::Busy(m),
+        rsqlite::Error::Corrupt(m) | rsqlite::Error::NotADatabase(m) => StoreError::Corrupt(m),
+        rsqlite::Error::Unsupported(m) => StoreError::Unsupported(m),
+        rsqlite::Error::Io(m) => StoreError::Io(m),
+        rsqlite::Error::Syntax(m) | rsqlite::Error::Sql(m) => StoreError::Storage(m),
+    }
+}
+
+impl SqlEngine for RsqliteEngine {
+    fn kind(&self) -> EngineKind {
+        EngineKind::Rsqlite
+    }
+
+    fn query(&mut self, sql: &str, params: &[SqlValue]) -> Result<Vec<Vec<SqlValue>>, StoreError> {
+        let converted: Vec<rsqlite::Value> = params.iter().map(to_rsqlite).collect();
+        let res = self
+            .db
+            .query_with(sql, &converted)
+            .map_err(map_rsqlite_err)?;
+        Ok(res
+            .rows
+            .into_iter()
+            .map(|row| row.into_iter().map(from_rsqlite).collect())
+            .collect())
+    }
+
+    fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<(), StoreError> {
+        let converted: Vec<rsqlite::Value> = params.iter().map(to_rsqlite).collect();
+        self.db
+            .execute_with(sql, &converted)
+            .map_err(map_rsqlite_err)
+    }
+
+    fn vacuum(&mut self) -> Result<(), StoreError> {
+        self.db.execute_with("VACUUM", &[]).map_err(map_rsqlite_err)
+    }
+
+    fn probe_capabilities(&mut self) -> EngineCapabilities {
+        probe_common(self)
+    }
+}
+
+struct RusqliteEngine {
+    conn: Connection,
+}
+
+impl RusqliteEngine {
+    fn open(path: &Path, secure_delete: bool) -> Result<Self, StoreError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
+        let conn = Connection::open_with_flags(path, flags).map_err(map_rusqlite_err)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;",
+        )
+        .map_err(map_rusqlite_err)?;
+        if secure_delete {
+            conn.execute_batch("PRAGMA secure_delete = ON;")
+                .map_err(map_rusqlite_err)?;
+            let sd: i64 = conn
+                .query_row("PRAGMA secure_delete", [], |row| row.get(0))
+                .map_err(map_rusqlite_err)?;
+            if sd != 1 {
+                return Err(StoreError::Unsupported(format!(
+                    "expected PRAGMA secure_delete == 1 on rusqlite connection, got {sd}"
+                )));
+            }
+        }
+        Ok(Self { conn })
+    }
+}
+
+fn to_rusqlite(v: &SqlValue) -> RusqliteValue {
+    match v {
+        SqlValue::Null => RusqliteValue::Null,
+        SqlValue::Integer(n) => RusqliteValue::Integer(*n),
+        SqlValue::Real(f) => RusqliteValue::Real(*f),
+        SqlValue::Text(s) => RusqliteValue::Text(s.clone()),
+        SqlValue::Blob(b) => RusqliteValue::Blob(b.clone()),
+    }
+}
+
+fn from_rusqlite(v: ValueRef<'_>) -> SqlValue {
+    match v {
+        ValueRef::Null => SqlValue::Null,
+        ValueRef::Integer(n) => SqlValue::Integer(n),
+        ValueRef::Real(f) => SqlValue::Real(f),
+        ValueRef::Text(b) => SqlValue::Text(String::from_utf8_lossy(b).into_owned()),
+        ValueRef::Blob(b) => SqlValue::Blob(b.to_vec()),
+    }
+}
+
+fn map_rusqlite_err(err: rusqlite::Error) -> StoreError {
+    match err {
+        rusqlite::Error::SqliteFailure(ffi, msg) => {
+            let text = msg.unwrap_or_else(|| ffi.to_string());
+            match ffi.code {
+                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => StoreError::Busy(text),
+                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => StoreError::Corrupt(text),
+                _ => StoreError::Storage(text),
+            }
+        }
+        other => StoreError::Storage(other.to_string()),
+    }
+}
+
+impl SqlEngine for RusqliteEngine {
+    fn kind(&self) -> EngineKind {
+        EngineKind::Rusqlite
+    }
+
+    fn query(&mut self, sql: &str, params: &[SqlValue]) -> Result<Vec<Vec<SqlValue>>, StoreError> {
+        let converted: Vec<RusqliteValue> = params.iter().map(to_rusqlite).collect();
+        let mut stmt = self.conn.prepare(sql).map_err(map_rusqlite_err)?;
+        let cols = stmt.column_count();
+        let rows = stmt
+            .query_map(params_from_iter(converted), |row| {
+                let mut out = Vec::with_capacity(cols);
+                for idx in 0..cols {
+                    out.push(from_rusqlite(row.get_ref(idx)?));
+                }
+                Ok(out)
+            })
+            .map_err(map_rusqlite_err)?;
+        let mut collected = Vec::new();
+        for row in rows {
+            collected.push(row.map_err(map_rusqlite_err)?);
+        }
+        Ok(collected)
+    }
+
+    fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<(), StoreError> {
+        let converted: Vec<RusqliteValue> = params.iter().map(to_rusqlite).collect();
+        if params.is_empty() && sql.contains(';') {
+            self.conn.execute_batch(sql).map_err(map_rusqlite_err)
+        } else {
+            self.conn
+                .execute(sql, params_from_iter(converted))
+                .map(|_| ())
+                .map_err(map_rusqlite_err)
+        }
+    }
+
+    fn vacuum(&mut self) -> Result<(), StoreError> {
+        self.conn.execute_batch("VACUUM;").map_err(map_rusqlite_err)
+    }
+
+    fn probe_capabilities(&mut self) -> EngineCapabilities {
+        probe_common(self)
+    }
+}
+
 pub fn open_engine(
-    _kind: EngineKind,
-    _path: &Path,
-    _rusqlite_secure_delete: bool,
+    kind: EngineKind,
+    path: &Path,
+    rusqlite_secure_delete: bool,
 ) -> Result<Box<dyn SqlEngine>, StoreError> {
-    Err(StoreError::unimplemented(
-        "local_store::open_engine is not implemented yet",
-    ))
+    match kind {
+        EngineKind::Rsqlite => Ok(Box::new(RsqliteEngine::open(path)?)),
+        EngineKind::Rusqlite => Ok(Box::new(RusqliteEngine::open(
+            path,
+            rusqlite_secure_delete,
+        )?)),
+    }
 }
 
 /// Copies a closed database file to `copy` and runs read-only `PRAGMA integrity_check`
 /// via `rusqlite` on the copy only. Never dual-opens the live database file.
-pub fn integrity_check_copy(_src: &Path, _copy: &Path) -> Result<String, StoreError> {
-    Err(StoreError::unimplemented(
-        "local_store::integrity_check_copy is not implemented yet",
-    ))
+pub fn integrity_check_copy(src: &Path, copy: &Path) -> Result<String, StoreError> {
+    ensure_private_file(src)?;
+    let _ = fs::remove_file(copy);
+    fs::copy(src, copy)
+        .map_err(|e| StoreError::Io(format!("copy database for integrity check: {e}")))?;
+    let conn = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(map_rusqlite_err)?;
+    let result: String = conn
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(map_rusqlite_err)?;
+    drop(conn);
+    let _ = fs::remove_file(copy);
+    Ok(result)
 }
