@@ -284,6 +284,59 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+fn assert_tabs_unchanged(before: &Value, after: &Value) {
+    let before_tabs = before["tabs"].as_array().expect("before tabs array");
+    let after_tabs = after["tabs"].as_array().expect("after tabs array");
+    assert_eq!(
+        before_tabs.len(),
+        after_tabs.len(),
+        "tab count changed: before={before} after={after}"
+    );
+    let active_of = |tabs: &[Value]| -> Vec<(Option<String>, Option<u64>)> {
+        tabs.iter()
+            .filter(|t| t["active"].as_bool() == Some(true))
+            .map(|t| {
+                (
+                    t["tab_id"].as_str().map(str::to_owned),
+                    t["session_id"].as_u64(),
+                )
+            })
+            .collect()
+    };
+    let active_before = active_of(before_tabs);
+    let active_after = active_of(after_tabs);
+    assert!(
+        !active_before.is_empty(),
+        "expected an active tab in tab.list before mail op: {before}"
+    );
+    assert_eq!(
+        active_before, active_after,
+        "active tab changed during mail op: before={active_before:?} after={active_after:?}"
+    );
+}
+
+fn wait_child_pumping(
+    win: &mut ControlWindow,
+    child: std::process::Child,
+    label: &str,
+) -> std::process::Output {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Ok(res) = rx.try_recv() {
+            return res.unwrap_or_else(|e| panic!("{label} wait_with_output failed: {e}"));
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {label} while pumping UI wakes"
+        );
+        win.harness.take_wake(Duration::from_millis(10));
+    }
+}
+
 fn lookup_tab_id(win: &mut ControlWindow, session_id: u64) -> String {
     let list = win.rpc_ok("tab.list", json!({}));
     let tabs = list["tabs"].as_array().expect("tab.list tabs array");
@@ -442,13 +495,9 @@ fn tab_a_cli_send_and_tab_b_mcp_list_read_show_route_through_real_server() {
         .expect("show text");
     assert!(show_text.contains(canary), "MCP show missing letter body");
 
-    // Verify no extra tabs were created and focus did not shift.
+    // Verify no extra tabs were created and the active tab did not shift.
     let tabs_after = win.rpc_ok("tab.list", json!({}));
-    assert_eq!(
-        tabs_before["tabs"].as_array().unwrap().len(),
-        tabs_after["tabs"].as_array().unwrap().len()
-    );
-    assert_eq!(tabs_before["focused"], tabs_after["focused"]);
+    assert_tabs_unchanged(&tabs_before, &tabs_after);
 
     ch_a.stop();
     ch_b.stop();
@@ -540,11 +589,7 @@ fn tab_b_mcp_stdio_lists_seven_mail_tools_and_accepts_verified_tab_call() {
     );
 
     let tabs_after = win.rpc_ok("tab.list", json!({}));
-    assert_eq!(
-        tabs_before["tabs"].as_array().unwrap().len(),
-        tabs_after["tabs"].as_array().unwrap().len()
-    );
-    assert_eq!(tabs_before["focused"], tabs_after["focused"]);
+    assert_tabs_unchanged(&tabs_before, &tabs_after);
 
     ch_a.stop();
     ch_b.stop();
@@ -576,7 +621,7 @@ fn controller_self_claimed_caller_id_cannot_send_or_read_mail() {
         .expect("stdin")
         .write_all(b"spoofed-from-controller")
         .expect("write spoof body");
-    let out = child.wait_with_output().expect("wait spoof CLI");
+    let out = wait_child_pumping(&mut win, child, "spoofed CLI mail send");
     let cli_stdout = String::from_utf8_lossy(&out.stdout);
     let cli_stderr = String::from_utf8_lossy(&out.stderr);
     let cli_combined = format!("{cli_stdout}\n{cli_stderr}");

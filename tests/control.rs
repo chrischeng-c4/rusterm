@@ -479,7 +479,7 @@ fn mcp_serve_io_end_to_end_against_live_control_socket() {
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
     );
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 30);
+    assert_eq!(tools.len(), 37);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"rusterm_update_workspace"));
     assert!(names.contains(&"rusterm_pin_workspace"));
@@ -491,6 +491,17 @@ fn mcp_serve_io_end_to_end_against_live_control_socket() {
     assert!(names.contains(&"rusterm_sort_tabs"));
     assert!(names.contains(&"rusterm_read_screen"));
     assert!(names.contains(&"rusterm_close_tab"));
+    for mail_tool in [
+        "rusterm_mail_send",
+        "rusterm_mail_list",
+        "rusterm_mail_read",
+        "rusterm_mail_show",
+        "rusterm_mail_status",
+        "rusterm_mail_reply",
+        "rusterm_mail_withdraw",
+    ] {
+        assert!(names.contains(&mail_tool), "missing {mail_tool}");
+    }
 
     // 2. rusterm_discover_workspace returns the group + service-a repo.
     let disc_resp = mcp_call(
