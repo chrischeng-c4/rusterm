@@ -230,18 +230,120 @@ fn maintenance_post_commit_failure_does_not_report_unsent_letter_as_done() {
                 "{engine:?}: if the new letter actually committed, outcome must be Done"
             );
         } else {
-            assert_ne!(
+            assert_eq!(
                 run.outcome,
-                MailOutcome::Done,
-                "{engine:?}: new letter was never committed, so maintenance PostCommit must not report Done for send"
+                MailOutcome::NotDone,
+                "{engine:?}: new letter was never committed, so maintenance PostCommit must report NotDone for send"
             );
             let audit = run.audit.as_ref().expect("send audit");
-            assert_ne!(
+            assert_eq!(
                 audit.outcome,
-                MailOutcome::Done,
-                "{engine:?}: audit outcome must reflect that the requested send did not commit"
+                MailOutcome::NotDone,
+                "{engine:?}: audit outcome must be NotDone when the requested send did not commit"
             );
         }
+    }
+}
+
+#[test]
+fn maintenance_outcome_unknown_does_not_claim_new_send_executed() {
+    let temp = TempDir::new("mnt-outcome-unknown");
+    let canary = "SECRET_NEW_LETTER_UNK_7741";
+
+    for engine in BOTH_ENGINES {
+        let clock = Arc::new(ManualClock::new(BASE_MS));
+        let dir = temp.sub_private(engine.as_str());
+        let c1 = caller(PROFILE_A, TAB_A1);
+        let sender_auth = SyntheticAuth::active(PROFILE_A, TAB_A1, "sender");
+
+        let seed_store = init_pair(&dir, engine, clock.clone());
+        let old_msg = seed_store
+            .send(&c1, "reader", "old-expiring-unk", false, Some("old-unk-1"))
+            .expect("seed old letter");
+
+        // Advance past 14-day unread retention so the next send triggers maintenance.
+        clock.set_ms(BASE_MS + 14 * DAY_MS);
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let fired_c = fired.clone();
+        let hits_c = hits.clone();
+        let store = MailboxStore::open_existing(
+            MailboxConfig::new(dir.clone(), CHANNEL, engine),
+            clock.clone(),
+        )
+        .expect("reopen with unknown-outcome fault")
+        .with_fault_hook(Arc::new(move |pt| {
+            if pt == FaultPoint::DuringCommitUnknownOutcome && !fired_c.swap(true, Ordering::SeqCst)
+            {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                Err(MailboxError::Io {
+                    message: "simulated maintenance commit uncertainty".into(),
+                })
+            } else if pt == FaultPoint::DuringReconcileReopen {
+                Err(MailboxError::Io {
+                    message: "simulated maintenance reconcile failure".into(),
+                })
+            } else {
+                Ok(())
+            }
+        }));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut body = Cursor::new(canary);
+        let run = run_mail_cli(
+            &store,
+            &sender_auth,
+            &sargs(&["send", "reader", "--key", "new-unk-1", "--json"]),
+            &mut body,
+            false,
+            None,
+            &mut out,
+            &mut err,
+        );
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "{engine:?}: maintenance unknown-outcome fault must fire once"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out).contains(canary),
+            "{engine:?}: stdout leaked new letter body"
+        );
+        assert!(
+            !String::from_utf8_lossy(&err).contains(canary),
+            "{engine:?}: stderr leaked new letter body"
+        );
+
+        // Reopen and confirm the requested new letter was never written.
+        let reopened = MailboxStore::open_existing(
+            MailboxConfig::new(dir.clone(), CHANNEL, engine),
+            clock.clone(),
+        )
+        .expect("reopen after maintenance unknown outcome");
+        let sent_list = reopened.list(&c1, true, Some(20)).expect("list sent");
+        let new_exists = sent_list.iter().any(|l| l.message_id != old_msg.message_id);
+        assert!(
+            !new_exists,
+            "{engine:?}: new letter must not exist when maintenance failed before send"
+        );
+        assert_eq!(
+            run.outcome,
+            MailOutcome::NotDone,
+            "{engine:?}: maintenance OutcomeUnknown before send must report NotDone for send"
+        );
+        assert_eq!(
+            run.exit_code, 1,
+            "{engine:?}: maintenance OutcomeUnknown before send must exit 1"
+        );
+        let audit = run.audit.as_ref().expect("send audit");
+        assert_eq!(
+            audit.outcome,
+            MailOutcome::NotDone,
+            "{engine:?}: audit outcome must be NotDone when send did not run"
+        );
     }
 }
 

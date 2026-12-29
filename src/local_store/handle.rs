@@ -812,3 +812,237 @@ fn sleep_cancellable(
         std::thread::sleep(slice);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let base = std::env::temp_dir();
+            for _ in 0..1000 {
+                let n = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+                let dir = base.join(format!("ls-hdl-{label}-{}-{n}", std::process::id()));
+                match fs::create_dir(&dir) {
+                    Ok(()) => {
+                        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                            .expect("chmod 0700 temp dir");
+                        return Self(dir);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("atomic create_dir failed for {}: {err}", dir.display()),
+                }
+            }
+            panic!("exhausted unique temp dir attempts for {label}");
+        }
+
+        fn sub_private(&self, name: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::create_dir(&path).expect("mkdir private sub");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod 0700 sub");
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            if let Ok(meta) = fs::symlink_metadata(&self.0) {
+                if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+        }
+    }
+
+    const TEST_SCHEMA: &[&str] = &[
+        "CREATE TABLE IF NOT EXISTS maint_log (id INTEGER PRIMARY KEY AUTOINCREMENT, tag TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS op_log (id INTEGER PRIMARY KEY AUTOINCREMENT, tag TEXT NOT NULL)",
+    ];
+
+    fn test_spec(dir: PathBuf, engine: EngineKind) -> StoreSpec {
+        StoreSpec {
+            dir,
+            db_file: "store.sqlite3".into(),
+            lock_file: "store.lock".into(),
+            marker_file: "format.json".into(),
+            bell_file: "bell".into(),
+            channel: "locked-deadline-test".into(),
+            engine,
+            schema_version: 1,
+            min_writer_version: 1,
+            required_tables: vec!["maint_log".into(), "op_log".into()],
+            rusqlite_secure_delete: true,
+            busy_retry_attempts: 4,
+            lock_timeout: Duration::from_secs(5),
+        }
+    }
+
+    fn noop_verify(_engine: &mut dyn SqlEngine, _marker: &FormatMarker) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn table_count(handle: &StoreHandle, table: &str) -> i64 {
+        let rows = handle
+            .with_engine_checked(noop_verify, |engine| {
+                engine.query(&format!("SELECT COUNT(*) FROM {table}"), &[])
+            })
+            .expect("count rows");
+        rows.first()
+            .and_then(|r| r.first())
+            .and_then(SqlValue::as_i64)
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn expired_session_deadline_after_maintenance_blocks_follow_up_op_and_inspect() {
+        let temp = TempDir::new("deadline");
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(1_767_000_000_000));
+
+        for engine in [EngineKind::Rsqlite, EngineKind::Rusqlite] {
+            // 1. Expired deadline case: maintenance commits, then deadline elapses before op.
+            let dir_exp = temp.sub_private(&format!("{}-exp", engine.as_str()));
+            let handle_exp = StoreHandle::init_new(
+                test_spec(dir_exp.clone(), engine),
+                clock.clone(),
+                TEST_SCHEMA,
+                |_, _, _| Ok(()),
+                None,
+            )
+            .expect("init expired store");
+
+            let op_calls = AtomicUsize::new(0);
+            let inspect_calls = AtomicUsize::new(0);
+            let wait = LockWait::with_timeout(Duration::from_secs(5));
+
+            let (op_res, inspect_res) = handle_exp
+                .with_lock_and_deadline(&wait, |session| {
+                    // First step: maintenance commits durably.
+                    session.run_tx_reconcile(
+                        noop_verify,
+                        |engine, _| {
+                            engine.execute(
+                                "INSERT INTO maint_log (tag) VALUES ('expired-cleaned')",
+                                &[],
+                            )?;
+                            Ok(((), false))
+                        },
+                        |_| Ok(None),
+                    )?;
+
+                    // Deterministically push the session deadline into the past (no sleep).
+                    session.deadline = Instant::now() - Duration::from_secs(1);
+
+                    let op_res = session.run_tx_reconcile(
+                        noop_verify,
+                        |engine, _| {
+                            op_calls.fetch_add(1, Ordering::SeqCst);
+                            engine.execute(
+                                "INSERT INTO op_log (tag) VALUES ('should-not-run')",
+                                &[],
+                            )?;
+                            Ok(((), false))
+                        },
+                        |_| Ok(None),
+                    );
+                    let inspect_res = session.inspect(noop_verify, |_engine| {
+                        inspect_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    });
+                    Ok((op_res, inspect_res))
+                })
+                .expect("outer session");
+
+            assert!(
+                matches!(op_res, Err(StoreError::Busy(_))),
+                "{engine:?}: follow-up run_tx_reconcile past deadline must fail Busy, got {op_res:?}"
+            );
+            assert_eq!(
+                op_calls.load(Ordering::SeqCst),
+                0,
+                "{engine:?}: follow-up op closure must not run after deadline expired"
+            );
+            assert!(
+                matches!(inspect_res, Err(StoreError::Busy(_))),
+                "{engine:?}: follow-up inspect past deadline must fail Busy, got {inspect_res:?}"
+            );
+            assert_eq!(
+                inspect_calls.load(Ordering::SeqCst),
+                0,
+                "{engine:?}: follow-up inspect closure must not run after deadline expired"
+            );
+
+            // Reopen confirms maintenance survived and op never wrote.
+            let reopened =
+                StoreHandle::open_existing(test_spec(dir_exp, engine), clock.clone(), noop_verify)
+                    .expect("reopen expired store");
+            assert_eq!(
+                table_count(&reopened, "maint_log"),
+                1,
+                "{engine:?}: maintenance row must stay committed"
+            );
+            assert_eq!(
+                table_count(&reopened, "op_log"),
+                0,
+                "{engine:?}: op row must not be written after deadline expired"
+            );
+
+            // 2. Positive control: unexpired deadline executes both op and inspect cleanly.
+            let dir_ok = temp.sub_private(&format!("{}-ok", engine.as_str()));
+            let handle_ok = StoreHandle::init_new(
+                test_spec(dir_ok.clone(), engine),
+                clock.clone(),
+                TEST_SCHEMA,
+                |_, _, _| Ok(()),
+                None,
+            )
+            .expect("init control store");
+
+            let ok_op_calls = AtomicUsize::new(0);
+            let ok_inspect_calls = AtomicUsize::new(0);
+            handle_ok
+                .with_lock_and_deadline(&wait, |session| {
+                    session.run_tx_reconcile(
+                        noop_verify,
+                        |engine, _| {
+                            engine.execute(
+                                "INSERT INTO maint_log (tag) VALUES ('expired-cleaned')",
+                                &[],
+                            )?;
+                            Ok(((), false))
+                        },
+                        |_| Ok(None),
+                    )?;
+                    session.deadline = Instant::now() + Duration::from_secs(5);
+                    session.run_tx_reconcile(
+                        noop_verify,
+                        |engine, _| {
+                            ok_op_calls.fetch_add(1, Ordering::SeqCst);
+                            engine.execute("INSERT INTO op_log (tag) VALUES ('committed')", &[])?;
+                            Ok(((), false))
+                        },
+                        |_| Ok(None),
+                    )?;
+                    session.inspect(noop_verify, |_engine| {
+                        ok_inspect_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    })?;
+                    Ok(())
+                })
+                .expect("control session succeeds");
+
+            assert_eq!(ok_op_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(ok_inspect_calls.load(Ordering::SeqCst), 1);
+            let reopened_ok =
+                StoreHandle::open_existing(test_spec(dir_ok, engine), clock.clone(), noop_verify)
+                    .expect("reopen control store");
+            assert_eq!(table_count(&reopened_ok, "maint_log"), 1);
+            assert_eq!(table_count(&reopened_ok, "op_log"), 1);
+        }
+    }
+}
