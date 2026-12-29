@@ -1,6 +1,6 @@
 # 任務交件證據與可關閉工作分頁清單（#503）
 
-> **狀態**：業主已核准互動稿 `28c3130e`（2026-12-29）；目前進行第一批獨立模組 TDD（不改動主入口與真實分頁）。  
+> **狀態**：業主已核准 Folio 互動原型 `rt-proto-503-html` v1（參考修訂 `28c3130e`，2026-12-29）；目前進行第一批獨立模組修補與回歸 TDD（不改動主入口與真實分頁）。
 > **所屬工單**：#503（Part of #241）。相關工單：#499（工作區主控台）、#501（Tab Inspector）、#502（信箱與共用底層儲存）、#217（未啟動／延後恢復分頁）。
 
 ---
@@ -23,51 +23,54 @@
 ## 2. 儲存方向（與 `#502` 共用底層，分開資料表與生命週期）
 
 - 業主決定與 `#502` 信箱**共用 RSQLite 底層儲存**，由 `#502` 負責底層儲存評估與實作細節；本文件不預先寫死未實測的日誌模式、PRAGMA 或鎖定參數。
-- **第一批邊界**：`src/task_receipts/store.rs` 先定義儲存抽象介面 `ReceiptStore` 與隔離測試用 `MemoryStore`（支援重試去重、快照重啟復原、不可用與損壞模擬）；待 `#502` 定案後再實作 RSQLite adapter。
+- **第一批邊界**：`src/task_receipts/store.rs` 定義儲存抽象介面 `ReceiptStore` 與隔離測試用 `MemoryStore`；待 `#502` 定案後再實作 RSQLite adapter。
+- **分區、交易與一致性**：
+  - 任務、交件、決定皆按 `profile_id` 分區儲存，**拒絕重複 ID 覆蓋**（`DuplicateId`）。
+  - **先認呼叫者身分再查重**；去重鍵按 `(profile_id, workspace_key, caller_tab_id, op_kind, idempotency_key)` 分區。
+  - **版本檢查、去重與寫入在同一原子交易內完成**，任一步失敗即完整回滾。
+  - 每次評估先驗證快照一致性（例如 `Accepted` 狀態必對應實際 `Accept` 決定、主控與版本一致、無懸空參照）；資料不可用、損壞或不一致時**整批保留（0 筆可關閉）**。
 - `#503` 與 `#502` **嚴格分開資料表與生命週期**：信箱送達／已讀／清除均不影響任務交件與驗收。
-- 儲存不可用或損壞時，一律保留現狀（fail-closed）並回報 **0 筆可關閉**，絕不重建空資料覆蓋。
 
 ---
 
 ## 3. 多 Agent 共用模型與防偽造／防過時規則
 
 - **支援種類**：`Claude`、`Codex`、`Agy` 共用完全相同的資料結構與狀態機。
-- **伺服器推導身分**：`profile_id`、`workspace_key`、`tab_id`、`reviewer_tab_id`、即時分頁實例與 `input_seq` 一律由控制層與終端擁有端推導，**不信任客戶端自填 ID**（若帶偽造 `claimed_caller_tab_id` 直接拒絕）。
+- **伺服器推導身分**：`profile_id`、`workspace_key`、`tab_id`、`reviewer_tab_id`、工作根目錄 `work_root`、即時分頁實例與 `input_seq` 一律由控制層與終端擁有端推導，**不信任客戶端自填 ID 或目錄**（偽造 `claimed_caller_tab_id` 或越界工作目錄直接拒絕）。
 - **未知 ID 絕不相等**：`strict_ids_equal(None, None)` 與空字串一律回傳 `false`，保守保留。
 - **明確存活實例與續接界線**：
-  - 綁定欄位：`(tab_id, tab_reopen_epoch, task_generation, shell_pid, shell_started_us, agent_pid, agent_started_us, agent_kind, conversation_id, input_seq)`。
+  - 綁定欄位：`(profile_id, workspace_key, tab_id, console_tab_id, server_work_root, tab_reopen_epoch, task_generation, shell_pid, shell_started_us, agent_pid, agent_started_us, agent_kind, conversation_id, input_seq)`。
   - **存活實例 ≠ 可續接**：明確標示各 agent 續接證據等級（`Claude` 附清理期限提醒、`Agy` 本機追蹤、`Codex` 目前不支援自動續接）。
-- **狀態機**：
-  - `Assigned` → `Submitted`（交件）或 `Blocked`（阻塞，與交件區隔、不可核准）。
-  - `Submitted` → `Accepted`（指定主控核准精確版本）或 `Returned`（退回，舊 `delivery_id` 永久作廢不得重用）。
-  - `Returned` / `Blocked` → 僅能以**新的 `delivery_id`** 重新交件並重新驗收。
-  - `Accepted` → 若有新指派、主控更換、新 commit、新輸入、重開、換對話或出現新工作即失效（`Invalidated`）。
-- **每次審查與可關閉判定必核對**：
-  1. 仍為該分頁**最新指派**（`assignment_id` 與 `task_generation`）。
-  2. 仍為該任務**最新交件**且非已退回／已阻塞紀錄。
-  3. 決定者為該任務**指定主控**且與目前工作區主控一致。
-  4. 核准版本精確等於交件版本。
-- **重試去重**：以 `(profile_id, op_kind, idempotency_key)` 搭配 payload SHA-256 指紋；同鍵同內容回傳原結果不重複建列，同鍵異內容回報 `IdempotencyConflict`。
+- **完整勾選憑證（`CloseEligibilityToken`）**：
+  - 清單勾選、評估判定與最後終端檢查共同綁定同一組：工作區、Profile、分頁實例、主控、伺服器工作根目錄、任務世代、最新實際交件與 `Accept` 決定（及版本雜湊）與 `input_seq`。
+  - 中途出現新指派、或切換到另一個已核准任務，**即使完全沒有新鍵入也須立即取消舊勾選**。
+- **多任務獨立交件與嚴格狀態機**：
+  - 同一分頁可有多筆獨立任務，**各自可交件、阻塞與經主控審核**。
+  - 嚴格允許轉換：`Assigned -> Submitted | Blocked`、`Blocked -> Submitted | Blocked`、`Submitted -> Accepted | Returned`、`Returned -> Submitted`；`Accepted` 與 `Invalidated` 為終態，禁止重新交件或重複審查；退回的舊 `delivery_id` 永久作廢不得重用。
+  - **關閉條件**：同一分頁上的**每一項任務**都必須通過 `Accepted` 與完整證據驗證；任何一項仍未驗收即阻擋關閉。
 
 ---
 
 ## 4. 驗證與保留原因規則（未知一律保留）
 
 ### 4.1 程式碼變更（`CodeChange`）
+- 必須從伺服器已知的可信 `work_root` 進行驗證；不符或越界一律保留（`UntrustedWorkRoot`）。
 - 須非預設分支（`main`、`master` 或 `origin/HEAD` 目標）且非 detached `HEAD`。
-- Git worktree 須乾淨（無已追蹤變更、無未追蹤檔案；查詢失敗或逾時視為未知保留）。
+- Git 狀態檢查使用 `--untracked-files=all -z`（涵蓋未追蹤資料夾內深層檔案）；**任何查詢錯誤或逾時皆視為未知保留（`WorktreeCheckFailed`），絕不視為乾淨**。
 - 本地 `HEAD` 須精確等於提交的 commit SHA。
-- 須經外部 PR/MR 驗證（`gh` / `glab` 或測試替身）：
-  - 不得有進行中／草稿／待審 PR；查詢失敗、離線、未登入或工具缺失皆保留。
+- 須經外部 PR/MR 驗證（`gh` / `glab` 或測試替身），且**具備實際子程序逾時中止**：
+  - 核對精確遠端 repo（GitHub `owner/repo`、GitLab project path/id）、精確來源分支、並排除 fork 來源（`head.repo.full_name != owner/repo` 或 `source_project_id != target_project_id`）。
+  - 必須**完整分頁查詢**（遇分頁上限截斷即 fail-closed 保留），任一頁有進行中／草稿／待審 PR 即阻擋。
   - 已合併 PR 須包含提交的 commit（`head_oid` 在本地物件庫時以 `git merge-base --is-ancestor <submitted_sha> <head_oid>` 驗證，涵蓋 squash / merge / rebase；不在本地時僅接受精確相等）。
 
 ### 4.2 非程式碼交件（`NonCode`）
-- 必須指向**已保存於磁碟、位於工作根目錄內（防 symlink 逃逸）、可獨立重算並核對 SHA-256 的成品檔案**。
-- 缺檔、不可讀、雜湊不符或工作區（若為 git repo）不乾淨一律保留。
+- 必須指向伺服器可信 `work_root` 內已保存於磁碟的成品檔案（防路徑穿越與 symlink 逃逸），可獨立重算並核對 SHA-256。
+- 若位於 Git worktree 內，同樣以 `--untracked-files=all` 驗證工作區乾淨；**Git 檢查出錯絕不視為乾淨**。
+- 缺檔、不可讀、雜湊不符或工作區不乾淨一律保留。
 
 ### 4.3 硬性與即時保留條件
 - 主控分頁、已釘選分頁、一般終端、暫時 `tty` 分頁、`#217` 未啟動／啟動中／恢復中分頁。
-- 缺少交件、非最新指派、待審、已退件、阻塞回報、同分頁另有未核准任務、對話已更換、分頁已重開、未知 ID／狀態、`daemon` 失聯。
+- 缺少交件、非最新指派、待審、已退件、阻塞回報、同分頁另有未核准任務、對話已更換、分頁已重開、主控變更、工作根目錄不符、未知 ID／狀態、`daemon` 失聯。
 - 即時狀態非 `Idle`/`Done`（`Working`/`Blocked`/`Error`/`Unknown`）、尚有子任務或暫停工作、有待回答問題、有排程／Loop、有背景或脫離程序、有待送出文字。
 - 輸入框有任何未送出草稿、暫存草稿、shell mode、開啟選單或無法讀取（**絕不顯示輸入或題目內容**）。
 
@@ -75,10 +78,10 @@
 
 ## 5. 兩階段邊界與 20 筆可復原上限保護
 
-- **階段 A（非原子外部預檢）**：檢查儲存紀錄、本地 Git / 成品 SHA-256、PR/MR 合併狀態；外部工具與網路非原子，不作過度保證。
-- **階段 B（終端擁有端單一序列化關卡）**：在同一操作內重新核對存活實例、`tab_reopen_epoch`、`input_seq`（檢查期間有新輸入即拒絕）、即時狀態、待答／Loop／背景／草稿，以及 **20 筆可復原上限**。
+- **階段 A（非原子外部預檢）**：檢查儲存快照一致性、任務與決定紀錄、本地 Git / 成品 SHA-256、PR/MR 合併狀態；外部工具與網路非原子，不作過度保證。
+- **階段 B（終端擁有端單一序列化關卡）**：在同一操作內重新核對完整 `CloseEligibilityToken`（Profile、工作區、主控、`work_root`、存活實例、`tab_reopen_epoch`、`task_generation`、`input_seq`）、即時狀態、待答／Loop／背景／草稿，以及 **20 筆可復原上限**。
 - **20 筆上限硬保護**：只計算目前佔用且**仍持有存活終端**的項目；若本次軟關閉會擠掉尚存活的可復原終端，立即拒絕並跳過（`UndoPoolLiveFull`），絕不硬關或擠出活終端。
-- **誤觸與換頁防呆**：預設零勾選；取消或零勾選不做任何關閉；切到分頁查看後返回會保留仍合格的勾選，並立即重算資格（失效者自動取消並移入保留區）。
+- **誤觸與換頁防呆**：預設零勾選；取消或零勾選不做任何關閉；切到分頁查看後返回會保留完整憑證仍相符的勾選，並立即重算資格（失效或被新任務取代者自動取消並移入保留區）。
 
 ---
 
@@ -97,10 +100,10 @@
 ## 7. 第一批獨立模組與驗證範圍
 
 - `src/task_receipts/mod.rs`：模組匯出。
-- `src/task_receipts/model.rs`：多 agent 共用資料型別、嚴格身分比對、欄位驗證與白話保留原因。
-- `src/task_receipts/store.rs`：`ReceiptStore` 抽象介面與 `MemoryStore`（含去重、快照重啟復原、不可用／損壞模擬）。
-- `src/task_receipts/git_verify.rs`：隔離 Git 驗證、非程式碼成品 SHA-256 驗證與 `PrVerifier`／`CliPrVerifier`（`gh`/`glab` 替身）。
-- `src/task_receipts/service.rs`：`TaskReceiptService`（指派、交件／阻塞、退回／核准、主控與身分強制檢查、重試去重）。
-- `src/task_receipts/evaluator.rs`：可關閉資格評估、選擇狀態與兩階段關閉關卡（`TerminalOwnerGate`／`FakeTerminalOwner`）。
+- `src/task_receipts/model.rs`：多 agent 共用資料型別、`CloseEligibilityToken`、嚴格身分比對、欄位驗證與白話保留原因。
+- `src/task_receipts/store.rs`：`ReceiptStore` 抽象介面與 `MemoryStore`（profile 分區、重複 ID 拒絕、交易式回滾、一致快照驗證、不可用／損壞模擬）。
+- `src/task_receipts/git_verify.rs`：可信目錄隔離 Git 驗證（含 `--untracked-files=all` 與錯誤不視為乾淨）、非程式碼成品 SHA-256 驗證、`PrVerifier`／`CliPrVerifier`（精確 repo/branch/非 fork、完整分頁、實際逾時）。
+- `src/task_receipts/service.rs`：`TaskReceiptService`（先認呼叫者再查重、伺服器 `work_root` 檢查、同分頁多任務各自交件、嚴格狀態機、原子交易）。
+- `src/task_receipts/evaluator.rs`：整批一致性檢查、全任務核對、`SelectionState`（完整憑證綁定＋預設零勾選＋換頁重算）、`TerminalOwnerGate`／`FakeTerminalOwner`（階段 B 完整核對與 20 筆活終端上限硬保護）。
 - `tests/task_receipts.rs`：隔離測試套件（含 `tests/support/home.rs`，隔離 Git 與假 `gh`/`glab`，絕不關閉真實分頁）。
 - 本批**不**改動 `Cargo.toml`、`Cargo.lock`、`src/lib.rs`、CLI/MCP 或 Inspector。
