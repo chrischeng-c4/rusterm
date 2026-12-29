@@ -2090,4 +2090,338 @@ mod tests {
             orphans(&notice_only)
         );
     }
+
+    fn make_waiting_rx(
+        token: &str,
+        origin: SessionId,
+        answering: SessionId,
+    ) -> (Waiting, std::sync::mpsc::Receiver<ControlResponse>) {
+        let (reply, rx) = std::sync::mpsc::sync_channel(2);
+        let w = Waiting {
+            token: token.to_owned(),
+            generation: 1,
+            fresh: None,
+            origin,
+            answering,
+            questions: vec![Question {
+                name: "Q".to_owned(),
+                text: "Pick?".to_owned(),
+                multiple: false,
+                options: vec![
+                    super::super::Choice {
+                        label: "A".to_owned(),
+                        description: None,
+                        recommended: false,
+                    },
+                    super::super::Choice {
+                        label: "B".to_owned(),
+                        description: None,
+                        recommended: false,
+                    },
+                ],
+            }]
+            .into(),
+            draft: Draft {
+                at: 0,
+                picks: vec![BTreeSet::from([0])],
+                own: vec!["draft-note".to_owned()],
+                focus: vec![0],
+                ..Draft::default()
+            },
+            since: Instant::now(),
+            program: Program::Agy,
+            pending_pointer: RefCell::new(None),
+            presses: RefCell::new(StepPresses::default()),
+            reply,
+            request: Value::Null,
+        };
+        (w, rx)
+    }
+
+    fn open_ask_harness(
+        rusterm: Rusterm,
+    ) -> (weave_desktop::testing::Harness, Shared, Rc<Sessions>) {
+        use std::sync::Arc;
+        use surface_platform::Clipboard;
+        use weave_desktop::WeaveApp;
+        use weave_reactive::signal;
+        let kept: Rc<RefCell<Option<(Shared, Rc<Sessions>)>>> = Rc::default();
+        let out = Rc::clone(&kept);
+        let mut harness = weave_desktop::testing::Harness::open(1200., 800., move |wake| {
+            WeaveApp::new(
+                move || wake.wake(),
+                move |cx| {
+                    let (woken, _) = cx.channel();
+                    let (answered, _) = cx.channel();
+                    let (telemetry_tx, _) = cx.channel();
+                    let (sys_tx, _) = cx.channel();
+                    let sessions = Rc::new(Sessions::new(
+                        || Err("no shell".to_owned()),
+                        Clipboard::memory(),
+                        woken,
+                        answered,
+                        telemetry_tx,
+                        sys_tx,
+                        Arc::new(|_, _| {}),
+                    ));
+                    let state = signal(rusterm);
+                    *out.borrow_mut() = Some((state, Rc::clone(&sessions)));
+                    crate::view_of(cx, state, Some(sessions), None)
+                },
+            )
+        });
+        harness.draw();
+        let (state, sessions) = kept.borrow_mut().take().expect("harness state");
+        (harness, state, sessions)
+    }
+
+    #[test]
+    fn stale_confirm_and_submit_fail_when_origin_or_answering_is_invalid_before_orphan_cleanup() {
+        // Case 1: Group close before orphan cleanup blocks stale submit.
+        {
+            let mut ws0 = crate::Workspace::new(
+                "proj",
+                vec![
+                    live_tab("/tmp/c", Some("console"), 1),
+                    live_tab("/tmp/w", Some("worker"), 2),
+                ],
+            );
+            ws0.console_tab_id = Some(ws0.sessions[0].tab_id.clone());
+            let ws1 = crate::Workspace::new("other", vec![live_tab("/tmp/o", Some("other"), 3)]);
+            let mut app = Rusterm::new(vec![ws0, ws1]);
+            let (w, rx) = make_waiting_rx("q-group-submit", 2, 1);
+            app.asks.waiting.push(w);
+            let (_harness, state, sessions) = open_ask_harness(app);
+
+            state.1.update(|h| {
+                h.close_workspace(0);
+            });
+            assert!(
+                !act(
+                    state,
+                    &sessions,
+                    ActTarget {
+                        id: 1,
+                        token: "q-group-submit",
+                        generation: Some(1),
+                    },
+                    None,
+                    None,
+                    Act::Go {
+                        from_key: false,
+                        submit_key: None,
+                    },
+                ),
+                "stale Go after group close must fail"
+            );
+            assert!(
+                !act(
+                    state,
+                    &sessions,
+                    ActTarget {
+                        id: 1,
+                        token: "q-group-submit",
+                        generation: Some(1),
+                    },
+                    None,
+                    None,
+                    Act::SubmitOwn,
+                ),
+                "stale SubmitOwn after group close must fail"
+            );
+            assert!(rx.try_recv().is_err(), "no answer may be sent");
+            state.0.with(|h| {
+                assert!(h.asks.answered.is_empty());
+                assert_eq!(h.asks.waiting.len(), 1);
+            });
+        }
+
+        // Case 2: Group close before orphan cleanup blocks stale forward confirm.
+        {
+            let mut ws0 = crate::Workspace::new(
+                "proj",
+                vec![
+                    live_tab("/tmp/c", Some("console"), 1),
+                    live_tab("/tmp/w", Some("worker"), 2),
+                ],
+            );
+            ws0.console_tab_id = Some(ws0.sessions[0].tab_id.clone());
+            let ws1 = crate::Workspace::new("other", vec![live_tab("/tmp/o", Some("other"), 3)]);
+            let mut app = Rusterm::new(vec![ws0, ws1]);
+            let (mut w, _rx) = make_waiting_rx("q-group-fwd", 2, 2);
+            w.draft.confirming_forward = true;
+            w.draft.confirm_forward_seq = 1;
+            app.asks.waiting.push(w);
+            let (_harness, state, sessions) = open_ask_harness(app);
+
+            state.1.update(|h| {
+                h.close_workspace(0);
+            });
+            assert!(
+                !act(
+                    state,
+                    &sessions,
+                    ActTarget {
+                        id: 2,
+                        token: "q-group-fwd",
+                        generation: Some(1),
+                    },
+                    None,
+                    None,
+                    Act::ForwardToConsole { seq: 1, key: None },
+                ),
+                "stale ForwardToConsole after group close must fail"
+            );
+            state.0.with(|h| {
+                let q = h.asks.of(2).expect("still waiting before cleanup");
+                assert_eq!(q.answering, 2);
+                assert!(q.draft.confirming_forward);
+                assert!(q.draft.notice.is_none());
+            });
+        }
+
+        // Case 3: Origin process exit before orphan cleanup blocks stale submit
+        // on live console and stale forward confirm on exited worker.
+        {
+            let mut ws0 = crate::Workspace::new(
+                "proj",
+                vec![
+                    live_tab("/tmp/c", Some("console"), 1),
+                    live_tab("/tmp/w", Some("worker"), 2),
+                ],
+            );
+            ws0.console_tab_id = Some(ws0.sessions[0].tab_id.clone());
+            ws0.sessions[1].exit = Some(crate::terminal::ExitStatus::Code(0));
+            let mut app = Rusterm::new(vec![ws0]);
+            let (w, rx) = make_waiting_rx("q-origin-exit", 2, 1);
+            app.asks.waiting.push(w);
+            let (_harness, state, sessions) = open_ask_harness(app);
+
+            assert!(!act(
+                state,
+                &sessions,
+                ActTarget {
+                    id: 1,
+                    token: "q-origin-exit",
+                    generation: Some(1),
+                },
+                None,
+                None,
+                Act::Go {
+                    from_key: false,
+                    submit_key: None,
+                },
+            ));
+            assert!(!act(
+                state,
+                &sessions,
+                ActTarget {
+                    id: 1,
+                    token: "q-origin-exit",
+                    generation: Some(1),
+                },
+                None,
+                None,
+                Act::SubmitOwn,
+            ));
+            assert!(rx.try_recv().is_err());
+            state.1.update(|h| {
+                let _ = handle_dead_session(h, 2, "closed");
+            });
+            let resp = rx.try_recv().expect("tab_closed after cleanup");
+            assert_eq!(
+                resp.result.as_ref().expect("ok"),
+                &super::super::not_answered("tab_closed")
+            );
+        }
+        {
+            let mut ws0 = crate::Workspace::new(
+                "proj",
+                vec![
+                    live_tab("/tmp/c", Some("console"), 1),
+                    live_tab("/tmp/w", Some("worker"), 2),
+                ],
+            );
+            ws0.console_tab_id = Some(ws0.sessions[0].tab_id.clone());
+            ws0.sessions[1].exit = Some(crate::terminal::ExitStatus::Code(0));
+            let mut app = Rusterm::new(vec![ws0]);
+            let (mut w, _rx) = make_waiting_rx("q-origin-exit-fwd", 2, 2);
+            w.draft.confirming_forward = true;
+            w.draft.confirm_forward_seq = 1;
+            app.asks.waiting.push(w);
+            let (_harness, state, sessions) = open_ask_harness(app);
+
+            assert!(!act(
+                state,
+                &sessions,
+                ActTarget {
+                    id: 2,
+                    token: "q-origin-exit-fwd",
+                    generation: Some(1),
+                },
+                None,
+                None,
+                Act::ForwardToConsole { seq: 1, key: None },
+            ));
+            state.0.with(|h| {
+                assert!(h.asks.of(1).is_none(), "must not forward exited origin");
+                assert_eq!(h.asks.of(2).expect("still on origin").answering, 2);
+            });
+        }
+
+        // Case 4: Answering console process exit before orphan cleanup blocks stale submit.
+        {
+            let mut ws0 = crate::Workspace::new(
+                "proj",
+                vec![
+                    live_tab("/tmp/c", Some("console"), 1),
+                    live_tab("/tmp/w", Some("worker"), 2),
+                ],
+            );
+            ws0.console_tab_id = Some(ws0.sessions[0].tab_id.clone());
+            ws0.sessions[0].exit = Some(crate::terminal::ExitStatus::Code(0));
+            let mut app = Rusterm::new(vec![ws0]);
+            let (w, rx) = make_waiting_rx("q-console-exit", 2, 1);
+            app.asks.waiting.push(w);
+            let (_harness, state, sessions) = open_ask_harness(app);
+
+            assert!(!act(
+                state,
+                &sessions,
+                ActTarget {
+                    id: 1,
+                    token: "q-console-exit",
+                    generation: Some(1),
+                },
+                None,
+                None,
+                Act::Go {
+                    from_key: false,
+                    submit_key: None,
+                },
+            ));
+            assert!(!act(
+                state,
+                &sessions,
+                ActTarget {
+                    id: 1,
+                    token: "q-console-exit",
+                    generation: Some(1),
+                },
+                None,
+                None,
+                Act::SubmitOwn,
+            ));
+            assert!(rx.try_recv().is_err());
+            state.1.update(|h| {
+                let _ = handle_dead_session(h, 1, "returned");
+            });
+            assert!(rx.try_recv().is_err(), "question must return, not close");
+            state.0.with(|h| {
+                let returned = h.asks.of(2).expect("returned to live worker");
+                assert_eq!(returned.answering, 2);
+                assert_eq!(returned.draft.own[0], "draft-note");
+            });
+        }
+    }
 }

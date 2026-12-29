@@ -2938,3 +2938,72 @@ fn console_close_without_force_and_reopen_reusing_session_id_clears_cancel_lock_
 
     drop(daemon);
 }
+
+#[test]
+fn workspace_close_and_process_exit_end_questions_without_stale_answer_or_daemon_leak() {
+    let (daemon, daemon_socket, asking) = daemon_that_hears("ws-close-exit");
+    let mut window = Window::on(daemon_socket);
+    let console = window.first_caller();
+    let worker = window.open_tab(Some("worker-exit"), false);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+    let _other_ws = window.open_workspace("other");
+    hears(&mut window, &asking, &[]);
+
+    // Part A: Origin process exits while question is shown with option picked on console.
+    let q1 = worker.ask(
+        &[],
+        &call(&[question("ExitQ", "Origin exits?", &["Yes", "No"])]),
+    );
+    window.focus_tab(&console);
+    window.shows("ask-panel");
+    window.press("ask-option-0");
+    window.rpc(
+        "tab.send",
+        json!({ "session_id": worker.session, "text": "exit\n" }),
+    );
+    assert_eq!(
+        window.answer_of(q1),
+        json!({ "result": "not_answered", "reason": "tab_closed" })
+    );
+
+    // Part B: Close Workspace 0 while console has both a cancel notice and a queued worker question.
+    let worker2 = window.open_tab(Some("worker-ws-close"), false);
+    let q2 = worker2.ask(
+        &[],
+        &call(&[question("CloseQ", "Workspace closes?", &["Yes", "No"])]),
+    );
+    window.focus_tab(&console);
+    window.shows("ask-panel");
+    hears(&mut window, &asking, &[console.session, worker2.session]);
+
+    window.harness.draw();
+    let node = window
+        .harness
+        .runtime()
+        .dom()
+        .by_id("workspace-0")
+        .expect("workspace-0");
+    let bounds = window.harness.runtime().computed().expect("layout").nodes[node.index()].bounds;
+    window
+        .harness
+        .runtime_mut()
+        .dispatch(Event::SecondaryDown {
+            x: bounds.x + bounds.width * 0.5,
+            y: bounds.y + bounds.height * 0.5,
+        })
+        .expect("right click workspace-0");
+    window.harness.draw();
+    window.harness.draw();
+    window.press("workspace-menu-close");
+    if window.has("close-workspace-dialog") {
+        window.press("close-workspace-dialog-confirm");
+    }
+    assert_eq!(
+        window.answer_of(q2),
+        json!({ "result": "not_answered", "reason": "tab_closed" })
+    );
+    hears(&mut window, &asking, &[]);
+
+    drop(daemon);
+}
