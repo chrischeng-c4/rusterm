@@ -43,6 +43,9 @@ pub(crate) struct Asks {
     pub notices: HashMap<SessionId, Vec<String>>,
     /// The tabs whose notice is of a question that went back to the agent.
     pub went_back: HashSet<SessionId>,
+    /// Tracks whether the active cancellation notice on a tab refers to a local
+    /// question or a forwarded question from another source tab (#499).
+    pub notice_origin: HashMap<SessionId, NoticeOrigin>,
     /// Answering tabs where a caller cancelled while another question waits
     /// behind it. Keyboard stays locked on the notice until `⌘J`, `Esc`, or
     /// dismissing the notice.
@@ -55,6 +58,13 @@ pub(crate) struct Asks {
     count: u64,
     /// The tabs whose question came or went since the window last looked.
     pub news: Vec<SessionId>,
+}
+
+/// Source metadata for the cancellation notice shown on a tab (#499).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeOrigin {
+    Local,
+    Forwarded(Option<SessionId>),
 }
 
 /// The question step and edit state that a panel control was drawn for.
@@ -262,6 +272,26 @@ impl Asks {
         } else if !back {
             self.went_back.remove(&target);
         }
+        let incoming = if target == one.origin {
+            NoticeOrigin::Local
+        } else {
+            NoticeOrigin::Forwarded(Some(one.origin))
+        };
+        self.notice_origin
+            .entry(target)
+            .and_modify(|existing| {
+                if *existing != incoming {
+                    *existing = if matches!(
+                        (*existing, incoming),
+                        (NoticeOrigin::Forwarded(_), _) | (_, NoticeOrigin::Forwarded(_))
+                    ) {
+                        NoticeOrigin::Forwarded(None)
+                    } else {
+                        NoticeOrigin::Local
+                    };
+                }
+            })
+            .or_insert(incoming);
         let texts = self.notices.entry(target).or_default();
         texts.push(one.copy());
         let over = texts.len().saturating_sub(OF_A_TAB);
@@ -880,8 +910,9 @@ fn resolve_ask_target(
         ));
     }
 
-    // 3. Name matching checks ambiguity across ALL live tabs in this workspace
-    // BEFORE accepting the designated console.
+    // 3. Name matching checks ambiguity across ALL non-exited tabs in this
+    // workspace (including `not_started` tabs) BEFORE accepting the designated
+    // console. Exact numeric ID and UUID remain usable.
     let matches_name = |t: &Session| {
         let trimmed_name = t
             .session_name
@@ -894,18 +925,17 @@ fn resolve_ask_target(
             trimmed_name.is_some_and(|n| n == target || format!("{}:{n}", ws.name) == target);
         matches_explicit || display == target || full_display == target
     };
-    let matched: Vec<SessionId> = ws
+    let matched: Vec<&Session> = ws
         .sessions
         .iter()
-        .filter(|t| t.exit.is_none())
-        .filter_map(|t| t.live.filter(|_| matches_name(t)))
+        .filter(|t| t.exit.is_none() && matches_name(t))
         .collect();
     if matched.len() > 1 {
         return Err(format!(
             "ambiguous_target: '{target}' matched multiple tabs"
         ));
     }
-    if matched.as_slice() == [console_id] {
+    if matched.len() == 1 && matched[0].live == Some(console_id) {
         return Ok(console_id);
     }
     Err(format!(

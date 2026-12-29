@@ -12,7 +12,7 @@ use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action};
 
 use super::once::{once, whole};
-use super::window::{act, Act, ActTarget, StepContext, Waiting};
+use super::window::{act, Act, ActTarget, NoticeOrigin, StepContext, Waiting};
 use crate::live::{RepeatKey, SessionId};
 use crate::look::{
     focusable, DIALOG, DONE, ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE,
@@ -316,7 +316,24 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
     if let Some(copy) = app.asks.notices.get(&id) {
         let back = app.asks.went_back.contains(&id);
         let locked = app.asks.notice_locked.contains(&id);
-        shown.push(left(copy.join("\n\n"), back, locked, &of));
+        let origin = app
+            .asks
+            .notice_origin
+            .get(&id)
+            .copied()
+            .unwrap_or(NoticeOrigin::Local);
+        let origin_name = match origin {
+            NoticeOrigin::Forwarded(Some(oid)) => app.session_display_name(oid),
+            _ => None,
+        };
+        shown.push(left(
+            copy.join("\n\n"),
+            back,
+            locked,
+            origin,
+            origin_name.as_deref(),
+            &of,
+        ));
     }
     if let Some(returned_msg) = app.asks.returned.get(&id) {
         shown.push(returned_banner(returned_msg, &of));
@@ -685,6 +702,11 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
         let cancel_act = of.act_and_focus(Act::CancelForwardConfirm, FocusAfter::FirstNode, None);
         let confirm_btn =
             word("ask-forward-confirm", "Forward", confirm_act).on_key(move |press| {
+                if matches!(press.key, Key::Enter | Key::Space)
+                    && (press.repeat || !unmodified(press))
+                {
+                    return Some(confirm_keys.does(Act::Noop));
+                }
                 match press.key {
                     Key::Escape if unmodified(press) => Some(confirm_keys.act_and_focus(
                         Act::CancelForwardConfirm,
@@ -692,37 +714,34 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
                         None,
                     )),
                     Key::Enter if unmodified(press) => {
-                        if press.repeat {
-                            Some(confirm_keys.does(Act::Noop))
-                        } else {
-                            Some(confirm_keys.does(Act::ForwardToConsole {
-                                seq,
-                                key: Some(RepeatKey::Enter),
-                            }))
-                        }
+                        Some(confirm_keys.does(Act::ForwardToConsole {
+                            seq,
+                            key: Some(RepeatKey::Enter),
+                        }))
                     }
                     Key::Space if unmodified(press) => {
-                        if press.repeat {
-                            Some(confirm_keys.does(Act::Noop))
-                        } else {
-                            Some(confirm_keys.does(Act::ForwardToConsole {
-                                seq,
-                                key: Some(RepeatKey::Space),
-                            }))
-                        }
+                        Some(confirm_keys.does(Act::ForwardToConsole {
+                            seq,
+                            key: Some(RepeatKey::Space),
+                        }))
                     }
                     _ => None,
                 }
             });
-        let cancel_btn =
-            word("ask-forward-cancel", "Cancel", cancel_act).on_key(move |press| match press.key {
+        let cancel_btn = word("ask-forward-cancel", "Cancel", cancel_act).on_key(move |press| {
+            if matches!(press.key, Key::Enter | Key::Space) && (press.repeat || !unmodified(press))
+            {
+                return Some(cancel_keys.does(Act::Noop));
+            }
+            match press.key {
                 Key::Escape if unmodified(press) => Some(cancel_keys.act_and_focus(
                     Act::CancelForwardConfirm,
                     FocusAfter::FirstNode,
                     None,
                 )),
                 _ => None,
-            });
+            }
+        });
         let bar = row(
             10.,
             [
@@ -1769,22 +1788,38 @@ fn notice_escape(of: &Of) -> impl Fn(&KeyPress) -> Option<Action> + 'static {
 }
 
 /// The caller left before the answer.
-fn left(copy: String, back: bool, locked: bool, of: &Of) -> V {
-    let (title, about) = match back {
-        true => (
-            "The question went back to the agent",
-            "Nothing was sent. Answer it in the terminal.",
-        ),
-        false => (
+fn left(
+    copy: String,
+    back: bool,
+    locked: bool,
+    origin: NoticeOrigin,
+    origin_name: Option<&str>,
+    of: &Of,
+) -> V {
+    let (title, about) = match (origin, back) {
+        (NoticeOrigin::Forwarded(_), _) => (
             "The agent no longer waits for an answer",
-            "Nothing was sent. You can write to it in the terminal.",
+            match origin_name {
+                Some(name) => {
+                    format!("Nothing was sent. Return to {name} if it still needs a reply.")
+                }
+                None => "Nothing was sent. Reply in the source tab if needed.".to_owned(),
+            },
+        ),
+        (NoticeOrigin::Local, true) => (
+            "The question went back to the agent",
+            "Nothing was sent. Answer it in the terminal.".to_owned(),
+        ),
+        (NoticeOrigin::Local, false) => (
+            "The agent no longer waits for an answer",
+            "Nothing was sent. You can write to it in the terminal.".to_owned(),
         ),
     };
     let lines = column(
         0.,
         [
             medium(title, 14., ON_SURFACE),
-            plain(about, 13., ON_SURFACE_VARIANT),
+            plain(&about, 13., ON_SURFACE_VARIANT),
         ],
     );
     let sessions = Rc::clone(&of.sessions);
@@ -1795,6 +1830,7 @@ fn left(copy: String, back: bool, locked: bool, of: &Of) -> V {
         of_now.shared.1.update(|app| {
             app.asks.notices.remove(&id);
             app.asks.went_back.remove(&id);
+            app.asks.notice_origin.remove(&id);
             app.asks.notice_locked.remove(&id);
         });
         of_now.sessions.focus(Some(id));
