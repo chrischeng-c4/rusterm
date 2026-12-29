@@ -384,7 +384,12 @@ fn confirmed_enter_final_save_failure_holds_on_restart_and_mark_sent_blocks_old_
     port.set_buffered_keys(b"final-fail-keys");
     let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
 
-    let store_hook = Arc::clone(&store);
+    let store_for_confirm = Arc::clone(&store);
+    port.set_on_confirm_entry(move || {
+        // Arm failure AFTER pre-Enter intent save succeeded, so it hits the final Delivered save.
+        store_for_confirm.fail_next_save();
+    });
+
     let port_hook = port.clone();
     let res = driver
         .deliver_due_once_with_hook(
@@ -393,13 +398,17 @@ fn confirmed_enter_final_save_failure_holds_on_restart_and_mark_sent_blocks_old_
             60_000,
             &port,
             move |_, _| {
-                // Report sequence advances to 15 and the post-Enter save fails.
+                // Report sequence advances to 15 before pre-Enter intent save.
                 port_hook.set_enter_report_seq(15);
-                store_hook.fail_next_save();
             },
         )
         .expect("final save failure returns hold outcome");
 
+    assert_eq!(
+        port.enter_count(),
+        1,
+        "must have submitted Enter exactly once before hitting final save failure"
+    );
     assert_eq!(
         res.outcome.attempt.outcome,
         AttemptOutcome::UnknownAfterCrash
@@ -419,8 +428,16 @@ fn confirmed_enter_final_save_failure_holds_on_restart_and_mark_sent_blocks_old_
         })
     );
 
-    // Reload strictly from the last durable snapshot on disk (pre-Enter InFlight).
+    // Reload strictly from the last durable snapshot on disk (pre-Enter InFlight seq=15).
     let loaded = store.load().expect("reload last durable snapshot");
+    assert_eq!(
+        loaded.snapshot.records[0]
+            .attempts
+            .last()
+            .expect("persisted in-flight")
+            .report_seq,
+        Some(15)
+    );
     let mut restarted = LoopEngine::new();
     restarted
         .recover_after_restart(loaded.snapshot)
