@@ -161,6 +161,11 @@ pub(crate) fn state_of(
             let (icon, color) = status_look(session.shown_status());
             let label = match (session.asking, session.forwarded_waiting) {
                 (true, _) => "Waiting for your answer",
+                (false, true) if session.has_independent_wait() => match session.block_kind {
+                    Some(crate::terminal::BlockKind::Permission) => "Waiting for permission",
+                    Some(crate::terminal::BlockKind::Auth) => "Waiting for sign-in",
+                    _ => session.shown_status().label(),
+                },
                 (false, true) => "Waiting in console",
                 (false, false) => session.shown_status().label(),
             };

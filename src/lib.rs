@@ -1030,10 +1030,26 @@ pub struct Session {
 impl Session {
     /// The state that the window shows. A question that waits here comes before
     /// what the program reports, and `status` keeps that report.
+    /// Whether the program itself reports a permission or sign-in block that
+    /// remains actionable even while a regular question is forwarded elsewhere.
+    pub(crate) fn has_independent_wait(&self) -> bool {
+        self.status == Status::Waiting
+            && matches!(
+                self.block_kind,
+                Some(BlockKind::Permission | BlockKind::Auth)
+            )
+    }
+
     pub(crate) fn shown_status(&self) -> Status {
         match self.asking {
             true => Status::Waiting,
-            false if self.forwarded_waiting && self.status == Status::Waiting => Status::Running,
+            false
+                if self.forwarded_waiting
+                    && self.status == Status::Waiting
+                    && !self.has_independent_wait() =>
+            {
+                Status::Running
+            }
             false => self.status,
         }
     }
@@ -7281,6 +7297,7 @@ fn tab_info_json(
         branch,
         program,
         status,
+        block_kind,
         task_summary,
         exit,
         claude_session_id,
@@ -7308,6 +7325,7 @@ fn tab_info_json(
             live_branch,
             next.program,
             next.status,
+            next.block_kind,
             next.task_summary,
             next.exit,
             next.claude_session_id,
@@ -7320,6 +7338,7 @@ fn tab_info_json(
             session.branch.clone(),
             session.program,
             session.status,
+            session.block_kind,
             session.task_summary.clone(),
             session.exit,
             session.claude_session_id.clone(),
@@ -7336,9 +7355,13 @@ fn tab_info_json(
     };
 
     // A question that waits comes before what the program reports.
+    let independent_wait = status == Status::Waiting
+        && matches!(block_kind, Some(BlockKind::Permission | BlockKind::Auth));
     let status = match session.asking {
         true => Status::Waiting,
-        false if session.forwarded_waiting && status == Status::Waiting => Status::Running,
+        false if session.forwarded_waiting && status == Status::Waiting && !independent_wait => {
+            Status::Running
+        }
         false => status,
     };
     let (auto_nudge_effective, auto_nudge_source) = rusterm.resolve_auto_nudge(ws_idx, tab_idx);
