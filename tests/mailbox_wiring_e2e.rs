@@ -183,6 +183,10 @@ impl SocketDir {
     fn socket_path(&self) -> PathBuf {
         self.0.join("c.sock")
     }
+
+    fn daemon_socket_path(&self) -> PathBuf {
+        self.0.join("d.sock")
+    }
 }
 
 impl Drop for SocketDir {
@@ -654,4 +658,268 @@ fn controller_self_claimed_caller_id_cannot_send_or_read_mail() {
 
     ch_a.stop();
     ch_b.stop();
+}
+
+struct DaemonGuard {
+    socket: PathBuf,
+    server: Option<rusterm::daemon::DaemonServer>,
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = rusterm::daemon_client::DaemonClient::connect(&self.socket).map(|c| c.shutdown());
+        if let Some(server) = self.server.take() {
+            server.join();
+        }
+        let _ = fs::remove_file(&self.socket);
+    }
+}
+
+impl ControlWindow {
+    fn open_with_daemon(daemon_sock: PathBuf, store_file: Option<PathBuf>) -> Self {
+        let socket_dir = SocketDir::new();
+        let socket = socket_dir.socket_path();
+        let sock_for_app = socket.clone();
+        let mut harness = Harness::open(1000., 600., move |wake| {
+            rusterm::live_app_with_daemon_and_control(
+                move || wake.wake(),
+                || {
+                    let mut opts = SpawnOptions::new("/bin/sh", "/tmp")
+                        .env("PATH", "/usr/bin:/bin")
+                        .env("PS1", "$ ");
+                    opts.alone();
+                    Ok(Launch {
+                        options: opts,
+                        fallback: false,
+                    })
+                },
+                Clipboard::memory(),
+                store_file,
+                std::sync::Arc::new(rusterm::notify::NoopNotifier),
+                daemon_sock,
+                Some(sock_for_app),
+            )
+        });
+        harness.draw();
+        let deadline = Instant::now() + PATIENCE;
+        while !socket.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for daemon control socket {}",
+                socket.display()
+            );
+            harness.take_wake(Duration::from_millis(10));
+        }
+        Self {
+            harness,
+            socket,
+            _socket_dir: socket_dir,
+        }
+    }
+}
+
+#[test]
+fn daemon_backed_tabs_roundtrip_cli_mcp_and_reattach_preserves_leader_identity() {
+    let temp = TempDir::new("daemon-e2e");
+    let daemon_dir = SocketDir::new();
+    let daemon_sock = daemon_dir.daemon_socket_path();
+    let server = rusterm::daemon::DaemonServer::start(&daemon_sock).expect("start DaemonServer");
+    let _daemon_guard = DaemonGuard {
+        socket: daemon_sock.clone(),
+        server: Some(server),
+    };
+    let store_file = temp.0.join("workspaces.json");
+
+    let mut win1 = ControlWindow::open_with_daemon(daemon_sock.clone(), Some(store_file.clone()));
+    let ((_sid_a, _id_a, mut ch_a), (_sid_b, id_b, mut ch_b)) =
+        open_two_synthetic_tabs(&mut win1, &temp);
+
+    let canary = "DAEMON_WIRE_CANARY_8821";
+    let send_cmd = format!(
+        "RUSTERM_SOCKET={} {} mail send {} --key daemon-send-1 --json",
+        sh_quote(&win1.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+        sh_quote(&id_b),
+    );
+    let send_res = ch_a.run_in_tab(&mut win1, &send_cmd, canary.as_bytes());
+    assert_eq!(
+        send_res.exit_code, 0,
+        "daemon-backed Tab A CLI mail send must succeed; stdout='{}' stderr='{}'",
+        send_res.stdout, send_res.stderr
+    );
+    assert!(!send_res.stdout.contains(canary), "send stdout leaked body");
+    assert!(!send_res.stderr.contains(canary), "send stderr leaked body");
+    let send_json: Value = serde_json::from_str(send_res.stdout.trim()).expect("send JSON");
+    let message_id = send_json["message_id"]
+        .as_str()
+        .expect("send returned message_id")
+        .to_owned();
+
+    // Tab B reads via real MCP stdio inside its daemon-owned PTY.
+    let mcp_cmd = format!(
+        "RUSTERM_SOCKET={} {} mcp",
+        sh_quote(&win1.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+    );
+    let mcp_input = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "rusterm_mail_read", "arguments": { "limit": 10, "key": "daemon-read-1" } }
+        }),
+    );
+    let mcp_res = ch_b.run_in_tab(&mut win1, &mcp_cmd, mcp_input.as_bytes());
+    assert_eq!(mcp_res.exit_code, 0, "stderr='{}'", mcp_res.stderr);
+    let line: Value = serde_json::from_str(mcp_res.stdout.trim()).expect("MCP JSON line");
+    assert_ne!(line["result"]["isError"], true, "read failed: {line}");
+    let read_text = line["result"]["content"][0]["text"]
+        .as_str()
+        .expect("read text");
+    assert!(read_text.contains(canary), "daemon MCP read missing body");
+
+    // Reattach a second GUI window to the SAME running DaemonServer and store_file.
+    drop(win1);
+    let mut win2 = ControlWindow::open_with_daemon(daemon_sock, Some(store_file));
+    let show_cmd = format!(
+        "RUSTERM_SOCKET={} {} mail show {} --json",
+        sh_quote(&win2.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+        sh_quote(&message_id),
+    );
+    let show_res = ch_b.run_in_tab(&mut win2, &show_cmd, b"");
+    assert_eq!(
+        show_res.exit_code, 0,
+        "reattached daemon-backed Tab B mail show must still verify leader identity; stdout='{}' stderr='{}'",
+        show_res.stdout, show_res.stderr
+    );
+    assert!(
+        show_res.stdout.contains(canary),
+        "reattached show missing letter body"
+    );
+
+    ch_a.stop();
+    ch_b.stop();
+}
+
+#[test]
+fn two_windows_with_distinct_store_files_isolate_their_mailbox_stores() {
+    let temp1 = TempDir::new("store-iso-1");
+    let temp2 = TempDir::new("store-iso-2");
+    let store1 = temp1.0.join("workspaces.json");
+    let store2 = temp2.0.join("workspaces.json");
+
+    let mut win1 = ControlWindow::open(&temp1, Some(store1.clone()));
+    let mut win2 = ControlWindow::open(&temp2, Some(store2));
+
+    let ((_sid_a1, _id_a1, mut ch_a1), (_sid_b1, id_b1, ch_b1)) =
+        open_two_synthetic_tabs(&mut win1, &temp1);
+    let ((_sid_a2, _id_a2, mut ch_a2), (_sid_b2, _id_b2, ch_b2)) =
+        open_two_synthetic_tabs(&mut win2, &temp2);
+
+    let canary = "WIN1_ONLY_CANARY_5501";
+    let send_cmd = format!(
+        "RUSTERM_SOCKET={} {} mail send {} --key iso-send-1 --json",
+        sh_quote(&win1.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+        sh_quote(&id_b1),
+    );
+    let send_res = ch_a1.run_in_tab(&mut win1, &send_cmd, canary.as_bytes());
+    assert_eq!(
+        send_res.exit_code, 0,
+        "win1 send must succeed; stdout='{}' stderr='{}'",
+        send_res.stdout, send_res.stderr
+    );
+    let send_json: Value = serde_json::from_str(send_res.stdout.trim()).expect("send JSON");
+    let msg_id = send_json["message_id"]
+        .as_str()
+        .expect("message_id")
+        .to_owned();
+
+    // Window 1's mailbox directory must live under temp1 (the server's store_file parent),
+    // not shared globally under $HOME.
+    assert!(
+        temp1.0.join("mailbox").is_dir(),
+        "expected window 1 mailbox store under {}, not shared globally",
+        temp1.0.display()
+    );
+    assert!(
+        !temp2.0.join("mailbox").exists()
+            || fs::read_dir(temp2.0.join("mailbox")).is_ok_and(|mut it| it.next().is_some()),
+        "temp2 must not share window 1's mailbox directory"
+    );
+
+    // Window 2 must NOT see Window 1's message.
+    let status2_cmd = format!(
+        "RUSTERM_SOCKET={} {} mail status {} --json",
+        sh_quote(&win2.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+        sh_quote(&msg_id),
+    );
+    let status2_res = ch_a2.run_in_tab(&mut win2, &status2_cmd, b"");
+    assert_ne!(
+        status2_res.exit_code, 0,
+        "win2 must not see win1's message; stdout='{}' stderr='{}'",
+        status2_res.stdout, status2_res.stderr
+    );
+    assert!(
+        !status2_res.stdout.contains(canary) && !status2_res.stderr.contains(canary),
+        "win2 status leaked win1 body"
+    );
+
+    // Wait for Window 1 to persist `id_b1` into its own `workspaces.json` before reopening.
+    let deadline = Instant::now() + PATIENCE;
+    while !fs::read_to_string(&store1).is_ok_and(|text| text.contains(&id_b1)) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for win1 to persist tab_id {id_b1} in {}",
+            store1.display()
+        );
+        win1.harness.take_wake(Duration::from_millis(20));
+    }
+    ch_a1.stop();
+    ch_b1.stop();
+    drop(win1);
+
+    // Reopen Window 1 with its original `store1` and attach a fresh side-channel loop
+    // inside the restored tab matching original stable `id_b1`.
+    let mut win1_reopen = ControlWindow::open(&temp1, Some(store1));
+    let list_reopen = win1_reopen.rpc_ok("tab.list", json!({}));
+    let sid_b1_reopen = list_reopen["tabs"]
+        .as_array()
+        .expect("reopened tabs")
+        .iter()
+        .find(|t| t["tab_id"].as_str() == Some(id_b1.as_str()))
+        .and_then(|t| t["session_id"].as_u64())
+        .unwrap_or_else(|| {
+            panic!("restored tab_id {id_b1} not live after reopen: {list_reopen}")
+        });
+    let mut ch_b1_reopen = TabSideChannel::new(&temp1, "tab-b-reopen");
+    win1_reopen.rpc_ok(
+        "tab.send",
+        json!({ "session_id": sid_b1_reopen, "text": format!("{}\n", ch_b1_reopen.script()) }),
+    );
+    win1_reopen.wait_file(&ch_b1_reopen.dir.join("ready"));
+
+    let show1_cmd = format!(
+        "RUSTERM_SOCKET={} {} mail show {} --json",
+        sh_quote(&win1_reopen.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+        sh_quote(&msg_id),
+    );
+    let show1_res = ch_b1_reopen.run_in_tab(&mut win1_reopen, &show1_cmd, b"");
+    assert_eq!(
+        show1_res.exit_code, 0,
+        "reopened win1 must still access its persisted mailbox; stdout='{}' stderr='{}'",
+        show1_res.stdout, show1_res.stderr
+    );
+    assert!(
+        show1_res.stdout.contains(canary),
+        "reopened win1 show missing body"
+    );
+
+    ch_b1_reopen.stop();
+    ch_a2.stop();
+    ch_b2.stop();
 }
