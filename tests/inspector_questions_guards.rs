@@ -766,24 +766,263 @@ fn shortcut_hint_fits_without_truncation_in_short_narrow_overlay() {
     assert_shortcut_hint_untruncated((900., 600.));
 }
 
+/// Dedicated real-font headless host for the ultra-narrow overlay tests.
+/// Uses `rusterm::live_app_with_daemon_and_control` (`weave_desktop::WeaveApp`)
+/// — never spawning a daemon — and `surface_wgpu::TextSystem` with
+/// `rusterm::fonts()` from frame 0 so Surface's layout cache and focus reveal
+/// never see Weave's fixed 8×16 stub measurer.
+struct RealFontWindow {
+    size: (f32, f32),
+    fonts: surface_wgpu::TextSystem,
+    runtime: surface_app::Runtime<weave_desktop::WeaveApp>,
+    wakes: mpsc::Receiver<()>,
+    socket: PathBuf,
+}
+
+impl RealFontWindow {
+    fn open(size: (f32, f32)) -> Self {
+        let daemon = socket_path("no-daemon");
+        let socket = socket_path("window");
+        let for_app = socket.clone();
+        let clipboard = Clipboard::memory();
+        let notifier: Arc<dyn rusterm::notify::Notifier> = Arc::new(NoopNotifier);
+        let (wake, wakes) = mpsc::channel();
+        let mut fonts = surface_wgpu::TextSystem::default();
+        for font in rusterm::fonts() {
+            fonts.add_font(font);
+        }
+        let app = rusterm::live_app_with_daemon_and_control(
+            move || {
+                let _ = wake.send(());
+            },
+            || {
+                let mut options = SpawnOptions::new("/bin/sh", "/tmp")
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("PS1", "$ ");
+                options.alone();
+                Ok(Launch {
+                    options,
+                    fallback: false,
+                })
+            },
+            clipboard,
+            None,
+            notifier,
+            daemon,
+            Some(for_app),
+        );
+        let mut runtime =
+            surface_app::Runtime::<weave_desktop::WeaveApp>::new(app).expect("first view");
+        runtime.set_viewport(size.0, size.1).expect("viewport");
+        let mut window = Self {
+            size,
+            fonts,
+            runtime,
+            wakes,
+            socket,
+        };
+        window.draw();
+        // Wait for the private control socket to bind while serving wakes (bounded by LIMIT).
+        let deadline = Instant::now() + LIMIT;
+        while !window.socket.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "{size:?}: control socket did not appear"
+            );
+            window.serve(Duration::from_millis(10));
+        }
+        window
+    }
+
+    fn draw(&mut self) {
+        let mut left = 8;
+        loop {
+            self.runtime
+                .render_extended(self.size.0, self.size.1, &mut self.fonts)
+                .expect("frame");
+            left -= 1;
+            if left == 0 || !self.runtime.needs_frame() {
+                break;
+            }
+        }
+    }
+
+    fn serve(&mut self, limit: Duration) -> bool {
+        if self.wakes.recv_timeout(limit).is_err() {
+            return false;
+        }
+        while self.wakes.try_recv().is_ok() {}
+        self.runtime.wake().expect("wake");
+        self.draw();
+        true
+    }
+
+    fn serve_for(&mut self, span: Duration) {
+        let end = Instant::now() + span;
+        while Instant::now() < end {
+            self.serve(Duration::from_millis(10));
+        }
+    }
+
+    fn rpc(&mut self, method: &str, params: Value) -> Value {
+        let socket = self.socket.clone();
+        let name = method.to_owned();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || tx.send(send_request(&socket, &name, params)));
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            if let Ok(result) = rx.try_recv() {
+                return result.unwrap_or_else(|why| panic!("{method}: {why}"));
+            }
+            assert!(Instant::now() < deadline, "no answer to {method}");
+            self.serve(Duration::from_millis(10));
+        }
+    }
+
+    fn first_caller(&mut self) -> Caller {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let tabs = self.rpc("tab.list", json!({}));
+            let tab = &tabs["tabs"][0];
+            if let (Some(session), Some(profile)) =
+                (tab["session_id"].as_u64(), tab["profile_id"].as_str())
+            {
+                return Caller {
+                    socket: self.socket.clone(),
+                    session,
+                    profile: profile.to_owned(),
+                };
+            }
+            assert!(Instant::now() < deadline, "first shell did not start");
+            self.serve(Duration::from_millis(20));
+        }
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.runtime.dom().by_id(id).is_some()
+    }
+
+    fn until(&mut self, what: &str, mut done: impl FnMut(&Self) -> bool) {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            self.draw();
+            if done(self) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}");
+            self.serve(Duration::from_millis(10));
+        }
+    }
+
+    fn shows(&mut self, id: &str) {
+        self.until(id, |w| w.has(id));
+    }
+
+    fn gone(&mut self, id: &str) {
+        self.until(&format!("{id} gone"), |w| !w.has(id));
+    }
+
+    fn press(&mut self, id: &str) {
+        self.shows(id);
+        let deadline = Instant::now() + LIMIT;
+        while let Err(why) = self.runtime.activate(id) {
+            assert!(Instant::now() < deadline, "{id}: {why:?}");
+            self.serve(Duration::from_millis(20));
+            self.draw();
+        }
+        self.draw();
+    }
+
+    fn key(&mut self, key: Key, modifiers: Modifiers) {
+        let press = KeyPress::new(key, modifiers);
+        if modifiers.meta {
+            assert!(self.runtime.shortcut(&press).expect("shortcut"));
+        } else {
+            self.runtime.key(&press).expect("key");
+        }
+        self.draw();
+    }
+
+    fn focused(&self) -> Option<String> {
+        self.runtime.focused().map(str::to_owned)
+    }
+
+    fn term_size(&mut self) -> (u32, u32) {
+        let deadline = Instant::now() + LIMIT;
+        let mut prev: Option<(u32, u32)> = None;
+        loop {
+            self.draw();
+            let mut found = None;
+            let dom = self.runtime.dom();
+            if let Some(bar) = dom.by_id("status-bar") {
+                let mut stack = vec![bar];
+                while let Some(cur) = stack.pop() {
+                    let d = dom.get(cur).expect("status-bar descendant");
+                    for text in [d.text_value().unwrap_or_default(), d.name()] {
+                        if let Some((c, r)) = text.trim().split_once(" × ") {
+                            if let (Ok(cols), Ok(rows)) =
+                                (c.trim().parse::<u32>(), r.trim().parse::<u32>())
+                            {
+                                found = Some((cols, rows));
+                                break;
+                            }
+                        }
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                    stack.extend(dom.children(cur));
+                }
+            }
+            if let Some(sz) = found {
+                if prev == Some(sz) {
+                    return sz;
+                }
+                prev = Some(sz);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{:?}: no stable terminal size readout",
+                self.size
+            );
+            self.serve(Duration::from_millis(10));
+        }
+    }
+
+    fn answer_of(&mut self, mut child: Child) -> Value {
+        let deadline = Instant::now() + LIMIT;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("child") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "command did not finish");
+            self.serve(Duration::from_millis(10));
+            self.draw();
+        };
+        let mut out = String::new();
+        let mut err = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
+        assert_eq!(status.code().unwrap_or(-1), 0, "{err}");
+        serde_json::from_str(&out).unwrap_or_else(|why| panic!("{why}: {out}"))
+    }
+}
+
 fn assert_ultra_narrow_overlay_reachable(size: (f32, f32)) {
-    let mut window = Window::open(size);
+    let mut window = RealFontWindow::open(size);
     let caller = window.first_caller();
     let term_id = format!("terminal-input-{}", caller.session);
-
-    // Measure rendered PTY size before opening overlay (from status bar `{cols} × {rows}`).
-    window.harness.draw();
-    let pty_size = |w: &Window| -> String {
-        let raw = w.node_text("status-bar");
-        let tokens: Vec<&str> = raw.split_whitespace().collect();
-        tokens
-            .windows(3)
-            .rev()
-            .find(|win| win[1] == "×")
-            .map(|win| format!("{} {} {}", win[0], win[1], win[2]))
-            .unwrap_or_else(|| panic!("{size:?}: no cols × rows in status-bar: {raw:?}"))
-    };
-    let size_before = pty_size(&window);
+    let size_before = window.term_size();
 
     let asked = caller.ask(&question(
         "NarrowCheck",
@@ -796,28 +1035,65 @@ fn assert_ultra_narrow_overlay_reachable(size: (f32, f32)) {
     window.shows("inspector-pane");
     window.shows("ask-panel");
 
-    let mut fonts = surface_wgpu::TextSystem::default();
-    for font in rusterm::fonts() {
-        fonts.add_font(font);
-    }
+    let mut scroll_before_focus: Option<String> = None;
 
-    let check_layout = |window: &mut Window, fonts: &mut surface_wgpu::TextSystem, check_send_hit: bool| {
-        let runtime = window.harness.runtime_mut();
-        runtime.set_viewport(size.0, size.1).expect("viewport");
-        for _ in 0..4 {
-            runtime
-                .render_extended(size.0, size.1, fonts)
-                .expect("frame");
-        }
+    let mut check_layout = |window: &mut RealFontWindow,
+                            focused_opt: Option<&str>,
+                            check_send_hit: bool| {
+        window.draw();
 
-        let dom = runtime.dom();
-        let layout = runtime.computed().expect("layout");
+        let dom = window.runtime.dom();
+        let layout = window.runtime.computed().expect("layout");
         let pane_node = dom.by_id("inspector-pane").expect("inspector-pane");
         let panel_node = dom.by_id("ask-panel").expect("ask-panel");
         let pane_bounds = layout.nodes[pane_node.index()].bounds;
         let panel_bounds = layout.nodes[panel_node.index()].bounds;
         let main_bounds = dom.by_id("main").map(|n| layout.nodes[n.index()].bounds);
         let sidebar_bounds = dom.by_id("sidebar").map(|n| layout.nodes[n.index()].bounds);
+
+        let describe_scroll = |scroll_id: surface::NodeId| {
+            let sd = dom.get(scroll_id).expect("scroll node");
+            let style = sd.style();
+            let b = layout.nodes[scroll_id.index()].bounds;
+            let extent = surface::scroll_extent(dom, layout, scroll_id);
+            let scroll_y = style.scroll_y;
+            let padding = style.effective_padding();
+            let border = style.border_edges;
+            let child_bounds: Vec<_> = dom
+                .children(scroll_id)
+                .map(|c| {
+                    let cd = dom.get(c).expect("scroll child");
+                    format!(
+                        "{}({:?})={:?}",
+                        cd.stable_id().unwrap_or("-"),
+                        cd.name(),
+                        layout.nodes[c.index()].bounds
+                    )
+                })
+                .collect();
+            format!(
+                "scroll={} bounds={b:?} clip={} scroll_y={scroll_y:?} extent={extent:?} padding={padding:?} border={border:?} children={child_bounds:?}",
+                sd.stable_id().unwrap_or("-"),
+                style.clip
+            )
+        };
+
+        if focused_opt.is_none() {
+            let mut found_scroll = None;
+            let mut stack = vec![panel_node];
+            while let Some(cur) = stack.pop() {
+                let d = dom.get(cur).expect("panel descendant");
+                if d.stable_id()
+                    .is_some_and(|id| id.starts_with("ask-scroll-"))
+                    || d.name() == "The question and its answers"
+                {
+                    found_scroll = Some(cur);
+                    break;
+                }
+                stack.extend(dom.children(cur));
+            }
+            scroll_before_focus = found_scroll.map(describe_scroll);
+        }
 
         // Intersect the viewport with every actual ancestor of `node` whose style sets `clip`.
         // Does not assume `#main` is an ancestor, so a root/window-level overlay fix passes.
@@ -857,32 +1133,65 @@ fn assert_ultra_narrow_overlay_reachable(size: (f32, f32)) {
         let check_inside = |label: &str, node: surface::NodeId| {
             let at = layout.nodes[node.index()].bounds;
             let (clip_left, clip_top, clip_right, clip_bottom) = effective_clip_for(node);
-            assert!(
-                at.width > 0.
-                    && at.height > 0.
-                    && at.x >= clip_left - 0.5
-                    && at.x + at.width <= clip_right + 0.5
-                    && at.y >= clip_top - 0.5
-                    && at.y + at.height <= clip_bottom + 0.5,
-                "{size:?}: {label} clipped outside ancestor clip/viewport: bounds={at:?}, clip=({clip_left:.1},{clip_top:.1})..({clip_right:.1},{clip_bottom:.1}), main={main_bounds:?}, sidebar={sidebar_bounds:?}, pane={pane_bounds:?}, panel={panel_bounds:?}"
-            );
+            if !(at.width > 0.
+                && at.height > 0.
+                && at.x >= clip_left - 0.5
+                && at.x + at.width <= clip_right + 0.5
+                && at.y >= clip_top - 0.5
+                && at.y + at.height <= clip_bottom + 0.5)
+            {
+                let focused = window.runtime.focused().map(str::to_owned);
+                let mut ancestors = Vec::new();
+                let mut scroll_info = String::new();
+                let mut cur = dom.get(node).expect("node").parent();
+                while let Some(anc) = cur {
+                    let data = dom.get(anc).expect("ancestor");
+                    let b = layout.nodes[anc.index()].bounds;
+                    let id = data.stable_id().unwrap_or("-");
+                    let clip = data.style().clip;
+                    ancestors.push(format!("{id}({:?}) clip={clip} bounds={b:?}", data.name()));
+                    if id.starts_with("ask-scroll-")
+                        || data.name() == "The question and its answers"
+                    {
+                        scroll_info = describe_scroll(anc);
+                    }
+                    cur = data.parent();
+                }
+                let cx = at.x + at.width * 0.5;
+                let cy = at.y + at.height * 0.5;
+                let hit = layout.hit_test(dom, cx, cy).map(|h| {
+                    let hd = dom.get(h).expect("hit node");
+                    format!(
+                        "{h:?} id={} name={:?} bounds={:?}",
+                        hd.stable_id().unwrap_or("-"),
+                        hd.name(),
+                        layout.nodes[h.index()].bounds
+                    )
+                });
+                panic!(
+                    "{size:?}: {label} clipped outside ancestor clip/viewport: bounds={at:?}, bottom={:.3}, clip=({clip_left:.3},{clip_top:.3})..({clip_right:.3},{clip_bottom:.3}), focused={focused:?}, hit_center=({cx:.3},{cy:.3})->{hit:?}, before_focus={scroll_before_focus:?}, after_focus={scroll_info}, ancestors={ancestors:?}, main={main_bounds:?}, sidebar={sidebar_bounds:?}, pane={pane_bounds:?}, panel={panel_bounds:?}",
+                    at.y + at.height
+                );
+            }
             at
         };
 
+        let check_hit = |label: &str, node: surface::NodeId, at: surface::Rect| {
+            let cx = at.x + at.width * 0.5;
+            let cy = at.y + at.height * 0.5;
+            let hit = layout.hit_test(dom, cx, cy);
+            assert!(
+                hit.is_some_and(|h| is_same_or_descendant(h, node)),
+                "{size:?}: {label} center ({cx:.1},{cy:.1}) hit {hit:?} instead of self/descendant (bounds={at:?})"
+            );
+        };
+
+        // Pinned pane, panel, and footer/header controls must always stay fully unclipped.
         check_inside("inspector-pane", pane_node);
         check_inside("ask-panel", panel_node);
 
-        let question_node = dom
-            .by_id("ask-question")
-            .unwrap_or_else(|| panic!("{size:?}: no ask-question"));
-        check_inside("ask-question", question_node);
-
-        // Bounds check for every control (including ask-send while disabled),
-        // and hit_test only for enabled interactive controls.
         for id in [
             "inspector-close-btn",
-            "ask-option-0",
-            "ask-option-1",
             "ask-fold",
             "ask-close",
             "ask-own",
@@ -890,31 +1199,51 @@ fn assert_ultra_narrow_overlay_reachable(size: (f32, f32)) {
         ] {
             let node = dom.by_id(id).unwrap_or_else(|| panic!("{size:?}: no {id}"));
             let at = check_inside(id, node);
-            let is_enabled = id != "ask-send" || check_send_hit;
-            if is_enabled {
-                let cx = at.x + at.width * 0.5;
-                let cy = at.y + at.height * 0.5;
-                let hit = layout.hit_test(dom, cx, cy);
-                assert!(
-                    hit.is_some_and(|h| is_same_or_descendant(h, node)),
-                    "{size:?}: {id} center ({cx:.1},{cy:.1}) hit {hit:?} instead of self/descendant (bounds={at:?})"
-                );
+            if id != "ask-send" || check_send_hit {
+                check_hit(id, node, at);
             }
+        }
+
+        // Scrollable prompt is checked on initial open (before scrolling down to lower options).
+        if focused_opt.is_none() {
+            let question_node = dom
+                .by_id("ask-question")
+                .unwrap_or_else(|| panic!("{size:?}: no ask-question"));
+            check_inside("ask-question", question_node);
+        }
+
+        // Each scrollable option is verified fully inside its true ancestor clip
+        // and hittable when focused into view (docs/inspector-questions.md:35).
+        if let Some(opt_id) = focused_opt {
+            let node = dom
+                .by_id(opt_id)
+                .unwrap_or_else(|| panic!("{size:?}: no {opt_id}"));
+            let at = check_inside(opt_id, node);
+            check_hit(opt_id, node, at);
         }
     };
 
-    // Before selecting an option: verify all visible bounds and hit_test enabled controls.
-    check_layout(&mut window, &mut fonts, false);
+    // Initial open: verify pinned pane/panel/footer/header, prompt, and hit_test enabled chrome.
+    check_layout(&mut window, None, false);
     assert_eq!(
-        pty_size(&window),
+        window.term_size(),
         size_before,
         "{size:?}: opening narrow overlay must not resize PTY"
     );
 
-    // Select an option so `ask-send` becomes enabled, then verify `ask-send` hit_test too.
-    let_pass(&mut window, Duration::from_millis(260));
+    // Focus each scrollable option one by one with the same real TextSystem used since frame 0.
+    window.serve_for(Duration::from_millis(260));
+    check_layout(&mut window, None, false);
+    for (digit, opt_id) in [("1", "ask-option-0"), ("2", "ask-option-1")] {
+        window.key(Key::Character(digit.into()), Modifiers::default());
+        assert_eq!(window.focused().as_deref(), Some(opt_id));
+        check_layout(&mut window, Some(opt_id), false);
+    }
+
+    // Select `ask-option-0` so `ask-send` becomes enabled, then verify `ask-send` hit_test too.
+    window.key(Key::Character("1".into()), Modifiers::default());
     window.press("ask-option-0");
-    check_layout(&mut window, &mut fonts, true);
+    check_layout(&mut window, Some("ask-option-0"), true);
 
     window.press("ask-send");
     assert_eq!(
@@ -924,7 +1253,7 @@ fn assert_ultra_narrow_overlay_reachable(size: (f32, f32)) {
     window.press("inspector-close-btn");
     window.gone("inspector-pane");
     assert_eq!(
-        pty_size(&window),
+        window.term_size(),
         size_before,
         "{size:?}: closing narrow overlay must not resize PTY"
     );
