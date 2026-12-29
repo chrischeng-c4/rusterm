@@ -463,13 +463,27 @@ fn output_failure_after_committed_send_or_read_preserves_non_zero_no_retry_and_n
                 )
             };
 
-            assert_ne!(s_run.exit_code, 0, "{engine:?}/{label}: must exit non-zero");
-            assert_ne!(
+            assert_eq!(s_run.exit_code, 1, "{engine:?}/{label}: must exit 1");
+            assert_eq!(
                 s_run.outcome,
-                MailOutcome::NotDone,
-                "{engine:?}/{label}: committed send stdout failure must not report NotDone"
+                MailOutcome::Done,
+                "{engine:?}/{label}: committed send stdout failure must preserve Done, not NotDone/Unknown"
             );
-            assert!(!String::from_utf8_lossy(&err_buf).contains(canary));
+            let s_audit = s_run.audit.as_ref().expect("send audit");
+            assert!(
+                !s_audit.ok,
+                "{engine:?}/{label}: send audit.ok must be false"
+            );
+            assert!(
+                s_audit.error_code.is_some(),
+                "{engine:?}/{label}: send audit.error_code must be set"
+            );
+            let s_stderr = String::from_utf8_lossy(&err_buf);
+            assert!(
+                s_stderr.to_ascii_lowercase().contains("committed") || s_stderr.contains("已提交"),
+                "{engine:?}/{label}: send stderr must explicitly indicate committed state, got: {s_stderr}"
+            );
+            assert!(!s_stderr.contains(canary));
 
             // Reopen confirms 1 committed row; same-key retry deduplicates.
             let reopened = MailboxStore::open_existing(
@@ -522,9 +536,53 @@ fn output_failure_after_committed_send_or_read_preserves_non_zero_no_retry_and_n
                     &mut r_err,
                 )
             };
-            assert_ne!(r_run.exit_code, 0);
-            assert_ne!(r_run.outcome, MailOutcome::NotDone);
-            assert!(!String::from_utf8_lossy(&r_err).contains(canary));
+            assert_eq!(
+                r_run.exit_code, 1,
+                "{engine:?}/{label}: read stdout fail must exit 1"
+            );
+            assert_eq!(
+                r_run.outcome,
+                MailOutcome::Done,
+                "{engine:?}/{label}: committed read stdout failure must preserve Done"
+            );
+            let r_audit = r_run.audit.as_ref().expect("read audit");
+            assert!(
+                !r_audit.ok,
+                "{engine:?}/{label}: read audit.ok must be false"
+            );
+            assert!(
+                r_audit.error_code.is_some(),
+                "{engine:?}/{label}: read audit.error_code must be set"
+            );
+            let r_stderr = String::from_utf8_lossy(&r_err);
+            assert!(
+                r_stderr.to_ascii_lowercase().contains("committed") || r_stderr.contains("已提交"),
+                "{engine:?}/{label}: read stderr must explicitly indicate committed state, got: {r_stderr}"
+            );
+            assert!(!r_stderr.contains(canary));
+
+            // Reopen and replay with the same read key returns original batch order.
+            let reopened_r = MailboxStore::open_existing(
+                MailboxConfig::new(dir.clone(), CHANNEL, engine),
+                clock.clone(),
+            )
+            .expect("reopen after read stdout fail");
+            let (replay_res, _) = execute_mail_command(
+                &reopened_r,
+                &reader_auth,
+                &MailCommand::Read {
+                    limit: Some(1),
+                    key: Some(read_key),
+                },
+                None,
+            );
+            assert!(matches!(
+                replay_res,
+                Ok(MailOutput::Read(batch))
+                    if batch.replayed
+                        && batch.letters.len() == 1
+                        && batch.letters[0].body_utf8.as_deref() == Some(canary)
+            ));
         }
     }
 }
