@@ -675,8 +675,51 @@ impl Drop for ManagedLoopTabPort {
     }
 }
 
+struct LoopInputBox {
+    content: crate::input_box::Content,
+    stashed: bool,
+    shell: bool,
+    cut: bool,
+    menu: bool,
+}
+
+fn read_loop_input_box(session: &ManagedSession) -> Option<LoopInputBox> {
+    let screen = session.transport.snapshot();
+    let (_, status) = session.transport.program_status();
+    let app = status.and_then(|s| s.app);
+    match app.as_deref() {
+        Some("claude-code") => crate::input_box::read(&screen).map(|b| LoopInputBox {
+            content: b.content,
+            stashed: b.stashed,
+            shell: b.shell,
+            cut: b.cut,
+            menu: b.menu,
+        }),
+        Some("antigravity") => crate::input_box::read_agy(&screen).map(|b| LoopInputBox {
+            shell: matches!(b.content, crate::input_box::Content::Shell),
+            content: b.content,
+            stashed: false,
+            cut: false,
+            menu: false,
+        }),
+        Some("codex") => crate::input_box::read_codex(&screen).map(|b| LoopInputBox {
+            content: b.content,
+            stashed: false,
+            shell: b.shell,
+            cut: b.cut,
+            menu: b.menu,
+        }),
+        _ => None,
+    }
+}
+
+/// Bounded wait for a verifiable submit receipt after sending `\r`.
+const ENTER_CONFIRM_TIMEOUT: Duration = Duration::from_millis(250);
+const ENTER_CONFIRM_POLL: Duration = Duration::from_millis(10);
+
 impl crate::loops::LoopTabPort for ManagedLoopTabPort {
     fn observe(&self) -> crate::loops::TabObservation {
+        use crate::input_box::Content;
         use crate::loops::{AgentStatus, BoxState, JobIdentity, TabObservation};
         use crate::terminal::State;
 
@@ -705,10 +748,18 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
             }
             None => (None, false, false, 0, None),
         };
-        let box_state = if half_written {
-            BoxState::HalfLine
-        } else {
-            BoxState::Empty
+        let box_state = match read_loop_input_box(&self.session) {
+            None => BoxState::Unknown,
+            Some(b) if b.menu => BoxState::Menu,
+            Some(b) if b.shell || matches!(b.content, Content::Shell) => BoxState::ShellMode,
+            Some(b) if b.stashed => BoxState::Unknown,
+            Some(b) => match b.content {
+                // Never trim whitespace-only drafts to guess an empty box.
+                Content::Draft(text) => BoxState::Draft(text),
+                Content::Shell => BoxState::ShellMode,
+                Content::Empty if half_written => BoxState::HalfLine,
+                Content::Empty => BoxState::Empty,
+            },
         };
 
         let conversation_id = self.live_conversation_id(live_job);
@@ -735,7 +786,8 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
         }
     }
 
-    fn pre_enter_observe(&self, _expected_text: &str) -> crate::loops::PreEnterObservation {
+    fn pre_enter_observe(&self, expected_text: &str) -> crate::loops::PreEnterObservation {
+        use crate::input_box::Content;
         use crate::loops::{JobIdentity, QuestionState};
 
         let snap = self.session.transport.terminal().loop_status_snapshot(None);
@@ -749,14 +801,30 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
             .unwrap_or_else(PoisonError::into_inner);
         let half_written = self.session.transport.user_half_written();
         let conversation_id = self.live_conversation_id(live_job);
+        let box_now = read_loop_input_box(&self.session);
+        let pasted_text_matches_verbatim = matches!(
+            box_now.as_ref(),
+            Some(b)
+                if !b.menu
+                    && !b.shell
+                    && !b.cut
+                    && !b.stashed
+                    && matches!(&b.content, Content::Draft(text) if text == expected_text)
+        );
+        let box_blocked = matches!(
+            box_now.as_ref(),
+            Some(b) if b.menu || b.shell || b.stashed || matches!(b.content, Content::Shell)
+        );
         crate::loops::PreEnterObservation {
             channel: crate::instance_name().to_owned(),
             profile: self.session.binding.profile_id.clone(),
             tab_id: self.session.tab_id.clone(),
             conversation_id,
             live_job,
-            pasted_text_matches_verbatim: true,
-            new_prompt_or_menu_or_shell: question != QuestionState::None || half_written,
+            pasted_text_matches_verbatim,
+            new_prompt_or_menu_or_shell: question != QuestionState::None
+                || half_written
+                || box_blocked,
         }
     }
 
@@ -789,6 +857,8 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
     }
 
     fn confirm_and_submit_enter(&self) -> (crate::loops::EnterConfirm, u64) {
+        use crate::input_box::Content;
+
         let mut active = self
             .session
             .loop_delivery_active
@@ -800,15 +870,43 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
         *active = false;
         drop(active);
 
-        let seq = self
+        let before = self.session.transport.terminal().loop_status_snapshot(None);
+        let before_seq = before.as_ref().map_or(0, |s| s.report_seq);
+        if self
             .session
             .transport
-            .terminal()
-            .loop_status_snapshot(None)
-            .map_or(0, |s| s.report_seq);
-        match self.session.transport.loop_submit_enter_if_locked() {
-            Ok(()) => (crate::loops::EnterConfirm::Confirmed, seq),
-            Err(_) => (crate::loops::EnterConfirm::Unknown, seq),
+            .loop_submit_enter_if_locked()
+            .is_err()
+        {
+            return (crate::loops::EnterConfirm::Unknown, before_seq);
+        }
+
+        // PTY write Ok(()) only means bytes were queued. Require a verifiable
+        // receipt (newer raw report_seq or cleared recognized input box) within
+        // a bounded window; otherwise return Unknown without retrying Enter.
+        let deadline = Instant::now() + ENTER_CONFIRM_TIMEOUT;
+        loop {
+            if let Some(snap) = self.session.transport.terminal().loop_status_snapshot(None) {
+                if snap.report_seq > before_seq {
+                    return (crate::loops::EnterConfirm::Confirmed, snap.report_seq);
+                }
+            }
+            if let Some(b) = read_loop_input_box(&self.session) {
+                if !b.menu && !b.shell && matches!(b.content, Content::Empty) {
+                    let seq = self
+                        .session
+                        .transport
+                        .terminal()
+                        .loop_status_snapshot(None)
+                        .map_or(before_seq, |s| s.report_seq);
+                    return (crate::loops::EnterConfirm::Confirmed, seq);
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return (crate::loops::EnterConfirm::Unknown, before_seq);
+            }
+            thread::sleep((deadline - now).min(ENTER_CONFIRM_POLL));
         }
     }
 
@@ -3493,7 +3591,10 @@ mod tests {
         state.shutdown();
     }
 
-    fn spawn_claude_box_in_daemon(prompt_line: &str, cursor_col: usize) -> (Arc<DaemonState>, SessionInfo) {
+    fn spawn_claude_box_in_daemon(
+        prompt_line: &str,
+        cursor_col: usize,
+    ) -> (Arc<DaemonState>, SessionInfo) {
         let state = Arc::new(DaemonState::new());
         let edge = "─".repeat(80);
         // Draws a real Claude Code box with 1 blank status row below it and
