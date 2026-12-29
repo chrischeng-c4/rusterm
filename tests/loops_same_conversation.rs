@@ -9,9 +9,10 @@ mod home;
 
 use rusterm::loops::{
     format_safe_log_line, parse_interval_ms, AgentStatus, AttemptOutcome, AttemptSource, BoxState,
-    CallerContext, FileLoopStore, GateDecision, JobIdentity, LoadResult, LoopBinding, LoopEdit,
-    LoopEngine, LoopError, LoopRecord, LoopStore, NewLoopSpec, PreEnterObservation, QuestionState,
-    TabObservation, UnknownResolution, MAX_LOOPS_PER_TAB, MAX_PROMPT_BYTES, MIN_INTERVAL_MS,
+    CallerContext, EnterConfirm, FileLoopStore, GateDecision, JobIdentity, LoadResult, LoopBinding,
+    LoopEdit, LoopEngine, LoopError, LoopRecord, LoopStore, NewLoopSpec, PreEnterObservation,
+    QuestionState, TabObservation, UnknownResolution, MAX_LOOPS_PER_TAB, MAX_PROMPT_BYTES,
+    MIN_INTERVAL_MS,
 };
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -556,7 +557,15 @@ fn run_now_cannot_bypass_individual_pause_global_pause_unknown_or_changed_bindin
     let mut bad_pre = pre_enter_ok("tab-9", "conv-9", job(5, 1));
     bad_pre.pasted_text_matches_verbatim = false;
     let _ = pending_engine
-        .finish_delivery(ticket, &bad_pre, true, Vec::new(), 13_100, &pending_store)
+        .finish_delivery_with_confirm(
+            ticket,
+            &bad_pre,
+            true,
+            Vec::new(),
+            13_100,
+            &pending_store,
+            || EnterConfirm::Confirmed,
+        )
         .expect("finish");
     assert_eq!(
         pending_engine.run_now(
@@ -598,13 +607,14 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
 
     let dup_ticket = ok_ticket.clone();
     let ok_out = engine
-        .finish_delivery(
+        .finish_delivery_with_confirm(
             ok_ticket,
             &pre_enter_ok("tab-1", "conv-1", job(100, 1)),
             true,
             b"ok-keys".to_vec(),
             60_100,
             &store,
+            || EnterConfirm::Confirmed,
         )
         .expect("finish ok");
     assert!(ok_out.sent_enter);
@@ -613,13 +623,14 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
 
     // 2. Duplicate/consumed ticket is rejected.
     assert_eq!(
-        engine.finish_delivery(
+        engine.finish_delivery_with_confirm(
             dup_ticket,
             &pre_enter_ok("tab-1", "conv-1", job(100, 1)),
             true,
             Vec::new(),
             60_200,
-            &store
+            &store,
+            || EnterConfirm::Confirmed,
         ),
         Err(LoopError::InvalidTicket)
     );
@@ -644,13 +655,14 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
         .begin_delivery(&rec.id, AttemptSource::Scheduled, &done_3, 120_100, &store)
         .expect("begin gen");
     let gen_out = engine
-        .finish_delivery(
+        .finish_delivery_with_confirm(
             t_gen,
             &pre_enter_ok("tab-1", "conv-1", job(100, 2)),
             true,
             b"held".to_vec(),
             120_200,
             &store,
+            || EnterConfirm::Confirmed,
         )
         .expect("finish gen");
     assert!(!gen_out.sent_enter);
@@ -672,13 +684,14 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
         )
         .expect("begin tgt");
     let tgt_out = engine
-        .finish_delivery(
+        .finish_delivery_with_confirm(
             t_tgt,
             &pre_enter_ok("tab-OTHER", "conv-1", job(100, 2)),
             true,
             b"t-keys".to_vec(),
             181_100,
             &store,
+            || EnterConfirm::Confirmed,
         )
         .expect("finish tgt");
     assert!(!tgt_out.sent_enter);
@@ -701,13 +714,14 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
     let mut prompt_pre = pre_enter_ok("tab-1", "conv-1", job(100, 2));
     prompt_pre.new_prompt_or_menu_or_shell = true;
     let prompt_out = engine
-        .finish_delivery(
+        .finish_delivery_with_confirm(
             t_new,
             &prompt_pre,
             true,
             b"p-keys".to_vec(),
             242_100,
             &store,
+            || EnterConfirm::Confirmed,
         )
         .expect("finish prompt");
     assert!(!prompt_out.sent_enter);
@@ -731,13 +745,14 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
         )
         .expect("begin paste");
     let paste_out = engine
-        .finish_delivery(
+        .finish_delivery_with_confirm(
             t_paste,
             &pre_enter_ok("tab-1", "conv-1", job(100, 2)),
             false,
             b"e-keys".to_vec(),
             303_100,
             &store,
+            || EnterConfirm::Confirmed,
         )
         .expect("finish paste");
     assert!(!paste_out.sent_enter);
@@ -758,13 +773,14 @@ fn ticket_based_two_phase_guards_reuse_gen_change_paste_err_prompt_and_final_sav
         )
         .expect("begin save");
     let save_out = engine
-        .finish_delivery(
+        .finish_delivery_with_confirm(
             t_save,
             &pre_enter_ok("tab-1", "conv-1", job(100, 2)),
             true,
             b"s-keys".to_vec(),
             364_100,
             &FailingStore,
+            || EnterConfirm::Confirmed,
         )
         .expect("finish save fail enters hold");
     assert_eq!(save_out.attempt.outcome, AttemptOutcome::UnknownAfterCrash);
@@ -832,13 +848,14 @@ fn same_tab_serializes_two_due_loops_isolates_other_tab_and_avoids_busy_loop() {
         )
         .expect("begin a");
     let out_a = engine
-        .finish_delivery(
+        .finish_delivery_with_confirm(
             t_a,
             &pre_enter_ok("tab-1", "conv-1", job(5, 1)),
             true,
             Vec::new(),
             60_100,
             &store,
+            || EnterConfirm::Confirmed,
         )
         .expect("finish a");
     assert!(out_a.sent_enter);
@@ -935,7 +952,9 @@ fn edit_remove_restore_resolve_unknown_and_safe_log_line() {
     let mut bad_pre = pre_enter_ok("tab-1", "conv-1", job(10, 1));
     bad_pre.pasted_text_matches_verbatim = false;
     let outcome = engine
-        .finish_delivery(ticket, &bad_pre, true, Vec::new(), 60_100, &store)
+        .finish_delivery_with_confirm(ticket, &bad_pre, true, Vec::new(), 60_100, &store, || {
+            EnterConfirm::Confirmed
+        })
         .expect("outcome");
     assert_eq!(outcome.attempt.outcome, AttemptOutcome::UnknownAfterCrash);
 

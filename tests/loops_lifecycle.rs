@@ -8,8 +8,8 @@ mod home;
 
 use rusterm::loops::{
     parse_interval_ms, AgentStatus, AttemptOutcome, AttemptSource, BoxState, CallerContext,
-    FileLoopStore, GateDecision, JobIdentity, LoadResult, LoopBinding, LoopEdit, LoopEngine,
-    LoopError, LoopRecord, LoopStore, NewLoopSpec, PreEnterObservation, QuestionState,
+    EnterConfirm, FileLoopStore, GateDecision, JobIdentity, LoadResult, LoopBinding, LoopEdit,
+    LoopEngine, LoopError, LoopRecord, LoopStore, NewLoopSpec, PreEnterObservation, QuestionState,
     TabObservation, UnknownResolution, MIN_INTERVAL_MS,
 };
 use std::fs;
@@ -161,13 +161,14 @@ fn scheduled_begin_delivery_before_next_due_is_rejected() {
         )
         .expect("begin at 60_000");
     let out1 = engine
-        .finish_delivery(
+        .finish_delivery_with_confirm(
             t1,
             &pre_enter_ok("tab-1", "conv-1", job(10, 1)),
             true,
             Vec::new(),
             60_100,
             &store,
+            || EnterConfirm::Confirmed,
         )
         .expect("finish at 60_100");
     assert!(out1.sent_enter);
@@ -210,13 +211,14 @@ fn stale_done_after_delivery_without_new_completion_blocks_second_loop() {
         )
         .expect("begin a");
     let out_a = engine
-        .finish_delivery(
+        .finish_delivery_with_confirm(
             t_a,
             &pre_enter_ok("tab-1", "conv-1", job(5, 1)),
             true,
             Vec::new(),
             60_100,
             &store,
+            || EnterConfirm::Confirmed,
         )
         .expect("finish a");
     assert!(out_a.sent_enter);
@@ -249,13 +251,14 @@ fn pause_and_pause_all_after_begin_block_enter_and_preserve_human_keys() {
         .expect("begin");
     engine.pause(&rec.id).expect("pause mid-flight");
     let out = engine
-        .finish_delivery(
+        .finish_delivery_with_confirm(
             ticket,
             &pre_enter_ok("tab-1", "conv-1", job(10, 1)),
             true,
             b"human-after-pause".to_vec(),
             60_100,
             &store,
+            || EnterConfirm::Confirmed,
         )
         .expect("finish returns outcome with human keys");
     assert!(!out.sent_enter, "paused loop must never press Enter");
@@ -281,13 +284,14 @@ fn pause_and_pause_all_after_begin_block_enter_and_preserve_human_keys() {
         .expect("begin 2");
     engine2.pause_all().expect("pause_all mid-flight");
     let out2 = engine2
-        .finish_delivery(
+        .finish_delivery_with_confirm(
             ticket2,
             &pre_enter_ok("tab-2", "conv-2", job(11, 1)),
             true,
             b"human-after-pause-all".to_vec(),
             60_100,
             &store2,
+            || EnterConfirm::Confirmed,
         )
         .expect("finish 2 returns outcome with human keys");
     assert!(
@@ -330,13 +334,14 @@ fn edit_after_begin_blocks_enter_and_preserves_human_keys() {
         .expect("edit mid-flight");
 
     let out = engine
-        .finish_delivery(
+        .finish_delivery_with_confirm(
             ticket,
             &pre_enter_ok("tab-1", "conv-1", job(10, 1)),
             true,
             b"human-after-edit".to_vec(),
             60_100,
             &store,
+            || EnterConfirm::Confirmed,
         )
         .expect("finish returns outcome with human keys");
     assert!(
@@ -367,13 +372,14 @@ fn remove_and_tab_close_reopen_after_begin_never_allow_enter() {
         .expect("begin");
     let removed = engine.remove(&rec.id).expect("remove");
     engine.restore(removed, 60_050).expect("restore");
-    let res = engine.finish_delivery(
+    let res = engine.finish_delivery_with_confirm(
         ticket,
         &pre_enter_ok("tab-1", "conv-1", job(10, 1)),
         true,
         b"human-after-remove".to_vec(),
         60_100,
         &store,
+        || EnterConfirm::Confirmed,
     );
     match res {
         Ok(out) => {
@@ -402,13 +408,14 @@ fn remove_and_tab_close_reopen_after_begin_never_allow_enter() {
     let closed = engine2.on_tab_closed("tab-2");
     engine2.on_tab_reopened(closed).expect("reopen");
     assert!(engine2.get(&rec2.id).expect("reopened").paused_individual);
-    let res2 = engine2.finish_delivery(
+    let res2 = engine2.finish_delivery_with_confirm(
         ticket2,
         &pre_enter_ok("tab-2", "conv-2", job(11, 1)),
         true,
         b"human-after-close".to_vec(),
         60_100,
         &store2,
+        || EnterConfirm::Confirmed,
     );
     match res2 {
         Ok(out) => {
@@ -440,13 +447,14 @@ fn new_question_after_begin_blocks_enter_and_holds_unknown() {
     pre.new_prompt_or_menu_or_shell = true;
 
     let out = engine
-        .finish_delivery(
+        .finish_delivery_with_confirm(
             ticket,
             &pre,
             true,
             b"human-after-question".to_vec(),
             60_100,
             &store,
+            || EnterConfirm::Confirmed,
         )
         .expect("finish");
     assert!(!out.sent_enter);
