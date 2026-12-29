@@ -1761,4 +1761,36 @@ mod tests {
         let err_uuid = resolve_ask_target(&app, 0, 0, 1, Some(&other_uuid)).unwrap_err();
         assert!(!err_uuid.contains("ambiguous"), "{err_uuid}");
     }
+
+    #[test]
+    fn switch_and_unset_freshen_source_when_front_changes() {
+        let mut asks = Asks::default();
+        // Old console 1 displays fwd-a with local-1 queued behind it.
+        asks.waiting.push(make_waiting("fwd-a", 10, 1));
+        asks.waiting.push(make_waiting("local-1", 1, 1));
+        let (moved, timers) = asks.move_forwarded_timed(1, 2);
+        assert_eq!(moved, vec![10]);
+        assert!(
+            asks.of(1).unwrap().fresh.is_some(),
+            "old console newly exposed local front must be guarded by FRESH"
+        );
+        assert!(
+            timers.iter().any(|(tab, _)| *tab == 1),
+            "move_forwarded_timed must return a FRESH timer for old console 1: {timers:?}"
+        );
+
+        // Old console 2 displays fwd-b with local-2 queued behind it.
+        asks.waiting.push(make_waiting("fwd-b", 20, 2));
+        asks.waiting.push(make_waiting("local-2", 2, 2));
+        let (returned, timers) = asks.return_forwarded_timed(2, "unset");
+        assert!(returned.contains(&20));
+        assert!(
+            asks.of(2).unwrap().fresh.is_some(),
+            "unset console newly exposed local front must be guarded by FRESH"
+        );
+        assert!(
+            timers.iter().any(|(tab, _)| *tab == 2),
+            "return_forwarded_timed must return a FRESH timer for old console 2: {timers:?}"
+        );
+    }
 }

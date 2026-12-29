@@ -1080,3 +1080,193 @@ fn folder_named_console_is_not_auto_console_and_to_precedence_prevents_shadowing
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn focus_id(window: &mut Window, id: &str) {
+    window.shows(id);
+    let runtime = window.harness.runtime_mut();
+    runtime.queue().focus(id);
+    runtime.flush().expect("flush focus");
+    window.harness.draw();
+    assert_eq!(
+        window.focused().as_deref(),
+        Some(id),
+        "expected focus on {id}"
+    );
+}
+
+fn stroke_key(
+    window: &mut Window,
+    key: Key,
+    text: Option<&str>,
+    modifiers: Modifiers,
+    repeat: bool,
+) -> surface_app::KeyOutcome {
+    let mut stroke = surface_app::KeyStroke::new(Some(key), modifiers).with_repeat(repeat);
+    if let Some(t) = text {
+        stroke = stroke.with_text(t);
+    }
+    let outcome = window
+        .harness
+        .runtime_mut()
+        .key_stroke(&stroke, || None)
+        .expect("key_stroke");
+    if let surface_app::KeyOutcome::Dispatch(ref ev) = outcome {
+        window
+            .harness
+            .runtime_mut()
+            .dispatch(ev.clone())
+            .expect("dispatch");
+    }
+    window.harness.runtime_mut().flush().expect("flush");
+    window.harness.draw();
+    outcome
+}
+
+fn release_key(window: &mut Window, key: Key) {
+    window.harness.runtime_mut().release_key(&key);
+    window.harness.runtime_mut().flush().expect("flush");
+    window.harness.draw();
+}
+
+#[test]
+fn manual_forward_guards_source_front_change_blocks_held_enter_space_pty_leak_and_ignores_stale_confirm(
+) {
+    let wait_line = |window: &mut Window, caller: &Caller, want: &str| {
+        let deadline = Instant::now() + LIMIT;
+        while !window.screen(caller).lines().any(|l| l.trim() == want) {
+            assert!(
+                Instant::now() < deadline,
+                "missing {want}: {}",
+                window.screen(caller)
+            );
+            window.harness.take_wake(Duration::from_millis(20));
+            window.harness.draw();
+        }
+    };
+
+    let mut window = Window::open();
+    let worker = window.first_caller();
+    let term_id = format!("terminal-input-{}", worker.session);
+    window.rpc(
+        "tab.send",
+        json!({
+            "session_id": worker.session,
+            "text": "sh -c 'n=0; echo READY; while IFS= read -r line; do n=$((n+1)); echo \"LINE-$n:[$line]\"; done'",
+        }),
+    );
+    wait_line(&mut window, &worker, "READY");
+
+    // Local q1 and q2 before any console exists.
+    let q1 = worker.ask(&[], &call(&[question("Q1", "First local?", &["A", "B"])]));
+    window.until("q1 shown", |w| w.texts().contains("First local?"));
+    let q2 = worker.ask(&[], &call(&[question("Q2", "Second local?", &["C", "D"])]));
+    window.until("q2 queued", |w| w.texts().contains("Pending 1 / 2"));
+
+    // Open a tab and designate it as console.
+    let console = window.open_tab(Some("console-box"), false);
+    window.open_tab_menu(1);
+    window.press("tab-menu-console");
+
+    // Press Forward, then cancel with Esc -> confirm bar closes.
+    window.press("ask-forward");
+    window.shows("ask-forward-confirm");
+    window.key(Key::Escape, Modifiers::default());
+    window.gone("ask-forward-confirm");
+
+    // Re-open Forward, confirm via held Enter -> forwards q1, guards q2 for 500ms,
+    // returns focus to terminal without leaking repeated Enter.
+    window.press("ask-forward");
+    focus_id(&mut window, "ask-forward-confirm");
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    for _ in 0..3 {
+        stroke_key(&mut window, Key::Enter, None, Modifiers::default(), true);
+    }
+    release_key(&mut window, Key::Enter);
+    window.until("q2 exposed on worker", |w| {
+        w.texts().contains("Second local?")
+    });
+    assert!(
+        window
+            .harness
+            .runtime_mut()
+            .activate("ask-option-0")
+            .is_err(),
+        "worker newly exposed q2 must be guarded for 500ms after manual forward"
+    );
+    assert!(
+        !window.screen(&worker).contains("LINE-1:"),
+        "held Enter on Forward confirm leaked to PTY: {}",
+        window.screen(&worker)
+    );
+    let_pass(&mut window, Duration::from_millis(600));
+
+    // Confirm forward of q2 via held Space -> forwards q2, terminal gets focus,
+    // trailing Space repeats must not leak into PTY.
+    window.press("ask-forward");
+    focus_id(&mut window, "ask-forward-confirm");
+    stroke_key(
+        &mut window,
+        Key::Space,
+        Some(" "),
+        Modifiers::default(),
+        false,
+    );
+    for _ in 0..2 {
+        stroke_key(
+            &mut window,
+            Key::Space,
+            Some(" "),
+            Modifiers::default(),
+            true,
+        );
+    }
+    release_key(&mut window, Key::Space);
+    window.until("worker terminal focus after Space forward", |w| {
+        w.focused().as_deref() == Some(term_id.as_str())
+    });
+    let_pass(&mut window, Duration::from_millis(250));
+    assert!(
+        !window.screen(&worker).contains("LINE-1:"),
+        "held Space on Forward confirm leaked to PTY: {}",
+        window.screen(&worker)
+    );
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    wait_line(&mut window, &worker, "LINE-1:[]");
+
+    // Console has [q1, q2] forwarded and now asks its own local question (behind them).
+    let local_c = console.ask(&[], &call(&[question("LC", "Console local?", &["X", "Y"])]));
+    // Unset console -> q1 & q2 return to worker; console's newly exposed local_c
+    // must be guarded for 500ms before accepting interaction.
+    window.focus_tab(&console);
+    window.until("q1 on console", |w| w.texts().contains("First local?"));
+    window.open_tab_menu(1);
+    window.press("tab-menu-console");
+    window.until("local_c exposed on console", |w| {
+        w.texts().contains("Console local?")
+    });
+    assert!(
+        window
+            .harness
+            .runtime_mut()
+            .activate("ask-option-0")
+            .is_err(),
+        "old console newly exposed local question must be guarded for 500ms on unset"
+    );
+    let_pass(&mut window, Duration::from_millis(600));
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(local_c)["answers"][0]["chosen"],
+        json!(["X"])
+    );
+
+    // Answer returned q1 and q2 on worker.
+    window.focus_tab(&worker);
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(window.answer_of(q1)["answers"][0]["chosen"], json!(["A"]));
+    let_pass(&mut window, Duration::from_millis(600));
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(window.answer_of(q2)["answers"][0]["chosen"], json!(["C"]));
+}
