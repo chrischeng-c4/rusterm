@@ -998,13 +998,19 @@ pub(crate) fn left(shared: Shared, sessions: &Rc<Sessions>, params: &Value) {
         let one = h.asks.waiting.remove(at);
         let answering = one.answering;
         let origin = one.origin;
+        let origin_live = session_is_live(h, origin);
+        let answering_live = session_is_live(h, answering);
         if back && origin != answering {
-            h.asks.keep_on(origin, &one, true);
-            h.asks.keep_on(answering, &one, false);
-        } else {
+            if origin_live {
+                h.asks.keep_on(origin, &one, true);
+            }
+            if answering_live {
+                h.asks.keep_on(answering, &one, false);
+            }
+        } else if answering_live {
             h.asks.keep_on(answering, &one, back);
         }
-        if shown && (h.asks.of(answering).is_some() || origin != answering) {
+        if answering_live && shown && (h.asks.of(answering).is_some() || origin != answering) {
             h.asks.notice_locked.insert(answering);
             if h.asks.of(answering).is_some() {
                 next = h.asks.freshen(answering).map(|line| (answering, line));
@@ -1179,6 +1185,14 @@ pub(crate) fn act(
     let mut forwarded = false;
     let mut forward_timers = Vec::new();
     shared.1.update(|h| {
+        let live_pair = h
+            .asks
+            .of(id)
+            .filter(|one| one.token == token)
+            .is_some_and(|one| session_is_live(h, one.origin) && session_is_live(h, one.answering));
+        if !live_pair {
+            return;
+        }
         let console_dest = h.workspace_console_for_session(id).live();
         let Some(one) = (match generation {
             Some(g) => h.asks.shown_mut_gen(id, token, g, step),
