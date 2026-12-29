@@ -11,7 +11,7 @@ Agent questions move into the **320 px right-hand Tab Inspector** (`Questions` p
 - **Single answering surface**: each request renders inside the `answering` tab's Inspector `Questions` page only. Never render a duplicate panel below the terminal.
 - **Origin tab**: when `origin != answering`, the origin tab's Inspector shows a read-only waiting card (console name, queue position, and **Go to console**) with zero answering controls.
 - **Terminal row invariance**: with the Inspector already open (wide docked mode), arriving, stepping, switching pages, answering, dismissing, or cancelling a question changes zero terminal rows and columns.
-- **Preserved contracts**: keeps #499/#500 routing, FIFO queue, limits (4 per origin, 64 window-wide), atomic close/switch/unset returns, and exact `answered` / `not_answered` reply format; keeps #498 keyboard, pointer, wrap, repeat, IME, and generation guards; keeps Hangar Material Dark tokens (`src/look.rs`).
+- **Preserved contracts**: keeps #499/#500 routing, FIFO queue, limits (4 per origin, 64 window-wide), atomic close/switch/unset returns, and exact `answered` / `not_answered` reply format; keeps #498 keyboard, pointer, wrap, repeat, IME, and generation guards; keeps Material Dark theme tokens (`src/look.rs`).
 - **Security and privacy**: human GUI answers only; never collects agent permission or folder trust prompts; never writes question or answer text to logs, history, files, or notifications; never types into any PTY.
 
 ## 2. Right-hand Inspector page bar
