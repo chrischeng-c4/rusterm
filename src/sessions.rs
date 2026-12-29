@@ -1850,6 +1850,18 @@ impl Sessions {
         }
     }
 
+    /// Returns keyboard focus to terminal `id` after leaving an ask panel via `key`,
+    /// ignoring any trailing auto-repeats of that same held key.
+    pub(crate) fn focus_after_key(&self, id: SessionId, key: crate::live::RepeatKey) {
+        if self.background_request.get() {
+            return;
+        }
+        if let Some(live) = self.live(id) {
+            live.ignore_next_key_repeat(key);
+        }
+        self.focus(Some(id));
+    }
+
     /// Says which session the window shows.
     pub fn show(&self, visible: Option<SessionId>) {
         if self.background_request.get() {

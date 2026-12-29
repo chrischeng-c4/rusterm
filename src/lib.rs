@@ -6606,7 +6606,7 @@ fn next_waiting(state: Shared, ui: &Ui) -> Action {
     action(move || {
         show(state.1, &ui, Rusterm::select_next_waiting);
         if let (Some(sessions), Some(node)) = (&ui, state.0.with(ask::window::first_node)) {
-            sessions.focus_node(node);
+            sessions.focus_node(&node);
         }
     })
 }
