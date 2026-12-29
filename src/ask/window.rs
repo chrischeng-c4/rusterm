@@ -809,34 +809,54 @@ fn resolve_ask_target(
         .iter()
         .find(|t| t.live == Some(console_id) && t.exit.is_none())
         .ok_or("this workspace has no live console tab")?;
-    // Match explicit target against the resolved workspace console ONLY.
-    let matches_num = target.parse::<u64>().ok() == Some(console_id);
-    let matches_uuid = crate::tab_id::normalized(target).is_some_and(|id| id == console_tab.tab_id);
-    let full = format!("{}:{}", ws.name, console_tab.display_name());
-    let full_name = format!("{}:{}", ws.name, console_tab.name());
-    let matches_name = target == console_tab.display_name()
-        || target == console_tab.name()
-        || console_tab.session_name.as_deref() == Some(target)
-        || target == full
-        || target == full_name;
-    if matches_num || matches_uuid || matches_name {
-        return Ok(console_id);
+
+    // 1. Numeric session IDs never fall through to name matching.
+    if let Ok(num) = target.parse::<u64>() {
+        if num == console_id {
+            return Ok(console_id);
+        }
+        return Err(format!(
+            "target '{target}' is not this workspace's live console tab"
+        ));
     }
-    let name_matches = ws
+
+    // 2. UUID tab IDs never fall through to name matching.
+    if let Some(uuid) = crate::tab_id::normalized(target) {
+        if uuid == console_tab.tab_id {
+            return Ok(console_id);
+        }
+        return Err(format!(
+            "target '{target}' is not this workspace's live console tab"
+        ));
+    }
+
+    // 3. Name matching checks ambiguity across ALL live tabs in this workspace
+    // BEFORE accepting the designated console.
+    let matches_name = |t: &Session| {
+        let trimmed_name = t
+            .session_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let display = t.display_name();
+        let full_display = format!("{}:{display}", ws.name);
+        let matches_explicit =
+            trimmed_name.is_some_and(|n| n == target || format!("{}:{n}", ws.name) == target);
+        matches_explicit || display == target || full_display == target
+    };
+    let matched: Vec<SessionId> = ws
         .sessions
         .iter()
-        .filter(|t| t.live.is_some() && t.exit.is_none())
-        .filter(|t| {
-            t.display_name() == target
-                || t.name() == target
-                || t.session_name.as_deref() == Some(target)
-                || format!("{}:{}", ws.name, t.display_name()) == target
-        })
-        .count();
-    if name_matches > 1 {
+        .filter(|t| t.exit.is_none())
+        .filter_map(|t| t.live.filter(|_| matches_name(t)))
+        .collect();
+    if matched.len() > 1 {
         return Err(format!(
             "ambiguous_target: '{target}' matched multiple tabs"
         ));
+    }
+    if matched.as_slice() == [console_id] {
+        return Ok(console_id);
     }
     Err(format!(
         "target '{target}' is not this workspace's live console tab"

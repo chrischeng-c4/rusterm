@@ -1044,12 +1044,8 @@ fn folder_named_console_is_not_auto_console_and_to_precedence_prevents_shadowing
         json!(["A"])
     );
 
-    // Renaming console to another workspace's numeric session_id or UUID must NOT shadow ID/UUID matching.
+    // Another workspace's numeric session_id and UUID are rejected cleanly (and tab.rename forbids numeric/UUID names).
     let other_ws = window.open_workspace("shadow-check");
-    window.rpc(
-        "tab.rename",
-        json!({ "session_id": folder_tab_id, "session_name": other_ws.session.to_string() }),
-    );
     let bad_num = worker.ask(
         &["--to", &other_ws.session.to_string()],
         &call(&[question("Num", "Bad num?", &["A", "B"])]),
@@ -1057,16 +1053,30 @@ fn folder_named_console_is_not_auto_console_and_to_precedence_prevents_shadowing
     let (code, _, err) = window.end_of(bad_num);
     assert_eq!(code, 1, "expected numeric shadowing rejection: {err}");
 
-    window.rpc(
-        "tab.rename",
-        json!({ "session_id": folder_tab_id, "session_name": other_ws.tab_id }),
-    );
     let bad_uuid = worker.ask(
         &["--to", &other_ws.tab_id],
         &call(&[question("Uuid", "Bad uuid?", &["A", "B"])]),
     );
     let (code, _, err) = window.end_of(bad_uuid);
     assert_eq!(code, 1, "expected UUID shadowing rejection: {err}");
+
+    // Folder basename equal to another workspace's numeric ID also cannot shadow numeric lookup.
+    let num_dir = dir.join(other_ws.session.to_string());
+    std::fs::create_dir_all(&num_dir).unwrap();
+    let num_opened = window.rpc(
+        "tab.open",
+        json!({ "folder": num_dir.to_string_lossy(), "focus": false }),
+    );
+    let num_tab = num_opened["session_id"].as_u64().expect("session_id");
+    window.open_tab_menu(2);
+    window.press("tab-menu-console");
+    let bad_folder_num = worker.ask(
+        &["--to", &other_ws.session.to_string()],
+        &call(&[question("FNum", "Bad folder num?", &["A", "B"])]),
+    );
+    let (code, _, err) = window.end_of(bad_folder_num);
+    assert_eq!(code, 1, "folder basename must not shadow numeric ID: {err}");
+    assert_ne!(num_tab, other_ws.session);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

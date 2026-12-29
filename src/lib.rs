@@ -582,10 +582,11 @@ impl Rusterm {
             .sessions
             .iter()
             .filter(|tab| {
-                tab.display_name() == "console"
-                    || tab.name() == "console"
-                    || tab.session_name.as_deref() == Some("console")
-                    || tab.session_name.as_deref() == Some(default_full.as_str())
+                tab.session_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|name| name == "console" || name == default_full)
             })
             .filter_map(is_eligible)
             .collect();
