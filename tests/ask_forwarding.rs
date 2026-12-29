@@ -2851,3 +2851,90 @@ fn notifier_spy_privacy_store_isolation_and_native_permission_trust_passthrough(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn console_close_without_force_and_reopen_reusing_session_id_clears_cancel_lock_and_daemon_panel() {
+    let (daemon, daemon_socket, asking) = daemon_that_hears("reopen-cancel-lock");
+    let mut window = Window::on(daemon_socket);
+    let console = window.first_caller();
+    let worker_a = window.open_tab(Some("worker-a"), false);
+    let worker_b = window.open_tab(Some("worker-b"), false);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+    hears(&mut window, &asking, &[]);
+
+    // Part A: Last forwarded question cancels on console -> cancel lock -> normal tab.close -> reopen.
+    let mut q1 = worker_a.ask(
+        &[],
+        &call(&[question("Q1", "Reopen check one?", &["Yes", "No"])]),
+    );
+    window.focus_tab(&console);
+    window.shows("ask-panel");
+    hears(&mut window, &asking, &[console.session, worker_a.session]);
+
+    let _ = q1.kill();
+    let _ = q1.wait();
+    window.shows("ask-notice");
+    hears(&mut window, &asking, &[console.session]);
+
+    window.rpc("tab.close", json!({ "session_id": console.session }));
+    hears(&mut window, &asking, &[]);
+
+    let reopened = window.rpc("tab.reopen", json!({}));
+    assert_eq!(reopened["revived_live"], json!(true), "{reopened}");
+    assert_eq!(
+        reopened["session_id"].as_u64(),
+        Some(console.session),
+        "{reopened}"
+    );
+    window.focus_tab(&console);
+    assert!(
+        !window.has("ask-notice"),
+        "reopened console must not retain stale cancel notice"
+    );
+
+    let q2 = worker_a.ask(
+        &[],
+        &call(&[question("Q2", "After reopen?", &["Yes", "No"])]),
+    );
+    window.shows("ask-panel");
+    assert!(
+        !window.has("ask-notice"),
+        "new question after reopen must not be covered by stale cancel notice"
+    );
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(window.answer_of(q2)["result"], json!("answered"));
+
+    // Part B: Cancel front q3 while q4 waits behind it, then normal-close console.
+    // Closed console must leave daemon asking list while worker_b keeps its returned panel.
+    let mut q3 = worker_a.ask(
+        &[],
+        &call(&[question("Q3", "Front cancel?", &["Yes", "No"])]),
+    );
+    window.focus_tab(&console);
+    window.shows("ask-panel");
+    let q4 = worker_b.ask(
+        &[],
+        &call(&[question("Q4", "Queued survivor?", &["Yes", "No"])]),
+    );
+    window.shows("ask-queue-next");
+
+    let _ = q3.kill();
+    let _ = q3.wait();
+    window.shows("ask-notice");
+    hears(&mut window, &asking, &[console.session, worker_b.session]);
+
+    window.rpc("tab.close", json!({ "session_id": console.session }));
+    hears(&mut window, &asking, &[worker_b.session]);
+
+    window.focus_tab(&worker_b);
+    window.shows("ask-returned");
+    window.shows("ask-panel");
+    let_pass(&mut window, Duration::from_millis(600));
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(window.answer_of(q4)["result"], json!("answered"));
+
+    drop(daemon);
+}

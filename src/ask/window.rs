@@ -1990,4 +1990,71 @@ mod tests {
             Ok(2)
         );
     }
+
+    #[test]
+    fn handle_dead_session_clears_own_transient_state_and_daemon_panels_while_preserving_other_origins(
+    ) {
+        let ws = crate::Workspace::new(
+            "proj",
+            vec![
+                live_tab("/tmp/c", Some("console"), 1),
+                live_tab("/tmp/a", Some("worker-a"), 2),
+                live_tab("/tmp/b", Some("worker-b"), 3),
+            ],
+        );
+        let mut app = Rusterm::new(vec![ws]);
+        app.asks
+            .notices
+            .insert(1, vec!["console stale notice".to_owned()]);
+        app.asks.went_back.insert(1);
+        app.asks
+            .notice_origin
+            .insert(1, NoticeOrigin::Forwarded(Some(2)));
+        app.asks.notice_locked.insert(1);
+        app.asks
+            .returned
+            .insert(1, "console stale return".to_owned());
+        app.asks.answered.insert(1, (1, "old answer".to_owned()));
+        app.asks.waiting.push(make_waiting("fwd-a", 2, 1));
+        app.asks
+            .notices
+            .insert(3, vec!["worker-b notice".to_owned()]);
+        app.asks.notice_locked.insert(3);
+
+        let _ = handle_dead_session(
+            &mut app,
+            1,
+            "The workspace console closed. Your draft was returned.",
+        );
+
+        assert!(!app.asks.notices.contains_key(&1));
+        assert!(!app.asks.went_back.contains(&1));
+        assert!(!app.asks.notice_origin.contains_key(&1));
+        assert!(!app.asks.notice_locked.contains(&1));
+        assert!(!app.asks.returned.contains_key(&1));
+        assert!(!app.asks.answered.contains_key(&1));
+        assert!(!app.asks.panels().contains(&1));
+
+        assert!(app.asks.of(2).is_some());
+        assert!(app.asks.returned.contains_key(&2));
+        assert!(app.asks.panels().contains(&2));
+        assert!(app.asks.notices.contains_key(&3));
+        assert!(app.asks.notice_locked.contains(&3));
+        assert!(app.asks.panels().contains(&3));
+
+        // A dead tab present only in transient notice maps (no waiting questions)
+        // must still be reported by `orphans`.
+        let ws2 = crate::Workspace::new("proj", vec![live_tab("/tmp/a", Some("worker-a"), 2)]);
+        let mut notice_only = Rusterm::new(vec![ws2]);
+        notice_only
+            .asks
+            .notices
+            .insert(99, vec!["dead notice".to_owned()]);
+        notice_only.asks.notice_locked.insert(99);
+        assert!(
+            orphans(&notice_only).contains(&99),
+            "orphans must include dead tabs with transient notices: {:?}",
+            orphans(&notice_only)
+        );
+    }
 }
