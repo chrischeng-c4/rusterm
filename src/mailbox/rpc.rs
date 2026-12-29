@@ -273,6 +273,50 @@ fn to_lifecycle_pair(
     (profiles, converted)
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HubTestPoint {
+    WorkerJobDequeued,
+    AfterTrySendFullBeforeDirty,
+    AfterWorkerJobBeforeDirtyCheck,
+    AfterDirtyCheckEmptyBeforeRecv,
+}
+
+#[cfg(test)]
+type HubTestHook = dyn Fn(HubTestPoint) + Send + Sync;
+
+#[cfg(test)]
+std::thread_local! {
+    static HUB_TEST_HOOK: std::cell::RefCell<Option<Arc<HubTestHook>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct HubTestHookGuard(Option<Arc<HubTestHook>>);
+
+#[cfg(test)]
+impl HubTestHookGuard {
+    fn install(hook: Arc<HubTestHook>) -> Self {
+        let prev = HUB_TEST_HOOK.with(|slot| slot.borrow_mut().replace(hook));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for HubTestHookGuard {
+    fn drop(&mut self) {
+        HUB_TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+#[cfg(test)]
+fn fire_hub_hook(hook: &Option<Arc<HubTestHook>>, point: HubTestPoint) {
+    if let Some(f) = hook {
+        f(point);
+    }
+}
+
 /// Per-window in-memory mailbox authority hub + bounded sequential FIFO
 /// background worker. The UI thread only updates memory and enqueues jobs;
 /// SQLite open, lifecycle reconciliation, and transactions run exclusively
@@ -310,6 +354,8 @@ impl LiveMailHub {
             }),
         });
         let worker_shared = Arc::downgrade(&shared);
+        #[cfg(test)]
+        let worker_hook = HUB_TEST_HOOK.with(|slot| slot.borrow().clone());
         let _ = thread::Builder::new()
             .name("mail-worker".into())
             .spawn(move || {
@@ -317,16 +363,22 @@ impl LiveMailHub {
                     let Some(shared) = worker_shared.upgrade() else {
                         break;
                     };
+                    #[cfg(test)]
+                    fire_hub_hook(&worker_hook, HubTestPoint::WorkerJobDequeued);
                     match job {
                         WorkerJob::Mail(mail_job) => run_mail_job(&shared, *mail_job),
                         WorkerJob::Sync(profiles, routes) => {
                             run_sync_job(&shared, profiles, routes)
                         }
                     }
+                    #[cfg(test)]
+                    fire_hub_hook(&worker_hook, HubTestPoint::AfterWorkerJobBeforeDirtyCheck);
                     // Flush any lifecycle change that arrived while the queue was full.
                     while let Some((profiles, routes)) = shared.take_dirty_lifecycle() {
                         run_sync_job(&shared, profiles, routes);
                     }
+                    #[cfg(test)]
+                    fire_hub_hook(&worker_hook, HubTestPoint::AfterDirtyCheckEmptyBeforeRecv);
                 }
             });
         Arc::new(Self {
@@ -394,6 +446,11 @@ impl LiveMailHub {
         };
         if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(WorkerJob::Sync(profiles, routes)) {
             drop(sender_guard);
+            #[cfg(test)]
+            {
+                let hook = HUB_TEST_HOOK.with(|slot| slot.borrow().clone());
+                fire_hub_hook(&hook, HubTestPoint::AfterTrySendFullBeforeDirty);
+            }
             // Never silently lose a lifecycle change when the bounded queue is full;
             // the worker flushes `lifecycle_dirty` immediately after finishing the current job.
             self.shared
@@ -1116,6 +1173,258 @@ mod tests {
                 .iter()
                 .any(|a| a.tab_id == "tab-new" && a.state == crate::mailbox::RouteState::Open),
             "tab-new must remain open after old hub finishes: {addrs:?}"
+        );
+    }
+
+    const FIXED_RECIPIENT_ID: &str = "00000000-0000-4000-8000-0000000000c3";
+    const FIXED_RECIPIENT_NAME: &str = "fixed-target";
+
+    fn make_sync_snapshot(tab_b_name: &str, tab_b_open: bool) -> LiveMailSnapshot {
+        let pin_a = SpawnPin {
+            leader_pid: 4242,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_B.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: tab_b_name.to_owned(),
+                    numeric_session_id: Some(20),
+                    open: tab_b_open,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: FIXED_RECIPIENT_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: FIXED_RECIPIENT_NAME.to_owned(),
+                    numeric_session_id: Some(30),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        }
+    }
+
+    fn tab_b_route_name(store: &MailboxStore) -> String {
+        let caller = crate::mailbox::CallerIdentity {
+            channel: TEST_CHANNEL.to_owned(),
+            profile_id: TEST_PROFILE.to_owned(),
+            tab_id: TAB_A.to_owned(),
+            kind: crate::mailbox::CallerKind::Tab,
+        };
+        store
+            .addresses(&caller)
+            .expect("read addresses")
+            .into_iter()
+            .find(|a| a.tab_id == TAB_B)
+            .map(|a| a.name)
+            .expect("tab B route must exist")
+    }
+
+    #[test]
+    fn overflow_sync_after_last_drain_persists_latest_route_without_extra_mail() {
+        let temp = OwnedTempDir::new("overflow-lost-wake");
+        let store = init_store_pair(&temp);
+        store
+            .register_route(
+                TEST_PROFILE,
+                FIXED_RECIPIENT_ID,
+                "ws-tx",
+                FIXED_RECIPIENT_NAME,
+                Some(30),
+            )
+            .expect("register fixed recipient route");
+
+        let (step0_tx, step0_rx) = mpsc::sync_channel::<()>(1);
+        let step0_once = Arc::new(AtomicBool::new(false));
+        let (empty_tx, empty_rx) = mpsc::sync_channel::<()>(1);
+        let (resume_worker_tx, resume_worker_rx) = mpsc::sync_channel::<()>(1);
+        let resume_worker_rx = Arc::new(Mutex::new(resume_worker_rx));
+        let worker_jobs_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_jobs_for_hook = Arc::clone(&worker_jobs_done);
+        let resume_for_hook = Arc::clone(&resume_worker_rx);
+        let expected_queued = 1 + MAIL_QUEUE_CAPACITY;
+
+        let worker_hook: Arc<HubTestHook> = Arc::new(move |pt| match pt {
+            HubTestPoint::WorkerJobDequeued if !step0_once.swap(true, Ordering::SeqCst) => {
+                let _ = step0_tx.try_send(());
+            }
+            HubTestPoint::AfterWorkerJobBeforeDirtyCheck => {
+                worker_jobs_for_hook.fetch_add(1, Ordering::SeqCst);
+            }
+            HubTestPoint::AfterDirtyCheckEmptyBeforeRecv
+                if worker_jobs_for_hook.load(Ordering::SeqCst) == expected_queued =>
+            {
+                let _ = empty_tx.try_send(());
+                let rx = resume_for_hook
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                rx.recv_timeout(WAIT_LIMIT)
+                    .expect("release worker after producer sets dirty");
+            }
+            _ => {}
+        });
+        let _worker_guard = HubTestHookGuard::install(worker_hook);
+        let hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
+
+        // Hold `mail.lock` so the first sync job blocks inside the worker.
+        let lock_path = store.config().dir.join("mail.lock");
+        let lock_guard = FileLockGuard::lock_exclusive(&lock_path);
+
+        // Item 0: wait until the worker actually dequeued it so all 64 slots are free.
+        hub.update_snapshot(make_sync_snapshot("step-0", true));
+        step0_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must dequeue step-0 before filling queue");
+
+        // Fill all MAIL_QUEUE_CAPACITY queue slots: 1 real mail.send + (CAPACITY - 1) syncs.
+        let peer_a = PeerCred {
+            pid: 4242,
+            sid: 4242,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let (mail_reply_tx, mail_reply_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(99),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "synthetic-overflow-body",
+                    "key": "overflow-keep-1",
+                }),
+            },
+            reply: mail_reply_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        for i in 1..MAIL_QUEUE_CAPACITY {
+            hub.update_snapshot(make_sync_snapshot(&format!("queued-{i}"), true));
+        }
+
+        // Producer thread hits `TrySendError::Full` and pauses BEFORE setting `lifecycle_dirty`.
+        let (full_tx, full_rx) = mpsc::sync_channel::<()>(1);
+        let (go_dirty_tx, go_dirty_rx) = mpsc::sync_channel::<()>(1);
+        let go_dirty_rx = Arc::new(Mutex::new(go_dirty_rx));
+        let go_dirty_for_hook = Arc::clone(&go_dirty_rx);
+        let producer_hook: Arc<HubTestHook> = Arc::new(move |pt| {
+            if pt == HubTestPoint::AfterTrySendFullBeforeDirty {
+                let _ = full_tx.try_send(());
+                let rx = go_dirty_for_hook
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                rx.recv_timeout(WAIT_LIMIT)
+                    .expect("release producer after worker checks dirty empty");
+            }
+        });
+        let hub_for_producer = Arc::clone(&hub);
+        let producer = thread::spawn(move || {
+            let _guard = HubTestHookGuard::install(producer_hook);
+            hub_for_producer.update_snapshot(make_sync_snapshot("final-latest", true));
+        });
+
+        full_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("producer must hit TrySendError::Full");
+
+        // Release lock so worker drains the mail job and all queued syncs, then confirms
+        // `take_dirty_lifecycle()` returned `None` right before returning to `rx.recv()`.
+        drop(lock_guard);
+        let mail_resp = mail_reply_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("queued mail.send must complete and never be dropped");
+        assert!(mail_resp.ok, "queued mail.send must succeed: {mail_resp:?}");
+        empty_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must finish all queued jobs and see empty dirty check");
+
+        // Now release producer to set `lifecycle_dirty = true` AFTER the last empty check,
+        // wait for producer to finish, and only then let the worker proceed to `rx.recv()`.
+        go_dirty_tx.send(()).expect("resume producer");
+        producer.join().expect("join producer");
+        resume_worker_tx.send(()).expect("resume worker");
+
+        let deadline = std::time::Instant::now() + WAIT_LIMIT;
+        let mut observed = tab_b_route_name(&store);
+        while observed != "final-latest" && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+            observed = tab_b_route_name(&store);
+        }
+        assert_eq!(
+            observed, "final-latest",
+            "overflowed latest route update must persist without an extra mail.* request"
+        );
+    }
+
+    #[test]
+    fn overflow_sync_does_not_regress_latest_route_with_older_queued_sync() {
+        let temp = OwnedTempDir::new("overflow-no-regress");
+        let store = init_store_pair(&temp);
+
+        let (step0_tx, step0_rx) = mpsc::sync_channel::<()>(1);
+        let step0_once = Arc::new(AtomicBool::new(false));
+        let (drained_tx, drained_rx) = mpsc::sync_channel::<()>(1);
+        let worker_jobs_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_jobs_for_hook = Arc::clone(&worker_jobs_done);
+        let expected_queued = 1 + MAIL_QUEUE_CAPACITY;
+
+        let worker_hook: Arc<HubTestHook> = Arc::new(move |pt| match pt {
+            HubTestPoint::WorkerJobDequeued if !step0_once.swap(true, Ordering::SeqCst) => {
+                let _ = step0_tx.try_send(());
+            }
+            HubTestPoint::AfterWorkerJobBeforeDirtyCheck => {
+                let done = worker_jobs_for_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                if done == expected_queued {
+                    let _ = drained_tx.try_send(());
+                }
+            }
+            _ => {}
+        });
+        let _worker_guard = HubTestHookGuard::install(worker_hook);
+        let hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
+
+        let lock_path = store.config().dir.join("mail.lock");
+        let lock_guard = FileLockGuard::lock_exclusive(&lock_path);
+
+        // Item 0: wait until dequeued so all 64 slots are free before filling.
+        hub.update_snapshot(make_sync_snapshot("step-0", true));
+        step0_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must dequeue step-0 before filling queue");
+        // Fill all MAIL_QUEUE_CAPACITY queue slots with older snapshots.
+        for i in 1..=MAIL_QUEUE_CAPACITY {
+            hub.update_snapshot(make_sync_snapshot(&format!("old-{i}"), true));
+        }
+        // Overflow update sets `lifecycle_dirty = true` with the latest name.
+        hub.update_snapshot(make_sync_snapshot("latest-final", true));
+
+        drop(lock_guard);
+        drained_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must finish all queued jobs");
+
+        let deadline = std::time::Instant::now() + WAIT_LIMIT;
+        let mut observed = tab_b_route_name(&store);
+        while observed != "latest-final" && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+            observed = tab_b_route_name(&store);
+        }
+        assert_eq!(
+            observed, "latest-final",
+            "older queued sync jobs must not overwrite/regress the newer overflowed snapshot"
         );
     }
 }
