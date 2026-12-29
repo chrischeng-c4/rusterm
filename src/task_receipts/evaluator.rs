@@ -2,12 +2,13 @@
 
 use super::git_verify::{verify_code_delivery, verify_non_code_artifact, PrVerifier};
 use super::model::{
-    strict_ids_equal, AgentKind, CheckedRevision, LiveAgentInstance, ReceiptError, ResumeSupport,
-    RetentionReason, TaskState, UNDO_POOL_LIMIT,
+    strict_ids_equal, AgentKind, CheckedRevision, CloseEligibilityToken, LiveAgentInstance,
+    ReceiptError, ResumeSupport, RetentionReason, TaskState, UNDO_POOL_LIMIT,
 };
 use super::service::TaskReceiptService;
 use super::store::ReceiptStore;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +41,7 @@ pub struct LiveTabSnapshot {
     pub workspace_key: String,
     pub workspace_console_tab_id: Option<String>,
     pub tab_id: String,
+    pub work_root: PathBuf,
     pub numeric_session_id: Option<u64>,
     pub tab_name: String,
     pub is_console: bool,
@@ -58,6 +60,7 @@ pub struct LiveTabSnapshot {
     pub has_held_text: bool,
     pub input_box: InputBoxState,
     pub tab_reopen_epoch: u64,
+    pub active_task_generation: u64,
     pub live_instance: Option<LiveAgentInstance>,
     pub input_seq: u64,
     /// Signals that MUST NEVER make a tab closeable on their own.
@@ -77,6 +80,7 @@ pub struct EligibleTab {
     pub expected_input_seq: u64,
     pub expected_epoch: u64,
     pub expected_instance: LiveAgentInstance,
+    pub token: CloseEligibilityToken,
     pub summary: String,
 }
 
@@ -603,12 +607,28 @@ pub fn evaluate_candidates<S: ReceiptStore>(
                 tab_name: tab.tab_name.clone(),
                 agent_kind: tab.agent_kind,
                 resume_support: tab.agent_kind.resume_support(),
-                task_id: task.task_id,
-                assignment_id: task.assignment_id,
-                delivery_id: delivery.delivery_id,
+                task_id: task.task_id.clone(),
+                assignment_id: task.assignment_id.clone(),
+                delivery_id: delivery.delivery_id.clone(),
                 expected_input_seq: delivery.binding.input_seq,
                 expected_epoch: delivery.binding.tab_reopen_epoch,
-                expected_instance: delivery.binding.instance,
+                expected_instance: delivery.binding.instance.clone(),
+                token: CloseEligibilityToken {
+                    profile_id: tab.profile_id.clone(),
+                    workspace_key: tab.workspace_key.clone(),
+                    tab_id: tab.tab_id.clone(),
+                    console_tab_id: tab.workspace_console_tab_id.clone().unwrap_or_default(),
+                    server_work_root: tab.work_root.clone(),
+                    tab_reopen_epoch: delivery.binding.tab_reopen_epoch,
+                    task_generation: delivery.binding.task_generation,
+                    instance: delivery.binding.instance.clone(),
+                    task_id: task.task_id,
+                    assignment_id: task.assignment_id,
+                    delivery_id: delivery.delivery_id,
+                    decision_id: task.latest_decision_id.unwrap_or_default(),
+                    reviewed_revision_key: delivery.checked_revision.key(),
+                    input_seq: delivery.binding.input_seq,
+                },
                 summary: task.summary,
             });
         } else {

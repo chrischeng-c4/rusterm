@@ -107,6 +107,8 @@ pub struct CallerContext {
     pub tab_id: String,
     pub role: CallerRole,
     pub binding: Option<TabBinding>,
+    /// Server-derived canonical working root for this tab (never trusted from client payload).
+    pub work_root: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +182,25 @@ pub struct EvidenceRef {
     pub value: String,
 }
 
+/// Full binding token tying selection, Phase A evaluation, and Phase B close gate together.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseEligibilityToken {
+    pub profile_id: String,
+    pub workspace_key: String,
+    pub tab_id: String,
+    pub console_tab_id: String,
+    pub server_work_root: PathBuf,
+    pub tab_reopen_epoch: u64,
+    pub task_generation: u64,
+    pub instance: LiveAgentInstance,
+    pub task_id: String,
+    pub assignment_id: String,
+    pub delivery_id: String,
+    pub decision_id: String,
+    pub reviewed_revision_key: String,
+    pub input_seq: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub task_id: String,
@@ -188,9 +209,11 @@ pub struct TaskRecord {
     pub workspace_key: String,
     pub worker_tab_id: String,
     pub intended_console_tab_id: String,
+    pub server_work_root: PathBuf,
     pub work_kind: WorkKind,
     pub binding: TabBinding,
     pub state: TaskState,
+    pub version: u64,
     pub summary: String,
     pub latest_delivery_id: Option<String>,
     pub latest_decision_id: Option<String>,
@@ -283,12 +306,16 @@ pub enum ReceiptError {
     CallerIdentityMismatch,
     UnauthorizedReviewer,
     ConsoleChanged,
+    UntrustedWorkRoot,
     NotLatestAssignment,
     NotLatestDelivery,
     DeliveryAlreadyReturned,
     BlockedReportNotReviewable,
+    InvalidStateTransition,
     RevisionMismatch,
     UnknownIdentity,
+    DuplicateId,
+    VersionConflict,
     IdempotencyConflict,
     StoreUnavailable,
     StoreCorrupt,
@@ -336,6 +363,8 @@ pub enum RetentionReason {
     DaemonUnreachable,
     StoreError,
     UndoPoolLiveFull,
+    SelectionStale,
+    UntrustedWorkRoot,
 }
 
 impl RetentionReason {
@@ -379,6 +408,8 @@ impl RetentionReason {
             Self::DaemonUnreachable => "目前無法連線取得分頁狀態",
             Self::StoreError => "目前無法讀取驗收紀錄",
             Self::UndoPoolLiveFull => "最近關閉的可復原分頁已達 20 個上限",
+            Self::SelectionStale => "分頁任務已變更，請重新勾選",
+            Self::UntrustedWorkRoot => "工作目錄與預期不符",
         }
     }
 }

@@ -187,6 +187,7 @@ fn console_caller(ws: &str, tab_id: &str) -> CallerContext {
         tab_id: tab_id.to_owned(),
         role: CallerRole::Console,
         binding: None,
+        work_root: None,
     }
 }
 
@@ -197,6 +198,7 @@ fn worker_caller(ws: &str, tab_binding: TabBinding) -> CallerContext {
         tab_id: tab_binding.tab_id.clone(),
         role: CallerRole::Worker,
         binding: Some(tab_binding),
+        work_root: None,
     }
 }
 
@@ -206,6 +208,7 @@ fn live_tab(ws: &str, console_id: &str, tab_binding: &TabBinding, name: &str) ->
         workspace_key: ws.to_owned(),
         workspace_console_tab_id: Some(console_id.to_owned()),
         tab_id: tab_binding.tab_id.clone(),
+        work_root: PathBuf::new(),
         numeric_session_id: Some(10),
         tab_name: name.to_owned(),
         is_console: false,
@@ -224,6 +227,7 @@ fn live_tab(ws: &str, console_id: &str, tab_binding: &TabBinding, name: &str) ->
         has_held_text: false,
         input_box: InputBoxState::EmptyReadable,
         tab_reopen_epoch: tab_binding.tab_reopen_epoch,
+        active_task_generation: tab_binding.task_generation,
         live_instance: Some(tab_binding.instance.clone()),
         input_seq: tab_binding.input_seq,
         mailbox_read_only_signal: false,
@@ -1023,23 +1027,37 @@ fn cli_pr_verifier_works_with_stub_gh_and_glab_scripts() {
     let dir = TempDir::new("stubs");
     let repo = dir.path().join("repo");
     let (_, sha) = init_repo_with_feature_branch(&repo, "feat/stub");
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example-org/demo-repo.git",
+        ],
+    );
 
     let gh_ok = write_stub_script(
         dir.path(),
         "gh-ok",
         &format!(
-            r#"echo '[{{"number":321,"state":"MERGED","isDraft":false,"headRefOid":"{sha}","reviewDecision":"APPROVED"}}]'"#
+            r#"echo '[{{"number":321,"state":"merged","draft":false,"merged_at":"2026-12-29T10:00:00Z","head":{{"ref":"feat/stub","sha":"{sha}","repo":{{"full_name":"example-org/demo-repo"}}}},"base":{{"repo":{{"full_name":"example-org/demo-repo"}}}}}}]'"#
         ),
     );
     let glab_ok = write_stub_script(
         dir.path(),
         "glab-ok",
-        &format!(r#"echo '[{{"iid":77,"state":"merged","draft":false,"sha":"{sha}"}}]'"#),
+        &format!(
+            r#"echo '[{{"iid":77,"state":"merged","draft":false,"source_branch":"feat/stub","source_project_id":42,"target_project_id":42,"sha":"{sha}"}}]'"#
+        ),
     );
     let verifier = CliPrVerifier {
         gh_path: gh_ok,
         glab_path: glab_ok,
         search_path: vec![dir.path().to_path_buf()],
+        page_size: 20,
+        max_pages: 5,
+        timeout: std::time::Duration::from_secs(2),
     };
 
     assert_eq!(
@@ -1055,6 +1073,16 @@ fn cli_pr_verifier_works_with_stub_gh_and_glab_scripts() {
             pr_number: 321,
             head_oid: sha.clone(),
         }
+    );
+
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://gitlab.com/example-group/demo-repo.git",
+        ],
     );
     assert_eq!(
         verifier.check_branch(
@@ -1076,6 +1104,9 @@ fn cli_pr_verifier_works_with_stub_gh_and_glab_scripts() {
         gh_path: dir.path().join("does-not-exist-gh"),
         glab_path: dir.path().join("does-not-exist-glab"),
         search_path: vec![],
+        page_size: 20,
+        max_pages: 5,
+        timeout: std::time::Duration::from_secs(2),
     };
     assert_eq!(
         missing.check_branch(
@@ -1509,6 +1540,8 @@ fn retention_labels_are_plain_chinese_and_never_leak_canary_secrets() {
         RetentionReason::DaemonUnreachable,
         RetentionReason::StoreError,
         RetentionReason::UndoPoolLiveFull,
+        RetentionReason::SelectionStale,
+        RetentionReason::UntrustedWorkRoot,
     ];
     for reason in all_reasons {
         let label = reason.plain_label();
@@ -1519,4 +1552,723 @@ fn retention_labels_are_plain_chinese_and_never_leak_canary_secrets() {
         assert!(!label.contains("SQLite"));
         assert!(!label.contains("階段"));
     }
+}
+
+#[test]
+fn gap1_selection_token_drops_on_new_or_switched_accepted_task_without_keystrokes() {
+    let ws = "ws-bind";
+    let console_id = "tab-console";
+    let repo = TempDir::new("bind-repo");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/bind");
+    let store = MemoryStore::new();
+    let service = TaskReceiptService::new(store);
+    let tb1 = binding("tab-b1", AgentKind::Claude, 100, Some("conv-b1"), 1, 10);
+    let mut console = console_caller(ws, console_id);
+    console.work_root = Some(repo.path().to_path_buf());
+
+    // Assign, submit, accept task-1.
+    assign_submit_accept(
+        &service,
+        console_id,
+        ws,
+        "task-b1-1",
+        "asgn-b1-1",
+        "deliv-b1-1",
+        &tb1,
+        code_rev(repo.path(), "feat/bind", &sha),
+    );
+    let verifier = MapPrVerifier::new(vec![(
+        "feat/bind",
+        PrLookupOutcome::Merged {
+            pr_number: 501,
+            head_oid: sha.clone(),
+        },
+    )]);
+    let mut tab = live_tab(ws, console_id, &tb1, "feat/bind");
+    tab.work_root = repo.path().to_path_buf();
+
+    let snap1 = evaluate_candidates(&service, &verifier, std::slice::from_ref(&tab));
+    assert_eq!(snap1.eligible.len(), 1);
+    let mut sel = SelectionState::empty();
+    sel.toggle("tab-b1", &snap1);
+    assert_eq!(sel.selected_ids(), vec!["tab-b1".to_owned()]);
+
+    // Switch to a SECOND accepted task on the same tab with ZERO new keystrokes (input_seq unchanged = 10)!
+    let tb2 = binding("tab-b1", AgentKind::Claude, 100, Some("conv-b1"), 2, 10);
+    assign_submit_accept(
+        &service,
+        console_id,
+        ws,
+        "task-b1-2",
+        "asgn-b1-2",
+        "deliv-b1-2",
+        &tb2,
+        code_rev(repo.path(), "feat/bind", &sha),
+    );
+    tab.active_task_generation = 2;
+    let snap2 = evaluate_candidates(&service, &verifier, std::slice::from_ref(&tab));
+    assert_eq!(snap2.eligible.len(), 1);
+    let recomputed = sel.recompute_on_return(&snap2);
+    assert!(
+        recomputed.kept.is_empty() && recomputed.dropped.len() == 1,
+        "old selection MUST be dropped when switched to another accepted task with zero keystrokes"
+    );
+    assert!(recomputed.dropped[0]
+        .1
+        .contains(&RetentionReason::SelectionStale));
+
+    // Even if caller bypasses recompute_on_return and passes old selection into execute_close_plan:
+    let mut stale_sel = SelectionState::empty();
+    stale_sel.toggle("tab-b1", &snap1);
+    let owner = FakeTerminalOwner::new(std::slice::from_ref(&tab).to_vec(), Vec::new());
+    let exec = execute_close_plan(&service, &verifier, std::slice::from_ref(&tab), &stale_sel, &owner);
+    assert!(exec.closed.is_empty(), "stale selection token MUST NOT close tab");
+    assert!(exec.skipped[0]
+        .1
+        .contains(&RetentionReason::SelectionStale));
+}
+
+#[test]
+fn gap1_untrusted_work_root_and_phase_b_context_mismatch_block_close() {
+    let ws = "ws-root";
+    let console_id = "tab-console";
+    let trusted_repo = TempDir::new("trusted-repo");
+    let spoofed_repo = TempDir::new("spoofed-repo");
+    let (_, trusted_sha) = init_repo_with_feature_branch(trusted_repo.path(), "feat/root");
+    let (_, spoofed_sha) = init_repo_with_feature_branch(spoofed_repo.path(), "feat/root");
+
+    let service = TaskReceiptService::new(MemoryStore::new());
+    let tb = binding("tab-r1", AgentKind::Codex, 101, Some("conv-r1"), 1, 5);
+    let mut console = console_caller(ws, console_id);
+    console.work_root = Some(trusted_repo.path().to_path_buf());
+    service
+        .assign_task(
+            &console,
+            AssignRequest {
+                idempotency_key: "asgn-r1".to_owned(),
+                task_id: "task-r1".to_owned(),
+                assignment_id: "asgn-r1".to_owned(),
+                worker_tab_id: tb.tab_id.clone(),
+                worker_binding: tb.clone(),
+                work_kind: WorkKind::CodeChange,
+                summary: "trusted root check".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1,
+            },
+        )
+        .expect("assign");
+
+    // Worker tries submitting a commit from a DIFFERENT repo outside server work_root.
+    let mut worker = worker_caller(ws, tb.clone());
+    worker.work_root = Some(trusted_repo.path().to_path_buf());
+    let spoof_err = service
+        .submit_report(
+            &worker,
+            SubmitReportRequest {
+                idempotency_key: "sub-spoof-root".to_owned(),
+                task_id: "task-r1".to_owned(),
+                assignment_id: "asgn-r1".to_owned(),
+                delivery_id: "deliv-spoof-root".to_owned(),
+                report_kind: ReportKind::Delivery,
+                checked_revision: code_rev(spoofed_repo.path(), "feat/root", &spoofed_sha),
+                pr_hint: None,
+                checks: vec![],
+                evidence_refs: vec![],
+                unverified_parts: vec![],
+                summary: "spoofed repo".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 2,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(spoof_err, ReceiptError::UntrustedWorkRoot);
+
+    // Valid submit from trusted root, then Phase B mutates console/workspace/work_root.
+    let rev = code_rev(trusted_repo.path(), "feat/root", &trusted_sha);
+    let rev_key = rev.key();
+    service
+        .submit_report(
+            &worker,
+            SubmitReportRequest {
+                idempotency_key: "sub-ok-root".to_owned(),
+                task_id: "task-r1".to_owned(),
+                assignment_id: "asgn-r1".to_owned(),
+                delivery_id: "deliv-ok-root".to_owned(),
+                report_kind: ReportKind::Delivery,
+                checked_revision: rev,
+                pr_hint: None,
+                checks: vec![],
+                evidence_refs: vec![],
+                unverified_parts: vec![],
+                summary: "ok repo".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 3,
+            },
+        )
+        .expect("submit ok");
+    service
+        .review_delivery(
+            &console,
+            ReviewRequest {
+                idempotency_key: "rev-ok-root".to_owned(),
+                decision_id: "dec-ok-root".to_owned(),
+                task_id: "task-r1".to_owned(),
+                assignment_id: "asgn-r1".to_owned(),
+                delivery_id: "deliv-ok-root".to_owned(),
+                reviewed_revision_key: rev_key,
+                verdict: ReviewVerdict::Accept,
+                reason_code: "verified_delivery".to_owned(),
+                note: "ok".to_owned(),
+                current_workspace_console_tab_id: Some(console_id.to_owned()),
+                claimed_caller_tab_id: None,
+                now_ms: 4,
+            },
+        )
+        .expect("accept");
+
+    let verifier = MapPrVerifier::new(vec![(
+        "feat/root",
+        PrLookupOutcome::Merged {
+            pr_number: 502,
+            head_oid: trusted_sha,
+        },
+    )]);
+    let mut tab = live_tab(ws, console_id, &tb, "feat/root");
+    tab.work_root = trusted_repo.path().to_path_buf();
+    let snap = evaluate_candidates(&service, &verifier, std::slice::from_ref(&tab));
+    assert_eq!(snap.eligible.len(), 1);
+    let mut sel = SelectionState::empty();
+    sel.toggle("tab-r1", &snap);
+
+    for mutate in [
+        Box::new(|t: &mut LiveTabSnapshot| {
+            t.workspace_console_tab_id = Some("tab-other-console".to_owned())
+        }) as Box<dyn Fn(&mut LiveTabSnapshot)>,
+        Box::new(|t: &mut LiveTabSnapshot| t.work_root = spoofed_repo.path().to_path_buf()),
+        Box::new(|t: &mut LiveTabSnapshot| t.workspace_key = "ws-other".to_owned()),
+        Box::new(|t: &mut LiveTabSnapshot| t.profile_id = "other-profile".to_owned()),
+        Box::new(|t: &mut LiveTabSnapshot| t.active_task_generation = 99),
+    ] {
+        let owner = FakeTerminalOwner::new(std::slice::from_ref(&tab).to_vec(), Vec::new());
+        owner.mutate_tab("tab-r1", mutate);
+        let rep = execute_close_plan(&service, &verifier, std::slice::from_ref(&tab), &sel, &owner);
+        assert!(rep.closed.is_empty(), "Phase B must reject mutated binding");
+        assert!(owner.closed_tabs().is_empty());
+    }
+}
+
+#[test]
+fn gap2_auth_before_idempotency_profile_partition_duplicate_ids_and_atomic_concurrency() {
+    use std::sync::{Arc, Barrier};
+
+    let ws = "ws-p";
+    let console_a = "tab-console-a";
+    let console_b = "tab-console-b";
+    let service = Arc::new(TaskReceiptService::new(MemoryStore::new()));
+    let tb = binding("tab-p1", AgentKind::Claude, 110, Some("conv-p1"), 1, 3);
+
+    let req = AssignRequest {
+        idempotency_key: "shared-idem-key".to_owned(),
+        task_id: "same-task-id".to_owned(),
+        assignment_id: "same-asgn-id".to_owned(),
+        worker_tab_id: tb.tab_id.clone(),
+        worker_binding: tb.clone(),
+        work_kind: WorkKind::CodeChange,
+        summary: "profile default".to_owned(),
+        claimed_caller_tab_id: None,
+        now_ms: 10,
+    };
+
+    service
+        .assign_task(&console_caller(ws, console_a), req.clone())
+        .expect("assign default");
+
+    // Unauthorized worker replaying console's idempotency_key MUST be rejected BEFORE lookup!
+    let err = service
+        .assign_task(&worker_caller(ws, tb.clone()), req.clone())
+        .unwrap_err();
+    assert_eq!(err, ReceiptError::UnauthorizedReviewer);
+
+    // Same profile reusing task_id under a NEW idempotency key MUST fail with DuplicateId.
+    let mut dup_req = req.clone();
+    dup_req.idempotency_key = "different-key".to_owned();
+    dup_req.summary = "overwrite attempt".to_owned();
+    assert_eq!(
+        service
+            .assign_task(&console_caller(ws, console_a), dup_req)
+            .unwrap_err(),
+        ReceiptError::DuplicateId
+    );
+    assert_eq!(
+        service.get_task("default", "same-task-id").unwrap().summary,
+        "profile default"
+    );
+
+    // Different profile using the EXACT same task_id/assignment_id stays isolated!
+    let mut other_profile = console_caller(ws, console_b);
+    other_profile.profile_id = "work".to_owned();
+    let mut work_req = req.clone();
+    work_req.summary = "profile work".to_owned();
+    service
+        .assign_task(&other_profile, work_req)
+        .expect("assign work profile");
+    assert_eq!(
+        service.get_task("default", "same-task-id").unwrap().summary,
+        "profile default"
+    );
+    assert_eq!(
+        service.get_task("work", "same-task-id").unwrap().summary,
+        "profile work"
+    );
+
+    // Concurrent conflicting reviews (Accept vs Return): exactly ONE wins inside atomic tx.
+    let repo = TempDir::new("conc-repo");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/conc");
+    let rev = code_rev(repo.path(), "feat/conc", &sha);
+    let rev_key = rev.key();
+    service
+        .submit_report(
+            &worker_caller(ws, tb.clone()),
+            SubmitReportRequest {
+                idempotency_key: "sub-conc".to_owned(),
+                task_id: "same-task-id".to_owned(),
+                assignment_id: "same-asgn-id".to_owned(),
+                delivery_id: "deliv-conc".to_owned(),
+                report_kind: ReportKind::Delivery,
+                checked_revision: rev,
+                pr_hint: None,
+                checks: vec![],
+                evidence_refs: vec![],
+                unverified_parts: vec![],
+                summary: "conc delivery".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 20,
+            },
+        )
+        .expect("submit conc");
+
+    let barrier = Arc::new(Barrier::new(2));
+    let mut results = Vec::new();
+    std::thread::scope(|s| {
+        let s1 = Arc::clone(&service);
+        let b1 = Arc::clone(&barrier);
+        let k1 = rev_key.clone();
+        let h1 = s.spawn(move || {
+            b1.wait();
+            s1.review_delivery(
+                &console_caller(ws, console_a),
+                ReviewRequest {
+                    idempotency_key: "rev-accept".to_owned(),
+                    decision_id: "dec-accept".to_owned(),
+                    task_id: "same-task-id".to_owned(),
+                    assignment_id: "same-asgn-id".to_owned(),
+                    delivery_id: "deliv-conc".to_owned(),
+                    reviewed_revision_key: k1,
+                    verdict: ReviewVerdict::Accept,
+                    reason_code: "ok".to_owned(),
+                    note: "accept".to_owned(),
+                    current_workspace_console_tab_id: Some(console_a.to_owned()),
+                    claimed_caller_tab_id: None,
+                    now_ms: 30,
+                },
+            )
+        });
+
+        let s2 = Arc::clone(&service);
+        let b2 = Arc::clone(&barrier);
+        let k2 = rev_key.clone();
+        let h2 = s.spawn(move || {
+            b2.wait();
+            s2.review_delivery(
+                &console_caller(ws, console_a),
+                ReviewRequest {
+                    idempotency_key: "rev-return".to_owned(),
+                    decision_id: "dec-return".to_owned(),
+                    task_id: "same-task-id".to_owned(),
+                    assignment_id: "same-asgn-id".to_owned(),
+                    delivery_id: "deliv-conc".to_owned(),
+                    reviewed_revision_key: k2,
+                    verdict: ReviewVerdict::Return,
+                    reason_code: "fix".to_owned(),
+                    note: "return".to_owned(),
+                    current_workspace_console_tab_id: Some(console_a.to_owned()),
+                    claimed_caller_tab_id: None,
+                    now_ms: 30,
+                },
+            )
+        });
+        results.push(h1.join().unwrap());
+        results.push(h2.join().unwrap());
+    });
+    let oks = results.iter().filter(|r| r.is_ok()).count();
+    let errs = results.iter().filter(|r| r.is_err()).count();
+    assert_eq!((oks, errs), (1, 1), "exactly one conflicting review may win");
+}
+
+#[test]
+fn gap2_inconsistent_snapshot_retains_entire_batch() {
+    let ws = "ws-cons";
+    let console_id = "tab-console";
+    let repo1 = TempDir::new("cons-repo1");
+    let repo2 = TempDir::new("cons-repo2");
+    let (_, sha1) = init_repo_with_feature_branch(repo1.path(), "feat/c1");
+    let (_, sha2) = init_repo_with_feature_branch(repo2.path(), "feat/c2");
+    let service = TaskReceiptService::new(MemoryStore::new());
+    let tb1 = binding("tab-c1", AgentKind::Claude, 120, Some("conv-c1"), 1, 1);
+    let tb2 = binding("tab-c2", AgentKind::Agy, 121, Some("conv-c2"), 1, 1);
+    assign_submit_accept(
+        &service,
+        console_id,
+        ws,
+        "task-c1",
+        "asgn-c1",
+        "deliv-c1",
+        &tb1,
+        code_rev(repo1.path(), "feat/c1", &sha1),
+    );
+    assign_submit_accept(
+        &service,
+        console_id,
+        ws,
+        "task-c2",
+        "asgn-c2",
+        "deliv-c2",
+        &tb2,
+        code_rev(repo2.path(), "feat/c2", &sha2),
+    );
+
+    // Corrupt snapshot consistency: mark task-c1's latest decision as Return while state says Accepted.
+    service.store().mutate_snapshot_for_test(|snap| {
+        if let Some(dec) = snap.decisions.values_mut().find(|d| d.task_id == "task-c1") {
+            dec.verdict = ReviewVerdict::Return;
+        }
+    });
+
+    let verifier = MapPrVerifier::new(vec![
+        (
+            "feat/c1",
+            PrLookupOutcome::Merged {
+                pr_number: 601,
+                head_oid: sha1,
+            },
+        ),
+        (
+            "feat/c2",
+            PrLookupOutcome::Merged {
+                pr_number: 602,
+                head_oid: sha2,
+            },
+        ),
+    ]);
+    let tabs = vec![
+        live_tab(ws, console_id, &tb1, "feat/c1"),
+        live_tab(ws, console_id, &tb2, "feat/c2"),
+    ];
+    let snap = evaluate_candidates(&service, &verifier, &tabs);
+    assert_eq!(snap.store_error, Some(ReceiptError::StoreCorrupt));
+    assert!(snap.eligible.is_empty(), "entire batch must be retained on inconsistent store");
+    assert_eq!(snap.retained.len(), 2);
+}
+
+#[test]
+fn gap3_multi_task_independent_deliveries_and_strict_state_transitions() {
+    let ws = "ws-multi";
+    let console_id = "tab-console";
+    let repo = TempDir::new("multi-repo");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/multi");
+    let service = TaskReceiptService::new(MemoryStore::new());
+    let console = console_caller(ws, console_id);
+    let tb1 = binding("tab-m", AgentKind::Claude, 130, Some("conv-m"), 1, 7);
+    let tb2 = binding("tab-m", AgentKind::Claude, 130, Some("conv-m"), 2, 7);
+    let rev = code_rev(repo.path(), "feat/multi", &sha);
+    let rev_key = rev.key();
+
+    // Assign TWO tasks on the same tab.
+    for (tid, aid, tb) in [("t-m1", "a-m1", &tb1), ("t-m2", "a-m2", &tb2)] {
+        service
+            .assign_task(
+                &console,
+                AssignRequest {
+                    idempotency_key: format!("assign-{tid}"),
+                    task_id: tid.to_owned(),
+                    assignment_id: aid.to_owned(),
+                    worker_tab_id: tb.tab_id.clone(),
+                    worker_binding: tb.clone(),
+                    work_kind: WorkKind::CodeChange,
+                    summary: format!("work {tid}"),
+                    claimed_caller_tab_id: None,
+                    now_ms: 1,
+                },
+            )
+            .expect("assign");
+    }
+
+    // Strict transition: Assigned -> review MUST fail with InvalidStateTransition.
+    assert_eq!(
+        service
+            .review_delivery(
+                &console,
+                ReviewRequest {
+                    idempotency_key: "bad-early-rev".to_owned(),
+                    decision_id: "dec-early".to_owned(),
+                    task_id: "t-m1".to_owned(),
+                    assignment_id: "a-m1".to_owned(),
+                    delivery_id: "missing-d".to_owned(),
+                    reviewed_revision_key: rev_key.clone(),
+                    verdict: ReviewVerdict::Accept,
+                    reason_code: "ok".to_owned(),
+                    note: "no".to_owned(),
+                    current_workspace_console_tab_id: Some(console_id.to_owned()),
+                    claimed_caller_tab_id: None,
+                    now_ms: 2,
+                },
+            )
+            .unwrap_err(),
+        ReceiptError::InvalidStateTransition
+    );
+
+    // BOTH tasks on the same tab can independently submit deliveries!
+    for (tid, aid, did, tb) in [
+        ("t-m1", "a-m1", "d-m1", &tb1),
+        ("t-m2", "a-m2", "d-m2", &tb2),
+    ] {
+        service
+            .submit_report(
+                &worker_caller(ws, tb.clone()),
+                SubmitReportRequest {
+                    idempotency_key: format!("sub-{did}"),
+                    task_id: tid.to_owned(),
+                    assignment_id: aid.to_owned(),
+                    delivery_id: did.to_owned(),
+                    report_kind: ReportKind::Delivery,
+                    checked_revision: rev.clone(),
+                    pr_hint: None,
+                    checks: vec![],
+                    evidence_refs: vec![],
+                    unverified_parts: vec![],
+                    summary: format!("delivery {did}"),
+                    claimed_caller_tab_id: None,
+                    now_ms: 3,
+                },
+            )
+            .expect("independent multi-task submit must succeed");
+    }
+
+    // Accept t-m1 while t-m2 is still Submitted -> tab MUST stay retained!
+    service
+        .review_delivery(
+            &console,
+            ReviewRequest {
+                idempotency_key: "rev-m1".to_owned(),
+                decision_id: "dec-m1".to_owned(),
+                task_id: "t-m1".to_owned(),
+                assignment_id: "a-m1".to_owned(),
+                delivery_id: "d-m1".to_owned(),
+                reviewed_revision_key: rev_key.clone(),
+                verdict: ReviewVerdict::Accept,
+                reason_code: "ok".to_owned(),
+                note: "ok".to_owned(),
+                current_workspace_console_tab_id: Some(console_id.to_owned()),
+                claimed_caller_tab_id: None,
+                now_ms: 4,
+            },
+        )
+        .expect("accept t-m1");
+
+    // Strict transition: Accepted -> submit MUST fail.
+    assert_eq!(
+        service
+            .submit_report(
+                &worker_caller(ws, tb1.clone()),
+                SubmitReportRequest {
+                    idempotency_key: "sub-after-acc".to_owned(),
+                    task_id: "t-m1".to_owned(),
+                    assignment_id: "a-m1".to_owned(),
+                    delivery_id: "d-m1-extra".to_owned(),
+                    report_kind: ReportKind::Delivery,
+                    checked_revision: rev.clone(),
+                    pr_hint: None,
+                    checks: vec![],
+                    evidence_refs: vec![],
+                    unverified_parts: vec![],
+                    summary: "extra".to_owned(),
+                    claimed_caller_tab_id: None,
+                    now_ms: 5,
+                },
+            )
+            .unwrap_err(),
+        ReceiptError::InvalidStateTransition
+    );
+
+    let verifier = MapPrVerifier::new(vec![(
+        "feat/multi",
+        PrLookupOutcome::Merged {
+            pr_number: 700,
+            head_oid: sha,
+        },
+    )]);
+    let tab = live_tab(ws, console_id, &tb2, "feat/multi");
+    let snap_partial = evaluate_candidates(&service, &verifier, std::slice::from_ref(&tab));
+    assert!(snap_partial.eligible.is_empty());
+    assert!(snap_partial.retained[0]
+        .reasons
+        .contains(&RetentionReason::MultiTaskOpen));
+
+    // Accept t-m2 as well -> now ALL tasks accepted, tab becomes eligible!
+    service
+        .review_delivery(
+            &console,
+            ReviewRequest {
+                idempotency_key: "rev-m2".to_owned(),
+                decision_id: "dec-m2".to_owned(),
+                task_id: "t-m2".to_owned(),
+                assignment_id: "a-m2".to_owned(),
+                delivery_id: "d-m2".to_owned(),
+                reviewed_revision_key: rev_key,
+                verdict: ReviewVerdict::Accept,
+                reason_code: "ok".to_owned(),
+                note: "ok".to_owned(),
+                current_workspace_console_tab_id: Some(console_id.to_owned()),
+                claimed_caller_tab_id: None,
+                now_ms: 6,
+            },
+        )
+        .expect("accept t-m2");
+
+    let snap_all = evaluate_candidates(&service, &verifier, std::slice::from_ref(&tab));
+    assert_eq!(snap_all.eligible.len(), 1);
+}
+
+#[test]
+fn gap4_untracked_all_broken_git_never_clean_pr_pagination_fork_and_timeout() {
+    let dir = TempDir::new("gap4");
+    let repo = dir.path().join("repo");
+    let (_, sha) = init_repo_with_feature_branch(&repo, "feat/g4");
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example-org/demo-repo.git",
+        ],
+    );
+
+    // 1. Nested untracked file inside an untracked directory MUST be detected (--untracked-files=all).
+    fs::create_dir_all(repo.join("untracked_dir/deep")).expect("mkdir");
+    fs::write(repo.join("untracked_dir/deep/wip.txt"), "wip\n").expect("write wip");
+    let ok_verifier = MapPrVerifier::new(vec![(
+        "feat/g4",
+        PrLookupOutcome::Merged {
+            pr_number: 800,
+            head_oid: sha.clone(),
+        },
+    )]);
+    assert!(verify_code_delivery(&repo, "feat/g4", &sha, None, &ok_verifier)
+        .contains(&RetentionReason::DirtyWorktree));
+    fs::remove_dir_all(repo.join("untracked_dir")).expect("clean untracked_dir");
+
+    // 2. Non-code artifact inside a broken git directory MUST fail closed (WorktreeCheckFailed).
+    let broken_ws = dir.path().join("broken-ws");
+    fs::create_dir_all(&broken_ws).expect("broken ws");
+    let artifact_bytes = b"saved doc artifact\n";
+    let artifact_sha = sha256_hex(artifact_bytes);
+    fs::write(broken_ws.join("doc.md"), artifact_bytes).expect("write doc");
+    fs::write(broken_ws.join(".git"), "gitdir: /nonexistent/broken/gitdir\n").expect("broken .git");
+    assert!(verify_non_code_artifact(&broken_ws, Path::new("doc.md"), &artifact_sha)
+        .contains(&RetentionReason::WorktreeCheckFailed));
+
+    // 3. Fork PR MUST be ignored / rejected even when branch matches.
+    let gh_fork = write_stub_script(
+        dir.path(),
+        "gh-fork",
+        &format!(
+            r#"echo '[{{"number":801,"state":"closed","draft":false,"merged_at":"2026-12-29T10:00:00Z","head":{{"ref":"feat/g4","sha":"{sha}","repo":{{"full_name":"fork-user/demo-repo"}}}},"base":{{"repo":{{"full_name":"example-org/demo-repo"}}}}}}]'"#
+        ),
+    );
+    let fork_verifier = CliPrVerifier {
+        gh_path: gh_fork,
+        glab_path: dir.path().join("no-glab"),
+        search_path: vec![dir.path().to_path_buf()],
+        page_size: 2,
+        max_pages: 3,
+        timeout: std::time::Duration::from_secs(2),
+    };
+    assert_eq!(
+        fork_verifier.check_branch(
+            &repo,
+            "feat/g4",
+            Some(&PrHint {
+                provider: PrProvider::GitHub,
+                number: 801,
+            }),
+        ),
+        PrLookupOutcome::NotFound
+    );
+
+    // 4. Multi-page pagination: page 1 has unrelated closed PRs, page 2 has matching merged PR.
+    let gh_paged = write_stub_script(
+        dir.path(),
+        "gh-paged",
+        &format!(
+            r#"case "$*" in
+  *page=2*)
+    echo '[{{"number":802,"state":"closed","draft":false,"merged_at":"2026-12-29T10:00:00Z","head":{{"ref":"feat/g4","sha":"{sha}","repo":{{"full_name":"example-org/demo-repo"}}}},"base":{{"repo":{{"full_name":"example-org/demo-repo"}}}}}}]'
+    ;;
+  *)
+    echo '[{{"number":1,"state":"closed","draft":false,"merged_at":null,"head":{{"ref":"other-a","sha":"{sha}","repo":{{"full_name":"example-org/demo-repo"}}}},"base":{{"repo":{{"full_name":"example-org/demo-repo"}}}}}},{{"number":2,"state":"closed","draft":false,"merged_at":null,"head":{{"ref":"other-b","sha":"{sha}","repo":{{"full_name":"example-org/demo-repo"}}}},"base":{{"repo":{{"full_name":"example-org/demo-repo"}}}}}}]'
+    ;;
+esac"#
+        ),
+    );
+    let paged_verifier = CliPrVerifier {
+        gh_path: gh_paged,
+        glab_path: dir.path().join("no-glab"),
+        search_path: vec![dir.path().to_path_buf()],
+        page_size: 2,
+        max_pages: 3,
+        timeout: std::time::Duration::from_secs(2),
+    };
+    assert_eq!(
+        paged_verifier.check_branch(
+            &repo,
+            "feat/g4",
+            Some(&PrHint {
+                provider: PrProvider::GitHub,
+                number: 802,
+            }),
+        ),
+        PrLookupOutcome::Merged {
+            pr_number: 802,
+            head_oid: sha.clone(),
+        }
+    );
+
+    // 5. Real timeout: hanging stub gh MUST abort and return PrFailure::Timeout quickly.
+    let gh_hang = write_stub_script(dir.path(), "gh-hang", "sleep 5");
+    let hang_verifier = CliPrVerifier {
+        gh_path: gh_hang,
+        glab_path: dir.path().join("no-glab"),
+        search_path: vec![dir.path().to_path_buf()],
+        page_size: 2,
+        max_pages: 2,
+        timeout: std::time::Duration::from_millis(150),
+    };
+    let start = std::time::Instant::now();
+    assert_eq!(
+        hang_verifier.check_branch(
+            &repo,
+            "feat/g4",
+            Some(&PrHint {
+                provider: PrProvider::GitHub,
+                number: 999,
+            }),
+        ),
+        PrLookupOutcome::Failed(PrFailure::Timeout)
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "timeout took too long: {:?}",
+        start.elapsed()
+    );
 }

@@ -8,13 +8,15 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrFailure {
     ToolMissing,
     SignedOut,
     Offline,
     Timeout,
     InvalidOutput,
+    InvalidRemote,
+    PaginationLimitExceeded,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +44,9 @@ pub struct CliPrVerifier {
     pub gh_path: PathBuf,
     pub glab_path: PathBuf,
     pub search_path: Vec<PathBuf>,
+    pub page_size: usize,
+    pub max_pages: usize,
+    pub timeout: std::time::Duration,
 }
 
 impl PrVerifier for CliPrVerifier {

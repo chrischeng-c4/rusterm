@@ -173,6 +173,11 @@ impl MemoryStore {
         serde_json::to_string(&guard.snapshot).map_err(|_| ReceiptError::StoreCorrupt)
     }
 
+    pub fn mutate_snapshot_for_test(&self, f: impl FnOnce(&mut StoreSnapshot)) {
+        let mut guard = self.inner.lock().expect("memory store lock");
+        f(&mut guard.snapshot);
+    }
+
     pub fn restore_from_json(raw: &str) -> Result<Self, ReceiptError> {
         let snapshot: StoreSnapshot =
             serde_json::from_str(raw).map_err(|_| ReceiptError::StoreCorrupt)?;
