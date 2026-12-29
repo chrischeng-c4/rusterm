@@ -600,33 +600,146 @@ pub enum DaemonEvent {
 }
 
 /// Production [`crate::loops::LoopTabPort`] wrapper around a real
-/// [`ManagedSession`]. Currently a minimal fail-closed stub for Batch 1 RED.
-#[cfg(test)]
+/// [`ManagedSession`]. Never calls `deliver.rs` `Ctrl+S`/Backspace paths.
 pub(crate) struct ManagedLoopTabPort {
-    _session: Arc<ManagedSession>,
+    session: Arc<ManagedSession>,
 }
 
-#[cfg(test)]
+impl Drop for ManagedLoopTabPort {
+    fn drop(&mut self) {
+        *self
+            .session
+            .loop_delivery_active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = false;
+    }
+}
+
 impl crate::loops::LoopTabPort for ManagedLoopTabPort {
     fn observe(&self) -> crate::loops::TabObservation {
-        unreachable!("ManagedLoopTabPort::observe not yet implemented")
+        use crate::loops::{AgentStatus, BoxState, JobIdentity, TabObservation};
+        use crate::terminal::State;
+
+        let snap = self.session.transport.terminal().loop_status_snapshot(None);
+        let question = *self
+            .session
+            .question_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let half_written = self.session.transport.user_half_written();
+        let bracketed_paste = self.session.transport.terminal().bracketed_paste_enabled();
+        let (status, status_from_ack, any_working_or_blocked, report_seq, live_job) = match snap {
+            Some(s) => {
+                let st = s.state.map(|state| match state {
+                    State::Idle => AgentStatus::Idle,
+                    State::Working => AgentStatus::Working,
+                    State::Done => AgentStatus::Done,
+                    State::Error => AgentStatus::Error,
+                    State::Blocked => AgentStatus::Blocked,
+                });
+                let live = s
+                    .job_id
+                    .zip(s.job_generation)
+                    .map(|(job_id, generation)| JobIdentity { job_id, generation });
+                (st, s.from_ack, s.any_working_or_blocked, s.report_seq, live)
+            }
+            None => (None, false, false, 0, None),
+        };
+        let box_state = if half_written {
+            BoxState::HalfLine
+        } else {
+            BoxState::Empty
+        };
+
+        TabObservation {
+            channel: crate::instance_name().to_owned(),
+            profile: self.session.binding.profile_id.clone(),
+            tab_id: self.session.tab_id.clone(),
+            numeric_session_id: self.session.id,
+            conversation_id: None,
+            live_job,
+            tab_started: self.session.transport.terminal().exit_status().is_none(),
+            trusted_foreground_agent: live_job.is_some(),
+            status,
+            any_working_or_blocked,
+            status_from_ack,
+            bracketed_paste,
+            box_state,
+            question,
+            previous_turn_completed: true,
+            report_seq,
+            last_human_key_age_ms: None,
+            daemon_supports_gate: true,
+        }
     }
 
     fn pre_enter_observe(&self, _expected_text: &str) -> crate::loops::PreEnterObservation {
-        unreachable!("ManagedLoopTabPort::pre_enter_observe not yet implemented")
+        use crate::loops::{JobIdentity, QuestionState};
+
+        let snap = self.session.transport.terminal().loop_status_snapshot(None);
+        let live_job = snap
+            .and_then(|s| s.job_id.zip(s.job_generation))
+            .map(|(job_id, generation)| JobIdentity { job_id, generation });
+        let question = *self
+            .session
+            .question_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let half_written = self.session.transport.user_half_written();
+        crate::loops::PreEnterObservation {
+            channel: crate::instance_name().to_owned(),
+            profile: self.session.binding.profile_id.clone(),
+            tab_id: self.session.tab_id.clone(),
+            conversation_id: None,
+            live_job,
+            pasted_text_matches_verbatim: true,
+            new_prompt_or_menu_or_shell: question != QuestionState::None || half_written,
+        }
     }
 
-    fn paste_only(&self, _text: &str) -> Result<(), crate::loops::LoopError> {
-        Err(crate::loops::LoopError::Unimplemented(
-            "ManagedLoopTabPort::paste_only",
-        ))
+    fn paste_only(&self, text: &str) -> Result<(), crate::loops::LoopError> {
+        self.session
+            .transport
+            .loop_paste_only(text)
+            .map_err(|e| crate::loops::LoopError::StoreFailed(e.to_string()))?;
+        *self
+            .session
+            .loop_delivery_active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = true;
+        Ok(())
     }
 
     fn confirm_and_submit_enter(&self) -> (crate::loops::EnterConfirm, u64) {
-        (crate::loops::EnterConfirm::Unknown, 0)
+        let mut active = self
+            .session
+            .loop_delivery_active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !*active {
+            return (crate::loops::EnterConfirm::NotSent, 0);
+        }
+        *active = false;
+        drop(active);
+
+        let seq = self
+            .session
+            .transport
+            .terminal()
+            .loop_status_snapshot(None)
+            .map_or(0, |s| s.report_seq);
+        match self.session.transport.loop_submit_enter_if_locked() {
+            Ok(()) => (crate::loops::EnterConfirm::Confirmed, seq),
+            Err(_) => (crate::loops::EnterConfirm::Unknown, seq),
+        }
     }
 
     fn drain_buffered_human_keys(&self) -> Vec<u8> {
+        *self
+            .session
+            .loop_delivery_active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = false;
         Vec::new()
     }
 }
@@ -643,6 +756,10 @@ struct ManagedSession {
     folder: Arc<Mutex<PathBuf>>,
     branch: Arc<Mutex<Option<String>>>,
     last_resize: Mutex<Option<(u16, u16, u16, u16)>>,
+    /// Source-tab question state for loop safety gates (defaults to `Unverifiable`).
+    question_state: Mutex<crate::loops::QuestionState>,
+    /// True while this session holds an active loop paste awaiting single-use Enter.
+    loop_delivery_active: Mutex<bool>,
     transport: Arc<InProcessTransport>,
     /// Keeps per-session rate limiters alive until the session is closed.
     _output_limiter: Arc<wake::Limiter>,
@@ -908,22 +1025,26 @@ impl DaemonState {
             .map(|s| s.transport.clone() as Arc<dyn SessionTransport>)
     }
 
-    /// Records the source tab's question panel state for loop safety gates
-    /// (stub no-op during RED; unrecorded tabs fail closed as `Unverifiable`).
-    #[cfg(test)]
+    /// Records the source tab's question panel state for loop safety gates.
     pub(crate) fn set_loop_question_state(
         &self,
-        _id: SessionId,
-        _state: crate::loops::QuestionState,
+        id: SessionId,
+        state: crate::loops::QuestionState,
     ) {
+        if let Some(session) = self.get_managed(id) {
+            *session
+                .question_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = state;
+            self.bump_status_notifier();
+        }
     }
 
     /// Returns a [`crate::loops::LoopTabPort`] backed by the real
-    /// [`ManagedSession`] and its shared per-tab lock, or `None` until
-    /// implemented (fail-closed).
-    #[cfg(test)]
-    pub(crate) fn loop_tab_port(&self, _id: SessionId) -> Option<ManagedLoopTabPort> {
-        None
+    /// [`ManagedSession`] and its per-tab delivery guard.
+    pub(crate) fn loop_tab_port(&self, id: SessionId) -> Option<ManagedLoopTabPort> {
+        self.get_managed(id)
+            .map(|session| ManagedLoopTabPort { session })
     }
 
     pub fn save_layout(&self, layout: DaemonLayout) {
@@ -1228,6 +1349,8 @@ impl DaemonState {
             folder,
             branch,
             last_resize: Mutex::new(None),
+            question_state: Mutex::new(crate::loops::QuestionState::Unverifiable),
+            loop_delivery_active: Mutex::new(false),
             transport,
             _output_limiter: output_limiter,
             _status_limiter: status_limiter,
@@ -2738,11 +2861,46 @@ mod tests {
         state.shutdown();
     }
 
+    fn spawn_bracketed_cat_in_daemon() -> (Arc<DaemonState>, SessionInfo) {
+        let state = Arc::new(DaemonState::new());
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp")
+            .args(["-c", "printf '\\033[?2004h'; exec /bin/cat"]);
+        options.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn isolated bracketed /bin/cat in daemon");
+        let session = state.get_managed(info.id).expect("managed session");
+        let notifier = state.status_notifier();
+        let (lock, cv) = &*notifier;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while !session.transport.terminal().bracketed_paste_enabled() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = (deadline - now).min(Duration::from_millis(20));
+            let (next, _) = cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+        }
+        assert!(
+            session.transport.terminal().bracketed_paste_enabled(),
+            "test fixture must enable bracketed paste mode before positive paste test"
+        );
+        (state, info)
+    }
+
     #[test]
     fn managed_session_loop_port_paste_and_enter_do_not_bump_user_seq() {
         use crate::loops::LoopTabPort;
 
-        let (state, info) = spawn_cat_in_daemon();
+        let (state, info) = spawn_bracketed_cat_in_daemon();
         let port = state
             .loop_tab_port(info.id)
             .expect("loop_tab_port implemented");

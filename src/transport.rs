@@ -564,8 +564,13 @@ impl SessionTransport for InProcessTransport {
         if text.is_empty() {
             return Ok(());
         }
-        let bracketed = self.terminal.bracketed_paste_enabled();
-        let bytes = input::paste(text, bracketed);
+        if !self.terminal.bracketed_paste_enabled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "bracketed paste mode is disabled",
+            ));
+        }
+        let bytes = input::paste(text, true);
         self.terminal.write(&bytes)
     }
 
@@ -591,9 +596,26 @@ mod tests {
         InProcessTransport::new(terminal)
     }
 
+    fn spawn_bracketed_cat_transport() -> InProcessTransport {
+        let mut opts = SpawnOptions::new("/bin/sh", "/tmp")
+            .args(["-c", "printf '\\033[?2004h'; exec /bin/cat"]);
+        opts.alone();
+        let terminal = Terminal::spawn(opts, || {}).expect("spawn bracketed /bin/cat");
+        let transport = InProcessTransport::new(terminal);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !transport.terminal().bracketed_paste_enabled() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            transport.terminal().bracketed_paste_enabled(),
+            "test fixture must enable bracketed paste mode"
+        );
+        transport
+    }
+
     #[test]
     fn in_process_two_phase_loop_paste_and_enter_do_not_blind_submit_or_bump_user_seq() {
-        let transport = spawn_cat_transport();
+        let transport = spawn_bracketed_cat_transport();
         let seq_before = transport.user_input_seq();
 
         transport

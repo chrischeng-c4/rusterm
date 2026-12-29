@@ -719,35 +719,33 @@ impl Records {
         !self.kept.is_empty()
     }
 
-    /// Returns the raw loop-gate status snapshot, failing closed (`None`) when
-    /// no report exists or when `expected_job` does not match the recorded
-    /// `(PGID, leader born_us)` generation.
+    /// Returns the raw loop-gate status snapshot for the **root** foreground
+    /// record (`id == ""`), failing closed (`None`) when no root report exists
+    /// or when `expected_job` does not match the recorded `(PGID, leader born_us)`.
+    /// Subtask-only `Done` reports never masquerade as root completion.
     pub fn loop_status_snapshot(
         &self,
         expected_job: Option<(i32, u64)>,
     ) -> Option<LoopStatusSnapshot> {
-        let record = self
-            .list
-            .iter()
-            .max_by_key(|record| (record.state, record.updated))?;
+        let root = self.list.iter().find(|record| record.id.is_empty())?;
         let any_working_or_blocked = self
             .list
             .iter()
             .any(|r| matches!(r.state, State::Working | State::Blocked));
-        let job_id = record.sender.map(|job| job.unsigned_abs());
+        let job_id = root.sender.map(|job| job.unsigned_abs());
         let job_generation = match expected_job {
             Some((exp_pid, exp_born)) => {
-                if record.sender != Some(exp_pid) || record.leader_born != Some(exp_born) {
+                if root.sender != Some(exp_pid) || root.leader_born != Some(exp_born) {
                     return None;
                 }
                 Some(exp_born)
             }
-            None => record.leader_born,
+            None => root.leader_born,
         };
         Some(LoopStatusSnapshot {
-            report_seq: record.updated,
-            state: Some(record.state),
-            from_ack: record.from_ack,
+            report_seq: root.updated,
+            state: Some(root.state),
+            from_ack: root.from_ack,
             any_working_or_blocked,
             job_id,
             job_generation,
