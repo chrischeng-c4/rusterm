@@ -592,6 +592,13 @@ fn caller_cancel_locks_safe_notice_and_cmd_j_jumps_directly_to_next_queued_quest
     window.shows("ask-notice");
     assert_eq!(window.focused().as_deref(), Some("ask-notice"));
 
+    // Even past the 500ms fresh guard, safe notice remains locked until ⌘J/Esc/dismiss.
+    let_pass(&mut window, Duration::from_millis(600));
+    assert!(
+        !window.has("ask-option-0"),
+        "next queued question must remain locked under safe notice after 500ms"
+    );
+
     // Tab, repeated Enter, Space must stay locked on ask-notice and never answer q2.
     window.key(Key::Tab, Modifiers::default());
     window.key(Key::Enter, Modifiers::default());
@@ -610,6 +617,89 @@ fn caller_cancel_locks_safe_notice_and_cmd_j_jumps_directly_to_next_queued_quest
     window.press("ask-option-0");
     window.press("ask-send");
     assert_eq!(window.answer_of(q2)["answers"][0]["chosen"], json!(["C"]));
+    window.shows("ask-answered");
+    assert!(
+        window.has("ask-notice"),
+        "safe notice must remain visible alongside answered line"
+    );
+}
+
+#[test]
+fn closing_queued_source_b_does_not_lock_currently_shown_source_a() {
+    let mut window = Window::open();
+    let _console = window.first_caller();
+    let wa = window.open_tab(Some("worker-a"), false);
+    let wb = window.open_tab(Some("worker-b"), false);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    let qa = wa.ask(&[], &call(&[question("A", "Question A?", &["A1", "A2"])]));
+    window.until("qa shown", |w| w.texts().contains("Question A?"));
+    let qb = wb.ask(&[], &call(&[question("B", "Question B?", &["B1", "B2"])]));
+    window.until("qb queued", |w| w.texts().contains("Pending 1 / 2"));
+
+    // Close queued source B while A is actively displayed in console.
+    window.rpc(
+        "tab.close",
+        json!({ "session_id": wb.session, "force": true }),
+    );
+    assert_eq!(
+        window.answer_of(qb),
+        json!({ "result": "not_answered", "reason": "tab_closed" })
+    );
+    window.harness.draw();
+    assert!(
+        !window.has("ask-notice"),
+        "closing queued source B must not show a cancellation notice locking A"
+    );
+    assert!(
+        window.has("ask-option-0"),
+        "source A must remain immediately interactive without Cmd+J"
+    );
+    window.press("ask-option-0");
+    window.press("ask-send");
+    assert_eq!(
+        window.answer_of(qa),
+        json!({ "result": "answered", "answers": [{ "name": "A", "chosen": ["A1"], "own": "" }] })
+    );
+}
+
+#[test]
+fn console_close_return_guards_500ms_then_answers_exact_once() {
+    let mut window = Window::open();
+    let wa = window.first_caller();
+    let console = window.open_tab(Some("console"), false);
+
+    let asked = wa.ask(&[], &call(&[question("Ret", "Return me?", &["Yes", "No"])]));
+    window.focus_tab(&console);
+    window.shows("ask-panel");
+    window.write_own("exact-once-draft");
+
+    // Close console -> returns question to wa with 500ms FRESH guard.
+    window.rpc(
+        "tab.close",
+        json!({ "session_id": console.session, "force": true }),
+    );
+    window.focus_tab(&wa);
+    window.shows("ask-returned");
+    assert!(
+        !window.has("ask-send"),
+        "returned front question must be guarded from immediate interaction for 500ms"
+    );
+    let_pass(&mut window, Duration::from_millis(600));
+    window.press("ask-send");
+    let (code, out, err) = window.end_of(asked);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.lines().count(),
+        1,
+        "caller must receive exact-once reply: {out}"
+    );
+    let reply: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        reply,
+        json!({ "result": "answered", "answers": [{ "name": "Ret", "chosen": [], "own": "exact-once-draft" }] })
+    );
 }
 
 #[test]
