@@ -10,12 +10,12 @@ It is for choices only. It never asks for a permission of an agent, and an answe
 
 | Way | For |
 |---|---|
-| MCP tool `rusterm_ask_user` | an agent |
-| `rusterm ask [--timeout SECONDS]`, JSON on stdin, JSON on stdout | a shell, a script and, later, the hooks of [#469](https://github.com/chrischeng-c4/rusterm/issues/469) |
+| MCP tool `rusterm_ask_user` (optional `to`) | an agent |
+| `rusterm ask [--timeout SECONDS] [--to <tab>]`, JSON on stdin, JSON on stdout | a shell, a script and, later, the hooks of [#469](https://github.com/chrischeng-c4/rusterm/issues/469) |
 
 Both send the same request, `ask.user`, over the control socket, and both wait for the answer.
 
-The tab is the one that the caller runs in, told by the environment of the tab, as for the other commands ([control-plane.md](control-plane.md#profile-scope)). No argument names a tab. A program outside a Rusterm tab gets an error. As with every command, a program of the same user that sets these variables itself is taken at its word.
+The tab is the one that the caller runs in, told by the environment of the tab, as for the other commands ([control-plane.md](control-plane.md#profile-scope)). When the workspace has a live console tab, questions route there automatically; otherwise they stay in the caller's tab. An explicit `--to <tab>` or `to` is accepted only for that same workspace's live console ([question-forwarding.md](question-forwarding.md)). A program outside a Rusterm tab gets an error. As with every command, a program of the same user that sets these variables itself is taken at its word.
 
 With `RUSTERM_AGENT_CONTEXT=0`, which a tab gets when the integration is switched off, the MCP server does not offer the tool. The command stays.
 
@@ -80,6 +80,7 @@ With an error, `rusterm ask` ends with 1, the text is on stderr, and the MCP too
 | The window is older than this command and does not know `ask.user` | at once |
 | The question breaks a rule | at once |
 | The tab already has 4 calls that wait, or the window has 64 | at once |
+| `--to` / `to` does not name the caller's same-workspace live console | at once |
 | A private sign-in is in progress | at once |
 | The window does not take the question in 15 seconds (45 for the MCP tool) | then; it is not shown later |
 | The window ends or is restarted while the question waits | at once |
@@ -96,9 +97,9 @@ Restarting Rusterm replaces the window, so a question that waits is lost there, 
 
 ## In the window
 
-The base design is the artboards `Next-question-*` on the page "Current: Telemetry and agents" of the canvas [Rusterm Design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy). On 2026-12-29 the owner approved an updated flow from the interactive prototype. In this flow options stack in one column, a single choice moves on by itself, and the left and right arrows switch questions. The cloud canvas still needs to be updated to match.
+All three agents use Folio as the standard home for UI design. On 2026-12-29 the owner approved the updated question flow in Folio project **Rusterm Design** as `design-rusterm-ask-flow-466` v1 and workspace console forwarding as `design-rusterm-ask-forward-499` v1. In this flow options stack in one column, a single choice moves on by itself, and the left and right arrows switch questions. The earlier Claude Design artboards `Next-question-*` on the page "Current: Telemetry and agents" of [Rusterm Design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) remain as historical reference only.
 
-- One place only: below the terminal of the tab that asked. The Inspector shows only the state of its own tab, never a list.
+- One place only: below the terminal of the tab that asked, or below the workspace's live console tab when one is configured ([question-forwarding.md](question-forwarding.md)). The Inspector shows only the state of its own tab, never a list.
 - Several calls of one tab are shown one after the other, the oldest first.
 - While a tab has a question, it counts as waiting: in the sidebar, on the tab, in the count at the top, in `tab list` and `tab status`, and for ⌘J. Afterwards it shows again what its program reports.
 - A tab that is not shown, or a window that is not in front, gets the notification "needs an answer" when the tab starts to wait because of a question. A tab that waited before it was asked gets no second one. A question comes through also when the tab was notified a short time before; between two questions of a tab there are at least 5 seconds. In a sort by status or by use the tab moves as with any other change of its status.

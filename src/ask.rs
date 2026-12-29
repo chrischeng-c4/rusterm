@@ -61,16 +61,37 @@ pub(crate) struct Choice {
 
 /// The questions of a request, or which field breaks which rule.
 pub(crate) fn parse(input: &Value) -> Result<Vec<Question>, String> {
-    parse_within(input, QUESTION, DESCRIPTION)
+    parse_to(input)?;
+    parse_within(input, QUESTION, DESCRIPTION, true)
+}
+
+/// Validates the optional `to` field of a request (`rusterm ask --to` or MCP `to`).
+pub(crate) fn parse_to(input: &Value) -> Result<Option<String>, String> {
+    let Some(object) = input.as_object() else {
+        return Err("the request must be an object".to_owned());
+    };
+    match object.get("to") {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => Ok(Some(text(object, "to", "the request", 256, false)?)),
+    }
 }
 
 /// The same for a request of the hook of an agent's own tool.
 pub(crate) fn parse_hook(input: &Value) -> Result<Vec<Question>, String> {
-    parse_within(input, HOOK_QUESTION, HOOK_DESCRIPTION)
+    parse_within(input, HOOK_QUESTION, HOOK_DESCRIPTION, false)
 }
 
-fn parse_within(input: &Value, asks: usize, about: usize) -> Result<Vec<Question>, String> {
-    let input = object(input, "the request", &["questions"])?;
+fn parse_within(
+    input: &Value,
+    asks: usize,
+    about: usize,
+    allow_to: bool,
+) -> Result<Vec<Question>, String> {
+    let allowed: &[&str] = match allow_to {
+        true => &["questions", "to"],
+        false => &["questions"],
+    };
+    let input = object(input, "the request", allowed)?;
     let questions = array(input, "questions", "questions", QUESTIONS)?;
     let mut all: Vec<Question> = Vec::new();
     for (at, value) in questions.iter().enumerate() {
@@ -266,6 +287,7 @@ pub(crate) fn tool_definition() -> Value {
             "type": "object",
             "properties": {
                 "questions": {"type": "array", "items": question, "minItems": 1, "maxItems": 4},
+                "to": {"type": "string", "description": "Optional target tab. Accepted only when it names this workspace's live console tab."},
             },
             "required": ["questions"],
             "additionalProperties": false,
@@ -277,6 +299,7 @@ pub(crate) fn tool_definition() -> Value {
 pub(crate) fn run_cli(
     socket: &Path,
     take: Option<Duration>,
+    to: Option<String>,
     stdin: &mut impl Read,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
@@ -290,8 +313,14 @@ pub(crate) fn run_cli(
         if input.len() as u64 > INPUT {
             return Err(format!("the request has more than {INPUT} bytes"));
         }
-        let input: Value = serde_json::from_str(&input)
+        let mut input: Value = serde_json::from_str(&input)
             .map_err(|error| format!("the request is not JSON: {error}"))?;
+        if let Some(target) = to {
+            let Some(obj) = input.as_object_mut() else {
+                return Err("the request must be an object".to_owned());
+            };
+            obj.insert("to".into(), target.into());
+        }
         let patience = crate::control::limits().caller;
         let cancel = client::Cancel::default();
         client::ask(
@@ -331,5 +360,39 @@ mod tests {
         let (example, _) = after.split_once("\nJSON").expect("its end");
         let example: Value = serde_json::from_str(example).expect("JSON");
         super::parse(&example).expect("a question");
+    }
+
+    #[test]
+    fn tool_definition_exposes_optional_to_field() {
+        let def = super::tool_definition();
+        let props = def["inputSchema"]["properties"].as_object().expect("props");
+        assert_eq!(props["to"]["type"], "string");
+        let req = def["inputSchema"]["required"].as_array().expect("required");
+        assert!(!req.iter().any(|v| v == "to"), "to must be optional");
+    }
+
+    #[test]
+    fn parse_allows_optional_to_and_rejects_bad_to() {
+        let mut ok = serde_json::json!({
+            "questions": [{
+                "name": "Q",
+                "question": "Pick one?",
+                "options": [{"label": "A"}, {"label": "B"}]
+            }],
+            "to": "console"
+        });
+        assert_eq!(super::parse_to(&ok).unwrap().as_deref(), Some("console"));
+        super::parse(&ok).expect("valid request with optional to");
+
+        ok["to"] = serde_json::json!("   ");
+        assert!(super::parse_to(&ok).is_err());
+        assert!(super::parse(&ok).is_err());
+
+        ok["to"] = serde_json::json!("bad\nline");
+        assert!(super::parse_to(&ok).is_err());
+
+        ok["extra"] = serde_json::json!(true);
+        ok["to"] = serde_json::json!("console");
+        assert!(super::parse(&ok).is_err());
     }
 }
