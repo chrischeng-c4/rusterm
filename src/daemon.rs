@@ -1173,6 +1173,8 @@ struct ManagedSession {
     /// Each accepted `WriteUser` chunk stays a separate batch so `half_written`
     /// boundaries (e.g. `Ctrl+C`, `\r`) are preserved identically on replay.
     buffered_human_keys: Mutex<VecDeque<Vec<u8>>>,
+    #[cfg(test)]
+    before_unheld_write_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     transport: Arc<InProcessTransport>,
     /// Keeps per-session rate limiters alive until the session is closed.
     _output_limiter: Arc<wake::Limiter>,
@@ -1907,6 +1909,8 @@ impl DaemonState {
             loop_delivery_active: Mutex::new(false),
             loop_delivery_held: Mutex::new(false),
             buffered_human_keys: Mutex::new(VecDeque::new()),
+            #[cfg(test)]
+            before_unheld_write_hook: Mutex::new(None),
             transport,
             _output_limiter: output_limiter,
             _status_limiter: status_limiter,
@@ -2641,6 +2645,17 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
                             };
                         }
                     }
+                }
+            }
+            #[cfg(test)]
+            {
+                let hook = session
+                    .before_unheld_write_hook
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(hook) = hook {
+                    hook();
                 }
             }
             match session.transport.write_user(&bytes) {
@@ -5165,6 +5180,223 @@ mod tests {
             matches!(resp, DaemonResponse::Error { .. }),
             "writing to a closed session must explicitly return an error, never swallow silently"
         );
+        state.shutdown();
+    }
+
+    #[test]
+    fn replay_after_temporary_would_block_flushes_once_without_new_key_or_double_seq() {
+        let (state, info, capture) = spawn_capture_cat_in_daemon("wouldblock-flush");
+        let session = state.get_managed(info.id).expect("session");
+        let transport = state.get_transport(info.id).expect("transport");
+        let seq_before = transport.user_input_seq();
+
+        {
+            let _guard = state
+                .try_acquire_loop_delivery_lock(info.id)
+                .expect("acquire lock");
+            let r1 = dispatch_request(
+                &state,
+                DaemonRequest::WriteUser {
+                    id: info.id,
+                    bytes_b64: BASE64.encode(b"xy"),
+                },
+            );
+            let r2 = dispatch_request(
+                &state,
+                DaemonRequest::WriteUser {
+                    id: info.id,
+                    bytes_b64: BASE64.encode(b"z"),
+                },
+            );
+            assert!(matches!(r1, DaemonResponse::Ok));
+            assert!(matches!(r2, DaemonResponse::Ok));
+            assert_eq!(transport.user_input_seq(), seq_before + 2);
+            session
+                .transport
+                .terminal()
+                .set_test_force_would_block(true);
+        }
+
+        // While FIFO is temporarily blocked, bytes are retained and NOT written yet.
+        assert!(capture.read_bytes().is_empty());
+        assert_eq!(transport.user_input_seq(), seq_before + 2);
+
+        // FIFO becomes writable again: NO new WriteUser and NO manual retry!
+        session
+            .transport
+            .terminal()
+            .set_test_force_would_block(false);
+        let received = capture.wait_for_len(3, Duration::from_secs(1));
+        assert_eq!(
+            received, b"xyz",
+            "buffered keys must flush automatically once FIFO becomes writable again"
+        );
+        assert_eq!(
+            transport.user_input_seq(),
+            seq_before + 2,
+            "automatic replay must never double-count user_input_seq"
+        );
+        state.shutdown();
+    }
+
+    #[test]
+    fn write_user_between_lock_check_and_write_cannot_interleave_with_loop_delivery() {
+        let (state, info, _capture) = spawn_capture_cat_in_daemon("race-interleave");
+        let session = state.get_managed(info.id).expect("session");
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_cb = Arc::clone(&entered);
+        let release_cb = Arc::clone(&release);
+        *session
+            .before_unheld_write_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move || {
+            {
+                let (lock, cv) = &*entered_cb;
+                *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                cv.notify_all();
+            }
+            let (lock, cv) = &*release_cb;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*guard {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (next, _) = cv
+                    .wait_timeout(guard, deadline - now)
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next;
+            }
+        }));
+
+        let state_bg = Arc::clone(&state);
+        let sid = info.id;
+        let writer = thread::spawn(move || {
+            dispatch_request(
+                &state_bg,
+                DaemonRequest::WriteUser {
+                    id: sid,
+                    bytes_b64: BASE64.encode(b"H"),
+                },
+            )
+        });
+
+        // Wait until WriteUser has passed `*held == false` and paused right before write_user.
+        let reached_hook = {
+            let (lock, cv) = &*entered;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*guard {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (next, _) = cv
+                    .wait_timeout(guard, deadline - now)
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next;
+            }
+            *guard
+        };
+        assert!(
+            reached_hook,
+            "WriteUser must reach the bounded synchronization hook between lock check and write"
+        );
+
+        // Non-blocking probe of the actual shared `loop_delivery_held` mutex:
+        // avoids self-deadlock once WriteUser holds the mutex across write_user.
+        let lock_unavailable = match session.loop_delivery_held.try_lock() {
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Err(std::sync::TryLockError::Poisoned(p)) => *p.into_inner(),
+            Ok(g) => *g,
+        };
+        // Release the paused WriteUser thread before asserting so we never leak a waiter.
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cv.notify_all();
+        }
+        let write_resp = writer.join().expect("writer thread joined");
+        assert!(matches!(write_resp, DaemonResponse::Ok));
+        assert!(
+            lock_unavailable,
+            "loop delivery lock must be unavailable while an unbuffered WriteUser is in flight between lock check and write"
+        );
+        assert!(
+            state.try_acquire_loop_delivery_lock(info.id).is_some(),
+            "loop delivery lock must be acquirable again after WriteUser completes"
+        );
+        state.shutdown();
+    }
+
+    #[test]
+    fn write_user_on_would_block_with_leftover_does_not_both_retain_and_return_retryable_error() {
+        let (state, info, capture) = spawn_capture_cat_in_daemon("wouldblock-dup");
+        let session = state.get_managed(info.id).expect("session");
+        let transport = state.get_transport(info.id).expect("transport");
+        let seq_before = transport.user_input_seq();
+
+        {
+            let _guard = state
+                .try_acquire_loop_delivery_lock(info.id)
+                .expect("acquire lock");
+            let r1 = dispatch_request(
+                &state,
+                DaemonRequest::WriteUser {
+                    id: info.id,
+                    bytes_b64: BASE64.encode(b"a"),
+                },
+            );
+            assert!(matches!(r1, DaemonResponse::Ok));
+            session
+                .transport
+                .terminal()
+                .set_test_force_would_block(true);
+        }
+
+        let seq_after_a = transport.user_input_seq();
+        assert_eq!(seq_after_a, seq_before + 1);
+
+        let r2 = dispatch_request(
+            &state,
+            DaemonRequest::WriteUser {
+                id: info.id,
+                bytes_b64: BASE64.encode(b"b"),
+            },
+        );
+        session
+            .transport
+            .terminal()
+            .set_test_force_would_block(false);
+
+        let leftover_len: usize = session
+            .buffered_human_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(Vec::len)
+            .sum();
+
+        if matches!(r2, DaemonResponse::Error { .. }) {
+            // If caller receives an error (and may retry `b`), `b` must NOT
+            // have been silently retained and counted in the queue already.
+            assert_eq!(
+                transport.user_input_seq(),
+                seq_after_a,
+                "rejected WriteUser must not increment user_input_seq while returning Error"
+            );
+            assert_eq!(
+                leftover_len, 1,
+                "rejected WriteUser must not retain `b` alongside `a` when returning Error"
+            );
+        } else {
+            let received = capture.wait_for_len(2, Duration::from_secs(1));
+            assert_eq!(received, b"ab");
+            assert_eq!(transport.user_input_seq(), seq_before + 2);
+        }
         state.shutdown();
     }
 }

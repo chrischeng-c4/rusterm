@@ -222,6 +222,8 @@ struct Shared {
     /// Another thread changed the status. The I/O thread calls `status` for
     /// it.
     untold: AtomicBool,
+    #[cfg(test)]
+    force_would_block: AtomicBool,
 }
 
 impl Shared {
@@ -267,6 +269,10 @@ impl Shared {
         let mut input = self.input();
         if input.closed {
             return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        #[cfg(test)]
+        if self.force_would_block.load(Ordering::Acquire) {
+            return Err(std::io::ErrorKind::WouldBlock.into());
         }
         if input.bytes.len() + bytes.len() > INPUT_LIMIT {
             return Err(std::io::ErrorKind::WouldBlock.into());
@@ -355,6 +361,8 @@ impl Terminal {
             exited: Box::new(exited),
             untold: AtomicBool::new(false),
             status: Box::new(status),
+            #[cfg(test)]
+            force_would_block: AtomicBool::new(false),
         });
         let hangup_grace = options.hangup_grace;
         let thread = std::thread::Builder::new()
@@ -414,6 +422,16 @@ impl Terminal {
     /// has left 16 MiB unread.
     pub fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
         self.shared.write(bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_force_would_block(&self, blocked: bool) {
+        self.shared
+            .force_would_block
+            .store(blocked, Ordering::Release);
+        if !blocked {
+            self.shared.queue.wake();
+        }
     }
 
     /// Returns a lightweight cloneable writer handle for asynchronous PTY writes.
