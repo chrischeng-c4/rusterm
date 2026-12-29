@@ -602,6 +602,17 @@ impl Drop for LiveMailHub {
     }
 }
 
+const MAX_SYNC_RETRIES: u32 = 5;
+const SYNC_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(20);
+const SYNC_RETRY_MAX: std::time::Duration = std::time::Duration::from_millis(320);
+
+fn sync_retry_delay(attempt: u32) -> std::time::Duration {
+    let shift = attempt.saturating_sub(1).min(5);
+    SYNC_RETRY_BASE
+        .saturating_mul(1u32 << shift)
+        .min(SYNC_RETRY_MAX)
+}
+
 impl LiveMailHub {
     pub fn new(channel: String, store_dir: Option<PathBuf>) -> Arc<Self> {
         let epoch = store_dir.as_deref().map_or(0, next_root_epoch);
@@ -632,7 +643,54 @@ impl LiveMailHub {
             .spawn(move || {
                 #[cfg(test)]
                 let _worker_peer_guard = worker_peer_lookup.map(PeerLookupGuard::install);
-                while let Ok(job) = rx.recv() {
+                let mut retry_attempt: u32 = 0;
+                let mut retry_job: Option<(u64, Vec<String>, Vec<RouteSnapshot>)> = None;
+                loop {
+                    let received = match &retry_job {
+                        Some(_) if retry_attempt < MAX_SYNC_RETRIES => {
+                            let delay = sync_retry_delay(retry_attempt + 1);
+                            match rx.recv_timeout(delay) {
+                                Ok(job) => Ok(job),
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    let Some(shared) = worker_shared.upgrade() else {
+                                        break;
+                                    };
+                                    if let Some((gen, profiles, routes)) = retry_job.take() {
+                                        retry_attempt = retry_attempt.saturating_add(1);
+                                        if !run_sync_job(
+                                            &shared,
+                                            gen,
+                                            profiles.clone(),
+                                            routes.clone(),
+                                            #[cfg(test)]
+                                            &worker_hook,
+                                        ) && shared.is_current_authority()
+                                            && retry_attempt < MAX_SYNC_RETRIES
+                                        {
+                                            retry_job = Some((gen, profiles, routes));
+                                        } else {
+                                            retry_attempt = 0;
+                                        }
+                                    }
+                                    #[cfg(test)]
+                                    fire_hub_hook(
+                                        &worker_hook,
+                                        HubTestPoint::AfterDirtyCheckEmptyBeforeRecv,
+                                    );
+                                    continue;
+                                }
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                        _ => {
+                            retry_job = None;
+                            retry_attempt = 0;
+                            rx.recv()
+                        }
+                    };
+                    let Ok(job) = received else {
+                        break;
+                    };
                     let Some(shared) = worker_shared.upgrade() else {
                         break;
                     };
@@ -640,26 +698,36 @@ impl LiveMailHub {
                     #[cfg(test)]
                     fire_hub_hook(&worker_hook, HubTestPoint::WorkerJobDequeued);
                     match job {
-                        WorkerJob::Mail(mail_job) => run_mail_job(
-                            &shared,
-                            *mail_job,
-                            #[cfg(test)]
-                            &worker_hook,
-                        ),
+                        WorkerJob::Mail(mail_job) => {
+                            run_mail_job(
+                                &shared,
+                                *mail_job,
+                                #[cfg(test)]
+                                &worker_hook,
+                            );
+                        }
                         WorkerJob::Sync {
                             gen,
                             profiles,
                             routes,
                         } => {
                             if !shared.is_sync_stale(gen) {
-                                run_sync_job(
+                                if run_sync_job(
                                     &shared,
                                     gen,
-                                    profiles,
-                                    routes,
+                                    profiles.clone(),
+                                    routes.clone(),
                                     #[cfg(test)]
                                     &worker_hook,
-                                );
+                                ) {
+                                    retry_job = None;
+                                    retry_attempt = 0;
+                                } else if shared.is_current_authority() {
+                                    retry_attempt = retry_attempt.saturating_add(1);
+                                    if retry_attempt < MAX_SYNC_RETRIES {
+                                        retry_job = Some((gen, profiles, routes));
+                                    }
+                                }
                             }
                         }
                     }
@@ -669,14 +737,21 @@ impl LiveMailHub {
                     // channel is drained, preserving FIFO ordering for queued mail and
                     // preventing lost wakes or stale snapshot regression.
                     if let Some((gen, profiles, routes)) = shared.pending_lifecycle_to_flush() {
-                        run_sync_job(
+                        if run_sync_job(
                             &shared,
                             gen,
-                            profiles,
-                            routes,
+                            profiles.clone(),
+                            routes.clone(),
                             #[cfg(test)]
                             &worker_hook,
-                        );
+                        ) {
+                            retry_job = None;
+                            retry_attempt = 0;
+                        } else if shared.is_current_authority() && retry_attempt < MAX_SYNC_RETRIES
+                        {
+                            retry_attempt = retry_attempt.saturating_add(1);
+                            retry_job = Some((gen, profiles, routes));
+                        }
                     }
                     #[cfg(test)]
                     fire_hub_hook(&worker_hook, HubTestPoint::AfterDirtyCheckEmptyBeforeRecv);
@@ -1115,45 +1190,58 @@ impl LiveMailHub {
     }
 }
 
+/// Returns `true` when sync completed (or no further retry is appropriate
+/// because the hub was superseded or the store was never initialized), and
+/// `false` when a transient error occurred while pending deactivations remain.
 fn run_sync_job(
     shared: &HubShared,
     gen: u64,
     profiles: Vec<String>,
     routes: Vec<RouteSnapshot>,
     #[cfg(test)] worker_hook: &Option<Arc<HubTestHook>>,
-) {
+) -> bool {
     if !shared.is_current_authority() {
-        return;
+        return true;
     }
     let Some(store_dir) = shared.store_dir.clone() else {
-        return;
+        return true;
     };
+    let pending_deact = pending_root_deactivations(shared.store_dir.as_deref());
     // Never create a mailbox database for windows/users who have not initialized it.
-    if !store_dir.join(super::foundation::FORMAT_FILE).is_file() {
-        shared.ack_lifecycle_gen(gen);
-        return;
+    // Only `ErrorKind::NotFound` proves absence; permission/IO errors or unexpected
+    // file types keep pending state conservatively.
+    match std::fs::symlink_metadata(store_dir.join(super::foundation::FORMAT_FILE)) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return pending_deact.is_empty(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            shared.ack_lifecycle_gen(gen);
+            return true;
+        }
+        Err(_) => return pending_deact.is_empty(),
     }
     let Ok(store) = open_or_init_store(store_dir, &shared.channel) else {
-        return;
+        return pending_deact.is_empty();
     };
     let wait = LockWait::with_timeout(store.config().lock_timeout);
     let pair = to_lifecycle_pair(&profiles, &routes);
-    let pending_deact = pending_root_deactivations(shared.store_dir.as_deref());
     #[cfg(test)]
     fire_hub_hook(
         worker_hook,
         HubTestPoint::AfterPendingDeactCapturedBeforeReconcile,
     );
-    if store
-        .reconcile_lifecycle_with(&wait, || {
-            shared
-                .is_current_authority()
-                .then(|| (pair.0.clone(), pending_deact.clone(), pair.1.clone()))
-        })
-        .is_ok()
-    {
-        ack_root_deactivations(shared.store_dir.as_deref(), &pending_deact);
-        shared.ack_lifecycle_gen(gen);
+    match store.reconcile_lifecycle_with(&wait, || {
+        shared
+            .is_current_authority()
+            .then(|| (pair.0.clone(), pending_deact.clone(), pair.1.clone()))
+    }) {
+        Ok(committed_deact) => {
+            ack_root_deactivations(shared.store_dir.as_deref(), &committed_deact);
+            if shared.is_current_authority() {
+                shared.ack_lifecycle_gen(gen);
+            }
+            true
+        }
+        Err(_) => pending_deact.is_empty(),
     }
 }
 
@@ -1201,15 +1289,18 @@ fn run_mail_job(
         return;
     }
     let pending_deact = pending_root_deactivations(shared.store_dir.as_deref());
-    if let Err(err) =
-        store.reconcile_lifecycle_with(&wait, || shared.current_lifecycle_snapshot(&pending_deact))
+    let committed_deact = match store
+        .reconcile_lifecycle_with(&wait, || shared.current_lifecycle_snapshot(&pending_deact))
     {
-        let _ = job
-            .reply
-            .send(ControlResponse::err(job.id, err.to_string()));
-        return;
-    }
-    ack_root_deactivations(shared.store_dir.as_deref(), &pending_deact);
+        Ok(list) => list,
+        Err(err) => {
+            let _ = job
+                .reply
+                .send(ControlResponse::err(job.id, err.to_string()));
+            return;
+        }
+    };
+    ack_root_deactivations(shared.store_dir.as_deref(), &committed_deact);
     #[cfg(test)]
     fire_hub_hook(worker_hook, HubTestPoint::AfterReconcileBeforeMailRpc);
     struct HubAuthority<'a> {

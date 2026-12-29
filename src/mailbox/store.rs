@@ -1164,27 +1164,32 @@ impl MailboxStore {
     /// - Deactivated profiles (`active == 0`) are never resurrected.
     /// - Within profiles present in `active_profiles`, routes absent from `routes` that
     ///   are still `open` are marked `closed` with a bumped `rev`.
+    /// - Returns the exact list of explicitly deactivated profile IDs confirmed
+    ///   as `active = 0` in the committed transaction. When `snapshot()` returns
+    ///   `None` (epoch superseded or hub closed), no rows are modified and an
+    ///   empty `Vec` is returned so callers never ack unapplied deactivations.
     /// - Unchanged routes do not bump `rev` or touch the bell.
     pub fn reconcile_lifecycle_with<F>(
         &self,
         wait: &LockWait,
         snapshot: F,
-    ) -> Result<(), MailboxError>
+    ) -> Result<Vec<String>, MailboxError>
     where
         F: Fn() -> Option<(Vec<String>, Vec<String>, Vec<LifecycleRoute>)>,
     {
-        self.run_tx_reconcile_with_wait(
+        let ((_, confirmed_deactivated), _) = self.run_tx_reconcile_with_wait(
             wait,
             None,
             None,
-            |changed: &bool| *changed,
+            |(changed, _): &(bool, Vec<String>)| *changed,
             |engine, now_ms| {
                 let Some((active_profiles, explicit_deactivated, routes)) = snapshot() else {
-                    return Ok(false);
+                    return Ok((false, Vec::new()));
                 };
                 let active_set: std::collections::HashSet<&str> =
                     active_profiles.iter().map(String::as_str).collect();
                 let mut changed = false;
+                let mut confirmed_deactivated: Vec<String> = Vec::new();
 
                 let p_rows = engine.query("SELECT profile_id, active, rev FROM mail_profiles", &[])?;
                 let mut profiles: std::collections::HashMap<String, (bool, i64)> =
@@ -1217,6 +1222,7 @@ impl MailboxStore {
                                 &[SqlValue::Integer(now_ms), SqlValue::Text(pid.clone())],
                             )?;
                             profiles.insert(pid.clone(), (false, next_rev));
+                            confirmed_deactivated.push(pid.clone());
                             changed = true;
                         }
                         Some((false, _)) => {
@@ -1225,6 +1231,7 @@ impl MailboxStore {
                                 "UPDATE mail_routes SET state = 'closed', rev = rev + 1, updated_at_ms = ?1 WHERE profile_id = ?2 AND state <> 'closed'",
                                 &[SqlValue::Integer(now_ms), SqlValue::Text(pid.clone())],
                             )?;
+                            confirmed_deactivated.push(pid.clone());
                         }
                         None => {
                             engine.execute(
@@ -1232,6 +1239,7 @@ impl MailboxStore {
                                 &[SqlValue::Text(pid.clone()), SqlValue::Integer(now_ms)],
                             )?;
                             profiles.insert(pid.clone(), (false, 1));
+                            confirmed_deactivated.push(pid.clone());
                             changed = true;
                         }
                     }
@@ -1361,11 +1369,11 @@ impl MailboxStore {
                     }
                 }
 
-                Ok(changed)
+                Ok((changed, confirmed_deactivated))
             },
             |_| Ok(None),
         )?;
-        Ok(())
+        Ok(confirmed_deactivated)
     }
 
     pub fn send(
