@@ -313,7 +313,7 @@ fn page_tab(id: &str, name: &str, open: bool, muted: bool, waiting: bool, press:
     .on_press(press)
 }
 
-fn page_row(open: InspectorPage, session: &Session, state: Shared, ui: &Ui) -> V {
+fn page_row(open: InspectorPage, session: &Session, waiting: bool, state: Shared, ui: &Ui) -> V {
     let tabs: Vec<V> = if session.program == Program::Shell {
         vec![
             page_tab(
@@ -328,8 +328,8 @@ fn page_row(open: InspectorPage, session: &Session, state: Shared, ui: &Ui) -> V
                 "inspector-tab-questions",
                 "Questions",
                 open == InspectorPage::Questions,
-                false,
-                true,
+                !waiting,
+                waiting,
                 open_page(state, ui, InspectorPage::Questions),
             ),
         ]
@@ -355,8 +355,8 @@ fn page_row(open: InspectorPage, session: &Session, state: Shared, ui: &Ui) -> V
                 "inspector-tab-questions",
                 "Questions",
                 open == InspectorPage::Questions,
-                !session.asking,
-                session.asking,
+                !waiting,
+                waiting,
                 open_page(state, ui, InspectorPage::Questions),
             ),
         ]
@@ -375,9 +375,27 @@ fn page_row(open: InspectorPage, session: &Session, state: Shared, ui: &Ui) -> V
     .children(tabs)
 }
 
+/// Whether `session` should show the Questions tab in the Inspector page bar.
+pub(crate) fn has_questions_tab(app: &Rusterm, session: &Session) -> bool {
+    session.program != Program::Shell
+        || session.asking
+        || session.forwarded_waiting
+        || session.live.is_some_and(|id| app.asks.has_tab_panel(id))
+}
+
+/// Whether `session` should display the amber waiting indicator on Questions.
+pub(crate) fn has_waiting_indicator(app: &Rusterm, session: &Session) -> bool {
+    session.asking
+        || session.forwarded_waiting
+        || session
+            .live
+            .is_some_and(|id| app.asks.notices.contains_key(&id))
+}
+
 /// Adds the page row below the status line of an agent tab, or of a shell tab
-/// that is currently asking a question. On Processes or Questions it replaces
-/// the parts of the Overview.
+/// that has a question, forwarded card, or notice. Returns `Some((row, page))`
+/// when `Questions` is active so the Inspector can pin header/footer outside
+/// the outer scroll container.
 pub(crate) fn pages(
     app: &Rusterm,
     session: &Session,
@@ -385,20 +403,22 @@ pub(crate) fn pages(
     ui: &Ui,
     below_status: usize,
     parts: &mut Vec<V>,
-) {
-    if session.program == Program::Shell && !session.asking {
-        return;
+) -> Option<(V, V)> {
+    if !has_questions_tab(app, session) {
+        return None;
     }
+    let waiting = has_waiting_indicator(app, session);
     let effective =
         if session.program == Program::Shell && app.inspector_page == InspectorPage::Processes {
             InspectorPage::Overview
         } else {
             app.inspector_page
         };
-    let row = page_row(effective, session, state, ui);
+    let row = page_row(effective, session, waiting, state, ui);
     match effective {
         InspectorPage::Overview => {
             parts.insert(below_status, row);
+            None
         }
         InspectorPage::Processes => {
             let tab = ui.as_ref().and_then(|sessions| {
@@ -413,11 +433,14 @@ pub(crate) fn pages(
             parts.truncate(below_status);
             parts.push(row);
             parts.push(list(tab.as_ref(), now));
+            None
         }
         InspectorPage::Questions => {
             parts.truncate(below_status);
-            parts.push(row);
-            parts.push(crate::inspector::questions_page(session));
+            Some((
+                row,
+                crate::inspector::questions_page(app, session, state, ui),
+            ))
         }
     }
 }

@@ -977,7 +977,9 @@ fn main_area(app: &Rusterm, state: Shared, ui: &Ui) -> V {
                         }
                         body.extend(terminal_area(workspace.selected, session, state, ui));
                     }
-                    if app.inspector_shown() {
+                    if app.inspector_overlay() {
+                        children.push(overlay_inspector(app, session, body, state, ui));
+                    } else if app.inspector_shown() {
                         children.push(beside_inspector(app, session, body, state, ui));
                     } else {
                         children.extend(body);
@@ -1005,6 +1007,32 @@ fn main_area(app: &Rusterm, state: Shared, ui: &Ui) -> V {
         .shrink_to_fit_width()
         .shrink_to_fit_height();
     View::new(main).children([View::new(column).children(children), pad(MARGIN)])
+}
+
+/// The context row and the terminal at full width with a temporary narrow
+/// Inspector floating above the right edge so the terminal PTY never resizes.
+fn overlay_inspector(app: &Rusterm, session: &Session, body: Vec<V>, state: Shared, ui: &Ui) -> V {
+    let column = Node::new(Role::Group, "")
+        .styled(Style::column().grow(1.).clip(true))
+        .shrink_to_fit_width();
+    let overlay_w = inspector::panel_width(app.window.0, false);
+    let panel = Node::new(Role::Group, "")
+        .styled(
+            Style::column()
+                .absolute(Insets {
+                    left: Length::Auto,
+                    right: Length::Px(0.),
+                    top: Length::Px(0.),
+                    bottom: Length::Px(4.),
+                })
+                .width(Length::Px(overlay_w)),
+        )
+        .shrink_to_fit_height();
+    let panel = View::new(panel).children([inspector::panel(app, session, state, ui)]);
+    let row = Node::new(Role::Group, "")
+        .styled(Style::row().grow(1.).clip(true))
+        .shrink_to_fit_height();
+    View::new(row).children([View::new(column).children(body), panel])
 }
 
 /// The context row and the terminal with the Inspector at their right. Its
@@ -1219,10 +1247,6 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
                 state.0.with(|rusterm| rusterm.filter_focused.set(false));
             });
             parts.extend(pane(body));
-            let asked = state
-                .0
-                .with(|rusterm| crate::ask::panel::view(rusterm, session, state, ui));
-            parts.extend(asked.into_iter().flatten());
             if let Some(sessions) = ui.as_ref().filter(|_| live.has_start_field()) {
                 parts.push(crate::typed_ahead::field_view(sessions, &session.tab_id));
             }
@@ -2044,8 +2068,8 @@ fn tab(
 }
 
 fn context_row(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> V {
-    // What the window, the sidebar, the margin and the panel leave.
-    let panel = if app.inspector_shown() {
+    // What the window, the sidebar, the margin and the docked panel leave.
+    let panel = if app.inspector_shown() && !app.inspector_overlay() {
         inspector::WIDTH + inspector::SPACE
     } else {
         0.

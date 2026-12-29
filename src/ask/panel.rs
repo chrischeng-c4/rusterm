@@ -1,6 +1,6 @@
-//! The question below the terminal, as the artboards "Next: Questions of
-//! agents" and the 2026-12-29 interactive prototype draw it. Every control has
-//! a name for a screen reader, and none takes the keyboard by itself.
+//! The agent question panel mounted inside the Tab Inspector's Questions page
+//! (`docs/inspector-questions.md`). Every control has a name for a screen
+//! reader, and none takes the keyboard by itself.
 
 use std::rc::Rc;
 
@@ -23,28 +23,10 @@ use crate::sessions::Sessions;
 use crate::view::{control, gap, group, icon_button, pad, symbol, type_style, V};
 use crate::{Rusterm, Session, Shared, Ui};
 
-/// Below this room for the panel the option description wraps below its label.
-const NARROW: f32 = 640.;
-/// Short label+description character budget that fits cleanly on one wide row.
-const COMPACT_ROW_CHARS: usize = 56;
 /// Minimum height of each vertical option row.
 const OPTION_MIN_HEIGHT: f32 = 42.;
-/// Comfortable reading measure for stacked long option text on wide windows.
+/// Comfortable reading measure for stacked long option text.
 const LONG_OPTION_MAX_WIDTH: f32 = 620.;
-/// What the sidebar and the Inspector take from the window.
-const SIDEBAR: f32 = 264.;
-/// What the window shows above and below the terminal and the panel.
-const CHROME: f32 = 162.;
-/// Below this height of the window the panel takes a larger part of it.
-const SMALL: f32 = 700.;
-/// The rows of the terminal that the panel leaves, and the room around them.
-const ROWS: f32 = 6.;
-const AROUND_ROWS: f32 = 32.;
-/// What a notice above the panel takes.
-const NOTICE: f32 = 62.;
-/// The lowest height that the panel is held to: its header, its buttons and a
-/// little between them.
-const LOW: f32 = 150.;
 /// The width of the thumb of a scroll bar.
 const SCROLL_BAR: f32 = 10.;
 /// The notice. It takes the keyboard when the question that had it goes.
@@ -224,7 +206,14 @@ impl Of {
 
     fn to_terminal(&self) -> Action {
         let of = self.clone();
-        action(move || of.sessions.focus(Some(of.id)))
+        action(move || {
+            of.shared.1.update(|app| {
+                if !app.inspector_fits() {
+                    app.inspector_overlay_open = false;
+                }
+            });
+            of.sessions.focus(Some(of.id));
+        })
     }
 
     fn to_node(&self, node: String) -> Action {
@@ -371,17 +360,15 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
     }
     let wrap = View::new(
         Node::new(Role::Group, "")
-            .styled(Style::column().grow(1.).gap(4.))
-            .shrink_to_fit_width(),
+            .styled(Style::column().grow(1.).gap(6.))
+            .shrink_to_fit_width()
+            .shrink_to_fit_height(),
     )
     .children(shown)
     // The first one that is there: the notice, else the terminal.
     .restore_focus_in_subtree_on_removal(HOLD)
     .restore_focus_in_subtree_on_removal(terminal);
-    Some(vec![
-        group("", Style::row(), [pad(8.), wrap, pad(8.)]),
-        gap(4.),
-    ])
+    Some(vec![wrap])
 }
 
 /// Text that takes as many lines as it needs, with an optional stable ID.
@@ -482,7 +469,7 @@ fn body(one: &Waiting, parts: Vec<V>) -> V {
     let node = Node::new(Role::Group, "The question and its answers")
         .id(format!("ask-scroll-{}-{}", one.token, one.draft.at))
         .persistent_scrollbar()
-        .styled(Style::column().clip(true))
+        .styled(Style::column().grow(1.).clip(true))
         .shrink_to_fit_width()
         .shrink_to_fit_height();
     // The thumb of the scroll bar lies over what is at the right edge.
@@ -497,24 +484,10 @@ fn body(one: &Waiting, parts: Vec<V>) -> V {
         .accessibility_scroll_pages()
 }
 
-/// The most height of the panel: half of what it shares with the terminal, 60 %
-/// in a small window, and never the last rows of the terminal.
-fn height(app: &Rusterm) -> f32 {
-    let area = app.window.1 - CHROME;
-    let share = if app.window.1 < SMALL { 0.6 } else { 0.5 };
-    let rows = ROWS * crate::cells::line_height(app.font_size) + AROUND_ROWS;
-    let session = app.current().and_then(|ws| ws.current()?.live);
-    let notice = match session.is_some_and(|id| app.asks.notices.contains_key(&id)) {
-        true => NOTICE,
-        false => 0.,
-    };
-    (area * share).min(area - rows - notice).max(LOW)
-}
-
-/// The panel.
-fn panel(app: &Rusterm, name: String, parts: Vec<V>) -> V {
-    let mut style = frame_style(14.);
-    style.max_height = Length::Px(height(app));
+/// The panel inside the Tab Inspector. Header and footer stay fixed while
+/// only `body` scrolls.
+fn panel(name: String, parts: Vec<V>) -> V {
+    let style = frame_style(14.).grow(1.);
     let node = Node::new(Role::Group, name)
         .id("ask-panel")
         .styled(style)
@@ -564,31 +537,28 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
     } else {
         format!("{} asks", session.display_name())
     };
-    // With little room the names of several questions have a line of their
-    // own, always arranged horizontally.
-    let inline = count > 1 && !narrow(app);
-    let mut about = Vec::new();
+    // Inside the 320 px Inspector, stack queue/source metadata cleanly so it
+    // never clips beside Fold/Close.
+    let mut about_lines = Vec::new();
     if is_forwarded || queue_len > 1 {
-        about.push(whole(
+        about_lines.push(whole(
             line_of(&format!("Pending 1 / {queue_len}"), 12., WAITING, 600).id("ask-queue-count"),
         ));
     }
-    about.push(whole(line_of(&title, 13., ON_SURFACE, 500).id(
-        if is_forwarded {
+    about_lines.push(wrapped_id(
+        Some(if is_forwarded {
             "ask-source"
         } else {
             "ask-title"
-        },
-    )));
+        }),
+        &title,
+        type_style(13., ON_SURFACE, UI_FONT_FAMILY).font_weight(500),
+    ));
     if !is_forwarded {
-        about.push(whole(
-            line_of(
-                &format!("{}, {}", one.program.label(), ago(one)),
-                12.,
-                ON_SURFACE_VARIANT,
-                400,
-            )
-            .id("ask-by"),
+        about_lines.push(wrapped_id(
+            Some("ask-by"),
+            &format!("{}, {}", one.program.label(), ago(one)),
+            type_style(11., ON_SURFACE_VARIANT, UI_FONT_FAMILY),
         ));
     }
     if let Some(next_q) = app.asks.next_after(of.id) {
@@ -596,55 +566,21 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
             let next_name = app
                 .session_display_name(next_q.origin)
                 .unwrap_or_else(|| "worker".to_owned());
-            about.push(whole(
-                line_of(&format!("Next: {next_name}"), 12., ON_SURFACE_VARIANT, 400)
-                    .id("ask-queue-next"),
+            about_lines.push(wrapped_id(
+                Some("ask-queue-next"),
+                &format!("Next: {next_name}"),
+                type_style(11., ON_SURFACE_VARIANT, UI_FONT_FAMILY),
             ));
         }
     }
-    about.push(group("", Style::default().grow(1.), []));
-    if inline {
-        about.extend((0..count).map(|n| name_of(one, n, of, false)));
-    }
-    let about = group(
-        "",
-        Style::row()
-            .grow(1.)
-            .width(Length::Px(0.))
-            .align(Align::Center)
-            .gap(8.)
-            .clip(true),
-        about,
-    );
+    let about = column(2., about_lines);
     let console_live = app.workspace_console_for_session(of.id).live();
     let show_forward = !is_forwarded && console_live.is_some_and(|dest| dest != of.id);
     let fold_keys = of.clone();
     let close_keys = of.clone();
     let close_tab_to_first =
-        nav.at_question.is_some() && (count == 1 || inline || one.draft.editing.is_some());
+        nav.at_question.is_some() && (count == 1 || one.draft.editing.is_some());
     let mut head = vec![symbol("ask-symbol", MaterialSymbol::Help, WAITING), about];
-    if show_forward {
-        let fwd_keys = of.clone();
-        head.push(
-            word(
-                "ask-forward",
-                "Forward to console",
-                of.act_and_focus(Act::StartForwardConfirm, FocusAfter::ForwardConfirm, None),
-            )
-            .on_key(move |press| {
-                if let Some(action) = nav_key_action(&fwd_keys, nav, press) {
-                    return Some(action);
-                }
-                (unmodified(press) && !press.repeat && press.key == Key::Enter).then(|| {
-                    fwd_keys.act_and_focus(
-                        Act::StartForwardConfirm,
-                        FocusAfter::ForwardConfirm,
-                        None,
-                    )
-                })
-            }),
-        );
-    }
     head.push(
         icon_button(
             "ask-fold",
@@ -684,13 +620,35 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
     );
     let mut all = vec![group(
         "",
-        Style::row()
-            .height(Length::Px(32.))
-            .align(Align::Center)
-            .gap(8.)
-            .shrink(0.),
+        Style::row().align(Align::Start).gap(6.).shrink(0.),
         head,
     )];
+    if show_forward {
+        let fwd_keys = of.clone();
+        all.push(row(
+            8.,
+            [
+                word(
+                    "ask-forward",
+                    "Forward to console",
+                    of.act_and_focus(Act::StartForwardConfirm, FocusAfter::ForwardConfirm, None),
+                )
+                .on_key(move |press| {
+                    if let Some(action) = nav_key_action(&fwd_keys, nav, press) {
+                        return Some(action);
+                    }
+                    (unmodified(press) && !press.repeat && press.key == Key::Enter).then(|| {
+                        fwd_keys.act_and_focus(
+                            Act::StartForwardConfirm,
+                            FocusAfter::ForwardConfirm,
+                            None,
+                        )
+                    })
+                }),
+                group("", Style::default().grow(1.), []),
+            ],
+        ));
+    }
     if one.draft.confirming_forward {
         let console_name = console_live
             .and_then(|cid| app.session_display_name(cid))
@@ -742,15 +700,9 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
                 _ => None,
             }
         });
-        let bar = row(
-            10.,
+        let bar_actions = row(
+            8.,
             [
-                label(
-                    &format!("Move this question and draft to {console_name}?"),
-                    12.,
-                    ON_SURFACE,
-                    500,
-                ),
                 group("", Style::default().grow(1.), []),
                 cancel_btn,
                 confirm_btn,
@@ -759,22 +711,29 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
         all.push(frame(
             Node::new(Role::Group, "Forward to console"),
             "ask-forward-bar",
-            6.,
-            vec![bar],
+            8.,
+            vec![
+                plain(
+                    &format!("Move this question and draft to {console_name}?"),
+                    12.,
+                    ON_SURFACE,
+                ),
+                bar_actions,
+            ],
         ));
     }
-    if count > 1 && !inline {
+    if count > 1 {
         let names = (0..count).map(|n| name_of(one, n, of, true));
         let style = Style::row().height(Length::Px(32.)).gap(4.).shrink(0.);
         all.push(group("", style, names));
     }
     let (parts, buttons, shortcuts) = match at == count {
         true => list(one, of),
-        false => question(app, one, of),
+        false => question(one, of),
     };
     all.extend([body(one, parts), buttons, shortcuts]);
     let name = format!("Question of the agent in {}", session.display_name());
-    panel(app, name, all)
+    panel(name, all)
 }
 
 /// A line that does not wrap.
@@ -1045,15 +1004,6 @@ fn send_keys(
     }
 }
 
-/// Whether there is little room beside the sidebar and the Inspector.
-fn narrow(app: &Rusterm) -> bool {
-    let inspector = match app.inspector_shown() {
-        true => crate::inspector::WIDTH,
-        false => 0.,
-    };
-    app.window.0 - SIDEBAR - inspector < NARROW
-}
-
 fn shortcut_line(text: &str) -> V {
     group(
         "",
@@ -1093,7 +1043,7 @@ fn guarded_word(
 }
 
 /// The shown question with its choices, the line of buttons, and the shortcut hint.
-fn question(app: &Rusterm, one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
+fn question(one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
     let at = one.draft.at;
     let count = one.questions.len();
     let question = &one.questions[at];
@@ -1125,8 +1075,7 @@ fn question(app: &Rusterm, one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
         head.push(plain(notice, 12., WAITING));
     }
 
-    let is_narrow = narrow(app);
-    let choices = (0..options).map(|n| choice(one, n, of, is_narrow));
+    let choices = (0..options).map(|n| choice(one, n, of));
     let choices = View::new(
         Node::new(Role::Group, "Answers")
             .id("ask-answers")
@@ -1298,7 +1247,22 @@ fn own_field(one: &Waiting, of: &Of, shift_tab_option: Option<usize>) -> V {
                 return None;
             }
             match press.key {
-                Key::Escape => Some(keys.to_terminal()),
+                Key::Escape => {
+                    let keys = keys.clone();
+                    Some(action(move || {
+                        let narrow_target = keys.shared.0.with(|app| {
+                            (!app.inspector_fits()).then(|| super::window::first_node(app))
+                        });
+                        match narrow_target {
+                            // In narrow overlay mode, Esc blurs the text input back
+                            // to the panel first (keeping overlay and draft open).
+                            Some(Some(node)) => keys.sessions.focus_node(&node),
+                            Some(None) => keys.sessions.focus_node("inspector-close-btn"),
+                            // In wide docked mode, Esc returns focus to the terminal.
+                            None => keys.sessions.focus(Some(keys.id)),
+                        }
+                    }))
+                }
                 Key::Enter => Some(keys.goes(Act::SubmitOwn)),
                 // All four arrow keys stay with the text cursor.
                 _ => None,
@@ -1323,7 +1287,7 @@ fn own_field(one: &Waiting, of: &Of, shift_tab_option: Option<usize>) -> V {
     .children([pad(14.), input, pad(14.)])
 }
 
-fn choice(one: &Waiting, n: usize, of: &Of, is_narrow: bool) -> V {
+fn choice(one: &Waiting, n: usize, of: &Of) -> V {
     let count = one.questions.len();
     let question = &one.questions[one.draft.at];
     let choice = &question.options[n];
@@ -1333,41 +1297,10 @@ fn choice(one: &Waiting, n: usize, of: &Of, is_narrow: bool) -> V {
         false => (SURFACE_HIGH, OUTLINE, ON_SURFACE_VARIANT),
     };
 
-    let desc_chars = choice
-        .description
-        .as_deref()
-        .map_or(0, |d| d.chars().count());
-    let inline_row = !is_narrow && (choice.label.chars().count() + desc_chars <= COMPACT_ROW_CHARS);
     let label_id = format!("ask-option-{n}-label");
     let desc_id = format!("ask-option-{n}-desc");
 
-    let content = if inline_row {
-        let mut items = vec![once(
-            line_of(&choice.label, 13., ON_SURFACE, 500).id(&label_id),
-        )];
-        if choice.recommended {
-            items.push(chip("Recommended"));
-        }
-        if let Some(description) = &choice.description {
-            items.push(column(
-                0.,
-                [wrapped_id(
-                    Some(&desc_id),
-                    description,
-                    type_style(12., about, UI_FONT_FAMILY),
-                )],
-            ));
-        }
-        group(
-            "",
-            Style::row()
-                .grow(1.)
-                .width(Length::Px(0.))
-                .align(Align::Center)
-                .gap(8.),
-            items,
-        )
-    } else {
+    let content = {
         let mut title_row = vec![column(
             2.,
             [wrapped_id(
@@ -1445,12 +1378,6 @@ fn choice(one: &Waiting, n: usize, of: &Of, is_narrow: bool) -> V {
         .id(format!("ask-option-{n}"))
         .checked(picked)
         .shrink_to_fit_width();
-    let row_align = if inline_row {
-        Align::Center
-    } else {
-        Align::Start
-    };
-    let vpad = if inline_row { 8. } else { 10. };
     let inside = group(
         "",
         Style::column()
@@ -1458,9 +1385,9 @@ fn choice(one: &Waiting, n: usize, of: &Of, is_narrow: bool) -> V {
             .width(Length::Px(0.))
             .justify(Align::Center),
         [
-            gap(vpad),
-            group("", Style::row().align(row_align), parts),
-            gap(vpad),
+            gap(10.),
+            group("", Style::row().align(Align::Start), parts),
+            gap(10.),
         ],
     );
     let nav = NavCtx::for_waiting(one);
@@ -1692,6 +1619,12 @@ fn forwarded_strip(app: &Rusterm, fwd: &Waiting, of: &Of) -> V {
                     if let Some((ws_idx, tab_idx)) = crate::find_session_location(h, dest_id) {
                         h.selected = ws_idx;
                         h.workspaces[ws_idx].selected = tab_idx;
+                        if h.inspector_fits() {
+                            h.inspector_open = true;
+                        } else {
+                            h.inspector_overlay_open = true;
+                        }
+                        h.inspector_page = crate::process_page::InspectorPage::Questions;
                         node = super::window::first_node(h);
                     }
                 }
@@ -1703,11 +1636,16 @@ fn forwarded_strip(app: &Rusterm, fwd: &Waiting, of: &Of) -> V {
             }
         }),
     );
-    let line = row(
-        12.,
+    let head = row(
+        8.,
         [
             symbol("ask-forwarded-symbol", MaterialSymbol::Info, PRIMARY),
             lines,
+        ],
+    );
+    let footer = row(
+        8.,
+        [
             group("", Style::default().grow(1.), []),
             go.on_key(panel_escape(of)),
         ],
@@ -1716,7 +1654,7 @@ fn forwarded_strip(app: &Rusterm, fwd: &Waiting, of: &Of) -> V {
         Node::new(Role::Status, title),
         "ask-forwarded",
         10.,
-        vec![line],
+        vec![head, footer],
     )
 }
 
@@ -1779,6 +1717,9 @@ fn notice_escape(of: &Of) -> impl Fn(&KeyPress) -> Option<Action> + 'static {
             return Some(action(move || {
                 shared.1.update(|app| {
                     app.asks.notice_locked.remove(&id);
+                    if !app.inspector_fits() {
+                        app.inspector_overlay_open = false;
+                    }
                 });
                 sessions.focus(Some(id));
             }));
@@ -1853,11 +1794,18 @@ fn left(
     )
     .suppress_repeated_activation()
     .on_press(dismiss);
-    let line = row(
-        12.,
+    let head = group(
+        "",
+        Style::row().align(Align::Start).gap(8.),
         [
             symbol("ask-notice-symbol", MaterialSymbol::Info, ON_SURFACE),
             lines,
+        ],
+    );
+    let actions = row(
+        8.,
+        [
+            group("", Style::default().grow(1.), []),
             copy.on_key(notice_escape(of)),
             close.on_key(notice_escape(of)),
         ],
@@ -1865,17 +1813,20 @@ fn left(
     let keys = of.clone();
     let esc_shared = of.shared;
     let esc_id = of.id;
-    let style = frame_style(8.).shrink(0.);
+    let style = frame_style(10.).shrink(0.);
     let node = focusable(Role::Status, title, style)
         .id(HOLD)
         .tab_index(-1)
         .shrink_to_fit_width();
     View::new(node)
-        .children([line])
+        .children([head, actions])
         .on_key(move |press| match press.key {
             Key::Escape if unmodified(press) => {
                 esc_shared.1.update(|app| {
                     app.asks.notice_locked.remove(&esc_id);
+                    if !app.inspector_fits() {
+                        app.inspector_overlay_open = false;
+                    }
                 });
                 Some(keys.to_terminal())
             }

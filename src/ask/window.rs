@@ -547,6 +547,17 @@ impl Asks {
         all
     }
 
+    /// Whether `session` has any visible content for the Inspector Questions page
+    /// (an active request, a read-only waiting card, a cancellation notice, a
+    /// return banner, or a brief answered confirmation).
+    pub(crate) fn has_tab_panel(&self, session: SessionId) -> bool {
+        self.of(session).is_some()
+            || self.forwarded_from(session).is_some()
+            || self.notices.contains_key(&session)
+            || self.returned.contains_key(&session)
+            || self.answered.contains_key(&session)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.waiting.is_empty()
     }
@@ -684,6 +695,14 @@ pub(crate) fn unlock_notice(app: &mut Rusterm, id: SessionId) -> bool {
         return true;
     }
     false
+}
+
+/// Arms the brief Enter confirmation guard on `id`'s front question after an
+/// explicit `⌘J` jump so a stray or held key cannot submit immediately.
+pub(crate) fn arm_enter_guard(app: &mut Rusterm, id: SessionId) {
+    if let Some(one) = app.asks.of_mut(id) {
+        one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
+    }
 }
 
 /// Atomically cleans up or returns every question owned by or displayed on `id`.

@@ -1616,6 +1616,9 @@ pub struct Rusterm {
     /// Whether the user has the Tab Inspector open. A narrow window hides it
     /// and keeps this.
     pub inspector_open: bool,
+    /// Whether the temporary narrow overlay Inspector is currently open
+    /// (transient, never persisted).
+    pub(crate) inspector_overlay_open: bool,
     /// The page of the Inspector for agent tabs.
     inspector_page: process_page::InspectorPage,
     /// The changed files of the folders that the Inspector showed.
@@ -1727,6 +1730,7 @@ impl Rusterm {
             history: serde_json::Value::Null,
             telemetry_open: false,
             inspector_open: false,
+            inspector_overlay_open: false,
             plain_terminal: false,
             inspector_page: Default::default(),
             changes: Default::default(),
@@ -1749,8 +1753,17 @@ impl Rusterm {
         inspector::fits(self.window.0, self.font_size)
     }
 
+    /// Whether the Inspector is currently shown as a temporary narrow overlay.
+    fn inspector_overlay(&self) -> bool {
+        !self.inspector_fits() && self.inspector_overlay_open
+    }
+
     fn inspector_shown(&self) -> bool {
-        self.inspector_open && self.inspector_fits()
+        if self.inspector_fits() {
+            self.inspector_open
+        } else {
+            self.inspector_overlay_open
+        }
     }
 
     fn inspected(&self) -> Option<&Session> {
@@ -1764,8 +1777,12 @@ impl Rusterm {
         let session = self.inspected()?;
         // The Processes page of an agent tab and the Questions page of an
         // agent or asking shell tab have no changes line.
+        let shell_has_questions = session.asking
+            || session.forwarded_waiting
+            || session.live.is_some_and(|id| self.asks.has_tab_panel(id));
         let shown = (session.program == Program::Shell
-            && !(session.asking && self.inspector_page == process_page::InspectorPage::Questions))
+            && !(shell_has_questions
+                && self.inspector_page == process_page::InspectorPage::Questions))
             || self.inspector_page == process_page::InspectorPage::Overview;
         session.path.clone().filter(|_| shown)
     }
@@ -4470,7 +4487,16 @@ fn view_of(
         }
         let changed = state.with(|rusterm| rusterm.window != (width, height));
         if changed {
-            set_state.update(|rusterm| rusterm.window = (width, height));
+            set_state.update(|rusterm| {
+                let was_wide = rusterm.inspector_fits();
+                rusterm.window = (width, height);
+                let is_wide = rusterm.inspector_fits();
+                // Auto-collapse overlay when crossing the wide/narrow threshold,
+                // keeping `inspector_open` intact for docked wide mode.
+                if was_wide != is_wide {
+                    rusterm.inspector_overlay_open = false;
+                }
+            });
         }
         changed
     });
@@ -6150,8 +6176,8 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
     })
 }
 
-/// Opens or closes the Tab Inspector. In a window without room for it, and
-/// so with the button off, it does nothing.
+/// Opens or closes the Tab Inspector. In a narrow window it toggles the
+/// temporary right-side overlay without resizing the terminal.
 fn set_inspector((_, set_state): Shared, ui: &Ui, open: Option<bool>) -> Action {
     let ui = ui.clone();
     action(move || {
@@ -6159,6 +6185,8 @@ fn set_inspector((_, set_state): Shared, ui: &Ui, open: Option<bool>) -> Action 
         set_state.update(|rusterm| {
             if rusterm.inspector_fits() {
                 rusterm.inspector_open = open.unwrap_or(!rusterm.inspector_open);
+            } else {
+                rusterm.inspector_overlay_open = open.unwrap_or(!rusterm.inspector_overlay_open);
             }
             shown = rusterm.shown_live();
         });
@@ -6683,27 +6711,32 @@ fn shortcuts(
         ));
     }
     // Only bind Escape as an application shortcut when a non-modal overlay
-    // (telemetry or search bar) is open and no modal dialog is active; when a
-    // modal dialog is open, Escape must pass through to Surface's Event::Cancel.
+    // (telemetry, search bar, or narrow Inspector overlay) is open and no
+    // modal dialog is active; when a modal dialog is open, Escape must pass
+    // through to Surface's Event::Cancel.
     if state.with(|rusterm| {
-        !rusterm.has_modal_open() && (rusterm.telemetry_open || rusterm.search_open)
+        !rusterm.has_modal_open()
+            && (rusterm.telemetry_open || rusterm.search_open || rusterm.inspector_overlay())
     }) {
         let ui = ui.clone();
         shortcuts.push(Shortcut::new(
             Key::Escape,
             Modifiers::default(),
             action(move || {
-                let (close_telemetry_now, close_search_now) = state.with(|rusterm| {
-                    if rusterm.has_modal_open() {
-                        (false, false)
-                    } else if rusterm.telemetry_open {
-                        (true, false)
-                    } else if rusterm.search_open {
-                        (false, true)
-                    } else {
-                        (false, false)
-                    }
-                });
+                let (close_telemetry_now, close_search_now, close_overlay_now) =
+                    state.with(|rusterm| {
+                        if rusterm.has_modal_open() {
+                            (false, false, false)
+                        } else if rusterm.telemetry_open {
+                            (true, false, false)
+                        } else if rusterm.search_open {
+                            (false, true, false)
+                        } else if rusterm.inspector_overlay() {
+                            (false, false, true)
+                        } else {
+                            (false, false, false)
+                        }
+                    });
                 if close_telemetry_now {
                     let mut shown = None;
                     set_state.update(|rusterm| {
@@ -6727,6 +6760,15 @@ fn shortcuts(
                         }
                         sessions.focus(shown);
                     }
+                } else if close_overlay_now {
+                    let mut shown = None;
+                    set_state.update(|rusterm| {
+                        rusterm.inspector_overlay_open = false;
+                        shown = rusterm.shown_live();
+                    });
+                    if let Some(sessions) = &ui {
+                        sessions.focus(shown);
+                    }
                 }
             }),
         ));
@@ -6735,7 +6777,8 @@ fn shortcuts(
 }
 
 /// `⌘J`: unlock a safe cancellation notice straight into the next queued
-/// question on this tab, or jump to the next tab that waits.
+/// question on this tab, or jump to the next tab that waits, opening its
+/// Inspector on the Questions page when an ask request is waiting.
 fn next_waiting(state: Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
@@ -6749,6 +6792,12 @@ fn next_waiting(state: Shared, ui: &Ui) -> Action {
             if let Some(cur) = prev_cur {
                 if h.asks.notice_locked.contains(&cur) && h.asks.of(cur).is_some() {
                     unlocked_here = ask::window::unlock_notice(h, cur);
+                    if h.inspector_fits() {
+                        h.inspector_open = true;
+                    } else {
+                        h.inspector_overlay_open = true;
+                    }
+                    h.inspector_page = process_page::InspectorPage::Questions;
                 }
             }
         });
@@ -6763,7 +6812,18 @@ fn next_waiting(state: Shared, ui: &Ui) -> Action {
                     .and_then(Workspace::current)
                     .and_then(|s| s.live)
                 {
-                    ask::window::unlock_notice(h, cur);
+                    let unlocked = ask::window::unlock_notice(h, cur);
+                    if h.asks.of(cur).is_some() {
+                        if !unlocked {
+                            ask::window::arm_enter_guard(h, cur);
+                        }
+                        if h.inspector_fits() {
+                            h.inspector_open = true;
+                        } else {
+                            h.inspector_overlay_open = true;
+                        }
+                        h.inspector_page = process_page::InspectorPage::Questions;
+                    }
                 }
             });
         }

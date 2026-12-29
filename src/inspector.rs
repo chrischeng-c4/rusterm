@@ -385,15 +385,14 @@ impl ChangesWorker {
     }
 }
 
-/// The button of the context row.
+/// The button of the context row. Always enabled so narrow windows can open
+/// the temporary right-side overlay Inspector (`⌘I`).
 pub(crate) fn toggle_button(app: &Rusterm, state: Shared, ui: &Ui) -> V {
-    let fits = app.inspector_fits();
-    let (fill, color) = if fits && app.inspector_open {
+    let shown = app.inspector_shown();
+    let (fill, color) = if shown {
         (SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER)
-    } else if fits {
-        (SURFACE, ON_SURFACE_VARIANT)
     } else {
-        (SURFACE_HIGH, crate::look::OUTLINE)
+        (SURFACE, ON_SURFACE_VARIANT)
     };
     let style = Style::row()
         .width(Length::Px(32.))
@@ -404,18 +403,12 @@ pub(crate) fn toggle_button(app: &Rusterm, state: Shared, ui: &Ui) -> V {
         .background(fill)
         .foreground(color)
         .state_layer(ON_SURFACE);
-    let name = if fits {
-        "Toggle Inspector"
-    } else {
-        "Inspector unavailable: terminal too narrow"
-    };
     let art = symbol("inspector-toggle-symbol", MaterialSymbol::Dashboard, color);
     let waiting = app
         .current()
         .and_then(crate::Workspace::current)
-        .is_some_and(|session| session.asking);
-    let on_questions = app.inspector_shown()
-        && app.inspector_page == crate::process_page::InspectorPage::Questions;
+        .is_some_and(|session| process_page::has_waiting_indicator(app, session));
+    let on_questions = shown && app.inspector_page == crate::process_page::InspectorPage::Questions;
     let mut children = vec![art];
     if waiting && !on_questions {
         let dot = V::new(
@@ -437,19 +430,12 @@ pub(crate) fn toggle_button(app: &Rusterm, state: Shared, ui: &Ui) -> V {
         );
         children.push(dot);
     }
-    let button = V::new(
-        crate::look::focusable(Role::Button, name, style)
-            .id("inspector-toggle-btn")
-            .disabled(!fits),
+    V::new(
+        crate::look::focusable(Role::Button, "Toggle Inspector", style).id("inspector-toggle-btn"),
     )
-    .children(children);
-    if fits {
-        button
-            .cursor(surface_app::CursorStyle::Pointer)
-            .on_press(toggle_inspector(state, ui))
-    } else {
-        button
-    }
+    .children(children)
+    .cursor(surface_app::CursorStyle::Pointer)
+    .on_press(toggle_inspector(state, ui))
 }
 
 /// A named box, so that a test and a screen reader can find a part.
@@ -878,45 +864,46 @@ fn auto_ask(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     group("", Style::row(), [pill, spacer()])
 }
 
-/// The Questions page body shell inside the Inspector (`docs/inspector-questions.md`).
-/// Interactive request controls mount here after workspace console routing lands.
-pub(crate) fn questions_page(session: &Session) -> V {
-    let (title, title_color, body) = if session.asking {
-        (
-            "Waiting for your answer",
-            WAITING,
-            "A question from this tab is waiting for your answer.",
-        )
+/// The Questions page body inside the Inspector (`docs/inspector-questions.md`).
+/// Mounts the live answering panel, read-only origin waiting card, and safe
+/// cancellation notice when present, or the quiet empty card otherwise.
+pub(crate) fn questions_page(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> V {
+    let children = if let Some(ask_parts) = crate::ask::panel::view(app, session, state, ui) {
+        ask_parts
     } else {
-        (
+        let card = part(
+            "inspector-questions-card",
             "No waiting question",
-            ON_SURFACE,
-            "Questions from this tab will appear here.",
-        )
+            Style::column()
+                .gap(6.)
+                .padding(12.)
+                .radius(12.)
+                .background(SURFACE_HIGH),
+            [
+                medium("No waiting question", 13., ON_SURFACE),
+                text(
+                    "Questions from this tab will appear here.",
+                    12.,
+                    ON_SURFACE_VARIANT,
+                ),
+            ],
+        );
+        vec![card]
     };
-    let card = part(
-        "inspector-questions-card",
-        title,
-        Style::column()
-            .gap(6.)
-            .padding(12.)
-            .radius(12.)
-            .background(SURFACE_HIGH),
-        [
-            medium(title, 13., title_color),
-            text(body, 12., ON_SURFACE_VARIANT),
-        ],
-    );
-    part(
-        "inspector-questions",
-        "Questions",
-        Style::column().gap(10.),
-        [card],
+    V::new(
+        Node::new(Role::Group, "Questions")
+            .id("inspector-questions")
+            .styled(Style::column().gap(10.).grow(1.).clip(true))
+            .shrink_to_fit_width()
+            .shrink_to_fit_height(),
     )
+    .children(children)
 }
 
 /// The panel of `session`. A part without data is not there at all. The
-/// header stays; the parts below it scroll in a low window.
+/// header stays; the parts below it scroll in a low window. On the Questions
+/// page the panel mounts outside the outer scroll container so its header and
+/// footer stay pinned while only the question body scrolls.
 pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> V {
     let tab = tab_of(session, ui);
     let overlay = !app.inspector_fits();
@@ -947,27 +934,44 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
     if session.tty_parent.is_none() {
         parts.push(auto_ask(app, state, ui));
     }
-    process_page::pages(app, session, state, ui, below_status, &mut parts);
+    let mounted_questions = process_page::pages(app, session, state, ui, below_status, &mut parts);
     let below = Edges {
         left: PADDING,
         right: PADDING,
         bottom: PADDING,
         top: 0.,
     };
-    let content = group(
-        "",
-        Style::column().padding_edges(below).gap(PADDING).shrink(0.),
-        parts,
-    );
-    let body = Node::new(Role::Group, "Inspector parts")
-        .id("inspector-scroll")
-        .styled(Style::column().grow(1.).clip(true))
-        .shrink_to_fit_height();
-    let body = View::new(body)
-        .children([content])
-        .on_scroll_input(|_| None)
-        .vertical_touch_scroll()
-        .accessibility_scroll_pages();
+    let pane_children = if let Some((page_row, q_page)) = mounted_questions {
+        parts.push(page_row);
+        let top_block = group("", Style::column().gap(PADDING).shrink(0.), parts);
+        let wrap = Node::new(Role::Group, "")
+            .styled(
+                Style::column()
+                    .padding_edges(below)
+                    .gap(PADDING)
+                    .grow(1.)
+                    .clip(true),
+            )
+            .shrink_to_fit_width()
+            .shrink_to_fit_height();
+        vec![head, View::new(wrap).children([top_block, q_page])]
+    } else {
+        let content = group(
+            "",
+            Style::column().padding_edges(below).gap(PADDING).shrink(0.),
+            parts,
+        );
+        let body = Node::new(Role::Group, "Inspector parts")
+            .id("inspector-scroll")
+            .styled(Style::column().grow(1.).clip(true))
+            .shrink_to_fit_height();
+        let body = View::new(body)
+            .children([content])
+            .on_scroll_input(|_| None)
+            .vertical_touch_scroll()
+            .accessibility_scroll_pages();
+        vec![head, body]
+    };
     let pane = Node::new(Role::Group, "Inspector")
         .id("inspector-pane")
         .styled(
@@ -979,5 +983,5 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
                 .background(DIALOG),
         )
         .shrink_to_fit_height();
-    View::new(pane).children([head, body])
+    View::new(pane).children(pane_children)
 }
