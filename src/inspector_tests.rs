@@ -588,3 +588,50 @@ fn questions_page_stops_git_changes_and_process_detail_and_is_not_saved() {
         before
     );
 }
+
+#[test]
+fn shell_tab_asking_on_questions_page_stops_git_changes_and_pr_lookup_until_overview() {
+    let folder = PathBuf::from("/made/up");
+    let mut shell = Session::new("~/dev/a", None, Program::Shell, Status::Idle);
+    shell.path = Some(folder.clone());
+    shell.branch = Some("main".to_owned());
+    shell.asking = true;
+    let mut rusterm = Rusterm::new(vec![Workspace::new("w", vec![shell])]);
+    rusterm.window = (1400., 900.);
+    rusterm.inspector_open = true;
+
+    rusterm.inspector_page = InspectorPage::Overview;
+    assert_eq!(rusterm.counted_folder(), Some(folder.clone()));
+    assert_eq!(rusterm.pull_key(), None);
+
+    rusterm.inspector_page = InspectorPage::Questions;
+    assert_eq!(
+        rusterm.counted_folder(),
+        None,
+        "asking shell on Questions must pause git changes"
+    );
+    assert_eq!(rusterm.pull_key(), None);
+
+    rusterm.inspector_page = InspectorPage::Overview;
+    assert_eq!(rusterm.counted_folder(), Some(folder.clone()));
+    assert_eq!(rusterm.pull_key(), None);
+
+    let mut agent = Session::new("~/dev/a", None, Program::Claude, Status::Waiting);
+    agent.path = Some(folder.clone());
+    agent.branch = Some("main".to_owned());
+    agent.asking = true;
+    let mut agent_app = Rusterm::new(vec![Workspace::new("w", vec![agent])]);
+    agent_app.window = (1400., 900.);
+    agent_app.inspector_open = true;
+
+    agent_app.inspector_page = InspectorPage::Questions;
+    assert_eq!(agent_app.counted_folder(), None);
+    assert_eq!(agent_app.pull_key(), None);
+
+    agent_app.inspector_page = InspectorPage::Overview;
+    assert_eq!(agent_app.counted_folder(), Some(folder.clone()));
+    assert_eq!(
+        agent_app.pull_key(),
+        Some((folder, Some("main".to_owned())))
+    );
+}
