@@ -595,6 +595,12 @@ pub trait ReceiptStore {
     fn validate_consistency(&self) -> Result<(), ReceiptError>;
     fn read_consistent_snapshot(&self) -> Result<StoreSnapshot, ReceiptError>;
 
+    /// Runs `f` against a validated snapshot while holding the same serialization lock
+    /// as all store writes so verification-to-action cannot race with concurrent mutations.
+    fn with_serialized_read<T, F>(&self, f: F) -> Result<T, ReceiptError>
+    where
+        F: FnOnce(&StoreSnapshot) -> Result<T, ReceiptError>;
+
     /// Executes reads, checks, idempotency, and writes inside ONE atomic transaction.
     /// Returning `Err` rolls back any staged mutations.
     fn with_write_tx<T, F>(&self, f: F) -> Result<T, ReceiptError>
@@ -727,6 +733,15 @@ impl ReceiptStore for MemoryStore {
         let guard = self.healthy_guard()?;
         guard.snapshot.validate_consistency()?;
         Ok(guard.snapshot.clone())
+    }
+
+    fn with_serialized_read<T, F>(&self, f: F) -> Result<T, ReceiptError>
+    where
+        F: FnOnce(&StoreSnapshot) -> Result<T, ReceiptError>,
+    {
+        // RED stub intentionally releases lock before invoking `f` to reproduce race.
+        let snap = self.read_consistent_snapshot()?;
+        f(&snap)
     }
 
     fn with_write_tx<T, F>(&self, f: F) -> Result<T, ReceiptError>

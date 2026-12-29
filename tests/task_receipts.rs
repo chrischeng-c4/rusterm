@@ -18,6 +18,10 @@ use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
 
+use task_receipts::commands::{
+    execute_command, parse_cli_verb, parse_command_json, CommandContext, CommandError,
+    TaskReceiptCommandOutput,
+};
 use task_receipts::evaluator::{
     evaluate_candidates, execute_close_plan, AgentLiveState, CloseGateResult, FakeTerminalOwner,
     InputBoxState, LiveTabSnapshot, SelectionState, TerminalOwnerGate, UndoPoolEntry,
@@ -201,11 +205,17 @@ fn console_caller(ws: &str, tab_id: &str) -> CallerContext {
     }
 }
 
-fn worker_target(ws: &str, tab_id: &str, work_root: Option<&Path>) -> WorkerTargetContext {
+fn worker_target(
+    ws: &str,
+    tab_id: &str,
+    tab_binding: Option<TabBinding>,
+    work_root: Option<&Path>,
+) -> WorkerTargetContext {
     WorkerTargetContext {
         profile_id: "default".to_owned(),
         workspace_key: ws.to_owned(),
         tab_id: tab_id.to_owned(),
+        binding: tab_binding,
         work_root: work_root.map(Path::to_path_buf),
     }
 }
@@ -284,7 +294,12 @@ fn assign_submit_accept(
         CheckedRevision::Code { repo_root, .. } => repo_root.as_path(),
         CheckedRevision::Artifact { workspace_root, .. } => workspace_root.as_path(),
     };
-    let target = worker_target(ws, &tab_binding.tab_id, Some(rev_root));
+    let target = worker_target(
+        ws,
+        &tab_binding.tab_id,
+        Some(tab_binding.clone()),
+        Some(rev_root),
+    );
     service
         .assign_task(
             &console,
@@ -294,7 +309,6 @@ fn assign_submit_accept(
                 task_id: task_id.to_owned(),
                 assignment_id: assignment_id.to_owned(),
                 worker_tab_id: tab_binding.tab_id.clone(),
-                worker_binding: tab_binding.clone(),
                 work_kind: match rev {
                     CheckedRevision::Code { .. } => WorkKind::CodeChange,
                     CheckedRevision::Artifact { .. } => WorkKind::NonCode,
@@ -487,13 +501,12 @@ fn server_derives_identity_and_rejects_spoofed_ids_or_wrong_console() {
     let err = service
         .assign_task(
             &worker_caller(ws, tb.clone(), Some(repo.path())),
-            &worker_target(ws, &tb.tab_id, Some(repo.path())),
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
             AssignRequest {
                 idempotency_key: "bad-assign".to_owned(),
                 task_id: "t1".to_owned(),
                 assignment_id: "a1".to_owned(),
                 worker_tab_id: tb.tab_id.clone(),
-                worker_binding: tb.clone(),
                 work_kind: WorkKind::CodeChange,
                 summary: "x".to_owned(),
                 claimed_caller_tab_id: Some(console_a.to_owned()),
@@ -510,13 +523,12 @@ fn server_derives_identity_and_rejects_spoofed_ids_or_wrong_console() {
     let err = service
         .assign_task(
             &console_caller(ws, console_a),
-            &worker_target(ws, &tb.tab_id, Some(repo.path())),
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
             AssignRequest {
                 idempotency_key: "spoof-assign".to_owned(),
                 task_id: "t1".to_owned(),
                 assignment_id: "a1".to_owned(),
                 worker_tab_id: tb.tab_id.clone(),
-                worker_binding: tb.clone(),
                 work_kind: WorkKind::CodeChange,
                 summary: "x".to_owned(),
                 claimed_caller_tab_id: Some(console_b.to_owned()),
@@ -530,13 +542,12 @@ fn server_derives_identity_and_rejects_spoofed_ids_or_wrong_console() {
     service
         .assign_task(
             &console_caller(ws, console_a),
-            &worker_target(ws, &tb.tab_id, Some(repo.path())),
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
             AssignRequest {
                 idempotency_key: "a1".to_owned(),
                 task_id: "t1".to_owned(),
                 assignment_id: "a1".to_owned(),
                 worker_tab_id: tb.tab_id.clone(),
-                worker_binding: tb.clone(),
                 work_kind: WorkKind::CodeChange,
                 summary: "task".to_owned(),
                 claimed_caller_tab_id: None,
@@ -657,13 +668,12 @@ fn blocked_and_returned_deliveries_cannot_be_accepted_or_reused() {
     service
         .assign_task(
             &console,
-            &worker_target(ws, &tb.tab_id, Some(repo.path())),
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
             AssignRequest {
                 idempotency_key: "asgn-flow".to_owned(),
                 task_id: "t-flow".to_owned(),
                 assignment_id: "a-flow".to_owned(),
                 worker_tab_id: tb.tab_id.clone(),
-                worker_binding: tb.clone(),
                 work_kind: WorkKind::CodeChange,
                 summary: "flow".to_owned(),
                 claimed_caller_tab_id: None,
@@ -858,14 +868,18 @@ fn idempotency_deduplicates_retries_and_rejects_conflicting_payloads() {
     let console = console_caller("ws-idem", "tab-console");
     let worker_dir = TempDir::new("idem-worker");
     let tb = binding("tab-w", AgentKind::Claude, 3, Some("conv-idem"), 1, 1);
-    let target = worker_target("ws-idem", &tb.tab_id, Some(worker_dir.path()));
+    let target = worker_target(
+        "ws-idem",
+        &tb.tab_id,
+        Some(tb.clone()),
+        Some(worker_dir.path()),
+    );
 
     let req = AssignRequest {
         idempotency_key: "same-key".to_owned(),
         task_id: "t-idem".to_owned(),
         assignment_id: "a-idem".to_owned(),
         worker_tab_id: tb.tab_id.clone(),
-        worker_binding: tb.clone(),
         work_kind: WorkKind::CodeChange,
         summary: "first".to_owned(),
         claimed_caller_tab_id: None,
@@ -1403,13 +1417,12 @@ fn anti_stale_non_signals_and_live_safety_protections_retain_tabs() {
     service
         .assign_task(
             &console_caller(ws, console_id),
-            &worker_target(ws, &tb.tab_id, Some(repo.path())),
+            &worker_target(ws, &tb.tab_id, Some(tb_gen2), Some(repo.path())),
             AssignRequest {
                 idempotency_key: "a-safe-2".to_owned(),
                 task_id: "t-safe-2".to_owned(),
                 assignment_id: "a-safe-2".to_owned(),
                 worker_tab_id: tb.tab_id.clone(),
-                worker_binding: tb_gen2,
                 work_kind: WorkKind::CodeChange,
                 summary: "follow-up".to_owned(),
                 claimed_caller_tab_id: None,
@@ -1552,7 +1565,7 @@ fn tab_switch_return_recomputes_and_phase_b_rejects_race_and_pool_overflow() {
             })
             .collect(),
     );
-    match direct_gate.check_and_soft_close(&initial.eligible[0], &|_| Ok(())) {
+    match direct_gate.check_and_soft_close(&initial.eligible[0], Ok(())) {
         CloseGateResult::Skipped { reasons, .. } => {
             assert!(reasons.contains(&RetentionReason::UndoPoolLiveFull));
         }
@@ -1714,13 +1727,12 @@ fn gap1_untrusted_work_root_and_phase_b_context_mismatch_block_close() {
     service
         .assign_task(
             &console,
-            &worker_target(ws, &tb.tab_id, Some(trusted_repo.path())),
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(trusted_repo.path())),
             AssignRequest {
                 idempotency_key: "asgn-r1".to_owned(),
                 task_id: "task-r1".to_owned(),
                 assignment_id: "asgn-r1".to_owned(),
                 worker_tab_id: tb.tab_id.clone(),
-                worker_binding: tb.clone(),
                 work_kind: WorkKind::CodeChange,
                 summary: "trusted root check".to_owned(),
                 claimed_caller_tab_id: None,
@@ -1843,14 +1855,13 @@ fn gap2_auth_before_idempotency_profile_partition_duplicate_ids_and_atomic_concu
     let repo = TempDir::new("conc-repo");
     let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/conc");
     let tb = binding("tab-p1", AgentKind::Claude, 110, Some("conv-p1"), 1, 3);
-    let target = worker_target(ws, &tb.tab_id, Some(repo.path()));
+    let target = worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path()));
 
     let req = AssignRequest {
         idempotency_key: "shared-idem-key".to_owned(),
         task_id: "same-task-id".to_owned(),
         assignment_id: "same-asgn-id".to_owned(),
         worker_tab_id: tb.tab_id.clone(),
-        worker_binding: tb.clone(),
         work_kind: WorkKind::CodeChange,
         summary: "profile default".to_owned(),
         claimed_caller_tab_id: None,
@@ -2082,13 +2093,12 @@ fn gap3_multi_task_independent_deliveries_and_strict_state_transitions() {
         service
             .assign_task(
                 &console,
-                &worker_target(ws, &tb.tab_id, Some(repo.path())),
+                &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
                 AssignRequest {
                     idempotency_key: format!("assign-{tid}"),
                     task_id: tid.to_owned(),
                     assignment_id: aid.to_owned(),
                     worker_tab_id: tb.tab_id.clone(),
-                    worker_binding: tb.clone(),
                     work_kind: WorkKind::CodeChange,
                     summary: format!("work {tid}"),
                     claimed_caller_tab_id: None,
@@ -2401,7 +2411,6 @@ fn recheck1_empty_work_root_rejected_and_worker_target_used_not_console() {
         task_id: "task-rc1".to_owned(),
         assignment_id: "asgn-rc1".to_owned(),
         worker_tab_id: tb.tab_id.clone(),
-        worker_binding: tb.clone(),
         work_kind: WorkKind::CodeChange,
         summary: "worker root check".to_owned(),
         claimed_caller_tab_id: None,
@@ -2411,7 +2420,7 @@ fn recheck1_empty_work_root_rejected_and_worker_target_used_not_console() {
         service
             .assign_task(
                 &console,
-                &worker_target(ws, &tb.tab_id, None),
+                &worker_target(ws, &tb.tab_id, Some(tb.clone()), None),
                 assign_req("asgn-none"),
             )
             .unwrap_err(),
@@ -2421,7 +2430,7 @@ fn recheck1_empty_work_root_rejected_and_worker_target_used_not_console() {
         service
             .assign_task(
                 &console,
-                &worker_target(ws, &tb.tab_id, Some(Path::new(""))),
+                &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(Path::new(""))),
                 assign_req("asgn-empty"),
             )
             .unwrap_err(),
@@ -2432,7 +2441,7 @@ fn recheck1_empty_work_root_rejected_and_worker_target_used_not_console() {
     let assigned = service
         .assign_task(
             &console,
-            &worker_target(ws, &tb.tab_id, Some(worker_repo.path())),
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(worker_repo.path())),
             assign_req("asgn-ok"),
         )
         .expect("assign with valid target worker root");
@@ -2609,6 +2618,12 @@ fn recheck2_list_phase_checks_workspace_and_generation_and_single_snapshot_stops
                 return Err(err);
             }
             self.inner.read_consistent_snapshot()
+        }
+        fn with_serialized_read<T, F>(&self, f: F) -> Result<T, ReceiptError>
+        where
+            F: FnOnce(&StoreSnapshot) -> Result<T, ReceiptError>,
+        {
+            self.inner.with_serialized_read(f)
         }
         fn with_write_tx<T, F>(&self, f: F) -> Result<T, ReceiptError>
         where
@@ -2806,13 +2821,12 @@ fn recheck3_review_binding_bidirectional_index_and_midflight_store_revision_gate
     bind_svc
         .assign_task(
             &console,
-            &worker_target(ws, &tb_b.tab_id, Some(repo_b.path())),
+            &worker_target(ws, &tb_b.tab_id, Some(tb_b.clone()), Some(repo_b.path())),
             AssignRequest {
                 idempotency_key: "a-rc3-b".to_owned(),
                 task_id: "t-rc3-b".to_owned(),
                 assignment_id: "a-rc3-b".to_owned(),
                 worker_tab_id: tb_b.tab_id.clone(),
-                worker_binding: tb_b.clone(),
                 work_kind: WorkKind::CodeChange,
                 summary: "review binding check".to_owned(),
                 claimed_caller_tab_id: None,
@@ -3041,13 +3055,12 @@ fn recheck3_review_binding_bidirectional_index_and_midflight_store_revision_gate
             svc_hook
                 .assign_task(
                     &console_caller(ws, console_id),
-                    &worker_target(ws, "tab-rc3-mid", Some(&mid_root)),
+                    &worker_target(ws, "tab-rc3-mid", Some(tb_mid_gen2), Some(&mid_root)),
                     AssignRequest {
                         idempotency_key: "a-mid-2".to_owned(),
                         task_id: "t-mid-2".to_owned(),
                         assignment_id: "a-mid-2".to_owned(),
                         worker_tab_id: "tab-rc3-mid".to_owned(),
-                        worker_binding: tb_mid_gen2,
                         work_kind: WorkKind::CodeChange,
                         summary: "mid-flight assignment".to_owned(),
                         claimed_caller_tab_id: None,
@@ -3397,4 +3410,607 @@ esac"#
         v_gl_cap.check_branch(&gl_repo, "feat/rc4-gl", None),
         PrLookupOutcome::Failed(PrFailure::PaginationLimitExceeded)
     );
+}
+
+#[test]
+fn next1_serialized_close_critical_section_blocks_concurrent_assign() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let ws = "ws-ser";
+    let console_id = "tab-console";
+    let repo = TempDir::new("ser-repo");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/ser");
+    let tb1 = binding("tab-ser", AgentKind::Claude, 301, Some("conv-ser"), 1, 5);
+    let tb2 = binding("tab-ser", AgentKind::Claude, 301, Some("conv-ser"), 2, 5);
+
+    // Scenario A: Closer enters Phase B critical section first -> concurrent assign MUST block
+    // until soft-close commits and releases the shared critical section.
+    let service = Arc::new(TaskReceiptService::new(MemoryStore::new()));
+    assign_submit_accept(
+        &service,
+        console_id,
+        ws,
+        "t-ser-1",
+        "a-ser-1",
+        "d-ser-1",
+        &tb1,
+        code_rev(repo.path(), "feat/ser", &sha),
+    );
+    let verifier = MapPrVerifier::new(vec![(
+        "feat/ser",
+        PrLookupOutcome::Merged {
+            pr_number: 1001,
+            head_oid: sha.clone(),
+        },
+    )]);
+    let tab = live_tab(ws, console_id, &tb1, repo.path(), "feat/ser");
+    let snap = evaluate_candidates(&service, &verifier, std::slice::from_ref(&tab));
+    assert_eq!(snap.eligible.len(), 1);
+    let mut sel = SelectionState::empty();
+    sel.toggle("tab-ser", &snap);
+
+    let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let (in_cs_tx, in_cs_rx) = mpsc::channel::<()>();
+    let (assign_start_tx, assign_start_rx) = mpsc::channel::<()>();
+    let (assign_done_tx, assign_done_rx) = mpsc::channel::<()>();
+
+    let owner = FakeTerminalOwner::new(std::slice::from_ref(&tab).to_vec(), Vec::new());
+    let events_close = Arc::clone(&events);
+    let assign_start_rx = Mutex::new(assign_start_rx);
+    let assign_done_rx = Mutex::new(assign_done_rx);
+    owner.set_inside_close_hook(move |_| {
+        in_cs_tx.send(()).expect("signal inside close CS");
+        assign_start_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("assign thread started");
+        events_close.lock().unwrap().push("close_verified");
+        // Give assign thread time to contend on the shared critical section.
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            assign_done_rx.lock().unwrap().try_recv().is_err(),
+            "assign_task MUST block while Phase B holds the shared critical section"
+        );
+        events_close.lock().unwrap().push("close_committed");
+    });
+
+    let svc_assign = Arc::clone(&service);
+    let events_assign = Arc::clone(&events);
+    let assign_root = repo.path().to_path_buf();
+    let closer_report = std::thread::scope(|s| {
+        let assign_handle = s.spawn(move || {
+            in_cs_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wait for close CS");
+            assign_start_tx.send(()).expect("signal assign starting");
+            svc_assign
+                .assign_task(
+                    &console_caller(ws, console_id),
+                    &worker_target(ws, "tab-ser", Some(tb2), Some(&assign_root)),
+                    AssignRequest {
+                        idempotency_key: "a-ser-2".to_owned(),
+                        task_id: "t-ser-2".to_owned(),
+                        assignment_id: "a-ser-2".to_owned(),
+                        worker_tab_id: "tab-ser".to_owned(),
+                        work_kind: WorkKind::CodeChange,
+                        summary: "concurrent assign".to_owned(),
+                        claimed_caller_tab_id: None,
+                        now_ms: 9_000,
+                    },
+                )
+                .expect("assign after close releases CS");
+            events_assign.lock().unwrap().push("assign_committed");
+            assign_done_tx.send(()).expect("signal assign done");
+        });
+        let report = execute_close_plan(
+            &service,
+            &verifier,
+            std::slice::from_ref(&tab),
+            &sel,
+            &owner,
+        );
+        assign_handle.join().expect("join assign");
+        report
+    });
+
+    assert_eq!(closer_report.closed, vec!["tab-ser".to_owned()]);
+    assert!(closer_report.skipped.is_empty());
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["close_verified", "close_committed", "assign_committed"]
+    );
+
+    // Scenario B: Assigner commits before Phase B enters critical section -> close MUST reject.
+    let service_b = Arc::new(TaskReceiptService::new(MemoryStore::new()));
+    assign_submit_accept(
+        &service_b,
+        console_id,
+        ws,
+        "t-ser-b1",
+        "a-ser-b1",
+        "d-ser-b1",
+        &tb1,
+        code_rev(repo.path(), "feat/ser", &sha),
+    );
+    let snap_b = evaluate_candidates(&service_b, &verifier, std::slice::from_ref(&tab));
+    assert_eq!(snap_b.eligible.len(), 1);
+    let mut sel_b = SelectionState::empty();
+    sel_b.toggle("tab-ser", &snap_b);
+
+    struct PrePhaseBAssignVerifier {
+        sha: String,
+        hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+    impl PrVerifier for PrePhaseBAssignVerifier {
+        fn check_branch(
+            &self,
+            _repo_root: &Path,
+            _branch: &str,
+            _hint: Option<&PrHint>,
+        ) -> PrLookupOutcome {
+            if let Some(f) = self.hook.lock().unwrap().take() {
+                f();
+            }
+            PrLookupOutcome::Merged {
+                pr_number: 1002,
+                head_oid: self.sha.clone(),
+            }
+        }
+    }
+
+    let svc_b_hook = Arc::clone(&service_b);
+    let tb_b2 = binding("tab-ser", AgentKind::Claude, 301, Some("conv-ser"), 2, 5);
+    let root_b = repo.path().to_path_buf();
+    let pre_verifier = PrePhaseBAssignVerifier {
+        sha,
+        hook: Mutex::new(Some(Box::new(move || {
+            svc_b_hook
+                .assign_task(
+                    &console_caller(ws, console_id),
+                    &worker_target(ws, "tab-ser", Some(tb_b2), Some(&root_b)),
+                    AssignRequest {
+                        idempotency_key: "a-ser-b2".to_owned(),
+                        task_id: "t-ser-b2".to_owned(),
+                        assignment_id: "a-ser-b2".to_owned(),
+                        worker_tab_id: "tab-ser".to_owned(),
+                        work_kind: WorkKind::CodeChange,
+                        summary: "assign before Phase B".to_owned(),
+                        claimed_caller_tab_id: None,
+                        now_ms: 9_100,
+                    },
+                )
+                .expect("assign before Phase B");
+        }))),
+    };
+    let owner_b = FakeTerminalOwner::new(std::slice::from_ref(&tab).to_vec(), Vec::new());
+    let rep_b = execute_close_plan(
+        &service_b,
+        &pre_verifier,
+        std::slice::from_ref(&tab),
+        &sel_b,
+        &owner_b,
+    );
+    assert!(rep_b.closed.is_empty());
+    assert!(owner_b.closed_tabs().is_empty());
+    assert!(rep_b.skipped[0]
+        .1
+        .contains(&RetentionReason::SelectionStale));
+}
+
+#[test]
+fn next2_retry_validates_live_worker_root_and_identity_before_idempotency() {
+    let ws = "ws-retry";
+    let console_id = "tab-console";
+    let repo = TempDir::new("retry-repo");
+    let other_repo = TempDir::new("retry-other-repo");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/retry");
+    let tb = binding("tab-retry", AgentKind::Agy, 310, Some("conv-retry"), 1, 7);
+    let service = TaskReceiptService::new(MemoryStore::new());
+    let console = console_caller(ws, console_id);
+
+    let assign_req = AssignRequest {
+        idempotency_key: "assign-retry-key".to_owned(),
+        task_id: "t-retry".to_owned(),
+        assignment_id: "a-retry".to_owned(),
+        worker_tab_id: tb.tab_id.clone(),
+        work_kind: WorkKind::CodeChange,
+        summary: "retry validation".to_owned(),
+        claimed_caller_tab_id: None,
+        now_ms: 1,
+    };
+    let assigned = service
+        .assign_task(
+            &console,
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
+            assign_req.clone(),
+        )
+        .expect("initial assign");
+
+    // Assign retries MUST check live target_worker work_root and binding first.
+    assert_eq!(
+        service
+            .assign_task(
+                &console,
+                &worker_target(ws, &tb.tab_id, Some(tb.clone()), None),
+                assign_req.clone(),
+            )
+            .unwrap_err(),
+        ReceiptError::UntrustedWorkRoot
+    );
+    assert_eq!(
+        service
+            .assign_task(
+                &console,
+                &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(Path::new(""))),
+                assign_req.clone(),
+            )
+            .unwrap_err(),
+        ReceiptError::UntrustedWorkRoot
+    );
+    assert_eq!(
+        service
+            .assign_task(
+                &console,
+                &worker_target(ws, &tb.tab_id, None, Some(repo.path())),
+                assign_req.clone(),
+            )
+            .unwrap_err(),
+        ReceiptError::UnknownIdentity
+    );
+    let changed_assign_tb = binding(
+        "tab-retry",
+        AgentKind::Agy,
+        310,
+        Some("conv-retry-new"),
+        1,
+        7,
+    );
+    assert_eq!(
+        service
+            .assign_task(
+                &console,
+                &worker_target(ws, &tb.tab_id, Some(changed_assign_tb), Some(repo.path())),
+                assign_req.clone(),
+            )
+            .unwrap_err(),
+        ReceiptError::IdempotencyConflict
+    );
+    assert_eq!(
+        service
+            .assign_task(
+                &console,
+                &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
+                assign_req,
+            )
+            .expect("valid assign retry"),
+        assigned
+    );
+
+    let submit_req = SubmitReportRequest {
+        idempotency_key: "sub-retry".to_owned(),
+        task_id: "t-retry".to_owned(),
+        assignment_id: "a-retry".to_owned(),
+        delivery_id: "d-retry".to_owned(),
+        report_kind: ReportKind::Delivery,
+        checked_revision: code_rev(repo.path(), "feat/retry", &sha),
+        pr_hint: None,
+        checks: vec![],
+        evidence_refs: vec![],
+        unverified_parts: vec![],
+        summary: "initial submit".to_owned(),
+        claimed_caller_tab_id: None,
+        now_ms: 2,
+    };
+    let submitted = service
+        .submit_report(
+            &worker_caller(ws, tb.clone(), Some(repo.path())),
+            submit_req.clone(),
+        )
+        .expect("initial submit");
+
+    // Submit retries with missing, empty, or wrong live work_root MUST fail UntrustedWorkRoot.
+    for bad_root in [None, Some(Path::new("")), Some(other_repo.path())] {
+        assert_eq!(
+            service
+                .submit_report(&worker_caller(ws, tb.clone(), bad_root), submit_req.clone(),)
+                .unwrap_err(),
+            ReceiptError::UntrustedWorkRoot
+        );
+    }
+
+    // Submit retries with mutated epoch, conversation_id, or agent_pid MUST fail UnknownIdentity.
+    let mut bad_epoch = tb.clone();
+    bad_epoch.tab_reopen_epoch = 2;
+    let mut bad_conv = tb.clone();
+    bad_conv.instance.conversation_id = Some("conv-other".to_owned());
+    let mut bad_pid = tb.clone();
+    bad_pid.instance.agent_pid += 99;
+    for bad_binding in [bad_epoch, bad_conv, bad_pid] {
+        assert_eq!(
+            service
+                .submit_report(
+                    &worker_caller(ws, bad_binding, Some(repo.path())),
+                    submit_req.clone(),
+                )
+                .unwrap_err(),
+            ReceiptError::UnknownIdentity
+        );
+    }
+
+    // Valid unchanged retry returns exact cached DeliveryRecord.
+    assert_eq!(
+        service
+            .submit_report(&worker_caller(ws, tb, Some(repo.path())), submit_req)
+            .expect("valid submit retry"),
+        submitted
+    );
+}
+
+#[test]
+fn next3_assign_takes_instance_and_work_root_strictly_from_trusted_target() {
+    let ws = "ws-target";
+    let console_id = "tab-console";
+    let console_dir = TempDir::new("target-console-dir");
+    let worker_repo = TempDir::new("target-worker-repo");
+    let (_, _) = init_repo_with_feature_branch(worker_repo.path(), "feat/target");
+    let service = TaskReceiptService::new(MemoryStore::new());
+
+    let console_tb = binding(
+        console_id,
+        AgentKind::Codex,
+        320,
+        Some("conv-console"),
+        1,
+        1,
+    );
+    let worker_tb = binding(
+        "tab-worker",
+        AgentKind::Claude,
+        321,
+        Some("conv-worker"),
+        3,
+        9,
+    );
+
+    let mut console = console_caller(ws, console_id);
+    console.binding = Some(console_tb);
+    console.work_root = Some(console_dir.path().to_path_buf());
+
+    let req = |key: &str| AssignRequest {
+        idempotency_key: key.to_owned(),
+        task_id: "t-target".to_owned(),
+        assignment_id: "a-target".to_owned(),
+        worker_tab_id: "tab-worker".to_owned(),
+        work_kind: WorkKind::CodeChange,
+        summary: "trusted target only".to_owned(),
+        claimed_caller_tab_id: None,
+        now_ms: 1,
+    };
+
+    // Missing binding -> UnknownIdentity.
+    assert_eq!(
+        service
+            .assign_task(
+                &console,
+                &worker_target(ws, "tab-worker", None, Some(worker_repo.path())),
+                req("k-none"),
+            )
+            .unwrap_err(),
+        ReceiptError::UnknownIdentity
+    );
+
+    // Wrong tab_id inside target binding -> CallerIdentityMismatch.
+    let wrong_tab_tb = binding(
+        "tab-other",
+        AgentKind::Claude,
+        321,
+        Some("conv-worker"),
+        3,
+        9,
+    );
+    assert_eq!(
+        service
+            .assign_task(
+                &console,
+                &worker_target(
+                    ws,
+                    "tab-worker",
+                    Some(wrong_tab_tb),
+                    Some(worker_repo.path()),
+                ),
+                req("k-wrong-tab"),
+            )
+            .unwrap_err(),
+        ReceiptError::CallerIdentityMismatch
+    );
+
+    // Zero lifecycle values or missing conversation_id -> UnknownIdentity.
+    let mut zero_pid = worker_tb.clone();
+    zero_pid.instance.agent_pid = 0;
+    let mut zero_epoch = worker_tb.clone();
+    zero_epoch.tab_reopen_epoch = 0;
+    let mut zero_gen = worker_tb.clone();
+    zero_gen.task_generation = 0;
+    let mut no_conv = worker_tb.clone();
+    no_conv.instance.conversation_id = None;
+    for (idx, bad) in [zero_pid, zero_epoch, zero_gen, no_conv]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            service
+                .assign_task(
+                    &console,
+                    &worker_target(ws, "tab-worker", Some(bad), Some(worker_repo.path())),
+                    req(&format!("k-bad-{idx}")),
+                )
+                .unwrap_err(),
+            ReceiptError::UnknownIdentity
+        );
+    }
+
+    // Valid target assigns worker_tb and worker_repo, NEVER console's binding or console_dir.
+    let task = service
+        .assign_task(
+            &console,
+            &worker_target(
+                ws,
+                "tab-worker",
+                Some(worker_tb.clone()),
+                Some(worker_repo.path()),
+            ),
+            req("k-ok"),
+        )
+        .expect("valid target assign");
+    assert_eq!(task.binding, worker_tb);
+    assert_eq!(
+        fs::canonicalize(&task.server_work_root).unwrap(),
+        fs::canonicalize(worker_repo.path()).unwrap()
+    );
+}
+
+#[test]
+fn next4_shared_cli_mcp_commands_flow_display_and_forbid_close() {
+    let ws = "ws-cmd";
+    let console_id = "tab-console";
+    let repo = TempDir::new("cmd-repo");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/cmd");
+    let tb = binding("tab-cmd-w", AgentKind::Claude, 330, Some("conv-cmd"), 1, 4);
+    let rev = code_rev(repo.path(), "feat/cmd", &sha);
+    let rev_key = rev.key();
+    let rev_json = serde_json::to_string(&rev).expect("serialize rev");
+
+    let console = console_caller(ws, console_id);
+    let worker = worker_caller(ws, tb.clone(), Some(repo.path()));
+    let target = worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path()));
+    let service = TaskReceiptService::new(MemoryStore::new());
+
+    // 1. Forbidden close-like verbs rejected via BOTH CLI verb parser and JSON parser.
+    for verb in [
+        "close",
+        "soft_close",
+        "force_close",
+        "close_tab",
+        "close_tabs",
+        "close_selected",
+        "execute_close",
+        "dismiss",
+    ] {
+        assert_eq!(parse_cli_verb(verb), Err(CommandError::CloseForbidden));
+        let json = format!(r#"{{"action":"{verb}"}}"#);
+        assert_eq!(parse_command_json(&json), Err(CommandError::CloseForbidden));
+    }
+
+    // 2. Payload hardening: deny unknown/smuggled server-derived fields.
+    for bad_json in [
+        format!(
+            r#"{{"action":"assign","idempotency_key":"k1","task_id":"t1","assignment_id":"a1","worker_tab_id":"tab-cmd-w","work_kind":"code_change","summary":"x","now_ms":1,"worker_binding":{{}}}}"#
+        ),
+        format!(
+            r#"{{"action":"assign","idempotency_key":"k1","task_id":"t1","assignment_id":"a1","worker_tab_id":"tab-cmd-w","work_kind":"code_change","summary":"x","now_ms":1,"work_root":"/"}}"#
+        ),
+        format!(
+            r#"{{"action":"assign","idempotency_key":"k1","task_id":"t1","assignment_id":"a1","worker_tab_id":"tab-cmd-w","work_kind":"code_change","summary":"x","now_ms":1,"server_work_root":"/"}}"#
+        ),
+        format!(
+            r#"{{"action":"accept","idempotency_key":"k2","decision_id":"d2","task_id":"t1","assignment_id":"a1","delivery_id":"dl1","reviewed_revision_key":"{rev_key}","reason_code":"ok","now_ms":2,"current_workspace_console_tab_id":"tab-console"}}"#
+        ),
+        format!(r#"{{"action":"list","force":true}}"#),
+    ] {
+        assert!(
+            matches!(
+                parse_command_json(&bad_json),
+                Err(CommandError::InvalidCommand(_))
+            ),
+            "smuggled payload must be rejected: {bad_json}"
+        );
+    }
+
+    // 3. Full flow via shared commands: assign -> blocked -> delivery -> return -> revised -> accept.
+    let c_ctx = CommandContext {
+        caller: &console,
+        target_worker: Some(&target),
+        current_workspace_console_tab_id: Some(console_id),
+    };
+    let w_ctx = CommandContext {
+        caller: &worker,
+        target_worker: None,
+        current_workspace_console_tab_id: Some(console_id),
+    };
+
+    let assign_cmd = parse_command_json(
+        r#"{"action":"assign","idempotency_key":"ca1","task_id":"t-cmd","assignment_id":"a-cmd","worker_tab_id":"tab-cmd-w","work_kind":"code_change","summary":"實作指令層","now_ms":1}"#,
+    )
+    .expect("parse assign");
+    let assigned_out = execute_command(&service, &c_ctx, assign_cmd).expect("exec assign");
+    assert!(matches!(
+        assigned_out,
+        TaskReceiptCommandOutput::Assigned(_)
+    ));
+    assert!(assigned_out.render_text().contains("已指派"));
+
+    let blocked_cmd = parse_command_json(&format!(
+        r#"{{"action":"report","idempotency_key":"cb1","task_id":"t-cmd","assignment_id":"a-cmd","delivery_id":"d-cmd-blk","report_kind":"blocked","checked_revision":{rev_json},"summary":"卡在相依","now_ms":2}}"#
+    ))
+    .expect("parse blocked");
+    let blocked_out = execute_command(&service, &w_ctx, blocked_cmd).expect("exec blocked");
+    assert!(matches!(blocked_out, TaskReceiptCommandOutput::Reported(_)));
+    assert!(blocked_out.render_text().contains("阻塞回報"));
+
+    let deliv1_cmd = parse_command_json(&format!(
+        r#"{{"action":"report","idempotency_key":"cr1","task_id":"t-cmd","assignment_id":"a-cmd","delivery_id":"d-cmd-1","report_kind":"delivery","checked_revision":{rev_json},"summary":"初版交件","now_ms":3}}"#
+    ))
+    .expect("parse deliv1");
+    execute_command(&service, &w_ctx, deliv1_cmd).expect("exec deliv1");
+
+    let ret_cmd = parse_command_json(&format!(
+        r#"{{"action":"return","idempotency_key":"cret1","decision_id":"dec-ret-1","task_id":"t-cmd","assignment_id":"a-cmd","delivery_id":"d-cmd-1","reviewed_revision_key":"{rev_key}","reason_code":"missing_tests","note":"請補測試","now_ms":4}}"#
+    ))
+    .expect("parse return");
+    let ret_out = execute_command(&service, &c_ctx, ret_cmd).expect("exec return");
+    assert!(matches!(ret_out, TaskReceiptCommandOutput::Returned(_)));
+    assert!(ret_out.render_text().contains("已退回"));
+
+    let deliv2_cmd = parse_command_json(&format!(
+        r#"{{"action":"report","idempotency_key":"cr2","task_id":"t-cmd","assignment_id":"a-cmd","delivery_id":"d-cmd-2","report_kind":"delivery","checked_revision":{rev_json},"summary":"補齊測試","now_ms":5}}"#
+    ))
+    .expect("parse deliv2");
+    execute_command(&service, &w_ctx, deliv2_cmd).expect("exec deliv2");
+
+    let acc_cmd = parse_command_json(&format!(
+        r#"{{"action":"accept","idempotency_key":"cacc1","decision_id":"dec-acc-1","task_id":"t-cmd","assignment_id":"a-cmd","delivery_id":"d-cmd-2","reviewed_revision_key":"{rev_key}","reason_code":"verified","note":"通過","now_ms":6}}"#
+    ))
+    .expect("parse accept");
+    let acc_out = execute_command(&service, &c_ctx, acc_cmd).expect("exec accept");
+    assert!(matches!(acc_out, TaskReceiptCommandOutput::Accepted(_)));
+    assert!(acc_out.render_text().contains("已驗收"));
+
+    // 4. Restart snapshot restore + list filtering & workspace/profile isolation.
+    let json_snap = service.store().snapshot_json().expect("snap");
+    let restored =
+        TaskReceiptService::new(MemoryStore::restore_from_json(&json_snap).expect("restore"));
+    let list_cmd =
+        parse_command_json(r#"{"action":"list","worker_tab_id":"tab-cmd-w"}"#).expect("parse list");
+    let listed_console =
+        execute_command(&restored, &c_ctx, list_cmd.clone()).expect("list console");
+    let listed_worker = execute_command(&restored, &w_ctx, list_cmd.clone()).expect("list worker");
+    assert_eq!(listed_console, listed_worker);
+    let text = listed_console.render_text();
+    assert!(text.contains("t-cmd"));
+    assert!(text.contains("已驗收"));
+    assert!(!text.contains("/Users/"));
+
+    let mut other_ws_caller = console_caller("ws-other", "tab-console-2");
+    other_ws_caller.work_root = None;
+    let other_ctx = CommandContext {
+        caller: &other_ws_caller,
+        target_worker: None,
+        current_workspace_console_tab_id: Some("tab-console-2"),
+    };
+    match execute_command(&restored, &other_ctx, list_cmd).expect("list other ws") {
+        TaskReceiptCommandOutput::Listed(view) => assert!(view.tasks.is_empty()),
+        other => panic!("expected Listed, got {other:?}"),
+    }
 }

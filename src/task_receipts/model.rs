@@ -112,12 +112,14 @@ pub struct CallerContext {
     pub work_root: Option<PathBuf>,
 }
 
-/// Server-derived identity and working root of the target worker tab receiving an assignment.
+/// Server-derived identity, live instance binding, and working root of the target worker tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerTargetContext {
     pub profile_id: String,
     pub workspace_key: String,
     pub tab_id: String,
+    /// Server-derived live tab binding of the worker tab (never taken from client payload or console).
+    pub binding: Option<TabBinding>,
     /// Server-derived working root of the worker tab (never taken from the console caller).
     pub work_root: Option<PathBuf>,
 }
@@ -272,7 +274,6 @@ pub struct AssignRequest {
     pub task_id: String,
     pub assignment_id: String,
     pub worker_tab_id: String,
-    pub worker_binding: TabBinding,
     pub work_kind: WorkKind,
     pub summary: String,
     pub claimed_caller_tab_id: Option<String>,

@@ -217,10 +217,13 @@ pub struct CloseExecutionReport {
 /// Implementations check live state, full binding token, `input_seq`, and undo pool capacity
 /// and execute soft-close in ONE operation without yielding to external IO.
 pub trait TerminalOwnerGate {
+    /// Invoked right before entering the serialized store+close critical section.
+    fn before_phase_b(&self, _tab_id: &str) {}
+
     fn check_and_soft_close(
         &self,
         expected: &EligibleTab,
-        verify_store_revision: &dyn Fn(&CloseEligibilityToken) -> Result<(), RetentionReason>,
+        store_check: Result<(), RetentionReason>,
     ) -> CloseGateResult;
 }
 
@@ -237,6 +240,7 @@ struct FakeOwnerInner {
     undo_pool: Vec<UndoPoolEntry>,
     closed_tabs: Vec<String>,
     before_commit_hook: Option<BeforeCommitHook>,
+    inside_close_hook: Option<BeforeCommitHook>,
 }
 
 impl FakeTerminalOwner {
@@ -248,6 +252,7 @@ impl FakeTerminalOwner {
                 undo_pool,
                 closed_tabs: Vec::new(),
                 before_commit_hook: None,
+                inside_close_hook: None,
             }),
         }
     }
@@ -255,6 +260,11 @@ impl FakeTerminalOwner {
     pub fn set_before_commit_hook(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
         let mut guard = self.inner.lock().expect("fake owner lock");
         guard.before_commit_hook = Some(Box::new(hook));
+    }
+
+    pub fn set_inside_close_hook(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        let mut guard = self.inner.lock().expect("fake owner lock");
+        guard.inside_close_hook = Some(Box::new(hook));
     }
 
     pub fn mutate_tab(&self, tab_id: &str, f: impl FnOnce(&mut LiveTabSnapshot)) {
@@ -382,11 +392,7 @@ fn check_instance_matches(
 }
 
 impl TerminalOwnerGate for FakeTerminalOwner {
-    fn check_and_soft_close(
-        &self,
-        expected: &EligibleTab,
-        verify_store_revision: &dyn Fn(&CloseEligibilityToken) -> Result<(), RetentionReason>,
-    ) -> CloseGateResult {
+    fn before_phase_b(&self, tab_id: &str) {
         let hook = self
             .inner
             .lock()
@@ -394,8 +400,15 @@ impl TerminalOwnerGate for FakeTerminalOwner {
             .before_commit_hook
             .take();
         if let Some(h) = hook {
-            h(&expected.tab_id);
+            h(tab_id);
         }
+    }
+
+    fn check_and_soft_close(
+        &self,
+        expected: &EligibleTab,
+        store_check: Result<(), RetentionReason>,
+    ) -> CloseGateResult {
         let mut guard = self.inner.lock().expect("fake owner lock");
         let Some(live_tab) = guard.tabs.get(&expected.tab_id) else {
             return CloseGateResult::Skipped {
@@ -438,8 +451,8 @@ impl TerminalOwnerGate for FakeTerminalOwner {
             &mut reasons,
         );
 
-        // Verify store receipt digest and full task set have not drifted before closing.
-        if let Err(reason) = verify_store_revision(tok) {
+        // Merge serialized store receipt digest & full-task-set check result.
+        if let Err(reason) = store_check {
             push_unique(&mut reasons, reason);
         }
 
@@ -459,6 +472,11 @@ impl TerminalOwnerGate for FakeTerminalOwner {
                 tab_id: expected.tab_id.clone(),
                 reasons,
             };
+        }
+
+        // Optional deterministic test hook invoked inside the commit critical section.
+        if let Some(h) = guard.inside_close_hook.take() {
+            h(&expected.tab_id);
         }
 
         if guard.undo_pool.len() >= UNDO_POOL_LIMIT {
@@ -808,29 +826,29 @@ pub fn execute_close_plan<S: ReceiptStore>(
             continue;
         }
 
-        // Re-verify store consistency, full task set, and receipt digest at Phase B commit time.
-        let verify_store_revision = |tok: &CloseEligibilityToken| -> Result<(), RetentionReason> {
-            let live_snap = service
-                .store()
-                .read_consistent_snapshot()
-                .map_err(|_| RetentionReason::StoreError)?;
-            let live_digest = live_snap
-                .tab_receipt_digest(&tok.profile_id, &tok.tab_id)
-                .map_err(|_| RetentionReason::StoreError)?;
-            if live_digest != tok.tab_receipt_digest {
-                return Err(RetentionReason::SelectionStale);
-            }
-            let live_tasks = live_snap.tasks_for_tab(&tok.profile_id, &tok.tab_id);
-            if live_tasks.iter().any(|t| t.state != TaskState::Accepted) {
-                return Err(RetentionReason::MultiTaskOpen);
-            }
-            Ok(())
-        };
+        // Phase B: verify store state and commit soft-close inside ONE serialized critical section.
+        gate.before_phase_b(id);
+        let gate_result = service.store().with_serialized_read(|live_snap| {
+            let tok = &candidate.token;
+            let store_check = match live_snap.tab_receipt_digest(&tok.profile_id, &tok.tab_id) {
+                Ok(live_digest) if live_digest == tok.tab_receipt_digest => {
+                    let live_tasks = live_snap.tasks_for_tab(&tok.profile_id, &tok.tab_id);
+                    if live_tasks.iter().any(|t| t.state != TaskState::Accepted) {
+                        Err(RetentionReason::MultiTaskOpen)
+                    } else {
+                        Ok(())
+                    }
+                }
+                Ok(_) => Err(RetentionReason::SelectionStale),
+                Err(_) => Err(RetentionReason::StoreError),
+            };
+            Ok(gate.check_and_soft_close(candidate, store_check))
+        });
 
-        // Phase B: single serialized terminal-owner final commit gate.
-        match gate.check_and_soft_close(candidate, &verify_store_revision) {
-            CloseGateResult::SoftClosed { tab_id } => closed.push(tab_id),
-            CloseGateResult::Skipped { tab_id, reasons } => skipped.push((tab_id, reasons)),
+        match gate_result {
+            Ok(CloseGateResult::SoftClosed { tab_id }) => closed.push(tab_id),
+            Ok(CloseGateResult::Skipped { tab_id, reasons }) => skipped.push((tab_id, reasons)),
+            Err(_) => skipped.push((id.clone(), vec![RetentionReason::StoreError])),
         }
     }
 

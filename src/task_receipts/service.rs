@@ -2,9 +2,10 @@
 
 use super::model::{
     bindings_match_lifecycle, canonical_work_root, strict_ids_equal, validate_binding,
-    validate_hex_digest, validate_id, validate_text, AssignRequest, CallerContext, CallerRole,
-    CheckedRevision, DecisionRecord, DeliveryRecord, ReceiptError, ReportKind, ReviewRequest,
-    ReviewVerdict, SubmitReportRequest, TaskRecord, TaskState, WorkerTargetContext,
+    validate_hex_digest, validate_id, validate_text, AgentKind, AssignRequest, CallerContext,
+    CallerRole, CheckedRevision, DecisionRecord, DeliveryRecord, LiveAgentInstance, ReceiptError,
+    ReportKind, ReviewRequest, ReviewVerdict, SubmitReportRequest, TabBinding, TaskRecord,
+    TaskState, WorkerTargetContext,
 };
 use super::store::{IdempotencyEntry, IdempotencyRecord, ReceiptStore};
 use serde::Serialize;
@@ -108,10 +109,6 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
         validate_id(&req.assignment_id)?;
         validate_id(&req.worker_tab_id)?;
         validate_text(&req.summary, false)?;
-        validate_binding(&req.worker_binding)?;
-        if !strict_ids_equal(Some(&req.worker_tab_id), Some(&req.worker_binding.tab_id)) {
-            return Err(ReceiptError::InvalidInput("worker binding mismatch"));
-        }
         if !strict_ids_equal(Some(&target_worker.profile_id), Some(&caller.profile_id))
             || !strict_ids_equal(
                 Some(&target_worker.workspace_key),
@@ -121,6 +118,22 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
         {
             return Err(ReceiptError::CallerIdentityMismatch);
         }
+
+        // RED stub: skips strict target_worker.binding validation to expose missing checks.
+        let worker_binding = target_worker.binding.clone().unwrap_or_else(|| TabBinding {
+            tab_id: req.worker_tab_id.clone(),
+            tab_reopen_epoch: 1,
+            task_generation: 1,
+            instance: LiveAgentInstance {
+                shell_pid: 1,
+                shell_started_us: 1,
+                agent_pid: 1,
+                agent_started_us: 1,
+                agent_kind: AgentKind::Claude,
+                conversation_id: Some("placeholder-red".to_owned()),
+            },
+            input_seq: 0,
+        });
 
         // Work root MUST come from the server-derived worker target, NEVER the console caller.
         let server_work_root = target_worker
@@ -152,7 +165,7 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                 intended_console_tab_id: caller.tab_id.clone(),
                 server_work_root,
                 work_kind: req.work_kind,
-                binding: req.worker_binding,
+                binding: worker_binding,
                 state: TaskState::Assigned,
                 version: 1,
                 summary: req.summary,

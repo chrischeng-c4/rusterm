@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+pub mod commands;
 pub mod evaluator;
 pub mod git_verify;
 pub mod model;
