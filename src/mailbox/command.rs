@@ -2,8 +2,6 @@
 //! redaction, and non-body audit records for the single-profile mailbox (`#502`).
 //!
 //! Kept isolated inside `src/mailbox/` until `src/cli.rs` and `src/mcp.rs` wiring.
-//! `stdout` write/flush failure handling after a committed mutation is intentionally
-//! left at `NotDone` in this round so the verifier can observe that RED before fixing.
 
 use std::fmt;
 use std::io::{Read, Write};
@@ -387,6 +385,10 @@ fn error_json(err: &MailboxError) -> Value {
             map
         }
     };
+    obj.insert("code".into(), Value::String(error_code(err).into()));
+    if matches!(err, MailboxError::PostCommit { .. }) {
+        obj.insert("message".into(), Value::String(err.to_string()));
+    }
     obj.insert("outcome".into(), Value::String(outcome_str.into()));
     Value::Object(obj)
 }
@@ -1148,6 +1150,17 @@ fn format_human_output(output: &MailOutput) -> String {
     }
 }
 
+fn output_bell_warning(output: &MailOutput) -> Option<&str> {
+    match output {
+        MailOutput::Send(r) => r.bell_warning.as_deref(),
+        MailOutput::Reply(r) => r.bell_warning.as_deref(),
+        MailOutput::Read(r) => r.bell_warning.as_deref(),
+        MailOutput::Status(r) => r.bell_warning.as_deref(),
+        MailOutput::Withdraw(r) => r.bell_warning.as_deref(),
+        MailOutput::List { .. } | MailOutput::Show(_) => None,
+    }
+}
+
 fn write_and_flush(stdout: &mut dyn Write, text: &str, trailing_nl: bool) -> std::io::Result<()> {
     stdout.write_all(text.as_bytes())?;
     if trailing_nl {
@@ -1209,7 +1222,7 @@ pub fn run_mail_cli(
                 write_and_flush(stdout, &format_human_output(&output), false)
             };
             if let Err(err) = write_res {
-                let _ = writeln!(stderr, "mail: output error: {err}");
+                let _ = writeln!(stderr, "mail: committed, but output error: {err}");
                 // The operation already committed (`audit.outcome == MailOutcome::Done`).
                 // Preserve that real outcome with a non-zero exit code and never re-run.
                 audit.ok = false;
@@ -1221,6 +1234,11 @@ pub fn run_mail_cli(
                     audit: Some(audit),
                 };
             }
+            if !json {
+                if let Some(warning) = output_bell_warning(&output) {
+                    let _ = writeln!(stderr, "mail: warning: bell notification failed: {warning}");
+                }
+            }
             MailCliRun {
                 exit_code: MailOutcome::Done.exit_code(),
                 outcome: MailOutcome::Done,
@@ -1230,7 +1248,7 @@ pub fn run_mail_cli(
         Err(err) => {
             let outcome = outcome_of_error(&err);
             let _ = writeln!(stderr, "mail: {err}");
-            if json && outcome == MailOutcome::Unknown {
+            if json && matches!(outcome, MailOutcome::Unknown | MailOutcome::Done) {
                 if let Ok(line) = serde_json::to_string(&error_json(&err)) {
                     let _ = write_and_flush(stdout, &line, true);
                 }

@@ -428,24 +428,68 @@ impl MailboxStore {
     where
         F: Fn(&mut dyn SqlEngine, i64) -> Result<T, MailboxError>,
     {
-        self.run_tx_reconcile_with_wait(&self.default_wait(), op_notify, op, |_| Ok(None))
+        self.run_tx_reconcile_with_wait(&self.default_wait(), None, op_notify, op, |_| Ok(None))
     }
 
     fn run_tx_with_wait<T, F>(
         &self,
         wait: &LockWait,
+        caller: &CallerIdentity,
         op_notify: impl Fn(&T) -> bool + Sync,
         op: F,
     ) -> Result<(T, Option<String>), MailboxError>
     where
         F: Fn(&mut dyn SqlEngine, i64) -> Result<T, MailboxError>,
     {
-        self.run_tx_reconcile_with_wait(wait, op_notify, op, |_| Ok(None))
+        self.run_tx_reconcile_with_wait(wait, Some(caller), op_notify, op, |_| Ok(None))
+    }
+
+    fn run_retention_tx(
+        &self,
+        wait: &LockWait,
+        caller: &CallerIdentity,
+    ) -> Result<Option<String>, MailboxError> {
+        let mail_err: Mutex<Option<MailboxError>> = Mutex::new(None);
+        let outcome = self.handle.run_tx_reconcile_with_wait(
+            wait,
+            verify_mail_meta,
+            |engine, now_ms| {
+                *mail_err.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                if let Err(err) = self.verify_caller(engine, caller, true) {
+                    return Err(map_and_stash_lossy(&mail_err, err));
+                }
+                let changed = enforce_retention(
+                    engine,
+                    now_ms,
+                    &self.config.retention,
+                    Some(&caller.profile_id),
+                )?;
+                Ok((changed, changed))
+            },
+            |_| Ok(None),
+        );
+        match outcome {
+            Ok(tx) => {
+                if tx.bell_error.is_some() {
+                    self.record_bell_error(tx.bell_error.as_ref());
+                }
+                Ok(tx.bell_error)
+            }
+            Err(store_err) => {
+                if matches!(store_err, StoreError::Conflict(_)) {
+                    if let Some(merr) = mail_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                        return Err(merr);
+                    }
+                }
+                Err(store_err.into())
+            }
+        }
     }
 
     fn run_tx_reconcile_with_wait<T, F, R>(
         &self,
         wait: &LockWait,
+        retention_caller: Option<&CallerIdentity>,
         op_notify: impl Fn(&T) -> bool + Sync,
         op: F,
         reconcile: R,
@@ -454,13 +498,41 @@ impl MailboxStore {
         F: Fn(&mut dyn SqlEngine, i64) -> Result<T, MailboxError>,
         R: FnOnce(&mut dyn SqlEngine) -> Result<Option<T>, MailboxError>,
     {
+        // Commit any due retention cleanup in its own transaction before running `op`
+        // so that a subsequent business error (`NotFound`/`Conflict`) cannot roll back
+        // already-expired body/metadata/key deletions. Only enter the retention write
+        // transaction when work is actually pending so fault hooks on `op` are not
+        // fired twice on the normal path.
+        let retention_bell = if let Some(caller) = retention_caller {
+            let now_ms = self.handle.clock().now_ms();
+            let pending =
+                self.handle
+                    .with_engine_checked_with_wait(wait, verify_mail_meta, |engine| {
+                        has_pending_retention(
+                            engine,
+                            now_ms,
+                            &self.config.retention,
+                            Some(&caller.profile_id),
+                        )
+                    })?;
+            if pending {
+                self.run_retention_tx(wait, caller)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let profile_scope = retention_caller.map(|c| c.profile_id.as_str());
         let mail_err: Mutex<Option<MailboxError>> = Mutex::new(None);
         let outcome = self.handle.run_tx_reconcile_with_wait(
             wait,
             verify_mail_meta,
             |engine, now_ms| {
                 *mail_err.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                let retention_changed = enforce_retention(engine, now_ms, &self.config.retention)?;
+                let retention_changed =
+                    enforce_retention(engine, now_ms, &self.config.retention, profile_scope)?;
                 match op(engine, now_ms) {
                     Ok(v) => {
                         let notify = op_notify(&v) || retention_changed;
@@ -483,8 +555,9 @@ impl MailboxStore {
         );
         match outcome {
             Ok(tx) => {
-                self.record_bell_error(tx.bell_error.as_ref());
-                Ok((tx.value, tx.bell_error))
+                let bell = tx.bell_error.or(retention_bell);
+                self.record_bell_error(bell.as_ref());
+                Ok((tx.value, bell))
             }
             Err(store_err) => {
                 if matches!(store_err, StoreError::Conflict(_)) {
@@ -747,6 +820,7 @@ impl MailboxStore {
         );
         let (mut res, bell_warning) = self.run_tx_reconcile_with_wait(
             wait,
+            Some(caller),
             |res: &SendResult| !res.deduplicated,
             |engine, now_ms| {
                 let from_route = self.verify_caller(engine, caller, true)?;
@@ -934,6 +1008,7 @@ impl MailboxStore {
         );
         let (mut res, bell_warning) = self.run_tx_reconcile_with_wait(
             wait,
+            Some(caller),
             |res: &ReplyResult| !res.deduplicated,
             |engine, now_ms| {
                 let from_route = self.verify_caller(engine, caller, true)?;
@@ -1127,9 +1202,10 @@ impl MailboxStore {
         let norm_caller = normalize_tab_id(&caller.tab_id);
         let (mut res, bell_warning) = self.run_tx_with_wait(
             wait,
+            caller,
             |_| false,
             |engine, _| {
-                self.verify_caller(engine, caller, false)?;
+                self.verify_caller(engine, caller, true)?;
                 let summary = load_message_summary(engine, message_id)?;
                 if summary.profile_id != caller.profile_id
                     || (summary.from_tab_id != norm_caller && summary.to_tab_id != norm_caller)
@@ -1166,9 +1242,10 @@ impl MailboxStore {
         let norm_caller = normalize_tab_id(&caller.tab_id);
         let (mut res, bell_warning) = self.run_tx_with_wait(
             wait,
+            caller,
             |res: &WithdrawResult| !res.already_withdrawn,
             |engine, now_ms| {
-                self.verify_caller(engine, caller, false)?;
+                self.verify_caller(engine, caller, true)?;
                 let summary = load_message_summary(engine, message_id)?;
                 if summary.profile_id != caller.profile_id || summary.from_tab_id != norm_caller {
                     return Err(MailboxError::Forbidden {
@@ -1243,9 +1320,10 @@ impl MailboxStore {
         let norm_caller = normalize_tab_id(&caller.tab_id);
         let (letters, _) = self.run_tx_with_wait(
             wait,
+            caller,
             |_| false,
             |engine, _| {
-                self.verify_caller(engine, caller, false)?;
+                self.verify_caller(engine, caller, true)?;
                 let sql = if sent {
                     "SELECT message_id FROM mail_messages WHERE profile_id = ?1 AND from_tab_id = ?2 ORDER BY seq ASC LIMIT ?3"
                 } else {
@@ -1306,6 +1384,7 @@ impl MailboxStore {
 
         let (mut res, bell_warning) = self.run_tx_reconcile_with_wait(
             wait,
+            Some(caller),
             |res: &ReadBatchResult| !res.replayed && !res.letters.is_empty(),
             |engine, now_ms| {
                 self.verify_caller(engine, caller, true)?;
@@ -1393,7 +1472,12 @@ impl MailboxStore {
                             SqlValue::Text(ids_json),
                             SqlValue::Integer(now_ms),
                             SqlValue::Integer(
-                                now_ms.saturating_add(self.config.retention.read_key_ttl_ms),
+                                now_ms.saturating_add(
+                                    self.config
+                                        .retention
+                                        .read_after_thread_last_ms
+                                        .saturating_add(self.config.retention.metadata_retention_ms),
+                                ),
                             ),
                         ],
                     )?;
@@ -1443,9 +1527,10 @@ impl MailboxStore {
         let norm_caller = normalize_tab_id(&caller.tab_id);
         let (view, _) = self.run_tx_with_wait(
             wait,
+            caller,
             |_| false,
             |engine, _| {
-                self.verify_caller(engine, caller, false)?;
+                self.verify_caller(engine, caller, true)?;
                 let summary = load_message_summary(engine, message_id)?;
                 if summary.profile_id != caller.profile_id
                     || (summary.from_tab_id != norm_caller && summary.to_tab_id != norm_caller)
@@ -1505,6 +1590,7 @@ impl MailboxStore {
     ) -> Result<Vec<AddressInfo>, MailboxError> {
         let (addrs, _) = self.run_tx_with_wait(
             wait,
+            caller,
             |_| false,
             |engine, _| {
                 self.verify_caller(engine, caller, false)?;
@@ -1968,11 +2054,18 @@ fn load_message_summary(
 
 fn compute_thread_last_active_reply(
     engine: &mut dyn SqlEngine,
+    profile_id: Option<&str>,
 ) -> Result<HashMap<String, i64>, StoreError> {
-    let rows = engine.query(
-        "SELECT thread_id, created_at_ms FROM mail_messages WHERE reply_to_id IS NOT NULL AND state <> 'withdrawn'",
-        &[],
-    )?;
+    let rows = match profile_id {
+        Some(pid) => engine.query(
+            "SELECT thread_id, created_at_ms FROM mail_messages WHERE profile_id = ?1 AND reply_to_id IS NOT NULL AND state <> 'withdrawn'",
+            &[SqlValue::Text(pid.into())],
+        )?,
+        None => engine.query(
+            "SELECT thread_id, created_at_ms FROM mail_messages WHERE reply_to_id IS NOT NULL AND state <> 'withdrawn'",
+            &[],
+        )?,
+    };
     let mut map: HashMap<String, i64> = HashMap::new();
     for row in rows {
         let th = req_text_s(&row, 0, "mail_messages")?;
@@ -1984,35 +2077,170 @@ fn compute_thread_last_active_reply(
     Ok(map)
 }
 
+fn has_pending_retention(
+    engine: &mut dyn SqlEngine,
+    now_ms: i64,
+    retention: &RetentionPolicy,
+    profile_id: Option<&str>,
+) -> Result<bool, StoreError> {
+    let exp_batches = match profile_id {
+        Some(pid) => engine.query(
+            "SELECT COUNT(*) FROM mail_read_batches WHERE profile_id = ?1 AND expires_at_ms <= ?2",
+            &[SqlValue::Text(pid.into()), SqlValue::Integer(now_ms)],
+        )?,
+        None => engine.query(
+            "SELECT COUNT(*) FROM mail_read_batches WHERE expires_at_ms <= ?1",
+            &[SqlValue::Integer(now_ms)],
+        )?,
+    };
+    if exp_batches
+        .first()
+        .and_then(|r| r.first())
+        .and_then(SqlValue::as_i64)
+        .unwrap_or(0)
+        > 0
+    {
+        return Ok(true);
+    }
+
+    let unread_cutoff = now_ms.saturating_sub(retention.unread_ttl_ms);
+    let expiring = match profile_id {
+        Some(pid) => engine.query(
+            "SELECT COUNT(*) FROM mail_messages WHERE profile_id = ?1 AND state = 'waiting' AND created_at_ms <= ?2",
+            &[SqlValue::Text(pid.into()), SqlValue::Integer(unread_cutoff)],
+        )?,
+        None => engine.query(
+            "SELECT COUNT(*) FROM mail_messages WHERE state = 'waiting' AND created_at_ms <= ?1",
+            &[SqlValue::Integer(unread_cutoff)],
+        )?,
+    };
+    if expiring
+        .first()
+        .and_then(|r| r.first())
+        .and_then(SqlValue::as_i64)
+        .unwrap_or(0)
+        > 0
+    {
+        return Ok(true);
+    }
+
+    let thread_last_reply: BTreeMap<String, i64> =
+        compute_thread_last_active_reply(engine, profile_id)?
+            .into_iter()
+            .collect();
+    let read_candidates = match profile_id {
+        Some(pid) => engine.query(
+            "SELECT thread_id, read_at_ms, created_at_ms
+             FROM mail_messages WHERE profile_id = ?1 AND state = 'read' AND body_purged_at_ms IS NULL",
+            &[SqlValue::Text(pid.into())],
+        )?,
+        None => engine.query(
+            "SELECT thread_id, read_at_ms, created_at_ms
+             FROM mail_messages WHERE state = 'read' AND body_purged_at_ms IS NULL",
+            &[],
+        )?,
+    };
+    for row in read_candidates {
+        let th = req_text_s(&row, 0, "mail_messages")?;
+        let first_read =
+            row.get(1)
+                .and_then(opt_i64)
+                .unwrap_or(req_i64_s(&row, 2, "mail_messages")?);
+        let anchor = thread_last_reply
+            .get(&th)
+            .copied()
+            .map_or(first_read, |last_reply| first_read.max(last_reply));
+        if now_ms >= anchor.saturating_add(retention.read_after_thread_last_ms) {
+            return Ok(true);
+        }
+    }
+
+    let dead_rows = match profile_id {
+        Some(pid) => engine.query(
+            "SELECT COUNT(*) FROM mail_messages WHERE profile_id = ?1 AND metadata_expires_at_ms IS NOT NULL AND metadata_expires_at_ms <= ?2",
+            &[SqlValue::Text(pid.into()), SqlValue::Integer(now_ms)],
+        )?,
+        None => engine.query(
+            "SELECT COUNT(*) FROM mail_messages WHERE metadata_expires_at_ms IS NOT NULL AND metadata_expires_at_ms <= ?1",
+            &[SqlValue::Integer(now_ms)],
+        )?,
+    };
+    if dead_rows
+        .first()
+        .and_then(|r| r.first())
+        .and_then(SqlValue::as_i64)
+        .unwrap_or(0)
+        > 0
+    {
+        return Ok(true);
+    }
+
+    let exp_keys = match profile_id {
+        Some(pid) => engine.query(
+            "SELECT COUNT(*) FROM mail_send_keys WHERE profile_id = ?1 AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?2",
+            &[SqlValue::Text(pid.into()), SqlValue::Integer(now_ms)],
+        )?,
+        None => engine.query(
+            "SELECT COUNT(*) FROM mail_send_keys WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
+            &[SqlValue::Integer(now_ms)],
+        )?,
+    };
+    Ok(exp_keys
+        .first()
+        .and_then(|r| r.first())
+        .and_then(SqlValue::as_i64)
+        .unwrap_or(0)
+        > 0)
+}
+
 fn enforce_retention(
     engine: &mut dyn SqlEngine,
     now_ms: i64,
     retention: &RetentionPolicy,
+    profile_id: Option<&str>,
 ) -> Result<bool, StoreError> {
     let mut changed = false;
 
-    let exp_batches = engine.query(
-        "SELECT COUNT(*) FROM mail_read_batches WHERE expires_at_ms <= ?1",
-        &[SqlValue::Integer(now_ms)],
-    )?;
+    let exp_batches = match profile_id {
+        Some(pid) => engine.query(
+            "SELECT COUNT(*) FROM mail_read_batches WHERE profile_id = ?1 AND expires_at_ms <= ?2",
+            &[SqlValue::Text(pid.into()), SqlValue::Integer(now_ms)],
+        )?,
+        None => engine.query(
+            "SELECT COUNT(*) FROM mail_read_batches WHERE expires_at_ms <= ?1",
+            &[SqlValue::Integer(now_ms)],
+        )?,
+    };
     let exp_batch_count = exp_batches
         .first()
         .and_then(|r| r.first())
         .and_then(SqlValue::as_i64)
         .unwrap_or(0);
     if exp_batch_count > 0 {
-        engine.execute(
-            "DELETE FROM mail_read_batches WHERE expires_at_ms <= ?1",
-            &[SqlValue::Integer(now_ms)],
-        )?;
+        match profile_id {
+            Some(pid) => engine.execute(
+                "DELETE FROM mail_read_batches WHERE profile_id = ?1 AND expires_at_ms <= ?2",
+                &[SqlValue::Text(pid.into()), SqlValue::Integer(now_ms)],
+            )?,
+            None => engine.execute(
+                "DELETE FROM mail_read_batches WHERE expires_at_ms <= ?1",
+                &[SqlValue::Integer(now_ms)],
+            )?,
+        }
         changed = true;
     }
 
     let unread_cutoff = now_ms.saturating_sub(retention.unread_ttl_ms);
-    let expiring = engine.query(
-        "SELECT message_id FROM mail_messages WHERE state = 'waiting' AND created_at_ms <= ?1",
-        &[SqlValue::Integer(unread_cutoff)],
-    )?;
+    let expiring = match profile_id {
+        Some(pid) => engine.query(
+            "SELECT message_id FROM mail_messages WHERE profile_id = ?1 AND state = 'waiting' AND created_at_ms <= ?2",
+            &[SqlValue::Text(pid.into()), SqlValue::Integer(unread_cutoff)],
+        )?,
+        None => engine.query(
+            "SELECT message_id FROM mail_messages WHERE state = 'waiting' AND created_at_ms <= ?1",
+            &[SqlValue::Integer(unread_cutoff)],
+        )?,
+    };
     let meta_exp = now_ms.saturating_add(retention.metadata_retention_ms);
     for row in expiring {
         let mid = req_text_s(&row, 0, "mail_messages")?;
@@ -2035,14 +2263,22 @@ fn enforce_retention(
         changed = true;
     }
 
-    let thread_last_reply: BTreeMap<String, i64> = compute_thread_last_active_reply(engine)?
-        .into_iter()
-        .collect();
-    let read_candidates = engine.query(
-        "SELECT message_id, thread_id, read_at_ms, created_at_ms
-         FROM mail_messages WHERE state = 'read' AND body_purged_at_ms IS NULL",
-        &[],
-    )?;
+    let thread_last_reply: BTreeMap<String, i64> =
+        compute_thread_last_active_reply(engine, profile_id)?
+            .into_iter()
+            .collect();
+    let read_candidates = match profile_id {
+        Some(pid) => engine.query(
+            "SELECT message_id, thread_id, read_at_ms, created_at_ms
+             FROM mail_messages WHERE profile_id = ?1 AND state = 'read' AND body_purged_at_ms IS NULL",
+            &[SqlValue::Text(pid.into())],
+        )?,
+        None => engine.query(
+            "SELECT message_id, thread_id, read_at_ms, created_at_ms
+             FROM mail_messages WHERE state = 'read' AND body_purged_at_ms IS NULL",
+            &[],
+        )?,
+    };
     for row in read_candidates {
         let mid = req_text_s(&row, 0, "mail_messages")?;
         let th = req_text_s(&row, 1, "mail_messages")?;
@@ -2075,10 +2311,16 @@ fn enforce_retention(
         }
     }
 
-    let dead_rows = engine.query(
-        "SELECT message_id FROM mail_messages WHERE metadata_expires_at_ms IS NOT NULL AND metadata_expires_at_ms <= ?1",
-        &[SqlValue::Integer(now_ms)],
-    )?;
+    let dead_rows = match profile_id {
+        Some(pid) => engine.query(
+            "SELECT message_id FROM mail_messages WHERE profile_id = ?1 AND metadata_expires_at_ms IS NOT NULL AND metadata_expires_at_ms <= ?2",
+            &[SqlValue::Text(pid.into()), SqlValue::Integer(now_ms)],
+        )?,
+        None => engine.query(
+            "SELECT message_id FROM mail_messages WHERE metadata_expires_at_ms IS NOT NULL AND metadata_expires_at_ms <= ?1",
+            &[SqlValue::Integer(now_ms)],
+        )?,
+    };
     for row in dead_rows {
         let mid = req_text_s(&row, 0, "mail_messages")?;
         engine.execute(
@@ -2096,20 +2338,32 @@ fn enforce_retention(
         changed = true;
     }
 
-    let exp_keys = engine.query(
-        "SELECT COUNT(*) FROM mail_send_keys WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
-        &[SqlValue::Integer(now_ms)],
-    )?;
+    let exp_keys = match profile_id {
+        Some(pid) => engine.query(
+            "SELECT COUNT(*) FROM mail_send_keys WHERE profile_id = ?1 AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?2",
+            &[SqlValue::Text(pid.into()), SqlValue::Integer(now_ms)],
+        )?,
+        None => engine.query(
+            "SELECT COUNT(*) FROM mail_send_keys WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
+            &[SqlValue::Integer(now_ms)],
+        )?,
+    };
     let exp_key_count = exp_keys
         .first()
         .and_then(|r| r.first())
         .and_then(SqlValue::as_i64)
         .unwrap_or(0);
     if exp_key_count > 0 {
-        engine.execute(
-            "DELETE FROM mail_send_keys WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
-            &[SqlValue::Integer(now_ms)],
-        )?;
+        match profile_id {
+            Some(pid) => engine.execute(
+                "DELETE FROM mail_send_keys WHERE profile_id = ?1 AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?2",
+                &[SqlValue::Text(pid.into()), SqlValue::Integer(now_ms)],
+            )?,
+            None => engine.execute(
+                "DELETE FROM mail_send_keys WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
+                &[SqlValue::Integer(now_ms)],
+            )?,
+        }
         changed = true;
     }
 
