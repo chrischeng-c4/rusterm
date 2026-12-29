@@ -1047,6 +1047,25 @@ impl DaemonState {
             .map(|session| ManagedLoopTabPort { session })
     }
 
+    /// Applies an authoritative `AskingChanged` snapshot from the window.
+    /// `None` (disconnected/unreceived) must fail closed as `Unverifiable`.
+    /// Stub no-op during RED.
+    pub(crate) fn apply_asking_snapshot(&self, _sessions: Option<&[SessionId]>) {}
+
+    /// Records the trusted active conversation ID for a session (stub no-op during RED).
+    pub(crate) fn set_loop_conversation_id(
+        &self,
+        _id: SessionId,
+        _conversation_id: Option<String>,
+    ) {
+    }
+
+    /// Attempts to acquire the exclusive per-tab delivery lock shared with
+    /// loops/messages (stub returning `None` during RED).
+    pub(crate) fn try_acquire_loop_delivery_lock(&self, _id: SessionId) -> Option<()> {
+        None
+    }
+
     pub fn save_layout(&self, layout: DaemonLayout) {
         *self.layout.lock().unwrap_or_else(PoisonError::into_inner) = Some(layout);
     }
@@ -2936,6 +2955,122 @@ mod tests {
         assert!(
             res.is_err(),
             "paste_only must refuse multi-line text when bracketed paste mode is off"
+        );
+        state.shutdown();
+    }
+
+    #[test]
+    fn daemon_asking_snapshot_syncs_open_clears_and_fails_closed_on_disconnect() {
+        use crate::loops::{LoopTabPort, QuestionState};
+
+        let (state, s1) = spawn_cat_in_daemon();
+        let mut opts2 = SpawnOptions::new("/bin/cat", "/tmp");
+        opts2.alone();
+        let s2 = state
+            .spawn_session(SpawnSessionRequest::from_options("ws".into(), opts2, false))
+            .expect("spawn s2");
+        let p1 = state.loop_tab_port(s1.id).expect("p1");
+        let p2 = state.loop_tab_port(s2.id).expect("p2");
+
+        // Fresh unreceived state fails closed as Unverifiable.
+        assert_eq!(p1.observe().question, QuestionState::Unverifiable);
+        assert_eq!(p2.observe().question, QuestionState::Unverifiable);
+
+        // Authoritative snapshot marks s1 as OpenHere and s2 as None.
+        state.apply_asking_snapshot(Some(&[s1.id]));
+        assert_eq!(p1.observe().question, QuestionState::OpenHere);
+        assert_eq!(p2.observe().question, QuestionState::None);
+
+        // Disconnected/missing snapshot MUST fail closed, never treated as empty list.
+        state.apply_asking_snapshot(None);
+        assert_eq!(p1.observe().question, QuestionState::Unverifiable);
+        assert_eq!(p2.observe().question, QuestionState::Unverifiable);
+        state.shutdown();
+    }
+
+    #[test]
+    fn daemon_conversation_binding_must_match_trusted_id_not_session_number() {
+        use crate::loops::LoopTabPort;
+
+        let (state, s1) = spawn_cat_in_daemon();
+        let mut opts2 = SpawnOptions::new("/bin/cat", "/tmp");
+        opts2.alone();
+        let s2 = state
+            .spawn_session(SpawnSessionRequest::from_options("ws".into(), opts2, false))
+            .expect("spawn s2");
+        let p1 = state.loop_tab_port(s1.id).expect("p1");
+        let p2 = state.loop_tab_port(s2.id).expect("p2");
+
+        assert_eq!(p1.observe().conversation_id, None);
+        assert_eq!(p2.observe().conversation_id, None);
+
+        state.set_loop_conversation_id(s1.id, Some("conv-trusted-1".into()));
+        assert_eq!(
+            p1.observe().conversation_id.as_deref(),
+            Some("conv-trusted-1")
+        );
+        assert_eq!(p2.observe().conversation_id, None);
+        state.shutdown();
+    }
+
+    #[test]
+    fn daemon_asking_mid_flight_blocks_enter_on_pre_enter_observe() {
+        use crate::loops::{LoopTabPort, QuestionState};
+
+        let (state, info) = spawn_bracketed_cat_in_daemon();
+        let port = state.loop_tab_port(info.id).expect("port");
+
+        // Establish a known clear baseline with the already-implemented setter
+        // so initial Unverifiable cannot mask a no-op apply_asking_snapshot.
+        state.set_loop_question_state(info.id, QuestionState::None);
+        assert_eq!(port.observe().question, QuestionState::None);
+
+        port.paste_only("hello").expect("paste ok");
+        assert!(
+            !port.pre_enter_observe("hello").new_prompt_or_menu_or_shell,
+            "baseline with no question and no half-written input must not block"
+        );
+
+        // Raise a question via the system under test between paste and Enter.
+        state.apply_asking_snapshot(Some(&[info.id]));
+        assert_eq!(
+            port.observe().question,
+            QuestionState::OpenHere,
+            "apply_asking_snapshot must mark the asking tab as OpenHere"
+        );
+        assert!(
+            port.pre_enter_observe("hello").new_prompt_or_menu_or_shell,
+            "question raised mid-flight must block Enter on pre_enter_observe"
+        );
+        let _keys = port.drain_buffered_human_keys();
+        state.shutdown();
+    }
+
+    #[test]
+    fn daemon_loop_delivery_lock_is_exclusive_per_tab() {
+        let (state, s1) = spawn_cat_in_daemon();
+        let mut opts2 = SpawnOptions::new("/bin/cat", "/tmp");
+        opts2.alone();
+        let s2 = state
+            .spawn_session(SpawnSessionRequest::from_options("ws".into(), opts2, false))
+            .expect("spawn s2");
+
+        let guard1 = state
+            .try_acquire_loop_delivery_lock(s1.id)
+            .expect("first lock acquisition on s1 succeeds");
+        assert!(
+            state.try_acquire_loop_delivery_lock(s1.id).is_none(),
+            "second concurrent lock on same tab s1 must be rejected"
+        );
+        let guard2 = state
+            .try_acquire_loop_delivery_lock(s2.id)
+            .expect("different tab s2 lock must be unaffected");
+        drop(guard1);
+        drop(guard2);
+
+        assert!(
+            state.try_acquire_loop_delivery_lock(s1.id).is_some(),
+            "lock on s1 must be re-acquirable after drop"
         );
         state.shutdown();
     }
