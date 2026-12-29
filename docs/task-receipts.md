@@ -1,6 +1,6 @@
 # 任務交件證據與可關閉工作分頁清單（#503）
 
-> **狀態**：業主已核准 Folio 互動原型 `rt-proto-503-html` v1（參考修訂 `28c3130e`，2026-12-29）；目前進行第一批獨立模組修補與回歸 TDD（不改動主入口與真實分頁）。
+> **狀態**：業主已核准正式 Folio 設計 `design-rusterm-task-receipts-503` v1（參考修訂 `28c3130e`，2026-12-29）；目前進行獨立模組深化與共用指令層 TDD（不改動主入口與真實分頁）。
 > **所屬工單**：#503（Part of #241）。相關工單：#499（工作區主控台）、#501（Tab Inspector）、#502（信箱與共用底層儲存）、#217（未啟動／延後恢復分頁）。
 
 ---
@@ -36,7 +36,8 @@
 ## 3. 多 Agent 共用模型與防偽造／防過時規則
 
 - **支援種類**：`Claude`、`Codex`、`Agy` 共用完全相同的資料結構與狀態機。
-- **伺服器推導身分**：`profile_id`、`workspace_key`、`tab_id`、`reviewer_tab_id`、工作根目錄 `work_root`、即時分頁實例與 `input_seq` 一律由控制層與終端擁有端推導，**不信任客戶端自填 ID 或目錄**（偽造 `claimed_caller_tab_id` 或越界工作目錄直接拒絕）。
+- **伺服器推導身分**：`profile_id`、`workspace_key`、`tab_id`、`reviewer_tab_id`、工作根目錄 `work_root`、即時分頁實例與 `input_seq` 一律由控制層與終端擁有端推導，**不信任客戶端自填 ID、實例綁定或目錄**（偽造 `claimed_caller_tab_id`、偷帶欄位或越界工作目錄直接拒絕）。
+- **指派與重試規則**：`assign_task` 的目標工作者實例綁定與工作根目錄皆取自可信 `WorkerTargetContext`（絕不取自主控呼叫端或客戶端請求）；所有重送請求（idempotency retry）在回傳快取結果前，必須先重新核對活的 `work_root` 與即時身分綁定，失效者直接拒絕而非回傳舊結果。
 - **未知 ID 絕不相等**：`strict_ids_equal(None, None)` 與空字串一律回傳 `false`，保守保留。
 - **明確存活實例與續接界線**：
   - 綁定欄位：`(profile_id, workspace_key, tab_id, console_tab_id, server_work_root, tab_reopen_epoch, task_generation, shell_pid, shell_started_us, agent_pid, agent_started_us, agent_kind, conversation_id, input_seq)`。
@@ -79,7 +80,7 @@
 ## 5. 兩階段邊界與 20 筆可復原上限保護
 
 - **階段 A（非原子外部預檢）**：檢查儲存快照一致性、任務與決定紀錄、本地 Git / 成品 SHA-256、PR/MR 合併狀態；外部工具與網路非原子，不作過度保證。
-- **階段 B（終端擁有端單一序列化關卡）**：在同一操作內重新核對完整 `CloseEligibilityToken`（Profile、工作區、主控、`work_root`、存活實例、`tab_reopen_epoch`、`task_generation`、`input_seq`）、即時狀態、待答／Loop／背景／草稿，以及 **20 筆可復原上限**。
+- **階段 B（終端擁有端與儲存異動共用序列化臨界區）**：`execute_close_plan` 透過 `ReceiptStore::with_serialized_read` 在同一個與所有任務寫入交易互斥的臨界區內，重新核對全任務集、`tab_receipt_digest`、完整 `CloseEligibilityToken`、即時狀態、待答／Loop／背景／草稿與 **20 筆可復原上限**，通過後直接完成軟關閉，杜絕「驗證通過後、實際關閉前」被並行新指派插入。
 - **20 筆上限硬保護**：只計算目前佔用且**仍持有存活終端**的項目；若本次軟關閉會擠掉尚存活的可復原終端，立即拒絕並跳過（`UndoPoolLiveFull`），絕不硬關或擠出活終端。
 - **誤觸與換頁防呆**：預設零勾選；取消或零勾選不做任何關閉；切到分頁查看後返回會保留完整憑證仍相符的勾選，並立即重算資格（失效或被新任務取代者自動取消並移入保留區）。
 
@@ -105,5 +106,6 @@
 - `src/task_receipts/git_verify.rs`：可信目錄隔離 Git 驗證（含 `--untracked-files=all` 與錯誤不視為乾淨）、非程式碼成品 SHA-256 驗證、`PrVerifier`／`CliPrVerifier`（精確 repo/branch/非 fork、完整分頁、實際逾時）。
 - `src/task_receipts/service.rs`：`TaskReceiptService`（先認呼叫者再查重、伺服器 `work_root` 檢查、同分頁多任務各自交件、嚴格狀態機、原子交易）。
 - `src/task_receipts/evaluator.rs`：整批一致性檢查、全任務核對、`SelectionState`（完整憑證綁定＋預設零勾選＋換頁重算）、`TerminalOwnerGate`／`FakeTerminalOwner`（階段 B 完整核對與 20 筆活終端上限硬保護）。
+- `src/task_receipts/commands.rs`：供 CLI 與 MCP 共用的任務指令請求解析、執行與純文字顯示層（支援指派、回報、驗收、退回、列出結果；嚴格 `deny_unknown_fields` 並禁止任何代人關閉分頁的指令）。
 - `tests/task_receipts.rs`：隔離測試套件（含 `tests/support/home.rs`，隔離 Git 與假 `gh`/`glab`，絕不關閉真實分頁）。
-- 本批**不**改動 `Cargo.toml`、`Cargo.lock`、`src/lib.rs`、CLI/MCP 或 Inspector。
+- 本批**不**改動 `Cargo.toml`、`Cargo.lock`、`src/lib.rs`、正式 CLI/MCP 入口或 Inspector。
