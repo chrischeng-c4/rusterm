@@ -296,8 +296,11 @@ fn shared_store_isolated_task_schema_tx_reconcile_and_bell_reporting() {
             "{engine:?}: touch_bell must refuse to overwrite corrupt bell with 1"
         );
 
-        // Verify copy integrity check returns ok.
-        let copy = temp.sub(&format!("chk-{}.sqlite3", engine.as_str()));
+        // Verify copy integrity check returns ok inside a dedicated 0700 directory.
+        let copy_dir = temp.sub(&format!("chk-dir-{}", engine.as_str()));
+        fs::create_dir(&copy_dir).expect("mkdir copy dir");
+        fs::set_permissions(&copy_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+        let copy = copy_dir.join(format!("chk-{}.sqlite3", engine.as_str()));
         assert_eq!(
             integrity_check_copy(&dir.join("handoff.sqlite3"), &copy).expect("integrity"),
             "ok"

@@ -373,8 +373,57 @@ pub(super) enum CopyTestPoint {
 pub(super) type CopyTestHook = dyn Fn(CopyTestPoint) + Send + Sync;
 
 #[cfg(test)]
+struct CopyCleanupFault {
+    message: String,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
 std::thread_local! {
     static COPY_TEST_HOOK: std::cell::RefCell<Option<std::sync::Arc<CopyTestHook>>> = const { std::cell::RefCell::new(None) };
+    static COPY_CLEANUP_FAIL: std::cell::RefCell<Option<CopyCleanupFault>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct CopyCleanupFailGuard(Option<CopyCleanupFault>);
+
+#[cfg(test)]
+impl CopyCleanupFailGuard {
+    pub(super) fn inject(
+        msg: impl Into<String>,
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        let fault = CopyCleanupFault {
+            message: msg.into(),
+            hits,
+        };
+        let prev = COPY_CLEANUP_FAIL.with(|slot| slot.borrow_mut().replace(fault));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for CopyCleanupFailGuard {
+    fn drop(&mut self) {
+        COPY_CLEANUP_FAIL.with(|slot| {
+            *slot.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+fn remove_created_copy(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        if let Some(msg) = COPY_CLEANUP_FAIL.with(|slot| {
+            slot.borrow().as_ref().map(|fault| {
+                fault.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                fault.message.clone()
+            })
+        }) {
+            return Err(std::io::Error::other(msg));
+        }
+    }
+    fs::remove_file(path)
 }
 
 #[cfg(test)]
@@ -490,7 +539,7 @@ pub fn integrity_check_copy(src: &Path, copy: &Path) -> Result<String, StoreErro
                     && meta.dev() == self.dev
                     && meta.ino() == self.ino
                 {
-                    let _ = fs::remove_file(self.path);
+                    let _ = remove_created_copy(self.path);
                 }
             }
         }

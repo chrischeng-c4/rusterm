@@ -479,7 +479,14 @@ fn integrity_check_copy_refuses_existing_destination_without_modifying_files() {
         let db_path = dir.join("handoff.sqlite3");
         let original_bytes = fs::read(&db_path).expect("read original db");
 
-        let existing_copy = temp.sub(&format!("existing-{}.sqlite3", engine.as_str()));
+        let copy_dir = temp.sub(&format!("existing-dir-{}", engine.as_str()));
+        fs::create_dir(&copy_dir).expect("mkdir existing copy dir");
+        fs::set_permissions(
+            &copy_dir,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("chmod 0700 existing copy dir");
+        let existing_copy = copy_dir.join(format!("existing-{}.sqlite3", engine.as_str()));
         let sentinel = b"do-not-overwrite-sentinel";
         fs::write(&existing_copy, sentinel).expect("write sentinel");
         let exists_res = integrity_check_copy(&db_path, &existing_copy);
@@ -514,7 +521,14 @@ fn integrity_check_copy_refuses_symlink_destination_pointing_to_source() {
         let db_path = dir.join("handoff.sqlite3");
         let original_bytes = fs::read(&db_path).expect("read original db");
 
-        let link_copy = temp.sub(&format!("link-{}.sqlite3", engine.as_str()));
+        let copy_dir = temp.sub(&format!("link-dir-{}", engine.as_str()));
+        fs::create_dir(&copy_dir).expect("mkdir link copy dir");
+        fs::set_permissions(
+            &copy_dir,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("chmod 0700 link copy dir");
+        let link_copy = copy_dir.join(format!("link-{}.sqlite3", engine.as_str()));
         std::os::unix::fs::symlink(&db_path, &link_copy).expect("create symlink");
         let link_res = integrity_check_copy(&db_path, &link_copy);
         assert!(
@@ -548,7 +562,14 @@ fn integrity_check_copy_succeeds_for_fresh_destination_without_modifying_source(
         let db_path = dir.join("handoff.sqlite3");
         let original_bytes = fs::read(&db_path).expect("read original db");
 
-        let fresh_copy = temp.sub(&format!("fresh-{}.sqlite3", engine.as_str()));
+        let copy_dir = temp.sub(&format!("fresh-dir-{}", engine.as_str()));
+        fs::create_dir(&copy_dir).expect("mkdir fresh copy dir");
+        fs::set_permissions(
+            &copy_dir,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("chmod 0700 fresh copy dir");
+        let fresh_copy = copy_dir.join(format!("fresh-{}.sqlite3", engine.as_str()));
         let res = integrity_check_copy(&db_path, &fresh_copy);
         assert_eq!(
             res.expect("integrity_check_copy on fresh destination"),

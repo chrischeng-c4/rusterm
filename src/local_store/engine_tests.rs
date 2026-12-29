@@ -12,7 +12,9 @@ use std::sync::Arc;
 
 use rusqlite::Connection;
 
-use super::{integrity_check_copy, CopyTestHookGuard, CopyTestPoint, StoreError};
+use super::{
+    integrity_check_copy, CopyCleanupFailGuard, CopyTestHookGuard, CopyTestPoint, StoreError,
+};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -250,5 +252,130 @@ fn copy_refuses_unrelated_existing_file_and_symlink_destination() {
         .file_type()
         .is_symlink());
     assert_eq!(fs::read(&existing).expect("read existing"), sentinel);
+    assert_eq!(fs::read(&src).expect("read src"), original_bytes);
+}
+
+#[test]
+fn copy_succeeds_in_private_0700_parent_dir() {
+    let temp = TempDir::new("private-0700-ok");
+    let src = temp.path().join("src.sqlite3");
+    let private_dir = temp.path().join("private-copy-dir");
+    fs::create_dir(&private_dir).expect("mkdir private-copy-dir");
+    fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let original_bytes = create_synthetic_db(&src);
+    let copy = private_dir.join("copy.sqlite3");
+
+    let res = integrity_check_copy(&src, &copy).expect("0700 private parent must succeed");
+    assert_eq!(res, "ok");
+    assert!(!copy.exists(), "copy must be cleaned up after check");
+    assert_eq!(fs::read(&src).expect("read src"), original_bytes);
+}
+
+#[test]
+fn copy_refuses_non_private_parent_dir_without_modifying_files() {
+    let temp = TempDir::new("non-private-parent");
+    let src = temp.path().join("src.sqlite3");
+    let public_dir = temp.path().join("world-readable-dir");
+    fs::create_dir(&public_dir).expect("mkdir world-readable-dir");
+    fs::set_permissions(&public_dir, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+    let original_bytes = create_synthetic_db(&src);
+    let copy = public_dir.join("copy.sqlite3");
+
+    let res = integrity_check_copy(&src, &copy);
+    assert!(
+        matches!(res, Err(StoreError::Forbidden(_))),
+        "non-0700 parent directory must be refused with Forbidden, got {res:?}"
+    );
+    assert!(
+        !copy.exists(),
+        "must not create copy inside non-private parent directory"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&public_dir)
+            .expect("public dir metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755,
+        "must not silently chmod caller's non-private directory"
+    );
+    assert_eq!(fs::read(&src).expect("read src"), original_bytes);
+}
+
+#[test]
+fn copy_refuses_symlink_parent_dir_without_modifying_files() {
+    let temp = TempDir::new("symlink-parent");
+    let src = temp.path().join("src.sqlite3");
+    let target_dir = temp.path().join("real-0700-dir");
+    fs::create_dir(&target_dir).expect("mkdir real-0700-dir");
+    fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let link_parent = temp.path().join("link-parent");
+    symlink(&target_dir, &link_parent).expect("create symlink parent");
+    let original_bytes = create_synthetic_db(&src);
+    let copy = link_parent.join("copy.sqlite3");
+
+    let res = integrity_check_copy(&src, &copy);
+    assert!(
+        matches!(res, Err(StoreError::Forbidden(_))),
+        "symlink parent directory must be refused with Forbidden, got {res:?}"
+    );
+    assert!(
+        !target_dir.join("copy.sqlite3").exists(),
+        "must not create copy through symlink parent directory"
+    );
+    assert!(fs::symlink_metadata(&link_parent)
+        .expect("symlink parent metadata")
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read(&src).expect("read src"), original_bytes);
+}
+
+#[test]
+fn copy_refuses_regular_file_parent_without_modifying_files() {
+    let temp = TempDir::new("file-parent");
+    let src = temp.path().join("src.sqlite3");
+    let not_a_dir = temp.path().join("not-a-dir");
+    let sentinel = b"regular-file-not-a-directory";
+    fs::write(&not_a_dir, sentinel).expect("write regular file parent");
+    let original_bytes = create_synthetic_db(&src);
+    let copy = not_a_dir.join("copy.sqlite3");
+
+    let res = integrity_check_copy(&src, &copy);
+    assert!(
+        matches!(res, Err(StoreError::Forbidden(_)) | Err(StoreError::Io(_))),
+        "regular file parent must be refused, got {res:?}"
+    );
+    assert_eq!(fs::read(&not_a_dir).expect("read parent file"), sentinel);
+    assert_eq!(fs::read(&src).expect("read src"), original_bytes);
+}
+
+#[test]
+fn copy_cleanup_failure_must_return_error() {
+    let temp = TempDir::new("cleanup-fail");
+    let src = temp.path().join("src.sqlite3");
+    let private_dir = temp.path().join("private-copy-dir");
+    fs::create_dir(&private_dir).expect("mkdir private-copy-dir");
+    fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let original_bytes = create_synthetic_db(&src);
+    let copy = private_dir.join("copy.sqlite3");
+
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fail = CopyCleanupFailGuard::inject("injected cleanup unlink failure", hits.clone());
+    let res = integrity_check_copy(&src, &copy);
+    drop(fail);
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "injected cleanup remove fault must actually be hit once"
+    );
+    assert!(
+        copy.exists(),
+        "created copy must still exist when injected remove fails"
+    );
+    assert!(
+        res.is_err(),
+        "integrity_check_copy must report an error when removing its own copy fails, got {res:?}"
+    );
     assert_eq!(fs::read(&src).expect("read src"), original_bytes);
 }

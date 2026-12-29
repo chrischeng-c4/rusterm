@@ -14,8 +14,8 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use super::{
-    acquire_process_permit, clock_now, set_test_now, CancelFlag, LockTestPoint, LockWait,
-    StoreError, StoreLock, TestHookGuard, TestNowGuard,
+    acquire_process_permit, clock_now, process_lock_for, set_test_now, CancelFlag, LockTestPoint,
+    LockWait, StoreError, StoreLock, TestHookGuard, TestNowGuard,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -769,5 +769,39 @@ fn in_process_new_request_cannot_barge_ahead_of_queued_waiters() {
         got,
         vec!["A", "B", "C", "D"],
         "newcomer D must not barge ahead of already-queued A/B/C"
+    );
+}
+
+#[test]
+fn process_lock_for_shares_queue_across_alias_parent_before_and_after_file_creation() {
+    let temp = TempDir::new("alias-queue");
+    let real_dir = temp.path().join("real-dir");
+    fs::create_dir(&real_dir).expect("mkdir real-dir");
+    let alias_dir = temp.path().join("alias-dir");
+    std::os::unix::fs::symlink(&real_dir, &alias_dir).expect("symlink alias-dir");
+
+    let real_lock = real_dir.join("handoff.lock");
+    let alias_lock = alias_dir.join("handoff.lock");
+    assert!(!real_lock.exists(), "lock file must not exist yet");
+
+    // Before creation, real and alias parent paths must still share the exact same FIFO queue.
+    let q_real_before = process_lock_for(&real_lock);
+    let q_alias_before = process_lock_for(&alias_lock);
+    assert!(
+        Arc::ptr_eq(&q_real_before, &q_alias_before),
+        "real and alias parent paths must share one FIFO queue before lock file exists"
+    );
+
+    // After creation, both paths must continue resolving to that same queue entry.
+    fs::write(&real_lock, b"").expect("create lock file");
+    let q_real_after = process_lock_for(&real_lock);
+    let q_alias_after = process_lock_for(&alias_lock);
+    assert!(
+        Arc::ptr_eq(&q_real_before, &q_real_after),
+        "queue identity must remain the same after lock file creation"
+    );
+    assert!(
+        Arc::ptr_eq(&q_real_before, &q_alias_after),
+        "alias path must resolve to the same queue after lock file creation"
     );
 }
