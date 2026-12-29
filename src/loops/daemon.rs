@@ -89,8 +89,9 @@ impl DaemonLoopDriver {
             .prompt
             .clone();
 
-        // Durable write-ahead persistence of `InFlight` happens inside
-        // `begin_delivery` before `paste_only` is ever invoked.
+        // Durable write-ahead persistence of `InFlight` (including expected job
+        // generation and raw report_seq) happens inside `begin_delivery` before
+        // `paste_only` is ever invoked.
         let ticket =
             self.engine
                 .begin_delivery(loop_id, source, &obs, now_ms, self.store.as_ref())?;
@@ -100,7 +101,7 @@ impl DaemonLoopDriver {
         let pre_enter = port.pre_enter_observe(&prompt);
 
         let enter_report_seq = Cell::new(None);
-        let mut outcome = self.engine.finish_delivery_with_confirm(
+        let mut outcome = self.engine.finish_delivery_with_confirm_and_seq(
             ticket,
             &pre_enter,
             paste_ok,
@@ -110,7 +111,7 @@ impl DaemonLoopDriver {
             || {
                 let (confirm, seq) = port.confirm_and_submit_enter();
                 enter_report_seq.set(Some(seq));
-                confirm
+                (confirm, Some(seq))
             },
         )?;
 
@@ -118,28 +119,25 @@ impl DaemonLoopDriver {
         // whether Enter succeeded, aborted, or was invalidated mid-flight.
         outcome.returned_human_keys = port.drain_buffered_human_keys();
 
-        let captured_seq = enter_report_seq.get();
-        if outcome.sent_enter {
-            if let Some(seq) = captured_seq {
-                let _ = self
-                    .engine
-                    .record_enter_report_seq(loop_id, seq, self.store.as_ref());
-            }
-        }
-
         Ok(LoopRunResult {
             outcome,
-            enter_report_seq: captured_seq,
+            enter_report_seq: enter_report_seq.get(),
         })
     }
 
+    /// Stage the resolution on a clone and commit to memory ONLY after durable
+    /// persistence succeeds, so a failed save never clears `pending_review` or
+    /// `TabHold`.
     pub fn resolve_unknown_and_save(
         &mut self,
         loop_id: &str,
         resolution: UnknownResolution,
         now_ms: u64,
     ) -> Result<(), LoopError> {
-        self.engine.resolve_unknown(loop_id, resolution, now_ms)?;
-        self.store.save(&self.engine.snapshot())
+        let mut staged = self.engine.clone();
+        staged.resolve_unknown(loop_id, resolution, now_ms)?;
+        self.store.save(&staged.snapshot())?;
+        self.engine = staged;
+        Ok(())
     }
 }

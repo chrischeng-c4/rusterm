@@ -106,6 +106,12 @@ pub struct DeliveryAttempt {
     pub source: AttemptSource,
     pub outcome: AttemptOutcome,
     pub reason: String,
+    /// Expected foreground job identity recorded with the durable `InFlight` intent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_job: Option<JobIdentity>,
+    /// Raw OSC 7501 `report_seq` recorded with the attempt (never contains prompt text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_seq: Option<u64>,
 }
 
 /// Specification passed when creating a same-conversation loop.
@@ -899,6 +905,8 @@ impl LoopEngine {
             source,
             outcome: AttemptOutcome::InFlight,
             reason: "投遞進行中".into(),
+            expected_job: Some(live_job),
+            report_seq: Some(obs.report_seq),
         };
 
         let mut staged_snapshot = self.snapshot();
@@ -947,6 +955,34 @@ impl LoopEngine {
     where
         F: FnOnce() -> EnterConfirm,
     {
+        self.finish_delivery_with_confirm_and_seq(
+            ticket,
+            pre_enter,
+            paste_ok,
+            buffered_human_keys,
+            now_ms,
+            store,
+            || (confirm_enter(), None),
+        )
+    }
+
+    /// Internal single-atomic-save variant capturing the Enter-time raw OSC 7501
+    /// `report_seq` directly into the one `Delivered` snapshot (never saving a
+    /// stale pre-paste `Delivered` first).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_delivery_with_confirm_and_seq<F>(
+        &mut self,
+        ticket: DeliveryTicket,
+        pre_enter: &PreEnterObservation,
+        paste_ok: bool,
+        buffered_human_keys: Vec<u8>,
+        now_ms: u64,
+        store: &dyn LoopStore,
+        confirm_enter: F,
+    ) -> Result<DeliveryOutcome, LoopError>
+    where
+        F: FnOnce() -> (EnterConfirm, Option<u64>),
+    {
         let active = self
             .active_tickets
             .remove(&ticket.attempt_id)
@@ -980,6 +1016,8 @@ impl LoopEngine {
                     source: ticket.source,
                     outcome: AttemptOutcome::UnknownAfterCrash,
                     reason: reason.into(),
+                    expected_job: Some(active.expected_job),
+                    report_seq: Some(active.begin_report_seq),
                 },
                 sent_enter: false,
                 cleared_input: false,
@@ -1003,12 +1041,15 @@ impl LoopEngine {
             });
         }
 
-        let confirm = confirm_enter();
+        let (confirm, enter_seq_opt) = confirm_enter();
+        let final_seq = enter_seq_opt
+            .unwrap_or(active.begin_report_seq)
+            .max(active.begin_report_seq);
         match confirm {
             EnterConfirm::Confirmed => {}
             EnterConfirm::NotSent => {
                 self.last_unknown_report_seq
-                    .insert(ticket.loop_id.clone(), active.begin_report_seq);
+                    .insert(ticket.loop_id.clone(), final_seq);
                 let attempt = self.mark_attempt_unknown(
                     idx,
                     ticket.attempt_id,
@@ -1025,7 +1066,7 @@ impl LoopEngine {
             }
             EnterConfirm::Unknown => {
                 self.last_unknown_report_seq
-                    .insert(ticket.loop_id.clone(), active.begin_report_seq);
+                    .insert(ticket.loop_id.clone(), final_seq);
                 let attempt = self.mark_attempt_unknown(
                     idx,
                     ticket.attempt_id,
@@ -1048,7 +1089,10 @@ impl LoopEngine {
             clear_pending(rec);
             rec.waiting_reason = None;
             rec.next_due_ms = now_ms.saturating_add(rec.interval_ms);
-            rec.last_delivered_report_seq = Some(active.begin_report_seq);
+            let next_delivered_seq = rec
+                .last_delivered_report_seq
+                .map_or(final_seq, |prev| prev.max(final_seq));
+            rec.last_delivered_report_seq = Some(next_delivered_seq);
             let att = rec
                 .attempts
                 .iter_mut()
@@ -1057,6 +1101,8 @@ impl LoopEngine {
             att.at_ms = now_ms;
             att.outcome = AttemptOutcome::Delivered;
             att.reason = "已送出".into();
+            att.expected_job = Some(active.expected_job);
+            att.report_seq = Some(final_seq);
             att.clone()
         };
         let barrier_key = TabKey::from_binding(&active.binding);
@@ -1065,18 +1111,19 @@ impl LoopEngine {
             .iter_mut()
             .find(|b| TabKey::from_barrier(b) == barrier_key)
         {
-            existing.delivered_report_seq =
-                existing.delivered_report_seq.max(active.begin_report_seq);
+            existing.delivered_report_seq = existing.delivered_report_seq.max(final_seq);
         } else {
             staged_snapshot.tab_barriers.push(TabBarrierRecord {
                 channel: active.binding.channel.clone(),
                 profile: active.binding.profile.clone(),
                 tab_id: active.binding.tab_id.clone(),
-                delivered_report_seq: active.begin_report_seq,
+                delivered_report_seq: final_seq,
             });
         }
 
         if store.save(&staged_snapshot).is_err() {
+            self.last_unknown_report_seq
+                .insert(ticket.loop_id.clone(), final_seq);
             let attempt = self.mark_attempt_unknown(
                 idx,
                 ticket.attempt_id,
@@ -1097,7 +1144,7 @@ impl LoopEngine {
             barrier_key,
             TabTurnBarrier {
                 delivered_job: Some(active.expected_job),
-                delivered_report_seq: active.begin_report_seq,
+                delivered_report_seq: final_seq,
                 new_working_seq: BarrierSeq::new(0),
             },
         );
@@ -1107,28 +1154,6 @@ impl LoopEngine {
             cleared_input: false,
             returned_human_keys: buffered_human_keys,
         })
-    }
-
-    /// Raise the turn-completion barrier to the raw OSC 7501 `report_seq`
-    /// captured at actual Enter confirmation time (rather than pre-paste).
-    pub(crate) fn record_enter_report_seq(
-        &mut self,
-        loop_id: &str,
-        enter_report_seq: u64,
-        store: &dyn LoopStore,
-    ) -> Result<(), LoopError> {
-        let Some(rec) = self.records.iter_mut().find(|r| r.id == loop_id) else {
-            return Ok(());
-        };
-        let next_seq = rec
-            .last_delivered_report_seq
-            .map_or(enter_report_seq, |prev| prev.max(enter_report_seq));
-        rec.last_delivered_report_seq = Some(next_seq);
-        let key = TabKey::from_binding(&rec.binding);
-        if let Some(barrier) = self.tab_barriers.get_mut(&key) {
-            barrier.delivered_report_seq = barrier.delivered_report_seq.max(next_seq);
-        }
-        store.save(&self.snapshot())
     }
 
     pub fn resolve_unknown(
@@ -1174,6 +1199,8 @@ impl LoopEngine {
                 source: AttemptSource::Manual,
                 outcome,
                 reason: reason.into(),
+                expected_job: None,
+                report_seq: None,
             });
             (rec.binding.clone(), rec.last_delivered_report_seq)
         };
@@ -1298,11 +1325,18 @@ impl LoopEngine {
 
         for rec in &mut snapshot.records {
             let mut had_in_flight = false;
+            let mut latest_unknown_seq: Option<u64> = None;
             for att in &mut rec.attempts {
                 if att.outcome == AttemptOutcome::InFlight {
                     att.outcome = AttemptOutcome::UnknownAfterCrash;
                     att.reason = "重啟後結果不明，待人工確認".into();
                     had_in_flight = true;
+                }
+                if att.outcome == AttemptOutcome::UnknownAfterCrash {
+                    if let Some(seq) = att.report_seq {
+                        latest_unknown_seq =
+                            Some(latest_unknown_seq.map_or(seq, |prev| prev.max(seq)));
+                    }
                 }
             }
             if had_in_flight {
@@ -1314,6 +1348,9 @@ impl LoopEngine {
                 rec.waiting_reason = None;
             }
             if rec.pending_review {
+                if let Some(seq) = latest_unknown_seq {
+                    self.last_unknown_report_seq.insert(rec.id.clone(), seq);
+                }
                 let (attempt_id, at_ms, reason) = rec
                     .attempts
                     .iter()
@@ -1553,6 +1590,8 @@ impl LoopEngine {
             source,
             outcome: AttemptOutcome::Stopped,
             reason: reason.into(),
+            expected_job: None,
+            report_seq: None,
         });
     }
 
@@ -1580,6 +1619,8 @@ impl LoopEngine {
                         source: AttemptSource::Scheduled,
                         outcome: AttemptOutcome::UnknownAfterCrash,
                         reason: reason.into(),
+                        expected_job: None,
+                        report_seq: None,
                     };
                     rec.attempts.push(att.clone());
                     att
