@@ -215,8 +215,14 @@ fn route_binding_persists_across_reopen_and_isolates_profiles() {
         let addrs_a = reopened
             .addresses(&caller(CHANNEL_A, PROFILE_A, TAB_A1))
             .expect("addresses A");
-        assert_eq!(addrs_a.len(), 2, "{engine:?}: profile A sees only its 2 tabs");
-        assert!(addrs_a.iter().any(|a| a.tab_id == TAB_A1 && a.name == "alpha"));
+        assert_eq!(
+            addrs_a.len(),
+            2,
+            "{engine:?}: profile A sees only its 2 tabs"
+        );
+        assert!(addrs_a
+            .iter()
+            .any(|a| a.tab_id == TAB_A1 && a.name == "alpha"));
         assert!(addrs_a
             .iter()
             .any(|a| a.tab_id == TAB_A2 && a.name == "beta-renamed"));
@@ -228,7 +234,11 @@ fn route_binding_persists_across_reopen_and_isolates_profiles() {
         let addrs_b = reopened
             .addresses(&caller(CHANNEL_A, PROFILE_B, TAB_B1))
             .expect("addresses B");
-        assert_eq!(addrs_b.len(), 1, "{engine:?}: profile B sees only its 1 tab");
+        assert_eq!(
+            addrs_b.len(),
+            1,
+            "{engine:?}: profile B sees only its 1 tab"
+        );
         assert_eq!(addrs_b[0].tab_id, TAB_B1);
         assert_eq!(addrs_b[0].state, RouteState::Closed);
     }
