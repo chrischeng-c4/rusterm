@@ -29,9 +29,10 @@ use task_receipts::git_verify::{
 use task_receipts::model::{
     strict_ids_equal, validate_hex_digest, validate_id, validate_text, work_roots_match, AgentKind,
     AssignRequest, CallerContext, CallerRole, CheckOutcome, CheckRecord, CheckedRevision,
-    DecisionRecord, DeliveryRecord, EvidenceRef, LiveAgentInstance, PrHint, PrProvider, ReceiptError, ReportKind, ResumeSupport, RetentionReason, ReviewRequest,
-    ReviewVerdict, SubmitReportRequest, TabBinding, TaskRecord, TaskState, WorkKind,
-    WorkerTargetContext, UNDO_POOL_LIMIT,
+    DecisionRecord, DeliveryRecord, EvidenceRef, LiveAgentInstance, PrHint, PrProvider,
+    ReceiptError, ReportKind, ResumeSupport, RetentionReason, ReviewRequest, ReviewVerdict,
+    SubmitReportRequest, TabBinding, TaskRecord, TaskState, WorkKind, WorkerTargetContext,
+    UNDO_POOL_LIMIT,
 };
 use task_receipts::service::TaskReceiptService;
 use task_receipts::store::{MemoryStore, ReceiptStore, StoreSnapshot};
@@ -2903,7 +2904,8 @@ fn recheck3_review_binding_bidirectional_index_and_midflight_store_revision_gate
     )]);
     let idx_tab = live_tab(ws, console_id, &tb_idx, repo_idx.path(), "feat/rc3-idx");
 
-    let corruptions: Vec<(&str, Box<dyn FnOnce(&mut StoreSnapshot)>)> = vec![
+    type SnapshotCorruption = (&'static str, Box<dyn FnOnce(&mut StoreSnapshot)>);
+    let corruptions: Vec<SnapshotCorruption> = vec![
         (
             "orphan assignment",
             Box::new(|s| {

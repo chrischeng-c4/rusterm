@@ -204,6 +204,90 @@ fn resolve_remote(
     Ok(parsed)
 }
 
+impl CliPrVerifier {
+    fn invoke_cli_json(
+        &self,
+        bin: &Path,
+        repo_root: &Path,
+        args: &[String],
+        deadline: Instant,
+    ) -> Result<Value, PrFailure> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(PrFailure::Timeout);
+        }
+
+        let mut cmd = Command::new(bin);
+        cmd.current_dir(repo_root)
+            .args(args)
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_PAGER", "cat")
+            .env("PAGER", "cat")
+            .env("NO_COLOR", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0");
+        if !self.search_path.is_empty() {
+            if let Ok(joined) = std::env::join_paths(&self.search_path) {
+                cmd.env("PATH", joined);
+            }
+        }
+
+        let output = match run_command_with_timeout(cmd, remaining) {
+            Ok(out) => out,
+            Err(CmdError::NotFound) => return Err(PrFailure::ToolMissing),
+            Err(CmdError::Timeout) => return Err(PrFailure::Timeout),
+            Err(CmdError::SpawnFailed) => return Err(PrFailure::Offline),
+        };
+
+        if !output.success {
+            let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+            return Err(
+                if stderr.contains("auth")
+                    || stderr.contains("login")
+                    || stderr.contains("unauthenticated")
+                {
+                    PrFailure::SignedOut
+                } else if stderr.contains("timeout") || stderr.contains("timed out") {
+                    PrFailure::Timeout
+                } else {
+                    PrFailure::Offline
+                },
+            );
+        }
+
+        serde_json::from_slice(&output.stdout).map_err(|_| PrFailure::InvalidOutput)
+    }
+
+    fn resolve_gitlab_project_id(
+        &self,
+        repo_root: &Path,
+        expected_repo_path: &str,
+        deadline: Instant,
+    ) -> Result<u64, PrFailure> {
+        let args = vec![
+            "api".to_owned(),
+            format!("projects/{}", percent_encode(expected_repo_path)),
+        ];
+        let meta = self.invoke_cli_json(&self.glab_path, repo_root, &args, deadline)?;
+        let Some(obj) = meta.as_object() else {
+            return Err(PrFailure::InvalidOutput);
+        };
+        let path_with_ns = obj
+            .get("path_with_namespace")
+            .and_then(Value::as_str)
+            .ok_or(PrFailure::InvalidOutput)?;
+        if !path_with_ns.eq_ignore_ascii_case(expected_repo_path) {
+            return Err(PrFailure::InvalidRemote);
+        }
+        let id = obj
+            .get("id")
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+            .ok_or(PrFailure::InvalidOutput)?;
+        Ok(id)
+    }
+}
+
 impl PrVerifier for CliPrVerifier {
     fn check_branch(
         &self,
@@ -211,12 +295,16 @@ impl PrVerifier for CliPrVerifier {
         branch: &str,
         hint: Option<&PrHint>,
     ) -> PrLookupOutcome {
+        if self.page_size == 0 || self.max_pages == 0 {
+            return PrLookupOutcome::Failed(PrFailure::PaginationLimitExceeded);
+        }
         let remote = match resolve_remote(repo_root, branch, hint) {
             Ok(r) => r,
             Err(err) => return PrLookupOutcome::Failed(err),
         };
-        let page_size = self.page_size.max(1);
-        let max_pages = self.max_pages.max(1);
+        let page_size = self.page_size.min(MAX_API_PAGE_SIZE);
+        let max_pages = self.max_pages.min(MAX_API_PAGES);
+        let max_total_entries = page_size.saturating_mul(max_pages);
         let timeout = if self.timeout.is_zero() {
             DEFAULT_GIT_TIMEOUT
         } else {
@@ -224,13 +312,18 @@ impl PrVerifier for CliPrVerifier {
         };
         let deadline = Instant::now() + timeout;
 
+        let gitlab_project_id = match remote.provider {
+            PrProvider::GitHub => None,
+            PrProvider::GitLab => {
+                match self.resolve_gitlab_project_id(repo_root, &remote.repo_path, deadline) {
+                    Ok(id) => Some(id),
+                    Err(err) => return PrLookupOutcome::Failed(err),
+                }
+            }
+        };
+
         let mut all_entries: Vec<Value> = Vec::new();
         for page in 1..=max_pages {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return PrLookupOutcome::Failed(PrFailure::Timeout);
-            }
-
             let (bin, args): (&Path, Vec<String>) = match remote.provider {
                 PrProvider::GitHub => (
                     &self.gh_path,
@@ -242,70 +335,42 @@ impl PrVerifier for CliPrVerifier {
                         ),
                     ],
                 ),
-                PrProvider::GitLab => (
-                    &self.glab_path,
-                    vec![
-                        "api".to_owned(),
-                        format!(
-                            "projects/{}/merge_requests?state=all&source_branch={}&per_page={page_size}&page={page}",
-                            percent_encode(&remote.repo_path),
-                            percent_encode(branch)
-                        ),
-                    ],
-                ),
-            };
-
-            let mut cmd = Command::new(bin);
-            cmd.current_dir(repo_root)
-                .args(&args)
-                .env("GH_PROMPT_DISABLED", "1")
-                .env("GH_PAGER", "cat")
-                .env("PAGER", "cat")
-                .env("NO_COLOR", "1")
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GIT_OPTIONAL_LOCKS", "0");
-            if !self.search_path.is_empty() {
-                if let Ok(joined) = std::env::join_paths(&self.search_path) {
-                    cmd.env("PATH", joined);
+                PrProvider::GitLab => {
+                    let project_id = gitlab_project_id.expect("resolved gitlab project id");
+                    (
+                        &self.glab_path,
+                        vec![
+                            "api".to_owned(),
+                            format!(
+                                "projects/{project_id}/merge_requests?state=all&source_branch={}&per_page={page_size}&page={page}",
+                                percent_encode(branch)
+                            ),
+                        ],
+                    )
                 }
-            }
-
-            let output = match run_command_with_timeout(cmd, remaining) {
-                Ok(out) => out,
-                Err(CmdError::NotFound) => return PrLookupOutcome::Failed(PrFailure::ToolMissing),
-                Err(CmdError::Timeout) => return PrLookupOutcome::Failed(PrFailure::Timeout),
-                Err(CmdError::SpawnFailed) => return PrLookupOutcome::Failed(PrFailure::Offline),
             };
 
-            if !output.success {
-                let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-                return if stderr.contains("auth")
-                    || stderr.contains("login")
-                    || stderr.contains("unauthenticated")
-                {
-                    PrLookupOutcome::Failed(PrFailure::SignedOut)
-                } else if stderr.contains("timeout") || stderr.contains("timed out") {
-                    PrLookupOutcome::Failed(PrFailure::Timeout)
-                } else {
-                    PrLookupOutcome::Failed(PrFailure::Offline)
-                };
-            }
-
-            let parsed: Value = match serde_json::from_slice(&output.stdout) {
+            let parsed = match self.invoke_cli_json(bin, repo_root, &args, deadline) {
                 Ok(v) => v,
-                Err(_) => return PrLookupOutcome::Failed(PrFailure::InvalidOutput),
+                Err(err) => return PrLookupOutcome::Failed(err),
             };
             let Some(page_entries) = parsed.as_array() else {
                 return PrLookupOutcome::Failed(PrFailure::InvalidOutput);
             };
             let count = page_entries.len();
+            if all_entries.len().saturating_add(count) > max_total_entries {
+                return PrLookupOutcome::Failed(PrFailure::PaginationLimitExceeded);
+            }
             all_entries.extend(page_entries.iter().cloned());
             if count < page_size {
                 return match remote.provider {
                     PrProvider::GitHub => {
                         parse_github_entries(&all_entries, &remote.repo_path, branch)
                     }
-                    PrProvider::GitLab => parse_gitlab_entries(&all_entries, branch),
+                    PrProvider::GitLab => {
+                        let project_id = gitlab_project_id.expect("resolved gitlab project id");
+                        parse_gitlab_entries(&all_entries, project_id, branch)
+                    }
                 };
             }
         }
@@ -386,14 +451,21 @@ fn parse_github_entries(entries: &[Value], expected_repo: &str, branch: &str) ->
     PrLookupOutcome::NotFound
 }
 
-fn parse_gitlab_entries(entries: &[Value], branch: &str) -> PrLookupOutcome {
+fn parse_gitlab_entries(
+    entries: &[Value],
+    expected_project_id: u64,
+    branch: &str,
+) -> PrLookupOutcome {
     let mut matching = Vec::new();
     for entry in entries {
         let source_branch = entry.get("source_branch").and_then(Value::as_str);
         let src_id = entry.get("source_project_id").and_then(Value::as_u64);
         let dst_id = entry.get("target_project_id").and_then(Value::as_u64);
-        // Require exact branch match and non-fork same-project source.
-        if source_branch == Some(branch) && src_id.is_some() && src_id == dst_id {
+        // Require exact branch match and non-fork same-project source matching actual project ID.
+        if source_branch == Some(branch)
+            && src_id == Some(expected_project_id)
+            && dst_id == Some(expected_project_id)
+        {
             matching.push(entry);
         }
     }
@@ -460,22 +532,43 @@ fn run_git(repo_root: &Path, args: &[&str]) -> Result<CmdOutput, CmdError> {
     run_command_with_timeout(cmd, DEFAULT_GIT_TIMEOUT)
 }
 
-fn is_default_branch(repo_root: &Path, branch: &str) -> bool {
+enum DefaultBranchCheck {
+    IsDefault,
+    NotDefault,
+    Unknown,
+}
+
+fn check_default_branch(repo_root: &Path, branch: &str) -> DefaultBranchCheck {
     if matches!(branch, "main" | "master") {
-        return true;
+        return DefaultBranchCheck::IsDefault;
     }
-    if let Ok(out) = run_git(
-        repo_root,
-        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
-    ) {
-        if out.success {
-            let target = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if let Some(name) = target.strip_prefix("refs/remotes/origin/") {
-                return name == branch;
-            }
-        }
+    let remote_key = format!("branch.{branch}.remote");
+    let remote_name = run_git(repo_root, &["config", "--get", &remote_key])
+        .ok()
+        .filter(|o| o.success)
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "origin".to_owned());
+    let head_ref = format!("refs/remotes/{remote_name}/HEAD");
+    let prefix = format!("refs/remotes/{remote_name}/");
+
+    let Ok(out) = run_git(repo_root, &["symbolic-ref", "--quiet", &head_ref]) else {
+        return DefaultBranchCheck::Unknown;
+    };
+    if !out.success {
+        return DefaultBranchCheck::Unknown;
     }
-    false
+    let target = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let Some(name) = target.strip_prefix(&prefix) else {
+        return DefaultBranchCheck::Unknown;
+    };
+    if name.is_empty() {
+        DefaultBranchCheck::Unknown
+    } else if name == branch {
+        DefaultBranchCheck::IsDefault
+    } else {
+        DefaultBranchCheck::NotDefault
+    }
 }
 
 fn is_clean_worktree(repo_root: &Path) -> Result<bool, ()> {
@@ -536,8 +629,10 @@ pub fn verify_code_delivery(
     let current_branch = String::from_utf8_lossy(&branch_out.stdout)
         .trim()
         .to_owned();
-    if is_default_branch(repo_root, &current_branch) {
-        reasons.push(RetentionReason::DefaultBranch);
+    match check_default_branch(repo_root, &current_branch) {
+        DefaultBranchCheck::IsDefault => reasons.push(RetentionReason::DefaultBranch),
+        DefaultBranchCheck::Unknown => reasons.push(RetentionReason::WorktreeCheckFailed),
+        DefaultBranchCheck::NotDefault => {}
     }
     if current_branch != expected_branch {
         reasons.push(RetentionReason::StaleInstance);

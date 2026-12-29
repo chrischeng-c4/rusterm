@@ -4,11 +4,12 @@
 //! keeping separate tables and lifecycle from the mailbox.
 
 use super::model::{
-    strict_ids_equal, DecisionRecord, DeliveryRecord, ReceiptError, ReviewVerdict, TaskRecord,
-    TaskState,
+    bindings_match_lifecycle, strict_ids_equal, validate_binding, validate_id, DecisionRecord,
+    DeliveryRecord, ReceiptError, ReportKind, ReviewVerdict, TaskRecord, TaskState,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +114,91 @@ impl StoreSnapshot {
         self.decisions.get(profile_id)?.get(decision_id)
     }
 
+    pub fn latest_task_for_tab(&self, profile_id: &str, tab_id: &str) -> Option<&TaskRecord> {
+        self.latest_task_by_tab
+            .iter()
+            .find(|e| e.profile_id == profile_id && e.tab_id == tab_id)
+            .and_then(|e| self.get_task(profile_id, &e.task_id))
+    }
+
+    pub fn tasks_for_tab(&self, profile_id: &str, tab_id: &str) -> Vec<&TaskRecord> {
+        let Some(entry) = self
+            .tasks_by_tab
+            .iter()
+            .find(|e| e.profile_id == profile_id && e.tab_id == tab_id)
+        else {
+            return Vec::new();
+        };
+        entry
+            .task_ids
+            .iter()
+            .filter_map(|id| self.get_task(profile_id, id))
+            .collect()
+    }
+
+    /// Computes a deterministic SHA-256 digest covering all tasks, latest pointer,
+    /// deliveries, and decisions for `(profile_id, tab_id)`.
+    pub fn tab_receipt_digest(
+        &self,
+        profile_id: &str,
+        tab_id: &str,
+    ) -> Result<String, ReceiptError> {
+        #[derive(Serialize)]
+        struct TabDigestPayload<'a> {
+            profile_id: &'a str,
+            tab_id: &'a str,
+            latest_task_id: Option<&'a str>,
+            tasks: Vec<TaskDigestItem<'a>>,
+        }
+
+        #[derive(Serialize)]
+        struct TaskDigestItem<'a> {
+            task: &'a TaskRecord,
+            latest_delivery: Option<&'a DeliveryRecord>,
+            latest_decision: Option<&'a DecisionRecord>,
+        }
+
+        let latest_task_id = self
+            .latest_task_by_tab
+            .iter()
+            .find(|e| e.profile_id == profile_id && e.tab_id == tab_id)
+            .map(|e| e.task_id.as_str());
+
+        let mut tasks = self.tasks_for_tab(profile_id, tab_id);
+        tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+
+        let items = tasks
+            .into_iter()
+            .map(|task| TaskDigestItem {
+                latest_delivery: task
+                    .latest_delivery_id
+                    .as_deref()
+                    .and_then(|id| self.get_delivery(profile_id, id)),
+                latest_decision: task
+                    .latest_decision_id
+                    .as_deref()
+                    .and_then(|id| self.get_decision(profile_id, id)),
+                task,
+            })
+            .collect();
+
+        let payload = TabDigestPayload {
+            profile_id,
+            tab_id,
+            latest_task_id,
+            tasks: items,
+        };
+        let bytes = serde_json::to_vec(&payload).map_err(|_| ReceiptError::StoreCorrupt)?;
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(64);
+        for byte in digest {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        Ok(out)
+    }
+
     pub fn insert_assignment(&mut self, task: TaskRecord) -> Result<(), ReceiptError> {
         let profile = task.profile_id.clone();
         let task_id = task.task_id.clone();
@@ -171,6 +257,7 @@ impl StoreSnapshot {
                 task_ids: vec![task_id],
             });
         }
+        self.store_revision = self.store_revision.saturating_add(1);
         Ok(())
     }
 
@@ -203,6 +290,7 @@ impl StoreSnapshot {
             .entry(profile_id.to_owned())
             .or_default()
             .insert(updated_task.task_id.clone(), updated_task);
+        self.store_revision = self.store_revision.saturating_add(1);
         Ok(())
     }
 
@@ -242,19 +330,87 @@ impl StoreSnapshot {
             .entry(profile_id.to_owned())
             .or_default()
             .insert(updated_task.task_id.clone(), updated_task);
+        self.store_revision = self.store_revision.saturating_add(1);
         Ok(())
     }
 
-    /// Verifies relational integrity across tasks, assignments, deliveries, and decisions.
+    /// Verifies full bidirectional relational integrity across tasks, assignments,
+    /// deliveries, decisions, and per-tab index tables.
     pub fn validate_consistency(&self) -> Result<(), ReceiptError> {
         if self.schema_version != 1 {
             return Err(ReceiptError::StoreCorrupt);
         }
+
+        // 1. Validate latest_task_by_tab uniqueness and forward refs.
+        let mut latest_keys: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+        for latest in &self.latest_task_by_tab {
+            let key = (latest.profile_id.as_str(), latest.tab_id.as_str());
+            if latest_keys.insert(key, latest.task_id.as_str()).is_some() {
+                return Err(ReceiptError::StoreCorrupt);
+            }
+            let Some(task) = self.get_task(&latest.profile_id, &latest.task_id) else {
+                return Err(ReceiptError::StoreCorrupt);
+            };
+            if task.profile_id != latest.profile_id || task.worker_tab_id != latest.tab_id {
+                return Err(ReceiptError::StoreCorrupt);
+            }
+        }
+
+        // 2. Validate tasks_by_tab uniqueness, non-empty lists, and reverse match with latest.
+        let mut tab_task_sets: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+        for list in &self.tasks_by_tab {
+            let key = (list.profile_id.as_str(), list.tab_id.as_str());
+            if list.task_ids.is_empty() {
+                return Err(ReceiptError::StoreCorrupt);
+            }
+            let mut seen = BTreeSet::new();
+            for tid in &list.task_ids {
+                if !seen.insert(tid.as_str()) {
+                    return Err(ReceiptError::StoreCorrupt);
+                }
+                let Some(task) = self.get_task(&list.profile_id, tid) else {
+                    return Err(ReceiptError::StoreCorrupt);
+                };
+                if task.profile_id != list.profile_id || task.worker_tab_id != list.tab_id {
+                    return Err(ReceiptError::StoreCorrupt);
+                }
+            }
+            let Some(latest_tid) = latest_keys.get(&key).copied() else {
+                return Err(ReceiptError::StoreCorrupt);
+            };
+            if !seen.contains(latest_tid) {
+                return Err(ReceiptError::StoreCorrupt);
+            }
+            if tab_task_sets.insert(key, seen).is_some() {
+                return Err(ReceiptError::StoreCorrupt);
+            }
+        }
+        for key in latest_keys.keys() {
+            if !tab_task_sets.contains_key(key) {
+                return Err(ReceiptError::StoreCorrupt);
+            }
+        }
+
+        // 3. Forward check every task and its state/delivery/decision matrix.
         for (profile, map) in &self.tasks {
             for (tid, task) in map {
                 if task.profile_id != *profile || task.task_id != *tid {
                     return Err(ReceiptError::StoreCorrupt);
                 }
+                if validate_id(&task.profile_id).is_err()
+                    || validate_id(&task.workspace_key).is_err()
+                    || validate_id(&task.task_id).is_err()
+                    || validate_id(&task.assignment_id).is_err()
+                    || validate_id(&task.worker_tab_id).is_err()
+                    || validate_id(&task.intended_console_tab_id).is_err()
+                    || task.version == 0
+                    || task.server_work_root.as_os_str().is_empty()
+                    || validate_binding(&task.binding).is_err()
+                    || task.binding.tab_id != task.worker_tab_id
+                {
+                    return Err(ReceiptError::StoreCorrupt);
+                }
+
                 let Some(mapped_tid) = self
                     .assignments
                     .get(profile)
@@ -265,70 +421,167 @@ impl StoreSnapshot {
                 if mapped_tid != tid {
                     return Err(ReceiptError::StoreCorrupt);
                 }
-                if let Some(did) = task.latest_delivery_id.as_deref() {
-                    let Some(delivery) = self.get_delivery(profile, did) else {
-                        return Err(ReceiptError::StoreCorrupt);
-                    };
-                    if delivery.task_id != task.task_id
-                        || delivery.assignment_id != task.assignment_id
-                        || delivery.worker_tab_id != task.worker_tab_id
-                    {
-                        return Err(ReceiptError::StoreCorrupt);
-                    }
+
+                let tab_key = (profile.as_str(), task.worker_tab_id.as_str());
+                if !tab_task_sets
+                    .get(&tab_key)
+                    .is_some_and(|set| set.contains(tid.as_str()))
+                    || !latest_keys.contains_key(&tab_key)
+                {
+                    return Err(ReceiptError::StoreCorrupt);
                 }
-                if let Some(dec_id) = task.latest_decision_id.as_deref() {
-                    let Some(dec) = self.get_decision(profile, dec_id) else {
-                        return Err(ReceiptError::StoreCorrupt);
-                    };
-                    let Some(did) = task.latest_delivery_id.as_deref() else {
-                        return Err(ReceiptError::StoreCorrupt);
-                    };
-                    let Some(delivery) = self.get_delivery(profile, did) else {
-                        return Err(ReceiptError::StoreCorrupt);
-                    };
-                    if dec.task_id != task.task_id
-                        || dec.assignment_id != task.assignment_id
-                        || dec.delivery_id != delivery.delivery_id
-                        || dec.reviewed_revision_key != delivery.checked_revision.key()
-                        || !strict_ids_equal(
-                            Some(&dec.reviewer_tab_id),
-                            Some(&task.intended_console_tab_id),
-                        )
-                    {
-                        return Err(ReceiptError::StoreCorrupt);
-                    }
-                    match task.state {
-                        TaskState::Accepted if dec.verdict != ReviewVerdict::Accept => {
+
+                let delivery = match task.latest_delivery_id.as_deref() {
+                    Some(did) => {
+                        let Some(d) = self.get_delivery(profile, did) else {
                             return Err(ReceiptError::StoreCorrupt);
-                        }
-                        TaskState::Returned
-                            if dec.verdict != ReviewVerdict::Return
-                                || !delivery.returned_terminal =>
+                        };
+                        if d.delivery_id != did
+                            || d.task_id != task.task_id
+                            || d.assignment_id != task.assignment_id
+                            || d.worker_tab_id != task.worker_tab_id
+                            || d.author_agent != d.binding.instance.agent_kind
+                            || validate_binding(&d.binding).is_err()
+                            || !bindings_match_lifecycle(&d.binding, &task.binding)
                         {
                             return Err(ReceiptError::StoreCorrupt);
                         }
-                        _ => {}
+                        Some(d)
                     }
-                } else if matches!(task.state, TaskState::Accepted | TaskState::Returned) {
+                    None => None,
+                };
+
+                let decision = match task.latest_decision_id.as_deref() {
+                    Some(dec_id) => {
+                        let Some(dec) = self.get_decision(profile, dec_id) else {
+                            return Err(ReceiptError::StoreCorrupt);
+                        };
+                        let Some(d) = delivery else {
+                            return Err(ReceiptError::StoreCorrupt);
+                        };
+                        if dec.decision_id != dec_id
+                            || dec.task_id != task.task_id
+                            || dec.assignment_id != task.assignment_id
+                            || dec.delivery_id != d.delivery_id
+                            || dec.reviewed_revision_key != d.checked_revision.key()
+                            || !strict_ids_equal(
+                                Some(&dec.reviewer_tab_id),
+                                Some(&task.intended_console_tab_id),
+                            )
+                        {
+                            return Err(ReceiptError::StoreCorrupt);
+                        }
+                        Some(dec)
+                    }
+                    None => None,
+                };
+
+                match task.state {
+                    TaskState::Assigned => {
+                        if delivery.is_some() || decision.is_some() {
+                            return Err(ReceiptError::StoreCorrupt);
+                        }
+                    }
+                    TaskState::Blocked => {
+                        if !matches!(
+                            delivery,
+                            Some(d) if d.report_kind == ReportKind::Blocked && !d.returned_terminal
+                        ) || decision.is_some()
+                        {
+                            return Err(ReceiptError::StoreCorrupt);
+                        }
+                    }
+                    TaskState::Submitted => {
+                        if !matches!(
+                            delivery,
+                            Some(d) if d.report_kind == ReportKind::Delivery && !d.returned_terminal
+                        ) || decision.is_some()
+                        {
+                            return Err(ReceiptError::StoreCorrupt);
+                        }
+                    }
+                    TaskState::Accepted => {
+                        if !matches!(
+                            delivery,
+                            Some(d) if d.report_kind == ReportKind::Delivery && !d.returned_terminal
+                        ) || !matches!(decision, Some(dec) if dec.verdict == ReviewVerdict::Accept)
+                        {
+                            return Err(ReceiptError::StoreCorrupt);
+                        }
+                    }
+                    TaskState::Returned => {
+                        if !matches!(
+                            delivery,
+                            Some(d) if d.report_kind == ReportKind::Delivery && d.returned_terminal
+                        ) || !matches!(decision, Some(dec) if dec.verdict == ReviewVerdict::Return)
+                        {
+                            return Err(ReceiptError::StoreCorrupt);
+                        }
+                    }
+                    TaskState::Invalidated => {}
+                }
+            }
+        }
+
+        // 4. Reverse check every assignment, delivery, and decision has valid targets.
+        for (profile, map) in &self.assignments {
+            for (asgn_id, tid) in map {
+                let Some(task) = self.get_task(profile, tid) else {
+                    return Err(ReceiptError::StoreCorrupt);
+                };
+                if task.assignment_id != *asgn_id {
                     return Err(ReceiptError::StoreCorrupt);
                 }
             }
         }
-        for latest in &self.latest_task_by_tab {
-            let Some(task) = self.get_task(&latest.profile_id, &latest.task_id) else {
-                return Err(ReceiptError::StoreCorrupt);
-            };
-            if task.worker_tab_id != latest.tab_id {
-                return Err(ReceiptError::StoreCorrupt);
-            }
-        }
-        for list in &self.tasks_by_tab {
-            for tid in &list.task_ids {
-                let Some(task) = self.get_task(&list.profile_id, tid) else {
+        for (profile, map) in &self.deliveries {
+            for (did, d) in map {
+                if d.delivery_id != *did {
+                    return Err(ReceiptError::StoreCorrupt);
+                }
+                let Some(task) = self.get_task(profile, &d.task_id) else {
                     return Err(ReceiptError::StoreCorrupt);
                 };
-                if task.worker_tab_id != list.tab_id {
+                if d.assignment_id != task.assignment_id
+                    || d.worker_tab_id != task.worker_tab_id
+                    || d.author_agent != d.binding.instance.agent_kind
+                    || validate_binding(&d.binding).is_err()
+                    || !bindings_match_lifecycle(&d.binding, &task.binding)
+                {
                     return Err(ReceiptError::StoreCorrupt);
+                }
+            }
+        }
+        for (profile, map) in &self.decisions {
+            for (dec_id, dec) in map {
+                if dec.decision_id != *dec_id {
+                    return Err(ReceiptError::StoreCorrupt);
+                }
+                let Some(task) = self.get_task(profile, &dec.task_id) else {
+                    return Err(ReceiptError::StoreCorrupt);
+                };
+                let Some(d) = self.get_delivery(profile, &dec.delivery_id) else {
+                    return Err(ReceiptError::StoreCorrupt);
+                };
+                if d.report_kind != ReportKind::Delivery
+                    || d.task_id != task.task_id
+                    || dec.assignment_id != task.assignment_id
+                    || dec.reviewed_revision_key != d.checked_revision.key()
+                    || !strict_ids_equal(
+                        Some(&dec.reviewer_tab_id),
+                        Some(&task.intended_console_tab_id),
+                    )
+                {
+                    return Err(ReceiptError::StoreCorrupt);
+                }
+                match dec.verdict {
+                    ReviewVerdict::Accept if d.returned_terminal => {
+                        return Err(ReceiptError::StoreCorrupt);
+                    }
+                    ReviewVerdict::Return if !d.returned_terminal => {
+                        return Err(ReceiptError::StoreCorrupt);
+                    }
+                    _ => {}
                 }
             }
         }

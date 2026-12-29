@@ -437,19 +437,68 @@ fn is_forbidden_char(ch: char) -> bool {
         )
 }
 
-/// Compares two working root directories for equality.
-/// (Stub intentionally preserves legacy empty==empty bug for RED regression.)
+/// Validates and canonicalizes an explicit working root directory.
+/// Empty, missing, or non-directory paths fail closed with `UntrustedWorkRoot`.
+pub fn canonical_work_root(path: &Path) -> Result<PathBuf, ReceiptError> {
+    if path.as_os_str().is_empty() {
+        return Err(ReceiptError::UntrustedWorkRoot);
+    }
+    let canon = fs::canonicalize(path).map_err(|_| ReceiptError::UntrustedWorkRoot)?;
+    if !canon.is_dir() {
+        return Err(ReceiptError::UntrustedWorkRoot);
+    }
+    Ok(canon)
+}
+
+/// Compares two working root directories for equality after strict canonicalization.
+/// Unknown, empty, missing, or non-directory roots NEVER compare equal.
 pub fn work_roots_match(a: &Path, b: &Path) -> bool {
-    if a.as_os_str().is_empty() && b.as_os_str().is_empty() {
-        return true;
-    }
-    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
-        return false;
-    }
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
+    match (canonical_work_root(a), canonical_work_root(b)) {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => false,
     }
+}
+
+/// Validates a live tab binding has explicit non-zero lifecycle metadata and conversation ID.
+pub fn validate_binding(binding: &TabBinding) -> Result<(), ReceiptError> {
+    validate_id(&binding.tab_id)?;
+    if binding.tab_reopen_epoch == 0
+        || binding.task_generation == 0
+        || binding.instance.shell_pid == 0
+        || binding.instance.shell_started_us == 0
+        || binding.instance.agent_pid == 0
+        || binding.instance.agent_started_us == 0
+    {
+        return Err(ReceiptError::UnknownIdentity);
+    }
+    let Some(conv) = binding.instance.conversation_id.as_deref() else {
+        return Err(ReceiptError::UnknownIdentity);
+    };
+    validate_id(conv)?;
+    Ok(())
+}
+
+/// Compares two tab bindings across tab ID, lifecycle epoch/generation, and live instance.
+/// Unknown/zero lifecycle values or missing conversation IDs never match.
+pub fn bindings_match_lifecycle(a: &TabBinding, b: &TabBinding) -> bool {
+    strict_ids_equal(Some(&a.tab_id), Some(&b.tab_id))
+        && a.tab_reopen_epoch > 0
+        && a.tab_reopen_epoch == b.tab_reopen_epoch
+        && a.task_generation > 0
+        && a.task_generation == b.task_generation
+        && a.instance.shell_pid > 0
+        && a.instance.shell_pid == b.instance.shell_pid
+        && a.instance.shell_started_us > 0
+        && a.instance.shell_started_us == b.instance.shell_started_us
+        && a.instance.agent_pid > 0
+        && a.instance.agent_pid == b.instance.agent_pid
+        && a.instance.agent_started_us > 0
+        && a.instance.agent_started_us == b.instance.agent_started_us
+        && a.instance.agent_kind == b.instance.agent_kind
+        && strict_ids_equal(
+            a.instance.conversation_id.as_deref(),
+            b.instance.conversation_id.as_deref(),
+        )
 }
 
 /// Unknown, empty, or missing identifiers MUST NEVER compare equal.

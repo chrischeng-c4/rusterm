@@ -2,14 +2,14 @@
 
 use super::git_verify::{verify_code_delivery, verify_non_code_artifact, PrVerifier};
 use super::model::{
-    strict_ids_equal, AgentKind, CheckedRevision, CloseEligibilityToken, LiveAgentInstance,
-    ReceiptError, ResumeSupport, RetentionReason, TaskState, UNDO_POOL_LIMIT,
+    bindings_match_lifecycle, canonical_work_root, strict_ids_equal, validate_id, work_roots_match,
+    AgentKind, CheckedRevision, CloseEligibilityToken, LiveAgentInstance, ReceiptError, ReportKind,
+    ResumeSupport, RetentionReason, ReviewVerdict, TaskState, UNDO_POOL_LIMIT,
 };
 use super::service::TaskReceiptService;
 use super::store::ReceiptStore;
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,19 +291,6 @@ fn push_unique(reasons: &mut Vec<RetentionReason>, reason: RetentionReason) {
     }
 }
 
-fn roots_match(a: &Path, b: &Path) -> bool {
-    if a.as_os_str().is_empty() && b.as_os_str().is_empty() {
-        return true;
-    }
-    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
-        return false;
-    }
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
-}
-
 fn check_live_safety(tab: &LiveTabSnapshot, reasons: &mut Vec<RetentionReason>) {
     if tab.is_console {
         push_unique(reasons, RetentionReason::IsConsole);
@@ -398,7 +385,7 @@ impl TerminalOwnerGate for FakeTerminalOwner {
     fn check_and_soft_close(
         &self,
         expected: &EligibleTab,
-        _verify_store_revision: &dyn Fn(&CloseEligibilityToken) -> Result<(), RetentionReason>,
+        verify_store_revision: &dyn Fn(&CloseEligibilityToken) -> Result<(), RetentionReason>,
     ) -> CloseGateResult {
         let hook = self
             .inner
@@ -433,10 +420,12 @@ impl TerminalOwnerGate for FakeTerminalOwner {
         ) {
             push_unique(&mut reasons, RetentionReason::ConsoleChanged);
         }
-        if !roots_match(&live_tab.work_root, &tok.server_work_root) {
+        if !work_roots_match(&live_tab.work_root, &tok.server_work_root) {
             push_unique(&mut reasons, RetentionReason::UntrustedWorkRoot);
         }
-        if live_tab.active_task_generation != tok.task_generation {
+        if live_tab.active_task_generation == 0 {
+            push_unique(&mut reasons, RetentionReason::UnknownIdentity);
+        } else if live_tab.active_task_generation != tok.task_generation {
             push_unique(&mut reasons, RetentionReason::SelectionStale);
         }
 
@@ -448,6 +437,11 @@ impl TerminalOwnerGate for FakeTerminalOwner {
             tok.input_seq,
             &mut reasons,
         );
+
+        // Verify store receipt digest and full task set have not drifted before closing.
+        if let Err(reason) = verify_store_revision(tok) {
+            push_unique(&mut reasons, reason);
+        }
 
         // Hard 20-slot soft-close live-terminal protection: never evict a live parked PTY.
         if guard.undo_pool.len() >= UNDO_POOL_LIMIT {
@@ -482,29 +476,32 @@ impl TerminalOwnerGate for FakeTerminalOwner {
     }
 }
 
-/// Phase A (non-atomic) evaluation of all candidate tabs.
-/// Any store outage, corruption, or inconsistency retains the ENTIRE batch.
+/// Phase A (non-atomic) evaluation of all candidate tabs from ONE consistent snapshot.
+/// Any store outage, corruption, or inconsistency stops and retains the ENTIRE batch.
 pub fn evaluate_candidates<S: ReceiptStore>(
     service: &TaskReceiptService<S>,
     pr_verifier: &dyn PrVerifier,
     tabs: &[LiveTabSnapshot],
 ) -> CloseListSnapshot {
-    if let Err(err) = service.store().validate_consistency() {
-        let retained = tabs
-            .iter()
-            .map(|t| RetainedTab {
-                tab_id: t.tab_id.clone(),
-                tab_name: t.tab_name.clone(),
-                agent_kind: t.agent_kind,
-                reasons: vec![RetentionReason::StoreError],
-            })
-            .collect();
-        return CloseListSnapshot {
-            eligible: Vec::new(),
-            retained,
-            store_error: Some(err),
-        };
-    }
+    let snapshot = match service.store().read_consistent_snapshot() {
+        Ok(snap) => snap,
+        Err(err) => {
+            let retained = tabs
+                .iter()
+                .map(|t| RetainedTab {
+                    tab_id: t.tab_id.clone(),
+                    tab_name: t.tab_name.clone(),
+                    agent_kind: t.agent_kind,
+                    reasons: vec![RetentionReason::StoreError],
+                })
+                .collect();
+            return CloseListSnapshot {
+                eligible: Vec::new(),
+                retained,
+                store_error: Some(err),
+            };
+        }
+    };
 
     let mut eligible = Vec::new();
     let mut retained = Vec::new();
@@ -513,38 +510,23 @@ pub fn evaluate_candidates<S: ReceiptStore>(
         let mut reasons = Vec::new();
         check_live_safety(tab, &mut reasons);
 
-        let all_tasks = match service.store().tasks_for_tab(&tab.profile_id, &tab.tab_id) {
-            Ok(list) => list,
-            Err(_) => {
-                push_unique(&mut reasons, RetentionReason::StoreError);
-                retained.push(RetainedTab {
-                    tab_id: tab.tab_id.clone(),
-                    tab_name: tab.tab_name.clone(),
-                    agent_kind: tab.agent_kind,
-                    reasons,
-                });
-                continue;
-            }
-        };
-
-        let latest_task = match service
-            .store()
-            .latest_task_for_tab(&tab.profile_id, &tab.tab_id)
+        if validate_id(&tab.profile_id).is_err()
+            || validate_id(&tab.workspace_key).is_err()
+            || validate_id(&tab.tab_id).is_err()
+            || tab.active_task_generation == 0
         {
-            Ok(opt) => opt,
+            push_unique(&mut reasons, RetentionReason::UnknownIdentity);
+        }
+        let canon_tab_root = match canonical_work_root(&tab.work_root) {
+            Ok(root) => Some(root),
             Err(_) => {
-                push_unique(&mut reasons, RetentionReason::StoreError);
-                retained.push(RetainedTab {
-                    tab_id: tab.tab_id.clone(),
-                    tab_name: tab.tab_name.clone(),
-                    agent_kind: tab.agent_kind,
-                    reasons,
-                });
-                continue;
+                push_unique(&mut reasons, RetentionReason::UntrustedWorkRoot);
+                None
             }
         };
 
-        let Some(latest) = latest_task else {
+        let all_tasks = snapshot.tasks_for_tab(&tab.profile_id, &tab.tab_id);
+        let Some(latest) = snapshot.latest_task_for_tab(&tab.profile_id, &tab.tab_id) else {
             push_unique(&mut reasons, RetentionReason::NoReceipt);
             retained.push(RetainedTab {
                 tab_id: tab.tab_id.clone(),
@@ -555,6 +537,12 @@ pub fn evaluate_candidates<S: ReceiptStore>(
             continue;
         };
 
+        if tab.active_task_generation > 0
+            && tab.active_task_generation != latest.binding.task_generation
+        {
+            push_unique(&mut reasons, RetentionReason::NotLatestAssignment);
+        }
+
         // Multi-task safety: EVERY task on this tab must be Accepted and verified.
         if all_tasks.iter().any(|t| t.state != TaskState::Accepted) {
             push_unique(&mut reasons, RetentionReason::MultiTaskOpen);
@@ -563,15 +551,24 @@ pub fn evaluate_candidates<S: ReceiptStore>(
         // Verify ALL tasks on the tab; capture the latest task's binding details for the token.
         let mut latest_details: Option<(String, String, String)> = None;
         for task in &all_tasks {
+            if !strict_ids_equal(Some(&tab.profile_id), Some(&task.profile_id))
+                || !strict_ids_equal(Some(&tab.workspace_key), Some(&task.workspace_key))
+            {
+                push_unique(&mut reasons, RetentionReason::StaleInstance);
+            }
+            if task.binding.task_generation == 0
+                || (tab.active_task_generation > 0
+                    && task.binding.task_generation > tab.active_task_generation)
+            {
+                push_unique(&mut reasons, RetentionReason::NotLatestAssignment);
+            }
             if !strict_ids_equal(
                 tab.workspace_console_tab_id.as_deref(),
                 Some(&task.intended_console_tab_id),
             ) {
                 push_unique(&mut reasons, RetentionReason::ConsoleChanged);
             }
-            if !task.server_work_root.as_os_str().is_empty()
-                && !roots_match(&tab.work_root, &task.server_work_root)
-            {
+            if !work_roots_match(&tab.work_root, &task.server_work_root) {
                 push_unique(&mut reasons, RetentionReason::UntrustedWorkRoot);
             }
 
@@ -588,28 +585,33 @@ pub fn evaluate_candidates<S: ReceiptStore>(
                 push_unique(&mut reasons, RetentionReason::NoReceipt);
                 continue;
             };
-            let delivery = match service.store().get_delivery(&tab.profile_id, delivery_id) {
-                Ok(Some(d)) => d,
-                Ok(None) => {
-                    push_unique(&mut reasons, RetentionReason::NoReceipt);
-                    continue;
-                }
-                Err(_) => {
-                    push_unique(&mut reasons, RetentionReason::StoreError);
-                    continue;
-                }
+            let Some(delivery) = snapshot.get_delivery(&tab.profile_id, delivery_id) else {
+                push_unique(&mut reasons, RetentionReason::NoReceipt);
+                continue;
             };
+            if delivery.report_kind != ReportKind::Delivery {
+                push_unique(&mut reasons, RetentionReason::BlockedReport);
+            }
             if delivery.returned_terminal {
                 push_unique(&mut reasons, RetentionReason::ReturnedDelivery);
+            }
+            if delivery.worker_tab_id != task.worker_tab_id
+                || delivery.author_agent != delivery.binding.instance.agent_kind
+                || !bindings_match_lifecycle(&delivery.binding, &task.binding)
+            {
+                push_unique(&mut reasons, RetentionReason::UnknownIdentity);
             }
 
             let Some(decision_id) = task.latest_decision_id.as_deref() else {
                 push_unique(&mut reasons, RetentionReason::PendingReview);
                 continue;
             };
-            match service.store().get_decision(&tab.profile_id, decision_id) {
-                Ok(Some(dec)) => {
-                    if dec.delivery_id != delivery.delivery_id
+            match snapshot.get_decision(&tab.profile_id, decision_id) {
+                Some(dec) => {
+                    if dec.verdict != ReviewVerdict::Accept
+                        || dec.task_id != task.task_id
+                        || dec.assignment_id != task.assignment_id
+                        || dec.delivery_id != delivery.delivery_id
                         || dec.reviewed_revision_key != delivery.checked_revision.key()
                         || !strict_ids_equal(
                             Some(&dec.reviewer_tab_id),
@@ -619,8 +621,7 @@ pub fn evaluate_candidates<S: ReceiptStore>(
                         push_unique(&mut reasons, RetentionReason::StaleInstance);
                     }
                 }
-                Ok(None) => push_unique(&mut reasons, RetentionReason::PendingReview),
-                Err(_) => push_unique(&mut reasons, RetentionReason::StoreError),
+                None => push_unique(&mut reasons, RetentionReason::PendingReview),
             }
 
             check_instance_matches(
@@ -631,12 +632,12 @@ pub fn evaluate_candidates<S: ReceiptStore>(
                 &mut reasons,
             );
 
-            // Verify revision belongs to server work_root when tab.work_root is populated.
+            // Revision root must strictly match trusted tab work root (no empty bypass).
             let rev_root = match &delivery.checked_revision {
                 CheckedRevision::Code { repo_root, .. } => repo_root,
                 CheckedRevision::Artifact { workspace_root, .. } => workspace_root,
             };
-            if !tab.work_root.as_os_str().is_empty() && !roots_match(&tab.work_root, rev_root) {
+            if !work_roots_match(&tab.work_root, rev_root) {
                 push_unique(&mut reasons, RetentionReason::UntrustedWorkRoot);
             }
 
@@ -672,15 +673,30 @@ pub fn evaluate_candidates<S: ReceiptStore>(
         }
 
         if reasons.is_empty() {
-            if let (Some((delivery_id, decision_id, rev_key)), Some(live_instance)) =
-                (latest_details, tab.live_instance.clone())
-            {
+            let digest = match snapshot.tab_receipt_digest(&tab.profile_id, &tab.tab_id) {
+                Ok(d) => Some(d),
+                Err(_) => {
+                    push_unique(&mut reasons, RetentionReason::StoreError);
+                    None
+                }
+            };
+            if let (
+                Some((delivery_id, decision_id, rev_key)),
+                Some(live_instance),
+                Some(server_work_root),
+                Some(tab_receipt_digest),
+            ) = (
+                latest_details,
+                tab.live_instance.clone(),
+                canon_tab_root,
+                digest,
+            ) {
                 let token = CloseEligibilityToken {
                     profile_id: tab.profile_id.clone(),
                     workspace_key: tab.workspace_key.clone(),
                     tab_id: tab.tab_id.clone(),
-                    console_tab_id: latest.intended_console_tab_id,
-                    server_work_root: tab.work_root.clone(),
+                    console_tab_id: latest.intended_console_tab_id.clone(),
+                    server_work_root,
                     tab_reopen_epoch: latest.binding.tab_reopen_epoch,
                     task_generation: latest.binding.task_generation,
                     instance: live_instance.clone(),
@@ -689,7 +705,7 @@ pub fn evaluate_candidates<S: ReceiptStore>(
                     delivery_id: delivery_id.clone(),
                     decision_id,
                     reviewed_revision_key: rev_key,
-                    tab_receipt_digest: String::new(),
+                    tab_receipt_digest,
                     input_seq: tab.input_seq,
                 };
                 eligible.push(EligibleTab {
@@ -697,17 +713,19 @@ pub fn evaluate_candidates<S: ReceiptStore>(
                     tab_name: tab.tab_name.clone(),
                     agent_kind: tab.agent_kind,
                     resume_support: tab.agent_kind.resume_support(),
-                    task_id: latest.task_id,
-                    assignment_id: latest.assignment_id,
+                    task_id: latest.task_id.clone(),
+                    assignment_id: latest.assignment_id.clone(),
                     delivery_id,
                     expected_input_seq: tab.input_seq,
                     expected_epoch: latest.binding.tab_reopen_epoch,
                     expected_instance: live_instance,
                     token,
-                    summary: latest.summary,
+                    summary: latest.summary.clone(),
                 });
             } else {
-                push_unique(&mut reasons, RetentionReason::UnknownIdentity);
+                if reasons.is_empty() {
+                    push_unique(&mut reasons, RetentionReason::UnknownIdentity);
+                }
                 retained.push(RetainedTab {
                     tab_id: tab.tab_id.clone(),
                     tab_name: tab.tab_name.clone(),
@@ -749,6 +767,17 @@ pub fn execute_close_plan<S: ReceiptStore>(
 
     // Phase A: non-atomic external re-evaluation of the selected subset.
     let fresh = evaluate_candidates(service, pr_verifier, tabs);
+    if fresh.store_error.is_some() {
+        let skipped = selection
+            .selected
+            .keys()
+            .map(|id| (id.clone(), vec![RetentionReason::StoreError]))
+            .collect();
+        return CloseExecutionReport {
+            closed: Vec::new(),
+            skipped,
+        };
+    }
     let eligible_map: BTreeMap<&str, &EligibleTab> = fresh
         .eligible
         .iter()
@@ -779,8 +808,27 @@ pub fn execute_close_plan<S: ReceiptStore>(
             continue;
         }
 
+        // Re-verify store consistency, full task set, and receipt digest at Phase B commit time.
+        let verify_store_revision = |tok: &CloseEligibilityToken| -> Result<(), RetentionReason> {
+            let live_snap = service
+                .store()
+                .read_consistent_snapshot()
+                .map_err(|_| RetentionReason::StoreError)?;
+            let live_digest = live_snap
+                .tab_receipt_digest(&tok.profile_id, &tok.tab_id)
+                .map_err(|_| RetentionReason::StoreError)?;
+            if live_digest != tok.tab_receipt_digest {
+                return Err(RetentionReason::SelectionStale);
+            }
+            let live_tasks = live_snap.tasks_for_tab(&tok.profile_id, &tok.tab_id);
+            if live_tasks.iter().any(|t| t.state != TaskState::Accepted) {
+                return Err(RetentionReason::MultiTaskOpen);
+            }
+            Ok(())
+        };
+
         // Phase B: single serialized terminal-owner final commit gate.
-        match gate.check_and_soft_close(candidate, &|_| Ok(())) {
+        match gate.check_and_soft_close(candidate, &verify_store_revision) {
             CloseGateResult::SoftClosed { tab_id } => closed.push(tab_id),
             CloseGateResult::Skipped { tab_id, reasons } => skipped.push((tab_id, reasons)),
         }

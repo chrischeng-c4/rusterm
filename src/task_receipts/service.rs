@@ -1,15 +1,14 @@
 //! Core task assignment, report submission, and console review service (#503).
 
 use super::model::{
-    strict_ids_equal, validate_hex_digest, validate_id, validate_text, AssignRequest,
-    CallerContext, CallerRole, CheckedRevision, DecisionRecord, DeliveryRecord, ReceiptError,
-    ReportKind, ReviewRequest, ReviewVerdict, SubmitReportRequest, TabBinding, TaskRecord,
-    TaskState, WorkerTargetContext,
+    bindings_match_lifecycle, canonical_work_root, strict_ids_equal, validate_binding,
+    validate_hex_digest, validate_id, validate_text, AssignRequest, CallerContext, CallerRole,
+    CheckedRevision, DecisionRecord, DeliveryRecord, ReceiptError, ReportKind, ReviewRequest,
+    ReviewVerdict, SubmitReportRequest, TaskRecord, TaskState, WorkerTargetContext,
 };
 use super::store::{IdempotencyEntry, IdempotencyRecord, ReceiptStore};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::fs;
 use std::path::Path;
 
 pub struct TaskReceiptService<S> {
@@ -40,22 +39,6 @@ fn check_spoofed_caller(
     Ok(())
 }
 
-fn validate_binding(binding: &TabBinding) -> Result<(), ReceiptError> {
-    validate_id(&binding.tab_id)?;
-    if binding.instance.shell_pid == 0
-        || binding.instance.shell_started_us == 0
-        || binding.instance.agent_pid == 0
-        || binding.instance.agent_started_us == 0
-    {
-        return Err(ReceiptError::UnknownIdentity);
-    }
-    let Some(conv) = binding.instance.conversation_id.as_deref() else {
-        return Err(ReceiptError::UnknownIdentity);
-    };
-    validate_id(conv)?;
-    Ok(())
-}
-
 fn validate_checked_revision(rev: &CheckedRevision) -> Result<(), ReceiptError> {
     match rev {
         CheckedRevision::Code {
@@ -82,16 +65,12 @@ fn verify_revision_work_root(
     rev: &CheckedRevision,
     trusted_root: &Path,
 ) -> Result<(), ReceiptError> {
-    if trusted_root.as_os_str().is_empty() {
-        return Ok(());
-    }
     let claimed = match rev {
         CheckedRevision::Code { repo_root, .. } => repo_root,
         CheckedRevision::Artifact { workspace_root, .. } => workspace_root,
     };
-    let canon_trusted =
-        fs::canonicalize(trusted_root).map_err(|_| ReceiptError::UntrustedWorkRoot)?;
-    let canon_claimed = fs::canonicalize(claimed).map_err(|_| ReceiptError::UntrustedWorkRoot)?;
+    let canon_trusted = canonical_work_root(trusted_root)?;
+    let canon_claimed = canonical_work_root(claimed)?;
     if canon_claimed != canon_trusted {
         return Err(ReceiptError::UntrustedWorkRoot);
     }
@@ -110,7 +89,7 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
     pub fn assign_task(
         &self,
         caller: &CallerContext,
-        _target_worker: &WorkerTargetContext,
+        target_worker: &WorkerTargetContext,
         req: AssignRequest,
     ) -> Result<TaskRecord, ReceiptError> {
         // Authenticate and authorize caller BEFORE any idempotency lookup.
@@ -121,6 +100,9 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
         validate_id(&caller.profile_id)?;
         validate_id(&caller.workspace_key)?;
         validate_id(&caller.tab_id)?;
+        validate_id(&target_worker.profile_id)?;
+        validate_id(&target_worker.workspace_key)?;
+        validate_id(&target_worker.tab_id)?;
         validate_id(&req.idempotency_key)?;
         validate_id(&req.task_id)?;
         validate_id(&req.assignment_id)?;
@@ -130,9 +112,24 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
         if !strict_ids_equal(Some(&req.worker_tab_id), Some(&req.worker_binding.tab_id)) {
             return Err(ReceiptError::InvalidInput("worker binding mismatch"));
         }
+        if !strict_ids_equal(Some(&target_worker.profile_id), Some(&caller.profile_id))
+            || !strict_ids_equal(
+                Some(&target_worker.workspace_key),
+                Some(&caller.workspace_key),
+            )
+            || !strict_ids_equal(Some(&target_worker.tab_id), Some(&req.worker_tab_id))
+        {
+            return Err(ReceiptError::CallerIdentityMismatch);
+        }
 
-        let fp = canonical_fingerprint(&req)?;
-        let server_work_root = caller.work_root.clone().unwrap_or_default();
+        // Work root MUST come from the server-derived worker target, NEVER the console caller.
+        let server_work_root = target_worker
+            .work_root
+            .as_deref()
+            .ok_or(ReceiptError::UntrustedWorkRoot)
+            .and_then(canonical_work_root)?;
+
+        let fp = canonical_fingerprint(&(&req, &server_work_root))?;
 
         self.store.with_write_tx(|snap| {
             if let Some(cached) = snap.check_idempotency(
@@ -238,13 +235,17 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                 return serde_json::from_str(&cached).map_err(|_| ReceiptError::StoreCorrupt);
             }
 
-            // Enforce trusted server work root when present on caller or task.
-            if let Some(ref root) = caller.work_root {
-                verify_revision_work_root(&req.checked_revision, root)?;
+            // Enforce trusted server work root strictly (missing/empty roots fail closed).
+            let caller_root = caller
+                .work_root
+                .as_deref()
+                .ok_or(ReceiptError::UntrustedWorkRoot)
+                .and_then(canonical_work_root)?;
+            let task_root = canonical_work_root(&task.server_work_root)?;
+            if caller_root != task_root {
+                return Err(ReceiptError::UntrustedWorkRoot);
             }
-            if !task.server_work_root.as_os_str().is_empty() {
-                verify_revision_work_root(&req.checked_revision, &task.server_work_root)?;
-            }
+            verify_revision_work_root(&req.checked_revision, &task_root)?;
 
             // Strict state transitions: multiple independent tasks on the same tab may each submit.
             if !matches!(
@@ -254,20 +255,7 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                 return Err(ReceiptError::InvalidStateTransition);
             }
 
-            if caller_binding.tab_reopen_epoch != task.binding.tab_reopen_epoch
-                || caller_binding.task_generation != task.binding.task_generation
-                || caller_binding.instance.shell_pid != task.binding.instance.shell_pid
-                || caller_binding.instance.shell_started_us
-                    != task.binding.instance.shell_started_us
-                || caller_binding.instance.agent_pid != task.binding.instance.agent_pid
-                || caller_binding.instance.agent_started_us
-                    != task.binding.instance.agent_started_us
-                || caller_binding.instance.agent_kind != task.binding.instance.agent_kind
-                || !strict_ids_equal(
-                    caller_binding.instance.conversation_id.as_deref(),
-                    task.binding.instance.conversation_id.as_deref(),
-                )
-            {
+            if !bindings_match_lifecycle(caller_binding, &task.binding) {
                 return Err(ReceiptError::UnknownIdentity);
             }
 
@@ -398,12 +386,28 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                 .get_delivery(&caller.profile_id, &req.delivery_id)
                 .cloned()
                 .ok_or(ReceiptError::NotFound)?;
-            if delivery.task_id != task.task_id || delivery.assignment_id != task.assignment_id {
+            if delivery.task_id != task.task_id
+                || delivery.assignment_id != task.assignment_id
+                || delivery.worker_tab_id != task.worker_tab_id
+            {
                 return Err(ReceiptError::NotLatestDelivery);
+            }
+            if delivery.report_kind != ReportKind::Delivery {
+                return Err(ReceiptError::BlockedReportNotReviewable);
+            }
+            if delivery.returned_terminal {
+                return Err(ReceiptError::DeliveryAlreadyReturned);
             }
             if !strict_ids_equal(Some(&req.delivery_id), task.latest_delivery_id.as_deref()) {
                 return Err(ReceiptError::NotLatestDelivery);
             }
+            validate_binding(&delivery.binding)?;
+            if delivery.author_agent != delivery.binding.instance.agent_kind
+                || !bindings_match_lifecycle(&delivery.binding, &task.binding)
+            {
+                return Err(ReceiptError::UnknownIdentity);
+            }
+            verify_revision_work_root(&delivery.checked_revision, &task.server_work_root)?;
             if delivery.checked_revision.key() != req.reviewed_revision_key {
                 return Err(ReceiptError::RevisionMismatch);
             }
