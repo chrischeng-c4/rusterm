@@ -70,6 +70,23 @@ fn a_rename_to_the_name_of_the_pane_is_remembered() {
 }
 
 #[test]
+fn a_name_that_was_taken_away_stays_away_until_a_rename() {
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    seen(&mut shown, "one", Some("old"));
+    let id = shown.workspaces[0].sessions[0].tab_id().to_owned();
+    shown.clear_name(&id);
+    seen(&mut shown, "one", Some("old"));
+    assert_eq!(name(&shown), None);
+    let saved = serde_json::from_value(serde_json::to_value(shown.saved()).unwrap()).unwrap();
+    let mut again = Rusterm::restored(&saved, |path| path.display().to_string());
+    again.workspaces[0].sessions[0].live = Some(1);
+    seen(&mut again, "one", Some("old"));
+    assert_eq!(name(&again), None);
+    seen(&mut again, "one", Some("renamed"));
+    assert_eq!(name(&again), Some("renamed"));
+}
+
+#[test]
 fn a_named_pane_keeps_its_name_in_another_conversation_and_after_claude() {
     let mut shown = window(vec![pane(1, "/x/a")]);
     shown.name_pane(1, "mine").unwrap();
@@ -408,4 +425,37 @@ fn sender_tab_name_is_scoped_to_current_profile_and_sanitized() {
     assert_eq!(crate::sender_tab_name(&shown, &sessions, 12), None);
     assert_eq!(crate::sender_tab_name(&shown, &sessions, 42), None);
     assert_eq!(crate::sender_tab_name(&shown, &sessions, 999), None);
+}
+
+#[test]
+fn the_name_field_is_for_tabs_that_are_not_private_and_counts_as_a_dialog() {
+    let tab = |temporary: bool| {
+        let mut tab = crate::Session::new("~/a", None, crate::Program::Shell, crate::Status::Idle);
+        tab.tty_parent = temporary.then_some(1);
+        tab
+    };
+    let mut app = crate::Rusterm::new(vec![crate::Workspace::new("home", vec![tab(true)])]);
+    assert_eq!(app.begin_name_edit(false), None);
+    assert!(!app.has_dialog_open());
+
+    let mut app = crate::Rusterm::new(vec![crate::Workspace::new("home", vec![tab(false)])]);
+    assert_eq!(app.begin_name_edit(false).as_deref(), Some("a"));
+    assert!(app.has_dialog_open());
+    // The tab leaves the view, so the edit ends and does not come back.
+    app.workspaces
+        .push(crate::Workspace::new("other", vec![tab(false)]));
+    app.selected = 1;
+    app.end_lost_name_edit();
+    app.selected = 0;
+    assert!(!app.has_dialog_open());
+}
+
+#[test]
+fn tab_settings_of_a_tab_that_is_gone_does_not_count_as_open() {
+    let tab = crate::Session::new("~/a", None, crate::Program::Shell, crate::Status::Idle);
+    let mut app = crate::Rusterm::new(vec![crate::Workspace::new("home", vec![tab])]);
+    app.tab_settings_open = true;
+    app.tab_settings_for = Some("gone".to_owned());
+    app.end_lost_name_edit();
+    assert!(!app.has_dialog_open());
 }

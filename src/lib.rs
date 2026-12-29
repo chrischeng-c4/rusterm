@@ -93,6 +93,7 @@ pub mod move_in;
 pub mod move_view;
 #[cfg(test)]
 mod move_view_tests;
+mod name_edit;
 pub mod names;
 #[cfg(test)]
 mod names_pin_tests;
@@ -508,7 +509,8 @@ fn apply_saved_tab_settings(session: &mut Session, saved: &SavedTab) {
         .former_name
         .clone()
         .or_else(|| session.session_name.clone());
-    session.named_here = saved.named_here && session.session_name.is_some();
+    // Also without a name: the user can have taken it away.
+    session.named_here = saved.named_here;
     session.claude_name.clone_from(&saved.claude_name);
     session.features = saved.features;
     session.efforts = effort::listed(&saved.claude_efforts, None);
@@ -982,6 +984,11 @@ impl Session {
         &self.tab_id
     }
 
+    /// A temporary interactive tab.
+    pub(crate) fn is_temporary(&self) -> bool {
+        self.tty_parent.is_some()
+    }
+
     /// Whether Rusterm named the pane (`pane_name.rs`).
     pub(crate) fn is_named(&self) -> bool {
         self.named_here
@@ -1426,6 +1433,11 @@ pub struct Rusterm {
     sign_in_asked: std::collections::HashMap<String, Option<Instant>>,
     /// Whether the Tab Settings dialog is open.
     pub tab_settings_open: bool,
+    /// The name field that is open (`name_edit.rs`).
+    name_edit: Option<name_edit::NameEdit>,
+    /// The tab of Tab settings, by its `tab_id`.
+    tab_settings_for: Option<String>,
+    presses: std::rc::Rc<name_edit::Presses>,
     /// The Material 3 Quit Choice Dialog, while it is open.
     pub(crate) quit_dialog: Option<QuitDialog>,
     /// The installed build the update notice offers, while it is open.
@@ -1557,6 +1569,9 @@ impl Rusterm {
             sign_in_tx: None,
             sign_in_asked: Default::default(),
             tab_settings_open: false,
+            name_edit: None,
+            tab_settings_for: None,
+            presses: Default::default(),
             quit_dialog: None,
             update_build: None,
             update_needs_stop: false,
@@ -1667,6 +1682,7 @@ impl Rusterm {
             || self.close_confirm.is_some()
             || self.app_settings_open
             || self.tab_settings_open
+            || self.name_edit_in(false).is_some()
             || self.quit_dialog.is_some()
             || self.restart_ask.is_some()
             || self.picker.is_some()
@@ -4598,6 +4614,7 @@ fn show(state: WriteSignal<Rusterm>, ui: &Ui, apply: impl FnOnce(&mut Rusterm)) 
         if let Some(sessions) = ui.as_ref().filter(|ui| !ui.background_request.get()) {
             rusterm.start_shown(sessions);
         }
+        rusterm.end_lost_name_edit();
         rusterm.moves += 1;
         rusterm.filter_focused.set(false);
         let after = (
@@ -5571,7 +5588,7 @@ pub(crate) fn open_app_settings((_, set_state): Shared, _ui: &Ui) -> Action {
             rusterm.workspace_menu = None;
             rusterm.workspace_sort_menu = false;
             rusterm.picker = None;
-            rusterm.tab_settings_open = false;
+            rusterm.shut_tab_settings();
             rusterm.hive = None;
             rusterm.judge_settings = false;
             if !rusterm.app_settings_open {
@@ -5633,9 +5650,10 @@ pub(crate) fn set_workspace_auto_nudge(
 }
 
 /// Opens the Tab Settings dialog for the active tab.
-pub(crate) fn open_tab_settings((_, set_state): Shared, _ui: &Ui) -> Action {
+pub(crate) fn open_tab_settings(state: Shared, ui: &Ui) -> Action {
+    let ui = ui.clone();
     action(move || {
-        set_state.update(|rusterm| {
+        state.1.update(|rusterm| {
             rusterm.tab_list = false;
             rusterm.tab_menu = None;
             rusterm.workspace_menu = None;
@@ -5643,13 +5661,16 @@ pub(crate) fn open_tab_settings((_, set_state): Shared, _ui: &Ui) -> Action {
             rusterm.picker = None;
             rusterm.app_settings_open = false;
             rusterm.tab_settings_open = true;
+            let shown = rusterm.current().and_then(|w| w.current());
+            rusterm.tab_settings_for = shown.map(|tab| tab.tab_id().to_owned());
         });
+        name_edit::begin(state, &ui, true);
     })
 }
 
 /// Closes the Tab Settings dialog and returns focus to the terminal.
 pub(crate) fn close_tab_settings((state, set_state): Shared, ui: &Ui) {
-    set_state.update(|rusterm| rusterm.tab_settings_open = false);
+    set_state.update(Rusterm::shut_tab_settings);
     if let Some(sessions) = ui {
         sessions.focus(state.with(Rusterm::shown_live));
     }

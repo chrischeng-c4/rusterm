@@ -1739,6 +1739,18 @@ impl Sessions {
         }
     }
 
+    /// Selects the first `bytes` of the text of node `id`, with the caret at
+    /// the start, which the field then shows.
+    pub(crate) fn select_text(&self, id: &str, bytes: usize) {
+        self.set_selection(id, bytes, 0);
+    }
+
+    pub(crate) fn set_selection(&self, id: &str, anchor: usize, cursor: usize) {
+        if let Some(queue) = &*self.queue.borrow() {
+            queue.set_text_selection(id, anchor, cursor);
+        }
+    }
+
     /// Moves the text caret of node `id` to the end of its value.
     pub fn move_caret_to_end(&self, id: &str) {
         if let Some(queue) = &*self.queue.borrow() {

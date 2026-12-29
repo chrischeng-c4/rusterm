@@ -1243,14 +1243,26 @@ pub(crate) fn tab_settings_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Opti
     if !app.tab_settings_open {
         return None;
     }
-    let ws_idx = app.selected;
-    let ws = app.workspaces.get(ws_idx)?;
-    let tab_idx = ws.selected;
-    let session = ws.sessions.get(tab_idx)?;
+    let (ws_idx, tab_idx) = app.settings_tab()?;
+    let session = app.workspaces.get(ws_idx)?.sessions.get(tab_idx)?;
 
     let close = || {
         let ui = ui.clone();
         action(move || crate::close_tab_settings(state, &ui))
+    };
+    // Escape keeps the old name.
+    let cancel = {
+        let ui = ui.clone();
+        action(move || {
+            state.1.update(Rusterm::drop_name_edit);
+            crate::close_tab_settings(state, &ui);
+        })
+    };
+    let named = crate::name_edit::settings_part(app, session, state, ui);
+    let initial = if named.is_empty() {
+        "tab-settings-close"
+    } else {
+        crate::name_edit::SETTING
     };
 
     let session_title = if let Some(name) = session
@@ -1322,7 +1334,11 @@ pub(crate) fn tab_settings_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Opti
 
     let width = 460_f32.min((app.window.0 - 32.).max(360.));
     let left = ((app.window.0 - width) / 2.).max(16.);
-    let top = ((app.window.1 - 260.) / 2.).max(48.);
+    let height = if named.is_empty() { 260. } else { 370. };
+    let top = ((app.window.1 - height) / 2.).max(48.);
+    let mut parts = vec![medium("Tab settings", 20., ON_SURFACE), header_meta];
+    parts.extend(named);
+    parts.extend([section_heading, auto_nudge_row, gap(4.), footer]);
     let panel = View::new(
         Node::new(Role::Dialog, "Tab settings")
             .id("tab-settings-dialog")
@@ -1342,14 +1358,7 @@ pub(crate) fn tab_settings_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Opti
                     }),
             ),
     )
-    .children([
-        medium("Tab settings", 20., ON_SURFACE),
-        header_meta,
-        section_heading,
-        auto_nudge_row,
-        gap(4.),
-        footer,
-    ]);
+    .children(parts);
 
     let backdrop = Node::new(Role::Group, "")
         .id("tab-settings-backdrop")
@@ -1361,9 +1370,11 @@ pub(crate) fn tab_settings_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Opti
 
     Some(
         panel
+            // On the panel, before it gets its backdrop.
+            .modal_escape_with(cancel)
             .modal_with_backdrop(backdrop, close())
             .modal_dismissal(ModalDismissal::Escape)
-            .modal_initial_focus("tab-settings-close"),
+            .modal_initial_focus(initial),
     )
 }
 

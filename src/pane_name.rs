@@ -149,6 +149,22 @@ impl Rusterm {
         }
     }
 
+    /// Takes the name of the pane of the tab `tab_id` away. It shows its folder
+    /// until a `/rename` or a new name.
+    pub(crate) fn clear_name(&mut self, tab_id: &str) {
+        let mut panes = self.workspaces.iter_mut().flat_map(|w| &mut w.sessions);
+        if let Some(pane) = panes.find(|pane| pane.tab_id == tab_id) {
+            pane.session_name = None;
+            pane.former_name = None;
+            pane.named_here = true;
+        }
+        for ws in &mut self.workspaces {
+            if ws.tab_sort != SortOrder::Manual {
+                ws.apply_tab_sort();
+            }
+        }
+    }
+
     /// Gives the pane `id` the name `name`.
     #[cfg(test)]
     pub(crate) fn name_pane(&mut self, id: SessionId, name: &str) -> Result<(), String> {
