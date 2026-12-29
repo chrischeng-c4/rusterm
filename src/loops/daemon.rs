@@ -7,8 +7,8 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use super::{
-    AttemptSource, DeliveryOutcome, EnterConfirm, LoopEngine, LoopError, LoopStore,
-    PreEnterObservation, TabObservation, UnknownResolution,
+    AttemptSource, DeliveryOutcome, EnterConfirm, JobIdentity, LoopBinding, LoopEngine, LoopError,
+    LoopStore, PreEnterObservation, TabObservation, UnknownResolution,
 };
 
 /// Result of one daemon-driven delivery attempt.
@@ -31,8 +31,29 @@ pub trait LoopTabPort: Send + Sync {
     /// Writes only a bracketed paste (never `Ctrl+S`, Backspace, or Enter).
     fn paste_only(&self, text: &str) -> Result<(), LoopError>;
 
+    /// Writes only a bracketed paste after re-verifying the exact target
+    /// `(binding, expected_job)` under lock. Required on every implementer so
+    /// no production port can accidentally skip target identity checks.
+    fn paste_only_for_target(
+        &self,
+        text: &str,
+        expected_binding: &LoopBinding,
+        expected_job: JobIdentity,
+    ) -> Result<(), LoopError>;
+
     /// Submits Enter once and returns `(EnterConfirm, enter_time_raw_report_seq)`.
     fn confirm_and_submit_enter(&self) -> (EnterConfirm, u64);
+
+    /// Submits Enter once after re-verifying the exact target
+    /// `(binding, expected_job)`, live question/draft/box state, and verbatim
+    /// `expected_text` immediately before writing `\r`. Required on every
+    /// implementer so no production port can accidentally skip target checks.
+    fn confirm_and_submit_enter_for_target(
+        &self,
+        expected_binding: &LoopBinding,
+        expected_job: JobIdentity,
+        expected_text: &str,
+    ) -> (EnterConfirm, u64);
 
     /// Drains any human keystrokes buffered while the per-tab delivery lock was held.
     fn drain_buffered_human_keys(&self) -> Vec<u8>;
@@ -82,12 +103,13 @@ impl DaemonLoopDriver {
         F: FnOnce(&mut LoopEngine, &dyn LoopTabPort),
     {
         let obs = port.observe();
-        let prompt = self
-            .engine
-            .get(loop_id)
-            .ok_or_else(|| LoopError::NotFound(loop_id.into()))?
-            .prompt
-            .clone();
+        let (prompt, expected_binding) = {
+            let rec = self
+                .engine
+                .get(loop_id)
+                .ok_or_else(|| LoopError::NotFound(loop_id.into()))?;
+            (rec.prompt.clone(), rec.binding.clone())
+        };
 
         // Durable write-ahead persistence of `InFlight` (including expected job
         // generation and raw report_seq) happens inside `begin_delivery` before
@@ -95,8 +117,11 @@ impl DaemonLoopDriver {
         let ticket =
             self.engine
                 .begin_delivery(loop_id, source, &obs, now_ms, self.store.as_ref())?;
+        let expected_job = ticket.expected_job();
 
-        let paste_ok = port.paste_only(&prompt).is_ok();
+        let paste_ok = port
+            .paste_only_for_target(&prompt, &expected_binding, expected_job)
+            .is_ok();
         after_paste(&mut self.engine, port);
         let pre_enter = port.pre_enter_observe(&prompt);
         let pre_enter_seq = port.observe().report_seq;
@@ -111,7 +136,11 @@ impl DaemonLoopDriver {
             self.store.as_ref(),
             Some(pre_enter_seq),
             || {
-                let (confirm, seq) = port.confirm_and_submit_enter();
+                let (confirm, seq) = port.confirm_and_submit_enter_for_target(
+                    &expected_binding,
+                    expected_job,
+                    &prompt,
+                );
                 enter_report_seq.set(Some(seq));
                 (confirm, Some(seq))
             },

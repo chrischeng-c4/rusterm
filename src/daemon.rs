@@ -677,6 +677,257 @@ impl ManagedLoopTabPort {
         *held = false;
         keys
     }
+
+    fn verify_target_matches(
+        &self,
+        expected_binding: &crate::loops::LoopBinding,
+        expected_job: crate::loops::JobIdentity,
+    ) -> Result<(), &'static str> {
+        let channel = crate::instance_name();
+        if channel != expected_binding.channel
+            || self.session.binding.profile_id != expected_binding.profile
+            || self.session.tab_id != expected_binding.tab_id
+        {
+            return Err("session binding changed");
+        }
+        let Ok(exp_pgid) = i32::try_from(expected_job.job_id) else {
+            return Err("foreground job id out of range");
+        };
+        let Some(snap) = self
+            .session
+            .transport
+            .terminal()
+            .loop_status_snapshot(Some((exp_pgid, expected_job.generation)))
+        else {
+            return Err("foreground job identity changed or unverifiable");
+        };
+        if snap.job_id != Some(expected_job.job_id)
+            || snap.job_generation != Some(expected_job.generation)
+        {
+            return Err("foreground job identity mismatch");
+        }
+        if self.live_conversation_id(Some(expected_job)).as_deref()
+            != Some(expected_binding.conversation_id.as_str())
+        {
+            return Err("live conversation id changed or unverifiable");
+        }
+        Ok(())
+    }
+
+    fn paste_only_checked(
+        &self,
+        text: &str,
+        expected: Option<(&crate::loops::LoopBinding, crate::loops::JobIdentity)>,
+    ) -> Result<(), crate::loops::LoopError> {
+        use crate::input_box::Content;
+        use crate::loops::{JobIdentity, QuestionState};
+
+        {
+            let mut held = self
+                .session
+                .loop_delivery_held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if *held {
+                return Err(crate::loops::LoopError::DuplicateAttempt);
+            }
+            // Re-check all safety gates while holding the delivery lock so a
+            // question, draft, or identity change arriving between observe()
+            // and paste_only() can never be overwritten or ignored.
+            let question = *self
+                .session
+                .question_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if question != QuestionState::None {
+                return Err(crate::loops::LoopError::StoreFailed(
+                    "source question state is not clear".into(),
+                ));
+            }
+            if self.session.transport.user_half_written() {
+                return Err(crate::loops::LoopError::StoreFailed(
+                    "user has half-written input".into(),
+                ));
+            }
+            let box_ok = matches!(
+                read_loop_input_box(&self.session).as_ref(),
+                Some(b)
+                    if !b.menu
+                        && !b.shell
+                        && !b.cut
+                        && !b.stashed
+                        && matches!(b.content, Content::Empty)
+            );
+            if !box_ok {
+                return Err(crate::loops::LoopError::StoreFailed(
+                    "input box is not empty or unrecognized".into(),
+                ));
+            }
+            if let Some((expected_binding, expected_job)) = expected {
+                if let Err(reason) = self.verify_target_matches(expected_binding, expected_job) {
+                    return Err(crate::loops::LoopError::StoreFailed(reason.into()));
+                }
+            } else {
+                let live_job = self
+                    .session
+                    .transport
+                    .terminal()
+                    .loop_status_snapshot(None)
+                    .and_then(|s| s.job_id.zip(s.job_generation))
+                    .map(|(job_id, generation)| JobIdentity { job_id, generation });
+                if live_job.is_none() {
+                    return Err(crate::loops::LoopError::StoreFailed(
+                        "no verifiable foreground job".into(),
+                    ));
+                }
+                if self.live_conversation_id(live_job).is_none() {
+                    return Err(crate::loops::LoopError::StoreFailed(
+                        "no trusted live conversation id".into(),
+                    ));
+                }
+            }
+            *held = true;
+            *self
+                .owns_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = true;
+        }
+        if let Err(err) = self.session.transport.loop_paste_only(text) {
+            let keys = self.release_owned_lock();
+            if !keys.is_empty() {
+                let _ = self.session.transport.write_user(&keys);
+            }
+            return Err(crate::loops::LoopError::StoreFailed(err.to_string()));
+        }
+        *self
+            .session
+            .loop_delivery_active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = true;
+        Ok(())
+    }
+
+    fn confirm_and_submit_enter_checked(
+        &self,
+        expected: Option<(&crate::loops::LoopBinding, crate::loops::JobIdentity, &str)>,
+    ) -> (crate::loops::EnterConfirm, u64) {
+        use crate::input_box::Content;
+        use crate::loops::QuestionState;
+        use crate::terminal::State;
+
+        {
+            let held = self
+                .session
+                .loop_delivery_held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let owns = *self
+                .owns_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !owns || !*held {
+                return (crate::loops::EnterConfirm::NotSent, 0);
+            }
+            let mut active = self
+                .session
+                .loop_delivery_active
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !*active {
+                return (crate::loops::EnterConfirm::NotSent, 0);
+            }
+            *active = false;
+        }
+
+        let before = self.session.transport.terminal().loop_status_snapshot(None);
+        let before_seq = before.as_ref().map_or(0, |s| s.report_seq);
+        let expected_job = if let Some((expected_binding, exp_job, expected_text)) = expected {
+            // Re-verify ALL gates immediately before writing `\r`. If anything
+            // changed during the pre-Enter intent save, send 0 Enter.
+            let question = *self
+                .session
+                .question_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if question != QuestionState::None || self.session.transport.user_half_written() {
+                return (crate::loops::EnterConfirm::NotSent, before_seq);
+            }
+            let box_matches = matches!(
+                read_loop_input_box(&self.session).as_ref(),
+                Some(b)
+                    if !b.menu
+                        && !b.shell
+                        && !b.cut
+                        && !b.stashed
+                        && matches!(&b.content, Content::Draft(t) if t == expected_text)
+            );
+            if !box_matches {
+                return (crate::loops::EnterConfirm::NotSent, before_seq);
+            }
+            if self
+                .verify_target_matches(expected_binding, exp_job)
+                .is_err()
+            {
+                return (crate::loops::EnterConfirm::NotSent, before_seq);
+            }
+            exp_job
+        } else {
+            let Some((job_id, generation)) =
+                before.as_ref().and_then(|s| s.job_id.zip(s.job_generation))
+            else {
+                // Without a verifiable foreground job identity before Enter,
+                // never send `\r`; fail closed as NotSent.
+                return (crate::loops::EnterConfirm::NotSent, before_seq);
+            };
+            crate::loops::JobIdentity { job_id, generation }
+        };
+
+        if self
+            .session
+            .transport
+            .loop_submit_enter_if_locked()
+            .is_err()
+        {
+            return (crate::loops::EnterConfirm::Unknown, before_seq);
+        }
+
+        // PTY write Ok(()) only means bytes were queued. Require ALL of:
+        // 1. Same foreground (job_id, job_generation).
+        // 2. Fresh root Working report (report_seq > before_seq, !from_ack).
+        // 3. Recognized input box cleared to Empty (no menu/shell/cut/stashed).
+        // Otherwise return Unknown without retrying Enter.
+        let deadline = Instant::now() + ENTER_CONFIRM_TIMEOUT;
+        loop {
+            if let Some(snap) = self.session.transport.terminal().loop_status_snapshot(None) {
+                let current_job = snap.job_id.zip(snap.job_generation);
+                if current_job != Some((expected_job.job_id, expected_job.generation)) {
+                    return (crate::loops::EnterConfirm::Unknown, before_seq);
+                }
+                let fresh_root_working = snap.report_seq > before_seq
+                    && !snap.from_ack
+                    && snap.state == Some(State::Working);
+                if fresh_root_working {
+                    let box_cleared = matches!(
+                        read_loop_input_box(&self.session).as_ref(),
+                        Some(b)
+                            if !b.menu
+                                && !b.shell
+                                && !b.cut
+                                && !b.stashed
+                                && matches!(b.content, Content::Empty)
+                    );
+                    if box_cleared {
+                        return (crate::loops::EnterConfirm::Confirmed, snap.report_seq);
+                    }
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return (crate::loops::EnterConfirm::Unknown, before_seq);
+            }
+            thread::sleep((deadline - now).min(ENTER_CONFIRM_POLL));
+        }
+    }
 }
 
 impl Drop for ManagedLoopTabPort {
@@ -878,170 +1129,29 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
     }
 
     fn paste_only(&self, text: &str) -> Result<(), crate::loops::LoopError> {
-        use crate::input_box::Content;
-        use crate::loops::{JobIdentity, QuestionState};
+        self.paste_only_checked(text, None)
+    }
 
-        {
-            let mut held = self
-                .session
-                .loop_delivery_held
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if *held {
-                return Err(crate::loops::LoopError::DuplicateAttempt);
-            }
-            // Re-check all safety gates while holding the delivery lock so a
-            // question, draft, or identity change arriving between observe()
-            // and paste_only() can never be overwritten or ignored.
-            let question = *self
-                .session
-                .question_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if question != QuestionState::None {
-                return Err(crate::loops::LoopError::StoreFailed(
-                    "source question state is not clear".into(),
-                ));
-            }
-            if self.session.transport.user_half_written() {
-                return Err(crate::loops::LoopError::StoreFailed(
-                    "user has half-written input".into(),
-                ));
-            }
-            let box_ok = matches!(
-                read_loop_input_box(&self.session).as_ref(),
-                Some(b)
-                    if !b.menu
-                        && !b.shell
-                        && !b.cut
-                        && !b.stashed
-                        && matches!(b.content, Content::Empty)
-            );
-            if !box_ok {
-                return Err(crate::loops::LoopError::StoreFailed(
-                    "input box is not empty or unrecognized".into(),
-                ));
-            }
-            let live_job = self
-                .session
-                .transport
-                .terminal()
-                .loop_status_snapshot(None)
-                .and_then(|s| s.job_id.zip(s.job_generation))
-                .map(|(job_id, generation)| JobIdentity { job_id, generation });
-            if live_job.is_none() {
-                return Err(crate::loops::LoopError::StoreFailed(
-                    "no verifiable foreground job".into(),
-                ));
-            }
-            if self.live_conversation_id(live_job).is_none() {
-                return Err(crate::loops::LoopError::StoreFailed(
-                    "no trusted live conversation id".into(),
-                ));
-            }
-            *held = true;
-            *self
-                .owns_lock
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = true;
-        }
-        if let Err(err) = self.session.transport.loop_paste_only(text) {
-            let keys = self.release_owned_lock();
-            if !keys.is_empty() {
-                let _ = self.session.transport.write_user(&keys);
-            }
-            return Err(crate::loops::LoopError::StoreFailed(err.to_string()));
-        }
-        *self
-            .session
-            .loop_delivery_active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = true;
-        Ok(())
+    fn paste_only_for_target(
+        &self,
+        text: &str,
+        expected_binding: &crate::loops::LoopBinding,
+        expected_job: crate::loops::JobIdentity,
+    ) -> Result<(), crate::loops::LoopError> {
+        self.paste_only_checked(text, Some((expected_binding, expected_job)))
     }
 
     fn confirm_and_submit_enter(&self) -> (crate::loops::EnterConfirm, u64) {
-        use crate::input_box::Content;
-        use crate::terminal::State;
+        self.confirm_and_submit_enter_checked(None)
+    }
 
-        {
-            let held = self
-                .session
-                .loop_delivery_held
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let owns = *self
-                .owns_lock
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if !owns || !*held {
-                return (crate::loops::EnterConfirm::NotSent, 0);
-            }
-            let mut active = self
-                .session
-                .loop_delivery_active
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if !*active {
-                return (crate::loops::EnterConfirm::NotSent, 0);
-            }
-            *active = false;
-        }
-
-        let before = self.session.transport.terminal().loop_status_snapshot(None);
-        let before_seq = before.as_ref().map_or(0, |s| s.report_seq);
-        let before_job = before.as_ref().and_then(|s| s.job_id.zip(s.job_generation));
-        if self
-            .session
-            .transport
-            .loop_submit_enter_if_locked()
-            .is_err()
-        {
-            return (crate::loops::EnterConfirm::Unknown, before_seq);
-        }
-
-        // Without a verifiable foreground job identity before Enter, we can
-        // never prove the same job accepted it; fail closed as Unknown.
-        let Some(expected_job) = before_job else {
-            return (crate::loops::EnterConfirm::Unknown, before_seq);
-        };
-
-        // PTY write Ok(()) only means bytes were queued. Require ALL of:
-        // 1. Same foreground (job_id, job_generation).
-        // 2. Fresh root Working report (report_seq > before_seq, !from_ack).
-        // 3. Recognized input box cleared to Empty (no menu/shell/cut/stashed).
-        // Otherwise return Unknown without retrying Enter.
-        let deadline = Instant::now() + ENTER_CONFIRM_TIMEOUT;
-        loop {
-            if let Some(snap) = self.session.transport.terminal().loop_status_snapshot(None) {
-                let current_job = snap.job_id.zip(snap.job_generation);
-                if current_job != Some(expected_job) {
-                    return (crate::loops::EnterConfirm::Unknown, before_seq);
-                }
-                let fresh_root_working = snap.report_seq > before_seq
-                    && !snap.from_ack
-                    && snap.state == Some(State::Working);
-                if fresh_root_working {
-                    let box_cleared = matches!(
-                        read_loop_input_box(&self.session).as_ref(),
-                        Some(b)
-                            if !b.menu
-                                && !b.shell
-                                && !b.cut
-                                && !b.stashed
-                                && matches!(b.content, Content::Empty)
-                    );
-                    if box_cleared {
-                        return (crate::loops::EnterConfirm::Confirmed, snap.report_seq);
-                    }
-                }
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return (crate::loops::EnterConfirm::Unknown, before_seq);
-            }
-            thread::sleep((deadline - now).min(ENTER_CONFIRM_POLL));
-        }
+    fn confirm_and_submit_enter_for_target(
+        &self,
+        expected_binding: &crate::loops::LoopBinding,
+        expected_job: crate::loops::JobIdentity,
+        expected_text: &str,
+    ) -> (crate::loops::EnterConfirm, u64) {
+        self.confirm_and_submit_enter_checked(Some((expected_binding, expected_job, expected_text)))
     }
 
     fn drain_buffered_human_keys(&self) -> Vec<u8> {
@@ -4460,8 +4570,10 @@ mod tests {
     }
 
     impl crate::loops::LoopStore for TargetHookStore {
-        fn save(&self, snapshot: &crate::loops::LoopSnapshot) -> Result<(), crate::loops::LoopError>
-        {
+        fn save(
+            &self,
+            snapshot: &crate::loops::LoopSnapshot,
+        ) -> Result<(), crate::loops::LoopError> {
             let count = {
                 let mut guard = self.saved.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.push(snapshot.clone());
@@ -4507,7 +4619,10 @@ mod tests {
         state.set_loop_conversation_producer(
             info.id,
             Some(Arc::new(move |_job| {
-                conv_cb.lock().unwrap_or_else(PoisonError::into_inner).clone()
+                conv_cb
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
             })),
         );
         let port = state.loop_tab_port(info.id).expect("port");
@@ -4548,8 +4663,7 @@ mod tests {
 
         let switched = Arc::new(Mutex::new(false));
         let switched_cb = Arc::clone(&switched);
-        let conv_slot: Arc<Mutex<Option<Arc<Mutex<Option<String>>>>>> =
-            Arc::new(Mutex::new(None));
+        let conv_slot: Arc<Mutex<Option<Arc<Mutex<Option<String>>>>>> = Arc::new(Mutex::new(None));
         let conv_slot_cb = Arc::clone(&conv_slot);
 
         let (state, info, active_conv, mut driver, loop_id, before) =
@@ -4600,8 +4714,7 @@ mod tests {
 
         let switched = Arc::new(Mutex::new(false));
         let switched_cb = Arc::clone(&switched);
-        let conv_slot: Arc<Mutex<Option<Arc<Mutex<Option<String>>>>>> =
-            Arc::new(Mutex::new(None));
+        let conv_slot: Arc<Mutex<Option<Arc<Mutex<Option<String>>>>>> = Arc::new(Mutex::new(None));
         let conv_slot_cb = Arc::clone(&conv_slot);
 
         let (state, info, active_conv, mut driver, loop_id, before) =

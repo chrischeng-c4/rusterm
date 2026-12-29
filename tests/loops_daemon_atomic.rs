@@ -168,6 +168,15 @@ impl LoopTabPort for FakeTabPort {
         Ok(())
     }
 
+    fn paste_only_for_target(
+        &self,
+        text: &str,
+        _expected_binding: &rusterm::loops::LoopBinding,
+        _expected_job: JobIdentity,
+    ) -> Result<(), LoopError> {
+        self.paste_only(text)
+    }
+
     fn confirm_and_submit_enter(&self) -> (EnterConfirm, u64) {
         let hook = self.state.lock().expect("lock").on_confirm_entry.take();
         if let Some(hook) = hook {
@@ -177,6 +186,15 @@ impl LoopTabPort for FakeTabPort {
         s.events.push("enter".into());
         s.enter_count += 1;
         (s.enter_confirm, s.enter_report_seq)
+    }
+
+    fn confirm_and_submit_enter_for_target(
+        &self,
+        _expected_binding: &rusterm::loops::LoopBinding,
+        _expected_job: JobIdentity,
+        _expected_text: &str,
+    ) -> (EnterConfirm, u64) {
+        self.confirm_and_submit_enter()
     }
 
     fn drain_buffered_human_keys(&self) -> Vec<u8> {
