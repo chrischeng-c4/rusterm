@@ -1,4 +1,5 @@
-//! Mailbox filesystem, locking, format-guard, and clock wrappers over `crate::local_store`.
+//! Mailbox filesystem, locking, format-guard, clock, and fingerprinting wrappers
+//! delegating to `crate::local_store`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -116,6 +117,10 @@ pub fn ensure_private_file(path: &Path) -> Result<(), MailboxError> {
     local_store::ensure_private_file(path).map_err(Into::into)
 }
 
+pub fn sync_dir(dir: &Path) -> Result<(), MailboxError> {
+    local_store::sync_dir(dir).map_err(Into::into)
+}
+
 pub fn exclude_from_backup(path: &Path) -> Result<(), MailboxError> {
     local_store::exclude_from_backup(path).map_err(Into::into)
 }
@@ -128,21 +133,49 @@ pub fn read_bell_nonce(dir: &Path) -> Result<u64, MailboxError> {
     local_store::read_bell_nonce(dir, BELL_FILE).map_err(Into::into)
 }
 
+pub fn touch_bell(dir: &Path) -> Result<u64, MailboxError> {
+    local_store::touch_bell(dir, BELL_FILE).map_err(Into::into)
+}
+
 pub fn random_id(prefix: &str) -> String {
     local_store::random_id(prefix)
 }
 
 pub fn request_fingerprint(
-    _op: OpKind,
-    _profile_id: &str,
-    _from_tab_id: &str,
-    _target_or_reply: &str,
-    _wants_answer: bool,
-    _body_utf8: &str,
+    channel: &str,
+    profile_id: &str,
+    from_tab_id: &str,
+    op: OpKind,
+    target_or_reply_to: &str,
+    wants_answer: bool,
+    body_utf8: &[u8],
 ) -> String {
-    String::new()
+    let flag = if wants_answer { "1" } else { "0" };
+    local_store::domain_fingerprint(
+        "mailbox-fp-v2",
+        &[
+            channel,
+            profile_id,
+            from_tab_id,
+            op.as_str(),
+            target_or_reply_to,
+            flag,
+        ],
+        body_utf8,
+    )
 }
 
-pub fn read_scope_digest(_profile_id: &str, _reader_tab_id: &str, _limit: usize) -> String {
-    String::new()
+pub fn read_scope_digest(
+    channel: &str,
+    profile_id: &str,
+    reader_tab_id: &str,
+    scope: &str,
+    limit: usize,
+) -> String {
+    let lim = limit.to_string();
+    local_store::domain_fingerprint(
+        "mailbox-read-scope-v1",
+        &[channel, profile_id, reader_tab_id, scope, &lim],
+        b"",
+    )
 }
