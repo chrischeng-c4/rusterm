@@ -1017,7 +1017,12 @@ fn overlay_inspector_layer(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     }
     let session = app.current()?.current()?;
     let overlay_w = inspector::panel_width(app.window.0, false);
+    // `tab_index(-1)` keeps the overlay out of Tab order while making its
+    // background intercept hits so clicks cannot pass through to `#sidebar`
+    // or tabs behind it. Inner controls still hit first as descendants.
     let panel = Node::new(Role::Group, "")
+        .id("inspector-overlay-background")
+        .tab_index(-1)
         .styled(
             Style::column()
                 .absolute(Insets {
@@ -1029,7 +1034,11 @@ fn overlay_inspector_layer(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
                 .width(Length::Px(overlay_w)),
         )
         .shrink_to_fit_height();
-    Some(View::new(panel).children([inspector::panel(app, session, state, ui)]))
+    Some(
+        View::new(panel)
+            .on_pointer_input(|_| Some(action(|| {})))
+            .children([inspector::panel(app, session, state, ui)]),
+    )
 }
 
 /// The context row and the terminal with the Inspector at their right. Its
