@@ -124,6 +124,7 @@ fn ready_obs(tab_id: &str, conv: &str, live: JobIdentity) -> TabObservation {
         box_state: BoxState::Empty,
         question: QuestionState::None,
         previous_turn_completed: true,
+        report_seq: 1,
         last_human_key_age_ms: Some(1_000),
         daemon_supports_gate: true,
     }

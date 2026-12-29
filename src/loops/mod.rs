@@ -193,9 +193,19 @@ pub struct TabObservation {
     pub question: QuestionState,
     /// Previous loop turn has been confirmed received and completed.
     pub previous_turn_completed: bool,
+    /// Monotonic sequence number of the raw foreground OSC 7501 report.
+    pub report_seq: u64,
     /// Last human key age in milliseconds (must NOT trigger Ember 10m hold).
     pub last_human_key_age_ms: Option<u64>,
     pub daemon_supports_gate: bool,
+}
+
+/// Result reported by the injected Enter-confirmation callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnterConfirm {
+    Confirmed,
+    NotSent,
+    Unknown,
 }
 
 /// Second-phase observation right after bracketed paste and before Enter.
@@ -803,6 +813,27 @@ impl LoopEngine {
             cleared_input: false,
             returned_human_keys: buffered_human_keys,
         })
+    }
+
+    /// Two-phase delivery completion with an injected Enter-confirmation
+    /// callback. Stub only for Batch 3 RED tests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_delivery_with_confirm<F>(
+        &mut self,
+        _ticket: DeliveryTicket,
+        _pre_enter: &PreEnterObservation,
+        _paste_ok: bool,
+        _buffered_human_keys: Vec<u8>,
+        _now_ms: u64,
+        _store: &dyn LoopStore,
+        _confirm_enter: F,
+    ) -> Result<DeliveryOutcome, LoopError>
+    where
+        F: FnOnce() -> EnterConfirm,
+    {
+        Err(LoopError::Unimplemented(
+            "LoopEngine::finish_delivery_with_confirm",
+        ))
     }
 
     pub fn resolve_unknown(
