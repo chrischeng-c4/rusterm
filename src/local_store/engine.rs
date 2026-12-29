@@ -358,6 +358,54 @@ pub fn open_engine(
     }
 }
 
+#[cfg(test)]
+#[path = "engine_tests.rs"]
+mod engine_tests;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CopyTestPoint {
+    AfterCopySyncedBeforeOpen,
+    AfterCheckBeforeCleanup,
+}
+
+#[cfg(test)]
+pub(super) type CopyTestHook = dyn Fn(CopyTestPoint) + Send + Sync;
+
+#[cfg(test)]
+std::thread_local! {
+    static COPY_TEST_HOOK: std::cell::RefCell<Option<std::sync::Arc<CopyTestHook>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct CopyTestHookGuard(Option<std::sync::Arc<CopyTestHook>>);
+
+#[cfg(test)]
+impl CopyTestHookGuard {
+    pub(super) fn install(hook: std::sync::Arc<CopyTestHook>) -> Self {
+        let prev = COPY_TEST_HOOK.with(|slot| slot.borrow_mut().replace(hook));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for CopyTestHookGuard {
+    fn drop(&mut self) {
+        COPY_TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+#[cfg(test)]
+fn fire_copy_test_hook(point: CopyTestPoint) {
+    COPY_TEST_HOOK.with(|slot| {
+        if let Some(ref hook) = *slot.borrow() {
+            hook(point);
+        }
+    });
+}
+
 /// Copies a closed database file to a brand-new dedicated `copy` path and runs
 /// read-only `PRAGMA integrity_check` via `rusqlite` on the copy only.
 ///
@@ -409,11 +457,18 @@ pub fn integrity_check_copy(src: &Path, copy: &Path) -> Result<String, StoreErro
     drop(dst_file);
     drop(src_file);
 
+    #[cfg(test)]
+    fire_copy_test_hook(CopyTestPoint::AfterCopySyncedBeforeOpen);
+
     let conn = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(map_rusqlite_err)?;
     let result: String = conn
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
         .map_err(map_rusqlite_err)?;
     drop(conn);
+
+    #[cfg(test)]
+    fire_copy_test_hook(CopyTestPoint::AfterCheckBeforeCleanup);
+
     Ok(result)
 }
