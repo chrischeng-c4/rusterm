@@ -4074,7 +4074,7 @@ fn window(
             effect(move || {
                 let next = state.with(|h| {
                     let switches = (h.features.judge, h.auto_nudge_sync_payload());
-                    (switches, h.asks.panels())
+                    (switches, ask::window::live_panels(h))
                 });
                 if last_flags.borrow().as_ref() != Some(&next) {
                     last_flags.replace(Some(next.clone()));
@@ -4298,9 +4298,9 @@ fn window(
                 .for_each(&*looks);
         });
         effect(move || {
-            let gone = state.with(|h| match h.asks.is_empty() {
-                true => Vec::new(),
-                false => ask::window::orphans(h),
+            let gone = state.with(|h| match h.asks.has_state() {
+                false => Vec::new(),
+                true => ask::window::orphans(h),
             });
             if !gone.is_empty() {
                 gone_tx.send(gone);

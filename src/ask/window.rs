@@ -550,25 +550,52 @@ impl Asks {
     pub(crate) fn is_empty(&self) -> bool {
         self.waiting.is_empty()
     }
+
+    pub(crate) fn has_state(&self) -> bool {
+        !self.waiting.is_empty()
+            || !self.notices.is_empty()
+            || !self.went_back.is_empty()
+            || !self.notice_origin.is_empty()
+            || !self.notice_locked.is_empty()
+            || !self.returned.is_empty()
+            || !self.answered.is_empty()
+    }
 }
 
-/// The terminals whose question nobody can answer any more: they are closed, or
-/// their program ended.
+/// Whether `id` belongs to a live, non-exited, non-temporary terminal tab.
+pub(crate) fn session_is_live(app: &Rusterm, id: SessionId) -> bool {
+    app.profiles
+        .iter()
+        .flat_map(|p| &p.workspaces)
+        .flat_map(|w| &w.sessions)
+        .any(|tab| tab.live == Some(id) && tab.exit.is_none() && tab.tty_parent.is_none())
+}
+
+/// Live tabs that currently have a question panel or actionable notice.
+pub(crate) fn live_panels(app: &Rusterm) -> Vec<SessionId> {
+    let mut panels = app.asks.panels();
+    panels.retain(|&id| session_is_live(app, id));
+    panels
+}
+
+/// The terminals whose question or transient ask state nobody can answer any
+/// more: they are closed, or their program ended.
 pub(crate) fn orphans(app: &Rusterm) -> Vec<SessionId> {
-    let lives = |id: SessionId| {
-        let tabs = app.profiles.iter().flat_map(|p| &p.workspaces);
-        let mut tabs = tabs.flat_map(|w| &w.sessions);
-        tabs.any(|tab| tab.live == Some(id) && tab.exit.is_none())
-    };
     let mut gone: Vec<_> = app
         .asks
         .waiting
         .iter()
         .flat_map(|one| [one.origin, one.answering])
+        .chain(app.asks.notices.keys().copied())
+        .chain(app.asks.went_back.iter().copied())
+        .chain(app.asks.notice_origin.keys().copied())
+        .chain(app.asks.notice_locked.iter().copied())
+        .chain(app.asks.returned.keys().copied())
+        .chain(app.asks.answered.keys().copied())
         .collect();
     gone.sort_unstable();
     gone.dedup();
-    gone.retain(|&id| !lives(id));
+    gone.retain(|&id| !session_is_live(app, id));
     gone
 }
 
@@ -713,6 +740,12 @@ pub(crate) fn handle_dead_session(
         }
         mark(app, tab);
     }
+    app.asks.notices.remove(&id);
+    app.asks.went_back.remove(&id);
+    app.asks.notice_origin.remove(&id);
+    app.asks.notice_locked.remove(&id);
+    app.asks.returned.remove(&id);
+    app.asks.answered.remove(&id);
     mark(app, id);
     timers
 }
