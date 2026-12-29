@@ -4009,3 +4009,680 @@ fn next4_shared_cli_mcp_commands_flow_display_and_forbid_close() {
         other => panic!("expected Listed, got {other:?}"),
     }
 }
+
+struct LockQueuedFakeStore {
+    inner: MemoryStore,
+    on_write_enter: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl LockQueuedFakeStore {
+    fn new() -> Self {
+        Self {
+            inner: MemoryStore::new(),
+            on_write_enter: Mutex::new(None),
+        }
+    }
+
+    fn set_on_write_enter(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.on_write_enter.lock().expect("write enter lock") = Some(Box::new(hook));
+    }
+
+    fn has_idempotency_key(&self, key: &str) -> bool {
+        self.inner
+            .read_consistent_snapshot()
+            .expect("read snapshot")
+            .idempotency
+            .iter()
+            .any(|rec| rec.key == key)
+    }
+}
+
+impl ReceiptStore for LockQueuedFakeStore {
+    fn health_check(&self) -> Result<(), ReceiptError> {
+        self.inner.health_check()
+    }
+
+    fn validate_consistency(&self) -> Result<(), ReceiptError> {
+        self.inner.validate_consistency()
+    }
+
+    fn read_consistent_snapshot(&self) -> Result<StoreSnapshot, ReceiptError> {
+        self.inner.read_consistent_snapshot()
+    }
+
+    fn with_serialized_read<T, F>(&self, f: F) -> Result<T, ReceiptError>
+    where
+        F: FnOnce(&StoreSnapshot) -> Result<T, ReceiptError>,
+    {
+        self.inner.with_serialized_read(f)
+    }
+
+    fn with_write_tx<T, F>(&self, f: F) -> Result<T, ReceiptError>
+    where
+        F: FnOnce(&mut StoreSnapshot) -> Result<T, ReceiptError>,
+    {
+        let hook = self.on_write_enter.lock().expect("write enter lock").take();
+        if let Some(cb) = hook {
+            cb();
+        }
+        self.inner.with_write_tx(f)
+    }
+
+    fn get_task(
+        &self,
+        profile_id: &str,
+        task_id: &str,
+    ) -> Result<Option<TaskRecord>, ReceiptError> {
+        self.inner.get_task(profile_id, task_id)
+    }
+
+    fn get_delivery(
+        &self,
+        profile_id: &str,
+        delivery_id: &str,
+    ) -> Result<Option<DeliveryRecord>, ReceiptError> {
+        self.inner.get_delivery(profile_id, delivery_id)
+    }
+
+    fn get_decision(
+        &self,
+        profile_id: &str,
+        decision_id: &str,
+    ) -> Result<Option<DecisionRecord>, ReceiptError> {
+        self.inner.get_decision(profile_id, decision_id)
+    }
+
+    fn latest_task_for_tab(
+        &self,
+        profile_id: &str,
+        tab_id: &str,
+    ) -> Result<Option<TaskRecord>, ReceiptError> {
+        self.inner.latest_task_for_tab(profile_id, tab_id)
+    }
+
+    fn tasks_for_tab(
+        &self,
+        profile_id: &str,
+        tab_id: &str,
+    ) -> Result<Vec<TaskRecord>, ReceiptError> {
+        self.inner.tasks_for_tab(profile_id, tab_id)
+    }
+
+    fn list_tasks_for_workspace(
+        &self,
+        profile_id: &str,
+        workspace_key: &str,
+    ) -> Result<Vec<TaskRecord>, ReceiptError> {
+        self.inner.list_tasks_for_workspace(profile_id, workspace_key)
+    }
+}
+
+fn seed_accepted_task_in_queued_store(
+    service: &TaskReceiptService<LockQueuedFakeStore>,
+    console_id: &str,
+    ws: &str,
+    task_id: &str,
+    assignment_id: &str,
+    delivery_id: &str,
+    tab_binding: &TabBinding,
+    rev: CheckedRevision,
+) {
+    let console = console_caller(ws, console_id);
+    let rev_root = match &rev {
+        CheckedRevision::Code { repo_root, .. } => repo_root.as_path(),
+        CheckedRevision::Artifact { workspace_root, .. } => workspace_root.as_path(),
+    };
+    let target = worker_target(
+        ws,
+        &tab_binding.tab_id,
+        Some(tab_binding.clone()),
+        Some(rev_root),
+    );
+    service
+        .assign_task(
+            &console,
+            &target,
+            AssignRequest {
+                idempotency_key: format!("assign-{assignment_id}"),
+                task_id: task_id.to_owned(),
+                assignment_id: assignment_id.to_owned(),
+                worker_tab_id: tab_binding.tab_id.clone(),
+                work_kind: WorkKind::CodeChange,
+                summary: "初始已驗收任務".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("seed assign");
+
+    let worker = worker_caller(ws, tab_binding.clone(), Some(rev_root));
+    let rev_key = rev.key();
+    service
+        .submit_report(
+            &worker,
+            SubmitReportRequest {
+                idempotency_key: format!("submit-{delivery_id}"),
+                task_id: task_id.to_owned(),
+                assignment_id: assignment_id.to_owned(),
+                delivery_id: delivery_id.to_owned(),
+                report_kind: ReportKind::Delivery,
+                checked_revision: rev,
+                pr_hint: None,
+                checks: vec![CheckRecord {
+                    name: "unit".to_owned(),
+                    kind: "test".to_owned(),
+                    outcome: CheckOutcome::Passed,
+                    exit_code: Some(0),
+                }],
+                evidence_refs: vec![EvidenceRef {
+                    kind: "commit".to_owned(),
+                    value: rev_key.clone(),
+                }],
+                unverified_parts: vec!["fake fixture only".to_owned()],
+                summary: "已提交初始交件".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 2_000,
+            },
+        )
+        .expect("seed submit");
+
+    service
+        .review_delivery(
+            &console,
+            ReviewRequest {
+                idempotency_key: format!("review-{delivery_id}"),
+                decision_id: format!("dec-{delivery_id}"),
+                task_id: task_id.to_owned(),
+                assignment_id: assignment_id.to_owned(),
+                delivery_id: delivery_id.to_owned(),
+                reviewed_revision_key: rev_key,
+                verdict: ReviewVerdict::Accept,
+                reason_code: "verified_delivery".to_owned(),
+                note: "核對無誤".to_owned(),
+                current_workspace_console_tab_id: Some(console_id.to_owned()),
+                claimed_caller_tab_id: None,
+                now_ms: 3_000,
+            },
+        )
+        .expect("seed accept");
+}
+
+#[test]
+fn assign_rejects_after_lock_wait_when_tab_closed() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let ws = "ws-qclose";
+    let console_id = "tab-console";
+    let repo = TempDir::new("qclose-repo");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/qclose");
+    let tb1 = binding("tab-qclose", AgentKind::Claude, 401, Some("conv-qclose"), 1, 5);
+    let tb2 = binding("tab-qclose", AgentKind::Claude, 401, Some("conv-qclose"), 2, 5);
+
+    let service = Arc::new(TaskReceiptService::new(LockQueuedFakeStore::new()));
+    seed_accepted_task_in_queued_store(
+        &service,
+        console_id,
+        ws,
+        "t-qclose-1",
+        "a-qclose-1",
+        "d-qclose-1",
+        &tb1,
+        code_rev(repo.path(), "feat/qclose", &sha),
+    );
+    let verifier = MapPrVerifier::new(vec![(
+        "feat/qclose",
+        PrLookupOutcome::Merged {
+            pr_number: 1101,
+            head_oid: sha,
+        },
+    )]);
+    let tab = live_tab(ws, console_id, &tb1, repo.path(), "feat/qclose");
+    let snap = evaluate_candidates(&service, &verifier, std::slice::from_ref(&tab));
+    assert_eq!(snap.eligible.len(), 1);
+    let mut sel = SelectionState::empty();
+    sel.toggle("tab-qclose", &snap);
+
+    let (start_assign_tx, start_assign_rx) = mpsc::channel::<()>();
+    let (queued_tx, queued_rx) = mpsc::channel::<()>();
+    service.store().set_on_write_enter(move || {
+        queued_tx.send(()).expect("signal assign queued on task lock");
+    });
+
+    let owner = FakeTerminalOwner::new(std::slice::from_ref(&tab).to_vec(), Vec::new());
+    let queued_rx = Mutex::new(queued_rx);
+    owner.set_inside_close_hook(move |_| {
+        start_assign_tx.send(()).expect("start queued assign");
+        queued_rx
+            .lock()
+            .expect("queued_rx lock")
+            .recv_timeout(Duration::from_secs(2))
+            .expect("assign reached task lock");
+    });
+
+    let svc_assign = Arc::clone(&service);
+    let assign_root = repo.path().to_path_buf();
+    let (close_report, assign_result) = std::thread::scope(|s| {
+        let assign_handle = s.spawn(move || {
+            start_assign_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wait for close critical section");
+            svc_assign.assign_task(
+                &console_caller(ws, console_id),
+                &worker_target(ws, "tab-qclose", Some(tb2), Some(&assign_root)),
+                AssignRequest {
+                    idempotency_key: "a-qclose-new".to_owned(),
+                    task_id: "t-qclose-new".to_owned(),
+                    assignment_id: "a-qclose-new".to_owned(),
+                    worker_tab_id: "tab-qclose".to_owned(),
+                    work_kind: WorkKind::CodeChange,
+                    summary: "assign racing close".to_owned(),
+                    claimed_caller_tab_id: None,
+                    now_ms: 9_000,
+                },
+            )
+        });
+        let report = execute_close_plan(
+            &service,
+            &verifier,
+            std::slice::from_ref(&tab),
+            &sel,
+            &owner,
+        );
+        let assign_res = assign_handle.join().expect("join assign thread");
+        (report, assign_res)
+    });
+
+    assert_eq!(close_report.closed, vec!["tab-qclose".to_owned()]);
+    assert_eq!(owner.closed_tabs(), vec!["tab-qclose".to_owned()]);
+    assert!(
+        assign_result.is_err(),
+        "assign_task MUST reject after lock wait when target tab was closed"
+    );
+    assert_eq!(
+        service.get_task("default", "t-qclose-new"),
+        Err(ReceiptError::NotFound)
+    );
+    assert!(
+        !service.store().has_idempotency_key("a-qclose-new"),
+        "rejected assign MUST NOT leave an idempotency record"
+    );
+}
+
+#[test]
+fn assign_rejects_after_lock_wait_when_tab_reopened() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let ws = "ws-qreopen";
+    let console_id = "tab-console";
+    let repo = TempDir::new("qreopen-repo");
+    let (_, _) = init_repo_with_feature_branch(repo.path(), "feat/qreopen");
+    let tb = binding("tab-qreopen", AgentKind::Agy, 402, Some("conv-qreopen"), 1, 5);
+    let tab = live_tab(ws, console_id, &tb, repo.path(), "feat/qreopen");
+    let owner = FakeTerminalOwner::new(vec![tab], Vec::new());
+    let service = Arc::new(TaskReceiptService::new(LockQueuedFakeStore::new()));
+
+    let (start_assign_tx, start_assign_rx) = mpsc::channel::<()>();
+    let (queued_tx, queued_rx) = mpsc::channel::<()>();
+    service.store().set_on_write_enter(move || {
+        queued_tx.send(()).expect("signal assign queued on task lock");
+    });
+
+    let svc_assign = Arc::clone(&service);
+    let assign_root = repo.path().to_path_buf();
+    let assign_result = std::thread::scope(|s| {
+        let assign_handle = s.spawn(move || {
+            start_assign_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wait for lock holder");
+            svc_assign.assign_task(
+                &console_caller(ws, console_id),
+                &worker_target(ws, "tab-qreopen", Some(tb), Some(&assign_root)),
+                AssignRequest {
+                    idempotency_key: "a-qreopen-new".to_owned(),
+                    task_id: "t-qreopen-new".to_owned(),
+                    assignment_id: "a-qreopen-new".to_owned(),
+                    worker_tab_id: "tab-qreopen".to_owned(),
+                    work_kind: WorkKind::CodeChange,
+                    summary: "assign racing reopen".to_owned(),
+                    claimed_caller_tab_id: None,
+                    now_ms: 9_100,
+                },
+            )
+        });
+        service
+            .store()
+            .with_serialized_read(|_| {
+                start_assign_tx.send(()).expect("start queued assign");
+                queued_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("assign reached task lock");
+                owner.mutate_tab("tab-qreopen", |t| {
+                    t.tab_reopen_epoch = 2;
+                });
+                Ok(())
+            })
+            .expect("hold task lock");
+        assign_handle.join().expect("join assign thread")
+    });
+
+    assert!(
+        assign_result.is_err(),
+        "assign_task MUST reject after lock wait when target tab was reopened"
+    );
+    assert_eq!(
+        service.get_task("default", "t-qreopen-new"),
+        Err(ReceiptError::NotFound)
+    );
+    assert!(
+        !service.store().has_idempotency_key("a-qreopen-new"),
+        "rejected assign MUST NOT leave an idempotency record"
+    );
+}
+
+#[test]
+fn assign_rejects_after_lock_wait_when_instance_replaced() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let ws = "ws-qinst";
+    let console_id = "tab-console";
+    let repo = TempDir::new("qinst-repo");
+    let (_, _) = init_repo_with_feature_branch(repo.path(), "feat/qinst");
+    let tb = binding("tab-qinst", AgentKind::Codex, 403, Some("conv-qinst-old"), 1, 5);
+    let replacement = instance(AgentKind::Codex, 499, Some("conv-qinst-new"));
+    let tab = live_tab(ws, console_id, &tb, repo.path(), "feat/qinst");
+    let owner = FakeTerminalOwner::new(vec![tab], Vec::new());
+    let service = Arc::new(TaskReceiptService::new(LockQueuedFakeStore::new()));
+
+    let (start_assign_tx, start_assign_rx) = mpsc::channel::<()>();
+    let (queued_tx, queued_rx) = mpsc::channel::<()>();
+    service.store().set_on_write_enter(move || {
+        queued_tx.send(()).expect("signal assign queued on task lock");
+    });
+
+    let svc_assign = Arc::clone(&service);
+    let assign_root = repo.path().to_path_buf();
+    let assign_result = std::thread::scope(|s| {
+        let assign_handle = s.spawn(move || {
+            start_assign_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wait for lock holder");
+            svc_assign.assign_task(
+                &console_caller(ws, console_id),
+                &worker_target(ws, "tab-qinst", Some(tb), Some(&assign_root)),
+                AssignRequest {
+                    idempotency_key: "a-qinst-new".to_owned(),
+                    task_id: "t-qinst-new".to_owned(),
+                    assignment_id: "a-qinst-new".to_owned(),
+                    worker_tab_id: "tab-qinst".to_owned(),
+                    work_kind: WorkKind::CodeChange,
+                    summary: "assign racing instance replacement".to_owned(),
+                    claimed_caller_tab_id: None,
+                    now_ms: 9_200,
+                },
+            )
+        });
+        service
+            .store()
+            .with_serialized_read(|_| {
+                start_assign_tx.send(()).expect("start queued assign");
+                queued_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("assign reached task lock");
+                owner.mutate_tab("tab-qinst", |t| {
+                    t.live_instance = Some(replacement);
+                });
+                Ok(())
+            })
+            .expect("hold task lock");
+        assign_handle.join().expect("join assign thread")
+    });
+
+    assert!(
+        assign_result.is_err(),
+        "assign_task MUST reject after lock wait when target live instance changed"
+    );
+    assert_eq!(
+        service.get_task("default", "t-qinst-new"),
+        Err(ReceiptError::NotFound)
+    );
+    assert!(
+        !service.store().has_idempotency_key("a-qinst-new"),
+        "rejected assign MUST NOT leave an idempotency record"
+    );
+}
+
+#[test]
+fn assign_succeeds_after_lock_wait_when_same_live_instance_remains_valid() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let ws = "ws-qok";
+    let console_id = "tab-console";
+    let repo = TempDir::new("qok-repo");
+    let (_, _) = init_repo_with_feature_branch(repo.path(), "feat/qok");
+    let tb = binding("tab-qok", AgentKind::Claude, 404, Some("conv-qok"), 1, 5);
+    let tab = live_tab(ws, console_id, &tb, repo.path(), "feat/qok");
+    let owner = FakeTerminalOwner::new(vec![tab], Vec::new());
+    let service = Arc::new(TaskReceiptService::new(LockQueuedFakeStore::new()));
+
+    let (start_assign_tx, start_assign_rx) = mpsc::channel::<()>();
+    let (queued_tx, queued_rx) = mpsc::channel::<()>();
+    service.store().set_on_write_enter(move || {
+        queued_tx.send(()).expect("signal assign queued on task lock");
+    });
+
+    let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let svc_assign = Arc::clone(&service);
+    let events_assign = Arc::clone(&events);
+    let assign_root = repo.path().to_path_buf();
+    let assign_tb = tb.clone();
+    let assign_result = std::thread::scope(|s| {
+        let assign_handle = s.spawn(move || {
+            start_assign_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wait for lock holder");
+            let res = svc_assign.assign_task(
+                &console_caller(ws, console_id),
+                &worker_target(ws, "tab-qok", Some(assign_tb), Some(&assign_root)),
+                AssignRequest {
+                    idempotency_key: "a-qok-new".to_owned(),
+                    task_id: "t-qok-new".to_owned(),
+                    assignment_id: "a-qok-new".to_owned(),
+                    worker_tab_id: "tab-qok".to_owned(),
+                    work_kind: WorkKind::CodeChange,
+                    summary: "assign with same valid instance".to_owned(),
+                    claimed_caller_tab_id: None,
+                    now_ms: 9_300,
+                },
+            );
+            events_assign.lock().expect("events lock").push("assign_done");
+            res
+        });
+        service
+            .store()
+            .with_serialized_read(|_| {
+                start_assign_tx.send(()).expect("start queued assign");
+                queued_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("assign reached task lock");
+                events.lock().expect("events lock").push("holder_releasing");
+                Ok(())
+            })
+            .expect("hold task lock");
+        assign_handle.join().expect("join assign thread")
+    });
+
+    let assigned = assign_result.expect("same valid live instance must assign cleanly");
+    assert_eq!(assigned.task_id, "t-qok-new");
+    assert_eq!(assigned.binding, tb);
+    assert_eq!(
+        *events.lock().expect("events lock"),
+        vec!["holder_releasing", "assign_done"]
+    );
+    assert!(service.get_task("default", "t-qok-new").is_ok());
+    assert!(service.store().has_idempotency_key("a-qok-new"));
+    assert!(owner.closed_tabs().is_empty());
+}
+
+#[test]
+fn assign_succeeds_after_accepted_task_on_same_live_instance_and_retry_rejects_changed_target() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let ws = "ws-qnext";
+    let console_id = "tab-console";
+    let repo = TempDir::new("qnext-repo");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/qnext");
+    let tb1 = binding("tab-qnext", AgentKind::Claude, 405, Some("conv-qnext"), 1, 5);
+    let tb2 = binding("tab-qnext", AgentKind::Claude, 405, Some("conv-qnext"), 2, 5);
+
+    let service = Arc::new(TaskReceiptService::new(LockQueuedFakeStore::new()));
+    seed_accepted_task_in_queued_store(
+        &service,
+        console_id,
+        ws,
+        "t-qnext-1",
+        "a-qnext-1",
+        "d-qnext-1",
+        &tb1,
+        code_rev(repo.path(), "feat/qnext", &sha),
+    );
+    let tab = live_tab(ws, console_id, &tb1, repo.path(), "feat/qnext");
+    let owner = FakeTerminalOwner::new(vec![tab], Vec::new());
+
+    let (start_assign_tx, start_assign_rx) = mpsc::channel::<()>();
+    let (queued_tx, queued_rx) = mpsc::channel::<()>();
+    service.store().set_on_write_enter(move || {
+        queued_tx.send(()).expect("signal assign queued on task lock");
+    });
+
+    let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let svc_assign = Arc::clone(&service);
+    let events_assign = Arc::clone(&events);
+    let assign_root = repo.path().to_path_buf();
+    let assign_tb = tb2.clone();
+    let next_req = AssignRequest {
+        idempotency_key: "a-qnext-2".to_owned(),
+        task_id: "t-qnext-2".to_owned(),
+        assignment_id: "a-qnext-2".to_owned(),
+        worker_tab_id: "tab-qnext".to_owned(),
+        work_kind: WorkKind::CodeChange,
+        summary: "follow-up task on same live instance".to_owned(),
+        claimed_caller_tab_id: None,
+        now_ms: 9_400,
+    };
+    let thread_req = next_req.clone();
+
+    let assign_result = std::thread::scope(|s| {
+        let assign_handle = s.spawn(move || {
+            start_assign_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wait for lock holder");
+            let res = svc_assign.assign_task(
+                &console_caller(ws, console_id),
+                &worker_target(ws, "tab-qnext", Some(assign_tb), Some(&assign_root)),
+                thread_req,
+            );
+            events_assign.lock().expect("events lock").push("assign_done");
+            res
+        });
+        service
+            .store()
+            .with_serialized_read(|_| {
+                start_assign_tx.send(()).expect("start queued assign");
+                queued_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("assign reached task lock");
+                events.lock().expect("events lock").push("holder_releasing");
+                Ok(())
+            })
+            .expect("hold task lock");
+        assign_handle.join().expect("join assign thread")
+    });
+
+    let assigned =
+        assign_result.expect("same live instance with prior accepted task must allow next assign");
+    assert_eq!(assigned.task_id, "t-qnext-2");
+    assert_eq!(assigned.binding, tb2);
+    assert_eq!(
+        *events.lock().expect("events lock"),
+        vec!["holder_releasing", "assign_done"]
+    );
+    assert_eq!(
+        service.get_task("default", "t-qnext-1").expect("prior task").state,
+        TaskState::Accepted
+    );
+    assert_eq!(
+        service.get_task("default", "t-qnext-2").expect("next task").state,
+        TaskState::Assigned
+    );
+    assert!(service.store().has_idempotency_key("a-qnext-2"));
+    assert!(owner.closed_tabs().is_empty());
+
+    // Exact same retry returns the original task without creating duplicates.
+    let console = console_caller(ws, console_id);
+    let retried = service
+        .assign_task(
+            &console,
+            &worker_target(ws, "tab-qnext", Some(tb2.clone()), Some(repo.path())),
+            next_req.clone(),
+        )
+        .expect("identical retry succeeds");
+    assert_eq!(retried, assigned);
+
+    // Retrying with the same idempotency_key after target reopened or replaced MUST NOT reuse cached ok.
+    let mut reopened_tb = tb2.clone();
+    reopened_tb.tab_reopen_epoch = 2;
+    assert_eq!(
+        service
+            .assign_task(
+                &console,
+                &worker_target(ws, "tab-qnext", Some(reopened_tb), Some(repo.path())),
+                next_req.clone(),
+            )
+            .unwrap_err(),
+        ReceiptError::IdempotencyConflict
+    );
+
+    let mut replaced_tb = tb2.clone();
+    replaced_tb.instance = instance(AgentKind::Claude, 498, Some("conv-qnext-new"));
+    assert_eq!(
+        service
+            .assign_task(
+                &console,
+                &worker_target(ws, "tab-qnext", Some(replaced_tb), Some(repo.path())),
+                next_req.clone(),
+            )
+            .unwrap_err(),
+        ReceiptError::IdempotencyConflict
+    );
+
+    assert_eq!(
+        service
+            .assign_task(
+                &console,
+                &worker_target(ws, "tab-qnext", None, Some(repo.path())),
+                next_req.clone(),
+            )
+            .unwrap_err(),
+        ReceiptError::UnknownIdentity
+    );
+
+    assert_eq!(
+        service
+            .assign_task(
+                &console,
+                &worker_target(ws, "tab-qnext", Some(tb2.clone()), None),
+                next_req,
+            )
+            .unwrap_err(),
+        ReceiptError::UntrustedWorkRoot
+    );
+
+    // Original stored task remains unchanged after all rejected retries.
+    let stored = service.get_task("default", "t-qnext-2").expect("stored task");
+    assert_eq!(stored.binding, tb2);
+}
