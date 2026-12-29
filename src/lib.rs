@@ -518,13 +518,114 @@ fn apply_saved_tab_settings(session: &mut Session, saved: &SavedTab) {
 }
 
 /// The settings of a workspace that the file keeps: its folder for new tabs,
-/// its pin, its tab sort and its Auto-Ask override.
+/// its pin, its tab sort, its Auto-Ask override and its designated console tab.
 fn apply_saved_workspace_settings(workspace: &mut Workspace, saved: &SavedWorkspace) {
     workspace.folder.clone_from(&saved.folder);
     workspace.pinned = saved.pinned;
     workspace.tab_sort = saved.tab_sort;
     workspace.worktree_layout = saved.worktree_layout;
     workspace.features = saved.features;
+    workspace.console_tab_id.clone_from(&saved.console_tab_id);
+}
+
+/// Result of resolving a workspace's console tab (#499).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConsoleResolution {
+    /// A unique live, non-TTY tab in the same workspace and profile.
+    Live(SessionId),
+    /// Two or more live tabs match `<workspace>:console` while unset.
+    Ambiguous,
+    /// Designated tab is closed, `not_started`, or a temporary TTY tab.
+    Unavailable,
+    /// No console is configured and no live `<workspace>:console` exists.
+    None,
+}
+
+impl ConsoleResolution {
+    pub(crate) fn live(self) -> Option<SessionId> {
+        match self {
+            Self::Live(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+impl Rusterm {
+    /// Resolves the console tab for `(profile_idx, ws_idx)` without guessing,
+    /// crossing workspaces/profiles, or starting any tab/program.
+    pub(crate) fn resolve_workspace_console(
+        &self,
+        profile_idx: usize,
+        ws_idx: usize,
+    ) -> ConsoleResolution {
+        let Some(ws) = self
+            .profiles
+            .get(profile_idx)
+            .and_then(|p| p.workspaces.get(ws_idx))
+        else {
+            return ConsoleResolution::None;
+        };
+        let is_eligible = |tab: &Session| {
+            tab.live
+                .filter(|_| tab.exit.is_none() && tab.tty_parent.is_none())
+        };
+        if let Some(target_id) = ws.console_tab_id.as_deref() {
+            return match ws.sessions.iter().find(|tab| tab.tab_id == target_id) {
+                Some(tab) => match is_eligible(tab) {
+                    Some(id) => ConsoleResolution::Live(id),
+                    None => ConsoleResolution::Unavailable,
+                },
+                None => ConsoleResolution::Unavailable,
+            };
+        }
+        let default_full = format!("{}:console", ws.name);
+        let matches: Vec<SessionId> = ws
+            .sessions
+            .iter()
+            .filter(|tab| {
+                tab.session_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|name| name == "console" || name == default_full)
+            })
+            .filter_map(is_eligible)
+            .collect();
+        match matches.as_slice() {
+            [id] => ConsoleResolution::Live(*id),
+            [] => ConsoleResolution::None,
+            _ => ConsoleResolution::Ambiguous,
+        }
+    }
+
+    /// Resolves the workspace console for the workspace owning live `session_id`.
+    pub(crate) fn workspace_console_for_session(&self, session_id: SessionId) -> ConsoleResolution {
+        let Some(profile_idx) = self.owner(session_id) else {
+            return ConsoleResolution::None;
+        };
+        let Some(ws_idx) = self.profiles[profile_idx].workspaces.iter().position(|ws| {
+            ws.sessions
+                .iter()
+                .any(|tab| tab.live == Some(session_id) && tab.exit.is_none())
+        }) else {
+            return ConsoleResolution::None;
+        };
+        self.resolve_workspace_console(profile_idx, ws_idx)
+    }
+
+    /// Returns the display name of live session `id`, across profiles.
+    pub(crate) fn session_display_name(&self, id: SessionId) -> Option<String> {
+        for profile in &self.profiles {
+            for ws in &profile.workspaces {
+                for tab in &ws.sessions {
+                    if tab.live == Some(id) {
+                        return Some(tab.display_name().to_owned());
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 /// The settings of the app that the file keeps: the global Auto-Ask setting,
@@ -831,6 +932,10 @@ fn resolved_session_update(
 pub struct Session {
     /// A question of its agent waits in this window, so it waits for the user.
     pub(crate) asking: bool,
+    /// A question of this tab is currently answered in the workspace console
+    /// (not locally), so an agent-reported `Status::Waiting` must not be
+    /// double-counted (#499).
+    pub(crate) forwarded_waiting: bool,
     pub auth_source: AuthSource,
     /// The id that stays the same across restarts (`RUSTERM_TAB_ID`).
     tab_id: String,
@@ -926,9 +1031,26 @@ pub struct Session {
 impl Session {
     /// The state that the window shows. A question that waits here comes before
     /// what the program reports, and `status` keeps that report.
+    /// Whether the program itself reports a permission or sign-in block that
+    /// remains actionable even while a regular question is forwarded elsewhere.
+    pub(crate) fn has_independent_wait(&self) -> bool {
+        self.status == Status::Waiting
+            && matches!(
+                self.block_kind,
+                Some(BlockKind::Permission | BlockKind::Auth)
+            )
+    }
+
     pub(crate) fn shown_status(&self) -> Status {
         match self.asking {
             true => Status::Waiting,
+            false
+                if self.forwarded_waiting
+                    && self.status == Status::Waiting
+                    && !self.has_independent_wait() =>
+            {
+                Status::Running
+            }
             false => self.status,
         }
     }
@@ -938,6 +1060,7 @@ impl Session {
             auth_source: AuthSource::Native,
             tab_id: tab_id::new(),
             asking: false,
+            forwarded_waiting: false,
             folder: folder.to_owned(),
             branch: branch.map(str::to_owned),
             program,
@@ -1056,6 +1179,8 @@ pub struct Workspace {
     pub tab_sort: SortOrder,
     /// Per-workspace feature flag overrides (all default to `Inherit`).
     pub features: FeatureOverrides,
+    /// Stable `tab_id` of this workspace's designated console tab (#499).
+    pub console_tab_id: Option<String>,
     /// Monotonic sequence number of this workspace's most recent activity.
     pub last_active_seq: u64,
 }
@@ -1072,6 +1197,7 @@ impl Workspace {
             pinned: false,
             tab_sort: SortOrder::Manual,
             features: FeatureOverrides::default(),
+            console_tab_id: None,
             last_active_seq: 0,
         }
     }
@@ -2004,6 +2130,7 @@ impl Rusterm {
     fn push_closed_tab(&mut self, mut entry: ClosedTab) -> Option<SessionId> {
         // Its question goes with it, and it comes back without one.
         entry.session.asking = false;
+        entry.session.forwarded_waiting = false;
         let evicted = if self.closed_tabs.len() >= MAX_CLOSED_TABS {
             self.closed_tabs.remove(0).session.live
         } else {
@@ -2625,6 +2752,7 @@ impl Rusterm {
                 pinned: workspace.pinned,
                 tab_sort: workspace.tab_sort,
                 features: workspace.features,
+                console_tab_id: workspace.console_tab_id.clone(),
                 tabs,
             }
         };
@@ -3963,7 +4091,7 @@ fn window(
             effect(move || {
                 let next = state.with(|h| {
                     let switches = (h.features.judge, h.auto_nudge_sync_payload());
-                    (switches, h.asks.panels())
+                    (switches, ask::window::live_panels(h))
                 });
                 if last_flags.borrow().as_ref() != Some(&next) {
                     last_flags.replace(Some(next.clone()));
@@ -4176,19 +4304,20 @@ fn window(
                 hive_view::refresh_if_open(rusterm);
             });
         });
+        let gone_sessions = Rc::clone(&sessions);
         let (gone_tx, gone_rx) = cx.channel::<Vec<SessionId>>();
         cx.receive(gone_rx, move |gone| {
             let _part = part("question whose tab is gone");
             redraws::arrived("question");
-            ask::window::close_orphans((state, set_state), gone);
+            ask::window::close_orphans((state, set_state), &gone_sessions, gone);
             ask::window::take_news((state, set_state))
                 .into_iter()
                 .for_each(&*looks);
         });
         effect(move || {
-            let gone = state.with(|h| match h.asks.is_empty() {
-                true => Vec::new(),
-                false => ask::window::orphans(h),
+            let gone = state.with(|h| match h.asks.has_state() {
+                false => Vec::new(),
+                true => ask::window::orphans(h),
             });
             if !gone.is_empty() {
                 gone_tx.send(gone);
@@ -5130,6 +5259,9 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
         // A shell that is on its way is not for the closed tab any more.
         closed.starting = None;
         if let Some(sessions) = &ui {
+            if let Some(id) = closed.live {
+                ask::window::on_tab_closed((state, set_state), sessions, id);
+            }
             sessions.drop_kept(&closed.tab_id, None);
             set_state.update(|h| snapshot_live_session(h, &mut closed, sessions));
             if let Some(id) = closed.live {
@@ -6601,13 +6733,87 @@ fn shortcuts(
     shortcuts
 }
 
-/// `⌘J`: the next tab that waits, and the keyboard to its question.
+/// `⌘J`: unlock a safe cancellation notice straight into the next queued
+/// question on this tab, or jump to the next tab that waits.
 fn next_waiting(state: Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
-        show(state.1, &ui, Rusterm::select_next_waiting);
+        let mut prev_cur = None;
+        let mut unlocked_here = false;
+        state.1.update(|h| {
+            prev_cur = h
+                .current()
+                .and_then(Workspace::current)
+                .and_then(|s| s.live);
+            if let Some(cur) = prev_cur {
+                if h.asks.notice_locked.contains(&cur) && h.asks.of(cur).is_some() {
+                    unlocked_here = ask::window::unlock_notice(h, cur);
+                }
+            }
+        });
+        if !unlocked_here {
+            show(state.1, &ui, |h| {
+                if let Some(prev) = prev_cur {
+                    h.asks.notice_locked.remove(&prev);
+                }
+                h.select_next_waiting();
+                if let Some(cur) = h
+                    .current()
+                    .and_then(Workspace::current)
+                    .and_then(|s| s.live)
+                {
+                    ask::window::unlock_notice(h, cur);
+                }
+            });
+        }
         if let (Some(sessions), Some(node)) = (&ui, state.0.with(ask::window::first_node)) {
             sessions.focus_node(&node);
+        }
+    })
+}
+
+/// Sets, switches, or unsets the current workspace's designated console tab (#499).
+fn toggle_workspace_console((state, set_state): Shared, ui: &Ui, index: usize) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let mut transition = None;
+        set_state.update(|rusterm| {
+            rusterm.tab_menu = None;
+            let profile_idx = rusterm.profile_index;
+            let ws_idx = rusterm.selected;
+            let old = rusterm
+                .resolve_workspace_console(profile_idx, ws_idx)
+                .live();
+            let Some(ws) = rusterm.workspaces.get_mut(ws_idx) else {
+                return;
+            };
+            let Some(tab) = ws.sessions.get(index) else {
+                return;
+            };
+            let clicked_id = tab.tab_id.clone();
+            let clicked_live = tab
+                .live
+                .filter(|_| tab.exit.is_none() && tab.tty_parent.is_none());
+            if ws.console_tab_id.as_deref() == Some(clicked_id.as_str()) {
+                ws.console_tab_id = None;
+                transition = old.map(|old_id| (old_id, None));
+            } else {
+                if tab.tty_parent.is_some() {
+                    return;
+                }
+                ws.console_tab_id = Some(clicked_id);
+                if let Some(old_id) = old.filter(|&id| clicked_live != Some(id)) {
+                    transition = Some((old_id, clicked_live));
+                }
+            }
+        });
+        if let (Some(sessions), Some((old_id, next))) = (&ui, transition) {
+            match next {
+                Some(new_id) => {
+                    ask::window::on_console_switched((state, set_state), sessions, old_id, new_id)
+                }
+                None => ask::window::on_console_unset((state, set_state), sessions, old_id),
+            }
         }
     })
 }
@@ -7092,6 +7298,7 @@ fn tab_info_json(
         branch,
         program,
         status,
+        block_kind,
         task_summary,
         exit,
         claude_session_id,
@@ -7119,6 +7326,7 @@ fn tab_info_json(
             live_branch,
             next.program,
             next.status,
+            next.block_kind,
             next.task_summary,
             next.exit,
             next.claude_session_id,
@@ -7131,6 +7339,7 @@ fn tab_info_json(
             session.branch.clone(),
             session.program,
             session.status,
+            session.block_kind,
             session.task_summary.clone(),
             session.exit,
             session.claude_session_id.clone(),
@@ -7147,8 +7356,13 @@ fn tab_info_json(
     };
 
     // A question that waits comes before what the program reports.
+    let independent_wait = status == Status::Waiting
+        && matches!(block_kind, Some(BlockKind::Permission | BlockKind::Auth));
     let status = match session.asking {
         true => Status::Waiting,
+        false if session.forwarded_waiting && status == Status::Waiting && !independent_wait => {
+            Status::Running
+        }
         false => status,
     };
     let (auto_nudge_effective, auto_nudge_source) = rusterm.resolve_auto_nudge(ws_idx, tab_idx);
@@ -7841,6 +8055,9 @@ fn rpc_tab_close(
     });
     let mut parked = false;
     if let Some(mut session) = closed {
+        if let Some(session_id) = live {
+            ask::window::on_tab_closed((state, set_state), sessions, session_id);
+        }
         sessions.drop_kept(&session.tab_id, None);
         if let Some(session_id) = live {
             tty::cancel_children((state, set_state), sessions, session_id);
@@ -8838,6 +9055,7 @@ mod tests {
                     pinned: false,
                     tab_sort: SortOrder::Manual,
                     features: FeatureOverrides::default(),
+                    console_tab_id: None,
                     tabs: vec![
                         SavedTab {
                             auth_source: Default::default(),
@@ -9663,6 +9881,7 @@ mod tests {
                     pinned: false,
                     tab_sort: SortOrder::Manual,
                     features: FeatureOverrides::default(),
+                    console_tab_id: None,
                     tabs: vec![
                         SavedTab {
                             auth_source: Default::default(),
@@ -9758,6 +9977,7 @@ mod tests {
                     pinned: false,
                     tab_sort: SortOrder::Manual,
                     features: FeatureOverrides::default(),
+                    console_tab_id: None,
                     tabs: vec![
                         SavedTab {
                             auth_source: Default::default(),
