@@ -420,14 +420,21 @@ pub(crate) enum Act {
     },
     /// The text of the own answer field.
     Own(String),
-    /// The Next / Answer / Send answers button, or Enter in the own-answer field.
+    /// Enter inside the own-answer field. On single-choice with empty own text,
+    /// does nothing instead of submitting or advancing with an existing option pick.
+    SubmitOwn,
+    /// The Next / Answer / Send answers button.
     Go {
         from_key: bool,
     },
     Back,
-    /// ArrowLeft / ArrowRight question switch (-1 or +1).
-    Step(isize),
-    /// Jump to question `to` (top tabs when not editing).
+    /// ArrowLeft / ArrowRight question switch (-1 or +1), optionally recording
+    /// the option index that had keyboard focus before leaving.
+    Step {
+        delta: isize,
+        from_option: Option<usize>,
+    },
+    /// Jump to question `to` (enters edit mode with backup when on Review).
     At(usize),
     /// Enter review edit mode for question `to`, backing up picks and own answer.
     EditFromReview(usize),
@@ -435,6 +442,19 @@ pub(crate) enum Act {
     CancelEdit,
     Fold(bool),
     Dismiss,
+}
+
+fn begin_edit_from_review(one: &mut Waiting, to: usize) {
+    let count = one.questions.len();
+    let to = to.min(count.saturating_sub(1));
+    one.draft.editing = Some(EditBackup {
+        at: to,
+        picks: one.draft.picks[to].clone(),
+        own: one.draft.own[to].clone(),
+    });
+    one.draft.at = to;
+    one.draft.notice = None;
+    one.draft.enter_guard_until = None;
 }
 
 fn record_transition_click(one: &mut Waiting, from_key: bool) {
@@ -497,11 +517,19 @@ fn advance_from(one: &mut Waiting, from_key: bool) {
 }
 
 /// Does what the panel of the question `token` says. A question that is gone,
-/// or that has just come to the front, takes nothing.
-pub(crate) fn act(shared: Shared, sessions: &Rc<Sessions>, id: SessionId, token: &str, act: Act) {
+/// or that has just come to the front, takes nothing. Returns `true` when the
+/// action applied (so callers only move focus when something happened).
+pub(crate) fn act(
+    shared: Shared,
+    sessions: &Rc<Sessions>,
+    id: SessionId,
+    token: &str,
+    act: Act,
+) -> bool {
     if matches!(act, Act::Noop) {
-        return;
+        return false;
     }
+    let mut applied = false;
     let mut sent = None;
     let mut next = None;
     shared.1.update(|h| {
@@ -519,6 +547,7 @@ pub(crate) fn act(shared: Shared, sessions: &Rc<Sessions>, id: SessionId, token:
                 if option < question.options.len() {
                     one.draft.focus[at] = option;
                     one.draft.enter_guard_until = None;
+                    applied = true;
                 }
             }
             Act::Pick(option) => {
@@ -540,6 +569,7 @@ pub(crate) fn act(shared: Shared, sessions: &Rc<Sessions>, id: SessionId, token:
                     *picks = BTreeSet::from([option]);
                     one.draft.own[at].clear();
                 }
+                applied = true;
             }
             Act::ChooseAndGo { option, from_key } => {
                 if from_key && one.enter_guarded() {
@@ -556,11 +586,13 @@ pub(crate) fn act(shared: Shared, sessions: &Rc<Sessions>, id: SessionId, token:
                 one.draft.own[at].clear();
                 one.draft.notice = None;
                 if count == 1 {
-                    // Keep explicit final confirmation on a single-question call.
-                    one.draft.enter_guard_until = from_key.then(|| Instant::now() + ENTER_GUARD);
+                    // Keep explicit final confirmation on a single-question call
+                    // even after a pointer click (focus moves to Answer).
+                    one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
                 } else {
                     advance_from(one, from_key);
                 }
+                applied = true;
             }
             Act::AddAndGo { option } => {
                 if one.enter_guarded() {
@@ -580,6 +612,7 @@ pub(crate) fn act(shared: Shared, sessions: &Rc<Sessions>, id: SessionId, token:
                 } else {
                     advance_from(one, true);
                 }
+                applied = true;
             }
             Act::Own(text) => {
                 let Some(question) = one.questions.get(at) else {
@@ -589,8 +622,50 @@ pub(crate) fn act(shared: Shared, sessions: &Rc<Sessions>, id: SessionId, token:
                 let shown = text.chars().filter(|c| !super::is_refused(*c));
                 one.draft.own[at] = shown.take(super::OWN).collect();
                 one.draft.notice = None;
-                if !question.multiple && !one.draft.own[at].trim().is_empty() {
+                if !one.draft.own[at].trim().is_empty() {
+                    // Deliberately typing an own answer clears any prior confirmation guard.
+                    one.draft.enter_guard_until = None;
+                    if !question.multiple {
+                        one.draft.picks[at].clear();
+                    }
+                }
+                applied = true;
+            }
+            Act::SubmitOwn => {
+                if one.enter_guarded() {
+                    return;
+                }
+                let Some(question) = one.questions.get(at) else {
+                    return;
+                };
+                if !question.multiple {
+                    if one.draft.own[at].trim().is_empty() {
+                        return;
+                    }
                     one.draft.picks[at].clear();
+                    one.draft.notice = None;
+                    if count == 1 {
+                        if (0..count).all(|i| one.is_answered(i)) {
+                            sent = Some(finish(h, id));
+                            mark(h, id);
+                        }
+                    } else {
+                        advance_from(one, true);
+                    }
+                    applied = true;
+                } else if count == 1 {
+                    if (0..count).all(|i| one.is_answered(i)) {
+                        sent = Some(finish(h, id));
+                        mark(h, id);
+                        applied = true;
+                    }
+                } else if one.is_answered(at) {
+                    advance_from(one, true);
+                    applied = true;
+                } else {
+                    one.draft.notice =
+                        Some("Choose at least one option or write your own answer.".to_owned());
+                    applied = true;
                 }
             }
             Act::Go { from_key } if at == count || count == 1 => {
@@ -600,6 +675,7 @@ pub(crate) fn act(shared: Shared, sessions: &Rc<Sessions>, id: SessionId, token:
                 if (0..count).all(|i| one.is_answered(i)) {
                     sent = Some(finish(h, id));
                     mark(h, id);
+                    applied = true;
                 } else if at == count {
                     if let Some(missed) = (0..count).find(|&i| !one.is_answered(i)) {
                         one.draft.at = missed;
@@ -607,6 +683,7 @@ pub(crate) fn act(shared: Shared, sessions: &Rc<Sessions>, id: SessionId, token:
                             "Please answer \"{}\" first.",
                             one.questions[missed].name
                         ));
+                        applied = true;
                     }
                 }
             }
@@ -620,21 +697,31 @@ pub(crate) fn act(shared: Shared, sessions: &Rc<Sessions>, id: SessionId, token:
                     one.draft.notice =
                         Some("Choose at least one option or write your own answer.".to_owned());
                 }
+                applied = true;
             }
             Act::Back => {
                 if let Some(backup) = one.draft.editing.take() {
                     one.draft.picks[backup.at] = backup.picks;
                     one.draft.own[backup.at] = backup.own;
                     one.draft.at = count;
+                    one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
                 } else {
                     one.draft.at = at.saturating_sub(1);
+                    one.draft.enter_guard_until = None;
                 }
                 one.draft.notice = None;
-                one.draft.enter_guard_until = None;
+                applied = true;
             }
-            Act::Step(delta) => {
+            Act::Step { delta, from_option } => {
                 if one.draft.editing.is_some() {
                     return;
+                }
+                if let Some(opt) = from_option {
+                    if let Some(q) = one.questions.get(at) {
+                        if opt < q.options.len() {
+                            one.draft.focus[at] = opt;
+                        }
+                    }
                 }
                 if at < count {
                     let next_at =
@@ -643,31 +730,31 @@ pub(crate) fn act(shared: Shared, sessions: &Rc<Sessions>, id: SessionId, token:
                         one.draft.at = next_at;
                         one.draft.notice = None;
                         one.draft.enter_guard_until = None;
+                        applied = true;
                     }
                 } else if at == count && delta < 0 {
                     one.draft.at = count.saturating_sub(1);
                     one.draft.notice = None;
                     one.draft.enter_guard_until = None;
+                    applied = true;
                 }
             }
             Act::At(to) => {
                 if one.draft.editing.is_some() {
                     return;
                 }
-                one.draft.at = to.min(count - 1);
-                one.draft.notice = None;
-                one.draft.enter_guard_until = None;
+                if at == count {
+                    begin_edit_from_review(one, to);
+                } else {
+                    one.draft.at = to.min(count - 1);
+                    one.draft.notice = None;
+                    one.draft.enter_guard_until = None;
+                }
+                applied = true;
             }
             Act::EditFromReview(to) => {
-                let to = to.min(count - 1);
-                one.draft.editing = Some(EditBackup {
-                    at: to,
-                    picks: one.draft.picks[to].clone(),
-                    own: one.draft.own[to].clone(),
-                });
-                one.draft.at = to;
-                one.draft.notice = None;
-                one.draft.enter_guard_until = None;
+                begin_edit_from_review(one, to);
+                applied = true;
             }
             Act::CancelEdit => {
                 if let Some(backup) = one.draft.editing.take() {
@@ -676,9 +763,13 @@ pub(crate) fn act(shared: Shared, sessions: &Rc<Sessions>, id: SessionId, token:
                 }
                 one.draft.at = count;
                 one.draft.notice = None;
-                one.draft.enter_guard_until = None;
+                one.draft.enter_guard_until = Some(Instant::now() + ENTER_GUARD);
+                applied = true;
             }
-            Act::Fold(folded) => one.draft.folded = folded,
+            Act::Fold(folded) => {
+                one.draft.folded = folded;
+                applied = true;
+            }
             Act::Dismiss => {
                 let at = h.asks.waiting.iter().position(|one| one.session == id);
                 if let Some(at) = at {
@@ -686,6 +777,7 @@ pub(crate) fn act(shared: Shared, sessions: &Rc<Sessions>, id: SessionId, token:
                     one.send(super::not_answered("dismissed"));
                     sent = Some(None);
                     mark(h, id);
+                    applied = true;
                 }
             }
         }
@@ -694,7 +786,7 @@ pub(crate) fn act(shared: Shared, sessions: &Rc<Sessions>, id: SessionId, token:
         }
     });
     let Some(answered) = sent else {
-        return;
+        return applied;
     };
     for id in take_news(shared) {
         sessions.wake(id);
@@ -706,6 +798,7 @@ pub(crate) fn act(shared: Shared, sessions: &Rc<Sessions>, id: SessionId, token:
     if let Some(line) = next {
         sessions.after(id, line, FRESH);
     }
+    applied
 }
 
 /// Sends the answers of the shown question of `id`, and returns the number of

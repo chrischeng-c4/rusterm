@@ -2450,9 +2450,8 @@ fn arrow_up_down_moves_within_question_and_left_right_switches_questions_with_im
     // All arrows stay inside the own-answer field (never jump to options).
     window.key(Key::ArrowUp, Modifiers::default());
     assert_eq!(window.focused().as_deref(), Some("ask-own"));
-    // Return focus to options via Cmd+J, then move to option 1.
+    // Return focus to options via Cmd+J (restores remembered option 1).
     window.key(Key::Character("j".into()), command_j());
-    window.key(Key::ArrowDown, Modifiers::default());
     assert_eq!(window.focused().as_deref(), Some("ask-option-1"));
 
     window.key(Key::ArrowRight, Modifiers::default());
@@ -2794,14 +2793,14 @@ fn stroke_key(
             .dispatch(ev.clone())
             .expect("dispatch");
     }
-    window.harness.settle(Duration::from_millis(20), LIMIT);
+    window.harness.runtime_mut().flush().expect("flush");
     window.harness.draw();
     outcome
 }
 
 fn release_key(window: &mut Window, key: Key) {
     window.harness.runtime_mut().release_key(&key);
-    window.harness.settle(Duration::from_millis(20), LIMIT);
+    window.harness.runtime_mut().flush().expect("flush");
     window.harness.draw();
 }
 

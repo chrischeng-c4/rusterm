@@ -50,6 +50,46 @@ const SCROLL_BAR: f32 = 10.;
 /// The notice. It takes the keyboard when the question that had it goes.
 const HOLD: &str = "ask-notice";
 
+/// Where keyboard focus moves after an ask action completes.
+#[derive(Clone, Copy)]
+enum FocusAfter {
+    FirstNode,
+    SendOrFirst(bool),
+    Option(usize),
+}
+
+/// Non-input navigation context for the currently shown step.
+#[derive(Clone, Copy)]
+struct NavCtx {
+    /// `(options_count, multiple)` while on a question step; `None` on Review.
+    at_question: Option<(usize, bool)>,
+    /// Option index that currently has keyboard focus (if any).
+    from_option: Option<usize>,
+    /// Whether Review step allows stepping right (false on Review).
+    allow_right: bool,
+}
+
+impl NavCtx {
+    fn for_waiting(one: &Waiting) -> Self {
+        let at_question = one
+            .questions
+            .get(one.draft.at)
+            .map(|q| (q.options.len(), q.multiple));
+        Self {
+            at_question,
+            from_option: None,
+            allow_right: at_question.is_some(),
+        }
+    }
+
+    fn with_option(self, option: usize) -> Self {
+        Self {
+            from_option: Some(option),
+            ..self
+        }
+    }
+}
+
 /// What the controls of one panel need.
 #[derive(Clone)]
 struct Of {
@@ -63,79 +103,60 @@ struct Of {
 impl Of {
     fn does(&self, what: Act) -> Action {
         let of = self.clone();
-        action(move || act(of.shared, &of.sessions, of.id, &of.token, what.clone()))
+        action(move || {
+            act(of.shared, &of.sessions, of.id, &of.token, what.clone());
+        })
+    }
+
+    /// Runs `what` and, when applied on the same question, moves focus.
+    fn act_and_focus(&self, what: Act, after: FocusAfter) -> Action {
+        let of = self.clone();
+        action(move || {
+            if !act(of.shared, &of.sessions, of.id, &of.token, what.clone()) {
+                return;
+            }
+            let node = of.shared.0.with(|h| {
+                let same = h.asks.of(of.id).is_some_and(|one| *one.token == *of.token);
+                if !same {
+                    return None;
+                }
+                match after {
+                    FocusAfter::FirstNode => super::window::first_node(h),
+                    FocusAfter::SendOrFirst(single_question) => {
+                        if single_question {
+                            Some("ask-send".to_owned())
+                        } else {
+                            super::window::first_node(h)
+                        }
+                    }
+                    FocusAfter::Option(option) => Some(format!("ask-option-{option}")),
+                }
+            });
+            if let Some(node) = node {
+                of.sessions.focus_node(&node);
+            }
+        })
     }
 
     /// Runs `what` and moves keyboard focus to the target node of the active step.
     fn goes(&self, what: Act) -> Action {
-        let of = self.clone();
-        action(move || {
-            act(of.shared, &of.sessions, of.id, &of.token, what.clone());
-            // Another question in its place does not get the keyboard.
-            let node = of.shared.0.with(|h| {
-                let same = h.asks.of(of.id).is_some_and(|one| *one.token == *of.token);
-                super::window::first_node(h).filter(|_| same)
-            });
-            if let Some(node) = node {
-                of.sessions.focus_node(&node);
-            }
-        })
+        self.act_and_focus(what, FocusAfter::FirstNode)
     }
 
     /// Single-choice pick + advance (or focus Answer on a single-question call).
     fn choose_and_go(&self, option: usize, from_key: bool, single_question: bool) -> Action {
-        let of = self.clone();
-        action(move || {
-            act(
-                of.shared,
-                &of.sessions,
-                of.id,
-                &of.token,
-                Act::ChooseAndGo { option, from_key },
-            );
-            let node = of.shared.0.with(|h| {
-                let same = h.asks.of(of.id).is_some_and(|one| *one.token == *of.token);
-                if !same {
-                    return None;
-                }
-                if single_question {
-                    Some("ask-send".to_owned())
-                } else {
-                    super::window::first_node(h)
-                }
-            });
-            if let Some(node) = node {
-                of.sessions.focus_node(&node);
-            }
-        })
+        self.act_and_focus(
+            Act::ChooseAndGo { option, from_key },
+            FocusAfter::SendOrFirst(single_question),
+        )
     }
 
     /// Multi-choice Enter on a focused option: add without duplicating/clearing, then advance.
     fn add_and_go(&self, option: usize, single_question: bool) -> Action {
-        let of = self.clone();
-        action(move || {
-            act(
-                of.shared,
-                &of.sessions,
-                of.id,
-                &of.token,
-                Act::AddAndGo { option },
-            );
-            let node = of.shared.0.with(|h| {
-                let same = h.asks.of(of.id).is_some_and(|one| *one.token == *of.token);
-                if !same {
-                    return None;
-                }
-                if single_question {
-                    Some("ask-send".to_owned())
-                } else {
-                    super::window::first_node(h)
-                }
-            });
-            if let Some(node) = node {
-                of.sessions.focus_node(&node);
-            }
-        })
+        self.act_and_focus(
+            Act::AddAndGo { option },
+            FocusAfter::SendOrFirst(single_question),
+        )
     }
 
     fn to_terminal(&self) -> Action {
@@ -152,28 +173,12 @@ impl Of {
 
     /// Focuses option `option` in the current question and clears any Enter guard.
     fn focus_option(&self, option: usize) -> Action {
-        let of = self.clone();
-        action(move || {
-            act(
-                of.shared,
-                &of.sessions,
-                of.id,
-                &of.token,
-                Act::FocusOption(option),
-            );
-            let node = format!("ask-option-{option}");
-            of.sessions.focus_node(&node);
-        })
+        self.act_and_focus(Act::FocusOption(option), FocusAfter::Option(option))
     }
 
     /// Toggles/picks the choice `option` and puts the keyboard on it.
     fn picks(&self, option: usize) -> Action {
-        let of = self.clone();
-        action(move || {
-            act(of.shared, &of.sessions, of.id, &of.token, Act::Pick(option));
-            let node = format!("ask-option-{option}");
-            of.sessions.focus_node(&node);
-        })
+        self.act_and_focus(Act::Pick(option), FocusAfter::Option(option))
     }
 
     /// Folds the panel. The keyboard goes back to the terminal.
@@ -439,6 +444,7 @@ fn ago(one: &Waiting) -> String {
 fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
     let count = one.questions.len();
     let at = one.draft.at;
+    let nav = NavCtx::for_waiting(one);
     let title = format!("{} asks", session.display_name());
     // With little room the names of several questions have a line of their
     // own, always arranged horizontally.
@@ -480,11 +486,11 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
         )
         .suppress_repeated_activation()
         .on_press(of.folds())
-        .on_key(panel_escape(of)),
+        .on_key(panel_nav_keys(of, nav)),
         icon_button("ask-close", "Do not answer", 32., MaterialSymbol::Close)
             .suppress_repeated_activation()
             .on_press(of.does(Act::Dismiss))
-            .on_key(panel_escape(of)),
+            .on_key(panel_nav_keys(of, nav)),
     ];
     let mut all = vec![group(
         "",
@@ -580,15 +586,28 @@ fn name_of(one: &Waiting, n: usize, of: &Of, shares: bool) -> V {
     if locked {
         view
     } else {
+        let press = if one.draft.at == one.questions.len() {
+            Act::EditFromReview(n)
+        } else {
+            Act::At(n)
+        };
         view.cursor(CursorStyle::Pointer)
             .suppress_repeated_activation()
-            .on_press(of.goes(Act::At(n)))
-            .on_key(panel_escape(of))
+            .on_press(of.goes(press))
+            .on_key(panel_nav_keys(of, NavCtx::for_waiting(one)))
     }
 }
 
 fn unmodified(press: &KeyPress) -> bool {
     press.modifiers == Modifiers::default()
+}
+
+fn shift_only(press: &KeyPress) -> bool {
+    press.modifiers
+        == Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        }
 }
 
 /// Escape returns focus to the terminal; held Enter repeats are absorbed inside the panel.
@@ -602,11 +621,70 @@ fn panel_escape(of: &Of) -> impl Fn(&KeyPress) -> Option<Action> + 'static {
     }
 }
 
+/// Shared key handler for non-input controls in the question panel:
+/// - Absorbs held Enter repeats
+/// - Escape returns focus to the terminal
+/// - Left/Right switch questions (locked during review edit; Right stops on Review)
+/// - 1..=options focus (single) or toggle+focus (multi) while on a question step
+fn nav_key_action(of: &Of, ctx: NavCtx, press: &KeyPress) -> Option<Action> {
+    if press.repeat && press.key == Key::Enter {
+        return Some(of.does(Act::Noop));
+    }
+    if !unmodified(press) {
+        return None;
+    }
+    match &press.key {
+        Key::Escape => Some(of.to_terminal()),
+        Key::ArrowLeft => {
+            if press.repeat {
+                Some(of.does(Act::Noop))
+            } else {
+                Some(of.goes(Act::Step {
+                    delta: -1,
+                    from_option: ctx.from_option,
+                }))
+            }
+        }
+        Key::ArrowRight if ctx.allow_right => {
+            if press.repeat {
+                Some(of.does(Act::Noop))
+            } else {
+                Some(of.goes(Act::Step {
+                    delta: 1,
+                    from_option: ctx.from_option,
+                }))
+            }
+        }
+        Key::Character(text) => {
+            let (options, multiple) = ctx.at_question?;
+            let number: usize = text.parse().ok()?;
+            if !(1..=options).contains(&number) {
+                return None;
+            }
+            if press.repeat {
+                return Some(of.does(Act::Noop));
+            }
+            if multiple {
+                Some(of.picks(number - 1))
+            } else {
+                Some(of.focus_option(number - 1))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn panel_nav_keys(of: &Of, ctx: NavCtx) -> impl Fn(&KeyPress) -> Option<Action> + 'static {
+    let of = of.clone();
+    move |press| nav_key_action(&of, ctx, press)
+}
+
 /// Key handler for an option row:
 /// - Up/Down move within this question's options (never jumping questions)
+/// - Tab/Shift+Tab move between options and remember focus
 /// - Left/Right switch previous/next question (stopping at boundaries, locked during review edit)
 /// - 1..=options focus on single-choice, toggle on multi-choice
-/// - Space toggles on multi-choice, picks+advances on single-choice
+/// - Native Key::Space toggles on multi-choice, picks+advances on single-choice
 /// - Enter picks+advances on single-choice, adds+advances on multi-choice
 fn option_keys(
     of: &Of,
@@ -614,33 +692,24 @@ fn option_keys(
     options: usize,
     multiple: bool,
     single_question: bool,
+    nav: NavCtx,
 ) -> impl Fn(&KeyPress) -> Option<Action> + 'static {
     let of = of.clone();
+    let nav = nav.with_option(here);
     move |press| {
-        if press.repeat && press.key == Key::Enter {
-            return Some(of.does(Act::Noop));
+        if let Some(action) = nav_key_action(&of, nav, press) {
+            return Some(action);
+        }
+        if shift_only(press) && press.key == Key::Tab && here > 0 {
+            return Some(of.focus_option(here - 1));
         }
         if !unmodified(press) {
             return None;
         }
         match &press.key {
-            Key::Escape => Some(of.to_terminal()),
+            Key::Tab if here + 1 < options => Some(of.focus_option(here + 1)),
             Key::ArrowDown => Some(of.focus_option((here + 1) % options)),
             Key::ArrowUp => Some(of.focus_option((here + options - 1) % options)),
-            Key::ArrowLeft => {
-                if press.repeat {
-                    Some(of.does(Act::Noop))
-                } else {
-                    Some(of.goes(Act::Step(-1)))
-                }
-            }
-            Key::ArrowRight => {
-                if press.repeat {
-                    Some(of.does(Act::Noop))
-                } else {
-                    Some(of.goes(Act::Step(1)))
-                }
-            }
             Key::Enter => {
                 if multiple {
                     Some(of.add_and_go(here, single_question))
@@ -648,7 +717,7 @@ fn option_keys(
                     Some(of.choose_and_go(here, true, single_question))
                 }
             }
-            Key::Character(text) if text == " " => {
+            Key::Space => {
                 if press.repeat {
                     return Some(of.does(Act::Noop));
                 }
@@ -656,20 +725,6 @@ fn option_keys(
                     Some(of.picks(here))
                 } else {
                     Some(of.choose_and_go(here, true, single_question))
-                }
-            }
-            Key::Character(text) => {
-                let number: usize = text.parse().ok()?;
-                if !(1..=options).contains(&number) {
-                    return None;
-                }
-                if press.repeat {
-                    return Some(of.does(Act::Noop));
-                }
-                if multiple {
-                    Some(of.picks(number - 1))
-                } else {
-                    Some(of.focus_option(number - 1))
                 }
             }
             _ => None,
@@ -682,19 +737,19 @@ fn send_keys(
     of: &Of,
     in_review: bool,
     review_rows: usize,
+    nav: NavCtx,
 ) -> impl Fn(&KeyPress) -> Option<Action> + 'static {
     let of = of.clone();
     move |press| {
-        if press.repeat && press.key == Key::Enter {
-            return Some(of.does(Act::Noop));
+        if let Some(action) = nav_key_action(&of, nav, press) {
+            return Some(action);
         }
         if !unmodified(press) {
             return None;
         }
         match &press.key {
-            Key::Escape => Some(of.to_terminal()),
             Key::Enter => Some(of.goes(Act::Go { from_key: true })),
-            Key::Character(text) if text == " " => {
+            Key::Space => {
                 if press.repeat {
                     Some(of.does(Act::Noop))
                 } else {
@@ -703,20 +758,6 @@ fn send_keys(
             }
             Key::ArrowUp if in_review && review_rows > 0 => {
                 Some(of.to_node(format!("ask-row-{}", review_rows - 1)))
-            }
-            Key::ArrowLeft => {
-                if press.repeat {
-                    Some(of.does(Act::Noop))
-                } else {
-                    Some(of.goes(Act::Step(-1)))
-                }
-            }
-            Key::ArrowRight if !in_review => {
-                if press.repeat {
-                    Some(of.does(Act::Noop))
-                } else {
-                    Some(of.goes(Act::Step(1)))
-                }
             }
             _ => None,
         }
@@ -787,15 +828,16 @@ fn question(app: &Rusterm, one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
     .children(choices);
 
     let show_send = count == 1 || question.multiple || has_own;
+    let nav = NavCtx::for_waiting(one);
     let mut bottom = Vec::new();
     if editing {
         let cancel = word("ask-cancel", "Cancel", of.goes(Act::CancelEdit));
-        bottom.push(cancel.on_key(panel_escape(of)));
+        bottom.push(cancel.on_key(panel_nav_keys(of, nav)));
     } else if at > 0 {
         let back = word("ask-back", "Back", of.goes(Act::Back));
-        bottom.push(back.on_key(panel_escape(of)));
+        bottom.push(back.on_key(panel_nav_keys(of, nav)));
     }
-    bottom.push(own_field(one, of, options, show_send));
+    bottom.push(own_field(one, of));
     if question.multiple {
         let chosen = format!("{} chosen", one.draft.picks[at].len());
         bottom.push(plain_line(&chosen));
@@ -809,7 +851,7 @@ fn question(app: &Rusterm, one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
             (false, false, false) => "Use",
         };
         bottom.push(plain_line("Enter"));
-        bottom.push(send(one.is_answered(at), label, of, false, 0));
+        bottom.push(send(one.is_answered(at), label, of, false, 0, nav));
     }
 
     let shortcuts = match (question.multiple, count == 1, editing, is_last) {
@@ -857,7 +899,14 @@ fn buttons(parts: Vec<V>) -> V {
 }
 
 /// The filled button. It is off until there is an answer.
-fn send(ready: bool, label: &str, of: &Of, in_review: bool, review_rows: usize) -> V {
+fn send(
+    ready: bool,
+    label: &str,
+    of: &Of,
+    in_review: bool,
+    review_rows: usize,
+    nav: NavCtx,
+) -> V {
     let (fill, ink) = match ready {
         true => (PRIMARY, SURFACE_LOWEST),
         false => (SURFACE_HIGH, ON_SURFACE_VARIANT),
@@ -878,12 +927,12 @@ fn send(ready: bool, label: &str, of: &Of, in_review: bool, review_rows: usize) 
             .suppress_repeated_activation()
             .on_pointer_input(of.pointer_guard())
             .on_press(of.goes(Act::Go { from_key: false }))
-            .on_key(send_keys(of, in_review, review_rows)),
+            .on_key(send_keys(of, in_review, review_rows, nav)),
         false => view,
     }
 }
 
-fn own_field(one: &Waiting, of: &Of, options: usize, has_send: bool) -> V {
+fn own_field(one: &Waiting, of: &Of) -> V {
     let text = one.draft.own[one.draft.at].as_str();
     let style = type_style(13., ON_SURFACE, UI_FONT_FAMILY)
         .height(Length::Px(24.))
@@ -905,10 +954,8 @@ fn own_field(one: &Waiting, of: &Of, options: usize, has_send: bool) -> V {
             }
             match press.key {
                 Key::Escape => Some(keys.to_terminal()),
-                Key::Enter => Some(keys.goes(Act::Go { from_key: true })),
-                Key::ArrowUp => Some(keys.focus_option(options - 1)),
-                Key::ArrowDown if has_send => Some(keys.to_node("ask-send".to_owned())),
-                // ArrowLeft / ArrowRight stay with the text cursor.
+                Key::Enter => Some(keys.goes(Act::SubmitOwn)),
+                // All four arrow keys stay with the text cursor.
                 _ => None,
             }
         })
@@ -1072,10 +1119,11 @@ fn choice(one: &Waiting, n: usize, of: &Of, is_narrow: bool) -> V {
             gap(vpad),
         ],
     );
-    let press_action = if question.multiple || count == 1 {
+    let nav = NavCtx::for_waiting(one);
+    let press_action = if question.multiple {
         of.picks(n)
     } else {
-        of.choose_and_go(n, false, false)
+        of.choose_and_go(n, false, count == 1)
     };
     View::new(node)
         .children([inside])
@@ -1089,6 +1137,7 @@ fn choice(one: &Waiting, n: usize, of: &Of, is_narrow: bool) -> V {
             question.options.len(),
             question.multiple,
             count == 1,
+            nav,
         ))
 }
 
@@ -1166,6 +1215,7 @@ fn list(one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
             ],
         );
         let keys = of.clone();
+        let nav = NavCtx::for_waiting(one);
         View::new(node)
             .children([inside])
             .cursor(CursorStyle::Pointer)
@@ -1173,14 +1223,13 @@ fn list(one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
             .on_pointer_input(of.pointer_guard())
             .on_press(of.goes(Act::EditFromReview(n)))
             .on_key(move |press| {
-                if press.repeat && press.key == Key::Enter {
-                    return Some(keys.does(Act::Noop));
+                if let Some(action) = nav_key_action(&keys, nav, press) {
+                    return Some(action);
                 }
                 if !unmodified(press) {
                     return None;
                 }
                 match &press.key {
-                    Key::Escape => Some(keys.to_terminal()),
                     Key::ArrowDown => {
                         if n + 1 < count {
                             Some(keys.to_node(format!("ask-row-{}", n + 1)))
@@ -1189,25 +1238,19 @@ fn list(one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
                         }
                     }
                     Key::ArrowUp if n > 0 => Some(keys.to_node(format!("ask-row-{}", n - 1))),
-                    Key::ArrowLeft => {
-                        if press.repeat {
-                            Some(keys.does(Act::Noop))
-                        } else {
-                            Some(keys.goes(Act::Step(-1)))
-                        }
-                    }
                     Key::Enter => Some(keys.goes(Act::EditFromReview(n))),
                     _ => None,
                 }
             })
     });
-    let back = word("ask-back", "Back", of.goes(Act::Back)).on_key(panel_escape(of));
+    let nav = NavCtx::for_waiting(one);
+    let back = word("ask-back", "Back", of.goes(Act::Back)).on_key(panel_nav_keys(of, nav));
     let ready = (0..count).all(|n| one.is_answered(n));
     let bottom = vec![
         back,
         group("", Style::default().grow(1.), []),
         plain_line("Enter"),
-        send(ready, "Send answers", of, true, count),
+        send(ready, "Send answers", of, true, count, nav),
     ];
     let head = stack(
         2.,
