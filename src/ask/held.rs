@@ -48,6 +48,7 @@ pub(crate) fn hold<S>(
         request,
         reply,
         tty_client: None,
+        peer_cred: None,
         call: call.clone(),
     });
     let left = |id, back: bool| {
@@ -60,6 +61,7 @@ pub(crate) fn hold<S>(
             },
             reply,
             tty_client: None,
+            peer_cred: None,
             call: Call::default(),
         });
     };

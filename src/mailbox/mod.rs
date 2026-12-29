@@ -7,6 +7,8 @@
 pub mod command;
 pub mod engine;
 pub mod foundation;
+pub mod peer;
+pub mod rpc;
 pub mod service;
 pub mod store;
 pub mod types;

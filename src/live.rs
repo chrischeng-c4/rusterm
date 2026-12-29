@@ -1123,6 +1123,12 @@ impl Live {
         self.transport.wait();
     }
 
+    /// OS session leader `(pid, started_us)` pinned when this tab's process was
+    /// spawned directly by this owner, if reliably known.
+    pub(crate) fn spawn_pin(&self) -> Option<(u32, i64)> {
+        self.transport.spawn_pin()
+    }
+
     /// Asks for the keyboard focus, when the terminal is in the next view.
     pub fn focus(&self) {
         if let Some(queue) = &*self.queue.borrow() {

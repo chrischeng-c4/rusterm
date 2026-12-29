@@ -303,6 +303,7 @@ pub struct Terminal {
     shared: Arc<Shared>,
     thread: Mutex<Option<JoinHandle<()>>>,
     pid: u32,
+    spawn_pin: Option<(u32, i64)>,
 }
 
 impl Terminal {
@@ -341,6 +342,8 @@ impl Terminal {
         let (master, slave, process) = pty::spawn(&options, size).map_err(fail)?;
         queue.watch_master(&master).map_err(fail)?;
         let pid = process.id() as u32;
+        let spawn_pin = crate::mailbox::peer::spawn_pin_for_pid(pid)
+            .map(|p| (p.leader_pid, p.leader_started_us));
         let scrollback = options.scrollback.min(MAX_SCROLLBACK);
         let shared = Arc::new(Shared {
             screen: FairMutex::new(screen::Screen::new(size, scrollback, options.colors)),
@@ -368,6 +371,7 @@ impl Terminal {
             shared,
             thread: Mutex::new(Some(thread)),
             pid,
+            spawn_pin,
         })
     }
 
@@ -407,6 +411,12 @@ impl Terminal {
     /// The process id of the program that was started.
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// OS session leader `(pid, started_us)` pinned when this terminal was
+    /// spawned directly by this process, if reliably known.
+    pub fn spawn_pin(&self) -> Option<(u32, i64)> {
+        self.spawn_pin
     }
 
     /// Send input, for example keys or pasted text. Does not block. Fails

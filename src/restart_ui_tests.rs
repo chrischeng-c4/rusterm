@@ -139,6 +139,7 @@ fn the_control_method_app_restart_answers_the_caller() {
         },
         reply: tx,
         tty_client: None,
+        peer_cred: None,
         call: control::Call::default(),
     };
     handle_control_request(state_of(&kept), &sessions_of(&kept), envelope);

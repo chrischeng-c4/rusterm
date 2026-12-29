@@ -252,6 +252,7 @@ fn envelope(method: &str, tty: bool) -> ControlEnvelope {
         },
         reply: mpsc::sync_channel(1).0,
         tty_client: tty.then(|| Arc::new(AtomicBool::new(false))),
+        peer_cred: None,
         call: Call::default(),
     }
 }

@@ -153,6 +153,8 @@ pub enum Command {
         json: bool,
     },
     Mcp,
+    /// `mail <subcommand>` (`docs/profile-mailbox.md`).
+    Mail(Vec<String>),
     /// A new worktree, tab and agent (`docs/new-work.md`).
     NewWork {
         request: crate::new_work::Request,
@@ -280,6 +282,7 @@ fn execute_parsed<W: Write, E: Write>(
             }
         },
         Ok(Command::Mcp) => crate::mcp::run_stdio(),
+        Ok(Command::Mail(args)) => execute_mail_cli(&args, socket, stdout, stderr),
         Ok(Command::AskHook(args)) => {
             crate::ask::hook::run(socket, &args, &mut io::stdin().lock(), stdout)
         }
@@ -673,6 +676,7 @@ pub fn parse_command(
             _ => Err(help_text(HelpTopic::Tty).to_owned()),
         }),
         "mcp" => Some(parse_mcp(rest)),
+        "mail" => Some(Ok(Command::Mail(rest.to_vec()))),
         "ask" => Some(parse_ask(rest)),
         "ask-hook" => Some(Ok(Command::AskHook(rest.to_vec()))),
         "profile" => Some(parse_profile(rest)),
@@ -816,6 +820,156 @@ fn parse_ask(args: &[String]) -> Result<Command, String> {
         return Err(usage());
     }
     Ok(Command::Ask { timeout, to })
+}
+
+fn execute_mail_cli<W: Write, E: Write>(
+    args: &[String],
+    socket: &Path,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> i32 {
+    use crate::mailbox::{
+        mail_help_text, parse_mail_cli, MailCliAction, MailCommand, MailOutcome, MailboxLimits,
+    };
+    use std::io::IsTerminal;
+
+    let stdin = io::stdin();
+    let stdin_is_tty = stdin.is_terminal();
+    let max_body = MailboxLimits::default().max_body_bytes;
+    let action = match parse_mail_cli(args, &mut stdin.lock(), stdin_is_tty, max_body) {
+        Ok(a) => a,
+        Err(err) => {
+            let _ = writeln!(stderr, "{CLI} mail: {err}");
+            return 1;
+        }
+    };
+    let (command, json_out) = match action {
+        MailCliAction::Help(topic) => {
+            if let Err(err) = stdout
+                .write_all(mail_help_text(topic).as_bytes())
+                .and_then(|()| stdout.flush())
+            {
+                let _ = writeln!(stderr, "{CLI} mail: output error: {err}");
+                return 1;
+            }
+            return 0;
+        }
+        MailCliAction::Run { command, json } => (command, json),
+    };
+
+    let (method, params) = match &command {
+        MailCommand::Send {
+            to,
+            body_utf8,
+            wants_answer,
+            key,
+        } => {
+            let mut m = Map::new();
+            m.insert("to".into(), Value::String(to.clone()));
+            m.insert("body".into(), Value::String(body_utf8.clone()));
+            if *wants_answer {
+                m.insert("wants_answer".into(), Value::Bool(true));
+            }
+            if let Some(k) = key {
+                m.insert("key".into(), Value::String(k.clone()));
+            }
+            ("mail.send", Value::Object(m))
+        }
+        MailCommand::List { sent, limit } => {
+            let mut m = Map::new();
+            if *sent {
+                m.insert("sent".into(), Value::Bool(true));
+            }
+            if let Some(n) = limit {
+                m.insert("limit".into(), Value::from(*n as u64));
+            }
+            ("mail.list", Value::Object(m))
+        }
+        MailCommand::Read { limit, key } => {
+            let mut m = Map::new();
+            if let Some(n) = limit {
+                m.insert("limit".into(), Value::from(*n as u64));
+            }
+            if let Some(k) = key {
+                m.insert("key".into(), Value::String(k.clone()));
+            }
+            ("mail.read", Value::Object(m))
+        }
+        MailCommand::Show { message_id } => ("mail.show", json!({ "message_id": message_id })),
+        MailCommand::Status { message_id } => ("mail.status", json!({ "message_id": message_id })),
+        MailCommand::Reply {
+            reply_to_id,
+            body_utf8,
+            wants_answer,
+            key,
+        } => {
+            let mut m = Map::new();
+            m.insert("reply_to_id".into(), Value::String(reply_to_id.clone()));
+            m.insert("body".into(), Value::String(body_utf8.clone()));
+            if *wants_answer {
+                m.insert("wants_answer".into(), Value::Bool(true));
+            }
+            if let Some(k) = key {
+                m.insert("key".into(), Value::String(k.clone()));
+            }
+            ("mail.reply", Value::Object(m))
+        }
+        MailCommand::Withdraw { message_id } => {
+            ("mail.withdraw", json!({ "message_id": message_id }))
+        }
+    };
+
+    // Never call `add_caller`: mailbox caller identity comes strictly from
+    // server-side OS peer verification against PTY owner spawn pins.
+    let res = ask_and_say(stderr, |patience| {
+        crate::caller::ask(socket, method, params, patience)
+    });
+    match res {
+        Ok(value) => {
+            if value.get("ok").and_then(Value::as_bool) == Some(false) {
+                let code = value["code"].as_str().unwrap_or("post_commit_error");
+                let msg = value["message"].as_str().unwrap_or("post-commit error");
+                let _ = writeln!(stderr, "{CLI} mail: {msg}");
+                if json_out {
+                    let line = serde_json::to_string(&value)
+                        .unwrap_or_else(|_| format!(r#"{{"code":"{code}","outcome":"done"}}"#));
+                    let _ = stdout
+                        .write_all(line.as_bytes())
+                        .and_then(|()| stdout.write_all(b"\n"))
+                        .and_then(|()| stdout.flush());
+                }
+                return MailOutcome::NotDone.exit_code();
+            }
+            let out_text = if json_out {
+                serde_json::to_string(&value)
+                    .map(|mut s| {
+                        s.push('\n');
+                        s
+                    })
+                    .map_err(|e| io::Error::other(format!("serialize output: {e}")))
+            } else {
+                Ok(format!("{value}\n"))
+            };
+            let write_res = out_text.and_then(|text| {
+                stdout.write_all(text.as_bytes())?;
+                stdout.flush()
+            });
+            if let Err(err) = write_res {
+                let _ = writeln!(stderr, "{CLI} mail: committed, but output error: {err}");
+                return 1;
+            }
+            if !json_out {
+                if let Some(warning) = value.get("bell_warning").and_then(Value::as_str) {
+                    let _ = writeln!(
+                        stderr,
+                        "{CLI} mail: warning: bell notification failed: {warning}"
+                    );
+                }
+            }
+            0
+        }
+        Err(err) => failed(&format!("{CLI} mail"), &err, json_out, stdout, stderr),
+    }
 }
 
 fn parse_mcp(args: &[String]) -> Result<Command, String> {

@@ -185,6 +185,13 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
         return jsonrpc_result(id, new_work(params_obj, socket));
     }
 
+    if let Some(rpc_method) = crate::mailbox::rpc::mail_tool_to_rpc_method(tool_name) {
+        return jsonrpc_result(
+            id,
+            handle_mail_tool_call(tool_name, rpc_method, params_obj, socket),
+        );
+    }
+
     let pipeline = tool_name
         .strip_prefix("rusterm_pipeline_")
         .filter(|_| crate::hive::enabled());
@@ -249,6 +256,47 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
             )
         }
         Err(err) => jsonrpc_result(id, tool_error_result(&err)),
+    }
+}
+
+fn handle_mail_tool_call(
+    tool_name: &str,
+    rpc_method: &str,
+    params_obj: &Map<String, Value>,
+    socket: &Path,
+) -> Value {
+    let args_obj = match params_obj.get("arguments") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            return tool_error_result(
+                &"Invalid tool arguments: 'arguments' must be a JSON object.".into(),
+            );
+        }
+    };
+    let max_body = crate::mailbox::MailboxLimits::default().max_body_bytes;
+    if let Err(err) = crate::mailbox::parse_mail_mcp_call(tool_name, &args_obj, max_body) {
+        return tool_error(&err.to_string());
+    }
+    // Never call `cli::add_caller`: mailbox identity is derived strictly by the
+    // server from OS peer credentials matched to PTY owner spawn pins.
+    let mut patience = Patience::of_a_tool();
+    match crate::caller::ask(socket, rpc_method, Value::Object(args_obj), &mut patience) {
+        Ok(result) => {
+            if result.get("ok").and_then(Value::as_bool) == Some(false) {
+                let text =
+                    serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string());
+                let mut err_val = tool_error(&text);
+                err_val["structuredContent"] = result;
+                return err_val;
+            }
+            let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string());
+            json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": false
+            })
+        }
+        Err(err) => tool_error_result(&err),
     }
 }
 
@@ -1064,6 +1112,12 @@ pub fn tool_definitions() -> Value {
             }
         }
     ]);
+    if let Some(mail_tools) = crate::mailbox::mail_mcp_tool_definitions().as_array() {
+        tools
+            .as_array_mut()
+            .unwrap()
+            .extend(mail_tools.iter().cloned());
+    }
     if ask::offered() {
         tools
             .as_array_mut()

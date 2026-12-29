@@ -178,6 +178,7 @@ pub struct ControlEnvelope {
     // Identity is local to the connection. A client cannot cancel another
     // request by reusing its JSON id.
     pub(crate) tty_client: Option<Arc<AtomicBool>>,
+    pub(crate) peer_cred: Option<crate::mailbox::peer::PeerCred>,
     pub(crate) call: Call,
 }
 
@@ -691,10 +692,12 @@ fn handle_client(
             .unwrap_or_else(PoisonError::into_inner)
             .is_some();
         let params = record.then(|| request.params.clone());
+        let peer_cred = crate::mailbox::peer::socket_peer_cred(&stream);
         dispatch(ControlEnvelope {
             request,
             reply: reply_tx,
             tty_client: tty_client.clone(),
+            peer_cred,
             call: call.clone(),
         });
         if let Some(params) = params {
@@ -725,6 +728,7 @@ fn handle_client(
                         },
                         reply,
                         tty_client: Some(client),
+                        peer_cred: None,
                         call: Call::default(),
                     });
                     return;

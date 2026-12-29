@@ -158,6 +158,13 @@ pub trait SessionTransport: Send + Sync {
     /// Returns the OS PID of the root shell/program, if known.
     fn pid(&self) -> Option<u32>;
 
+    /// OS session leader `(pid, started_us)` pinned when this session was
+    /// spawned directly by this process. Defaults to `None` so remote or
+    /// reattached transports conservatively fail peer verification.
+    fn spawn_pin(&self) -> Option<(u32, i64)> {
+        None
+    }
+
     /// Requests termination of the session without blocking.
     fn terminate(&self);
 
@@ -430,6 +437,10 @@ impl SessionTransport for InProcessTransport {
 
     fn pid(&self) -> Option<u32> {
         Some(self.terminal.pid())
+    }
+
+    fn spawn_pin(&self) -> Option<(u32, i64)> {
+        self.terminal.spawn_pin()
     }
 
     fn terminate(&self) {
