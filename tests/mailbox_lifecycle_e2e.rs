@@ -799,3 +799,177 @@ fn route_rename_and_rename_back_advance_durable_rev_without_new_mail_request() {
     ch_a.stop();
     ch_b.stop();
 }
+
+#[test]
+fn unnamed_tab_route_does_not_use_numeric_session_id_as_name() {
+    let temp = TempDir::new("unnamed-route-name");
+    let store_file = temp.0.join("workspaces.json");
+    let mut win = ControlWindow::open(store_file);
+    let (_sid_a, _id_a, mut ch_a) = open_named_tab(&mut win, &temp, "a");
+    let (sid_b, id_b, ch_b) = open_named_tab(&mut win, &temp, "b");
+
+    let warm_cmd = format!(
+        "RUSTERM_SOCKET={} {} mail send {} --key unnamed-warm-1 --json",
+        sh_quote(&win.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+        sh_quote(&id_b),
+    );
+    let warm_res = ch_a.run_in_tab(&mut win, &warm_cmd, b"warm-unnamed-body");
+    assert_eq!(warm_res.exit_code, 0, "stderr='{}'", warm_res.stderr);
+
+    let mailbox_dir = temp.0.join("mailbox");
+    let db_path = mailbox_dir.join("mail.sqlite3");
+    let wait = rusterm::local_store::LockWait::with_timeout(PATIENCE);
+    let deadline = Instant::now() + PATIENCE;
+    let route_name = {
+        let _guard = rusterm::local_store::StoreLock::acquire_until(
+            &mailbox_dir,
+            "mail.lock",
+            &wait,
+            deadline,
+        )
+        .expect("acquire mail.lock");
+        let mut engine = rusterm::local_store::open_engine(
+            rusterm::local_store::EngineKind::Rsqlite,
+            &db_path,
+            true,
+        )
+        .expect("open mail.sqlite3");
+        let rows = engine
+            .query(
+                "SELECT name FROM mail_routes WHERE tab_id = ?1",
+                &[rusterm::local_store::SqlValue::Text(id_b.clone())],
+            )
+            .expect("query mail_routes name");
+        rows.first()
+            .and_then(|r| r.first())
+            .and_then(rusterm::local_store::SqlValue::as_text)
+            .expect("route name")
+            .to_owned()
+    };
+
+    assert_ne!(
+        route_name,
+        sid_b.to_string(),
+        "unnamed tab route must use display_name instead of temporary numeric session_id"
+    );
+
+    ch_a.stop();
+    ch_b.stop();
+}
+
+#[test]
+fn unstarted_known_tab_receives_mail_without_starting_or_changing_focus() {
+    let temp = TempDir::new("unstarted-recv");
+    let store_file = temp.0.join("workspaces.json");
+    let mut win1 = ControlWindow::open(store_file.clone());
+    let (sid_a, id_a, mut ch_a) = open_named_tab(&mut win1, &temp, "a");
+    let (_sid_b, id_b, ch_b) = open_named_tab(&mut win1, &temp, "b");
+
+    // Select Tab A so that after reopen Tab A is live and Tab B stays unstarted (session_id: null).
+    win1.rpc_ok("tab.focus", json!({ "session_id": sid_a }));
+    let deadline = Instant::now() + PATIENCE;
+    while !fs::read_to_string(&store_file).is_ok_and(|t| t.contains(&id_a) && t.contains(&id_b)) {
+        assert!(Instant::now() < deadline, "timed out persisting both tabs");
+        win1.harness.take_wake(Duration::from_millis(20));
+    }
+    ch_a.stop();
+    ch_b.stop();
+    drop(win1);
+
+    let mut win2 = ControlWindow::open(store_file);
+    let before = win2.rpc_ok("tab.list", json!({}));
+    let b_before = before["tabs"]
+        .as_array()
+        .expect("tabs")
+        .iter()
+        .find(|t| t["tab_id"].as_str() == Some(id_b.as_str()))
+        .expect("Tab B must exist after reopen");
+    assert!(
+        b_before["session_id"].is_null(),
+        "Tab B must start unstarted after reopen: {b_before}"
+    );
+    let sid_a2 = before["tabs"]
+        .as_array()
+        .expect("tabs")
+        .iter()
+        .find(|t| t["tab_id"].as_str() == Some(id_a.as_str()))
+        .and_then(|t| t["session_id"].as_u64())
+        .unwrap_or_else(|| {
+            win2.rpc_ok("tab.focus", json!({ "session_id": id_a }));
+            let d = Instant::now() + PATIENCE;
+            loop {
+                let l = win2.rpc_ok("tab.list", json!({}));
+                if let Some(s) = l["tabs"]
+                    .as_array()
+                    .expect("tabs")
+                    .iter()
+                    .find(|t| t["tab_id"].as_str() == Some(id_a.as_str()))
+                    .and_then(|t| t["session_id"].as_u64())
+                {
+                    break s;
+                }
+                assert!(Instant::now() < d, "timed out starting sender Tab A");
+                win2.harness.take_wake(Duration::from_millis(20));
+            }
+        });
+    let mut ch_a2 = attach_side_channel(&mut win2, &temp, "ch-a-unstarted", sid_a2);
+
+    let send_cmd = format!(
+        "RUSTERM_SOCKET={} {} mail send {} --key unstarted-ok-1 --json",
+        sh_quote(&win2.socket.to_string_lossy()),
+        sh_quote(RUST_BIN),
+        sh_quote(&id_b),
+    );
+    let send_res = ch_a2.run_in_tab(&mut win2, &send_cmd, b"mail-to-unstarted");
+    assert_eq!(
+        send_res.exit_code, 0,
+        "sending to known unstarted tab must succeed; stdout='{}' stderr='{}'",
+        send_res.stdout, send_res.stderr
+    );
+
+    let after = win2.rpc_ok("tab.list", json!({}));
+    let b_after = after["tabs"]
+        .as_array()
+        .expect("tabs")
+        .iter()
+        .find(|t| t["tab_id"].as_str() == Some(id_b.as_str()))
+        .expect("Tab B after send");
+    assert!(
+        b_after["session_id"].is_null(),
+        "receiving mail must NOT auto-start Tab B: {b_after}"
+    );
+    let active_after = after["tabs"]
+        .as_array()
+        .expect("tabs")
+        .iter()
+        .find(|t| t["active"].as_bool() == Some(true))
+        .and_then(|t| t["tab_id"].as_str());
+    assert_eq!(
+        active_after,
+        Some(id_a.as_str()),
+        "sending mail must NOT change focused tab"
+    );
+
+    ch_a2.stop();
+}
+
+#[test]
+fn unused_workspace_rename_and_close_never_creates_mailbox_dir_or_db() {
+    let temp = TempDir::new("unused-no-db");
+    let store_file = temp.0.join("workspaces.json");
+    let mut win = ControlWindow::open(store_file);
+    let (sid_a, _id_a, ch_a) = open_named_tab(&mut win, &temp, "a");
+    win.rpc_ok(
+        "tab.rename",
+        json!({ "session_id": sid_a, "session_name": "plain-tab" }),
+    );
+    ch_a.stop();
+    win.rpc_ok("tab.close", json!({ "session_id": sid_a, "force": true }));
+    win.harness.take_wake(Duration::from_millis(50));
+
+    assert!(
+        !temp.0.join("mailbox").exists(),
+        "renaming/closing tabs with no mail request must never create mailbox directory or DB"
+    );
+}

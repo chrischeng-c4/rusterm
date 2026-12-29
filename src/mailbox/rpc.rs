@@ -3518,4 +3518,213 @@ mod tests {
         assert_eq!(retry_val["message_id"].as_str(), Some(reply_id.as_str()));
         assert_eq!(retry_val["deduplicated"], json!(true));
     }
+
+    #[test]
+    fn ambiguous_same_profile_send_returns_ambiguous_target_with_scoped_candidates() {
+        const TAB_B1: &str = "00000000-0000-4000-8000-0000000000d1";
+        const TAB_B2: &str = "00000000-0000-4000-8000-0000000000d2";
+        const TAB_B_CLOSED: &str = "00000000-0000-4000-8000-0000000000d3";
+        const OTHER_PROF: &str = "prof-other-iso";
+        const OTHER_TAB: &str = "00000000-0000-4000-8000-0000000000d9";
+
+        let temp = OwnedTempDir::new("ambiguous-candidates");
+        let store = init_store_pair(&temp);
+        store
+            .register_route(TEST_PROFILE, TAB_B1, "ws-1", "dup", Some(31))
+            .expect("register B1");
+        store
+            .register_route(TEST_PROFILE, TAB_B2, "ws-2", "dup", Some(32))
+            .expect("register B2");
+        store
+            .register_route(TEST_PROFILE, TAB_B_CLOSED, "ws-1", "solo", Some(33))
+            .expect("register closed historical solo");
+        store
+            .close_route(TEST_PROFILE, TAB_B_CLOSED)
+            .expect("close historical solo");
+        store
+            .register_route(OTHER_PROF, OTHER_TAB, "ws-other", "dup", Some(91))
+            .expect("register other profile dup");
+
+        let pin_a = SpawnPin {
+            leader_pid: 4242,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let peer_a = PeerCred {
+            pid: 4242,
+            sid: 4242,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
+        let hub = LiveMailHub::new(TEST_CHANNEL.into(), Some(store.config().dir.clone()));
+        hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned(), OTHER_PROF.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_B1.to_owned(),
+                    workspace: "ws-1".to_owned(),
+                    name: "dup".to_owned(),
+                    numeric_session_id: Some(31),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_B2.to_owned(),
+                    workspace: "ws-2".to_owned(),
+                    name: "dup".to_owned(),
+                    numeric_session_id: Some(32),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_B_CLOSED.to_owned(),
+                    workspace: "ws-1".to_owned(),
+                    name: "solo".to_owned(),
+                    numeric_session_id: Some(33),
+                    open: false,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_B.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "solo".to_owned(),
+                    numeric_session_id: Some(20),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: OTHER_PROF.to_owned(),
+                    tab_id: OTHER_TAB.to_owned(),
+                    workspace: "ws-other".to_owned(),
+                    name: "dup".to_owned(),
+                    numeric_session_id: Some(91),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        });
+
+        // 1. Ambiguous open name must report AmbiguousTarget + same-profile candidates only (0 rows).
+        let (tx, rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(801),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": "dup",
+                    "body": "synthetic-amb-cand",
+                    "key": "amb-cand-1",
+                }),
+            },
+            reply: tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let resp = rx.recv_timeout(WAIT_LIMIT).expect("ambiguous reply");
+        assert!(!resp.ok, "ambiguous send must fail: {resp:?}");
+        let err_text = resp.error.unwrap_or_default();
+        assert!(
+            err_text.to_ascii_lowercase().contains("ambiguous"),
+            "expected AmbiguousTarget error, got: {err_text}"
+        );
+        assert!(
+            err_text.contains(TAB_B1) && err_text.contains(TAB_B2),
+            "expected same-profile open candidates in error, got: {err_text}"
+        );
+        assert!(
+            !err_text.contains(OTHER_TAB) && !err_text.contains(OTHER_PROF),
+            "must never leak other-profile candidates: {err_text}"
+        );
+        assert!(
+            list_sent_ids(&store).is_empty(),
+            "ambiguous send must store zero rows"
+        );
+
+        // 2. Closed historical tab with same name "solo" must not block open TAB_B.
+        let (solo_tx, solo_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(802),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": "solo",
+                    "body": "synthetic-solo-ok",
+                    "key": "solo-ok-1",
+                }),
+            },
+            reply: solo_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let solo_resp = solo_rx.recv_timeout(WAIT_LIMIT).expect("solo reply");
+        assert!(
+            solo_resp.ok,
+            "closed historical same-name tab must not compete with open target: {solo_resp:?}"
+        );
+        assert_eq!(
+            solo_resp.result.as_ref().and_then(|v| v["to_tab_id"].as_str()),
+            Some(TAB_B)
+        );
+
+        // 3. Closed UUID must still be refused.
+        let (closed_tx, closed_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(803),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": TAB_B_CLOSED,
+                    "body": "synthetic-closed-uuid",
+                    "key": "closed-uuid-1",
+                }),
+            },
+            reply: closed_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let closed_resp = closed_rx.recv_timeout(WAIT_LIMIT).expect("closed uuid reply");
+        assert!(
+            !closed_resp.ok,
+            "send to closed UUID must be refused: {closed_resp:?}"
+        );
+
+        // 4. Scoped workspace:name resolves uniquely.
+        let (ws_tx, ws_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(804),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": "ws-2:dup",
+                    "body": "synthetic-ws-scoped",
+                    "key": "ws-scoped-1",
+                }),
+            },
+            reply: ws_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let ws_resp = ws_rx.recv_timeout(WAIT_LIMIT).expect("ws:name reply");
+        assert!(
+            ws_resp.ok,
+            "workspace:name should resolve uniquely when no exact full name matches: {ws_resp:?}"
+        );
+        assert_eq!(
+            ws_resp.result.as_ref().and_then(|v| v["to_tab_id"].as_str()),
+            Some(TAB_B2)
+        );
+    }
 }
