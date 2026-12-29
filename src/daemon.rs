@@ -1604,8 +1604,9 @@ impl DaemonState {
     }
 
     /// Says which tabs have a panel of a question in the window: Auto-Ask
-    /// leaves them alone.
+    /// and same-conversation loops leave them alone.
     pub fn set_asking(&self, sessions: Vec<SessionId>) {
+        self.apply_asking_snapshot(Some(&sessions));
         self.emit_event(DaemonEvent::AskingChanged { sessions });
     }
 
@@ -1721,10 +1722,19 @@ impl DaemonState {
     }
 
     fn remove_subscriber(&self, gone: &Arc<Subscriber>) {
-        self.subscribers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|sub| !Arc::ptr_eq(sub, gone));
+        let no_subscribers = {
+            let mut subs = self
+                .subscribers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            subs.retain(|sub| !Arc::ptr_eq(sub, gone));
+            subs.is_empty()
+        };
+        if no_subscribers {
+            // Last window subscriber disconnected: fail closed until a fresh
+            // authoritative AskingChanged snapshot arrives.
+            self.apply_asking_snapshot(None);
+        }
     }
 
     fn register_subscriber(&self) -> Arc<Subscriber> {
@@ -2142,7 +2152,25 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
                     message: format!("unknown session {id}"),
                 };
             };
-            match session.transport.send_control_input(&text, submit) {
+            let Some(_guard) = state.try_acquire_loop_delivery_lock(id) else {
+                return DaemonResponse::Error {
+                    message: format!("session {id} delivery lock is busy"),
+                };
+            };
+            let res = if submit && !text.is_empty() {
+                // Keep the per-tab lock held across the delayed Enter byte so
+                // no loop delivery can interleave with the trailing `\r`.
+                session
+                    .transport
+                    .send_control_input(&text, false)
+                    .and_then(|()| {
+                        thread::sleep(transport::CONTROL_SUBMIT_DELAY);
+                        session.transport.send_control_input("", true)
+                    })
+            } else {
+                session.transport.send_control_input(&text, submit)
+            };
+            match res {
                 Ok(()) => DaemonResponse::Ok,
                 Err(err) => DaemonResponse::Error {
                     message: err.to_string(),
@@ -2265,17 +2293,24 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
                 message: format!("unknown session {id}"),
             },
         },
-        DaemonRequest::TypeAtPrompt { id, line } => match state.get_managed(id) {
-            Some(session) => match session.transport.type_at_prompt(&line) {
+        DaemonRequest::TypeAtPrompt { id, line } => {
+            let Some(session) = state.get_managed(id) else {
+                return DaemonResponse::Error {
+                    message: format!("unknown session {id}"),
+                };
+            };
+            let Some(_guard) = state.try_acquire_loop_delivery_lock(id) else {
+                return DaemonResponse::Error {
+                    message: format!("session {id} delivery lock is busy"),
+                };
+            };
+            match session.transport.type_at_prompt(&line) {
                 Ok(prompt) => DaemonResponse::Prompt { prompt },
                 Err(err) => DaemonResponse::Error {
                     message: err.to_string(),
                 },
-            },
-            None => DaemonResponse::Error {
-                message: format!("unknown session {id}"),
-            },
-        },
+            }
+        }
         DaemonRequest::TelemetrySnapshot => DaemonResponse::Telemetry {
             snapshot: state.telemetry_snapshot(),
         },
