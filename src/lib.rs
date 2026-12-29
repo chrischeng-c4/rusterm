@@ -6769,11 +6769,12 @@ fn toggle_workspace_console((state, set_state): Shared, ui: &Ui, index: usize) -
                 ws.console_tab_id = None;
                 transition = old.map(|old_id| (old_id, None));
             } else {
+                if tab.tty_parent.is_some() {
+                    return;
+                }
                 ws.console_tab_id = Some(clicked_id);
-                if let (Some(old_id), Some(new_id)) = (old, clicked_live) {
-                    if old_id != new_id {
-                        transition = Some((old_id, Some(new_id)));
-                    }
+                if let Some(old_id) = old.filter(|&id| clicked_live != Some(id)) {
+                    transition = Some((old_id, clicked_live));
                 }
             }
         });

@@ -1853,6 +1853,7 @@ fn tab_context_menu(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
         )
         .leading_symbol(MaterialSymbol::Terminal)
         .checked(is_console)
+        .disabled(!is_console && session.tty_parent.is_some())
         .into_entry(),
     ];
     if !session.pinned {

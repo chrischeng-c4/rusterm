@@ -852,11 +852,9 @@ pub(crate) fn left(shared: Shared, sessions: &Rc<Sessions>, params: &Value) {
         let answering = one.answering;
         let origin = one.origin;
         h.asks.keep(&one, back);
-        if shown {
-            if h.asks.of(answering).is_some() {
-                h.asks.notice_locked.insert(answering);
-                next = h.asks.freshen(answering).map(|line| (answering, line));
-            }
+        if shown && h.asks.of(answering).is_some() {
+            h.asks.notice_locked.insert(answering);
+            next = h.asks.freshen(answering).map(|line| (answering, line));
         }
         mark(h, answering);
         if origin != answering {
@@ -991,6 +989,12 @@ fn advance_from(one: &mut Waiting, from_key: bool, pointer_control: Option<&str>
     }
 }
 
+pub(crate) struct ActTarget<'a> {
+    pub id: SessionId,
+    pub token: &'a str,
+    pub generation: Option<u64>,
+}
+
 /// Does what the panel of the question `token` says. A question that is gone,
 /// that has just come to the front, or whose step no longer matches `step`
 /// takes nothing. Returns `true` when the action applied (so callers only
@@ -998,13 +1002,16 @@ fn advance_from(one: &mut Waiting, from_key: bool, pointer_control: Option<&str>
 pub(crate) fn act(
     shared: Shared,
     sessions: &Rc<Sessions>,
-    id: SessionId,
-    token: &str,
-    generation: Option<u64>,
+    target: ActTarget<'_>,
     step: Option<StepContext>,
     pointer_control: Option<&str>,
     act: Act,
 ) -> bool {
+    let ActTarget {
+        id,
+        token,
+        generation,
+    } = target;
     if matches!(act, Act::Noop) {
         return false;
     }

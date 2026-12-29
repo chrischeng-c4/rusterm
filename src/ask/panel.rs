@@ -12,7 +12,7 @@ use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action};
 
 use super::once::{once, whole};
-use super::window::{act, Act, StepContext, Waiting};
+use super::window::{act, Act, ActTarget, StepContext, Waiting};
 use crate::live::{RepeatKey, SessionId};
 use crate::look::{
     focusable, DIALOG, DONE, ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE,
@@ -128,9 +128,11 @@ impl Of {
             act(
                 of.shared,
                 &of.sessions,
-                of.id,
-                &of.token,
-                of.generation,
+                ActTarget {
+                    id: of.id,
+                    token: &of.token,
+                    generation: of.generation,
+                },
                 step,
                 None,
                 what.clone(),
@@ -151,9 +153,11 @@ impl Of {
             if !act(
                 of.shared,
                 &of.sessions,
-                of.id,
-                &of.token,
-                of.generation,
+                ActTarget {
+                    id: of.id,
+                    token: &of.token,
+                    generation: of.generation,
+                },
                 step,
                 pointer_control.as_deref(),
                 what.clone(),
@@ -247,9 +251,11 @@ impl Of {
             act(
                 of.shared,
                 &of.sessions,
-                of.id,
-                &of.token,
-                of.generation,
+                ActTarget {
+                    id: of.id,
+                    token: &of.token,
+                    generation: of.generation,
+                },
                 None,
                 None,
                 Act::Fold(true),
