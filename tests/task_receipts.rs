@@ -8109,3 +8109,507 @@ fn non_code_artifact_under_symlinked_dot_git_to_external_clean_repo_is_retained(
         "symlinked .git pointing to external clean repo MUST fail closed, got {reasons:?}"
     );
 }
+
+#[test]
+fn idempotency_snapshot_corruption_rejected_and_historical_replay_preserved() {
+    let ws = "ws-ic";
+    let console_id = "tab-console";
+    let repo1 = TempDir::new("ic-repo-1");
+    let repo2 = TempDir::new("ic-repo-2");
+    let (_, sha1) = init_repo_with_feature_branch(repo1.path(), "feat/ic-1");
+    let (_, sha2) = init_repo_with_feature_branch(repo2.path(), "feat/ic-2");
+    let tb1 = binding("tab-ic-1", AgentKind::Claude, 801, Some("conv-ic-1"), 1, 5);
+    let tb2 = binding("tab-ic-2", AgentKind::Claude, 802, Some("conv-ic-2"), 1, 5);
+    let tab1 = live_tab(ws, console_id, &tb1, repo1.path(), "feat/ic-1");
+    let tab2 = live_tab(ws, console_id, &tb2, repo2.path(), "feat/ic-2");
+    let service = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        live_owner(vec![tab1.clone(), tab2.clone()]),
+    );
+    let console = console_caller(ws, console_id);
+    let rev1 = code_rev(repo1.path(), "feat/ic-1", &sha1);
+    let rev2 = code_rev(repo2.path(), "feat/ic-2", &sha2);
+    let rev1_key = rev1.key();
+    let rev2_key = rev2.key();
+
+    // Task 1: assign -> submit -> Return (so d-ic-1 is now returned_terminal=true).
+    let a1_req = AssignRequest {
+        idempotency_key: "ic-a1".to_owned(),
+        task_id: "t-ic-1".to_owned(),
+        assignment_id: "a-ic-1".to_owned(),
+        worker_tab_id: tb1.tab_id.clone(),
+        work_kind: WorkKind::CodeChange,
+        summary: "task one".to_owned(),
+        claimed_caller_tab_id: None,
+        now_ms: 1_000,
+    };
+    let s1_req = SubmitReportRequest {
+        idempotency_key: "ic-s1".to_owned(),
+        task_id: "t-ic-1".to_owned(),
+        assignment_id: "a-ic-1".to_owned(),
+        delivery_id: "d-ic-1".to_owned(),
+        report_kind: ReportKind::Delivery,
+        checked_revision: rev1,
+        pr_hint: None,
+        checks: vec![],
+        evidence_refs: vec![],
+        unverified_parts: vec![],
+        summary: "delivery one".to_owned(),
+        claimed_caller_tab_id: None,
+        now_ms: 2_000,
+    };
+    let r1_req = ReviewRequest {
+        idempotency_key: "ic-r1".to_owned(),
+        decision_id: "dec-ic-1".to_owned(),
+        task_id: "t-ic-1".to_owned(),
+        assignment_id: "a-ic-1".to_owned(),
+        delivery_id: "d-ic-1".to_owned(),
+        reviewed_revision_key: rev1_key,
+        verdict: ReviewVerdict::Return,
+        reason_code: "needs_fix".to_owned(),
+        note: "return one".to_owned(),
+        current_workspace_console_tab_id: Some(console_id.to_owned()),
+        claimed_caller_tab_id: None,
+        now_ms: 3_000,
+    };
+    let a1 = service
+        .assign_task(
+            &console,
+            &worker_target(ws, &tb1.tab_id, Some(tb1.clone()), Some(repo1.path())),
+            a1_req.clone(),
+        )
+        .expect("assign 1");
+    let s1 = service
+        .submit_report(
+            &worker_caller(ws, tb1.clone(), Some(repo1.path())),
+            s1_req.clone(),
+        )
+        .expect("submit 1");
+    let r1 = service
+        .review_delivery(&console, r1_req.clone())
+        .expect("review 1 return");
+
+    // Task 2: assign -> submit -> Accept.
+    let a2_req = AssignRequest {
+        idempotency_key: "ic-a2".to_owned(),
+        task_id: "t-ic-2".to_owned(),
+        assignment_id: "a-ic-2".to_owned(),
+        worker_tab_id: tb2.tab_id.clone(),
+        work_kind: WorkKind::CodeChange,
+        summary: "task two".to_owned(),
+        claimed_caller_tab_id: None,
+        now_ms: 1_100,
+    };
+    let a2 = service
+        .assign_task(
+            &console,
+            &worker_target(ws, &tb2.tab_id, Some(tb2.clone()), Some(repo2.path())),
+            a2_req.clone(),
+        )
+        .expect("assign 2");
+    let s2 = service
+        .submit_report(
+            &worker_caller(ws, tb2.clone(), Some(repo2.path())),
+            SubmitReportRequest {
+                idempotency_key: "ic-s2".to_owned(),
+                task_id: "t-ic-2".to_owned(),
+                assignment_id: "a-ic-2".to_owned(),
+                delivery_id: "d-ic-2".to_owned(),
+                report_kind: ReportKind::Delivery,
+                checked_revision: rev2,
+                pr_hint: None,
+                checks: vec![],
+                evidence_refs: vec![],
+                unverified_parts: vec![],
+                summary: "delivery two".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 2_100,
+            },
+        )
+        .expect("submit 2");
+    let r2 = service
+        .review_delivery(
+            &console,
+            ReviewRequest {
+                idempotency_key: "ic-r2".to_owned(),
+                decision_id: "dec-ic-2".to_owned(),
+                task_id: "t-ic-2".to_owned(),
+                assignment_id: "a-ic-2".to_owned(),
+                delivery_id: "d-ic-2".to_owned(),
+                reviewed_revision_key: rev2_key,
+                verdict: ReviewVerdict::Accept,
+                reason_code: "ok".to_owned(),
+                note: "accept two".to_owned(),
+                current_workspace_console_tab_id: Some(console_id.to_owned()),
+                claimed_caller_tab_id: None,
+                now_ms: 3_100,
+            },
+        )
+        .expect("review 2 accept");
+
+    // Positive controls: legitimate historical replays return initial values even after
+    // task 1 moved to Returned (d-ic-1.returned_terminal=true) and task 2 moved to Accepted.
+    let replayed_a1 = service
+        .assign_task(
+            &console,
+            &worker_target(ws, &tb1.tab_id, Some(tb1.clone()), Some(repo1.path())),
+            a1_req.clone(),
+        )
+        .expect("replay assign 1");
+    assert_eq!(replayed_a1, a1);
+    assert_eq!(replayed_a1.state, TaskState::Assigned);
+    let replayed_s1 = service
+        .submit_report(
+            &worker_caller(ws, tb1.clone(), Some(repo1.path())),
+            s1_req.clone(),
+        )
+        .expect("replay submit 1");
+    assert_eq!(replayed_s1, s1);
+    assert!(!replayed_s1.returned_terminal);
+    assert_eq!(
+        service
+            .review_delivery(&console, r1_req.clone())
+            .expect("replay review 1"),
+        r1
+    );
+    let replayed_a2 = service
+        .assign_task(
+            &console,
+            &worker_target(ws, &tb2.tab_id, Some(tb2.clone()), Some(repo2.path())),
+            a2_req,
+        )
+        .expect("replay assign 2");
+    assert_eq!(replayed_a2, a2);
+    assert_eq!(replayed_a2.state, TaskState::Assigned);
+
+    let base_json = service.store().snapshot_json().expect("base snapshot json");
+    let verifier = MapPrVerifier::new(vec![
+        (
+            "feat/ic-1",
+            PrLookupOutcome::Merged {
+                pr_number: 801,
+                head_oid: sha1,
+            },
+        ),
+        (
+            "feat/ic-2",
+            PrLookupOutcome::Merged {
+                pr_number: 802,
+                head_oid: sha2,
+            },
+        ),
+    ]);
+
+    let a2_json = serde_json::to_string(&a2).expect("a2 json");
+    let s2_json = serde_json::to_string(&s2).expect("s2 json");
+    let r2_json = serde_json::to_string(&r2).expect("r2 json");
+    let mut missing_task = a2;
+    missing_task.task_id = "missing-task-id".to_owned();
+    let missing_task_json = serde_json::to_string(&missing_task).expect("missing task json");
+
+    type CorruptCase = (&'static str, &'static str, Box<dyn FnOnce(&mut StoreSnapshot)>);
+    let cases: Vec<CorruptCase> = vec![
+        (
+            "review response swapped",
+            "review",
+            Box::new(move |snap| {
+                if let Some(rec) = snap.idempotency.iter_mut().find(|r| r.key == "ic-r1") {
+                    rec.entry.response_json = r2_json;
+                }
+            }),
+        ),
+        (
+            "duplicate full scope+key",
+            "assign",
+            Box::new(|snap| {
+                let dup = snap.idempotency[0].clone();
+                snap.idempotency.push(dup);
+            }),
+        ),
+        (
+            "assign response swapped",
+            "assign",
+            Box::new(move |snap| {
+                if let Some(rec) = snap.idempotency.iter_mut().find(|r| r.key == "ic-a1") {
+                    rec.entry.response_json = a2_json;
+                }
+            }),
+        ),
+        (
+            "submit response swapped",
+            "submit",
+            Box::new(move |snap| {
+                if let Some(rec) = snap.idempotency.iter_mut().find(|r| r.key == "ic-s1") {
+                    rec.entry.response_json = s2_json;
+                }
+            }),
+        ),
+        (
+            "unknown op_kind",
+            "assign",
+            Box::new(|snap| {
+                if let Some(rec) = snap.idempotency.iter_mut().find(|r| r.key == "ic-a1") {
+                    rec.op_kind = "delete".to_owned();
+                }
+            }),
+        ),
+        (
+            "wrong caller_tab_id",
+            "review",
+            Box::new(|snap| {
+                if let Some(rec) = snap.idempotency.iter_mut().find(|r| r.key == "ic-r1") {
+                    rec.caller_tab_id = "tab-wrong-caller".to_owned();
+                }
+            }),
+        ),
+        (
+            "wrong profile_id",
+            "assign",
+            Box::new(|snap| {
+                if let Some(rec) = snap.idempotency.iter_mut().find(|r| r.key == "ic-a1") {
+                    rec.profile_id = "other-profile".to_owned();
+                }
+            }),
+        ),
+        (
+            "wrong workspace_key",
+            "assign",
+            Box::new(|snap| {
+                if let Some(rec) = snap.idempotency.iter_mut().find(|r| r.key == "ic-a1") {
+                    rec.workspace_key = "ws-other".to_owned();
+                }
+            }),
+        ),
+        (
+            "invalid fingerprint",
+            "assign",
+            Box::new(|snap| {
+                if let Some(rec) = snap.idempotency.iter_mut().find(|r| r.key == "ic-a1") {
+                    rec.entry.fingerprint = "not-a-sha256".to_owned();
+                }
+            }),
+        ),
+        (
+            "valid-format changed fingerprint",
+            "assign",
+            Box::new(|snap| {
+                if let Some(rec) = snap.idempotency.iter_mut().find(|r| r.key == "ic-a1") {
+                    rec.entry.fingerprint = "f".repeat(64);
+                }
+            }),
+        ),
+        (
+            "changed valid key",
+            "assign",
+            Box::new(|snap| {
+                if let Some(rec) = snap.idempotency.iter_mut().find(|r| r.key == "ic-a1") {
+                    rec.key = "ic-a1-renamed".to_owned();
+                }
+            }),
+        ),
+        (
+            "corrupt response_json",
+            "assign",
+            Box::new(|snap| {
+                if let Some(rec) = snap.idempotency.iter_mut().find(|r| r.key == "ic-a1") {
+                    rec.entry.response_json = "{broken".to_owned();
+                }
+            }),
+        ),
+        (
+            "missing referenced record",
+            "assign",
+            Box::new(move |snap| {
+                if let Some(rec) = snap.idempotency.iter_mut().find(|r| r.key == "ic-a1") {
+                    rec.entry.response_json = missing_task_json;
+                }
+            }),
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for (label, retry_op, mutate) in cases {
+        let mut corrupt_snap: StoreSnapshot =
+            serde_json::from_str(&base_json).expect("parse base snapshot");
+        mutate(&mut corrupt_snap);
+        let raw_corrupt = serde_json::to_string(&corrupt_snap).expect("serialize corrupt");
+        assert_eq!(corrupt_snap.schema_version, 1, "case '{label}'");
+        assert_ne!(raw_corrupt, base_json, "case '{label}' must actually mutate snapshot");
+
+        if !matches!(
+            MemoryStore::restore_from_json(&raw_corrupt),
+            Err(ReceiptError::StoreCorrupt)
+        ) {
+            failures.push(format!(
+                "case '{label}': restore_from_json must reject with StoreCorrupt"
+            ));
+        }
+
+        let store = MemoryStore::restore_from_json(&base_json).expect("restore base");
+        store.mutate_snapshot_for_test(|s| *s = corrupt_snap.clone());
+        let svc = TaskReceiptService::new_with_live_resolver(
+            store,
+            live_owner(vec![tab1.clone(), tab2.clone()]),
+        );
+
+        let retry_res = match retry_op {
+            "assign" => svc
+                .assign_task(
+                    &console,
+                    &worker_target(ws, &tb1.tab_id, Some(tb1.clone()), Some(repo1.path())),
+                    a1_req.clone(),
+                )
+                .map(|_| ()),
+            "submit" => svc
+                .submit_report(
+                    &worker_caller(ws, tb1.clone(), Some(repo1.path())),
+                    s1_req.clone(),
+                )
+                .map(|_| ()),
+            "review" => svc.review_delivery(&console, r1_req.clone()).map(|_| ()),
+            other => unreachable!("unexpected op: {other}"),
+        };
+        if retry_res != Err(ReceiptError::StoreCorrupt) {
+            failures.push(format!(
+                "case '{label}': same-key {retry_op} retry must fail with StoreCorrupt, got {retry_res:?}"
+            ));
+        }
+
+        let eval = evaluate_candidates(&svc, &verifier, &[tab1.clone(), tab2.clone()]);
+        if eval.store_error != Some(ReceiptError::StoreCorrupt) || !eval.eligible.is_empty() {
+            failures.push(format!(
+                "case '{label}': evaluate_candidates must reject with StoreCorrupt and 0 eligible, got err={:?}, eligible={}",
+                eval.store_error,
+                eval.eligible.len()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn corrupt_store_blocks_review_and_skips_with_write_tx_callback() {
+    use std::sync::atomic::AtomicBool;
+
+    let ws = "ws-corrupt-tx";
+    let console_id = "tab-console";
+    let repo = TempDir::new("corrupt-tx-repo");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/corrupt-tx");
+    let tb = binding("tab-cor-1", AgentKind::Agy, 803, Some("conv-cor-1"), 1, 5);
+    let tab = live_tab(ws, console_id, &tb, repo.path(), "feat/corrupt-tx");
+    let service =
+        TaskReceiptService::new_with_live_resolver(MemoryStore::new(), live_owner(vec![tab]));
+    let console = console_caller(ws, console_id);
+    let rev = code_rev(repo.path(), "feat/corrupt-tx", &sha);
+    let rev_key = rev.key();
+
+    service
+        .assign_task(
+            &console,
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: "cor-a1".to_owned(),
+                task_id: "t-cor-1".to_owned(),
+                assignment_id: "a-cor-1".to_owned(),
+                worker_tab_id: tb.tab_id.clone(),
+                work_kind: WorkKind::CodeChange,
+                summary: "seed for corrupt tx".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("assign");
+    service
+        .submit_report(
+            &worker_caller(ws, tb, Some(repo.path())),
+            SubmitReportRequest {
+                idempotency_key: "cor-s1".to_owned(),
+                task_id: "t-cor-1".to_owned(),
+                assignment_id: "a-cor-1".to_owned(),
+                delivery_id: "d-cor-1".to_owned(),
+                report_kind: ReportKind::Delivery,
+                checked_revision: rev,
+                pr_hint: None,
+                checks: vec![],
+                evidence_refs: vec![],
+                unverified_parts: vec![],
+                summary: "submitted".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 2_000,
+            },
+        )
+        .expect("submit");
+
+    // Inject dangling latest_decision_id on a Submitted task.
+    service.store().mutate_snapshot_for_test(|snap| {
+        if let Some(task) = snap
+            .tasks
+            .get_mut("default")
+            .and_then(|m| m.get_mut("t-cor-1"))
+        {
+            task.latest_decision_id = Some("missing-dec".to_owned());
+        }
+    });
+
+    // Collect all observations before asserting so no early panic hides another gap.
+    let callback_ran = AtomicBool::new(false);
+    let tx_err = service.store().with_write_tx(|_| {
+        callback_ran.store(true, Ordering::SeqCst);
+        Ok(())
+    });
+    let ran = callback_ran.load(Ordering::SeqCst);
+
+    let rev_err = service.review_delivery(
+        &console,
+        ReviewRequest {
+            idempotency_key: "cor-r1".to_owned(),
+            decision_id: "dec-cor-1".to_owned(),
+            task_id: "t-cor-1".to_owned(),
+            assignment_id: "a-cor-1".to_owned(),
+            delivery_id: "d-cor-1".to_owned(),
+            reviewed_revision_key: rev_key,
+            verdict: ReviewVerdict::Accept,
+            reason_code: "ok".to_owned(),
+            note: "should fail".to_owned(),
+            current_workspace_console_tab_id: Some(console_id.to_owned()),
+            claimed_caller_tab_id: None,
+            now_ms: 3_000,
+        },
+    );
+
+    let mut dec_exists = false;
+    let mut key_exists = false;
+    let mut dangling_preserved = false;
+    service.store().mutate_snapshot_for_test(|snap| {
+        dec_exists = snap.get_decision("default", "dec-cor-1").is_some();
+        key_exists = snap.idempotency.iter().any(|r| r.key == "cor-r1");
+        dangling_preserved = snap
+            .get_task("default", "t-cor-1")
+            .is_some_and(|t| t.latest_decision_id.as_deref() == Some("missing-dec"));
+    });
+
+    let mut failures = Vec::new();
+    if tx_err != Err(ReceiptError::StoreCorrupt) {
+        failures.push(format!(
+            "with_write_tx must return Err(StoreCorrupt), got {tx_err:?}"
+        ));
+    }
+    if ran {
+        failures.push("with_write_tx MUST NOT execute callback on corrupt store".to_owned());
+    }
+    if rev_err != Err(ReceiptError::StoreCorrupt) {
+        failures.push(format!(
+            "review_delivery must return Err(StoreCorrupt), got {rev_err:?}"
+        ));
+    }
+    if dec_exists {
+        failures.push("review_delivery MUST NOT create dec-cor-1 on corrupt store".to_owned());
+    }
+    if key_exists {
+        failures.push("review_delivery MUST NOT create cor-r1 idempotency key".to_owned());
+    }
+    if !dangling_preserved {
+        failures.push("dangling latest_decision_id must remain untouched".to_owned());
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
