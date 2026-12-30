@@ -1439,7 +1439,8 @@ mod tests {
         let priv_dir = PrivateSockDir::new("checked-busy");
         let server = DaemonServer::start(&priv_dir.socket).unwrap();
         let client = Arc::new(DaemonClient::connect(&priv_dir.socket).unwrap());
-        let options = SpawnOptions::new("/bin/cat", "/");
+        let mut options = SpawnOptions::new("/bin/cat", "/");
+        crate::home::Alone::alone(&mut options);
         let request = SpawnSessionRequest::from_options("w".into(), options, false);
         let id = client.spawn_session(request).unwrap().id;
 
@@ -1474,7 +1475,8 @@ mod tests {
         let priv_dir = PrivateSockDir::new("checked-cancel");
         let server = DaemonServer::start(&priv_dir.socket).unwrap();
         let client = Arc::new(DaemonClient::connect(&priv_dir.socket).unwrap());
-        let options = SpawnOptions::new("/bin/cat", "/");
+        let mut options = SpawnOptions::new("/bin/cat", "/");
+        crate::home::Alone::alone(&mut options);
         let request = SpawnSessionRequest::from_options("w".into(), options, false);
         let id = client.spawn_session(request).unwrap().id;
         let told = Arc::<Told>::default();

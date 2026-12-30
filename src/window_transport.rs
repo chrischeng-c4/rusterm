@@ -1871,10 +1871,8 @@ mod tests {
             let dir = (0..64)
                 .find_map(|_| {
                     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-                    let d = PathBuf::from(format!(
-                        "/tmp/rt-wt-hi-{}-{label}-{n}",
-                        std::process::id()
-                    ));
+                    let d =
+                        PathBuf::from(format!("/tmp/rt-wt-hi-{}-{label}-{n}", std::process::id()));
                     match std::fs::DirBuilder::new().mode(0o700).create(&d) {
                         Ok(()) => Some(d),
                         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
@@ -1907,7 +1905,8 @@ mod tests {
         let priv_dir = PrivateSockDir::new(label);
         let capture = priv_dir.dir.join("got.bin");
         let ready = priv_dir.dir.join("ready");
-        let script = format!("stty raw -echo; printf '{init_seq}'; printf R > \"$2\"; exec cat > \"$1\"");
+        let script =
+            format!("stty raw -echo; printf '{init_seq}'; printf R > \"$2\"; exec cat > \"$1\"");
         let mut options = SpawnOptions::new("/bin/sh", &priv_dir.dir).args([
             "-c",
             &script,
@@ -1916,8 +1915,12 @@ mod tests {
             ready.to_str().expect("utf8 ready path"),
         ]);
         crate::home::Alone::alone(&mut options);
-        options.env.push(("HOME".into(), priv_dir.dir.clone().into()));
-        options.env.push(("TMPDIR".into(), priv_dir.dir.clone().into()));
+        options
+            .env
+            .push(("HOME".into(), priv_dir.dir.clone().into()));
+        options
+            .env
+            .push(("TMPDIR".into(), priv_dir.dir.clone().into()));
         options.env.push(("PATH".into(), "/usr/bin:/bin".into()));
         let server = DaemonServer::start(&priv_dir.socket).unwrap();
         let client = Arc::new(DaemonClient::connect(&priv_dir.socket).unwrap());
@@ -1957,6 +1960,21 @@ mod tests {
 
         let got = std::fs::read(&capture).unwrap();
         let seq_after = client.program_status(id).unwrap().user_input_seq;
+        let win_half_before_enter = tab.input.half_written();
+        let daemon_half_before_enter = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+
+        tab.write_user(b"\r").unwrap();
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+        let win_half_after_enter = tab.input.half_written();
+        let daemon_half_after_enter = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
         server.shutdown();
 
         assert_eq!(
@@ -1968,6 +1986,14 @@ mod tests {
             seq_before + 1,
             "human Live::paste_text must increment user_input_seq (before={seq_before}, after={seq_after})"
         );
+        assert!(
+            win_half_before_enter && daemon_half_before_enter,
+            "human paste without Enter must mark half_written true on window ({win_half_before_enter}) and daemon ({daemon_half_before_enter})"
+        );
+        assert!(
+            !win_half_after_enter && !daemon_half_after_enter,
+            "human Enter after paste must clear half_written on window ({win_half_after_enter}) and daemon ({daemon_half_after_enter})"
+        );
     }
 
     #[test]
@@ -1976,11 +2002,30 @@ mod tests {
             attached_capture("stale-key", "\\033[?1h");
         let id = tab.id;
         tab.set_shown(true);
-        until("initial current screen", || {
-            tab.is_current() && is_quiet(&readers, id)
+        until("initial current screen with app cursor", || {
+            tab.is_current()
+                && is_quiet(&readers, id)
+                && client.snapshot(id).unwrap().application_cursor
         });
         waits_long(&tab);
         let tab = Arc::new(tab);
+        let seq_before = client.program_status(id).unwrap().user_input_seq;
+
+        // Mutate mirror to stale application_cursor=false BEFORE constructing
+        // Live so Live::shown does not retain the old Arc's true value.
+        let screen = lock(&tab.mirror.screen);
+        let mut stale_snap = (**screen).clone();
+        stale_snap.application_cursor = false;
+        drop(screen);
+        *lock(&tab.mirror.screen) = Arc::new(stale_snap);
+        tab.mirror.old.store(true, Ordering::Release);
+        assert!(
+            !tab.snapshot().application_cursor
+                && client.snapshot(id).unwrap().application_cursor,
+            "mirror application_cursor (false) must differ from daemon (true)"
+        );
+        assert!(!tab.is_current(), "mirror must be stale before sending key");
+
         let live = crate::live::Live::from_transport(
             id,
             Arc::default(),
@@ -1989,12 +2034,9 @@ mod tests {
             Arc::clone(&tab) as Arc<dyn SessionTransport>,
             surface_platform::Clipboard::memory(),
         );
-        let seq_before = client.program_status(id).unwrap().user_input_seq;
-
-        // Hold screen lock while marking mirror stale to avoid reader race.
         let screen = lock(&tab.mirror.screen);
         tab.mirror.old.store(true, Ordering::Release);
-        assert!(!tab.is_current(), "mirror must be stale before sending key");
+        assert!(!tab.is_current(), "mirror must stay stale when sending key");
         let press = surface_app::KeyPress::new(
             surface_app::Key::ArrowUp,
             surface_app::Modifiers::default(),
@@ -2004,11 +2046,15 @@ mod tests {
         drop(screen);
 
         assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
-        until("captured app-cursor ArrowUp", || {
-            std::fs::read(&capture).is_ok_and(|b| !b.is_empty())
-        });
-
-        let got = std::fs::read(&capture).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut got = Vec::new();
+        while Instant::now() < deadline {
+            got = std::fs::read(&capture).unwrap_or_default();
+            if !got.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         let seq_after = client.program_status(id).unwrap().user_input_seq;
         server.shutdown();
 
@@ -2020,6 +2066,127 @@ mod tests {
             seq_after,
             seq_before + 1,
             "human stale-mirror key must increment user_input_seq (before={seq_before}, after={seq_after})"
+        );
+    }
+
+    #[test]
+    fn human_mixed_inputs_while_loop_holds_lock_replay_once_in_order_and_track_half_written() {
+        let (_priv_dir, capture, server, client, readers, tab) =
+            attached_capture("held-mixed", "\\033[?2004h\\033[?1h");
+        let id = tab.id;
+        tab.set_shown(true);
+        until("bracketed paste and app cursor ready", || {
+            tab.is_current()
+                && is_quiet(&readers, id)
+                && tab.snapshot().bracketed_paste
+                && client.snapshot(id).unwrap().application_cursor
+        });
+        waits_long(&tab);
+        let tab = Arc::new(tab);
+        let seq_before = client.program_status(id).unwrap().user_input_seq;
+
+        // Mutate mirror to stale application_cursor=false BEFORE constructing
+        // Live so Live::shown does not retain the old Arc's true value.
+        {
+            let mut screen = lock(&tab.mirror.screen);
+            Arc::make_mut(&mut *screen).application_cursor = false;
+            tab.mirror.old.store(true, Ordering::Release);
+        }
+        assert!(
+            !tab.snapshot().application_cursor
+                && client.snapshot(id).unwrap().application_cursor,
+            "mirror application_cursor (false) must differ from daemon (true)"
+        );
+        assert!(!tab.is_current(), "mirror must be stale before creating Live");
+
+        let live = crate::live::Live::from_transport(
+            id,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::clone(&tab) as Arc<dyn SessionTransport>,
+            surface_platform::Clipboard::memory(),
+        );
+
+        let held = server
+            .state()
+            .try_acquire_loop_delivery_lock(id)
+            .expect("acquire loop delivery lock");
+
+        // 1. Normal human key H
+        tab.write_user(b"H").unwrap();
+        // 2. Human paste_text
+        live.paste_text(Some("hi".into()), None);
+        // 3. Stale-mirror ArrowUp while mirror remains stale with application_cursor=false
+        {
+            let screen = lock(&tab.mirror.screen);
+            tab.mirror.old.store(true, Ordering::Release);
+            assert!(!tab.is_current(), "mirror must be stale before ArrowUp");
+            let press = surface_app::KeyPress::new(
+                surface_app::Key::ArrowUp,
+                surface_app::Modifiers::default(),
+            );
+            let send = live.key(&press).expect("ArrowUp must produce a key action");
+            send();
+            drop(screen);
+        }
+        // 4. Normal human key T
+        tab.write_user(b"T").unwrap();
+
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+        let during_bytes = std::fs::read(&capture).unwrap_or_default();
+        let seq_during = client.program_status(id).unwrap().user_input_seq;
+
+        // Release loop delivery lock -> buffered human inputs must replay in order once.
+        drop(held);
+
+        let expected = b"H\x1b[200~hi\x1b[201~\x1bOAT";
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut got = Vec::new();
+        while Instant::now() < deadline {
+            got = std::fs::read(&capture).unwrap_or_default();
+            if got.len() >= expected.len() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let win_half_before_enter = tab.input.half_written();
+        let daemon_half_before_enter = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+
+        tab.write_user(b"\r").unwrap();
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+        let win_half_after_enter = tab.input.half_written();
+        let daemon_half_after_enter = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+        server.shutdown();
+
+        assert!(
+            during_bytes.is_empty(),
+            "no human bytes may reach PTY while loop holds delivery lock (got {during_bytes:?})"
+        );
+        assert_eq!(
+            seq_during,
+            seq_before + 4,
+            "all 4 human inputs must bump user_input_seq while buffered (before={seq_before}, during={seq_during})"
+        );
+        assert_eq!(
+            got, expected,
+            "buffered human inputs must replay exactly once and in exact order after unlock (got {got:?})"
+        );
+        assert!(
+            win_half_before_enter && daemon_half_before_enter,
+            "half_written must be true on both window ({win_half_before_enter}) and daemon ({daemon_half_before_enter}) before Enter"
+        );
+        assert!(
+            !win_half_after_enter && !daemon_half_after_enter,
+            "half_written must be false on both window ({win_half_after_enter}) and daemon ({daemon_half_after_enter}) after Enter"
         );
     }
 }
