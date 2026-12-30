@@ -9513,3 +9513,274 @@ fn submit_rejects_when_console_changed_before_or_during_lock_wait_and_retry_reje
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn submit_retry_rejects_when_both_owner_and_caller_advanced_input_seq() {
+    let ws = "ws-fresh-seq";
+    let console_id = "tab-console";
+    let repo = TempDir::new("fresh-seq-repo");
+    fs::set_permissions(repo.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/fresh-seq");
+    let tb_seq5 = binding("tab-fs", AgentKind::Claude, 951, Some("conv-fs"), 1, 5);
+    let mut tb_seq6 = tb_seq5.clone();
+    tb_seq6.input_seq = 6;
+    let tab = live_tab(ws, console_id, &tb_seq5, repo.path(), "feat/fresh-seq");
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let service = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    );
+
+    service
+        .assign_task(
+            &console_caller(ws, console_id),
+            &worker_target(
+                ws,
+                &tb_seq5.tab_id,
+                Some(tb_seq5.clone()),
+                Some(repo.path()),
+            ),
+            AssignRequest {
+                idempotency_key: "a-fs-1".to_owned(),
+                task_id: "t-fs-1".to_owned(),
+                assignment_id: "a-fs-1".to_owned(),
+                worker_tab_id: "tab-fs".to_owned(),
+                work_kind: WorkKind::CodeChange,
+                summary: "assign at seq 5".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("assign");
+
+    let req = SubmitReportRequest {
+        idempotency_key: "s-fs-1".to_owned(),
+        task_id: "t-fs-1".to_owned(),
+        assignment_id: "a-fs-1".to_owned(),
+        delivery_id: "d-fs-1".to_owned(),
+        report_kind: ReportKind::Delivery,
+        checked_revision: code_rev(repo.path(), "feat/fresh-seq", &sha),
+        pr_hint: None,
+        checks: vec![],
+        evidence_refs: vec![],
+        unverified_parts: vec![],
+        summary: "delivery at seq 5".to_owned(),
+        claimed_caller_tab_id: None,
+        now_ms: 2_000,
+    };
+
+    let delivered = service
+        .submit_report(
+            &worker_caller(ws, tb_seq5.clone(), Some(repo.path())),
+            req.clone(),
+        )
+        .expect("initial submit at seq 5");
+    assert_eq!(delivered.binding.input_seq, 5);
+
+    // Positive control: identical retry at seq 5 replays exact delivery.
+    assert_eq!(
+        service
+            .submit_report(&worker_caller(ws, tb_seq5, Some(repo.path())), req.clone())
+            .expect("retry at seq 5 replays"),
+        delivered
+    );
+
+    // Both owner AND server-derived caller binding now report input_seq = 6.
+    owner.mutate_tab("tab-fs", |t| {
+        t.input_seq = 6;
+    });
+    let retry_seq6 = service.submit_report(&worker_caller(ws, tb_seq6, Some(repo.path())), req);
+    assert!(
+        retry_seq6.is_err(),
+        "retry with both owner and caller at input_seq=6 MUST NOT replay seq=5 delivery, got {retry_seq6:?}"
+    );
+    let stored = service
+        .store()
+        .get_delivery("default", "d-fs-1")
+        .expect("get delivery")
+        .expect("delivery exists");
+    assert_eq!(stored.binding.input_seq, 5);
+    assert_eq!(
+        service.get_task("default", "t-fs-1").expect("task").state,
+        TaskState::Submitted
+    );
+}
+
+#[test]
+fn git_verify_rejects_nested_core_worktree_pointing_to_ancestor_b() {
+    let dir = TempDir::new("nested-cwt-anc");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    // B is a clean git repo ignoring `work/`.
+    let repo_b = dir.path().join("repo-b");
+    let (base_sha, _) = init_repo_with_feature_branch(&repo_b, "feat/anc");
+    fs::write(repo_b.join(".gitignore"), "work/\n").expect("write gitignore");
+    git(&repo_b, &["add", ".gitignore"]);
+    git(&repo_b, &["commit", "-m", "ignore work/"]);
+    let sha_b = git(&repo_b, &["rev-parse", "HEAD"]);
+    let readme_bytes = fs::read(repo_b.join("README.md")).expect("read README.md");
+    let readme_sha = sha256_hex(&readme_bytes);
+
+    // A = B/work has its own `.git` repo, same branch & HEAD, local `core.worktree = B`,
+    // and a real untracked dirty file ignored by B.
+    let repo_a = repo_b.join("work");
+    let clone_out = Command::new("git")
+        .args(["clone", "--branch", "feat/anc"])
+        .arg(&repo_b)
+        .arg(&repo_a)
+        .output()
+        .expect("clone B into B/work");
+    assert!(clone_out.status.success(), "clone into B/work failed");
+    git(
+        &repo_a,
+        &["update-ref", "refs/remotes/origin/main", &base_sha],
+    );
+    git(
+        &repo_a,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    let canon_b = fs::canonicalize(&repo_b).expect("canon B");
+    git(
+        &repo_a,
+        &["config", "core.worktree", &canon_b.to_string_lossy()],
+    );
+    fs::write(repo_a.join("wip.tmp"), "dirty A\n").expect("dirty A");
+
+    // Preconditions: git -C A resolves to B and status looks completely clean.
+    let toplevel = git(&repo_a, &["rev-parse", "--show-toplevel"]);
+    assert_eq!(
+        fs::canonicalize(toplevel).expect("canon toplevel"),
+        canon_b,
+        "git -C A rev-parse --show-toplevel must resolve to ancestor B"
+    );
+    assert!(
+        git(
+            &repo_a,
+            &["status", "--porcelain=v1", "--untracked-files=all", "-z"],
+        )
+        .is_empty(),
+        "redirected git -C A status looks clean"
+    );
+
+    let merged = MapPrVerifier::new(vec![(
+        "feat/anc",
+        PrLookupOutcome::Merged {
+            pr_number: 97,
+            head_oid: sha_b.clone(),
+        },
+    )]);
+
+    // Positive control: legitimate clean linked git worktree (.git file, not symlink) passes.
+    let wt_dir = dir.path().join("linked-wt");
+    git(
+        &repo_b,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/anc-wt",
+            &wt_dir.to_string_lossy(),
+            &sha_b,
+        ],
+    );
+    let merged_wt = MapPrVerifier::new(vec![(
+        "feat/anc-wt",
+        PrLookupOutcome::Merged {
+            pr_number: 98,
+            head_oid: sha_b.clone(),
+        },
+    )]);
+    assert!(verify_code_delivery(&wt_dir, "feat/anc-wt", &sha_b, None, &merged_wt).is_empty());
+    assert!(verify_non_code_artifact(&wt_dir, Path::new("README.md"), &readme_sha).is_empty());
+
+    // Negative: A = B/work MUST NOT pass code or non-code verification.
+    let code_reasons = verify_code_delivery(&repo_a, "feat/anc", &sha_b, None, &merged);
+    let art_reasons = verify_non_code_artifact(&repo_a, Path::new("README.md"), &readme_sha);
+    let mut failures = Vec::new();
+    if code_reasons.is_empty() {
+        failures.push(
+            "verify_code_delivery MUST reject A=B/work when core.worktree points to ancestor B"
+                .to_owned(),
+        );
+    }
+    if art_reasons.is_empty() {
+        failures.push(
+            "verify_non_code_artifact MUST reject A=B/work when core.worktree points to ancestor B"
+                .to_owned(),
+        );
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn assign_rejects_regressing_generation_after_higher_generation_recorded() {
+    let ws = "ws-regress-gen";
+    let console_id = "tab-console";
+    let repo = TempDir::new("regress-gen-repo");
+    fs::set_permissions(repo.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let (_, _) = init_repo_with_feature_branch(repo.path(), "feat/regress-gen");
+    let tb1 = binding("tab-rg", AgentKind::Agy, 952, Some("conv-rg"), 1, 5);
+    let tb2 = binding("tab-rg", AgentKind::Agy, 952, Some("conv-rg"), 2, 5);
+    let tab = live_tab(ws, console_id, &tb1, repo.path(), "feat/regress-gen");
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let service = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    );
+    let console = console_caller(ws, console_id);
+
+    // Assign gen 2 first while owner is still at active_task_generation = 1.
+    service
+        .assign_task(
+            &console,
+            &worker_target(ws, &tb2.tab_id, Some(tb2.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: "a-rg-2".to_owned(),
+                task_id: "t-rg-2".to_owned(),
+                assignment_id: "a-rg-2".to_owned(),
+                worker_tab_id: "tab-rg".to_owned(),
+                work_kind: WorkKind::CodeChange,
+                summary: "higher gen 2 task".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("assign gen 2");
+
+    // Attempting to assign older gen 1 MUST NOT succeed or overwrite latest_task_for_tab.
+    let stale_res = service.assign_task(
+        &console,
+        &worker_target(ws, &tb1.tab_id, Some(tb1.clone()), Some(repo.path())),
+        AssignRequest {
+            idempotency_key: "a-rg-1".to_owned(),
+            task_id: "t-rg-1".to_owned(),
+            assignment_id: "a-rg-1".to_owned(),
+            worker_tab_id: "tab-rg".to_owned(),
+            work_kind: WorkKind::CodeChange,
+            summary: "regressing gen 1 task".to_owned(),
+            claimed_caller_tab_id: None,
+            now_ms: 2_000,
+        },
+    );
+    assert!(
+        stale_res.is_err(),
+        "assign_task for gen 1 MUST reject after gen 2 is already recorded, got {stale_res:?}"
+    );
+    assert_eq!(
+        service.get_task("default", "t-rg-1"),
+        Err(ReceiptError::NotFound)
+    );
+    assert_eq!(
+        service
+            .store()
+            .latest_task_for_tab("default", "tab-rg")
+            .expect("latest task")
+            .map(|t| t.task_id),
+        Some("t-rg-2".to_owned()),
+        "regressing gen 1 MUST NOT overwrite latest_task_for_tab"
+    );
+}
