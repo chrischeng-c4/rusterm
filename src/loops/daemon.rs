@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::{
     AttemptSource, DeliveryOutcome, EnterConfirm, JobIdentity, LoopBinding, LoopEngine, LoopError,
-    LoopStore, PreEnterObservation, TabObservation, UnknownResolution,
+    LoopStore, PreEnterObservation, TabObservation, UnknownResolution, WaitWatch,
 };
 
 /// Result of one daemon-driven delivery attempt.
@@ -95,7 +95,7 @@ impl DaemonLoopDriver {
         source: AttemptSource,
         now_ms: u64,
         port: &dyn LoopTabPort,
-    ) -> (Result<LoopRunResult, LoopError>, bool) {
+    ) -> (Result<LoopRunResult, LoopError>, WaitWatch) {
         self.deliver_due_once_with_hook_and_watch(
             loop_id,
             source,
@@ -130,14 +130,14 @@ impl DaemonLoopDriver {
         now_ms: u64,
         port: &dyn LoopTabPort,
         after_paste: F,
-    ) -> (Result<LoopRunResult, LoopError>, bool)
+    ) -> (Result<LoopRunResult, LoopError>, WaitWatch)
     where
         F: FnOnce(&mut LoopEngine, &dyn LoopTabPort),
     {
         let obs = port.observe();
         let (prompt, expected_binding) = {
             let Some(rec) = self.engine.get(loop_id) else {
-                return (Err(LoopError::NotFound(loop_id.into())), false);
+                return (Err(LoopError::NotFound(loop_id.into())), WaitWatch::None);
             };
             (rec.prompt.clone(), rec.binding.clone())
         };
@@ -153,7 +153,7 @@ impl DaemonLoopDriver {
             self.store.as_ref(),
         ) {
             Ok(ticket) => ticket,
-            Err((err, wait_for_input_clear)) => return (Err(err), wait_for_input_clear),
+            Err((err, wait_watch)) => return (Err(err), wait_watch),
         };
         let expected_job = ticket.expected_job();
 
@@ -203,7 +203,7 @@ impl DaemonLoopDriver {
             },
         ) {
             Ok(outcome) => outcome,
-            Err(err) => return (Err(err), false),
+            Err(err) => return (Err(err), WaitWatch::None),
         };
 
         // Always drain and return human keys buffered during delivery,
@@ -215,7 +215,7 @@ impl DaemonLoopDriver {
                 outcome,
                 enter_report_seq: enter_report_seq.get(),
             }),
-            false,
+            WaitWatch::None,
         )
     }
 

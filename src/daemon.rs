@@ -1203,6 +1203,35 @@ struct LoopInputBox {
     menu: bool,
 }
 
+fn is_loop_watch_satisfied(session: &ManagedSession, kind: crate::loops::WaitWatch) -> bool {
+    use crate::loops::WaitWatch;
+
+    match kind {
+        WaitWatch::None => false,
+        WaitWatch::InputClear => is_loop_input_box_clear(session),
+        WaitWatch::BracketedPasteEnabled => session.transport.terminal().bracketed_paste_enabled(),
+        WaitWatch::RawDeliverableAfter {
+            expected_job,
+            after_seq,
+        } => {
+            let Ok(exp_pgid) = i32::try_from(expected_job.job_id) else {
+                return false;
+            };
+            let Some(snap) = session
+                .transport
+                .terminal()
+                .loop_status_snapshot(Some((exp_pgid, expected_job.generation)))
+            else {
+                return false;
+            };
+            snap.job_id == Some(expected_job.job_id)
+                && snap.job_generation == Some(expected_job.generation)
+                && snap.report_seq > after_seq
+                && snap.check_deliverable().is_ok()
+        }
+    }
+}
+
 fn is_loop_input_box_clear(session: &ManagedSession) -> bool {
     if session.transport.user_half_written() {
         return false;
@@ -1850,8 +1879,14 @@ struct LoopWakeState {
     commands: VecDeque<LoopCommand>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoopTabWatch {
+    gen: u64,
+    kind: crate::loops::WaitWatch,
+}
+
 struct InputClearWatches {
-    entries: BTreeMap<SessionId, u64>,
+    entries: BTreeMap<SessionId, LoopTabWatch>,
     next_gen: u64,
 }
 
@@ -1892,19 +1927,19 @@ impl LoopSchedulerShared {
         self.cv.notify_all();
     }
 
-    fn set_input_watch(&self, id: SessionId) -> u64 {
+    fn set_loop_watch(&self, id: SessionId, kind: crate::loops::WaitWatch) -> u64 {
         let mut watches = self
             .input_watches
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let gen = watches.next_gen;
         watches.next_gen = watches.next_gen.wrapping_add(1).max(1);
-        watches.entries.insert(id, gen);
+        watches.entries.insert(id, LoopTabWatch { gen, kind });
         self.has_input_watches.store(true, Ordering::Release);
         gen
     }
 
-    fn input_watch_gen(&self, id: SessionId) -> Option<u64> {
+    fn input_watch(&self, id: SessionId) -> Option<LoopTabWatch> {
         self.input_watches
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1929,7 +1964,7 @@ impl LoopSchedulerShared {
             .input_watches
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if watches.entries.get(&id).copied() == Some(watch_gen) {
+        if watches.entries.get(&id).map(|w| w.gen) == Some(watch_gen) {
             watches.entries.remove(&id);
             self.has_input_watches
                 .store(!watches.entries.is_empty(), Ordering::Release);
@@ -1967,7 +2002,7 @@ impl LoopSchedulerShared {
             .input_watches
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if watches.entries.get(&id).copied() == Some(watch_gen) {
+        if watches.entries.get(&id).map(|w| w.gen) == Some(watch_gen) {
             watches.entries.remove(&id);
             self.has_input_watches
                 .store(!watches.entries.is_empty(), Ordering::Release);
@@ -2483,9 +2518,10 @@ fn run_loop_scheduler(
 
         let mut delivered_any = false;
         let mut skipped_missing_tab = false;
+        let mut reeval_after_stop = false;
         let mut seen_tabs = BTreeSet::new();
         let mut kept_watch_ids = BTreeSet::new();
-        'deliver: for (_loop_id, binding) in candidates {
+        'deliver: for (cand_idx, (_loop_id, binding)) in candidates.iter().enumerate() {
             if shared.stop_requested() || state.is_shutting_down() {
                 break 'deliver;
             }
@@ -2494,10 +2530,10 @@ fn run_loop_scheduler(
                 binding.profile.clone(),
                 binding.tab_id.clone(),
             );
-            if !seen_tabs.insert(tab_key) {
+            if !seen_tabs.insert(tab_key.clone()) {
                 continue;
             }
-            let Some(session) = state.find_unique_session_by_binding(&binding) else {
+            let Some(session) = state.find_unique_session_by_binding(binding) else {
                 skipped_missing_tab = true;
                 continue;
             };
@@ -2524,21 +2560,26 @@ fn run_loop_scheduler(
                 })
                 .map(|r| (r.id.clone(), r.missed_count, r.waiting_reason.clone()))
                 .collect();
-            let Ok(decisions) = driver.engine_mut().on_tick(now_ms, &obs) else {
+            let Ok(decisions) = driver.engine_mut().on_tick_with_watch(now_ms, &obs) else {
                 continue;
             };
             let had_stop = decisions
                 .iter()
-                .any(|(_, d)| matches!(d, GateDecision::Stop { .. }));
-            let had_wait = decisions
-                .iter()
-                .any(|(_, d)| matches!(d, GateDecision::Wait { .. }));
+                .any(|(_, d, _)| matches!(d, GateDecision::Stop { .. }));
             let mut allow_id: Option<String> = None;
-            for (decided_id, decision) in &decisions {
+            for (decided_id, decision, _) in &decisions {
                 if allow_id.is_none() && matches!(decision, GateDecision::Allow { .. }) {
                     allow_id = Some(decided_id.clone());
                 }
             }
+            let watch_kind = decisions
+                .iter()
+                .find_map(|(_, d, w)| {
+                    matches!(d, GateDecision::Wait { .. })
+                        .then_some(*w)
+                        .filter(|w| *w != crate::loops::WaitWatch::None)
+                })
+                .unwrap_or(crate::loops::WaitWatch::None);
             let wait_changed = driver
                 .engine()
                 .list()
@@ -2559,8 +2600,11 @@ fn run_loop_scheduler(
                 if shared.stop_requested() || state.is_shutting_down() {
                     break 'deliver;
                 }
+                let was_active = driver.engine().get(&decided_id).is_some_and(|r| {
+                    !r.paused_individual && !r.paused_by_global && !r.pending_review
+                });
                 let saves_before = store_ref.save_count.load(Ordering::Acquire);
-                let (run_res, wait_for_input_clear) = driver.deliver_due_once_with_watch_flag(
+                let (run_res, wait_watch) = driver.deliver_due_once_with_watch_flag(
                     &decided_id,
                     AttemptSource::Scheduled,
                     now_ms,
@@ -2589,17 +2633,54 @@ fn run_loop_scheduler(
                             shared.signal_stop();
                             break 'deliver;
                         }
-                        // For any box-state Wait reported by the typed second-observe
+                        // If the second gate transitioned this loop from active to
+                        // durably Stopped and another due loop shares this tab,
+                        // allow one re-evaluation of the tab through the full gate.
+                        let stopped_now = was_active
+                            && saved_during_delivery
+                            && !store_ref.save_failed.load(Ordering::Acquire)
+                            && matches!(run_res, Err(crate::loops::LoopError::BindingChanged))
+                            && driver.engine().get(&decided_id).is_some_and(|r| {
+                                r.paused_individual
+                                    && r.attempts.last().is_some_and(|a| {
+                                        a.outcome == crate::loops::AttemptOutcome::Stopped
+                                    })
+                            });
+                        if stopped_now {
+                            let has_due_sibling = driver.engine().list().iter().any(|r| {
+                                r.id != decided_id
+                                    && !r.paused_individual
+                                    && !r.paused_by_global
+                                    && !r.pending_review
+                                    && r.next_due_ms <= now_ms
+                                    && r.binding.channel == obs.channel
+                                    && r.binding.profile == obs.profile
+                                    && r.binding.tab_id == obs.tab_id
+                            });
+                            if has_due_sibling {
+                                seen_tabs.remove(&tab_key);
+                                let later_on_same_tab =
+                                    candidates[cand_idx + 1..].iter().any(|(_, b)| {
+                                        b.channel == obs.channel
+                                            && b.profile == obs.profile
+                                            && b.tab_id == obs.tab_id
+                                    });
+                                if !later_on_same_tab {
+                                    reeval_after_stop = true;
+                                }
+                            }
+                        }
+                        // For any typed Wait condition reported by the second-observe
                         // evaluation, register the one-shot watch FIRST, then re-check
-                        // the cheap predicate so a clear racing inside `store.save()`
-                        // never misses a wakeup (and non-box Waits never spin).
+                        // the cheap predicate so a change racing inside `store.save()`
+                        // never misses a wakeup (and unrelated Waits never spin).
                         let still_active = driver.engine().get(&decided_id).is_some_and(|r| {
                             !r.paused_individual && !r.paused_by_global && !r.pending_review
                         });
-                        if still_active && wait_for_input_clear {
-                            let watch_gen = shared.set_input_watch(session_id);
+                        if still_active && wait_watch != crate::loops::WaitWatch::None {
+                            let watch_gen = shared.set_loop_watch(session_id, wait_watch);
                             kept_watch_ids.insert(session_id);
-                            if is_loop_input_box_clear(&session_ref) {
+                            if is_loop_watch_satisfied(&session_ref, wait_watch) {
                                 shared.fire_input_watch_if_gen(session_id, watch_gen);
                             }
                         }
@@ -2607,15 +2688,15 @@ fn run_loop_scheduler(
                     }
                 }
             }
-            if had_wait && !matches!(obs.box_state, crate::loops::BoxState::Empty) {
-                // Register one-shot watch FIRST, then re-check the cheap box +
-                // half-written predicate without holding `wake_state` or daemon
-                // locks so a clear racing with registration never misses a wake.
+            if watch_kind != crate::loops::WaitWatch::None {
+                // Register one-shot watch FIRST, then re-check the cheap typed
+                // predicate without holding `wake_state` or daemon locks so a
+                // change racing with registration never misses a wake.
                 // A sibling `GateDecision::Stop` on the same tab must NOT
                 // suppress watching a remaining valid `Wait` loop.
-                let watch_gen = shared.set_input_watch(session_id);
+                let watch_gen = shared.set_loop_watch(session_id, watch_kind);
                 kept_watch_ids.insert(session_id);
-                if is_loop_input_box_clear(&session_ref) {
+                if is_loop_watch_satisfied(&session_ref, watch_kind) {
                     shared.fire_input_watch_if_gen(session_id, watch_gen);
                 }
             } else {
@@ -2629,6 +2710,9 @@ fn run_loop_scheduler(
         }
         if !delivered_any {
             shared.retain_input_watches(&kept_watch_ids);
+            if reeval_after_stop && !store_ref.save_failed.load(Ordering::Acquire) {
+                shared.notify();
+            }
         }
         if store_ref.save_failed.load(Ordering::Acquire)
             || shared.stop_requested()
@@ -3247,15 +3331,15 @@ impl DaemonState {
         if !sched.has_input_watches.load(Ordering::Acquire) || sched.stop_requested() {
             return;
         }
-        let Some(watch_gen) = sched.input_watch_gen(id) else {
+        let Some(watch) = sched.input_watch(id) else {
             return;
         };
         let Some(session) = self.get_managed(id) else {
-            sched.remove_input_watch_if_gen(id, watch_gen);
+            sched.remove_input_watch_if_gen(id, watch.gen);
             return;
         };
-        if is_loop_input_box_clear(&session) {
-            sched.fire_input_watch_if_gen(id, watch_gen);
+        if is_loop_watch_satisfied(&session, watch.kind) {
+            sched.fire_input_watch_if_gen(id, watch.gen);
         }
     }
 
@@ -21833,7 +21917,10 @@ while time.monotonic() < deadline:
         let obs_on = port.observe();
 
         // Wait across a bounded full output limiter interval so any spurious watch fires.
-        let after_dl = Instant::now() + STATUS_INTERVAL.saturating_mul(2).max(Duration::from_millis(120));
+        let after_dl = Instant::now()
+            + STATUS_INTERVAL
+                .saturating_mul(2)
+                .max(Duration::from_millis(120));
         while Instant::now() < after_dl {
             thread::sleep(Duration::from_millis(10));
         }
