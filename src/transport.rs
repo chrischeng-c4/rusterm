@@ -346,13 +346,8 @@ impl InProcessTransport {
             ));
         }
         let bytes = input::paste(text, true);
-        self.terminal.write_guarded_with_guards(
-            &bytes,
-            expected_job,
-            timeout,
-            stop_flag,
-            auth_guard,
-        )
+        self.terminal
+            .write_loop_guarded(&bytes, expected_job, timeout, stop_flag, auth_guard)
     }
 
     /// Submits one `\r` guarded at the actual `master.write()` boundary against
@@ -375,7 +370,7 @@ impl InProcessTransport {
         auth_guard: Option<crate::terminal::AuthEpochGuard>,
     ) -> io::Result<GuardWriteOutcome> {
         self.terminal
-            .write_guarded_with_guards(b"\r", expected_job, timeout, stop_flag, auth_guard)
+            .write_loop_guarded(b"\r", expected_job, timeout, stop_flag, auth_guard)
     }
 }
 

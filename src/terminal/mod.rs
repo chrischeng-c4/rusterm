@@ -208,6 +208,10 @@ struct GuardSpan {
     /// Optional lock-free authorization epoch (e.g. trusted question-clear
     /// epoch) checked before every `master.write()` covering this span.
     auth_guard: Option<AuthEpochGuard>,
+    /// True for Loop paste/Enter spans: re-verifies the canonical raw
+    /// `LoopStatusSnapshot::check_deliverable()` predicate under the existing
+    /// `Screen -> Input` lock order immediately before every `master.write()`.
+    require_deliverable_status: bool,
     /// Bytes already handed to `master.write`.
     written: usize,
     /// Result channel waited on without holding `input`/`screen`/`session` locks.
@@ -592,7 +596,7 @@ impl Shared {
         timeout: Duration,
         stop_flag: Option<Arc<AtomicBool>>,
     ) -> std::io::Result<GuardWriteOutcome> {
-        self.write_guarded_with_guards(bytes, expected_job, timeout, stop_flag, None)
+        self.write_guarded_with_guards(bytes, expected_job, timeout, stop_flag, None, false)
     }
 
     fn write_guarded_with_guards(
@@ -602,6 +606,7 @@ impl Shared {
         timeout: Duration,
         stop_flag: Option<Arc<AtomicBool>>,
         auth_guard: Option<AuthEpochGuard>,
+        require_deliverable_status: bool,
     ) -> std::io::Result<GuardWriteOutcome> {
         if bytes.is_empty() {
             return Ok(GuardWriteOutcome::Complete);
@@ -657,6 +662,7 @@ impl Shared {
                 deadline,
                 stop_flag,
                 auth_guard,
+                require_deliverable_status,
                 written: 0,
                 result: tx,
             });
@@ -1292,8 +1298,35 @@ impl Terminal {
         stop_flag: Option<Arc<AtomicBool>>,
         auth_guard: Option<AuthEpochGuard>,
     ) -> std::io::Result<GuardWriteOutcome> {
-        self.shared
-            .write_guarded_with_guards(bytes, expected_job, timeout, stop_flag, auth_guard)
+        self.shared.write_guarded_with_guards(
+            bytes,
+            expected_job,
+            timeout,
+            stop_flag,
+            auth_guard,
+            false,
+        )
+    }
+
+    /// Loop paste/Enter guarded write: additionally re-verifies the canonical
+    /// raw `LoopStatusSnapshot::check_deliverable()` predicate for
+    /// `expected_job` under `Screen -> Input` lock order before every write.
+    pub fn write_loop_guarded(
+        &self,
+        bytes: &[u8],
+        expected_job: (i32, u64),
+        timeout: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
+        auth_guard: Option<AuthEpochGuard>,
+    ) -> std::io::Result<GuardWriteOutcome> {
+        self.shared.write_guarded_with_guards(
+            bytes,
+            expected_job,
+            timeout,
+            stop_flag,
+            auth_guard,
+            true,
+        )
     }
 
     /// `None` while the program runs.

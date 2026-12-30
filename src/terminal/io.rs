@@ -301,9 +301,18 @@ impl Io {
                         span.deadline,
                         span.stop_flag.clone(),
                         span.auth_guard.clone(),
+                        span.require_deliverable_status,
                     )
                 });
-            if let Some((span_id, expected_job, deadline, stop_flag, auth_guard)) = front_guard {
+            if let Some((
+                span_id,
+                expected_job,
+                deadline,
+                stop_flag,
+                auth_guard,
+                require_deliverable_status,
+            )) = front_guard
+            {
                 let stop_set = stop_flag
                     .as_ref()
                     .is_some_and(|flag| flag.load(Ordering::Acquire));
@@ -328,6 +337,20 @@ impl Io {
                 // mutex across process inspection syscalls.
                 drop(input);
                 let verified = jobs.verify_foreground_job(expected_job);
+                // For Loop paste/Enter spans, acquire `Screen` FIRST and then
+                // `Input` (matching the existing `Screen -> Input` lock order)
+                // so no raw OSC 7501 status change can land between checking
+                // `check_deliverable()` and the non-blocking `master.write()`.
+                let (_screen_guard, status_ok) = if require_deliverable_status {
+                    let screen = self.shared.screen.lock();
+                    let ok = screen
+                        .records
+                        .loop_status_snapshot(Some(expected_job))
+                        .is_some_and(|snap| snap.check_deliverable().is_ok());
+                    (Some(screen), ok)
+                } else {
+                    (None, true)
+                };
                 input = self.shared.input();
                 let still_front = input
                     .guard_spans
@@ -337,6 +360,7 @@ impl Io {
                     continue;
                 }
                 if !verified
+                    || !status_ok
                     || input.closed
                     || self.shared.shutdown.load(Ordering::Acquire)
                     || Instant::now() >= deadline
@@ -346,6 +370,7 @@ impl Io {
                         .is_some_and(|flag| flag.load(Ordering::Acquire))
                     || auth_guard.as_ref().is_some_and(|guard| !guard.is_valid())
                 {
+                    drop(_screen_guard);
                     if let Some(span) = input.remove_span_bytes(0) {
                         let outcome = if span.written > 0 {
                             super::GuardWriteOutcome::PartialUnknown
@@ -372,7 +397,10 @@ impl Io {
                         None => (limit, None),
                     }
                 };
-                match master.write(&front[..limit]) {
+                let write_res = master.write(&front[..limit]);
+                // Release `Screen` immediately after the non-blocking write.
+                drop(_screen_guard);
+                match write_res {
                     Ok(0) => break,
                     Ok(count) => {
                         drop(input.bytes.drain(..count));

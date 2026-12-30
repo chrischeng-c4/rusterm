@@ -78,6 +78,25 @@ pub struct LoopStatusSnapshot {
     pub job_generation: Option<u64>,
 }
 
+impl LoopStatusSnapshot {
+    /// Canonical deliverable-status predicate shared by daemon loop gates and
+    /// the PTY I/O guarded-write boundary.
+    pub fn check_deliverable(&self) -> Result<(), &'static str> {
+        if self.from_ack {
+            return Err("ack-synthesized idle is not deliverable");
+        }
+        if self.any_working_or_blocked {
+            return Err("agent or subtask is working or blocked");
+        }
+        match self.state {
+            Some(State::Done | State::Idle) => Ok(()),
+            Some(State::Working | State::Blocked | State::Error) | None => {
+                Err("raw OSC 7501 state is not deliverable")
+            }
+        }
+    }
+}
+
 /// The most urgent record of a terminal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramStatus {

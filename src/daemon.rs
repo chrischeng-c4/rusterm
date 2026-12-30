@@ -780,20 +780,7 @@ impl ManagedLoopTabPort {
     fn check_deliverable_status(
         snap: &crate::terminal::LoopStatusSnapshot,
     ) -> Result<(), &'static str> {
-        use crate::terminal::State;
-
-        if snap.from_ack {
-            return Err("ack-synthesized idle is not deliverable");
-        }
-        if snap.any_working_or_blocked {
-            return Err("agent or subtask is working or blocked");
-        }
-        match snap.state {
-            Some(State::Done | State::Idle) => Ok(()),
-            Some(State::Working | State::Blocked | State::Error) | None => {
-                Err("raw OSC 7501 state is not deliverable")
-            }
-        }
+        snap.check_deliverable()
     }
 
     fn verify_target_matches(
@@ -20868,7 +20855,11 @@ while time.monotonic() < deadline:
         );
     }
 
-    fn run_queued_paste_status_change_case(label: &'static str, osc_body: &'static str, expected: crate::loops::AgentStatus) {
+    fn run_queued_paste_status_change_case(
+        label: &'static str,
+        osc_body: &'static str,
+        expected: crate::loops::AgentStatus,
+    ) {
         use crate::loops::{FileLoopStore, LoopStore, LoopTabPort, QuestionState};
 
         let (dir, store_path) = alloc_private_loop_store_dir(label);
@@ -20968,7 +20959,11 @@ while time.monotonic() < deadline:
         assert!(lock_free);
     }
 
-    fn run_queued_enter_status_change_case(label: &'static str, osc_body: &'static str, expected: crate::loops::AgentStatus) {
+    fn run_queued_enter_status_change_case(
+        label: &'static str,
+        osc_body: &'static str,
+        expected: crate::loops::AgentStatus,
+    ) {
         use crate::loops::{
             AttemptOutcome, FileLoopStore, LoopEngine, LoopStore, LoopTabPort, QuestionState,
         };
