@@ -94,7 +94,7 @@ The queue of the tab writes all keys of this window, in their order. It remember
 
 ## Waiting, and the answer
 
-When a rule says "does not type" and the state can change by itself, the item leaves the queue, so the user can finish the draft or answer the question. Rusterm looks again every 250 ms for 5 s. A message belongs to the program that it met first: a Claude Code, or an agent that waits for the user. No other one gets it, and the sender hears that the program has ended. The wait is on a thread of its own: neither the window nor other commands wait for it. It is so short because a command has 15 s in all, and the last try has to end in this time. `--when-idle` still changes nothing (#34).
+When a rule says "does not type" and the state can change by itself, the item leaves the queue, so the user can finish the draft or answer the question. Rusterm looks again every 250 ms for 5 s. A message belongs to the program that it met first: a Claude Code, or an agent that waits for the user. No other one gets it, and the sender hears that the program has ended. The wait is on a thread of its own: neither the window nor other commands wait for it. It is so short because a command has 15 s in all, and the last try has to end in this time. For `msg send` to a reporting agent tab that is `Running` or `Waiting` (or already has queued messages ahead), the message waits in the tab's queue and `--when-idle` means this default (see [message-queue.md](message-queue.md)); when its turn arrives and a user draft or question blocks delivery, the message stays queued and is retried later without becoming `failed`.
 
 The sender gets one of two answers when it is over:
 

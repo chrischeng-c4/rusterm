@@ -21,9 +21,13 @@ Fixed by the owner and `rusterm:claude:console` (authorized by the owner on 2026
 
 ### Order of the work
 
-1. **Now (no Rust code yet)**: finalize this document; determine how to reliably detect a Codex in persistent mode waiting for input or sleeping; measure whether `agy` can be steered.
-2. **Code waits for PR `#507` to merge**: `#507` brings the safe idle-delivery gate model for `rustermd` (paste-then-Enter, draft preservation, job identity). The queue reuses that gate and does **not** add a second one.
-3. **Align with `#502` storage**: inspect `#502`'s mailbox store before finalizing the agent self-inspect/claim command of Decision 4 so both share one store.
+Updated 2026-12-30 by the owner ("do not interrupt while busy" and the queue ship first, without waiting for `#507`):
+
+1. **Part 1 (now)**: extend `src/held_text.rs` / `rpc_msg_send` so messages sent to a busy or waiting agent are queued (`queued` + `id`, exit `0`) and handed over one by one via `src/deliver.rs`. Add `msg queue`, `msg next`, `msg withdraw <id>`, window-restart `0600` handoff keyed by `tab_id`, and `msg history` states (`queued`, `delivered`, `taken`, `withdrawn`, `failed`).
+2. **Part 2 (right after)**: `待送訊息` section in the Tab Inspector `Overview` and the quiet blue-grey count, without the steer button.
+3. **Part 3 (later)**: steer button and reliable detection of persistent-mode Codex waiting.
+
+Parts 1 and 2 ship in the same release so no queued message sits unseen. The gate of `#507` can replace the delivery check later.
 
 ## 2. Placement in the 320 px Tab Inspector
 
@@ -37,7 +41,13 @@ Two locations were compared for the 320 px panel (content width 288 px, existing
 ## 3. Queue behavior
 
 - **FIFO order**: new messages append at the end. A steered message leaves the queue when handed over; remaining messages keep their order.
-- **Sender API**: `msg send` returns `queued` with an id right away. `msg history` tracks `queued` → `delivered` or `failed`. `--when-idle` stays valid and means the default.
+- **Sender API**: `msg send` returns `queued` with an id right away (exit code `0`) when the agent is `Running` or `Waiting` (or when earlier messages wait ahead). Idle agent tabs (`Idle`, `Done`) with no queue ahead deliver immediately as today. `msg history` tracks `queued` → `delivered`, `taken`, `withdrawn`, or `failed`. `--when-idle` stays valid and means the default.
+- **Self-inspect vs. claim**: `rusterm msg queue` lists waiting messages for the caller's own tab (**read-only** — removes nothing). `rusterm msg next` outputs the first waiting message on stdout and removes it from the queue (**not read-only** — sets history status to `taken`). Only the tab itself can inspect or take its own messages; only the sender can withdraw via `rusterm msg withdraw <id>` (sets history status to `withdrawn`).
+- **Post-delivery start gap**: after handing over one message from the queue, the queue waits to observe the agent report `Running` (or `Waiting`) and then return to `Idle` or `Done` before handing over the next message. If the agent does not report starting before the gap deadline (`START_GAP_LIMIT`), the gap times out with a recorded log/outcome (without resending the first message).
+- **Limits**: at most `50` waiting messages per tab and `64 KiB` per message; exceeding either returns a clear error before queuing.
+- **No idle polling**: when all queues are empty, no timer thread or extra wake-up runs.
+- **Shell and non-reporting programs**: unchanged (immediate delivery as today).
+- **Window restart ("重新啟動 Rusterm")**: queued messages are saved to a `0600` file in the channel data dir keyed by stable `tab_id`, read once on window startup and deleted immediately so messages are neither lost nor duplicated. Message bodies are never written to logs or notifications.
 - **Only the user steers**: neither the CLI nor MCP can steer (`--now` is not added).
 - **Turn-end handover**: when the agent finishes its turn, the next waiting message is handed over once and leaves the list; the following message moves up to `#1`.
 - **Blocked states (never bypassed by steer)**: a waiting agent question, a permission prompt, or a user draft in the input box is not idle. Steering does not bypass them; the message stays queued and the Inspector explains why.
