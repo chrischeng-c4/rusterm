@@ -214,43 +214,107 @@ pub(crate) struct CodexBox {
 pub(crate) fn read_codex(screen: &Snapshot) -> Option<CodexBox> {
     screen.cursor?;
     let (column, line) = screen.cursor_cell?;
+    if let Some(found) = read_codex_at(screen, 0, column, line) {
+        return Some(found);
+    }
+    let right_start = split_right_start(screen, line, usize::from(column))?;
+    read_codex_at(screen, right_start, column, line)
+}
+
+/// Finds a unique, continuous vertical divider `'│'` to the left of `column`.
+/// Excludes only completely blank trailing rows at the bottom of the screen
+/// (undrawn terminal space); every active row from `0` through the last drawn
+/// row (and at least through `line`) must carry `'│'`. Returns the first
+/// column of the right pane (`div + 1`), or `None` when absent or ambiguous.
+fn split_right_start(screen: &Snapshot, line: u16, column: usize) -> Option<usize> {
+    let cols = usize::from(screen.size.columns);
+    let rows = screen.size.rows;
+    if rows == 0 || cols <= INDENT + 2 {
+        return None;
+    }
+    let blank_cell =
+        |cell: &Cell| matches!(cell.character, ' ' | '\0') && cell.background == Default::default();
+    let last_drawn = (0..rows)
+        .rev()
+        .find(|row| !screen.row(*row).iter().all(blank_cell))?;
+    let end_row = last_drawn.max(line);
+    let max_div = column.checked_sub(INDENT + 1)?;
+    let mut found = None;
+    for div in 1..=max_div {
+        if div + 1 + INDENT >= cols {
+            break;
+        }
+        let continuous = (0..=end_row).all(|row| {
+            screen
+                .row(row)
+                .get(div)
+                .is_some_and(|cell| cell.character == '│')
+        });
+        if continuous {
+            if found.is_some() {
+                // Ambiguous multiple dividers: refuse to guess.
+                return None;
+            }
+            found = Some(div + 1);
+        }
+    }
+    found
+}
+
+fn read_codex_at(
+    screen: &Snapshot,
+    right_start: usize,
+    column: u16,
+    line: u16,
+) -> Option<CodexBox> {
     let blank = |cell: &Cell| matches!(cell.character, ' ' | '\0');
-    let indented = |row| screen.row(row).iter().take(INDENT).all(blank);
+    let slice = |row| screen.row(row).get(right_start..).unwrap_or(&[]);
+    let indented = |row| {
+        let s = slice(row);
+        s.len() >= INDENT && s.iter().take(INDENT).all(blank)
+    };
     // The row of the sign: bold, and not dim as in the history.
     let top = (0..=line).rev().find(|row| !indented(*row))?;
-    let first = screen.row(top).first()?;
+    let top_row = slice(top);
+    let first = top_row.first()?;
     let sign = first.character;
     let bold = first.flags.contains(CellFlags::BOLD) && !first.flags.contains(CellFlags::DIM);
-    if !matches!(sign, '›' | '!') || !bold || !screen.row(top).get(1).is_some_and(blank) {
+    if !matches!(sign, '›' | '!') || !bold || !top_row.get(1).is_some_and(blank) {
         return None;
     }
     // The box has a colour of its own, or a line above and below when the
     // terminal did not say its colours.
     let color = first.background;
-    let edge = |row| screen.row(row).iter().all(|cell| cell.character == EDGE);
+    let edge = |row| {
+        let s = slice(row);
+        !s.is_empty() && s.iter().all(|cell| cell.character == EDGE)
+    };
     let low = if color == Default::default() {
         (top > 0 && edge(top - 1)).then_some(())?;
         (line + 1..screen.size.rows).rev().find(|row| edge(*row))?
     } else {
-        let filled = |row| screen.row(row).iter().all(|cell| cell.background == color);
+        let filled = |row| {
+            let s = slice(row);
+            !s.is_empty() && s.iter().all(|cell| cell.background == color)
+        };
         (top == 0 || (filled(top - 1) && indented(top - 1))).then_some(())?;
         (top + 1..screen.size.rows)
             .find(|row| !filled(*row))
             .unwrap_or(screen.size.rows)
     };
     (line < low).then_some(())?;
-    let rows = (top..low).map(|row| typed(screen.row(row), None));
+    let rows = (top..low).map(|row| typed(slice(row), None));
     let text = rows.collect::<Vec<_>>().join("\n").trim_end().to_owned();
     let shell = sign == '!';
-    let empty = text.is_empty() && (line, usize::from(column)) == (top, INDENT);
+    let empty = text.is_empty() && (line, usize::from(column)) == (top, right_start + INDENT);
     let content = match (empty, shell) {
         (true, false) => Content::Empty,
         (true, true) => Content::Shell,
         (false, false) => Content::Draft(text),
         (false, true) => Content::Draft(format!("!{text}")),
     };
-    let last = screen.row(top).last()?;
-    let footer = top.checked_sub(2).map(|row| screen.row_text(row));
+    let last = top_row.last()?;
+    let footer = top.checked_sub(2).map(|row| slice_text(slice(row)));
     Some(CodexBox {
         content,
         shell,
@@ -258,6 +322,21 @@ pub(crate) fn read_codex(screen: &Snapshot) -> Option<CodexBox> {
         menu: footer
             .is_some_and(|row| row.trim_start().starts_with("enter") && row.contains("esc close")),
     })
+}
+
+fn slice_text(cells: &[Cell]) -> String {
+    let mut text = String::new();
+    for cell in cells {
+        if cell.character == '\0' {
+            continue;
+        }
+        text.push(cell.character);
+        if let Some(extra) = &cell.extra {
+            text.push_str(extra);
+        }
+    }
+    text.truncate(text.trim_end().len());
+    text
 }
 
 /// The text of a row of the box. What is dim is a hint and not typed. The

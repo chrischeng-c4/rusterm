@@ -164,7 +164,11 @@ impl FakeCodex {
         };
         let content_cols = self.columns.saturating_sub(pane_offset);
         // The rows that are no part of the box never wrap.
-        let cut = |row: &str| row.chars().take(content_cols.saturating_sub(1)).collect::<String>();
+        let cut = |row: &str| {
+            row.chars()
+                .take(content_cols.saturating_sub(1))
+                .collect::<String>()
+        };
         let mut lines = vec![cut(">_ OpenAI Codex (v0.180.0)")];
         for sent in &self.sent {
             // One row each, as the history of the conversation.
@@ -214,7 +218,10 @@ impl FakeCodex {
             let row = lines.len();
             cursor = Some(match self.at_start || empty {
                 true => (row - (rows.len() - first) + 1, pane_offset + 3),
-                false => (row, pane_offset + 3 + rows.last().map_or(0, |row| width(row))),
+                false => (
+                    row,
+                    pane_offset + 3 + rows.last().map_or(0, |row| width(row)),
+                ),
             });
             lines.push(edge);
             lines.push(cut("  stand-in default · /work"));
