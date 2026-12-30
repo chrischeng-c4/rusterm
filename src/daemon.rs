@@ -14215,4 +14215,508 @@ mod tests {
             "buffered non-scheduled human key b\"h\" must still arrive on B without Enter (got {b_got:?})"
         );
     }
+
+    fn seed_single_due_loop(
+        store: &Arc<crate::loops::FileLoopStore>,
+        channel: &str,
+        profile: &str,
+        tab_id: &str,
+        conversation_id: &str,
+        label: &str,
+        interval_ms: u64,
+    ) -> String {
+        use crate::loops::{CallerContext, LoopBinding, LoopEngine, LoopStore, NewLoopSpec};
+
+        let caller = CallerContext {
+            channel: channel.to_owned(),
+            profile: profile.to_owned(),
+            verified: true,
+        };
+        let mut engine = LoopEngine::new();
+        let rec = engine
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: channel.to_owned(),
+                        profile: profile.to_owned(),
+                        tab_id: tab_id.to_owned(),
+                        conversation_id: conversation_id.to_owned(),
+                    },
+                    label: label.to_owned(),
+                    prompt: "hello loop".to_owned(),
+                    interval_ms,
+                },
+                0,
+            )
+            .expect("seed loop");
+        store.save(&engine.snapshot()).expect("persist seeded loop");
+        rec.id
+    }
+
+    fn delivered_count_in_store(store: &crate::loops::FileLoopStore, loop_id: &str) -> usize {
+        use crate::loops::{AttemptOutcome, LoopStore};
+
+        store
+            .load()
+            .expect("reload loops.json")
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .map_or(0, |r| {
+                r.attempts
+                    .iter()
+                    .filter(|a| a.outcome == AttemptOutcome::Delivered)
+                    .count()
+            })
+    }
+
+    fn run_due_cycle_and_assert_parked(
+        handle: &LoopSchedulerHandle,
+        clock: &FakeLoopClock,
+        due_ms: u64,
+    ) {
+        assert!(
+            handle.wait_until_parked(Duration::from_secs(2)),
+            "scheduler must park before advancing clock"
+        );
+        let w0 = handle.wake_count();
+        clock.set_ms(due_ms);
+        handle.wake();
+        let wake_dl = Instant::now() + Duration::from_secs(2);
+        while handle.wake_count() <= w0 {
+            assert!(
+                Instant::now() < wake_dl,
+                "scheduler wake_count did not advance after waking due loop"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            handle.wait_until_parked(Duration::from_secs(2)),
+            "scheduler must park again after evaluating due loop"
+        );
+    }
+
+    fn spawn_untrusted_raw_claude_tui_over_wire(
+        client: &crate::daemon_client::DaemonClient,
+        tab_id: &str,
+    ) -> SessionInfo {
+        let edge = "─".repeat(80);
+        // Disable `-icrnl` and require an exact `0x0d` byte before emitting `state=working`.
+        // Never emit Working on read failure or timeout.
+        let inner = format!(
+            "stty -echo -icanon -isig -icrnl min 0 time 20 || {{ printf '\\033[2;1H\\033[K❯ STTY_FAILED\\033[2;14H'; exit 1; }}; \
+             printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ \\r\\n%s\\r\\nready\\033[2;3H' '{edge}' '{edge}'; \
+             got=$(dd bs=1 count=22 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
+             if [ \"$got\" = '1b5b3230307e68656c6c6f206c6f6f701b5b3230317e' ]; then \
+               printf '\\033[2;1H\\033[K❯ hello loop\\033[2;13H'; \
+             else \
+               printf '\\033[2;1H\\033[K❯ PASTE_MISMATCH\\033[2;17H'; \
+             fi; \
+             cr=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
+             if [ \"$cr\" = '0d' ]; then \
+               printf '\\033]7501;state=working:app=claude-code\\007\\033[2;1H\\033[K❯ \\033[2;3H'; \
+             fi; \
+             exec /bin/cat"
+        );
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
+            "-c",
+            "set -m; /bin/sh -c \"$1\" rusterm-fg",
+            "rusterm-shell",
+            &inner,
+        ]);
+        options.env.push((
+            crate::tab_id::VARIABLE.into(),
+            std::ffi::OsString::from(tab_id),
+        ));
+        options.alone();
+        let req = SpawnSessionRequest::from_options("ws".into(), options, false);
+        client
+            .spawn_session(req)
+            .expect("raw wire spawn_session over private DaemonServer")
+    }
+
+    #[test]
+    fn untrusted_raw_spawn_cannot_become_loop_delivery_target() {
+        use crate::loops::{FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("trust-raw-target");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let state = Arc::new(DaemonState::new());
+        let server = DaemonServer::start_with_state(dir.join("rpc.sock"), Arc::clone(&state))
+            .expect("start private DaemonServer");
+        let client = crate::daemon_client::DaemonClient::connect(server.socket_path())
+            .expect("connect private DaemonClient");
+
+        let tab_id = crate::tab_id::new();
+        let info = spawn_untrusted_raw_claude_tui_over_wire(&client, &tab_id);
+        let managed = state.get_managed(info.id).expect("raw managed session");
+        assert_eq!(managed.origin, SessionOrigin::UntrustedRawWire);
+
+        let before = wait_for_responder_ready(&state, &info, true);
+        // Grant the same synthetic prerequisites a trusted session would have so
+        // the ONLY difference under test is `SessionOrigin::UntrustedRawWire`.
+        state.set_loop_question_state(info.id, QuestionState::None);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-raw-untrusted".to_owned()))),
+        );
+
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &tab_id,
+            "conv-raw-untrusted",
+            "raw-target",
+            60_000,
+        );
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        let typed_before = managed.transport.terminal().test_input_typed();
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+
+        let port = state.loop_tab_port(info.id).expect("port");
+        let seq_after = port.observe().report_seq;
+        let typed_after = managed.transport.terminal().test_input_typed();
+        handle.stop_and_join();
+        let delivered = delivered_count_in_store(&store, &loop_id);
+        drop(client);
+        state.shutdown();
+        drop(server);
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(
+            delivered, 0,
+            "untrusted raw SpawnSession must never become a loop delivery target"
+        );
+        assert_eq!(
+            typed_after, typed_before,
+            "untrusted raw SpawnSession must receive zero paste/Enter bytes"
+        );
+        assert_eq!(
+            seq_after, before.report_seq,
+            "untrusted raw SpawnSession must not receive loop Enter"
+        );
+    }
+
+    #[test]
+    fn untrusted_raw_spawn_with_same_tab_id_does_not_block_trusted_direct_loop() {
+        use crate::loops::{FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("trust-same-id");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, trusted_info, before) = spawn_empty_claude_tui_in_daemon();
+        let server = DaemonServer::start_with_state(dir.join("rpc.sock"), Arc::clone(&state))
+            .expect("start private DaemonServer");
+        let client = crate::daemon_client::DaemonClient::connect(server.socket_path())
+            .expect("connect private DaemonClient");
+
+        let trusted_tab_id = before.tab_id.clone();
+        assert_eq!(
+            state.get_managed(trusted_info.id).expect("trusted").origin,
+            SessionOrigin::TrustedDirect
+        );
+        state.set_loop_question_state(trusted_info.id, QuestionState::None);
+        state.set_loop_conversation_producer(
+            trusted_info.id,
+            Some(Arc::new(|_job| Some("conv-trusted-same-id".to_owned()))),
+        );
+
+        // Spawn an untrusted raw session over the real wire claiming the exact same `(profile, tab_id)`.
+        let mut raw_opts = SpawnOptions::new("/bin/sh", "/tmp").args(["-c", "exec /bin/cat"]);
+        raw_opts.env.push((
+            crate::tab_id::VARIABLE.into(),
+            std::ffi::OsString::from(&trusted_tab_id),
+        ));
+        raw_opts.alone();
+        let raw_req = SpawnSessionRequest::from_options("ws".into(), raw_opts, false);
+        let raw_info = client
+            .spawn_session(raw_req)
+            .expect("raw colliding spawn over private wire");
+        assert_eq!(
+            state.get_managed(raw_info.id).expect("raw").origin,
+            SessionOrigin::UntrustedRawWire
+        );
+        assert_eq!(raw_info.tab_id.as_deref(), Some(trusted_tab_id.as_str()));
+        let trusted_managed = state.get_managed(trusted_info.id).expect("trusted managed");
+        let raw_managed = state.get_managed(raw_info.id).expect("raw managed");
+        assert_eq!(
+            raw_managed.binding.profile_id, trusted_managed.binding.profile_id,
+            "collision test must share the exact same profile_id"
+        );
+        assert!(
+            trusted_managed.transport.terminal().exit_status().is_none()
+                && raw_managed.transport.terminal().exit_status().is_none(),
+            "both trusted and colliding raw sessions must be alive"
+        );
+        let binding = crate::loops::LoopBinding {
+            channel: before.channel.clone(),
+            profile: before.profile.clone(),
+            tab_id: trusted_tab_id.clone(),
+            conversation_id: "conv-trusted-same-id".to_owned(),
+        };
+        let finder_picked = state.find_unique_session_by_binding(&binding).map(|s| s.id);
+        let raw_typed_before = raw_managed.transport.terminal().test_input_typed();
+
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &trusted_tab_id,
+            "conv-trusted-same-id",
+            "same-id-trusted",
+            60_000,
+        );
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+
+        let port = state.loop_tab_port(trusted_info.id).expect("trusted port");
+        let seq_after = port.observe().report_seq;
+        let raw_typed_after = raw_managed.transport.terminal().test_input_typed();
+        handle.stop_and_join();
+        let delivered = delivered_count_in_store(&store, &loop_id);
+        drop(client);
+        state.shutdown();
+        drop(server);
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(
+            finder_picked,
+            Some(trusted_info.id),
+            "find_unique_session_by_binding must select the TrustedDirect session and ignore UntrustedRawWire"
+        );
+        assert_eq!(
+            delivered, 1,
+            "untrusted raw SpawnSession with colliding tab_id must not interfere with trusted direct loop"
+        );
+        assert!(
+            seq_after > before.report_seq,
+            "trusted direct session must receive the scheduled Enter"
+        );
+        assert_eq!(
+            raw_typed_after, raw_typed_before,
+            "colliding raw session must receive zero paste/Enter bytes"
+        );
+    }
+
+    fn run_unverified_set_auto_nudge_case(label: &str, with_spectator: bool) {
+        use crate::loops::{FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir(label);
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        let server = DaemonServer::start_with_state(dir.join("rpc.sock"), Arc::clone(&state))
+            .expect("start private DaemonServer");
+        let client = crate::daemon_client::DaemonClient::connect(server.socket_path())
+            .expect("connect private DaemonClient");
+
+        // `spawn_empty_claude_tui_in_daemon` already called `apply_asking_snapshot(Some(&[]))`,
+        // so explicitly establish the `Unverifiable` precondition first.
+        state.set_loop_question_state(info.id, QuestionState::Unverifiable);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-unverified-q".to_owned()))),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let port = state.loop_tab_port(info.id).expect("port");
+        assert_eq!(
+            port.observe().question,
+            QuestionState::Unverifiable,
+            "precondition: session question state must be Unverifiable"
+        );
+
+        let _spectator = with_spectator.then(|| {
+            client
+                .open_subscription()
+                .expect("raw wire spectator subscription")
+        });
+
+        let saw_cfg = Arc::new(AtomicBool::new(false));
+        let saw_cfg_cb = Arc::clone(&saw_cfg);
+        state.add_event_listener(Arc::new(move |ev| {
+            if matches!(ev, DaemonEvent::AutoNudgeConfigChanged { .. }) {
+                saw_cfg_cb.store(true, Ordering::Release);
+            }
+        }));
+
+        // Unverified raw wire SetAutoNudge must preserve existing auto-nudge config
+        // behavior without unlocking the loop question gate.
+        client
+            .set_auto_nudge(Some(false), vec![])
+            .expect("set_auto_nudge over private wire");
+        assert!(
+            saw_cfg.load(Ordering::Acquire),
+            "existing SetAutoNudge config event must still fire"
+        );
+
+        let q_after_rpc = port.observe().question;
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-unverified-q",
+            label,
+            60_000,
+        );
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        let typed_before = managed.transport.terminal().test_input_typed();
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+
+        let seq_after = port.observe().report_seq;
+        let typed_after = managed.transport.terminal().test_input_typed();
+        handle.stop_and_join();
+        let delivered = delivered_count_in_store(&store, &loop_id);
+        drop(_spectator);
+        drop(client);
+        state.shutdown();
+        drop(server);
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(
+            q_after_rpc,
+            QuestionState::Unverifiable,
+            "unverified wire SetAutoNudge (with_spectator={with_spectator}) must not flip loop QuestionState::Unverifiable to None"
+        );
+        assert_eq!(
+            delivered, 0,
+            "due loop must not deliver when only unverified SetAutoNudge sent empty asking (with_spectator={with_spectator})"
+        );
+        assert_eq!(typed_after, typed_before);
+        assert_eq!(seq_after, before.report_seq);
+    }
+
+    #[test]
+    fn unverified_set_auto_nudge_cannot_clear_loop_question_state_to_deliverable() {
+        run_unverified_set_auto_nudge_case("trust-auto-nudge", false);
+    }
+
+    #[test]
+    fn unverified_set_auto_nudge_with_raw_spectator_cannot_clear_loop_question_state_to_deliverable()
+    {
+        run_unverified_set_auto_nudge_case("trust-auto-nudge-spec", true);
+    }
+
+    #[test]
+    fn last_trusted_subscriber_disconnect_with_raw_spectator_fails_closed() {
+        use crate::loops::{FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("trust-sub-drop");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        let server = DaemonServer::start_with_state(dir.join("rpc.sock"), Arc::clone(&state))
+            .expect("start private DaemonServer");
+        let client = crate::daemon_client::DaemonClient::connect(server.socket_path())
+            .expect("connect private DaemonClient");
+        let managed = state.get_managed(info.id).expect("managed");
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-sub-drop".to_owned()))),
+        );
+
+        // One trusted in-process window subscriber PLUS one unverified raw wire spectator.
+        let trusted_sub = state.register_subscriber();
+        let _spectator = client
+            .open_subscription()
+            .expect("raw wire spectator subscription");
+
+        state.apply_asking_snapshot(Some(&[]));
+        let port = state.loop_tab_port(info.id).expect("port");
+        assert_eq!(port.observe().question, QuestionState::None);
+
+        // Remove the sole trusted source while the raw wire spectator remains connected.
+        state.remove_subscriber(&trusted_sub);
+
+        let q_after_drop = port.observe().question;
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-sub-drop",
+            "sub-drop",
+            60_000,
+        );
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        let typed_before = managed.transport.terminal().test_input_typed();
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+
+        let seq_after = port.observe().report_seq;
+        let typed_after = managed.transport.terminal().test_input_typed();
+        handle.stop_and_join();
+        let delivered = delivered_count_in_store(&store, &loop_id);
+        drop(_spectator);
+        drop(client);
+        state.shutdown();
+        drop(server);
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(
+            q_after_drop,
+            QuestionState::Unverifiable,
+            "removing the sole trusted subscriber must fail closed even while a raw wire spectator remains"
+        );
+        assert_eq!(
+            delivered, 0,
+            "due loop must not deliver after the sole trusted window disconnects"
+        );
+        assert_eq!(typed_after, typed_before);
+        assert_eq!(seq_after, before.report_seq);
+    }
+
+    #[test]
+    fn trusted_direct_with_confirmed_clear_question_state_delivers_control() {
+        use crate::loops::{FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("trust-ctrl");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        assert_eq!(
+            state.get_managed(info.id).expect("trusted").origin,
+            SessionOrigin::TrustedDirect
+        );
+        state.set_loop_question_state(info.id, QuestionState::None);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-trusted-ctrl".to_owned()))),
+        );
+
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-trusted-ctrl",
+            "trusted-ctrl",
+            60_000,
+        );
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+
+        let port = state.loop_tab_port(info.id).expect("port");
+        let seq_after = port.observe().report_seq;
+        handle.stop_and_join();
+        let delivered = delivered_count_in_store(&store, &loop_id);
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(delivered, 1, "trusted direct control must deliver once");
+        assert!(seq_after > before.report_seq);
+    }
 }
