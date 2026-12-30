@@ -26,6 +26,7 @@ use rusterm::control::send_request;
 use rusterm::terminal::SpawnOptions;
 use rusterm::Launch;
 use serde_json::{json, Value};
+use surface_app::Event;
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
 
@@ -112,19 +113,11 @@ impl TabSideChannel {
         )
     }
 
-    fn run_in_tab(
-        &mut self,
-        win: &mut ControlWindow,
-        shell_cmd: &str,
-        stdin_bytes: &[u8],
-    ) -> CmdResult {
+    fn start_in_tab(&mut self, shell_cmd: &str, stdin_bytes: &[u8]) -> u64 {
         self.seq += 1;
         let seq = self.seq;
         let cmd_path = self.dir.join(format!("cmd.{seq}"));
         let stdin_path = self.dir.join(format!("stdin.{seq}"));
-        let stdout_path = self.dir.join(format!("stdout.{seq}"));
-        let stderr_path = self.dir.join(format!("stderr.{seq}"));
-        let status_path = self.dir.join(format!("status.{seq}"));
         let next_tmp = self.dir.join("next.tmp");
         let next_path = self.dir.join("next");
 
@@ -132,7 +125,13 @@ impl TabSideChannel {
         fs::write(&stdin_path, stdin_bytes).expect("write tab stdin");
         fs::write(&next_tmp, seq.to_string()).expect("write next.tmp");
         fs::rename(&next_tmp, &next_path).expect("publish next");
+        seq
+    }
 
+    fn finish_in_tab(&self, win: &mut ControlWindow, seq: u64) -> CmdResult {
+        let stdout_path = self.dir.join(format!("stdout.{seq}"));
+        let stderr_path = self.dir.join(format!("stderr.{seq}"));
+        let status_path = self.dir.join(format!("status.{seq}"));
         let deadline = Instant::now() + PATIENCE;
         while !status_path.exists() {
             assert!(
@@ -151,6 +150,16 @@ impl TabSideChannel {
             stdout,
             stderr,
         }
+    }
+
+    fn run_in_tab(
+        &mut self,
+        win: &mut ControlWindow,
+        shell_cmd: &str,
+        stdin_bytes: &[u8],
+    ) -> CmdResult {
+        let seq = self.start_in_tab(shell_cmd, stdin_bytes);
+        self.finish_in_tab(win, seq)
     }
 
     fn stop(&self) {
@@ -1825,6 +1834,353 @@ fn cli_stdout_write_failure_after_commit_preserves_idempotency_for_send_and_read
         json!(msg_id)
     );
     assert!(read_replay.stdout.contains(canary));
+
+    ch_a.stop();
+    ch_b.stop();
+}
+
+#[test]
+fn busy_draft_recipient_receives_mail_without_pty_input_focus_or_process_change() {
+    struct ReleaseGuard(PathBuf);
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, b"release");
+        }
+    }
+
+    let temp = TempDir::new("pty-quiet-busy-draft");
+    let store_file = temp.0.join("workspaces.json");
+    let mut win = ControlWindow::open(&temp, Some(store_file));
+    let ((_sid_a, _id_a, mut ch_a), (sid_b, id_b, mut ch_b)) =
+        open_two_synthetic_tabs(&mut win, &temp);
+
+    let sock = sh_quote(&win.socket.to_string_lossy());
+    let bin = sh_quote(RUST_BIN);
+
+    let fg_dir = temp.sub_private("fg-b");
+    let ready_file = fg_dir.join("ready");
+    let release_file = fg_dir.join("release");
+    let done_file = fg_dir.join("done");
+    let draft_text = "my-live-draft";
+    let _release_guard = ReleaseGuard(release_file.clone());
+
+    // Foreground Python stand-in (NO `&`): owns `/dev/tty` in raw mode, asserts
+    // `tcgetpgrp == getpgrp`, reports OSC 7501 `app=claude:state=working`, maintains its live draft
+    // buffer purely from bytes actually received on `/dev/tty`, enforces a bounded internal
+    // deadline, and answers unique nonce probes with its live PID/PGID/tcgetpgrp/byte log/draft.
+    let fg_py = fg_dir.join("fg_busy.py");
+    fs::write(
+        &fg_py,
+        r#"import json, os, select, sys, termios, time, tty
+coord, ready_path, release_path, done_path = sys.argv[1:5]
+fd = os.open("/dev/tty", os.O_RDWR | os.O_NONBLOCK)
+saved = termios.tcgetattr(fd)
+raw_buf = bytearray()
+draft = bytearray()
+deadline = time.monotonic() + 30.0
+done_snap = None
+
+def write_atomic(path, payload):
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+        f.flush()
+    os.replace(tmp, path)
+
+def snapshot(nonce):
+    return {
+        "nonce": nonce,
+        "pid": os.getpid(),
+        "pgid": os.getpgrp(),
+        "tcgetpgrp": os.tcgetpgrp(fd),
+        "total_bytes": len(raw_buf),
+        "raw_bytes_hex": raw_buf.hex(),
+        "draft": draft.decode("utf-8", errors="replace"),
+    }
+
+def handle_probes():
+    for name in os.listdir(coord):
+        if name.startswith("probe."):
+            nonce = name[len("probe."):]
+            os.remove(os.path.join(coord, name))
+            write_atomic(os.path.join(coord, f"ack.{nonce}"), snapshot(nonce))
+
+try:
+    tty.setraw(fd)
+    # Report genuine busy/working status via supported OSC 7501 format and draw empty prompt.
+    os.write(fd, b"\x1b]7501;app=claude:state=working\x07\r\n> ")
+    write_atomic(ready_path, snapshot("ready"))
+    while not os.path.exists(release_path) and time.monotonic() < deadline:
+        handle_probes()
+        r, _, _ = select.select([fd], [], [], 0.02)
+        if r:
+            chunk = os.read(fd, 4096)
+            if chunk:
+                raw_buf.extend(chunk)
+                draft.extend(chunk)
+                os.write(fd, b"\r\x1b[2K> " + draft)
+    handle_probes()
+    done_snap = snapshot("done")
+finally:
+    if done_snap is None:
+        try:
+            done_snap = snapshot("done")
+        except OSError:
+            done_snap = {"nonce": "done", "error": "snapshot failed before close"}
+    try:
+        termios.tcsetattr(fd, termios.TCSANOW, saved)
+    finally:
+        os.close(fd)
+    write_atomic(done_path, done_snap)
+"#,
+    )
+    .expect("write fg_busy.py");
+
+    // Two-phase foreground launch inside Tab B's PTY session (NO `&`).
+    let fg_seq = ch_b.start_in_tab(
+        &format!(
+            "exec /usr/bin/python3 {} {} {} {} {}",
+            sh_quote(&fg_py.to_string_lossy()),
+            sh_quote(&fg_dir.to_string_lossy()),
+            sh_quote(&ready_file.to_string_lossy()),
+            sh_quote(&release_file.to_string_lossy()),
+            sh_quote(&done_file.to_string_lossy()),
+        ),
+        b"",
+    );
+    let fg_status_path = ch_b.dir.join(format!("status.{fg_seq}"));
+    let fg_stderr_path = ch_b.dir.join(format!("stderr.{fg_seq}"));
+    let bounded_stderr = || {
+        let raw = fs::read_to_string(&fg_stderr_path).unwrap_or_default();
+        let trimmed: String = raw.chars().take(512).collect();
+        trimmed
+    };
+    let ready_deadline = Instant::now() + PATIENCE;
+    while !ready_file.exists() {
+        if fg_status_path.exists() {
+            let status = fs::read_to_string(&fg_status_path).unwrap_or_default();
+            panic!(
+                "Tab B foreground logger exited before ready (status={}): stderr='{}'",
+                status.trim(),
+                bounded_stderr()
+            );
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "timed out waiting for Tab B ready: next_exists={} cmd_exists={} status_exists={} stderr='{}'",
+            ch_b.dir.join("next").exists(),
+            ch_b.dir.join(format!("cmd.{fg_seq}")).exists(),
+            fg_status_path.exists(),
+            bounded_stderr()
+        );
+        win.harness.take_wake(Duration::from_millis(20));
+    }
+    let ready_snap: Value =
+        serde_json::from_str(&fs::read_to_string(&ready_file).expect("read ready")).expect("json");
+    let fg_pid = ready_snap["pid"].as_i64().expect("fg pid");
+    let fg_pgid = ready_snap["pgid"].as_i64().expect("fg pgid");
+    let fg_tcpg = ready_snap["tcgetpgrp"].as_i64().expect("fg tcgetpgrp");
+    assert_eq!(
+        fg_pgid, fg_tcpg,
+        "Tab B logger must actually own the foreground PTY process group: {ready_snap}"
+    );
+
+    // Confirm Tab B is active and Rusterm reports working status via OSC 7501.
+    let deadline_working = Instant::now() + PATIENCE;
+    loop {
+        let tabs_b = win.rpc_ok("tab.list", json!({}));
+        let b_entry = tabs_b["tabs"]
+            .as_array()
+            .expect("tabs")
+            .iter()
+            .find(|t| t["session_id"].as_u64() == Some(sid_b))
+            .cloned()
+            .unwrap_or_else(|| panic!("Tab B missing from tab.list: {tabs_b}"));
+        assert_eq!(
+            b_entry["active"].as_bool(),
+            Some(true),
+            "Tab B must be focused before typing live draft: {tabs_b}"
+        );
+        if b_entry["status"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("running") || s.eq_ignore_ascii_case("working"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_working,
+            "Rusterm did not observe OSC 7501 working status on Tab B: {b_entry}"
+        );
+        win.harness.take_wake(Duration::from_millis(20));
+    }
+    win.harness
+        .runtime_mut()
+        .dispatch(Event::Text(draft_text.into()))
+        .expect("type live draft into Tab B");
+
+    let send_probe = |win: &mut ControlWindow, nonce: &str| -> Value {
+        let probe = fg_dir.join(format!("probe.{nonce}"));
+        let ack = fg_dir.join(format!("ack.{nonce}"));
+        fs::write(&probe, nonce).expect("write probe");
+        win.wait_file(&ack);
+        serde_json::from_str(&fs::read_to_string(&ack).expect("read ack")).expect("parse ack")
+    };
+
+    // Pre-send live nonce probe: prove real draft arrived with zero Enter/extra bytes
+    // and is also visible via `tab.read`.
+    let deadline_draft = Instant::now() + PATIENCE;
+    let mut probe_idx = 0u64;
+    let ack_pre = loop {
+        probe_idx += 1;
+        let ack = send_probe(&mut win, &format!("pre-{probe_idx}"));
+        if ack["draft"].as_str() == Some(draft_text) {
+            break ack;
+        }
+        assert!(
+            Instant::now() < deadline_draft,
+            "live draft did not appear in Tab B foreground PTY: {ack}"
+        );
+        win.harness.take_wake(Duration::from_millis(20));
+    };
+    let read_b_screen = win.rpc_ok("tab.read", json!({ "session_id": sid_b, "lines": 20 }));
+    assert!(
+        read_b_screen.to_string().contains(draft_text),
+        "live draft must be visible via tab.read before switching focus: {read_b_screen}"
+    );
+    assert_eq!(ack_pre["pid"].as_i64(), Some(fg_pid));
+    assert_eq!(ack_pre["pgid"].as_i64(), Some(fg_pgid));
+    assert_eq!(ack_pre["tcgetpgrp"].as_i64(), Some(fg_pgid));
+    let baseline_bytes = ack_pre["total_bytes"].as_u64().expect("baseline bytes");
+    let baseline_hex = ack_pre["raw_bytes_hex"]
+        .as_str()
+        .expect("baseline hex")
+        .to_owned();
+    assert_eq!(baseline_bytes as usize, draft_text.len());
+
+    // Now open and focus a third tab C before sending any mail.
+    let work_c = temp.sub_private("work-c-focus");
+    let tab_c = win.rpc_ok(
+        "tab.open",
+        json!({ "cwd": work_c.to_string_lossy(), "name": "tab-c-focus", "focus": true }),
+    );
+    let sid_c = tab_c["session_id"].as_u64().expect("tab_c session_id");
+    let tabs_before = win.rpc_ok("tab.list", json!({}));
+    assert_eq!(
+        tabs_before["tabs"]
+            .as_array()
+            .expect("tabs before")
+            .iter()
+            .find(|t| t["active"].as_bool() == Some(true))
+            .and_then(|t| t["session_id"].as_u64()),
+        Some(sid_c),
+        "focus must be on third tab C before sending mail: {tabs_before}"
+    );
+
+    // Send two distinct letters from Tab A -> Tab B via real CLI and real MCP.
+    let cli_canary = "QUIET_PTY_CLI_CANARY_4410";
+    let mcp_canary = "QUIET_PTY_MCP_CANARY_4420";
+
+    let cli_send = ch_a.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} {bin} mail send {} --key quiet-cli-1 --json",
+            sh_quote(&id_b)
+        ),
+        cli_canary.as_bytes(),
+    );
+    assert_eq!(cli_send.exit_code, 0, "stderr='{}'", cli_send.stderr);
+    let cli_id = serde_json::from_str::<Value>(cli_send.stdout.trim()).expect("cli json")
+        ["message_id"]
+        .as_str()
+        .expect("cli message_id")
+        .to_owned();
+    assert!(!cli_send.stdout.contains(cli_canary) && !cli_send.stderr.contains(cli_canary));
+
+    let mcp_req = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "rusterm_mail_send",
+                "arguments": {
+                    "to": id_b,
+                    "body": mcp_canary,
+                    "key": "quiet-mcp-1",
+                }
+            }
+        })
+    );
+    let mcp_send = ch_a.run_in_tab(
+        &mut win,
+        &format!("RUSTERM_SOCKET={sock} {bin} mcp"),
+        mcp_req.as_bytes(),
+    );
+    assert_eq!(mcp_send.exit_code, 0, "stderr='{}'", mcp_send.stderr);
+    let mcp_line: Value = serde_json::from_str(mcp_send.stdout.trim()).expect("mcp line");
+    let mcp_id = parse_mcp_json_text(&mcp_line)["message_id"]
+        .as_str()
+        .expect("mcp message_id")
+        .to_owned();
+    assert!(!mcp_send.stdout.contains(mcp_canary) && !mcp_send.stderr.contains(mcp_canary));
+
+    // Confirm both letters are genuinely queued in `waiting` state.
+    for mid in [&cli_id, &mcp_id] {
+        let st = ch_a.run_in_tab(
+            &mut win,
+            &format!(
+                "RUSTERM_SOCKET={sock} {bin} mail status {} --json",
+                sh_quote(mid)
+            ),
+            b"",
+        );
+        assert_eq!(st.exit_code, 0, "stderr='{}'", st.stderr);
+        let st_json: Value = serde_json::from_str(st.stdout.trim()).expect("status json");
+        assert_eq!(st_json["summary"]["state"], json!("waiting"));
+    }
+
+    // Post-send live nonce probe while Tab B is STILL running in the foreground:
+    // exact same PID/PGID/tcgetpgrp, live draft intact, ZERO new PTY bytes, focus still C.
+    let ack_post = send_probe(&mut win, "post-1");
+    assert_eq!(ack_post["pid"].as_i64(), Some(fg_pid));
+    assert_eq!(ack_post["pgid"].as_i64(), Some(fg_pgid));
+    assert_eq!(ack_post["tcgetpgrp"].as_i64(), Some(fg_pgid));
+    assert_eq!(ack_post["draft"].as_str(), Some(draft_text));
+    assert_eq!(
+        ack_post["total_bytes"].as_u64(),
+        Some(baseline_bytes),
+        "mail send must inject zero new raw bytes into busy foreground PTY: {ack_post}"
+    );
+    assert_eq!(
+        ack_post["raw_bytes_hex"].as_str(),
+        Some(baseline_hex.as_str()),
+        "raw PTY byte log must be identical to pre-send baseline"
+    );
+    let tabs_after = win.rpc_ok("tab.list", json!({}));
+    assert_tabs_unchanged(&tabs_before, &tabs_after);
+
+    // Controlled release of Tab B's foreground program, then confirm clean exit and read both letters.
+    fs::write(&release_file, b"release").expect("write release");
+    let fg_res = ch_b.finish_in_tab(&mut win, fg_seq);
+    assert_eq!(fg_res.exit_code, 0, "fg exit stderr='{}'", fg_res.stderr);
+    win.wait_file(&done_file);
+    let done_snap: Value =
+        serde_json::from_str(&fs::read_to_string(&done_file).expect("read done")).expect("json");
+    assert_eq!(done_snap["pid"].as_i64(), Some(fg_pid));
+    assert_eq!(done_snap["total_bytes"].as_u64(), Some(baseline_bytes));
+    assert_eq!(done_snap["draft"].as_str(), Some(draft_text));
+
+    let read_res = ch_b.run_in_tab(
+        &mut win,
+        &format!("RUSTERM_SOCKET={sock} {bin} mail read --limit 10 --key quiet-read-1 --json"),
+        b"",
+    );
+    assert_eq!(read_res.exit_code, 0, "stderr='{}'", read_res.stderr);
+    let read_json: Value = serde_json::from_str(read_res.stdout.trim()).expect("read JSON");
+    assert_eq!(read_json["letters"].as_array().map(Vec::len), Some(2));
+    assert!(read_res.stdout.contains(cli_canary));
+    assert!(read_res.stdout.contains(mcp_canary));
 
     ch_a.stop();
     ch_b.stop();
