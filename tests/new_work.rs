@@ -3307,8 +3307,5 @@ printf '%s' "${SHELL-unset}" > "$OUT/shell""#,
         fs::read_to_string(out.join("path")).unwrap(),
         expected_stripped.to_string_lossy()
     );
-    assert_eq!(
-        fs::read_to_string(out.join("shell")).unwrap(),
-        "/bin/bash"
-    );
+    assert_eq!(fs::read_to_string(out.join("shell")).unwrap(), "/bin/bash");
 }
