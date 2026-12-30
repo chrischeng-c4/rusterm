@@ -64,7 +64,7 @@ Both were taken on 2026-12-22 while #227 was open, so both have the differences 
 | `design/v0.9.2/` | `1798368719-2b07` | no folder: release 0.9.2 changes no screen. The 77 Current artboards have the same sha256 as in `design/v0.9.0/` (checked on 2026-12-27 with `list_files`), and the names are the same. `canvas.json` differs only by Next pages, which are not built yet |
 | `design/v0.9.3/` | `1798448489-0b95` | 87 artboards and `canvas.json` |
 | `design/v0.9.4/` | `1798514028-419d` | 88 artboards and `canvas.json` |
-| `design/v0.9.5/` | Folio (not Claude Design) | `msg-queue-510.html` only (`#510`, interactive HTML, no PNG); `#466`, `#499` and `#501` are recorded by Folio asset ID and version below without snapshots |
+| `design/v0.9.5/` | Folio (not Claude Design) | 4 interactive HTML snapshots from **Rusterm Design** in Folio: `ask-flow-466.html`, `ask-forward-499.html`, `ask-inspector-501.html`, and `msg-queue-510.html` (no PNGs) |
 
 `design/v0.8.1/` has the differences that #227 lists and, not listed there yet, these of the three artboards of a tab that has not started (#217, `Next-resume-*`), compared with `e902aa3`:
 
@@ -87,12 +87,12 @@ Check before the snapshot: no built screen is on a Next page. The one Next page 
 
 `design/v0.9.4/` was taken from the canvas version `1798514028-419d`, on 2026-12-29. Its 88 artboards are the ones on a "Current: …" page (89 files with `canvas.json`): 87 are the same files as in `design/v0.9.3/` (same sha256), and `Next-pane-name.dc.html` (#471, built in #485) was moved from "Next: The name of a tab (#471)" to "Current: Main window". #227 is open, so this snapshot is an exception too; in particular, the older `Dialogs/Tab-settings.dc.html` lacks `NAME`, and `Next-pane-name.dc.html` is authoritative.
 
-From 2026-12-29 on, new designs live in **Folio** (project **Rusterm Design**), not in the Claude Design canvas, so `design/v0.9.5/` is not a full canvas snapshot:
+From 2026-12-29 on, new designs live in **Folio** (project **Rusterm Design**), not in the Claude Design canvas. `design/v0.9.5/` holds all four interactive HTML sources read from Folio (each matching the SHA-256 recorded by Folio; no PNGs):
 
-- `#510` (message queue in Tab Inspector `Overview`): `design/v0.9.5/msg-queue-510.html` is the interactive HTML only (no PNG previews). Its target Folio record noted in [message-queue.md](message-queue.md) is `design-rusterm-msg-queue-510` version `1` (upload pending there; no upload claimed).
-- `#501` (questions in Tab Inspector and narrow overlay): **no snapshot in `design/v0.9.5/`** (Folio was not readable when preparing this release). Recorded in [inspector-questions.md](inspector-questions.md), [inspector.md](inspector.md) and PR #504 as Folio **Rusterm Design** asset `design-rusterm-ask-inspector-501` version `1` (approved HTML SHA-256 prefix `6d3cdc48`).
-- `#499` (workspace console question forwarding): **no snapshot in `design/v0.9.5/`**. Recorded in [question-forwarding.md](question-forwarding.md) and [ask-user.md](ask-user.md) as Folio **Rusterm Design** asset `design-rusterm-ask-forward-499` version `1`.
-- `#466` (vertical option rows, single-choice advance, and arrow navigation): **no snapshot in `design/v0.9.5/`**. Recorded in [ask-user.md](ask-user.md) and [question-forwarding.md](question-forwarding.md) as Folio **Rusterm Design** asset `design-rusterm-ask-flow-466` version `1`.
+- `#466` (vertical option rows, single-choice advance, and arrow navigation): `design/v0.9.5/ask-flow-466.html`, from Folio **Rusterm Design** asset `design-rusterm-ask-flow-466` version `1` (SHA-256 `f6edb5f2538d6ba35692712bbaf339352d1451cf5eb4b54d3e4eb295be4315fc`).
+- `#499` (workspace console question forwarding): `design/v0.9.5/ask-forward-499.html`, from Folio **Rusterm Design** asset `design-rusterm-ask-forward-499` version `1` (SHA-256 `7eda55b8da3abd11960397989221594d241e8e0e5872c28cd3f5e529d48e2410`).
+- `#501` (questions in Tab Inspector and narrow overlay): `design/v0.9.5/ask-inspector-501.html`, from Folio **Rusterm Design** asset `design-rusterm-ask-inspector-501` version `1` (SHA-256 `6d3cdc4860af7b8e6f65db65fb9b0a622291907db049639701d6ee2b5bd7b8a3`).
+- `#510` (message queue in Tab Inspector `Overview`): `design/v0.9.5/msg-queue-510.html`, from Folio **Rusterm Design** asset `design-rusterm-msg-queue-510` version `1` (SHA-256 `56aa531b742810d4460293822b538368c578dba55f6ab3f5122079de5f2f3f71`).
 
 `design/v0.7.1/` was taken after 0.7.1, from the artboards as corrected for #191. To keep it to what 0.7.1 showed, the source of `v0.7.1` was compared with the source of 0.8.0 (`8047afc`), and:
 

@@ -4,7 +4,7 @@ Issue #510.
 
 > **已採用，2026-12-30，擁有者授權 `rusterm:claude:console` 決定。**
 >
-> Approved design revision: commit `49989de4` (plus the long-wait state). Target Folio location: project **Rusterm Design**, asset `design-rusterm-msg-queue-510`, version `1` (original HTML + PNG previews together). Upload is pending live Folio workspace access details; no upload has been claimed.
+> Approved design revision: commit `49989de4` (plus the long-wait state). Saved in Folio project **Rusterm Design**, asset `design-rusterm-msg-queue-510`, version `1`.
 
 ## 1. Decisions (2026-12-30)
 
