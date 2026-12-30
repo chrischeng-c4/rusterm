@@ -1170,3 +1170,662 @@ fn window_without_store_file_and_self_claimed_store_path_are_refused() {
     ch_a.stop();
     ch_b.stop();
 }
+
+fn parse_mcp_json_text(line: &Value) -> Value {
+    let text = line["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected MCP text payload in {line}"));
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid MCP inner JSON ({e}): {text}"))
+}
+
+#[test]
+fn all_seven_mail_ops_roundtrip_cli_and_mcp_with_idempotency_and_states() {
+    let temp = TempDir::new("seven-ops-e2e");
+    let store_file = temp.0.join("workspaces.json");
+    let mut win = ControlWindow::open(&temp, Some(store_file));
+    let ((_sid_a, id_a, mut ch_a), (_sid_b, id_b, mut ch_b)) =
+        open_two_synthetic_tabs(&mut win, &temp);
+
+    // Register a known tab C that is NEVER started (no PTY launched).
+    let work_c = temp.sub_private("work-c-unstarted");
+    let tab_c = win.rpc_ok(
+        "tab.open",
+        json!({ "cwd": work_c.to_string_lossy(), "name": "tab-c-idle", "focus": false }),
+    );
+    let sid_c = tab_c["session_id"].as_u64().expect("tab_c session_id");
+    let id_c = lookup_tab_id(&mut win, sid_c);
+    win.rpc_ok("tab.close", json!({ "session_id": sid_c, "force": false }));
+    let tabs_before = win.rpc_ok("tab.list", json!({}));
+
+    let canary_send = "SEVEN_CANARY_SEND_9001";
+    let canary_withdraw = "SEVEN_CANARY_WITHDRAW_9002";
+    let canary_reply = "SEVEN_CANARY_REPLY_9003";
+    let canary_mcp_withdraw = "SEVEN_CANARY_MCP_WD_9004";
+    let canary_unstarted = "SEVEN_CANARY_IDLE_C_9005";
+    let all_canaries = [
+        canary_send,
+        canary_withdraw,
+        canary_reply,
+        canary_mcp_withdraw,
+        canary_unstarted,
+    ];
+    let sock = sh_quote(&win.socket.to_string_lossy());
+    let bin = sh_quote(RUST_BIN);
+
+    // --- Phase 1: CLI A send/retry/withdraw/status ---
+    let send1 = ch_a.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} {bin} mail send {} --key s7-1 --json",
+            sh_quote(&id_b)
+        ),
+        canary_send.as_bytes(),
+    );
+    assert_eq!(send1.exit_code, 0, "stderr='{}'", send1.stderr);
+    for c in all_canaries {
+        assert!(!send1.stdout.contains(c) && !send1.stderr.contains(c));
+    }
+    let send1_json: Value = serde_json::from_str(send1.stdout.trim()).expect("send1 json");
+    assert_eq!(send1_json["deduplicated"], json!(false));
+    let msg_1 = send1_json["message_id"]
+        .as_str()
+        .expect("msg_1 id")
+        .to_owned();
+
+    // Same-key send retry must deduplicate without creating a second letter.
+    let send1_retry = ch_a.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} {bin} mail send {} --key s7-1 --json",
+            sh_quote(&id_b)
+        ),
+        canary_send.as_bytes(),
+    );
+    assert_eq!(send1_retry.exit_code, 0, "stderr='{}'", send1_retry.stderr);
+    let send1_retry_json: Value =
+        serde_json::from_str(send1_retry.stdout.trim()).expect("send1 retry json");
+    assert_eq!(send1_retry_json["deduplicated"], json!(true));
+    assert_eq!(send1_retry_json["message_id"], json!(msg_1));
+
+    // Send an unread letter and withdraw it via CLI A.
+    let send_wd = ch_a.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} {bin} mail send {} --key s7-w1 --json",
+            sh_quote(&id_b)
+        ),
+        canary_withdraw.as_bytes(),
+    );
+    assert_eq!(send_wd.exit_code, 0, "stderr='{}'", send_wd.stderr);
+    let send_wd_json: Value = serde_json::from_str(send_wd.stdout.trim()).expect("send_wd json");
+    let msg_wd = send_wd_json["message_id"]
+        .as_str()
+        .expect("msg_wd id")
+        .to_owned();
+
+    let wd1 = ch_a.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} {bin} mail withdraw {} --json",
+            sh_quote(&msg_wd)
+        ),
+        b"",
+    );
+    assert_eq!(wd1.exit_code, 0, "stderr='{}'", wd1.stderr);
+    assert!(!wd1.stdout.contains(canary_withdraw) && !wd1.stderr.contains(canary_withdraw));
+    let wd1_json: Value = serde_json::from_str(wd1.stdout.trim()).expect("wd1 json");
+    assert_eq!(wd1_json["state"], json!("withdrawn"));
+    assert_eq!(wd1_json["already_withdrawn"], json!(false));
+
+    let wd2 = ch_a.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} {bin} mail withdraw {} --json",
+            sh_quote(&msg_wd)
+        ),
+        b"",
+    );
+    assert_eq!(wd2.exit_code, 0, "stderr='{}'", wd2.stderr);
+    let wd2_json: Value = serde_json::from_str(wd2.stdout.trim()).expect("wd2 json");
+    assert_eq!(wd2_json["already_withdrawn"], json!(true));
+
+    // Confirm status distinguishes waiting vs withdrawn.
+    let st_waiting = ch_a.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} {bin} mail status {} --json",
+            sh_quote(&msg_1)
+        ),
+        b"",
+    );
+    assert_eq!(st_waiting.exit_code, 0, "stderr='{}'", st_waiting.stderr);
+    assert!(!st_waiting.stdout.contains(canary_send) && !st_waiting.stderr.contains(canary_send));
+    let st_waiting_json: Value =
+        serde_json::from_str(st_waiting.stdout.trim()).expect("st_waiting json");
+    assert_eq!(st_waiting_json["summary"]["state"], json!("waiting"));
+    assert_eq!(st_waiting_json["summary"]["answered"], json!(false));
+    assert_eq!(st_waiting_json["summary"]["reply_count"], json!(0));
+
+    // Send to closed/unstarted tab C must be refused cleanly (never auto-start).
+    let send_c = ch_a.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} {bin} mail send {} --key s7-c1 --json",
+            sh_quote(&id_c)
+        ),
+        canary_unstarted.as_bytes(),
+    );
+    assert_ne!(send_c.exit_code, 0, "closed tab C must not accept new mail");
+    assert!(!send_c.stdout.contains(canary_unstarted) && !send_c.stderr.contains(canary_unstarted));
+
+    // --- Phase 2A: MCP B covers list, read, read replay, show, status (5 calls <= MAX_MAIL_WORKERS=8) ---
+    let mcp_input_a = format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rusterm_mail_list","arguments":{"limit":10}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rusterm_mail_read","arguments":{"limit":10,"key":"r7-1"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rusterm_mail_read","arguments":{"limit":10,"key":"r7-1"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rusterm_mail_show","arguments":{"message_id":msg_1}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rusterm_mail_status","arguments":{"message_id":msg_1}}}),
+    );
+    let mcp_res_a = ch_b.run_in_tab(
+        &mut win,
+        &format!("RUSTERM_SOCKET={sock} {bin} mcp"),
+        mcp_input_a.as_bytes(),
+    );
+    assert_eq!(mcp_res_a.exit_code, 0, "stderr='{}'", mcp_res_a.stderr);
+    for c in all_canaries {
+        assert!(!mcp_res_a.stderr.contains(c), "MCP stderr leaked canary");
+    }
+
+    // --- Phase 2B: MCP B covers reply, reply replay, status, send (4 calls <= MAX_MAIL_WORKERS=8) ---
+    let mcp_input_b = format!(
+        "{}\n{}\n{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rusterm_mail_reply","arguments":{"reply_to_id":msg_1,"body":canary_reply,"key":"rep7-1"}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rusterm_mail_reply","arguments":{"reply_to_id":msg_1,"body":canary_reply,"key":"rep7-1"}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"rusterm_mail_status","arguments":{"message_id":msg_1}}}),
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"rusterm_mail_send","arguments":{"to":id_a,"body":canary_mcp_withdraw,"key":"s7-b-wd"}}}),
+    );
+    let mcp_res_b = ch_b.run_in_tab(
+        &mut win,
+        &format!("RUSTERM_SOCKET={sock} {bin} mcp"),
+        mcp_input_b.as_bytes(),
+    );
+    assert_eq!(mcp_res_b.exit_code, 0, "stderr='{}'", mcp_res_b.stderr);
+    for c in all_canaries {
+        assert!(!mcp_res_b.stderr.contains(c), "MCP stderr leaked canary");
+    }
+
+    let mut by_id: std::collections::BTreeMap<u64, Value> = std::collections::BTreeMap::new();
+    for line in mcp_res_a
+        .stdout
+        .lines()
+        .chain(mcp_res_b.stdout.lines())
+        .filter(|l| !l.trim().is_empty())
+    {
+        let val: Value = serde_json::from_str(line).expect("valid MCP JSON-RPC line");
+        let id = val["id"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("MCP response missing numeric id: {val}"));
+        assert!(
+            by_id.insert(id, val).is_none(),
+            "duplicate MCP response for id {id}"
+        );
+    }
+    assert_eq!(
+        by_id.len(),
+        9,
+        "expected 9 unique MCP responses keyed by id 1..=9, got ids={:?}",
+        by_id.keys().collect::<Vec<_>>()
+    );
+    let take_ok = |id: u64| -> &Value {
+        let resp = by_id
+            .get(&id)
+            .unwrap_or_else(|| panic!("missing MCP response for id {id}"));
+        let safe_err_text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .filter(|t| all_canaries.iter().all(|c| !t.contains(c)))
+            .unwrap_or("<redacted>");
+        let safe_diag = format!(
+            "id={id} has_error={} error_code={:?} is_error={:?} sc_outcome={:?} sc_code={:?} err_text={safe_err_text:?}",
+            resp.get("error").is_some(),
+            resp["error"].get("code"),
+            resp["result"].get("isError"),
+            resp["result"]["structuredContent"].get("outcome"),
+            resp["result"]["structuredContent"].get("code"),
+        );
+        assert!(
+            resp.get("error").is_none() && resp["result"]["isError"] == json!(false),
+            "MCP call id={id} must succeed with isError=false ({safe_diag})"
+        );
+        resp
+    };
+
+    // 1: list must not leak body canary.
+    let resp_1 = take_ok(1);
+    assert!(!resp_1.to_string().contains(canary_send));
+    // 2: read returns msg_1 with canary.
+    let resp_2 = take_ok(2);
+    let read_val = parse_mcp_json_text(resp_2);
+    assert_eq!(
+        read_val["replayed"],
+        json!(false),
+        "MCP read id=2 must return replayed=false; keys={:?}",
+        read_val.as_object().map(|m| m.keys().collect::<Vec<_>>())
+    );
+    assert!(resp_2.to_string().contains(canary_send));
+    // 3: read replay with same key recovers exact same batch.
+    let resp_3 = take_ok(3);
+    let read_replay = parse_mcp_json_text(resp_3);
+    assert_eq!(read_replay["replayed"], json!(true));
+    assert_eq!(
+        read_replay["letters"][0]["summary"]["message_id"],
+        json!(msg_1)
+    );
+    assert!(resp_3.to_string().contains(canary_send));
+    // 4: show returns body.
+    let resp_4 = take_ok(4);
+    assert!(resp_4.to_string().contains(canary_send));
+    // 5: status before reply is read & unanswered (no body).
+    let resp_5 = take_ok(5);
+    let st_read = parse_mcp_json_text(resp_5);
+    assert_eq!(st_read["summary"]["state"], json!("read"));
+    assert_eq!(st_read["summary"]["answered"], json!(false));
+    assert!(!resp_5.to_string().contains(canary_send));
+    // 6 & 7: reply and same-key reply replay deduplicate without leaking body.
+    let resp_6 = take_ok(6);
+    let rep1 = parse_mcp_json_text(resp_6);
+    assert_eq!(rep1["deduplicated"], json!(false));
+    assert!(!resp_6.to_string().contains(canary_reply));
+    let reply_id = rep1["message_id"].as_str().expect("reply_id").to_owned();
+    let resp_7 = take_ok(7);
+    let rep2 = parse_mcp_json_text(resp_7);
+    assert_eq!(rep2["deduplicated"], json!(true));
+    assert_eq!(rep2["message_id"], json!(reply_id));
+    assert!(!resp_7.to_string().contains(canary_reply));
+    // 8: status after reply is read & answered with reply_count=1.
+    let resp_8 = take_ok(8);
+    let st_ans = parse_mcp_json_text(resp_8);
+    assert_eq!(st_ans["summary"]["state"], json!("read"));
+    assert_eq!(st_ans["summary"]["answered"], json!(true));
+    assert_eq!(st_ans["summary"]["reply_count"], json!(1));
+    assert!(!resp_8.to_string().contains(canary_send));
+    // 9: MCP B sends unread letter to withdraw in Phase 3.
+    let resp_9 = take_ok(9);
+    let b_wd = parse_mcp_json_text(resp_9);
+    assert!(!resp_9.to_string().contains(canary_mcp_withdraw));
+    let msg_b_wd = b_wd["message_id"].as_str().expect("msg_b_wd").to_owned();
+
+    // --- Phase 3: MCP B withdraw + CLI A human-readable list/read/status + show ---
+    let wd_mcp_input = format!(
+        "{}\n",
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"rusterm_mail_withdraw","arguments":{"message_id":msg_b_wd}}}),
+    );
+    let wd_mcp = ch_b.run_in_tab(
+        &mut win,
+        &format!("RUSTERM_SOCKET={sock} {bin} mcp"),
+        wd_mcp_input.as_bytes(),
+    );
+    assert_eq!(wd_mcp.exit_code, 0, "stderr='{}'", wd_mcp.stderr);
+    let wd_mcp_line: Value = serde_json::from_str(wd_mcp.stdout.trim()).expect("wd mcp line");
+    let wd_mcp_val = parse_mcp_json_text(&wd_mcp_line);
+    assert_eq!(wd_mcp_val["state"], json!("withdrawn"));
+    assert!(!wd_mcp.stdout.contains(canary_mcp_withdraw));
+
+    // Withdrawing an already-read letter must fail cleanly.
+    let wd_read_err = ch_a.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} {bin} mail withdraw {} --json",
+            sh_quote(&msg_1)
+        ),
+        b"",
+    );
+    assert_ne!(wd_read_err.exit_code, 0);
+    assert!(!wd_read_err.stdout.contains(canary_send) && !wd_read_err.stderr.contains(canary_send));
+
+    // Human-readable CLI outputs on Tab A: list/status hide body, read shows reply canary.
+    let list_human = ch_a.run_in_tab(
+        &mut win,
+        &format!("RUSTERM_SOCKET={sock} {bin} mail list"),
+        b"",
+    );
+    assert_eq!(list_human.exit_code, 0, "stderr='{}'", list_human.stderr);
+    for c in all_canaries {
+        assert!(!list_human.stdout.contains(c) && !list_human.stderr.contains(c));
+    }
+
+    let read_human = ch_a.run_in_tab(
+        &mut win,
+        &format!("RUSTERM_SOCKET={sock} {bin} mail read --key r7-a1"),
+        b"",
+    );
+    assert_eq!(read_human.exit_code, 0, "stderr='{}'", read_human.stderr);
+    assert!(
+        read_human.stdout.contains(canary_reply),
+        "explicit CLI read must show reply body; got='{}'",
+        read_human.stdout
+    );
+    assert!(!read_human.stderr.contains(canary_reply));
+
+    let st_human = ch_a.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} {bin} mail status {}",
+            sh_quote(&msg_1)
+        ),
+        b"",
+    );
+    assert_eq!(st_human.exit_code, 0, "stderr='{}'", st_human.stderr);
+    assert!(st_human.stdout.contains("answered=true"));
+    assert!(st_human.stdout.contains("replies=1"));
+    assert!(!st_human.stdout.contains(canary_send));
+
+    let show_reply = ch_a.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} {bin} mail show {} --json",
+            sh_quote(&reply_id)
+        ),
+        b"",
+    );
+    assert_eq!(show_reply.exit_code, 0, "stderr='{}'", show_reply.stderr);
+    assert!(show_reply.stdout.contains(canary_reply));
+
+    // --- Phase 4: tab list, active focus, and tab C unchanged ---
+    let tabs_after = win.rpc_ok("tab.list", json!({}));
+    assert_eq!(
+        tabs_after["tabs"].as_array().map(Vec::len),
+        tabs_before["tabs"].as_array().map(Vec::len)
+    );
+    assert_eq!(
+        tabs_after["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|t| t["active"] == json!(true)),
+        tabs_before["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|t| t["active"] == json!(true)),
+        "mail operations must not change focused tab"
+    );
+
+    ch_a.stop();
+    ch_b.stop();
+}
+
+#[test]
+fn cli_reply_retry_and_mcp_send_retry_deduplicate_without_leaking_body() {
+    let temp = TempDir::new("cli-reply-mcp-send");
+    let store_file = temp.0.join("workspaces.json");
+    let mut win = ControlWindow::open(&temp, Some(store_file));
+    let ((_sid_a, _id_a, mut ch_a), (_sid_b, id_b, mut ch_b)) =
+        open_two_synthetic_tabs(&mut win, &temp);
+    let sock = sh_quote(&win.socket.to_string_lossy());
+    let bin = sh_quote(RUST_BIN);
+
+    let canary_init = "CR_CANARY_INIT_701";
+    let canary_cli_reply = "CR_CANARY_REPLY_702";
+    let canary_mcp_send = "CR_CANARY_MCP_SEND_703";
+
+    // Seed an initial letter from A to B via CLI, read it on B via CLI.
+    let init = ch_a.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} {bin} mail send {} --key cr-init-1 --json",
+            sh_quote(&id_b)
+        ),
+        canary_init.as_bytes(),
+    );
+    assert_eq!(init.exit_code, 0, "stderr='{}'", init.stderr);
+    let init_json: Value = serde_json::from_str(init.stdout.trim()).expect("init json");
+    let msg_id = init_json["message_id"]
+        .as_str()
+        .expect("init msg_id")
+        .to_owned();
+
+    let read_b = ch_b.run_in_tab(
+        &mut win,
+        &format!("RUSTERM_SOCKET={sock} {bin} mail read --key cr-read-1 --json"),
+        b"",
+    );
+    assert_eq!(read_b.exit_code, 0, "stderr='{}'", read_b.stderr);
+    assert!(read_b.stdout.contains(canary_init));
+
+    // CLI reply + same-key CLI reply retry on Tab B.
+    let rep1 = ch_b.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} {bin} mail reply {} --key cr-rep-1 --json",
+            sh_quote(&msg_id)
+        ),
+        canary_cli_reply.as_bytes(),
+    );
+    assert_eq!(rep1.exit_code, 0, "stderr='{}'", rep1.stderr);
+    assert!(!rep1.stdout.contains(canary_cli_reply) && !rep1.stderr.contains(canary_cli_reply));
+    let rep1_json: Value = serde_json::from_str(rep1.stdout.trim()).expect("rep1 json");
+    assert_eq!(rep1_json["deduplicated"], json!(false));
+    let reply_id = rep1_json["message_id"]
+        .as_str()
+        .expect("reply_id")
+        .to_owned();
+
+    let rep2 = ch_b.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} {bin} mail reply {} --key cr-rep-1 --json",
+            sh_quote(&msg_id)
+        ),
+        canary_cli_reply.as_bytes(),
+    );
+    assert_eq!(rep2.exit_code, 0, "stderr='{}'", rep2.stderr);
+    assert!(!rep2.stdout.contains(canary_cli_reply) && !rep2.stderr.contains(canary_cli_reply));
+    let rep2_json: Value = serde_json::from_str(rep2.stdout.trim()).expect("rep2 json");
+    assert_eq!(rep2_json["deduplicated"], json!(true));
+    assert_eq!(rep2_json["message_id"], json!(reply_id));
+
+    // Status reflects single reply.
+    let st = ch_a.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} {bin} mail status {} --json",
+            sh_quote(&msg_id)
+        ),
+        b"",
+    );
+    assert_eq!(st.exit_code, 0, "stderr='{}'", st.stderr);
+    let st_json: Value = serde_json::from_str(st.stdout.trim()).expect("st json");
+    assert_eq!(st_json["summary"]["answered"], json!(true));
+    assert_eq!(st_json["summary"]["reply_count"], json!(1));
+    assert!(!st.stdout.contains(canary_init) && !st.stdout.contains(canary_cli_reply));
+
+    // MCP send + same-key MCP send retry on Tab A.
+    let mcp_input = format!(
+        "{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rusterm_mail_send","arguments":{"to":id_b,"body":canary_mcp_send,"key":"ms-dup-1"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rusterm_mail_send","arguments":{"to":id_b,"body":canary_mcp_send,"key":"ms-dup-1"}}}),
+    );
+    let mcp_res = ch_a.run_in_tab(
+        &mut win,
+        &format!("RUSTERM_SOCKET={sock} {bin} mcp"),
+        mcp_input.as_bytes(),
+    );
+    assert_eq!(mcp_res.exit_code, 0, "stderr='{}'", mcp_res.stderr);
+    assert!(!mcp_res.stderr.contains(canary_mcp_send));
+    let lines: Vec<Value> = mcp_res
+        .stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid MCP JSON-RPC line"))
+        .collect();
+    assert_eq!(lines.len(), 2, "expected 2 MCP send responses: {lines:?}");
+    let s1 = parse_mcp_json_text(&lines[0]);
+    let s2 = parse_mcp_json_text(&lines[1]);
+    assert_eq!(s1["deduplicated"], json!(false));
+    assert_eq!(s2["deduplicated"], json!(true));
+    assert_eq!(s1["message_id"], s2["message_id"]);
+    assert!(!lines[0].to_string().contains(canary_mcp_send));
+    assert!(!lines[1].to_string().contains(canary_mcp_send));
+
+    ch_a.stop();
+    ch_b.stop();
+}
+
+#[test]
+fn cli_human_read_and_show_preserve_newline_and_tab_and_escape_controls() {
+    let temp = TempDir::new("cli-human-fmt");
+    let store_file = temp.0.join("workspaces.json");
+    let mut win = ControlWindow::open(&temp, Some(store_file));
+    let ((_sid_a, _id_a, mut ch_a), (_sid_b, id_b, mut ch_b)) =
+        open_two_synthetic_tabs(&mut win, &temp);
+    let sock = sh_quote(&win.socket.to_string_lossy());
+    let bin = sh_quote(RUST_BIN);
+
+    let body = "alpha\tbeta\ngamma";
+    let send_res = ch_a.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} {bin} mail send {} --key fmt-s1 --json",
+            sh_quote(&id_b)
+        ),
+        body.as_bytes(),
+    );
+    assert_eq!(send_res.exit_code, 0, "stderr='{}'", send_res.stderr);
+    let send_json: Value = serde_json::from_str(send_res.stdout.trim()).expect("send json");
+    let msg_id = send_json["message_id"].as_str().expect("msg_id").to_owned();
+
+    // Human-readable `mail read` (no --json) must NOT dump raw JSON and must preserve TAB/LF.
+    let read_human = ch_b.run_in_tab(
+        &mut win,
+        &format!("RUSTERM_SOCKET={sock} {bin} mail read --key fmt-r1"),
+        b"",
+    );
+    assert_eq!(read_human.exit_code, 0, "stderr='{}'", read_human.stderr);
+    assert!(!read_human.stderr.contains("alpha"));
+    assert!(
+        !read_human.stdout.trim_start().starts_with('{') && read_human.stdout.contains(body),
+        "human CLI mail read must format text preserving literal TAB/LF (not raw JSON); got={:?}",
+        read_human.stdout
+    );
+
+    // Human-readable `mail show` (no --json) must also preserve TAB/LF and not dump raw JSON.
+    let show_human = ch_b.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} {bin} mail show {}",
+            sh_quote(&msg_id)
+        ),
+        b"",
+    );
+    assert_eq!(show_human.exit_code, 0, "stderr='{}'", show_human.stderr);
+    assert!(!show_human.stderr.contains("alpha"));
+    assert!(
+        !show_human.stdout.trim_start().starts_with('{') && show_human.stdout.contains(body),
+        "human CLI mail show must format text preserving literal TAB/LF (not raw JSON); got={:?}",
+        show_human.stdout
+    );
+
+    ch_a.stop();
+    ch_b.stop();
+}
+
+#[test]
+fn cli_stdout_write_failure_after_commit_preserves_idempotency_for_send_and_read() {
+    let temp = TempDir::new("cli-stdout-fail");
+    let store_file = temp.0.join("workspaces.json");
+    let mut win = ControlWindow::open(&temp, Some(store_file));
+    let ((_sid_a, _id_a, mut ch_a), (_sid_b, id_b, mut ch_b)) =
+        open_two_synthetic_tabs(&mut win, &temp);
+    let sock = sh_quote(&win.socket.to_string_lossy());
+    let bin = sh_quote(RUST_BIN);
+
+    let canary = "PIPE_FAIL_CANARY_8801";
+    // Real kernel pipe whose read end is closed BEFORE exec'ing the test binary
+    // with the write end dup2'd to fd 1 (stdout). Guarantees deterministic EPIPE
+    // on the first write without races, >&-, or read-only file tricks.
+    let pipe_exec = "import os,sys; r,w=os.pipe(); os.close(r); os.dup2(w,1); os.close(w); os.execv(sys.argv[1], sys.argv[1:])";
+    let pipe_py = sh_quote(pipe_exec);
+
+    // Broken stdout pipe forces write/flush failure AFTER server committed mail.send.
+    let send_closed = ch_a.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} /usr/bin/python3 -c {pipe_py} {bin} mail send {} --key pipe-s1 --json",
+            sh_quote(&id_b)
+        ),
+        canary.as_bytes(),
+    );
+    assert_eq!(
+        send_closed.exit_code, 1,
+        "broken stdout pipe after commit must exit 1; stderr='{}'",
+        send_closed.stderr
+    );
+    assert!(
+        send_closed
+            .stderr
+            .to_ascii_lowercase()
+            .contains("committed"),
+        "stderr must report committed outcome on output error; got='{}'",
+        send_closed.stderr
+    );
+    assert!(!send_closed.stderr.contains(canary), "stderr leaked body");
+
+    // Retrying with the same key must confirm the single committed message.
+    let send_retry = ch_a.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} {bin} mail send {} --key pipe-s1 --json",
+            sh_quote(&id_b)
+        ),
+        canary.as_bytes(),
+    );
+    assert_eq!(send_retry.exit_code, 0, "stderr='{}'", send_retry.stderr);
+    let send_retry_json: Value = serde_json::from_str(send_retry.stdout.trim()).expect("retry");
+    assert_eq!(send_retry_json["deduplicated"], json!(true));
+    let msg_id = send_retry_json["message_id"]
+        .as_str()
+        .expect("msg_id")
+        .to_owned();
+
+    // Broken stdout pipe during `mail read --key` must exit 1 without leaking body,
+    // and replaying with the same read key must recover the exact same letter.
+    let read_closed = ch_b.run_in_tab(
+        &mut win,
+        &format!(
+            "RUSTERM_SOCKET={sock} /usr/bin/python3 -c {pipe_py} {bin} mail read --key pipe-r1 --json"
+        ),
+        b"",
+    );
+    assert_eq!(
+        read_closed.exit_code, 1,
+        "broken stdout pipe after read commit must exit 1; stderr='{}'",
+        read_closed.stderr
+    );
+    assert!(
+        read_closed
+            .stderr
+            .to_ascii_lowercase()
+            .contains("committed"),
+        "stderr must report committed outcome on read output error; got='{}'",
+        read_closed.stderr
+    );
+    assert!(!read_closed.stderr.contains(canary), "stderr leaked body");
+
+    let read_replay = ch_b.run_in_tab(
+        &mut win,
+        &format!("RUSTERM_SOCKET={sock} {bin} mail read --key pipe-r1 --json"),
+        b"",
+    );
+    assert_eq!(read_replay.exit_code, 0, "stderr='{}'", read_replay.stderr);
+    let read_replay_json: Value = serde_json::from_str(read_replay.stdout.trim()).expect("replay");
+    assert_eq!(read_replay_json["replayed"], json!(true));
+    assert_eq!(
+        read_replay_json["letters"][0]["summary"]["message_id"],
+        json!(msg_id)
+    );
+    assert!(read_replay.stdout.contains(canary));
+
+    ch_a.stop();
+    ch_b.stop();
+}
