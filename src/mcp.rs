@@ -3906,4 +3906,124 @@ mod tests {
             "primary stdin error must cancel in-flight mail call immediately"
         );
     }
+
+    #[test]
+    fn ask_write_error_cancels_inflight_mail_promptly_without_new_input() {
+        struct FailOnIdWriter {
+            fail_once_tx: mpsc::SyncSender<()>,
+            failed: bool,
+        }
+
+        impl Write for FailOnIdWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if !self.failed {
+                    self.failed = true;
+                    let _ = self.fail_once_tx.try_send(());
+                }
+                let _ = buf;
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "synthetic ask reply write failure",
+                ))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "synthetic ask reply flush failure",
+                ))
+            }
+        }
+
+        let dir = ShortTempDir::new("mcp-ask-werr");
+        let sock_path = dir.path().join("c.sock");
+        let (seen_rx, closed_rx, _accepted, guard) = spawn_multi_peer(sock_path.clone(), None);
+        let (write_failed_tx, write_failed_rx) = mpsc::sync_channel::<()>(1);
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<String>(8);
+        let (served_tx, served_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        let ask_runner: Arc<ask::AskRunnerHook> =
+            Arc::new(|_input, _cancel| Ok(Some(json!({ "state": "answered", "marker": "ok" }))));
+        let sock_for_serve = sock_path.clone();
+
+        std::thread::Builder::new()
+            .name("mcp-serve-ask-werr".into())
+            .spawn(move || {
+                let _ask_guard = ask::AskRunnerGuard::install(ask_runner);
+                let reader = io::BufReader::new(ChannelReader {
+                    rx: stdin_rx,
+                    buf: VecDeque::new(),
+                });
+                let writer = FailOnIdWriter {
+                    fail_once_tx: write_failed_tx,
+                    failed: false,
+                };
+                let _ = served_tx.try_send(serve_io(reader, writer, &sock_for_serve));
+            })
+            .expect("spawn serve_io ask write error case");
+
+        // Hold a mail.list call open on the controlled socket peer.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 951,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_list", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send held mail 951");
+        assert_eq!(
+            seen_rx
+                .recv_timeout(WAIT_LIMIT)
+                .expect("peer must hold mail 951"),
+            "mail.list"
+        );
+
+        // Trigger ask 952 whose reply write immediately fails with BrokenPipe.
+        // Do NOT send any further stdin input or EOF.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 952,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "rusterm_ask_user",
+                        "arguments": {
+                            "questions": [{
+                                "name": "q1",
+                                "question": "pick one",
+                                "options": [{"label": "a"}, {"label": "b"}]
+                            }]
+                        }
+                    }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send ask 952");
+        write_failed_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("ask 952 reply write must fail");
+
+        // Without sending EOF or new input, in-flight mail 951 must be cancelled promptly.
+        let closed = closed_rx.recv_timeout(Duration::from_millis(500));
+        let _ = guard.release_tx.try_send(());
+        drop(stdin_tx);
+        let served = served_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("serve_io must exit after cleanup");
+        drop(guard);
+
+        assert!(
+            closed.is_ok(),
+            "ask reply write failure must cancel in-flight mail 951 promptly without waiting for stdin/EOF"
+        );
+        assert!(
+            served.is_err(),
+            "serve_io must return BrokenPipe after ask reply write failure, got: {served:?}"
+        );
+    }
 }

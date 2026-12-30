@@ -5180,4 +5180,69 @@ pub(crate) mod tests {
             "pending deactivation must remain recorded when DB sidefile exists without format marker, got pending={still_pending:?}"
         );
     }
+
+    #[test]
+    fn mail_send_timeout_after_confirmed_commit_must_not_report_unknown() {
+        let (paused_tx, paused_rx) = mpsc::sync_channel::<()>(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(1);
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_hook = Arc::clone(&armed);
+        let once = Arc::new(AtomicBool::new(false));
+        let fault: crate::mailbox::FaultHook = Arc::new(move |pt| {
+            if pt == crate::local_store::FaultPoint::PostCommitPermissionCheck
+                && armed_hook.load(Ordering::SeqCst)
+                && !once.swap(true, Ordering::SeqCst)
+            {
+                let _ = paused_tx.try_send(());
+                let rx = resume_rx.lock().unwrap_or_else(PoisonError::into_inner);
+                rx.recv_timeout(WAIT_LIMIT)
+                    .expect("post-commit timeout barrier resume must arrive");
+            }
+            Ok(())
+        });
+
+        let (_temp, store, hub, peer_a, sync_done_rx, _guard) =
+            setup_begin_hub_fixture("timeout-after-commit", Some(fault), Some(Arc::clone(&armed)));
+
+        let call = Call::default();
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(980),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "synthetic-timeout-after-commit",
+                    "key": "post-commit-to-1",
+                }),
+            },
+            reply: reply_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: call.clone(),
+        });
+
+        paused_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must pause after COMMIT inside PostCommitPermissionCheck");
+        let (timeout_msg, timeout_outcome) = call.test_time_out(false, "nothing was done");
+        let _ = resume_tx.try_send(());
+        let reply = reply_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must finish post-commit reply");
+        sync_done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must finish cycle");
+
+        assert!(
+            reply.ok && list_sent_ids(&store).len() == 1,
+            "letter must be durably committed exactly once: reply={reply:?}"
+        );
+        assert_ne!(
+            timeout_outcome,
+            caller::Outcome::Unknown,
+            "confirmed post-commit timeout must not report Outcome::Unknown (msg={timeout_msg:?}); should distinguish committed done / post_commit_error"
+        );
+    }
 }
