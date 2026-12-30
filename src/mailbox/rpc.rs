@@ -726,6 +726,7 @@ enum HubTestPoint {
     AfterDirtyCheckEmptyBeforeRecv,
     AfterReconcileBeforeMailRpc,
     AfterPendingDeactCapturedBeforeReconcile,
+    AfterRetryTimeoutFired,
 }
 
 #[cfg(test)]
@@ -892,6 +893,11 @@ impl LiveMailHub {
                                             retry_attempt = 0;
                                         }
                                     }
+                                    #[cfg(test)]
+                                    fire_hub_hook(
+                                        &worker_hook,
+                                        HubTestPoint::AfterRetryTimeoutFired,
+                                    );
                                     #[cfg(test)]
                                     fire_hub_hook(
                                         &worker_hook,
@@ -7930,5 +7936,816 @@ pub(crate) mod tests {
                 "mail reconcile of gen2 must NOT ack uncommitted gen3"
             );
         }
+    }
+
+    #[test]
+    fn stale_retry_job_after_mail_reconcile_must_not_regress_route_or_bump_rev_bell() {
+        let temp = OwnedTempDir::new("stale-retry-job");
+        let dir = temp.path().join("mailbox");
+        ensure_private_dir(&dir).expect("create mailbox dir");
+        let _reg_cleanup = BeginRegistryGuard(dir.clone());
+
+        let worker_tid: Arc<Mutex<Option<thread::ThreadId>>> = Arc::new(Mutex::new(None));
+        let worker_tid_h = Arc::clone(&worker_tid);
+        let worker_tid_f = Arc::clone(&worker_tid);
+        let fail_gen2_once = Arc::new(AtomicBool::new(false));
+        let fail_gen2_f = Arc::clone(&fail_gen2_once);
+
+        let fault: crate::mailbox::FaultHook = Arc::new(move |pt| {
+            if pt == crate::local_store::FaultPoint::MidTransactionBeforeCommit {
+                let is_worker = *worker_tid_f.lock().unwrap_or_else(PoisonError::into_inner)
+                    == Some(thread::current().id());
+                if is_worker && fail_gen2_f.swap(false, Ordering::SeqCst) {
+                    return Err(MailboxError::Io {
+                        message: "injected gen2 sync failure".into(),
+                    });
+                }
+            }
+            Ok(())
+        });
+
+        let store = Arc::new(
+            MailboxStore::init_new(
+                MailboxConfig::new(dir.clone(), TEST_CHANNEL, EngineKind::Rsqlite),
+                Arc::new(SystemClock),
+            )
+            .expect("init store")
+            .with_fault_hook(fault),
+        );
+        store
+            .register_route(TEST_PROFILE, TAB_A, "ws-tx", "sender", Some(10))
+            .expect("reg A");
+        store
+            .register_route(TEST_PROFILE, TAB_B, "ws-tx", "name-a", Some(20))
+            .expect("reg B");
+        store
+            .register_route(
+                TEST_PROFILE,
+                FIXED_RECIPIENT_ID,
+                "ws-tx",
+                FIXED_RECIPIENT_NAME,
+                Some(30),
+            )
+            .expect("reg fixed");
+        store_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dir.clone(), Arc::clone(&store));
+
+        let pin_a = SpawnPin {
+            leader_pid: 4242,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let peer_a = PeerCred {
+            pid: 4242,
+            sid: 4242,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let _peer_guard = PeerLookupGuard::install(Arc::new(move |pid| {
+            (pid == peer_a.pid).then_some(peer_a)
+        }));
+
+        let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let phase_h = Arc::clone(&phase);
+        let job_done_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let job_done_h = Arc::clone(&job_done_count);
+
+        let (sync2_paused_tx, sync2_paused_rx) = mpsc::sync_channel::<()>(1);
+        let (sync2_go_tx, sync2_go_rx) = mpsc::sync_channel::<()>(1);
+        let sync2_go_rx = Arc::new(Mutex::new(sync2_go_rx));
+        let (job_done_tx, job_done_rx) = mpsc::sync_channel::<usize>(8);
+        let (retry_fired_tx, retry_fired_rx) = mpsc::sync_channel::<()>(4);
+        let (idle_tx, idle_rx) = mpsc::sync_channel::<()>(8);
+
+        let hook: Arc<HubTestHook> = Arc::new(move |pt| match pt {
+            HubTestPoint::WorkerJobDequeued => {
+                *worker_tid_h.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(thread::current().id());
+            }
+            HubTestPoint::AfterPendingDeactCapturedBeforeReconcile
+                if phase_h.load(Ordering::SeqCst) == 1 =>
+            {
+                phase_h.store(2, Ordering::SeqCst);
+                let _ = sync2_paused_tx.try_send(());
+                let rx = sync2_go_rx.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = rx.recv_timeout(WAIT_LIMIT);
+            }
+            HubTestPoint::AfterWorkerJobBeforeDirtyCheck
+                if phase_h.load(Ordering::SeqCst) >= 2 =>
+            {
+                let n = job_done_h.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = job_done_tx.try_send(n);
+            }
+            HubTestPoint::AfterRetryTimeoutFired => {
+                let _ = retry_fired_tx.try_send(());
+            }
+            HubTestPoint::AfterDirtyCheckEmptyBeforeRecv => {
+                let _ = idle_tx.try_send(());
+            }
+            _ => {}
+        });
+
+        let hub = {
+            let _guard = HubTestHookGuard::install(hook);
+            LiveMailHub::new(TEST_CHANNEL.into(), Some(dir.clone()))
+        };
+
+        let make_snap = |name_b: &str| LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_B.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: name_b.to_owned(),
+                    numeric_session_id: Some(20),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: FIXED_RECIPIENT_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: FIXED_RECIPIENT_NAME.to_owned(),
+                    numeric_session_id: Some(30),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        };
+
+        // Warm gen 1.
+        hub.update_snapshot(make_snap("name-a"));
+        idle_rx.recv_timeout(WAIT_LIMIT).expect("initial warm sync");
+
+        // Enqueue gen 2 ("name-b") and pause it right before reconcile.
+        phase.store(1, Ordering::SeqCst);
+        fail_gen2_once.store(true, Ordering::SeqCst);
+        hub.update_snapshot(make_snap("name-b"));
+        sync2_paused_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("Sync(gen=2) must pause before reconcile");
+
+        // While Sync(gen=2) is paused, enqueue mail.send followed by gen 3 ("name-c").
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(1201),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "stale-retry-canary",
+                    "key": "stale-retry-k1",
+                }),
+            },
+            reply: reply_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        hub.update_snapshot(make_snap("name-c"));
+
+        // Release Sync(gen=2) so it fails and stores gen=2 in `retry_job`,
+        // then mail.send reconciles latest gen=3 ("name-c") and acks gen=3,
+        // and queued Sync(gen=3) skips as stale.
+        let _ = sync2_go_tx.try_send(());
+        for expected_n in 1..=3 {
+            let got_n = job_done_rx
+                .recv_timeout(WAIT_LIMIT)
+                .unwrap_or_else(|e| panic!("worker job #{expected_n} did not finish: {e}"));
+            assert_eq!(got_n, expected_n, "unexpected worker job order");
+        }
+        let mail_reply = reply_rx.recv_timeout(WAIT_LIMIT).expect("mail reply");
+        assert!(mail_reply.ok, "mail.send must succeed: {mail_reply:?}");
+
+        let (_, name_before_retry, _, rev_before_retry) = read_durable_routes(&dir, TEST_PROFILE)
+            .into_iter()
+            .find(|(tab_id, _, _, _)| tab_id == TAB_B)
+            .expect("TAB_B before retry timeout");
+        let bell_before_retry =
+            fs::read(dir.join(super::super::foundation::BELL_FILE)).expect("bell before retry");
+        assert_eq!(
+            name_before_retry, "name-c",
+            "mail reconcile must have persisted latest gen 3 'name-c'"
+        );
+
+        // Wait deterministically for the stale retry_job timeout path to fire (NO extra events).
+        let retry_fired = retry_fired_rx.recv_timeout(WAIT_LIMIT);
+        let (_, name_after_retry, _, rev_after_retry) = read_durable_routes(&dir, TEST_PROFILE)
+            .into_iter()
+            .find(|(tab_id, _, _, _)| tab_id == TAB_B)
+            .expect("TAB_B after retry timeout");
+        let bell_after_retry =
+            fs::read(dir.join(super::super::foundation::BELL_FILE)).expect("bell after retry");
+
+        assert!(
+            retry_fired.is_ok(),
+            "stale retry_job must reach retry timeout path without extra events (or be cleared cleanly)"
+        );
+        assert_eq!(
+            name_after_retry, "name-c",
+            "stale retry_job for gen 2 must NOT regress committed gen 3 'name-c' back to 'name-b'"
+        );
+        assert_eq!(
+            rev_after_retry, rev_before_retry,
+            "stale retry_job for gen 2 must NOT bump rev"
+        );
+        assert_eq!(
+            bell_after_retry, bell_before_retry,
+            "stale retry_job for gen 2 must NOT bump bell"
+        );
+    }
+
+    #[test]
+    fn mail_reconcile_must_not_ack_newer_deactivation_captured_outside_lock() {
+        const PROF_P: &str = "prof-pending-ack-race";
+        const TAB_P: &str = "00000000-0000-4000-8000-0000000000p1";
+
+        let temp = OwnedTempDir::new("pending-ack-race");
+        let dir = temp.path().join("mailbox");
+        ensure_private_dir(&dir).expect("create mailbox dir");
+        let _reg_cleanup = BeginRegistryGuard(dir.clone());
+
+        let store = Arc::new(
+            MailboxStore::init_new(
+                MailboxConfig::new(dir.clone(), TEST_CHANNEL, EngineKind::Rsqlite),
+                Arc::new(SystemClock),
+            )
+            .expect("init store"),
+        );
+        store
+            .register_route(TEST_PROFILE, TAB_A, "ws-tx", "sender", Some(10))
+            .expect("reg A");
+        store
+            .register_route(
+                TEST_PROFILE,
+                FIXED_RECIPIENT_ID,
+                "ws-tx",
+                FIXED_RECIPIENT_NAME,
+                Some(30),
+            )
+            .expect("reg fixed");
+        store
+            .register_route(PROF_P, TAB_P, "ws-p", "tab-p", Some(40))
+            .expect("reg PROF_P");
+        store_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dir.clone(), Arc::clone(&store));
+
+        let pin_a = SpawnPin {
+            leader_pid: 4242,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let peer_a = PeerCred {
+            pid: 4242,
+            sid: 4242,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let _peer_guard = PeerLookupGuard::install(Arc::new(move |pid| {
+            (pid == peer_a.pid).then_some(peer_a)
+        }));
+
+        let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let phase_h = Arc::clone(&phase);
+        let job_done_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let job_done_h = Arc::clone(&job_done_count);
+
+        let (mail_contended_tx, mail_contended_rx) = mpsc::sync_channel::<()>(1);
+        let (job_done_tx, job_done_rx) = mpsc::sync_channel::<usize>(8);
+        let (idle_tx, idle_rx) = mpsc::sync_channel::<()>(8);
+
+        let lock_hook: Arc<LockTestHook> = Arc::new(move |pt| {
+            if pt == LockTestPoint::HelperContendedFlock && phase_h.load(Ordering::SeqCst) == 1 {
+                let _ = mail_contended_tx.try_send(());
+            }
+        });
+        let phase_hub = Arc::clone(&phase);
+        let hub_hook: Arc<HubTestHook> = Arc::new(move |pt| match pt {
+            HubTestPoint::AfterWorkerJobBeforeDirtyCheck
+                if phase_hub.load(Ordering::SeqCst) >= 1 =>
+            {
+                let n = job_done_h.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = job_done_tx.try_send(n);
+            }
+            HubTestPoint::AfterDirtyCheckEmptyBeforeRecv => {
+                let _ = idle_tx.try_send(());
+            }
+            _ => {}
+        });
+
+        let hub = {
+            let _lock_guard = TestHookGuard::install(lock_hook);
+            let _hub_guard = HubTestHookGuard::install(hub_hook);
+            LiveMailHub::new(TEST_CHANNEL.into(), Some(dir.clone()))
+        };
+
+        // Warm gen 1 with both TEST_PROFILE and PROF_P active.
+        hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned(), PROF_P.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: FIXED_RECIPIENT_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: FIXED_RECIPIENT_NAME.to_owned(),
+                    numeric_session_id: Some(30),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: PROF_P.to_owned(),
+                    tab_id: TAB_P.to_owned(),
+                    workspace: "ws-p".to_owned(),
+                    name: "tab-p".to_owned(),
+                    numeric_session_id: Some(40),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        });
+        idle_rx.recv_timeout(WAIT_LIMIT).expect("initial warm sync");
+
+        // Hold mail.lock so mail.send reads empty `pending_deact` OUTSIDE the lock
+        // and then blocks waiting on mail.lock inside reconcile_lifecycle_with.
+        let lock_guard = FileLockGuard::lock_exclusive(&dir.join("mail.lock"));
+        phase.store(1, Ordering::SeqCst);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(1301),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "sender-still-active",
+                    "key": "pending-ack-race-k1",
+                }),
+            },
+            reply: reply_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        mail_contended_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("mail.send must genuinely block on mail.lock after capturing empty pending_deact");
+
+        // While mail.send waits on mail.lock, explicitly deactivate PROF_P:
+        // records PROF_P in root_deactivations(), increments gen to 2, enqueues Sync(gen=2).
+        hub.deactivate_profile(PROF_P);
+
+        // Release mail.lock and deterministically wait for BOTH jobs:
+        // #1 mail.send, #2 queued Sync(gen=2).
+        drop(lock_guard);
+        let mail_reply = reply_rx.recv_timeout(WAIT_LIMIT).expect("mail reply");
+        assert!(mail_reply.ok, "active profile mail.send must succeed: {mail_reply:?}");
+        for expected_n in 1..=2 {
+            let got_n = job_done_rx
+                .recv_timeout(WAIT_LIMIT)
+                .unwrap_or_else(|e| panic!("worker job #{expected_n} did not finish: {e}"));
+            assert_eq!(got_n, expected_n, "unexpected worker job order");
+        }
+
+        // Read DB directly (NO extra mail.* call that could mask the lost deactivation).
+        let db_path = dir.join(super::super::foundation::DB_FILE);
+        let mut engine =
+            crate::local_store::open_engine(EngineKind::Rsqlite, &db_path, true)
+                .expect("open db for PROF_P check");
+        let prof_rows = engine
+            .query(
+                "SELECT active FROM mail_profiles WHERE profile_id = ?1",
+                &[crate::local_store::SqlValue::Text(PROF_P.to_owned())],
+            )
+            .expect("query mail_profiles");
+        let active_flag = prof_rows
+            .first()
+            .and_then(|r| r.first())
+            .and_then(crate::local_store::SqlValue::as_i64);
+        assert_eq!(
+            active_flag,
+            Some(0),
+            "PROF_P must be durably inactive in mail_profiles after queued Sync(gen=2) finishes"
+        );
+        let caller_p = crate::mailbox::CallerIdentity {
+            channel: TEST_CHANNEL.to_owned(),
+            profile_id: PROF_P.to_owned(),
+            tab_id: TAB_P.to_owned(),
+            kind: crate::mailbox::CallerKind::Tab,
+        };
+        assert!(
+            matches!(store.addresses(&caller_p), Err(MailboxError::Forbidden { .. })),
+            "deactivated PROF_P route must be Forbidden"
+        );
+        assert!(
+            !pending_root_deactivations(Some(&dir)).iter().any(|p| p == PROF_P),
+            "pending_root_deactivations must be cleared once PROF_P deactivation commits"
+        );
+    }
+
+    #[test]
+    fn mail_reconcile_post_commit_error_still_acks_committed_gen_so_stale_sync_cannot_regress() {
+        let temp = OwnedTempDir::new("mail-reconcile-post-commit-ack");
+        let dir = temp.path().join("mailbox");
+        ensure_private_dir(&dir).expect("create mailbox dir");
+        let _reg_cleanup = BeginRegistryGuard(dir.clone());
+
+        let worker_tid: Arc<Mutex<Option<thread::ThreadId>>> = Arc::new(Mutex::new(None));
+        let worker_tid_h = Arc::clone(&worker_tid);
+        let worker_tid_f = Arc::clone(&worker_tid);
+        let fail_post_once = Arc::new(AtomicBool::new(false));
+        let fail_post_f = Arc::clone(&fail_post_once);
+        let post_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let post_hits_f = Arc::clone(&post_hits);
+
+        let fault: crate::mailbox::FaultHook = Arc::new(move |pt| {
+            if pt == crate::local_store::FaultPoint::PostCommitPermissionCheck {
+                let is_worker = *worker_tid_f.lock().unwrap_or_else(PoisonError::into_inner)
+                    == Some(thread::current().id());
+                if is_worker && fail_post_f.swap(false, Ordering::SeqCst) {
+                    post_hits_f.fetch_add(1, Ordering::SeqCst);
+                    return Err(MailboxError::Io {
+                        message: "injected reconcile post-commit permission check failure".into(),
+                    });
+                }
+            }
+            Ok(())
+        });
+
+        let store = Arc::new(
+            MailboxStore::init_new(
+                MailboxConfig::new(dir.clone(), TEST_CHANNEL, EngineKind::Rsqlite),
+                Arc::new(SystemClock),
+            )
+            .expect("init store")
+            .with_fault_hook(fault),
+        );
+        store
+            .register_route(TEST_PROFILE, TAB_A, "ws-tx", "sender", Some(10))
+            .expect("reg A");
+        store
+            .register_route(TEST_PROFILE, TAB_B, "ws-tx", "name-a", Some(20))
+            .expect("reg B");
+        store
+            .register_route(
+                TEST_PROFILE,
+                FIXED_RECIPIENT_ID,
+                "ws-tx",
+                FIXED_RECIPIENT_NAME,
+                Some(30),
+            )
+            .expect("reg fixed");
+        store_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dir.clone(), Arc::clone(&store));
+
+        let pin_a = SpawnPin {
+            leader_pid: 4242,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let peer_a = PeerCred {
+            pid: 4242,
+            sid: 4242,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let _peer_guard = PeerLookupGuard::install(Arc::new(move |pid| {
+            (pid == peer_a.pid).then_some(peer_a)
+        }));
+
+        let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let phase_h = Arc::clone(&phase);
+        let after_job_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let after_job_h = Arc::clone(&after_job_count);
+
+        let (mail_deq_tx, mail_deq_rx) = mpsc::sync_channel::<()>(1);
+        let (mail_deq_go_tx, mail_deq_go_rx) = mpsc::sync_channel::<()>(1);
+        let mail_deq_go_rx = Arc::new(Mutex::new(mail_deq_go_rx));
+        let (after_mail_tx, after_mail_rx) = mpsc::sync_channel::<()>(1);
+        let (after_mail_go_tx, after_mail_go_rx) = mpsc::sync_channel::<()>(1);
+        let after_mail_go_rx = Arc::new(Mutex::new(after_mail_go_rx));
+        let (after_sync2_tx, after_sync2_rx) = mpsc::sync_channel::<()>(1);
+        let (after_sync2_go_tx, after_sync2_go_rx) = mpsc::sync_channel::<()>(1);
+        let after_sync2_go_rx = Arc::new(Mutex::new(after_sync2_go_rx));
+        let (after_sync3_tx, after_sync3_rx) = mpsc::sync_channel::<()>(1);
+        let (idle_tx, idle_rx) = mpsc::sync_channel::<()>(8);
+
+        let hook: Arc<HubTestHook> = Arc::new(move |pt| match pt {
+            HubTestPoint::WorkerJobDequeued => {
+                *worker_tid_h.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(thread::current().id());
+                if phase_h.load(Ordering::SeqCst) == 1 {
+                    phase_h.store(2, Ordering::SeqCst);
+                    let _ = mail_deq_tx.try_send(());
+                    let rx = mail_deq_go_rx
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let _ = rx.recv_timeout(WAIT_LIMIT);
+                }
+            }
+            HubTestPoint::AfterWorkerJobBeforeDirtyCheck if phase_h.load(Ordering::SeqCst) == 2 => {
+                let n = after_job_h.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let _ = after_mail_tx.try_send(());
+                    let rx = after_mail_go_rx
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let _ = rx.recv_timeout(WAIT_LIMIT);
+                } else if n == 2 {
+                    let _ = after_sync2_tx.try_send(());
+                    let rx = after_sync2_go_rx
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let _ = rx.recv_timeout(WAIT_LIMIT);
+                } else if n == 3 {
+                    let _ = after_sync3_tx.try_send(());
+                }
+            }
+            HubTestPoint::AfterDirtyCheckEmptyBeforeRecv => {
+                let _ = idle_tx.try_send(());
+            }
+            _ => {}
+        });
+
+        let hub = {
+            let _guard = HubTestHookGuard::install(hook);
+            LiveMailHub::new(TEST_CHANNEL.into(), Some(dir.clone()))
+        };
+
+        let make_snap = |name_b: &str| LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_B.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: name_b.to_owned(),
+                    numeric_session_id: Some(20),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: FIXED_RECIPIENT_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: FIXED_RECIPIENT_NAME.to_owned(),
+                    numeric_session_id: Some(30),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        };
+
+        hub.update_snapshot(make_snap("name-a"));
+        idle_rx.recv_timeout(WAIT_LIMIT).expect("initial warm sync");
+
+        phase.store(1, Ordering::SeqCst);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(1401),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "post-commit-ack-canary",
+                    "key": "post-commit-ack-k1",
+                }),
+            },
+            reply: reply_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        mail_deq_rx.recv_timeout(WAIT_LIMIT).expect("mail dequeued");
+
+        hub.update_snapshot(make_snap("name-b"));
+        hub.update_snapshot(make_snap("name-c"));
+
+        // Inject PostCommitPermissionCheck on the reconcile transaction itself (NOT mail.send).
+        fail_post_once.store(true, Ordering::SeqCst);
+        let _ = mail_deq_go_tx.try_send(());
+        after_mail_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("mail job finished after reconcile post-commit error");
+        let mail_reply = reply_rx.recv_timeout(WAIT_LIMIT).expect("mail reply");
+        assert!(
+            !mail_reply.ok,
+            "mail must NOT falsely report sent when reconcile returned PostCommit error: {mail_reply:?}"
+        );
+        assert_eq!(
+            post_hits.load(Ordering::SeqCst),
+            1,
+            "PostCommitPermissionCheck fault must have fired exactly once on reconcile"
+        );
+        assert!(
+            list_sent_ids(&store).is_empty(),
+            "mail.send itself must not have committed when reconcile failed post-commit"
+        );
+
+        let (_, name_after_mail, _, rev_after_mail) = read_durable_routes(&dir, TEST_PROFILE)
+            .into_iter()
+            .find(|(tab_id, _, _, _)| tab_id == TAB_B)
+            .expect("TAB_B after post-commit reconcile");
+        let bell_after_mail =
+            fs::read(dir.join(super::super::foundation::BELL_FILE)).expect("bell after mail");
+        assert_eq!(
+            name_after_mail, "name-c",
+            "reconcile committed gen 3 'name-c' before PostCommitPermissionCheck failed"
+        );
+
+        // Release queued Sync(gen=2: "name-b") and check BEFORE Sync(gen=3) runs.
+        let _ = after_mail_go_tx.try_send(());
+        let saw_sync2 = after_sync2_rx.recv_timeout(WAIT_LIMIT);
+        let (_, name_after_sync2, _, rev_after_sync2) = read_durable_routes(&dir, TEST_PROFILE)
+            .into_iter()
+            .find(|(tab_id, _, _, _)| tab_id == TAB_B)
+            .expect("TAB_B after sync2");
+        let bell_after_sync2 =
+            fs::read(dir.join(super::super::foundation::BELL_FILE)).expect("bell after sync2");
+
+        // Always drain Sync(gen=3) before asserting.
+        let _ = after_sync2_go_tx.try_send(());
+        let saw_sync3 = after_sync3_rx.recv_timeout(WAIT_LIMIT);
+        let (_, name_final, _, rev_final) = read_durable_routes(&dir, TEST_PROFILE)
+            .into_iter()
+            .find(|(tab_id, _, _, _)| tab_id == TAB_B)
+            .expect("TAB_B final");
+        let bell_final =
+            fs::read(dir.join(super::super::foundation::BELL_FILE)).expect("bell final");
+
+        assert!(saw_sync2.is_ok(), "queued Sync(gen=2) must be processed");
+        assert!(saw_sync3.is_ok(), "queued Sync(gen=3) must be processed");
+        assert_eq!(
+            name_after_sync2, "name-c",
+            "stale Sync(gen=2) must NOT regress gen 3 'name-c' after reconcile PostCommit error"
+        );
+        assert_eq!(rev_after_sync2, rev_after_mail);
+        assert_eq!(bell_after_sync2, bell_after_mail);
+        assert_eq!(name_final, "name-c");
+        assert_eq!(rev_final, rev_after_mail);
+        assert_eq!(bell_final, bell_after_mail);
+    }
+
+    #[test]
+    fn newer_sync_generation_gets_fresh_bounded_retry_budget_after_prior_gen_failures() {
+        let temp = OwnedTempDir::new("sync-fresh-retry-budget");
+        let dir = temp.path().join("mailbox");
+        ensure_private_dir(&dir).expect("create mailbox dir");
+        let _reg_cleanup = BeginRegistryGuard(dir.clone());
+
+        let worker_tid: Arc<Mutex<Option<thread::ThreadId>>> = Arc::new(Mutex::new(None));
+        let worker_tid_h = Arc::clone(&worker_tid);
+        let worker_tid_f = Arc::clone(&worker_tid);
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_f = Arc::clone(&armed);
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_f = Arc::clone(&attempts);
+        let (attempt_tx, attempt_rx) = mpsc::sync_channel::<usize>(16);
+
+        // Fail 4 times on gen 2, then after gen 3 arrives fail 2 more times (#5, #6)
+        // and let #7 succeed. If retry_attempt is NOT reset for gen 3, gen 3 dies at #5.
+        let fault: crate::mailbox::FaultHook = Arc::new(move |pt| {
+            if pt == crate::local_store::FaultPoint::MidTransactionBeforeCommit
+                && armed_f.load(Ordering::SeqCst)
+            {
+                let is_worker = *worker_tid_f.lock().unwrap_or_else(PoisonError::into_inner)
+                    == Some(thread::current().id());
+                if is_worker {
+                    let n = attempts_f.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = attempt_tx.try_send(n);
+                    if n <= 6 {
+                        return Err(MailboxError::Io {
+                            message: format!("injected bounded-budget fault {n}"),
+                        });
+                    }
+                }
+            }
+            Ok(())
+        });
+
+        let store = Arc::new(
+            MailboxStore::init_new(
+                MailboxConfig::new(dir.clone(), TEST_CHANNEL, EngineKind::Rsqlite),
+                Arc::new(SystemClock),
+            )
+            .expect("init store")
+            .with_fault_hook(fault),
+        );
+        store
+            .register_route(TEST_PROFILE, TAB_A, "ws-tx", "sender", Some(10))
+            .expect("reg A");
+        store
+            .register_route(TEST_PROFILE, TAB_B, "ws-tx", "init", Some(20))
+            .expect("reg B");
+        store_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dir.clone(), Arc::clone(&store));
+
+        let (idle_tx, idle_rx) = mpsc::sync_channel::<()>(8);
+        let hook: Arc<HubTestHook> = Arc::new(move |pt| match pt {
+            HubTestPoint::WorkerJobDequeued => {
+                *worker_tid_h.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(thread::current().id());
+            }
+            HubTestPoint::AfterDirtyCheckEmptyBeforeRecv => {
+                let _ = idle_tx.try_send(());
+            }
+            _ => {}
+        });
+
+        let hub = {
+            let _guard = HubTestHookGuard::install(hook);
+            LiveMailHub::new(TEST_CHANNEL.into(), Some(dir.clone()))
+        };
+
+        let make_snap = |name_b: &str| LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_B.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: name_b.to_owned(),
+                    numeric_session_id: Some(20),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![],
+        };
+
+        hub.update_snapshot(make_snap("init"));
+        idle_rx.recv_timeout(WAIT_LIMIT).expect("initial warm sync");
+
+        // Publish gen 2 and wait until it consumes 4 of the 5 retry attempts.
+        armed.store(true, Ordering::SeqCst);
+        hub.update_snapshot(make_snap("gen2-name"));
+        for expected in 1..=4 {
+            let got = attempt_rx
+                .recv_timeout(WAIT_LIMIT)
+                .unwrap_or_else(|e| panic!("gen2 attempt #{expected} missing: {e}"));
+            assert_eq!(got, expected);
+        }
+
+        // Now publish gen 3: it must get its own fresh bounded retry budget and succeed on #7.
+        hub.update_snapshot(make_snap("gen3-name"));
+        let mut saw_7 = false;
+        for _ in 0..3 {
+            match attempt_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(7) => {
+                    saw_7 = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        armed.store(false, Ordering::SeqCst);
+        let _ = idle_rx.recv_timeout(WAIT_LIMIT);
+
+        assert!(
+            saw_7,
+            "newer gen 3 must receive a fresh bounded retry budget after gen 2 used 4 attempts; total_attempts={}",
+            attempts.load(Ordering::SeqCst)
+        );
+        let (_, name_b, _, _) = read_durable_routes(&dir, TEST_PROFILE)
+            .into_iter()
+            .find(|(tab_id, _, _, _)| tab_id == TAB_B)
+            .expect("TAB_B final");
+        assert_eq!(
+            name_b, "gen3-name",
+            "gen 3 rename must persist on its 3rd attempt"
+        );
     }
 }
