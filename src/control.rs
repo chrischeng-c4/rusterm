@@ -794,6 +794,12 @@ fn handle_client(
                             }),
                         );
                     }
+                    #[cfg(test)]
+                    if let Some(hook) =
+                        tests::BEFORE_TIMEOUT_DECISION_HOOK.with(|slot| slot.borrow().clone())
+                    {
+                        hook();
+                    }
                     let (error, outcome) = call.time_out(left_us, nothing);
                     break ControlResponse::err(id, error).unless_known(outcome);
                 }
@@ -1307,6 +1313,181 @@ mod tests {
                     "to": crate::mailbox::rpc::tests::BEGIN_FIXED_RECIPIENT_ID,
                     "body": body_canary,
                     "key": "ctl-to-1",
+                }),
+            },
+            reply: retry_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let retry = retry_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("retry reply");
+        sync_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker finishes retry");
+        assert!(retry.ok, "retry failed: {retry:?}");
+        let res = retry.result.expect("retry result");
+        assert_eq!(res["deduplicated"], json!(true), "{res}");
+        assert_eq!(
+            crate::mailbox::rpc::tests::test_list_sent_ids(&store).len(),
+            1
+        );
+    }
+
+    pub(super) type BeforeTimeoutDecisionHook = Arc<dyn Fn() + Send + Sync>;
+
+    thread_local! {
+        pub(super) static BEFORE_TIMEOUT_DECISION_HOOK:
+            std::cell::RefCell<Option<BeforeTimeoutDecisionHook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    struct BeforeTimeoutDecisionGuard(Option<BeforeTimeoutDecisionHook>);
+
+    impl BeforeTimeoutDecisionGuard {
+        fn install(hook: BeforeTimeoutDecisionHook) -> Self {
+            let prev = BEFORE_TIMEOUT_DECISION_HOOK.with(|slot| slot.borrow_mut().replace(hook));
+            Self(prev)
+        }
+    }
+
+    impl Drop for BeforeTimeoutDecisionGuard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            BEFORE_TIMEOUT_DECISION_HOOK.with(|slot| {
+                *slot.borrow_mut() = prev;
+            });
+        }
+    }
+
+    #[test]
+    fn serve_connection_commit_between_check_and_timeout_still_reports_done() {
+        let (pre_commit_tx, pre_commit_rx) = mpsc::sync_channel::<()>(1);
+        let (commit_go_tx, commit_go_rx) = mpsc::sync_channel::<()>(1);
+        let commit_go_rx = Arc::new(Mutex::new(commit_go_rx));
+        let (committed_tx, committed_rx) = mpsc::sync_channel::<()>(1);
+        let committed_rx = Arc::new(Mutex::new(committed_rx));
+        let (post_resume_tx, post_resume_rx) = mpsc::sync_channel::<()>(1);
+        let post_resume_rx = Arc::new(Mutex::new(post_resume_rx));
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_hook = Arc::clone(&armed);
+        let pre_once = Arc::new(AtomicBool::new(false));
+        let post_once = Arc::new(AtomicBool::new(false));
+        let fault: crate::mailbox::FaultHook = Arc::new(move |pt| {
+            if pt == crate::local_store::FaultPoint::MidTransactionBeforeCommit
+                && armed_hook.load(Ordering::SeqCst)
+                && !pre_once.swap(true, Ordering::SeqCst)
+            {
+                let _ = pre_commit_tx.try_send(());
+                let rx = commit_go_rx.lock().unwrap_or_else(|p| p.into_inner());
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("late-commit go signal must arrive");
+            } else if pt == crate::local_store::FaultPoint::PostCommitPermissionCheck
+                && armed_hook.load(Ordering::SeqCst)
+                && !post_once.swap(true, Ordering::SeqCst)
+            {
+                let _ = committed_tx.try_send(());
+                let rx = post_resume_rx.lock().unwrap_or_else(|p| p.into_inner());
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("late-commit post-commit resume must arrive");
+            }
+            Ok(())
+        });
+
+        let (_temp, store, hub, peer_a, sync_done_rx, _guard) =
+            crate::mailbox::rpc::tests::setup_begin_hub_fixture(
+                "ctl-late-commit-race",
+                Some(fault),
+                Some(Arc::clone(&armed)),
+            );
+
+        let body_canary = "CTL_LATE_COMMIT_CANARY_9921";
+        let (mut caller, server_stream) = UnixStream::pair().expect("socket pair");
+        caller
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set caller read timeout");
+        writeln!(
+            caller,
+            "{}",
+            json!({
+                "id": 992,
+                "method": "mail.send",
+                "params": {
+                    "to": crate::mailbox::rpc::tests::BEGIN_FIXED_RECIPIENT_ID,
+                    "body": body_canary,
+                    "key": "ctl-late-1",
+                }
+            })
+        )
+        .expect("write mail.send request");
+
+        let hub_dispatch = Arc::clone(&hub);
+        let dispatch: Arc<dyn Fn(ControlEnvelope) + Send + Sync> = Arc::new(move |mut env| {
+            env.peer_cred = Some(peer_a);
+            hub_dispatch.enqueue(env);
+        });
+        let limits = Arc::new(Mutex::new(Limits {
+            window: Duration::from_millis(120),
+            ..LIMITS
+        }));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let (saw_uncommitted_tx, saw_uncommitted_rx) = mpsc::sync_channel::<()>(1);
+        let hook_once = Arc::new(AtomicBool::new(false));
+        let server_thread = thread::spawn(move || {
+            let hook: BeforeTimeoutDecisionHook = Arc::new(move || {
+                if !hook_once.swap(true, Ordering::SeqCst) {
+                    let _ = saw_uncommitted_tx.try_send(());
+                    let _ = commit_go_tx.try_send(());
+                    let rx = committed_rx.lock().unwrap_or_else(|p| p.into_inner());
+                    rx.recv_timeout(Duration::from_secs(5))
+                        .expect("worker must finish COMMIT before timeout decision proceeds");
+                }
+            });
+            let _hook_guard = BeforeTimeoutDecisionGuard::install(hook);
+            let slot = ActiveGuard(Arc::new(AtomicUsize::new(1)));
+            handle_client(server_stream, &dispatch, &shutdown_srv, &limits, slot);
+        });
+
+        pre_commit_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker must pause before COMMIT");
+        saw_uncommitted_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server must pass first is_committed()==false check before commit");
+
+        let mut raw_line = String::new();
+        BufReader::new(&caller)
+            .read_line(&mut raw_line)
+            .expect("read timeout envelope from serve_connection");
+        let _ = post_resume_tx.try_send(());
+        server_thread.join().expect("serve_connection thread exits");
+        sync_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker must finish late-commit cycle");
+
+        let resp: Value = serde_json::from_str(raw_line.trim()).expect("parse JSON envelope");
+        assert_eq!(
+            resp["ok"],
+            json!(true),
+            "late commit between is_committed check and time_out must still emit outer ok:true done envelope: {resp}"
+        );
+        assert_eq!(resp["id"], json!(992));
+        assert_eq!(resp["result"]["ok"], json!(false), "{resp}");
+        assert_eq!(resp["result"]["outcome"], json!("done"), "{resp}");
+        assert_eq!(resp["result"]["code"], json!("post_commit_error"), "{resp}");
+
+        // Same-key retry must confirm the single committed row.
+        let (retry_tx, retry_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: ControlRequest {
+                id: json!(993),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": crate::mailbox::rpc::tests::BEGIN_FIXED_RECIPIENT_ID,
+                    "body": body_canary,
+                    "key": "ctl-late-1",
                 }),
             },
             reply: retry_tx,

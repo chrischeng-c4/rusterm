@@ -847,6 +847,25 @@ impl LiveMailHub {
         }
     }
 
+    #[cfg(test)]
+    fn set_snapshot_without_sync(&self, next: LiveMailSnapshot) {
+        let mut inner = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut next_open_pins: HashMap<String, (String, Option<SpawnPin>)> =
+            HashMap::with_capacity(next.live_tabs.len());
+        for (ctx, pin) in &next.live_tabs {
+            if ctx.open {
+                next_open_pins.insert(ctx.tab_id.clone(), (ctx.profile_id.clone(), *pin));
+            }
+        }
+        inner.prev_lifecycle = Some((next.active_profiles.clone(), next.routes.clone()));
+        inner.prev_open_pins = next_open_pins;
+        inner.snapshot = next;
+    }
+
     fn enqueue_sync(&self, gen: u64, profiles: Vec<String>, routes: Vec<RouteSnapshot>) {
         let sender_guard = self.sender.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(tx) = sender_guard.as_ref() else {
@@ -5652,5 +5671,506 @@ pub(crate) mod tests {
             legacy_bytes
         );
         assert_eq!(fs::read(&hive_path).expect("read hive canary"), hive_bytes);
+    }
+
+    #[test]
+    fn cold_store_open_blocked_on_lock_must_not_block_other_root() {
+        let cold_temp = OwnedTempDir::new("cold-root-locked");
+        let cold_dir = cold_temp.path().join("mailbox");
+        ensure_private_dir(&cold_dir).expect("create cold mailbox dir");
+        let lock_guard = FileLockGuard::lock_exclusive(&cold_dir.join("mail.lock"));
+
+        let other_temp = OwnedTempDir::new("other-root-ready");
+        let other_dir = other_temp.path().join("mailbox");
+        ensure_private_dir(&other_dir).expect("create other mailbox dir");
+        let other_store = Arc::new(
+            MailboxStore::init_new(
+                MailboxConfig::new(other_dir.clone(), TEST_CHANNEL, EngineKind::Rsqlite),
+                Arc::new(SystemClock),
+            )
+            .expect("init other root store"),
+        );
+        store_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(other_dir.clone(), Arc::clone(&other_store));
+        let _other_reg = BeginRegistryGuard(other_dir.clone());
+
+        let (contended_tx, contended_rx) = mpsc::sync_channel::<()>(1);
+        let cold_dir_for_thread = cold_dir.clone();
+        let cold_thread = thread::spawn(move || {
+            let hook: Arc<LockTestHook> = Arc::new(move |pt| {
+                if pt == LockTestPoint::HelperContendedFlock {
+                    let _ = contended_tx.try_send(());
+                }
+            });
+            let _hook_guard = TestHookGuard::install(hook);
+            open_or_init_store(cold_dir_for_thread, TEST_CHANNEL)
+        });
+
+        contended_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("cold open_or_init_store must genuinely contend on cold mail.lock");
+
+        // While cold_dir waits on its exclusive lock, an already-ready second root
+        // must remain immediately usable.
+        let (other_tx, other_rx) = mpsc::sync_channel(1);
+        let other_dir_for_thread = other_dir.clone();
+        let other_thread = thread::spawn(move || {
+            let res = open_or_init_store(other_dir_for_thread, TEST_CHANNEL).is_ok();
+            let _ = other_tx.send(res);
+        });
+        let other_outcome = other_rx.recv_timeout(Duration::from_millis(500));
+
+        // Release cold lock so cold_thread terminates cleanly before asserting.
+        drop(lock_guard);
+        let cold_res = cold_thread.join().expect("cold thread must finish");
+        let _ = other_thread.join();
+        store_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&cold_dir);
+        assert!(cold_res.is_ok(), "cold root init after unlock must succeed");
+
+        assert_eq!(
+            other_outcome,
+            Ok(true),
+            "cold root waiting on exclusive mail.lock must NOT hold the global store_registry lock and block another ready root"
+        );
+    }
+
+    fn run_cold_store_cancel_while_locked(
+        label: &str,
+        init_existing: bool,
+        drain_initial_sync_first: bool,
+    ) {
+        let cold_temp = OwnedTempDir::new(label);
+        let cold_dir = cold_temp.path().join("mailbox");
+        ensure_private_dir(&cold_dir).expect("create cold mailbox dir");
+        let _reg_cleanup = BeginRegistryGuard(cold_dir.clone());
+
+        if init_existing {
+            let seeded = MailboxStore::init_new(
+                MailboxConfig::new(cold_dir.clone(), TEST_CHANNEL, EngineKind::Rsqlite),
+                Arc::new(SystemClock),
+            )
+            .expect("seed existing cold store");
+            seeded
+                .register_route(TEST_PROFILE, TAB_A, "ws-tx", "sender", Some(10))
+                .expect("register sender");
+            seeded
+                .register_route(
+                    TEST_PROFILE,
+                    FIXED_RECIPIENT_ID,
+                    "ws-tx",
+                    FIXED_RECIPIENT_NAME,
+                    Some(30),
+                )
+                .expect("register recipient");
+            drop(seeded);
+        }
+
+        let pin_a = SpawnPin {
+            leader_pid: 4242,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let peer_a = PeerCred {
+            pid: 4242,
+            sid: 4242,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
+
+        let (sync_done_tx, sync_done_rx) = mpsc::sync_channel::<()>(8);
+        let (dequeued_tx, dequeued_rx) = mpsc::sync_channel::<()>(8);
+        let hub_hook: Arc<HubTestHook> = Arc::new(move |pt| match pt {
+            HubTestPoint::WorkerJobDequeued => {
+                let _ = dequeued_tx.try_send(());
+            }
+            HubTestPoint::AfterDirtyCheckEmptyBeforeRecv => {
+                let _ = sync_done_tx.try_send(());
+            }
+            _ => {}
+        });
+        let (contended_tx, contended_rx) = mpsc::sync_channel::<()>(4);
+        let lock_hook: Arc<LockTestHook> = Arc::new(move |pt| {
+            if pt == LockTestPoint::HelperContendedFlock {
+                let _ = contended_tx.try_send(());
+            }
+        });
+
+        let early_lock = if !drain_initial_sync_first {
+            Some(FileLockGuard::lock_exclusive(&cold_dir.join("mail.lock")))
+        } else {
+            None
+        };
+
+        let hub = {
+            let _hub_guard = HubTestHookGuard::install(hub_hook);
+            let _lock_guard = TestHookGuard::install(lock_hook);
+            LiveMailHub::new(TEST_CHANNEL.into(), Some(cold_dir.clone()))
+        };
+        hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: FIXED_RECIPIENT_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: FIXED_RECIPIENT_NAME.to_owned(),
+                    numeric_session_id: Some(30),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        });
+
+        let late_lock = if drain_initial_sync_first {
+            // Complete the initial Sync first, then evict ONLY this synthetic root
+            // from store_registry (no files removed) so the next mail.send hits a cold open/init.
+            sync_done_rx
+                .recv_timeout(WAIT_LIMIT)
+                .expect("initial snapshot Sync must finish before cold mail.send");
+            while dequeued_rx.try_recv().is_ok() {}
+            while contended_rx.try_recv().is_ok() {}
+            store_registry()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&cold_dir);
+            Some(FileLockGuard::lock_exclusive(&cold_dir.join("mail.lock")))
+        } else {
+            None
+        };
+        let lock_guard = early_lock.or(late_lock).expect("lock guard installed");
+
+        let call = Call::default();
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(998),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "cold-cancel-canary",
+                    "key": "cold-cancel-1",
+                }),
+            },
+            reply: reply_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: call.clone(),
+        });
+
+        if drain_initial_sync_first {
+            dequeued_rx
+                .recv_timeout(WAIT_LIMIT)
+                .expect("cold mail.send job must be dequeued before lock wait");
+        }
+        contended_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must genuinely contend on cold mail.lock before cancel");
+
+        // Cancel through the real Call timeout/give_up mechanism while lock is still held.
+        let _ = call.test_time_out(false, "nothing was done");
+        let early_reply = reply_rx.recv_timeout(Duration::from_secs(2));
+        let early_cancelled = matches!(&early_reply, Ok(resp) if !resp.ok)
+            || matches!(&early_reply, Err(mpsc::RecvTimeoutError::Disconnected));
+        let early_debug = format!("{early_reply:?}");
+
+        // Release lock cleanly before asserting so the worker always exits boundedly.
+        drop(lock_guard);
+        let final_reply = match early_reply {
+            Ok(resp) => Some(resp),
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) => reply_rx.recv_timeout(WAIT_LIMIT).ok(),
+        };
+
+        assert!(
+            early_cancelled,
+            "cancelled cold mail.send must exit promptly (<2s) while mail.lock is still held; early_reply={early_debug}, final_reply={final_reply:?}"
+        );
+
+        // After unlock, the same database must be usable and contain zero committed letters.
+        let store = open_or_init_store(cold_dir, TEST_CHANNEL)
+            .expect("same cold store must open cleanly after unlock");
+        assert!(
+            list_sent_ids(&store).is_empty(),
+            "cancelled cold mail.send must not commit any letter"
+        );
+    }
+
+    #[test]
+    fn cold_existing_store_open_cancels_promptly_while_lock_held() {
+        run_cold_store_cancel_while_locked("cold-cancel-existing", true, true);
+    }
+
+    #[test]
+    fn cold_new_store_init_cancels_promptly_while_lock_held() {
+        let cold_temp = OwnedTempDir::new("cold-cancel-new");
+        let cold_dir = cold_temp.path().join("mailbox");
+        ensure_private_dir(&cold_dir).expect("create cold mailbox dir");
+        let _reg_cleanup = BeginRegistryGuard(cold_dir.clone());
+
+        let pin_a = SpawnPin {
+            leader_pid: 4242,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let peer_a = PeerCred {
+            pid: 4242,
+            sid: 4242,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
+
+        let (dequeued_tx, dequeued_rx) = mpsc::sync_channel::<()>(4);
+        let hub_hook: Arc<HubTestHook> = Arc::new(move |pt| {
+            if pt == HubTestPoint::WorkerJobDequeued {
+                let _ = dequeued_tx.try_send(());
+            }
+        });
+        let (contended_tx, contended_rx) = mpsc::sync_channel::<()>(4);
+        let lock_hook: Arc<LockTestHook> = Arc::new(move |pt| {
+            if pt == LockTestPoint::HelperContendedFlock {
+                let _ = contended_tx.try_send(());
+            }
+        });
+
+        let lock_guard = FileLockGuard::lock_exclusive(&cold_dir.join("mail.lock"));
+        let hub = {
+            let _hub_guard = HubTestHookGuard::install(hub_hook);
+            let _lock_guard = TestHookGuard::install(lock_hook);
+            LiveMailHub::new(TEST_CHANNEL.into(), Some(cold_dir.clone()))
+        };
+        hub.set_snapshot_without_sync(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: FIXED_RECIPIENT_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: FIXED_RECIPIENT_NAME.to_owned(),
+                    numeric_session_id: Some(30),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        });
+
+        // Prove no format marker, DB, or sidefiles exist before mail.send hits init_new.
+        assert!(
+            !cold_dir.join(super::super::foundation::FORMAT_FILE).exists(),
+            "new cold root must have no format marker before mail.send"
+        );
+        for name in ["mail.db", "mail.db-wal", "mail.db-shm", "mail.db-journal"] {
+            assert!(
+                !cold_dir.join(name).exists(),
+                "new cold root must have no {name} before mail.send"
+            );
+        }
+
+        let call = Call::default();
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(997),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "cold-new-cancel-canary",
+                    "key": "cold-new-cancel-1",
+                }),
+            },
+            reply: reply_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: call.clone(),
+        });
+
+        dequeued_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("new cold mail.send must be dequeued before lock wait");
+        contended_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("new cold mail.send must contend on mail.lock inside init_new");
+
+        let _ = call.test_time_out(false, "nothing was done");
+        let early_reply = reply_rx.recv_timeout(Duration::from_secs(2));
+        let early_cancelled = matches!(&early_reply, Ok(resp) if !resp.ok)
+            || matches!(&early_reply, Err(mpsc::RecvTimeoutError::Disconnected));
+        let early_debug = format!("{early_reply:?}");
+
+        drop(lock_guard);
+        let final_reply = match early_reply {
+            Ok(resp) => Some(resp),
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) => reply_rx.recv_timeout(WAIT_LIMIT).ok(),
+        };
+        assert!(
+            early_cancelled,
+            "cancelled cold init_new mail.send must exit promptly (<2s) while mail.lock is held; early_reply={early_debug}, final_reply={final_reply:?}"
+        );
+
+        let store = open_or_init_store(cold_dir, TEST_CHANNEL)
+            .expect("same cold root must init cleanly after unlock");
+        assert!(
+            list_sent_ids(&store).is_empty(),
+            "cancelled cold init_new must not commit any letter"
+        );
+    }
+
+    #[test]
+    fn cold_existing_sync_then_send_cancels_while_lock_held() {
+        let cold_temp = OwnedTempDir::new("cold-cancel-sync-then-send");
+        let cold_dir = cold_temp.path().join("mailbox");
+        ensure_private_dir(&cold_dir).expect("create cold mailbox dir");
+        let _reg_cleanup = BeginRegistryGuard(cold_dir.clone());
+
+        let seeded = MailboxStore::init_new(
+            MailboxConfig::new(cold_dir.clone(), TEST_CHANNEL, EngineKind::Rsqlite),
+            Arc::new(SystemClock),
+        )
+        .expect("seed existing cold store");
+        seeded
+            .register_route(TEST_PROFILE, TAB_A, "ws-tx", "sender", Some(10))
+            .expect("register sender");
+        seeded
+            .register_route(
+                TEST_PROFILE,
+                FIXED_RECIPIENT_ID,
+                "ws-tx",
+                FIXED_RECIPIENT_NAME,
+                Some(30),
+            )
+            .expect("register recipient");
+        drop(seeded);
+
+        let pin_a = SpawnPin {
+            leader_pid: 4242,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let peer_a = PeerCred {
+            pid: 4242,
+            sid: 4242,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
+
+        let (dequeued_tx, dequeued_rx) = mpsc::sync_channel::<()>(4);
+        let (sync_done_tx, sync_done_rx) = mpsc::sync_channel::<()>(4);
+        let hub_hook: Arc<HubTestHook> = Arc::new(move |pt| match pt {
+            HubTestPoint::WorkerJobDequeued => {
+                let _ = dequeued_tx.try_send(());
+            }
+            HubTestPoint::AfterDirtyCheckEmptyBeforeRecv => {
+                let _ = sync_done_tx.try_send(());
+            }
+            _ => {}
+        });
+        let (contended_tx, contended_rx) = mpsc::sync_channel::<()>(4);
+        let lock_hook: Arc<LockTestHook> = Arc::new(move |pt| {
+            if pt == LockTestPoint::HelperContendedFlock {
+                let _ = contended_tx.try_send(());
+            }
+        });
+
+        let lock_guard = FileLockGuard::lock_exclusive(&cold_dir.join("mail.lock"));
+        let hub = {
+            let _hub_guard = HubTestHookGuard::install(hub_hook);
+            let _lock_guard = TestHookGuard::install(lock_hook);
+            LiveMailHub::new(TEST_CHANNEL.into(), Some(cold_dir.clone()))
+        };
+        hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: FIXED_RECIPIENT_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: FIXED_RECIPIENT_NAME.to_owned(),
+                    numeric_session_id: Some(30),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        });
+
+        // Prove the background Sync job itself is dequeued and blocked on mail.lock first.
+        dequeued_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("background Sync job must be dequeued first");
+        contended_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("background Sync must be blocked on cold mail.lock");
+
+        // Enqueue mail.send behind the blocked Sync, then cancel before it can be dequeued.
+        let call = Call::default();
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(999),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "queued-behind-sync-canary",
+                    "key": "queued-sync-cancel-1",
+                }),
+            },
+            reply: reply_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: call.clone(),
+        });
+        assert!(
+            dequeued_rx.try_recv().is_err(),
+            "mail.send must remain queued behind the blocked Sync job"
+        );
+        let _ = call.test_time_out(false, "nothing was done");
+
+        // Release Sync's lock and wait boundedly for the worker to drain.
+        drop(lock_guard);
+        let _ = sync_done_rx.recv_timeout(WAIT_LIMIT);
+        if let Ok(resp) = reply_rx.recv_timeout(Duration::from_millis(500)) {
+            assert!(
+                !resp.ok,
+                "cancelled mail.send queued behind Sync must never succeed: {resp:?}"
+            );
+        }
+
+        let store = open_or_init_store(cold_dir, TEST_CHANNEL)
+            .expect("same cold store must open cleanly after unlock");
+        assert!(
+            list_sent_ids(&store).is_empty(),
+            "cancelled mail.send queued behind Sync must not commit any letter"
+        );
     }
 }
