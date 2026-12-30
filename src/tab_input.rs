@@ -687,9 +687,30 @@ impl Shared {
             return Ok(false);
         }
         let last = steps.last().map(|(_, bytes)| bytes.clone());
-        self.write_all(steps, course)?;
-        if let Some(last) = last.filter(|_| asks(&now)) {
-            lock(&self.last_keys).no_text(&last);
+        let blocked = now
+            .status
+            .as_ref()
+            .is_some_and(|s| s.state == crate::terminal::State::Blocked);
+        if blocked {
+            // Match `Change::Unmarked`: answering an active OSC Blocked prompt
+            // preserves `half_written` (even if a step fails mid-way) and keeps
+            // `last_keys` consistent without clearing or fabricating a half-line.
+            let prev_half = self.half_written.load(Ordering::Acquire);
+            course.left = steps.iter().map(|(_, bytes)| bytes.len()).sum();
+            steps.into_iter().try_for_each(|(pause, bytes)| {
+                self.pause(pause, course)?;
+                let sent = self.write(&bytes, course);
+                self.half_written.store(prev_half, Ordering::Release);
+                lock(&self.last_keys).no_text(&bytes);
+                sent?;
+                course.left -= bytes.len();
+                Ok::<(), io::Error>(())
+            })?;
+        } else {
+            self.write_all(steps, course)?;
+            if let Some(last) = last.filter(|_| asks(&now)) {
+                lock(&self.last_keys).no_text(&last);
+            }
         }
         if now.screen.scroll_offset > 0 {
             let _ = self.ask_again(&DaemonRequest::ScrollToBottom { id: self.id });
