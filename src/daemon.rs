@@ -13018,4 +13018,562 @@ mod tests {
             ),
         }
     }
+
+    #[cfg(target_os = "macos")]
+    #[ignore]
+    #[test]
+    fn daemon_fg_switch_helper_entry() {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Child, Command, Stdio};
+
+        let Some(role) = std::env::var_os("RUSTERM_TEST_FG_ROLE") else {
+            return;
+        };
+        let dir = PathBuf::from(std::env::var_os("RUSTERM_TEST_FG_DIR").expect("fg dir"));
+        let write_0600 = |name: &str, bytes: &[u8]| {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(dir.join(name))
+                .expect("write helper file");
+            let _ = f.write_all(bytes);
+        };
+        let wait_file = |name: &str, timeout: Duration| -> bool {
+            let p = dir.join(name);
+            let dl = Instant::now() + timeout;
+            while !p.exists() && !dir.join("done").exists() {
+                if Instant::now() >= dl {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            p.exists()
+        };
+        let poll_read_fd0 = |out: &mut fs::File, total: &mut Vec<u8>| -> bool {
+            // Only read fd 0 when our own process group actually owns kernel foreground.
+            let owns_fg = unsafe { libc::tcgetpgrp(0) == libc::getpgrp() };
+            if !owns_fg {
+                thread::sleep(Duration::from_millis(5));
+                return false;
+            }
+            let mut pfd = libc::pollfd {
+                fd: 0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let prc = unsafe { libc::poll(&mut pfd, 1, 10) };
+            if prc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                let mut buf = [0u8; 256];
+                let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    let slice = &buf[..n as usize];
+                    total.extend_from_slice(slice);
+                    let _ = out.write_all(slice);
+                    let _ = out.flush();
+                    return true;
+                }
+            }
+            false
+        };
+
+        match role.to_str() {
+            Some("A") => {
+                let mut out = fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(dir.join("a_got.bin"))
+                    .expect("create a_got.bin");
+                write_0600("a_alive", b"1");
+                if !wait_file("go_a", Duration::from_secs(5)) {
+                    return;
+                }
+                let edge = "─".repeat(80);
+                let init = format!(
+                    "\x1b[?2004h\x1b]7501;state=done:app=claude-code\x07\x1b[2J\x1b[H{edge}\r\n❯ \r\n{edge}\r\nready\x1b[2;3H"
+                );
+                unsafe {
+                    let _ = libc::write(1, init.as_ptr().cast(), init.len());
+                }
+                write_0600("a_emitted", b"1");
+                let mut total = Vec::new();
+                let mut echoed = false;
+                let mut working_sent = false;
+                let paste_exact = b"\x1b[200~MSG\x1b[201~";
+                let paste_cr = b"\x1b[200~MSG\x1b[201~\r";
+                let mut a_post_acked = false;
+                let dl = Instant::now() + Duration::from_secs(8);
+                while Instant::now() < dl && !dir.join("done").exists() {
+                    if !a_post_acked && dir.join("ready_b").exists() {
+                        write_0600("a_alive_after_switch", b"1");
+                        a_post_acked = true;
+                    }
+                    if poll_read_fd0(&mut out, &mut total) {
+                        if !echoed && total == paste_exact {
+                            let redraw = "\x1b[2;1H\x1b[K❯ MSG\x1b[2;6H";
+                            unsafe {
+                                let _ = libc::write(1, redraw.as_ptr().cast(), redraw.len());
+                            }
+                            echoed = true;
+                            write_0600("a_echoed", b"1");
+                        } else if !working_sent && total == paste_cr {
+                            let after = "\x1b[2;1H\x1b[K❯ \x1b[2;3H\x1b]7501;state=working:app=claude-code\x07";
+                            unsafe {
+                                let _ = libc::write(1, after.as_ptr().cast(), after.len());
+                            }
+                            working_sent = true;
+                        }
+                    }
+                }
+            }
+            Some("B") => {
+                let mut out = fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(dir.join("b_got.bin"))
+                    .expect("create b_got.bin");
+                write_0600("b_alive", b"1");
+                let mut total = Vec::new();
+                let mut b_post_acked = false;
+                let dl = Instant::now() + Duration::from_secs(8);
+                while Instant::now() < dl && !dir.join("done").exists() {
+                    if !b_post_acked && dir.join("ready_b").exists() {
+                        write_0600("b_alive_after_switch", b"1");
+                        b_post_acked = true;
+                    }
+                    let _ = poll_read_fd0(&mut out, &mut total);
+                }
+            }
+            Some("leader") => {
+                struct ChildGuard(Vec<Child>);
+                impl Drop for ChildGuard {
+                    fn drop(&mut self) {
+                        for c in &mut self.0 {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                    }
+                }
+
+                // SAFETY: configures only our own private PTY slave fd 0 and
+                // ignores SIGTTOU/SIGTTIN strictly inside this helper process.
+                unsafe {
+                    assert_eq!(libc::isatty(0), 1, "helper fd 0 must be private PTY");
+                    let mut t: libc::termios = std::mem::zeroed();
+                    if libc::tcgetattr(0, &mut t) == 0 {
+                        libc::cfmakeraw(&mut t);
+                        let _ = libc::tcsetattr(0, libc::TCSANOW, &t);
+                    }
+                    libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+                    libc::signal(libc::SIGTTIN, libc::SIG_IGN);
+                }
+
+                let exe = std::env::current_exe().expect("helper exe");
+                let spawn_role = |sub_role: &str, inherit_stdout: bool| -> Child {
+                    let mut cmd = Command::new(&exe);
+                    crate::home::Alone::alone(&mut cmd);
+                    cmd.args([
+                        "--exact",
+                        "daemon::tests::daemon_fg_switch_helper_entry",
+                        "--ignored",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env("RUSTERM_TEST_FG_ROLE", sub_role)
+                    .env("RUSTERM_TEST_FG_DIR", &dir)
+                    .env("RUSTERM_TEST_HOME", &dir)
+                    .env("HOME", &dir)
+                    .env("TMPDIR", &dir)
+                    .env("PATH", "/usr/bin:/bin")
+                    .current_dir(&dir)
+                    .stdin(Stdio::inherit())
+                    .stdout(if inherit_stdout {
+                        Stdio::inherit()
+                    } else {
+                        Stdio::null()
+                    })
+                    .stderr(Stdio::null())
+                    .process_group(0);
+                    cmd.spawn().expect("spawn helper child")
+                };
+
+                let child_a = spawn_role("A", true);
+                let child_b = spawn_role("B", false);
+                let pid_a = child_a.id() as libc::pid_t;
+                let pid_b = child_b.id() as libc::pid_t;
+                let mut children = ChildGuard(vec![child_a, child_b]);
+
+                let safe_set_fg = |pid: libc::pid_t| {
+                    // SAFETY: verify fd 0 is a tty, same session, and child is its own group leader.
+                    unsafe {
+                        assert_eq!(libc::isatty(0), 1, "fd 0 must remain a tty");
+                        assert_eq!(
+                            libc::getsid(0),
+                            libc::getsid(pid),
+                            "child must share private PTY session"
+                        );
+                        assert_eq!(libc::getpgid(pid), pid, "child must lead its own pgrp");
+                        assert_eq!(libc::tcsetpgrp(0, pid), 0, "tcsetpgrp failed");
+                    }
+                };
+
+                write_0600("pgid_a", pid_a.to_string().as_bytes());
+                write_0600("pgid_b", pid_b.to_string().as_bytes());
+                if !wait_file("a_alive", Duration::from_secs(5))
+                    || !wait_file("b_alive", Duration::from_secs(5))
+                {
+                    write_0600("done", b"1");
+                    return;
+                }
+
+                safe_set_fg(pid_a);
+                write_0600("go_a", b"1");
+                if !wait_file("a_emitted", Duration::from_secs(5)) {
+                    write_0600("done", b"1");
+                    return;
+                }
+                write_0600("ready_a", b"1");
+
+                let dl = Instant::now() + Duration::from_secs(8);
+                let mut switched = false;
+                while Instant::now() < dl && !dir.join("done").exists() {
+                    if !switched && dir.join("switch_to_b").exists() {
+                        let a_alive = matches!(children.0[0].try_wait(), Ok(None));
+                        let b_alive = matches!(children.0[1].try_wait(), Ok(None));
+                        assert!(a_alive && b_alive, "A and B must be alive before switch (a={a_alive}, b={b_alive})");
+                        safe_set_fg(pid_b);
+                        let a_still = matches!(children.0[0].try_wait(), Ok(None));
+                        let b_still = matches!(children.0[1].try_wait(), Ok(None));
+                        assert!(a_still && b_still, "A and B must remain alive after switch (a={a_still}, b={b_still})");
+                        switched = true;
+                        write_0600("ready_b", b"1");
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+
+                write_0600("done", b"1");
+                let drain_dl = Instant::now() + Duration::from_millis(400);
+                while Instant::now() < drain_dl {
+                    if children.0.iter_mut().all(|c| !matches!(c.try_wait(), Ok(None))) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                drop(children);
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_kernel_fg_switch_case(mode: &str) {
+        use crate::loops::{
+            AttemptOutcome, AttemptSource, CallerContext, DaemonLoopDriver, LoopEngine,
+            LoopSnapshot, LoopStore, NewLoopSpec, QuestionState, SnapshotLoadResult,
+            MIN_INTERVAL_MS,
+        };
+        use std::os::unix::fs::DirBuilderExt;
+
+        struct NoopStore;
+        impl LoopStore for NoopStore {
+            fn load(&self) -> Result<SnapshotLoadResult, crate::loops::LoopError> {
+                Ok(SnapshotLoadResult {
+                    snapshot: LoopSnapshot {
+                        version: 2,
+                        ..LoopSnapshot::default()
+                    },
+                    corrupt_backup: None,
+                    warning: None,
+                })
+            }
+            fn save(&self, _snapshot: &LoopSnapshot) -> Result<(), crate::loops::LoopError> {
+                Ok(())
+            }
+        }
+
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = fs::write(self.0.join("done"), b"1");
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static FG_SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = (0..64)
+            .find_map(|_| {
+                let n = FG_SEQ.fetch_add(1, Ordering::Relaxed);
+                let d = PathBuf::from(format!("/tmp/rfg-{}-{mode}-{n}", std::process::id()));
+                match fs::DirBuilder::new().mode(0o700).create(&d) {
+                    Ok(()) => Some(d),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("create 0700 dir failed: {e}"),
+                }
+            })
+            .expect("alloc private fg test dir");
+        let dir_guard = DirGuard(dir.clone());
+
+        let state = Arc::new(DaemonState::new());
+        let exe = std::env::current_exe().expect("current test exe");
+        let mut opts = SpawnOptions::new(&exe, &dir)
+            .args([
+                "--exact",
+                "daemon::tests::daemon_fg_switch_helper_entry",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("RUSTERM_TEST_FG_ROLE", "leader")
+            .env("RUSTERM_TEST_FG_DIR", &dir)
+            .env("RUSTERM_TEST_HOME", &dir)
+            .env("HOME", &dir)
+            .env("TMPDIR", &dir)
+            .env("PATH", "/usr/bin:/bin");
+        crate::home::Alone::alone(&mut opts);
+        let info = state
+            .spawn_session(SpawnSessionRequest {
+                binding: crate::profiles::Binding::default(),
+                workspace: "ws".into(),
+                options: WireSpawnOptions::from(&opts),
+                fallback: false,
+                asked: None,
+            })
+            .expect("spawn private fg leader");
+
+        let wait_file = |name: &str, timeout: Duration| -> bool {
+            let p = dir.join(name);
+            let dl = Instant::now() + timeout;
+            while !p.exists() {
+                if Instant::now() >= dl {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            true
+        };
+        assert!(wait_file("ready_a", Duration::from_secs(5)), "ready_a timeout");
+        let pgid_a: i32 = fs::read_to_string(dir.join("pgid_a"))
+            .expect("read pgid_a")
+            .trim()
+            .parse()
+            .expect("parse pgid_a");
+        let pgid_b: i32 = fs::read_to_string(dir.join("pgid_b"))
+            .expect("read pgid_b")
+            .trim()
+            .parse()
+            .expect("parse pgid_b");
+        assert_ne!(pgid_a, pgid_b);
+
+        let managed = state.get_managed(info.id).expect("managed session");
+        let term = managed.transport.terminal();
+        let obs_dl = Instant::now() + Duration::from_secs(3);
+        while term.loop_status_snapshot(None).and_then(|s| s.job_id) != Some(pgid_a as u32)
+            && Instant::now() < obs_dl
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(term.test_kernel_fg_pgid(), Some(pgid_a));
+        assert_eq!(
+            term.loop_status_snapshot(None).and_then(|s| s.job_id),
+            Some(pgid_a as u32)
+        );
+
+        // Keep conversation producer returning A even after kernel foreground switches to B.
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-a".to_owned()))),
+        );
+        state.set_loop_question_state(info.id, QuestionState::None);
+
+        let port = state.loop_tab_port(info.id).expect("loop tab port");
+        let mut engine = LoopEngine::new();
+        let caller = CallerContext {
+            channel: crate::instance_name().into(),
+            profile: "default".into(),
+            verified: true,
+        };
+        let tab_id = info.tab_id.clone().expect("tab_id");
+        let rec = engine
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: crate::loops::LoopBinding {
+                        channel: crate::instance_name().into(),
+                        profile: "default".into(),
+                        tab_id,
+                        conversation_id: "conv-a".into(),
+                    },
+                    label: "fg-test".into(),
+                    prompt: "MSG".into(),
+                    interval_ms: MIN_INTERVAL_MS,
+                },
+                0,
+            )
+            .expect("add loop");
+        let mut driver = DaemonLoopDriver::new(engine, Arc::new(NoopStore));
+
+        let mut hook_echoed = false;
+        let result = match mode {
+            "before_paste" => {
+                let _ = fs::write(dir.join("switch_to_b"), b"1");
+                assert!(wait_file("ready_b", Duration::from_secs(3)), "ready_b timeout");
+                assert!(
+                    wait_file("a_alive_after_switch", Duration::from_secs(3)),
+                    "A must send fresh post-switch liveness proof"
+                );
+                assert!(
+                    wait_file("b_alive_after_switch", Duration::from_secs(3)),
+                    "B must send fresh post-switch liveness proof"
+                );
+                assert_eq!(term.test_kernel_fg_pgid(), Some(pgid_b));
+                assert_eq!(
+                    term.loop_status_snapshot(None).and_then(|s| s.job_id),
+                    Some(pgid_a as u32),
+                    "precondition: stale OSC snapshot still names A while kernel foreground is B"
+                );
+                assert!(
+                    fs::read(dir.join("b_got.bin")).expect("b_got.bin must exist").is_empty(),
+                    "precondition: B must have received 0 bytes before deliver_due_once"
+                );
+                driver.deliver_due_once(&rec.id, AttemptSource::Scheduled, MIN_INTERVAL_MS, &port)
+            }
+            "after_paste" => {
+                let dir_hook = dir.clone();
+                let term_hook = Arc::clone(&term);
+                let echoed_flag = Arc::new(AtomicBool::new(false));
+                let echoed_cb = Arc::clone(&echoed_flag);
+                let res = driver.deliver_due_once_with_hook(
+                    &rec.id,
+                    AttemptSource::Scheduled,
+                    MIN_INTERVAL_MS,
+                    &port,
+                    move |_eng, _p| {
+                        // Wait until A has received exact paste & echoed it verbatim (no CR yet).
+                        let dl = Instant::now() + Duration::from_secs(3);
+                        while !dir_hook.join("a_echoed").exists() && Instant::now() < dl {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        if dir_hook.join("a_echoed").exists() {
+                            echoed_cb.store(true, Ordering::Release);
+                        }
+                        let a_pre = fs::read(dir_hook.join("a_got.bin")).expect("a_got.bin must exist");
+                        assert_eq!(
+                            a_pre, b"\x1b[200~MSG\x1b[201~",
+                            "A must receive exact bracketed paste with NO Enter before switching to B (got {a_pre:?})"
+                        );
+                        let _ = fs::write(dir_hook.join("switch_to_b"), b"1");
+                        let dl2 = Instant::now() + Duration::from_secs(3);
+                        while !(dir_hook.join("ready_b").exists()
+                            && dir_hook.join("a_alive_after_switch").exists()
+                            && dir_hook.join("b_alive_after_switch").exists())
+                            && Instant::now() < dl2
+                        {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        assert!(dir_hook.join("ready_b").exists(), "ready_b timeout in hook");
+                        assert!(
+                            dir_hook.join("a_alive_after_switch").exists(),
+                            "A fresh post-switch liveness proof missing in hook"
+                        );
+                        assert!(
+                            dir_hook.join("b_alive_after_switch").exists(),
+                            "B fresh post-switch liveness proof missing in hook"
+                        );
+                        assert_eq!(
+                            term_hook.test_kernel_fg_pgid(),
+                            Some(pgid_b),
+                            "kernel foreground must truly be B inside after_paste hook"
+                        );
+                        assert_eq!(
+                            term_hook.loop_status_snapshot(None).and_then(|s| s.job_id),
+                            Some(pgid_a as u32),
+                            "stale OSC snapshot must still name A inside after_paste hook"
+                        );
+                        let b_pre = fs::read(dir_hook.join("b_got.bin")).expect("b_got.bin must exist");
+                        assert!(
+                            b_pre.is_empty(),
+                            "B must have 0 bytes before Enter decision in hook (got {b_pre:?})"
+                        );
+                    },
+                );
+                hook_echoed = echoed_flag.load(Ordering::Acquire);
+                res
+            }
+            _ => driver.deliver_due_once(&rec.id, AttemptSource::Scheduled, MIN_INTERVAL_MS, &port),
+        };
+
+        // Bounded drain so any bytes written to B are captured before checking.
+        thread::sleep(Duration::from_millis(120));
+        let a_got = fs::read(dir.join("a_got.bin")).expect("a_got.bin must exist");
+        let b_got = fs::read(dir.join("b_got.bin")).expect("b_got.bin must exist");
+        let _ = fs::write(dir.join("done"), b"1");
+        state.shutdown();
+        drop(dir_guard);
+
+        match mode {
+            "before_paste" => {
+                let blocked = match &result {
+                    Err(_) => true,
+                    Ok(run) => run.outcome.attempt.outcome == AttemptOutcome::UnknownAfterCrash,
+                };
+                assert!(
+                    blocked,
+                    "pre-paste foreground switch A->B must refuse or stay Unknown (got {result:?})"
+                );
+                assert!(
+                    b_got.is_empty(),
+                    "ZERO bytes may be written to new foreground B (got {b_got:?})"
+                );
+            }
+            "after_paste" => {
+                assert!(
+                    hook_echoed,
+                    "A must have received exact paste and echoed verbatim MSG before switching to B"
+                );
+                let outcome = result.expect("after_paste must return UnknownAfterCrash outcome");
+                assert_eq!(
+                    outcome.outcome.attempt.outcome,
+                    AttemptOutcome::UnknownAfterCrash,
+                    "mid-delivery foreground switch A->B must mark UnknownAfterCrash"
+                );
+                assert!(
+                    !b_got.contains(&b'\r'),
+                    "ZERO Enter may be written to new foreground B (got {b_got:?})"
+                );
+            }
+            _ => {
+                let outcome = result.expect("control delivery to A must succeed");
+                assert_eq!(outcome.outcome.attempt.outcome, AttemptOutcome::Delivered);
+                assert_eq!(
+                    a_got, b"\x1b[200~MSG\x1b[201~\r",
+                    "control must deliver bracketed MSG + CR to A (got {a_got:?})"
+                );
+                assert!(b_got.is_empty());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn loop_delivery_refuses_before_paste_when_kernel_foreground_switches_to_b() {
+        run_kernel_fg_switch_case("before_paste");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn loop_delivery_blocks_enter_when_kernel_foreground_switches_after_paste() {
+        run_kernel_fg_switch_case("after_paste");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn loop_delivery_succeeds_when_kernel_foreground_stays_on_a() {
+        run_kernel_fg_switch_case("control");
+    }
 }

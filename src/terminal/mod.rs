@@ -568,6 +568,14 @@ impl Terminal {
             .store(suppress, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_kernel_fg_pgid(&self) -> Option<i32> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: read-only query on the open PTY master descriptor owned by this terminal.
+        let pgid = unsafe { libc::tcgetpgrp(self.shared.master.as_raw_fd()) };
+        (pgid > 0).then_some(pgid)
+    }
+
     /// Returns a lightweight cloneable writer handle for asynchronous PTY writes.
     pub fn writer(&self) -> TerminalWriter {
         TerminalWriter {
