@@ -1858,4 +1858,168 @@ mod tests {
         until("the key of another", || tab.user_input_seq() == start + 1);
         server.shutdown();
     }
+
+    struct PrivateSockDir {
+        dir: PathBuf,
+        socket: PathBuf,
+    }
+
+    impl PrivateSockDir {
+        fn new(label: &str) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = (0..64)
+                .find_map(|_| {
+                    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                    let d = PathBuf::from(format!(
+                        "/tmp/rt-wt-hi-{}-{label}-{n}",
+                        std::process::id()
+                    ));
+                    match std::fs::DirBuilder::new().mode(0o700).create(&d) {
+                        Ok(()) => Some(d),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                        Err(e) => panic!("create 0700 test dir failed: {e}"),
+                    }
+                })
+                .expect("allocate unique 0700 /tmp dir within 64 attempts");
+            let socket = dir.join("pty.sock");
+            Self { dir, socket }
+        }
+    }
+
+    impl Drop for PrivateSockDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn attached_capture(
+        label: &str,
+        init_seq: &str,
+    ) -> (
+        PrivateSockDir,
+        PathBuf,
+        DaemonServer,
+        Arc<DaemonClient>,
+        Arc<Readers>,
+        WindowTransport,
+    ) {
+        let priv_dir = PrivateSockDir::new(label);
+        let capture = priv_dir.dir.join("got.bin");
+        let ready = priv_dir.dir.join("ready");
+        let script = format!("stty raw -echo; printf '{init_seq}'; printf R > \"$2\"; exec cat > \"$1\"");
+        let mut options = SpawnOptions::new("/bin/sh", &priv_dir.dir).args([
+            "-c",
+            &script,
+            "_",
+            capture.to_str().expect("utf8 capture path"),
+            ready.to_str().expect("utf8 ready path"),
+        ]);
+        crate::home::Alone::alone(&mut options);
+        options.env.push(("HOME".into(), priv_dir.dir.clone().into()));
+        options.env.push(("TMPDIR".into(), priv_dir.dir.clone().into()));
+        options.env.push(("PATH".into(), "/usr/bin:/bin".into()));
+        let server = DaemonServer::start(&priv_dir.socket).unwrap();
+        let client = Arc::new(DaemonClient::connect(&priv_dir.socket).unwrap());
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
+        let info = client.spawn_session(request).unwrap();
+        until("capture child ready", || ready.exists());
+        let readers = Readers::start(&client, || {}, |_| {}).unwrap();
+        let tab = WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
+        (priv_dir, capture, server, client, readers, tab)
+    }
+
+    #[test]
+    fn live_paste_text_updates_user_input_seq_and_respects_bracketed_mode() {
+        let (_priv_dir, capture, server, client, readers, tab) =
+            attached_capture("live-paste", "\\033[?2004h");
+        let id = tab.id;
+        tab.set_shown(true);
+        until("bracketed paste mode visible", || {
+            tab.is_current() && is_quiet(&readers, id) && tab.snapshot().bracketed_paste
+        });
+        let tab = Arc::new(tab);
+        let live = crate::live::Live::from_transport(
+            id,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::clone(&tab) as Arc<dyn SessionTransport>,
+            surface_platform::Clipboard::memory(),
+        );
+        let seq_before = client.program_status(id).unwrap().user_input_seq;
+
+        live.paste_text(Some("hi".into()), None);
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+        until("captured bracketed paste", || {
+            std::fs::read(&capture).is_ok_and(|b| !b.is_empty())
+        });
+
+        let got = std::fs::read(&capture).unwrap();
+        let seq_after = client.program_status(id).unwrap().user_input_seq;
+        server.shutdown();
+
+        assert_eq!(
+            got, b"\x1b[200~hi\x1b[201~",
+            "Live::paste_text must deliver exact bracketed paste bytes once (got {got:?})"
+        );
+        assert_eq!(
+            seq_after,
+            seq_before + 1,
+            "human Live::paste_text must increment user_input_seq (before={seq_before}, after={seq_after})"
+        );
+    }
+
+    #[test]
+    fn live_key_on_stale_mirror_encodes_app_cursor_and_updates_seq() {
+        let (_priv_dir, capture, server, client, readers, tab) =
+            attached_capture("stale-key", "\\033[?1h");
+        let id = tab.id;
+        tab.set_shown(true);
+        until("initial current screen", || {
+            tab.is_current() && is_quiet(&readers, id)
+        });
+        waits_long(&tab);
+        let tab = Arc::new(tab);
+        let live = crate::live::Live::from_transport(
+            id,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::clone(&tab) as Arc<dyn SessionTransport>,
+            surface_platform::Clipboard::memory(),
+        );
+        let seq_before = client.program_status(id).unwrap().user_input_seq;
+
+        // Hold screen lock while marking mirror stale to avoid reader race.
+        let screen = lock(&tab.mirror.screen);
+        tab.mirror.old.store(true, Ordering::Release);
+        assert!(!tab.is_current(), "mirror must be stale before sending key");
+        let press = surface_app::KeyPress::new(
+            surface_app::Key::ArrowUp,
+            surface_app::Modifiers::default(),
+        );
+        let send = live.key(&press).expect("ArrowUp must produce a key action");
+        send();
+        drop(screen);
+
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+        until("captured app-cursor ArrowUp", || {
+            std::fs::read(&capture).is_ok_and(|b| !b.is_empty())
+        });
+
+        let got = std::fs::read(&capture).unwrap();
+        let seq_after = client.program_status(id).unwrap().user_input_seq;
+        server.shutdown();
+
+        assert_eq!(
+            got, b"\x1bOA",
+            "stale-mirror ArrowUp must re-check terminal mode and send SS3 A once (got {got:?})"
+        );
+        assert_eq!(
+            seq_after,
+            seq_before + 1,
+            "human stale-mirror key must increment user_input_seq (before={seq_before}, after={seq_after})"
+        );
+    }
 }

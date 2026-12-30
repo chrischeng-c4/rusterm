@@ -1399,4 +1399,123 @@ mod tests {
         assert_eq!(client.program_status(0).unwrap().user_input_seq, 1);
         server.shutdown();
     }
+
+    struct PrivateSockDir {
+        dir: std::path::PathBuf,
+        socket: std::path::PathBuf,
+    }
+
+    impl PrivateSockDir {
+        fn new(label: &str) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = (0..64)
+                .find_map(|_| {
+                    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                    let d = std::path::PathBuf::from(format!(
+                        "/tmp/rt-hi-{}-{label}-{n}",
+                        std::process::id()
+                    ));
+                    match std::fs::DirBuilder::new().mode(0o700).create(&d) {
+                        Ok(()) => Some(d),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                        Err(e) => panic!("create 0700 test dir failed: {e}"),
+                    }
+                })
+                .expect("allocate unique 0700 /tmp dir within 64 attempts");
+            let socket = dir.join("pty.sock");
+            Self { dir, socket }
+        }
+    }
+
+    impl Drop for PrivateSockDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn checked_programmatic_busy_is_rejected_and_not_buffered() {
+        let priv_dir = PrivateSockDir::new("checked-busy");
+        let server = DaemonServer::start(&priv_dir.socket).unwrap();
+        let client = Arc::new(DaemonClient::connect(&priv_dir.socket).unwrap());
+        let options = SpawnOptions::new("/bin/cat", "/");
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
+        let id = client.spawn_session(request).unwrap().id;
+
+        let guard = server
+            .state()
+            .try_acquire_loop_delivery_lock(id)
+            .expect("acquire loop delivery lock");
+        let seq_before = client.program_status(id).unwrap().user_input_seq;
+        let res = client.write_checked_steps(id, &[(Duration::ZERO, b"AUTO".to_vec())]);
+        let seq_after = client.program_status(id).unwrap().user_input_seq;
+        drop(guard);
+
+        let after_unlock = client.tail_lines(id, 10).unwrap().join("");
+        server.shutdown();
+
+        assert!(
+            res.is_err(),
+            "programmatic WriteCheckedSteps while loop holds lock must be rejected"
+        );
+        assert_eq!(
+            seq_after, seq_before,
+            "rejected programmatic WriteCheckedSteps must NOT bump user_input_seq"
+        );
+        assert!(
+            !after_unlock.contains("AUTO"),
+            "rejected programmatic WriteCheckedSteps must NOT be buffered or replayed"
+        );
+    }
+
+    #[test]
+    fn checked_cancelled_before_send_never_reports_sent_and_writes_nothing() {
+        let priv_dir = PrivateSockDir::new("checked-cancel");
+        let server = DaemonServer::start(&priv_dir.socket).unwrap();
+        let client = Arc::new(DaemonClient::connect(&priv_dir.socket).unwrap());
+        let options = SpawnOptions::new("/bin/cat", "/");
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
+        let id = client.spawn_session(request).unwrap().id;
+        let told = Arc::<Told>::default();
+        let queue = Queue::new(&client, id, Arc::clone(&told) as Arc<dyn Heard>);
+        let (go, wait) = channel::<()>();
+        let hold: Hold = Box::new(move |stop| {
+            while !stop()
+                && wait.recv_timeout(Duration::from_millis(5))
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {}
+        });
+        queue.put(Change::Hold(hold)).unwrap();
+
+        let done_flag = Arc::new(Mutex::new(None));
+        let done_cb = Arc::clone(&done_flag);
+        let make: MakeSteps = Box::new(|_now| vec![(Duration::ZERO, b"NEVER".to_vec())]);
+        let done: SentDone = Box::new(move |ok| {
+            *lock(&done_cb) = Some(ok);
+        });
+        queue
+            .put(Change::Checked {
+                bytes: 5,
+                make,
+                done,
+            })
+            .unwrap();
+        queue.drop_input();
+        drop(go);
+        assert!(queue.flush(end()));
+
+        let reported = *lock(&done_flag);
+        let status = client.program_status(id).unwrap();
+        let tail = client.tail_lines(id, 10).unwrap().join("");
+        server.shutdown();
+
+        assert_ne!(
+            reported,
+            Some(true),
+            "cancelled Change::Checked must never report sent"
+        );
+        assert_eq!(status.user_input_seq, 0);
+        assert!(!tail.contains("NEVER"));
+    }
 }
