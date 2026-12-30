@@ -177,7 +177,7 @@ pub(crate) fn agent_args(data: &Path) -> io::Result<String> {
     ]}});
     let mcp_config = json!({
         "mcpServers": {
-            "rusterm-agy-send": {
+            (concat!(crate::names::cli!(), "-agy-send")): {
                 "command": exe_path,
                 "args": ["mcp", "--send-only"],
                 "enabledTools": ["rusterm_send_message"],

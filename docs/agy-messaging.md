@@ -194,10 +194,15 @@ The send-only server reuses the existing `msg.send` control-plane method
   - Never resends automatically and never outputs a fallback terminal command.
 - **Queue-inclusive 45 s deadline**: computes a single monotonic `deadline` at
   request acceptance (`Instant::now() + control::limits().tool`). Jobs that
-  expire while queued or before the first write do not connect or write and
-  return `not_done`. `write_all_bounded` checks `deadline` before the first
-  write and before every partial or `Interrupted` retry; `read_line_bounded`
-  checks `deadline` before and after every read and caps lines at 1 MiB.
+  expire while queued or before connecting do not connect or write and return
+  `not_done`. If expiration occurs after connecting/serializing and before the
+  first write, a connection may already have been opened without writing any
+  bytes (`write_all_bounded` still returns `(0, true)` and `not_done`).
+  `write_all_bounded` checks `deadline` before the first write and before every
+  partial or `Interrupted` retry. `read_line_bounded` checks `deadline` before
+  reading and after a read that does not yet contain a newline (and caps lines
+  at 1 MiB); a complete newline-terminated reply already received upon waking
+  may be accepted as confirmation.
 - **Cancellation serialized with result confirmation**: a single bounded FIFO
   worker (`MAX_QUEUE = 16`) keeps the stdin loop responsive to `ping` and
   `notifications/cancelled`. Matching active calls shut down the cloned UDS
@@ -268,7 +273,7 @@ same guarantees already enforced by `claude_tab::write_folder`
 | Existing folder (`rusterm tab open --cwd <dir> --agent agy` / `rusterm_open_tab`) | Same launch path as new worktree, without running `git` |
 | Fresh launch via Rush 0.9.4+ | Rush reads `RUSTERM_AGENT_ARGS` and adds `--no-server --add-dir <data>/agent-start/agy` |
 | Resumed launch (`agy --no-server --conversation <id>` or Rusterm tab resume) | Same `--add-dir` rules when launched through Rush 0.9.4+ or Rusterm resume (real CLI loading behavior still to be measured) |
-| Integration off (`RUSTERM_AGENT_CONTEXT=0`) | Keeps `--no-server`; no `--add-dir`, no start hook, no send-only MCP server |
+| Integration off (`RUSTERM_AGENT_CONTEXT=0`) | `wt exec` keeps `--no-server`; typed `agy` in Rush injects no arguments; no `--add-dir`, no start hook, no send-only MCP server |
 | Older Rush (0.9.3 and earlier) | Does not read `RUSTERM_AGENT_ARGS`; `agy` starts as typed without hook or MCP config |
 | Already-open tabs | Keep their original environment; however, an already-open shell that restarts `agy` may re-read the shared `<data>/agent-start/agy/` integration folder, so Rusterm cannot guarantee old tabs will never read updated files there |
 | Launched outside Rusterm | No `--add-dir`, no hook, and no caller identity; send-only MCP tool refuses to act as any tab |
