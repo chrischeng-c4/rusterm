@@ -1006,3 +1006,176 @@ fn barrier_restart_isolates_same_tab_uuid_across_profiles() {
         })
     );
 }
+
+#[test]
+fn barrier_restart_with_original_loop_a_present_keeps_job_b_barrier_and_after_removing_a() {
+    let dir = TempDir::new("barrier-restart-a-present");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+    let b = engine
+        .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
+        .expect("add b");
+    let c = engine
+        .add(&caller(), spec("tab-1", "conv-1", "c", "three", 60_000), 0)
+        .expect("add c");
+
+    // Deliver loop `a` on job A at seq=100, keep `a` in the store.
+    let port_a = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 100), path.clone());
+    let mut driver1 = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let res_a = driver1
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port_a)
+        .expect("deliver a on job A seq 100");
+    assert_eq!(res_a.outcome.attempt.outcome, AttemptOutcome::Delivered);
+
+    // Restart #1: `a` is still present. Job B sends Working(2)->Done(3) and delivers `b` at seq=3.
+    let loaded1 = FileLoopStore::new(&path).load().expect("reload 1");
+    let mut eng2 = LoopEngine::new();
+    eng2.recover_after_restart(loaded1.snapshot)
+        .expect("recover 1");
+    let mut work_b = ready_obs("tab-1", "conv-1", job(9, 2), 2);
+    work_b.status = Some(AgentStatus::Working);
+    let _ = eng2.evaluate_gate(&b.id, &work_b);
+    let port_b = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(9, 2), 3), path.clone());
+    let mut driver2 = DaemonLoopDriver::new(eng2, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let res_b = driver2
+        .deliver_due_once(&b.id, AttemptSource::Scheduled, 120_000, &port_b)
+        .expect("deliver b on job B seq 3");
+    assert_eq!(res_b.outcome.attempt.outcome, AttemptOutcome::Delivered);
+
+    // Restart #2 (with `a` STILL present): B's old Done(3) stays Wait; B's Working(4)->Done(5) Allows.
+    let b3_snapshot = FileLoopStore::new(&path)
+        .load()
+        .expect("reload B3 snapshot")
+        .snapshot;
+    let mut eng3 = LoopEngine::new();
+    eng3.recover_after_restart(b3_snapshot.clone())
+        .expect("recover 2 with a present");
+    assert!(eng3.get(&a.id).is_some(), "original loop a must still exist");
+    assert!(matches!(
+        eng3.evaluate_gate(&c.id, &ready_obs("tab-1", "conv-1", job(9, 2), 3)),
+        Ok(GateDecision::Wait { .. })
+    ));
+    let mut work_b2 = ready_obs("tab-1", "conv-1", job(9, 2), 4);
+    work_b2.status = Some(AgentStatus::Working);
+    let _ = eng3.evaluate_gate(&c.id, &work_b2);
+    assert_eq!(
+        eng3.evaluate_gate(&c.id, &ready_obs("tab-1", "conv-1", job(9, 2), 5)),
+        Ok(GateDecision::Allow {
+            live_job: job(9, 2)
+        })
+    );
+
+    // From the SAME persisted B3 snapshot: remove `a`, save, reopen.
+    // Job A's old seq 100 must NOT pollute B's seq 3 barrier.
+    let mut eng_rm = LoopEngine::new();
+    eng_rm
+        .recover_after_restart(b3_snapshot)
+        .expect("recover B3 for remove");
+    let _ = eng_rm.remove(&a.id).expect("remove a from B3 state");
+    store
+        .save(&eng_rm.snapshot())
+        .expect("persist B3 without a");
+
+    let loaded3 = FileLoopStore::new(&path).load().expect("reload 3");
+    let mut eng4 = LoopEngine::new();
+    eng4.recover_after_restart(loaded3.snapshot)
+        .expect("recover 3 without a");
+    assert!(matches!(
+        eng4.evaluate_gate(&c.id, &ready_obs("tab-1", "conv-1", job(9, 2), 3)),
+        Ok(GateDecision::Wait { .. })
+    ));
+    let mut work_b3 = ready_obs("tab-1", "conv-1", job(9, 2), 4);
+    work_b3.status = Some(AgentStatus::Working);
+    let _ = eng4.evaluate_gate(&c.id, &work_b3);
+    assert_eq!(
+        eng4.evaluate_gate(&c.id, &ready_obs("tab-1", "conv-1", job(9, 2), 5)),
+        Ok(GateDecision::Allow {
+            live_job: job(9, 2)
+        })
+    );
+}
+
+#[test]
+fn barrier_restart_rejects_scalar_seq_crossover_across_jobs_and_generations() {
+    let dir = TempDir::new("barrier-restart-scalar-cross");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+    let b = engine
+        .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
+        .expect("add b");
+
+    let port_a = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 100), path.clone());
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let res_a = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port_a)
+        .expect("deliver a on job A seq 100");
+    assert_eq!(res_a.outcome.attempt.outcome, AttemptOutcome::Delivered);
+    let baseline = FileLoopStore::new(&path)
+        .load()
+        .expect("reload baseline")
+        .snapshot;
+
+    // Subcase 1: same PGID (9), different generation (2 vs 3).
+    // B Working(101) must NOT let C Done(102) pass; C's own Working(103)->Done(104) MUST pass.
+    let mut eng1 = LoopEngine::new();
+    eng1.recover_after_restart(baseline.clone())
+        .expect("recover subcase 1");
+    let mut work_b = ready_obs("tab-1", "conv-1", job(9, 2), 101);
+    work_b.status = Some(AgentStatus::Working);
+    let _ = eng1.evaluate_gate(&b.id, &work_b);
+    assert!(matches!(
+        eng1.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(9, 3), 102)),
+        Ok(GateDecision::Wait { .. })
+    ));
+    let mut work_c = ready_obs("tab-1", "conv-1", job(9, 3), 103);
+    work_c.status = Some(AgentStatus::Working);
+    let _ = eng1.evaluate_gate(&b.id, &work_c);
+    assert_eq!(
+        eng1.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(9, 3), 104)),
+        Ok(GateDecision::Allow {
+            live_job: job(9, 3)
+        })
+    );
+
+    // Subcase 2: different PGID (9 vs 11).
+    // B Working(101) must NOT let D Done(102) pass; D's own Working(103)->Done(104) MUST pass.
+    let mut eng2 = LoopEngine::new();
+    eng2.recover_after_restart(baseline.clone())
+        .expect("recover subcase 2");
+    let _ = eng2.evaluate_gate(&b.id, &work_b);
+    assert!(matches!(
+        eng2.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(11, 4), 102)),
+        Ok(GateDecision::Wait { .. })
+    ));
+    let mut work_d = ready_obs("tab-1", "conv-1", job(11, 4), 103);
+    work_d.status = Some(AgentStatus::Working);
+    let _ = eng2.evaluate_gate(&b.id, &work_d);
+    assert_eq!(
+        eng2.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(11, 4), 104)),
+        Ok(GateDecision::Allow {
+            live_job: job(11, 4)
+        })
+    );
+
+    // Subcase 3: B Working(101) must NOT unlock job A's old Done(100) or Done(102).
+    let mut eng3 = LoopEngine::new();
+    eng3.recover_after_restart(baseline)
+        .expect("recover subcase 3");
+    let _ = eng3.evaluate_gate(&b.id, &work_b);
+    assert!(matches!(
+        eng3.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 100)),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert!(matches!(
+        eng3.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 102)),
+        Ok(GateDecision::Wait { .. })
+    ));
+}
