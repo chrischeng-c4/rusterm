@@ -10995,6 +10995,195 @@ mod tests {
         claude_session::set_test_sessions_dir(None);
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn window_control_dispatch_must_not_begin_mail_before_enqueue() {
+        let call = control::Call::default();
+        let call_after = call.clone();
+        let observed = std::rc::Rc::new(std::cell::Cell::new(None));
+        let observed_in_app = std::rc::Rc::clone(&observed);
+
+        let app = WeaveApp::new(
+            || {},
+            move |cx| {
+                let (woken, _inbox) = cx.channel::<SessionId>();
+                let (answered, _answers) = cx.channel::<Answer>();
+                let (telemetry_tx, _telemetry_rx) = cx.channel::<TelemetrySnapshot>();
+                let (sys_tx, _sys_rx) = cx.channel::<SystemMetrics>();
+                let sessions = Rc::new(Sessions::new_with_daemon(
+                    || Err("no shell".to_owned()),
+                    Clipboard::memory(),
+                    woken,
+                    answered,
+                    telemetry_tx,
+                    sys_tx,
+                    Arc::new(|_, _| {}),
+                    None,
+                ));
+                let (state, set_state) = signal(Rusterm::new(vec![]));
+                let (reply_tx, _reply_rx) = std::sync::mpsc::sync_channel(1);
+                let envelope = control::ControlEnvelope {
+                    request: control::ControlRequest {
+                        id: serde_json::json!(1),
+                        method: "mail.send".into(),
+                        params: serde_json::json!({
+                            "to": "synthetic-recipient",
+                            "body": "synthetic-window-dispatch",
+                            "key": "win-begin-1",
+                        }),
+                    },
+                    reply: reply_tx,
+                    tty_client: None,
+                    peer_cred: None,
+                    call: call.clone(),
+                };
+                handle_control_request((state, set_state), &sessions, envelope);
+                let (_msg, outcome) = call_after.test_time_out(false, "nothing was done");
+                observed_in_app.set(Some(outcome));
+                view_of(cx, (state, set_state), Some(Rc::clone(&sessions)), None)
+            },
+        );
+        let _rt = Runtime::new(app).expect("build headless runtime");
+        let outcome = observed
+            .get()
+            .expect("handle_control_request must run and record outcome");
+        assert_eq!(
+            outcome,
+            caller::Outcome::NotDone,
+            "lib.rs handle_control_request must not call Call.begin() before enqueueing mail.*"
+        );
+    }
+
+    #[test]
+    fn window_control_mail_enqueue_blocked_worker_timeout_is_not_done_and_writes_nothing() {
+        let wait_limit = Duration::from_secs(5);
+        let (paused_tx, paused_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let resume_rx = Arc::new(std::sync::Mutex::new(resume_rx));
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let armed_hook = Arc::clone(&armed);
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fault: mailbox::FaultHook = Arc::new(move |pt| {
+            if pt == local_store::FaultPoint::MidTransactionBeforeCommit
+                && armed_hook.load(std::sync::atomic::Ordering::SeqCst)
+                && !once.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = paused_tx.try_send(());
+                let rx = resume_rx.lock().unwrap_or_else(|p| p.into_inner());
+                rx.recv_timeout(wait_limit)
+                    .expect("window enqueue barrier resume must arrive");
+            }
+            Ok(())
+        });
+
+        let (_temp, store, hub, peer_a, sync_done_rx, _guard) =
+            mailbox::rpc::tests::setup_begin_hub_fixture(
+                "win-real-enqueue",
+                Some(fault),
+                Some(Arc::clone(&armed)),
+            );
+
+        let observed = std::rc::Rc::new(std::cell::Cell::new(None));
+        let observed_in_app = std::rc::Rc::clone(&observed);
+        let hub_for_app = Arc::clone(&hub);
+        let store_for_retry = Arc::clone(&store);
+
+        let app = WeaveApp::new(
+            || {},
+            move |cx| {
+                let (woken, _inbox) = cx.channel::<SessionId>();
+                let (answered, _answers) = cx.channel::<Answer>();
+                let (telemetry_tx, _telemetry_rx) = cx.channel::<TelemetrySnapshot>();
+                let (sys_tx, _sys_rx) = cx.channel::<SystemMetrics>();
+                let sessions = Rc::new(Sessions::new_with_daemon(
+                    || Err("no shell".to_owned()),
+                    Clipboard::memory(),
+                    woken,
+                    answered,
+                    telemetry_tx,
+                    sys_tx,
+                    Arc::new(|_, _| {}),
+                    None,
+                ));
+                sessions.set_mail_hub(Arc::clone(&hub_for_app));
+                let (state, set_state) = signal(Rusterm::new(vec![]));
+                let call = control::Call::default();
+                let call_after = call.clone();
+                let (reply_tx, _reply_rx) = std::sync::mpsc::sync_channel(1);
+                let envelope = control::ControlEnvelope {
+                    request: control::ControlRequest {
+                        id: serde_json::json!(970),
+                        method: "mail.send".into(),
+                        params: serde_json::json!({
+                            "to": mailbox::rpc::tests::BEGIN_FIXED_RECIPIENT_ID,
+                            "body": "synthetic-window-real-enqueue",
+                            "key": "win-real-enq-1",
+                        }),
+                    },
+                    reply: reply_tx,
+                    tty_client: None,
+                    peer_cred: Some(peer_a),
+                    call,
+                };
+                handle_control_request((state, set_state), &sessions, envelope);
+
+                paused_rx.recv_timeout(wait_limit).expect(
+                    "real window-dispatched mail.send must reach MidTransactionBeforeCommit",
+                );
+                let (_msg, outcome) = call_after.test_time_out(false, "nothing was done");
+                let _ = resume_tx.try_send(());
+                sync_done_rx
+                    .recv_timeout(wait_limit)
+                    .expect("mail worker must finish rollback after resume");
+                observed_in_app.set(Some(outcome));
+
+                // Retry with the same key must confirm no ledger entry remained.
+                let (retry_tx, retry_rx) = std::sync::mpsc::sync_channel(1);
+                hub_for_app.enqueue(control::ControlEnvelope {
+                    request: control::ControlRequest {
+                        id: serde_json::json!(971),
+                        method: "mail.send".into(),
+                        params: serde_json::json!({
+                            "to": mailbox::rpc::tests::BEGIN_FIXED_RECIPIENT_ID,
+                            "body": "synthetic-window-real-enqueue",
+                            "key": "win-real-enq-1",
+                        }),
+                    },
+                    reply: retry_tx,
+                    tty_client: None,
+                    peer_cred: Some(peer_a),
+                    call: control::Call::default(),
+                });
+                let retry = retry_rx
+                    .recv_timeout(wait_limit)
+                    .expect("same-key retry after rollback must reply");
+                sync_done_rx
+                    .recv_timeout(wait_limit)
+                    .expect("mail worker must finish retry");
+                assert!(retry.ok, "retry failed: {retry:?}");
+                let retry_res = retry.result.expect("retry payload");
+                assert_eq!(
+                    retry_res["deduplicated"],
+                    serde_json::json!(false),
+                    "rolled-back window send must leave no ledger row: {retry_res}"
+                );
+                assert_eq!(
+                    mailbox::rpc::tests::test_list_sent_ids(&store_for_retry).len(),
+                    1
+                );
+                view_of(cx, (state, set_state), Some(Rc::clone(&sessions)), None)
+            },
+        );
+        let _rt = Runtime::new(app).expect("build headless runtime");
+        let outcome = observed
+            .get()
+            .expect("window enqueue test must record outcome");
+        assert_eq!(
+            outcome,
+            caller::Outcome::NotDone,
+            "real window-enqueued mail.send timed out before COMMIT must report NotDone"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -292,6 +292,16 @@ impl Call {
         self.gone.store(true, Ordering::SeqCst);
         self.begun.load(Ordering::SeqCst)
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_give_up(&self) -> bool {
+        self.give_up()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_time_out(&self, left: bool, nothing: &str) -> (String, Outcome) {
+        self.time_out(left, nothing)
+    }
 }
 
 thread_local! {

@@ -658,6 +658,8 @@ impl LiveMailHub {
         let worker_peer_lookup = PEER_LOOKUP_HOOK.with(|slot| slot.borrow().clone());
         #[cfg(test)]
         let worker_lock_hook = crate::local_store::lock::current_test_hook();
+        #[cfg(test)]
+        let worker_commit_hook = crate::local_store::handle::current_commit_barrier_hook();
         let _ = thread::Builder::new()
             .name("mail-worker".into())
             .spawn(move || {
@@ -666,6 +668,9 @@ impl LiveMailHub {
                 #[cfg(test)]
                 let _worker_lock_guard =
                     worker_lock_hook.map(crate::local_store::TestHookGuard::install);
+                #[cfg(test)]
+                let _worker_commit_guard =
+                    worker_commit_hook.map(crate::local_store::handle::CommitBarrierGuard::install);
                 let mut retry_attempt: u32 = 0;
                 let mut retry_job: Option<(u64, Vec<String>, Vec<RouteSnapshot>)> = None;
                 loop {
@@ -1498,7 +1503,7 @@ pub fn handle_mail_rpc(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs::{self, File, OpenOptions};
     use std::os::fd::AsRawFd;
@@ -1518,7 +1523,7 @@ mod tests {
     const TAB_B: &str = "tab-tx-b";
     const WAIT_LIMIT: Duration = Duration::from_secs(5);
 
-    struct OwnedTempDir(PathBuf);
+    pub(crate) struct OwnedTempDir(PathBuf);
 
     impl OwnedTempDir {
         fn new(label: &str) -> Self {
@@ -4463,5 +4468,537 @@ mod tests {
             "uncancelled mail.send waiting on mail.lock must commit exactly once, replied_ok={replied_ok}, count={}",
             sent_ids.len()
         );
+    }
+
+    pub(crate) struct BeginRegistryGuard(PathBuf);
+    impl Drop for BeginRegistryGuard {
+        fn drop(&mut self) {
+            store_registry()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    pub(crate) struct BeginGuards {
+        _reg: BeginRegistryGuard,
+        _peer: PeerLookupGuard,
+    }
+
+    pub(crate) const BEGIN_FIXED_RECIPIENT_ID: &str = FIXED_RECIPIENT_ID;
+
+    pub(crate) fn test_list_sent_ids(store: &MailboxStore) -> Vec<String> {
+        list_sent_ids(store)
+    }
+
+    pub(crate) fn setup_begin_hub_fixture(
+        label: &str,
+        fault: Option<crate::mailbox::FaultHook>,
+        arm_after_reconcile: Option<Arc<AtomicBool>>,
+    ) -> (
+        OwnedTempDir,
+        Arc<MailboxStore>,
+        Arc<LiveMailHub>,
+        PeerCred,
+        mpsc::Receiver<()>,
+        BeginGuards,
+    ) {
+        let temp = OwnedTempDir::new(label);
+        let dir = temp.path().join("mailbox");
+        ensure_private_dir(&dir).expect("create private mailbox dir");
+        let config = MailboxConfig::new(dir.clone(), TEST_CHANNEL, EngineKind::Rsqlite);
+        let base_store = MailboxStore::init_new(config, Arc::new(SystemClock)).expect("init store");
+        let store = Arc::new(match fault {
+            Some(f) => base_store.with_fault_hook(f),
+            None => base_store,
+        });
+        store
+            .register_route(TEST_PROFILE, TAB_A, "ws-tx", "sender", Some(10))
+            .expect("register sender");
+        store
+            .register_route(
+                TEST_PROFILE,
+                FIXED_RECIPIENT_ID,
+                "ws-tx",
+                FIXED_RECIPIENT_NAME,
+                Some(30),
+            )
+            .expect("register fixed recipient");
+
+        store_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dir.clone(), Arc::clone(&store));
+
+        let (sync_done_tx, sync_done_rx) = mpsc::sync_channel::<()>(8);
+        let worker_hook: Arc<HubTestHook> = Arc::new(move |pt| match pt {
+            HubTestPoint::AfterReconcileBeforeMailRpc => {
+                if let Some(ref flag) = arm_after_reconcile {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+            HubTestPoint::AfterDirtyCheckEmptyBeforeRecv => {
+                let _ = sync_done_tx.try_send(());
+            }
+            _ => {}
+        });
+        let pin_a = SpawnPin {
+            leader_pid: 4242,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let peer_a = PeerCred {
+            pid: 4242,
+            sid: 4242,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
+        let hub = {
+            let _worker_guard = HubTestHookGuard::install(worker_hook);
+            LiveMailHub::new(TEST_CHANNEL.into(), Some(dir.clone()))
+        };
+        hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: FIXED_RECIPIENT_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: FIXED_RECIPIENT_NAME.to_owned(),
+                    numeric_session_id: Some(30),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        });
+        sync_done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("initial snapshot sync must finish");
+
+        (
+            temp,
+            store,
+            hub,
+            peer_a,
+            sync_done_rx,
+            BeginGuards {
+                _reg: BeginRegistryGuard(dir),
+                _peer: peer_guard,
+            },
+        )
+    }
+
+    #[test]
+    fn mail_send_cancelled_before_commit_barrier_rolls_back_and_reports_not_done() {
+        let (paused_tx, paused_rx) = mpsc::sync_channel::<()>(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(1);
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_hook = Arc::clone(&armed);
+        let once = Arc::new(AtomicBool::new(false));
+        let fault: crate::mailbox::FaultHook = Arc::new(move |pt| {
+            if pt == crate::local_store::FaultPoint::MidTransactionBeforeCommit
+                && armed_hook.load(Ordering::SeqCst)
+                && !once.swap(true, Ordering::SeqCst)
+            {
+                let _ = paused_tx.try_send(());
+                let rx = resume_rx.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = rx.recv_timeout(WAIT_LIMIT);
+            }
+            Ok(())
+        });
+
+        let (_temp, store, hub, peer_a, sync_done_rx, _guard) =
+            setup_begin_hub_fixture("begin-before-commit", Some(fault), Some(Arc::clone(&armed)));
+
+        let call = Call::default();
+        let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(960),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "synthetic-pre-commit-cancel",
+                    "key": "begin-pre-1",
+                }),
+            },
+            reply: reply_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: call.clone(),
+        });
+
+        paused_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("mail.send must pause at MidTransactionBeforeCommit");
+        let (_msg, outcome) = call.test_time_out(false, "nothing was done");
+        let _ = resume_tx.try_send(());
+        sync_done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must finish rollback after resume");
+
+        assert_eq!(
+            outcome,
+            caller::Outcome::NotDone,
+            "cancel before irreversible commit boundary must report NotDone"
+        );
+        assert!(
+            list_sent_ids(&store).is_empty(),
+            "cancelled pre-commit transaction must roll back and leave zero letters"
+        );
+
+        // Retrying the same key must NOT find a ledger row from the rolled-back tx.
+        let (retry_tx, retry_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(964),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "synthetic-pre-commit-cancel",
+                    "key": "begin-pre-1",
+                }),
+            },
+            reply: retry_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let retry = retry_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("retry after rollback must succeed");
+        assert!(retry.ok, "retry failed: {retry:?}");
+        let retry_res = retry.result.expect("retry result");
+        assert_eq!(
+            retry_res["deduplicated"],
+            json!(false),
+            "rolled-back send must leave no idempotency ledger entry: {retry_res}"
+        );
+        assert_eq!(list_sent_ids(&store).len(), 1);
+    }
+
+    #[test]
+    fn mail_send_caller_gives_up_during_commit_phase_reports_unknown_not_not_done() {
+        let (paused_tx, paused_rx) = mpsc::sync_channel::<()>(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(1);
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_hook = Arc::clone(&armed);
+        let once = Arc::new(AtomicBool::new(false));
+        let commit_hook: Arc<crate::local_store::handle::CommitBarrierHook> = Arc::new(move || {
+            if armed_hook.load(Ordering::SeqCst) && !once.swap(true, Ordering::SeqCst) {
+                let _ = paused_tx.try_send(());
+                let rx = resume_rx.lock().unwrap_or_else(PoisonError::into_inner);
+                rx.recv_timeout(WAIT_LIMIT)
+                    .expect("commit barrier resume must arrive within WAIT_LIMIT");
+            }
+        });
+        let _commit_guard = crate::local_store::handle::CommitBarrierGuard::install(commit_hook);
+
+        let (_temp, _store, hub, peer_a, sync_done_rx, _guard) =
+            setup_begin_hub_fixture("begin-during-commit", None, Some(Arc::clone(&armed)));
+
+        let call = Call::default();
+        let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(961),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "synthetic-during-commit-cancel",
+                    "key": "begin-commit-1",
+                }),
+            },
+            reply: reply_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: call.clone(),
+        });
+
+        paused_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("mail.send must pause strictly after final check_cancelled before COMMIT");
+        let begun = call.test_give_up();
+        let (_msg, outcome) = call.test_time_out(false, "nothing was done");
+        let _ = resume_tx.try_send(());
+        sync_done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must finish after resume");
+
+        assert!(
+            begun && outcome == caller::Outcome::Unknown,
+            "once mail.send passes final check_cancelled before COMMIT, caller give_up/time_out must report Unknown (begun={begun}, outcome={outcome:?})"
+        );
+    }
+
+    #[test]
+    fn mail_send_post_commit_fault_preserves_done_and_same_key_control_is_single() {
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_hook = Arc::clone(&armed);
+        let once = Arc::new(AtomicBool::new(false));
+        let post_commit_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let post_commit_hits_hook = Arc::clone(&post_commit_hits);
+        let fault: crate::mailbox::FaultHook = Arc::new(move |pt| {
+            if pt == crate::local_store::FaultPoint::PostCommitPermissionCheck
+                && armed_hook.load(Ordering::SeqCst)
+                && !once.swap(true, Ordering::SeqCst)
+            {
+                post_commit_hits_hook.fetch_add(1, Ordering::SeqCst);
+                return Err(MailboxError::Io {
+                    message: "injected post-commit permission fault".into(),
+                });
+            }
+            Ok(())
+        });
+
+        let (_temp, store, hub, peer_a, sync_done_rx, _guard) =
+            setup_begin_hub_fixture("begin-post-commit", Some(fault), Some(Arc::clone(&armed)));
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(962),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "synthetic-post-commit",
+                    "key": "begin-post-1",
+                }),
+            },
+            reply: reply_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let first = reply_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("post-commit fault reply");
+        sync_done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must finish first post-commit request");
+        assert!(first.ok, "PostCommit uses ok:true envelope: {first:?}");
+        let res = first.result.expect("PostCommit result payload");
+        assert_eq!(res["ok"], json!(false));
+        assert_eq!(res["outcome"], json!("done"));
+        assert_eq!(res["code"], json!("post_commit_error"));
+        assert!(
+            res["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("injected post-commit permission fault"),
+            "PostCommit message must preserve reason: {res}"
+        );
+
+        // Retry with the same idempotency key must return the single committed receipt.
+        let (reply_tx2, reply_rx2) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(963),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "synthetic-post-commit",
+                    "key": "begin-post-1",
+                }),
+            },
+            reply: reply_tx2,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let second = reply_rx2.recv_timeout(WAIT_LIMIT).expect("same-key retry");
+        sync_done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must finish retry request");
+        assert!(second.ok, "same-key retry must succeed: {second:?}");
+        let res2 = second.result.expect("retry payload");
+        let sent_count = list_sent_ids(&store).len();
+        assert_eq!(
+            post_commit_hits.load(Ordering::SeqCst),
+            1,
+            "expected PostCommitPermissionCheck to fire exactly once on the initial send"
+        );
+        let diag = format!(
+            "kind={:?} ok={:?} outcome={:?} code={:?} has_message={} deduplicated={:?} sent_count={} post_commit_hits={} same_key=true",
+            res2.get("kind"),
+            res2.get("ok"),
+            res2.get("outcome"),
+            res2.get("code"),
+            res2.get("message").is_some(),
+            res2.get("deduplicated"),
+            sent_count,
+            post_commit_hits.load(Ordering::SeqCst),
+        );
+        assert_eq!(
+            res2["deduplicated"],
+            json!(true),
+            "expected deduplicated=true on same-key retry after PostCommitPermissionCheck ({diag})"
+        );
+        assert_eq!(sent_count, 1, "expected exactly 1 sent row ({diag})");
+    }
+
+    #[test]
+    fn mail_send_post_commit_before_bell_reports_warning_and_same_key_deduplicates() {
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_hook = Arc::clone(&armed);
+        let once = Arc::new(AtomicBool::new(false));
+        let bell_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bell_hits_hook = Arc::clone(&bell_hits);
+        let fault: crate::mailbox::FaultHook = Arc::new(move |pt| {
+            if pt == crate::local_store::FaultPoint::PostCommitBeforeBell
+                && armed_hook.load(Ordering::SeqCst)
+                && !once.swap(true, Ordering::SeqCst)
+            {
+                bell_hits_hook.fetch_add(1, Ordering::SeqCst);
+                return Err(MailboxError::Io {
+                    message: "injected bell fault".into(),
+                });
+            }
+            Ok(())
+        });
+
+        let (_temp, store, hub, peer_a, sync_done_rx, _guard) =
+            setup_begin_hub_fixture("begin-before-bell", Some(fault), Some(Arc::clone(&armed)));
+
+        let (reply_tx1, reply_rx1) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(967),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "synthetic-bell-warning",
+                    "key": "begin-bell-1",
+                }),
+            },
+            reply: reply_tx1,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let first = reply_rx1
+            .recv_timeout(WAIT_LIMIT)
+            .expect("first bell reply");
+        sync_done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must finish first bell request");
+        assert!(first.ok, "BeforeBell must return ok:true: {first:?}");
+        let res1 = first.result.expect("first bell payload");
+        assert_eq!(res1["kind"], json!("send"));
+        assert_eq!(res1["deduplicated"], json!(false));
+        assert!(
+            res1["bell_warning"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("injected bell fault"),
+            "expected bell_warning on BeforeBell fault: {res1}"
+        );
+        let first_id = res1["message_id"]
+            .as_str()
+            .expect("message_id string")
+            .to_owned();
+        assert_eq!(bell_hits.load(Ordering::SeqCst), 1);
+
+        let (reply_tx2, reply_rx2) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(968),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "synthetic-bell-warning",
+                    "key": "begin-bell-1",
+                }),
+            },
+            reply: reply_tx2,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let second = reply_rx2
+            .recv_timeout(WAIT_LIMIT)
+            .expect("bell retry reply");
+        sync_done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must finish bell retry request");
+        assert!(second.ok, "bell retry must succeed: {second:?}");
+        let res2 = second.result.expect("bell retry payload");
+        assert_eq!(res2["kind"], json!("send"));
+        assert_eq!(res2["deduplicated"], json!(true));
+        assert_eq!(res2["message_id"], json!(first_id));
+        assert_eq!(list_sent_ids(&store).len(), 1);
+    }
+
+    #[test]
+    fn mail_send_same_key_without_fault_deduplicates_once() {
+        let (_temp, store, hub, peer_a, sync_done_rx, _guard) =
+            setup_begin_hub_fixture("begin-same-key-control", None, None);
+
+        let (reply_tx1, reply_rx1) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(965),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "synthetic-control-body",
+                    "key": "begin-ctrl-1",
+                }),
+            },
+            reply: reply_tx1,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let first = reply_rx1.recv_timeout(WAIT_LIMIT).expect("first send");
+        sync_done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must finish first control request");
+        assert!(first.ok, "first control send failed: {first:?}");
+        let res1 = first.result.expect("first payload");
+        assert_eq!(
+            res1["deduplicated"],
+            json!(false),
+            "first send must not be deduplicated; keys={:?}",
+            res1.as_object().map(|m| m.keys().collect::<Vec<_>>())
+        );
+
+        let (reply_tx2, reply_rx2) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(966),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "synthetic-control-body",
+                    "key": "begin-ctrl-1",
+                }),
+            },
+            reply: reply_tx2,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let second = reply_rx2.recv_timeout(WAIT_LIMIT).expect("retry send");
+        assert!(second.ok, "retry control send failed: {second:?}");
+        let res2 = second.result.expect("retry payload");
+        assert_eq!(
+            res2["deduplicated"],
+            json!(true),
+            "same-key control retry must report deduplicated=true; keys={:?}",
+            res2.as_object().map(|m| m.keys().collect::<Vec<_>>())
+        );
+        assert_eq!(list_sent_ids(&store).len(), 1);
     }
 }

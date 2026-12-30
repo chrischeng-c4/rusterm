@@ -80,6 +80,47 @@ pub enum FaultPoint {
 
 pub type FaultHook = Arc<dyn Fn(FaultPoint) -> Result<(), StoreError> + Send + Sync>;
 
+#[cfg(test)]
+pub(crate) type CommitBarrierHook = dyn Fn() + Send + Sync;
+
+#[cfg(test)]
+std::thread_local! {
+    static COMMIT_BARRIER_HOOK: std::cell::RefCell<Option<Arc<CommitBarrierHook>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn current_commit_barrier_hook() -> Option<Arc<CommitBarrierHook>> {
+    COMMIT_BARRIER_HOOK.with(|slot| slot.borrow().clone())
+}
+
+#[cfg(test)]
+pub(crate) struct CommitBarrierGuard(Option<Arc<CommitBarrierHook>>);
+
+#[cfg(test)]
+impl CommitBarrierGuard {
+    pub(crate) fn install(hook: Arc<CommitBarrierHook>) -> Self {
+        let prev = COMMIT_BARRIER_HOOK.with(|slot| slot.borrow_mut().replace(hook));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for CommitBarrierGuard {
+    fn drop(&mut self) {
+        COMMIT_BARRIER_HOOK.with(|slot| {
+            *slot.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+#[cfg(test)]
+fn fire_commit_barrier_hook() {
+    if let Some(hook) = current_commit_barrier_hook() {
+        hook();
+    }
+}
+
 /// Specification identifying an isolated local store directory and its schema identity.
 #[derive(Clone, Debug)]
 pub struct StoreSpec {
@@ -585,6 +626,8 @@ impl StoreHandle {
                     commit_cancelled = Some(err);
                     break;
                 }
+                #[cfg(test)]
+                fire_commit_barrier_hook();
                 match engine.execute("COMMIT", &[]) {
                     Ok(()) => {
                         commit_ok = true;
