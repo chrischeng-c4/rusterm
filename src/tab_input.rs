@@ -509,38 +509,52 @@ impl Shared {
                         return (Ok(()), false);
                     }
                 };
-                if info.supports_atomic_delivery {
-                    if message.call.is_gone() {
+                match (info.supports_atomic_delivery, info.supports_delivery_auth) {
+                    (true, true) => {
+                        if message.call.is_gone() {
+                            let _ = reply.send(Answer::Not {
+                                why: deliver::Why::Gone,
+                                stashed: false,
+                            });
+                            return (Ok(()), false);
+                        }
+                        let answer = match self.client.deliver_message(id, &message) {
+                            Ok(reply_info) => {
+                                crate::daemon_client::answer_from_delivery_reply(reply_info)
+                            }
+                            Err(_) => Answer::Not {
+                                why: deliver::Why::Unknown,
+                                stashed: false,
+                            },
+                        };
+                        let _ = reply.send(answer);
+                        return (Ok(()), false);
+                    }
+                    (false, false) => {
+                        // Legacy daemon without `supports_atomic_delivery` or
+                        // `supports_delivery_auth`: keep old `InTurn` path.
+                        // The sender hears of a loss, so the log does not.
+                        course.left = 0;
+                        let mut tab = InTurn {
+                            shared: self,
+                            course,
+                            lost: Ok(()),
+                        };
+                        let answer = try_now(&mut tab, &message);
+                        let lost = tab.lost;
+                        let _ = reply.send(answer);
+                        lost
+                    }
+                    // Mixed/incompatible daemon version: fail closed with 0 writes,
+                    // no retry, and no fallback to legacy `WriteUser`.
+                    _ => {
                         let _ = reply.send(Answer::Not {
-                            why: deliver::Why::Gone,
+                            why: deliver::Why::NoAnswer,
                             stashed: false,
                         });
                         return (Ok(()), false);
                     }
-                    let answer = match self.client.deliver_message(id, &message) {
-                        Ok(reply_info) => {
-                            crate::daemon_client::answer_from_delivery_reply(reply_info)
-                        }
-                        Err(_) => Answer::Not {
-                            why: deliver::Why::Unknown,
-                            stashed: false,
-                        },
-                    };
-                    let _ = reply.send(answer);
-                    return (Ok(()), false);
                 }
-                // Legacy daemon without `supports_atomic_delivery`: keep old `InTurn` path.
-                // The sender hears of a loss, so the log does not.
-                course.left = 0;
-                let mut tab = InTurn {
-                    shared: self,
-                    course,
-                    lost: Ok(()),
-                };
-                let answer = try_now(&mut tab, &message);
-                let lost = tab.lost;
-                let _ = reply.send(answer);
-                lost
             }
             Change::Hold(until) => {
                 until(&|| self.given_up(course));

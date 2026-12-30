@@ -2681,7 +2681,7 @@ struct LockedDeliveryTab<'a> {
     to: &'a crate::transport::InProcessTransport,
     half_written: bool,
     delivery_writes: u64,
-    auth: Option<DeliveryAuth<'a>>,
+    auth: DeliveryAuth<'a>,
     #[cfg(test)]
     on_look: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -2747,10 +2747,8 @@ impl crate::deliver::Tab for LockedDeliveryTab<'_> {
         crate::deliver::agent::front_job(self.to.pid())
     }
 
-    fn begin_write(&mut self, call: &crate::control::Call) -> bool {
-        let Some(auth) = self.auth.as_mut() else {
-            return call.begin();
-        };
+    fn begin_write(&mut self, _call: &crate::control::Call) -> bool {
+        let auth = &mut self.auth;
         if let Some(decided) = auth.decision {
             return decided;
         }
@@ -2828,9 +2826,14 @@ fn dispatch_request_on_conn(
         paste,
         whom,
         met,
-        require_auth: true,
+        require_auth,
     } = req
     {
+        if !require_auth {
+            return DaemonResponse::Error {
+                message: "DeliverMessage requires explicit authorization handshake".into(),
+            };
+        }
         return handle_authorized_delivery(state, id, text, paste, whom, met, reader, writer);
     }
     dispatch_request(state, req)
@@ -2883,7 +2886,7 @@ fn handle_authorized_delivery(
         decision: None,
         post_auth_error: None,
     };
-    run_locked_delivery(&session, text, paste, whom, met, Some(auth))
+    run_locked_delivery(&session, text, paste, whom, met, auth)
 }
 
 fn run_locked_delivery(
@@ -2892,7 +2895,7 @@ fn run_locked_delivery(
     paste: bool,
     whom: DeliveryFor,
     met: Option<String>,
-    auth: Option<DeliveryAuth<'_>>,
+    auth: DeliveryAuth<'_>,
 ) -> DaemonResponse {
     let deliver_for = match whom {
         DeliveryFor::Anyone => crate::deliver::For::Anyone,
@@ -2924,7 +2927,7 @@ fn run_locked_delivery(
             .take(),
     };
     let answer = crate::deliver::try_now(&mut tab, &message);
-    if let Some(err_resp) = tab.auth.and_then(|a| a.post_auth_error) {
+    if let Some(err_resp) = tab.auth.post_auth_error {
         return err_resp;
     }
     let reply = match answer {
@@ -3138,44 +3141,9 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
                 },
             }
         }
-        DaemonRequest::DeliverMessage {
-            id,
-            text,
-            paste,
-            whom,
-            met,
-            require_auth: _,
-        } => {
-            let Some(session) = state.get_managed(id) else {
-                return DaemonResponse::Error {
-                    message: format!("unknown session {id}"),
-                };
-            };
-            let Some(_guard) = state.try_acquire_loop_delivery_lock(id) else {
-                return DaemonResponse::Delivery(DeliveryReply {
-                    sent: false,
-                    stashed: false,
-                    busy: true,
-                    draft: None,
-                    reason: Some("delivery lock is busy".into()),
-                });
-            };
-            if session.transport.terminal().input_closed() {
-                return DaemonResponse::Error {
-                    message: "terminal input is closed".into(),
-                };
-            }
-            if !verify_delivery_met(&session, met.as_deref()) {
-                return DaemonResponse::Delivery(DeliveryReply {
-                    sent: false,
-                    stashed: false,
-                    busy: false,
-                    draft: None,
-                    reason: Some("NoBox".into()),
-                });
-            }
-            run_locked_delivery(&session, text, paste, whom, met, None)
-        }
+        DaemonRequest::DeliverMessage { .. } => DaemonResponse::Error {
+            message: "DeliverMessage requires explicit authorization handshake".into(),
+        },
         DaemonRequest::DeliveryDecision { .. } => DaemonResponse::Error {
             message: "unexpected DeliveryDecision without active DeliverMessage".into(),
         },
