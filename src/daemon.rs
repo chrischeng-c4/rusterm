@@ -21629,4 +21629,293 @@ while time.monotonic() < deadline:
             "loop B must not be delivered more than once after settling"
         );
     }
+
+    #[test]
+    fn scheduler_does_not_wake_for_bracketed_paste_when_tab_hold_blocks_first_gate() {
+        use crate::loops::{
+            AgentStatus, AttemptOutcome, AttemptSource, BoxState, CallerContext, FileLoopStore,
+            LoopBinding, LoopEngine, LoopStore, LoopTabPort, NewLoopSpec, QuestionState,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("wake-hold-bp");
+        let allow_bp_off = dir.join("allow-bp-off");
+        let allow_bp_on = dir.join("allow-bp-on");
+        let rx_log = dir.join("rx-bytes.bin");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let state = Arc::new(DaemonState::new());
+
+        let py = r#"
+import os, select, sys, termios, time
+off_p, on_p, rx_p = sys.argv[1:4]
+fd = 0
+attrs = termios.tcgetattr(fd)
+attrs[0] &= ~(termios.ICRNL)
+attrs[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
+attrs[6][termios.VMIN] = 0
+attrs[6][termios.VTIME] = 0
+termios.tcsetattr(fd, termios.TCSANOW, attrs)
+edge = "─" * 80
+def emit(s):
+    os.write(1, s.encode("utf-8"))
+# Start Done with empty box and bracketed paste ON.
+emit(f"\x1b[?2004h\x1b]7501;state=done:app=claude-code\x07\x1b[2J\x1b[H{edge}\r\n❯ \r\n{edge}\r\nready\x1b[2;3H")
+bp_off_sent = False
+bp_on_sent = False
+deadline = time.monotonic() + 10.0
+while time.monotonic() < deadline:
+    if not bp_off_sent and os.path.exists(off_p):
+        bp_off_sent = True
+        # Emit ONLY DECSET 2004l (zero new OSC status report).
+        emit("\x1b[?2004l")
+    if bp_off_sent and not bp_on_sent and os.path.exists(on_p):
+        bp_on_sent = True
+        # Emit ONLY DECSET 2004h (zero new OSC status report).
+        emit("\x1b[?2004h")
+    r, _, _ = select.select([fd], [], [], 0.02)
+    if r:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        with open(rx_p, "ab") as f:
+            f.write(chunk)
+"#;
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
+            OsString::from("-c"),
+            OsString::from(
+                "set -m; /usr/bin/python3 -I -B -u -c \"$1\" \"$2\" \"$3\" \"$4\"; rc=$?; exit $rc",
+            ),
+            OsString::from("rusterm-shell"),
+            OsString::from(py),
+            allow_bp_off.as_os_str().to_owned(),
+            allow_bp_on.as_os_str().to_owned(),
+            rx_log.as_os_str().to_owned(),
+        ]);
+        options.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn hold-bp responder");
+        let port = state.loop_tab_port(info.id).expect("port");
+        let ready_dl = Instant::now() + Duration::from_secs(4);
+        let before = loop {
+            let obs = port.observe();
+            if obs.live_job.is_some()
+                && obs.status == Some(AgentStatus::Done)
+                && matches!(obs.box_state, BoxState::Empty)
+                && obs.bracketed_paste
+            {
+                break obs;
+            }
+            assert!(
+                Instant::now() < ready_dl,
+                "timed out waiting for hold-bp responder ready (obs={obs:?})"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        state.set_loop_question_state(info.id, QuestionState::None);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-wake-hold-bp".to_owned()))),
+        );
+        let pre_obs = port.observe();
+        assert_eq!(pre_obs.question, QuestionState::None);
+        assert_eq!(
+            pre_obs.conversation_id.as_deref(),
+            Some("conv-wake-hold-bp")
+        );
+        assert!(matches!(pre_obs.box_state, BoxState::Empty));
+        assert!(pre_obs.bracketed_paste);
+        assert_eq!(pre_obs.status, Some(AgentStatus::Done));
+        assert_eq!(pre_obs.live_job, before.live_job);
+
+        let caller = CallerContext {
+            channel: pre_obs.channel.clone(),
+            profile: pre_obs.profile.clone(),
+            verified: true,
+        };
+        let binding = LoopBinding {
+            channel: pre_obs.channel.clone(),
+            profile: pre_obs.profile.clone(),
+            tab_id: pre_obs.tab_id.clone(),
+            conversation_id: "conv-wake-hold-bp".into(),
+        };
+        let mut seed = LoopEngine::new();
+        let a = seed
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: binding.clone(),
+                    label: "hold-a".into(),
+                    prompt: "hello a".into(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("add loop a");
+        let b = seed
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding,
+                    label: "hold-b".into(),
+                    prompt: "hello b".into(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("add loop b");
+        // Legitimately persist an InFlight attempt for A without sending any bytes,
+        // simulating a crash right before paste while B remains active.
+        let _ticket = seed
+            .begin_delivery(&a.id, AttemptSource::Scheduled, &pre_obs, 60_000, &*store)
+            .expect("persist legitimate InFlight for loop A");
+        drop(seed);
+
+        // Turn bracketed paste OFF with zero new OSC reports before attaching scheduler.
+        fs::write(&allow_bp_off, b"1").expect("disable bracketed paste");
+        let off_dl = Instant::now() + Duration::from_secs(2);
+        while port.observe().bracketed_paste && Instant::now() < off_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let obs_off = port.observe();
+        assert!(!obs_off.bracketed_paste);
+        assert_eq!(obs_off.live_job, pre_obs.live_job);
+        assert_eq!(obs_off.status, Some(AgentStatus::Done));
+        assert_eq!(obs_off.report_seq, pre_obs.report_seq);
+        assert_eq!(obs_off.question, QuestionState::None);
+
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+
+        let snap_blocked = store.load().expect("load blocked snapshot").snapshot;
+        let rec_a_blocked = snap_blocked
+            .records
+            .iter()
+            .find(|r| r.id == a.id)
+            .expect("rec a");
+        let rec_b_blocked = snap_blocked
+            .records
+            .iter()
+            .find(|r| r.id == b.id)
+            .expect("rec b");
+        let hold_blocked = snap_blocked
+            .tab_holds
+            .iter()
+            .find(|h| {
+                h.channel == pre_obs.channel
+                    && h.profile == pre_obs.profile
+                    && h.tab_id == pre_obs.tab_id
+            })
+            .cloned();
+        let obs_blocked = port.observe();
+
+        // Settle any pending initial notification across two STATUS_INTERVALs and re-park.
+        let settle_dl = Instant::now() + STATUS_INTERVAL.saturating_mul(2);
+        while Instant::now() < settle_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let parked_before_bp = handle.wait_until_parked(Duration::from_secs(2));
+        let wakes_before = handle.wake_count();
+        let typed_before = port.session.transport.terminal().test_input_typed();
+        let seq_before = obs_blocked.report_seq;
+
+        // Turn bracketed paste back ON (DECSET 2004h only; no OSC, no manual wake/clock).
+        fs::write(&allow_bp_on, b"1").expect("re-enable bracketed paste");
+        let on_dl = Instant::now() + Duration::from_secs(2);
+        while !port.observe().bracketed_paste && Instant::now() < on_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let obs_on = port.observe();
+
+        // Wait across a bounded full output limiter interval so any spurious watch fires.
+        let after_dl = Instant::now() + STATUS_INTERVAL.saturating_mul(2).max(Duration::from_millis(120));
+        while Instant::now() < after_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let wakes_after = handle.wake_count();
+        let typed_after = port.session.transport.terminal().test_input_typed();
+        let obs_after = port.observe();
+        let rx_bytes = fs::read(&rx_log).unwrap_or_default();
+        let snap_after = store.load().expect("load post-bp snapshot").snapshot;
+        let rec_a_after = snap_after
+            .records
+            .iter()
+            .find(|r| r.id == a.id)
+            .expect("rec a after");
+        let rec_b_after = snap_after
+            .records
+            .iter()
+            .find(|r| r.id == b.id)
+            .expect("rec b after");
+
+        handle.stop_and_join();
+        state.shutdown();
+        let _ = fs::remove_file(&rx_log);
+        let _ = fs::remove_file(&allow_bp_on);
+        let _ = fs::remove_file(&allow_bp_off);
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(rec_a_blocked.pending_review);
+        assert_eq!(
+            rec_a_blocked.attempts.last().map(|att| att.outcome),
+            Some(AttemptOutcome::UnknownAfterCrash)
+        );
+        let hold_blocked = hold_blocked.expect("recovered tab hold for loop A");
+        assert_eq!(hold_blocked.loop_id, a.id);
+        assert_eq!(hold_blocked.expected_job, pre_obs.live_job);
+
+        assert!(!rec_b_blocked.paused_individual);
+        assert!(!rec_b_blocked.paused_by_global);
+        assert!(!rec_b_blocked.pending_review);
+        assert!(rec_b_blocked.attempts.is_empty());
+        assert_eq!(rec_b_blocked.next_due_ms, 60_000);
+        assert_eq!(rec_b_blocked.orig_due_ms, Some(60_000));
+        assert_eq!(rec_b_blocked.missed_count, 1);
+        assert_eq!(
+            rec_b_blocked.waiting_reason.as_deref(),
+            Some("此分頁有待查投遞（不重送）")
+        );
+
+        assert_eq!(obs_blocked.question, QuestionState::None);
+        assert_eq!(obs_blocked.status, Some(AgentStatus::Done));
+        assert!(!obs_blocked.bracketed_paste);
+        assert_eq!(obs_blocked.live_job, pre_obs.live_job);
+        assert_eq!(obs_blocked.report_seq, pre_obs.report_seq);
+        assert!(
+            parked_before_bp,
+            "scheduler must be parked before toggling bracketed paste ON"
+        );
+
+        assert!(obs_on.bracketed_paste);
+        assert_eq!(obs_on.live_job, pre_obs.live_job);
+        assert_eq!(obs_on.report_seq, seq_before);
+        assert_eq!(obs_on.status, Some(AgentStatus::Done));
+        assert_eq!(obs_on.question, QuestionState::None);
+        assert_eq!(obs_after.live_job, pre_obs.live_job);
+        assert_eq!(obs_after.report_seq, seq_before);
+
+        assert_eq!(
+            wakes_after, wakes_before,
+            "toggling bracketed paste ON while blocked by tab hold must not wake scheduler"
+        );
+        assert_eq!(typed_after, typed_before);
+        assert!(
+            rx_bytes.is_empty(),
+            "no bytes may be sent while blocked by tab hold (got {rx_bytes:?})"
+        );
+        assert_eq!(snap_after.tab_holds, snap_blocked.tab_holds);
+        assert!(rec_b_after.attempts.is_empty());
+        assert_eq!(
+            rec_b_after.waiting_reason.as_deref(),
+            Some("此分頁有待查投遞（不重送）")
+        );
+        assert!(rec_a_after.pending_review);
+        assert_eq!(rec_a_after.attempts, rec_a_blocked.attempts);
+    }
 }
