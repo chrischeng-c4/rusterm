@@ -2,9 +2,10 @@
 //! (`#398` / `#507`).
 //!
 //! Runs every assertion inside an isolated child invocation of this test
-//! binary (`env_clear` + `home.rs` temporary `HOME` + private `0700` short
-//! `/tmp` directories) so the test runner's global environment and real user
-//! paths/sockets are never touched.
+//! binary (`alone()` from `tests/support/home.rs`, preserving
+//! `__CF_USER_TEXT_ENCODING`, `HISTFILE`, `RUSTERM_TEST_HOME`, private
+//! `HOME`/`TMPDIR`, and `cwd`) so the test runner's global environment and
+//! real user paths/sockets are never touched.
 
 #[path = "support/home.rs"]
 mod home;
@@ -15,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use home::Alone;
 use rusterm::daemon::resolve_loop_store_path;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -70,11 +72,11 @@ fn run_case_in_child(
 ) -> String {
     let exe = std::env::current_exe().expect("current test exe");
     let mut cmd = Command::new(exe);
-    cmd.env_clear()
+    cmd.alone()
+        .current_dir(home_dir)
         .env("RUSTERM_TEST_HOME", home_dir)
         .env("HOME", home_dir)
         .env("TMPDIR", home_dir)
-        .env("HISTFILE", "/dev/null")
         .env("PATH", "/usr/bin:/bin")
         .env(CHILD_CASE, case)
         .args(["--exact", test_name, "--nocapture"]);
@@ -98,10 +100,16 @@ fn custom_socket_matching_env_rusterm_pty_socket_must_not_select_release_store()
         let home_dir = PathBuf::from(std::env::var_os("HOME").expect("home env"));
         let release_store = home_dir.join("Library/Application Support/rusterm/loops.json");
         let resolved = resolve_loop_store_path(&sock);
+        let expected_sidecar = home_dir.join("custom.sock.loops.json");
         assert_ne!(
             resolved.as_deref(),
             Some(release_store.as_path()),
             "custom RUSTERM_PTY_SOCKET must NEVER map to release loops.json (got {resolved:?})"
+        );
+        assert_eq!(
+            resolved,
+            Some(expected_sidecar),
+            "custom RUSTERM_PTY_SOCKET must resolve to its exact private sidecar <socket>.loops.json"
         );
         return;
     }
@@ -140,28 +148,41 @@ fn normal_private_custom_socket_resolves_to_sidecar_store() {
 
 #[test]
 fn custom_socket_inside_release_or_preview_dir_must_be_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+
     if std::env::var_os(CHILD_CASE).as_deref() == Some("inside-channel-dir".as_ref()) {
         let home_dir = PathBuf::from(std::env::var_os("HOME").expect("home env"));
         let release_sock = home_dir.join("Library/Application Support/rusterm/custom.sock");
-        let preview_sock =
-            home_dir.join("Library/Application Support/rusterm-preview/custom.sock");
+        let preview_sock = home_dir.join("Library/Application Support/rusterm-preview/custom.sock");
+        let alias_sock = home_dir.join("rel-dir-alias/custom.sock");
         assert_eq!(
             resolve_loop_store_path(&release_sock),
             None,
-            "custom socket inside release data dir must be rejected"
+            "custom socket inside 0700 release data dir must be rejected"
         );
         assert_eq!(
             resolve_loop_store_path(&preview_sock),
             None,
-            "custom socket inside preview data dir must be rejected"
+            "custom socket inside 0700 preview data dir must be rejected"
+        );
+        assert_eq!(
+            resolve_loop_store_path(&alias_sock),
+            None,
+            "custom socket inside symlink alias to 0700 release data dir must be rejected"
         );
         return;
     }
     let dir = PrivateDir::new("in-chan", 0o700);
-    fs::create_dir_all(dir.path().join("Library/Application Support/rusterm"))
-        .expect("create synthetic release dir");
-    fs::create_dir_all(dir.path().join("Library/Application Support/rusterm-preview"))
-        .expect("create synthetic preview dir");
+    let release_dir = dir.path().join("Library/Application Support/rusterm");
+    let preview_dir = dir.path().join("Library/Application Support/rusterm-preview");
+    fs::create_dir_all(&release_dir).expect("create synthetic release dir");
+    fs::create_dir_all(&preview_dir).expect("create synthetic preview dir");
+    fs::set_permissions(&release_dir, fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 synthetic release dir");
+    fs::set_permissions(&preview_dir, fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 synthetic preview dir");
+    std::os::unix::fs::symlink(&release_dir, dir.path().join("rel-dir-alias"))
+        .expect("create symlink alias to synthetic release dir");
     run_case_in_child(
         "custom_socket_inside_release_or_preview_dir_must_be_rejected",
         "inside-channel-dir",
@@ -204,7 +225,9 @@ fn custom_socket_hardlink_alias_to_release_store_must_be_rejected() {
         return;
     }
     let dir = PrivateDir::new("hardlink", 0o700);
-    let release_store = dir.path().join("Library/Application Support/rusterm/loops.json");
+    let release_store = dir
+        .path()
+        .join("Library/Application Support/rusterm/loops.json");
     let sentinel = b"{\"sentinel\":\"hardlink-release\"}";
     write_0600(&release_store, sentinel);
     let alias_store = dir.path().join("alias.sock.loops.json");
@@ -241,5 +264,37 @@ fn special_hive_preview_mode_must_return_none() {
         "hive-preview",
         dir.path(),
         &[("RUSTERM_HIVE_PREVIEW", "1")],
+    );
+}
+
+#[test]
+fn empty_or_relative_home_must_be_rejected() {
+    if std::env::var_os(CHILD_CASE).as_deref() == Some("bad-home".as_ref()) {
+        // Inside this isolated `alone()` child (cwd = private 0700 dir),
+        // verify both empty and relative HOME fail closed for the pure resolver
+        // without starting other processes or touching real paths.
+        let sock = std::env::current_dir()
+            .expect("private cwd")
+            .join("custom.sock");
+        std::env::set_var("HOME", "");
+        assert_eq!(
+            resolve_loop_store_path(&sock),
+            None,
+            "empty HOME must be rejected"
+        );
+        std::env::set_var("HOME", "rel/home");
+        assert_eq!(
+            resolve_loop_store_path(&sock),
+            None,
+            "relative HOME must be rejected"
+        );
+        return;
+    }
+    let dir = PrivateDir::new("bad-home", 0o700);
+    run_case_in_child(
+        "empty_or_relative_home_must_be_rejected",
+        "bad-home",
+        dir.path(),
+        &[],
     );
 }
