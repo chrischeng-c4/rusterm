@@ -160,8 +160,9 @@ exit $status
 /// No other target runs beside these. The files fail when what they wait for
 /// comes only a second or two late. The unit tests have many of that kind, and
 /// alone they run as they did when everything ran one after the other.
-const ALONE: [&str; 18] = [
+const ALONE: [&str; 19] = [
     "--lib",
+    "--test agy_msg_mcp",
     "--test ask_user",
     "--test control_waits",
     "--test daemon_find_clear",
