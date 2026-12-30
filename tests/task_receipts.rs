@@ -7752,3 +7752,360 @@ fn git_verify_ignores_inherited_git_dir_and_git_work_tree_child() {
         "inherited GIT_DIR/GIT_WORK_TREE must NOT hide dirty repo A: code={code_reasons:?}, non_code={art_reasons:?}"
     );
 }
+
+fn run_isolated_child_bounded(
+    dir: &Path,
+    label: &str,
+    mut cmd: Command,
+) -> (std::process::ExitStatus, String, String) {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let out_file = dir.join(format!("{label}.stdout"));
+    let err_file = dir.join(format!("{label}.stderr"));
+    let out_fd = fs::File::create(&out_file).expect("create child stdout");
+    let err_fd = fs::File::create(&err_file).expect("create child stderr");
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(out_fd))
+        .stderr(Stdio::from(err_fd));
+    let mut child = cmd.spawn().expect("spawn isolated child");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait().expect("poll isolated child") {
+            Some(st) => break st,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("isolated child '{label}' timed out after 5s");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let stdout = fs::read_to_string(&out_file).unwrap_or_default();
+    let stderr = fs::read_to_string(&err_file).unwrap_or_default();
+    (status, stdout, stderr)
+}
+
+#[test]
+fn cli_pr_verifier_respects_git_config_system_and_explicit_nosystem() {
+    use home::Alone;
+
+    let dir = TempDir::new("git-config-sys");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let child_home = dir.path().join("child-home");
+    let child_tmp = dir.path().join("child-tmp");
+    fs::create_dir_all(&child_home).expect("child home");
+    fs::create_dir_all(&child_tmp).expect("child tmp");
+    fs::set_permissions(&child_home, fs::Permissions::from_mode(0o700)).expect("chmod home");
+    fs::set_permissions(&child_tmp, fs::Permissions::from_mode(0o700)).expect("chmod tmp");
+
+    let empty_global = dir.path().join("empty-global.gitconfig");
+    fs::write(&empty_global, "").expect("write empty global config");
+    let system_cfg = dir.path().join("system.gitconfig");
+    fs::write(
+        &system_cfg,
+        "[url \"https://gitlab.effective.example.invalid/\"]\n\tinsteadOf = https://raw.example.invalid/\n",
+    )
+    .expect("write system config");
+
+    let repo = dir.path().join("repo");
+    let (_, sha) = init_repo_with_feature_branch(&repo, "feat/sys");
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://raw.example.invalid/example-group/demo-repo.git",
+        ],
+    );
+
+    let glab_stub = write_stub_script(
+        dir.path(),
+        "glab-sys-stub",
+        &format!(
+            r#"case "$*" in
+  *"--hostname gitlab.effective.example.invalid"*"projects/example-group%2Fdemo-repo"*)
+    echo '{{"id":910,"path_with_namespace":"example-group/demo-repo"}}'
+    ;;
+  *"--hostname gitlab.effective.example.invalid"*"projects/910/merge_requests"*)
+    echo '[{{"iid":91,"state":"merged","draft":false,"source_branch":"feat/sys","source_project_id":910,"target_project_id":910,"sha":"{sha}"}}]'
+    ;;
+  *"--hostname raw.example.invalid"*"projects/example-group%2Fdemo-repo"*)
+    echo '{{"id":920,"path_with_namespace":"example-group/demo-repo"}}'
+    ;;
+  *"--hostname raw.example.invalid"*"projects/920/merge_requests"*)
+    echo '[{{"iid":92,"state":"merged","draft":false,"source_branch":"feat/sys","source_project_id":920,"target_project_id":920,"sha":"{sha}"}}]'
+    ;;
+  *)
+    echo '[]'
+    ;;
+esac"#,
+        ),
+    );
+
+    let exe = std::env::current_exe().expect("current test exe");
+    let mut failures = Vec::new();
+    for (mode, expected_label) in [("nosystem", "sys-off"), ("system", "sys-on")] {
+        let mut cmd = Command::new(&exe);
+        cmd.alone()
+            .env("HOME", &child_home)
+            .env("TMPDIR", &child_tmp)
+            .env("GIT_CONFIG_SYSTEM", &system_cfg)
+            .env("GIT_CONFIG_GLOBAL", &empty_global)
+            .env("RUSTERM_TEST_SYS_CHILD", mode)
+            .env("RUSTERM_TEST_SYS_REPO", &repo)
+            .env("RUSTERM_TEST_SYS_GLAB", &glab_stub)
+            .env("RUSTERM_TEST_SYS_SHA", &sha)
+            .env("RUSTERM_TEST_SYS_DIR", dir.path())
+            .args([
+                "--exact",
+                "cli_pr_verifier_respects_git_config_system_child",
+                "--nocapture",
+            ]);
+        if mode == "nosystem" {
+            cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+        let (status, stdout, stderr) = run_isolated_child_bounded(dir.path(), expected_label, cmd);
+        if !status.success() {
+            failures.push(format!(
+                "mode '{mode}' failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
+#[test]
+fn cli_pr_verifier_respects_git_config_system_child() {
+    let Ok(mode) = std::env::var("RUSTERM_TEST_SYS_CHILD") else {
+        return;
+    };
+    let repo = PathBuf::from(std::env::var_os("RUSTERM_TEST_SYS_REPO").expect("repo"));
+    let glab = PathBuf::from(std::env::var_os("RUSTERM_TEST_SYS_GLAB").expect("glab"));
+    let sha = std::env::var("RUSTERM_TEST_SYS_SHA").expect("sha");
+    let dir = PathBuf::from(std::env::var_os("RUSTERM_TEST_SYS_DIR").expect("dir"));
+    let verifier = CliPrVerifier {
+        gh_path: dir.join("no-gh"),
+        glab_path: glab,
+        search_path: vec![dir],
+        page_size: 20,
+        max_pages: 3,
+        timeout: std::time::Duration::from_secs(2),
+    };
+    let expected_pr = match mode.as_str() {
+        "system" => 91,
+        "nosystem" => 92,
+        other => panic!("unexpected mode: {other}"),
+    };
+    assert_eq!(
+        verifier.check_branch(
+            &repo,
+            "feat/sys",
+            Some(&PrHint {
+                provider: PrProvider::GitLab,
+                number: expected_pr,
+            }),
+        ),
+        PrLookupOutcome::Merged {
+            pr_number: expected_pr,
+            head_oid: sha,
+        },
+        "mode '{mode}' produced wrong host lookup"
+    );
+}
+
+#[test]
+fn cli_pr_verifier_rejects_git_config_exit_2_or_128_and_only_falls_back_on_exit_1() {
+    use home::Alone;
+
+    let dir = TempDir::new("git-exit-codes");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let child_home = dir.path().join("child-home");
+    let child_tmp = dir.path().join("child-tmp");
+    let fake_bin = dir.path().join("fake-bin");
+    fs::create_dir_all(&child_home).expect("child home");
+    fs::create_dir_all(&child_tmp).expect("child tmp");
+    fs::create_dir_all(&fake_bin).expect("fake bin");
+    fs::set_permissions(&child_home, fs::Permissions::from_mode(0o700)).expect("chmod home");
+    fs::set_permissions(&child_tmp, fs::Permissions::from_mode(0o700)).expect("chmod tmp");
+    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o700)).expect("chmod fake bin");
+
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo dir");
+    let sha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+    let glab_stub = write_stub_script(
+        dir.path(),
+        "glab-exit-stub",
+        &format!(
+            r#"echo "$*" >> "$RUSTERM_TEST_GLAB_LOG"
+case "$*" in
+  *"--hostname gitlab.com"*"projects/example-group%2Fdemo-repo"*)
+    echo '{{"id":930,"path_with_namespace":"example-group/demo-repo"}}'
+    ;;
+  *"--hostname gitlab.com"*"projects/930/merge_requests"*)
+    echo '[{{"iid":93,"state":"merged","draft":false,"source_branch":"feat/exit","source_project_id":930,"target_project_id":930,"sha":"{sha}"}}]'
+    ;;
+  *)
+    echo '[]'
+    ;;
+esac"#,
+        ),
+    );
+    let _ = write_stub_script(
+        &fake_bin,
+        "git",
+        r#"case "$*" in
+  *"config --get branch.feat/exit.remote"*)
+    exit "$RUSTERM_TEST_CONFIG_EXIT"
+    ;;
+  *"remote get-url -- origin"*)
+    echo 'https://gitlab.com/example-group/demo-repo.git'
+    exit 0
+    ;;
+  *)
+    exit 1
+    ;;
+esac"#,
+    );
+
+    let exe = std::env::current_exe().expect("current test exe");
+    let mut failures = Vec::new();
+    for code in ["1", "2", "128"] {
+        let glab_log = dir.path().join(format!("glab-exit-{code}.log"));
+        let mut cmd = Command::new(&exe);
+        cmd.alone()
+            .env("HOME", &child_home)
+            .env("TMPDIR", &child_tmp)
+            .env("PATH", &fake_bin)
+            .env("RUSTERM_TEST_CONFIG_EXIT", code)
+            .env("RUSTERM_TEST_GLAB_LOG", &glab_log)
+            .env("RUSTERM_TEST_EXIT_REPO", &repo)
+            .env("RUSTERM_TEST_EXIT_GLAB", &glab_stub)
+            .env("RUSTERM_TEST_EXIT_SHA", sha)
+            .env("RUSTERM_TEST_EXIT_DIR", dir.path())
+            .args([
+                "--exact",
+                "cli_pr_verifier_branch_remote_exit_child",
+                "--nocapture",
+            ]);
+        let (status, stdout, stderr) =
+            run_isolated_child_bounded(dir.path(), &format!("exit-{code}"), cmd);
+        if !status.success() {
+            failures.push(format!(
+                "config exit code '{code}' failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
+#[test]
+fn cli_pr_verifier_branch_remote_exit_child() {
+    let Ok(code) = std::env::var("RUSTERM_TEST_CONFIG_EXIT") else {
+        return;
+    };
+    let repo = PathBuf::from(std::env::var_os("RUSTERM_TEST_EXIT_REPO").expect("repo"));
+    let glab = PathBuf::from(std::env::var_os("RUSTERM_TEST_EXIT_GLAB").expect("glab"));
+    let glab_log = PathBuf::from(std::env::var_os("RUSTERM_TEST_GLAB_LOG").expect("glab log"));
+    let sha = std::env::var("RUSTERM_TEST_EXIT_SHA").expect("sha");
+    let dir = PathBuf::from(std::env::var_os("RUSTERM_TEST_EXIT_DIR").expect("dir"));
+    let verifier = CliPrVerifier {
+        gh_path: dir.join("no-gh"),
+        glab_path: glab,
+        search_path: vec![dir],
+        page_size: 20,
+        max_pages: 3,
+        timeout: std::time::Duration::from_secs(2),
+    };
+    let outcome = verifier.check_branch(
+        &repo,
+        "feat/exit",
+        Some(&PrHint {
+            provider: PrProvider::GitLab,
+            number: 93,
+        }),
+    );
+    match code.as_str() {
+        "2" | "128" => {
+            assert_eq!(
+                outcome,
+                PrLookupOutcome::Failed(PrFailure::InvalidRemote),
+                "git config exit {code} with empty output MUST fail closed, never fallback to origin"
+            );
+            assert!(
+                !glab_log.exists(),
+                "provider MUST NOT be invoked when git config exits {code}"
+            );
+        }
+        "1" => {
+            assert_eq!(
+                outcome,
+                PrLookupOutcome::Merged {
+                    pr_number: 93,
+                    head_oid: sha,
+                },
+                "git config exit 1 (unset) must still fall back to origin"
+            );
+        }
+        other => panic!("unexpected code: {other}"),
+    }
+}
+
+#[test]
+fn non_code_artifact_under_symlinked_dot_git_to_external_clean_repo_is_retained() {
+    let dir = TempDir::new("symlink-dot-git");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    let external_clean = dir.path().join("external-clean");
+    let (_, _) = init_repo_with_feature_branch(&external_clean, "feat/ext-clean");
+    let ext_docs = external_clean.join("docs");
+    fs::create_dir_all(&ext_docs).expect("create external docs");
+    let bytes = b"symlink git report\n";
+    let sha = sha256_hex(bytes);
+    fs::write(ext_docs.join("report.md"), bytes).expect("write external report");
+    git(&external_clean, &["add", "docs/report.md"]);
+    git(&external_clean, &["commit", "-m", "track report"]);
+
+    let workspace = dir.path().join("workspace");
+    let nested = workspace.join("nested");
+    let tracked = git(&external_clean, &["ls-files", "-z"]);
+    for rel in tracked.split('\0').filter(|s| !s.is_empty()) {
+        let src = external_clean.join(rel);
+        let dst = nested.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).expect("create nested parent");
+        }
+        fs::copy(&src, &dst).expect("copy tracked file");
+        let mode = fs::metadata(&src).expect("stat src").permissions().mode();
+        fs::set_permissions(&dst, fs::Permissions::from_mode(mode)).expect("preserve mode");
+    }
+    std::os::unix::fs::symlink(external_clean.join(".git"), nested.join(".git"))
+        .expect("symlink nested/.git");
+
+    // Confirm both external repo and symlinked nested view report strictly clean to git status.
+    let ext_status = git(
+        &external_clean,
+        &["status", "--porcelain=v1", "--untracked-files=all", "-z"],
+    );
+    assert!(ext_status.is_empty(), "external repo must be clean");
+    let nested_status = git(
+        &nested,
+        &["status", "--porcelain=v1", "--untracked-files=all", "-z"],
+    );
+    assert!(
+        nested_status.is_empty(),
+        "nested symlink view must appear clean to git status"
+    );
+
+    let reasons = verify_non_code_artifact(&workspace, Path::new("nested/docs/report.md"), &sha);
+    assert!(
+        reasons.contains(&RetentionReason::WorktreeCheckFailed),
+        "symlinked .git pointing to external clean repo MUST fail closed, got {reasons:?}"
+    );
+}
