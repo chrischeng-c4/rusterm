@@ -2195,4 +2195,451 @@ mod tests {
             "half_written must be false on both window ({win_half_after_enter}) and daemon ({daemon_half_after_enter}) after Enter"
         );
     }
+
+    #[test]
+    fn stale_mirror_key_while_blocked_keeps_half_written_false() {
+        let (_priv_dir, capture, server, client, readers, tab) = attached_capture(
+            "blk-key-f",
+            "\\033[?1h\\033]7501;app=claude-code:state=blocked:kind=permission\\007",
+        );
+        let id = tab.id;
+        tab.set_shown(true);
+        until("blocked status and app cursor ready", || {
+            tab.is_current()
+                && is_quiet(&readers, id)
+                && client.snapshot(id).unwrap().application_cursor
+                && tab
+                    .program_status()
+                    .1
+                    .is_some_and(|s| s.state == crate::terminal::State::Blocked)
+        });
+        waits_long(&tab);
+        let tab = Arc::new(tab);
+        let win_half_before = tab.input.half_written();
+        let daemon_half_before = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+
+        // Force stale mirror with application_cursor=false BEFORE creating Live.
+        {
+            let mut screen = lock(&tab.mirror.screen);
+            Arc::make_mut(&mut *screen).application_cursor = false;
+            tab.mirror.old.store(true, Ordering::Release);
+        }
+        assert!(
+            !tab.snapshot().application_cursor && client.snapshot(id).unwrap().application_cursor
+        );
+        assert!(!tab.is_current());
+
+        let live = crate::live::Live::from_transport(
+            id,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::clone(&tab) as Arc<dyn SessionTransport>,
+            surface_platform::Clipboard::memory(),
+        );
+        let press = surface_app::KeyPress::new(
+            surface_app::Key::ArrowUp,
+            surface_app::Modifiers::default(),
+        );
+        let send = live.key(&press).expect("ArrowUp must produce a key action");
+        send();
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut got = Vec::new();
+        while Instant::now() < deadline {
+            got = std::fs::read(&capture).unwrap_or_default();
+            if !got.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let win_half_after = tab.input.half_written();
+        let daemon_half_after = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+        server.shutdown();
+
+        assert_eq!(got, b"\x1bOA", "must deliver SS3 A once (got {got:?})");
+        assert!(
+            !win_half_before && !daemon_half_before,
+            "precondition: half_written must start false (win={win_half_before}, daemon={daemon_half_before})"
+        );
+        assert!(
+            !win_half_after && !daemon_half_after,
+            "stale-mirror key while OSC Blocked must keep half_written false (win={win_half_after}, daemon={daemon_half_after})"
+        );
+    }
+
+    #[test]
+    fn stale_mirror_enter_while_blocked_preserves_existing_half_written_true() {
+        let priv_dir = PrivateSockDir::new("blk-key-t");
+        let capture = priv_dir.dir.join("got.bin");
+        let ready = priv_dir.dir.join("ready");
+        let script = "stty raw -echo; printf '\\033[?1h'; printf R > \"$2\"; IFS= read -r -n 1 byte; printf '%s' \"$byte\" > \"$1\"; printf '\\033]7501;app=claude-code:state=blocked:kind=permission\\007'; exec /bin/cat >> \"$1\"";
+        let mut options = SpawnOptions::new("/bin/bash", &priv_dir.dir).args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            script,
+            "_",
+            capture.to_str().expect("utf8 capture path"),
+            ready.to_str().expect("utf8 ready path"),
+        ]);
+        crate::home::Alone::alone(&mut options);
+        options
+            .env
+            .push(("HOME".into(), priv_dir.dir.clone().into()));
+        options
+            .env
+            .push(("TMPDIR".into(), priv_dir.dir.clone().into()));
+        options.env.push(("PATH".into(), "/usr/bin:/bin".into()));
+        let server = DaemonServer::start(&priv_dir.socket).unwrap();
+        let client = Arc::new(DaemonClient::connect(&priv_dir.socket).unwrap());
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
+        let info = client.spawn_session(request).unwrap();
+        let readers = Readers::start(&client, || {}, |_| {}).unwrap();
+        let tab = WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
+        let id = tab.id;
+        tab.set_shown(true);
+
+        let diag = |stage: &str, tab: &WindowTransport| {
+            let cap = std::fs::read(&capture).unwrap_or_default();
+            let d_stat = client.program_status(id).ok().and_then(|s| s.status);
+            let w_stat = tab.program_status().1;
+            let quiet = is_quiet(&readers, id);
+            let w_half = tab.input.half_written();
+            let d_half = server
+                .state()
+                .get_transport(id)
+                .map(|t| t.user_half_written());
+            format!(
+                "stage={stage}: capture={cap:?}, daemon={d_stat:?}, window={w_stat:?}, quiet={quiet}, win_half={w_half}, daemon_half={d_half:?}"
+            )
+        };
+
+        let ready_dl = Instant::now() + Duration::from_secs(3);
+        while !ready.exists() && Instant::now() < ready_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "{}", diag("ready", &tab));
+
+        let init_dl = Instant::now() + Duration::from_secs(3);
+        while !(tab.is_current()
+            && is_quiet(&readers, id)
+            && client.snapshot(id).unwrap().application_cursor)
+            && Instant::now() < init_dl
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            tab.is_current()
+                && is_quiet(&readers, id)
+                && client.snapshot(id).unwrap().application_cursor,
+            "{}",
+            diag("init_app_cursor", &tab)
+        );
+
+        // Stage 1: send single real byte `x` and prove capture == b"x".
+        tab.write_user(b"x").unwrap();
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+        let x_dl = Instant::now() + Duration::from_secs(3);
+        while std::fs::read(&capture).unwrap_or_default() != b"x" && Instant::now() < x_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read(&capture).unwrap_or_default(),
+            b"x",
+            "{}",
+            diag("captured_x", &tab)
+        );
+
+        // Stage 2: confirm real OSC Blocked on daemon, then sync window mirror.
+        let d_blk_dl = Instant::now() + Duration::from_secs(3);
+        while !client
+            .program_status(id)
+            .unwrap()
+            .status
+            .is_some_and(|s| s.state == crate::terminal::State::Blocked)
+            && Instant::now() < d_blk_dl
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            client
+                .program_status(id)
+                .unwrap()
+                .status
+                .is_some_and(|s| s.state == crate::terminal::State::Blocked),
+            "{}",
+            diag("daemon_blocked", &tab)
+        );
+        tab.sync_state().unwrap();
+        assert!(
+            tab.program_status()
+                .1
+                .is_some_and(|s| s.state == crate::terminal::State::Blocked),
+            "{}",
+            diag("window_blocked", &tab)
+        );
+        let q_dl = Instant::now() + Duration::from_secs(3);
+        while !is_quiet(&readers, id) && Instant::now() < q_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(is_quiet(&readers, id), "{}", diag("window_quiet", &tab));
+
+        waits_long(&tab);
+        let tab = Arc::new(tab);
+        let win_half_before = tab.input.half_written();
+        let daemon_half_before = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+
+        // Force stale mirror with application_cursor=false BEFORE creating Live.
+        {
+            let mut screen = lock(&tab.mirror.screen);
+            Arc::make_mut(&mut *screen).application_cursor = false;
+            tab.mirror.old.store(true, Ordering::Release);
+            assert!(
+                !screen.application_cursor && client.snapshot(id).unwrap().application_cursor,
+                "{}",
+                diag("mirror_mismatch", &tab)
+            );
+            assert!(!tab.is_current(), "{}", diag("mirror_stale", &tab));
+        }
+
+        let live = crate::live::Live::from_transport(
+            id,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::clone(&tab) as Arc<dyn SessionTransport>,
+            surface_platform::Clipboard::memory(),
+        );
+        // Hold screen lock across old=true, !is_current(), live.key(), and send()
+        // so background reader cannot clear old=false in between.
+        {
+            let screen = lock(&tab.mirror.screen);
+            tab.mirror.old.store(true, Ordering::Release);
+            assert!(!tab.is_current(), "{}", diag("mirror_stale_send", &tab));
+            let press = surface_app::KeyPress::new(
+                surface_app::Key::Enter,
+                surface_app::Modifiers::default(),
+            );
+            let send = live.key(&press).expect("Enter must produce a key action");
+            send();
+            drop(screen);
+        }
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut got = Vec::new();
+        while Instant::now() < deadline {
+            got = std::fs::read(&capture).unwrap_or_default();
+            if got.len() >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let win_half_after = tab.input.half_written();
+        let daemon_half_after = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+        server.shutdown();
+
+        assert_eq!(got, b"x\r", "must deliver x then Enter once (got {got:?})");
+        assert!(
+            win_half_before && daemon_half_before,
+            "precondition: half_written must start true (win={win_half_before}, daemon={daemon_half_before})"
+        );
+        assert!(
+            win_half_after && daemon_half_after,
+            "answering OSC Blocked with stale-mirror Enter must NOT clear existing half_written (win={win_half_after}, daemon={daemon_half_after})"
+        );
+    }
+
+    #[test]
+    fn normal_enter_after_leaving_blocked_clears_half_written() {
+        let priv_dir = PrivateSockDir::new("blk-leave");
+        let capture = priv_dir.dir.join("got.bin");
+        let ready = priv_dir.dir.join("ready");
+        let gate = priv_dir.dir.join("idle-gate");
+        let script = "stty raw -echo; printf '\\033[?1h'; printf R > \"$2\"; IFS= read -r -n 1 byte; printf '%s' \"$byte\" > \"$1\"; printf '\\033]7501;app=claude-code:state=blocked:kind=permission\\007'; i=0; while [ ! -f \"$3\" ] && [ \"$i\" -lt 1000 ]; do i=$((i+1)); sleep 0.01; done; printf '\\033]7501;app=claude-code:state=idle\\007'; exec /bin/cat >> \"$1\"";
+        let mut options = SpawnOptions::new("/bin/bash", &priv_dir.dir).args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            script,
+            "_",
+            capture.to_str().expect("utf8 capture path"),
+            ready.to_str().expect("utf8 ready path"),
+            gate.to_str().expect("utf8 gate path"),
+        ]);
+        crate::home::Alone::alone(&mut options);
+        options
+            .env
+            .push(("HOME".into(), priv_dir.dir.clone().into()));
+        options
+            .env
+            .push(("TMPDIR".into(), priv_dir.dir.clone().into()));
+        options.env.push(("PATH".into(), "/usr/bin:/bin".into()));
+        let server = DaemonServer::start(&priv_dir.socket).unwrap();
+        let client = Arc::new(DaemonClient::connect(&priv_dir.socket).unwrap());
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
+        let info = client.spawn_session(request).unwrap();
+        let readers = Readers::start(&client, || {}, |_| {}).unwrap();
+        let tab = WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
+        let id = tab.id;
+        tab.set_shown(true);
+
+        let diag = |stage: &str, tab: &WindowTransport| {
+            let cap = std::fs::read(&capture).unwrap_or_default();
+            let d_stat = client.program_status(id).ok().and_then(|s| s.status);
+            let w_stat = tab.program_status().1;
+            let quiet = is_quiet(&readers, id);
+            let w_half = tab.input.half_written();
+            let d_half = server
+                .state()
+                .get_transport(id)
+                .map(|t| t.user_half_written());
+            format!(
+                "stage={stage}: capture={cap:?}, daemon={d_stat:?}, window={w_stat:?}, quiet={quiet}, win_half={w_half}, daemon_half={d_half:?}"
+            )
+        };
+
+        let ready_dl = Instant::now() + Duration::from_secs(3);
+        while !ready.exists() && Instant::now() < ready_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "{}", diag("ready", &tab));
+
+        let init_dl = Instant::now() + Duration::from_secs(3);
+        while !(tab.is_current() && is_quiet(&readers, id)) && Instant::now() < init_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            tab.is_current() && is_quiet(&readers, id),
+            "{}",
+            diag("init", &tab)
+        );
+
+        // Stage 1: send `x` and prove capture == b"x".
+        tab.write_user(b"x").unwrap();
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+        let x_dl = Instant::now() + Duration::from_secs(3);
+        while std::fs::read(&capture).unwrap_or_default() != b"x" && Instant::now() < x_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read(&capture).unwrap_or_default(),
+            b"x",
+            "{}",
+            diag("captured_x", &tab)
+        );
+
+        // Stage 2: confirm real OSC Blocked on daemon AND synced to window, with both half_written == true.
+        let d_blk_dl = Instant::now() + Duration::from_secs(3);
+        while !client
+            .program_status(id)
+            .unwrap()
+            .status
+            .is_some_and(|s| s.state == crate::terminal::State::Blocked)
+            && Instant::now() < d_blk_dl
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            client
+                .program_status(id)
+                .unwrap()
+                .status
+                .is_some_and(|s| s.state == crate::terminal::State::Blocked),
+            "{}",
+            diag("daemon_blocked", &tab)
+        );
+        tab.sync_state().unwrap();
+        assert!(
+            tab.program_status()
+                .1
+                .is_some_and(|s| s.state == crate::terminal::State::Blocked),
+            "{}",
+            diag("window_blocked", &tab)
+        );
+        let win_half_blocked = tab.input.half_written();
+        let daemon_half_blocked = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+        assert!(
+            win_half_blocked && daemon_half_blocked,
+            "{}",
+            diag("half_during_blocked", &tab)
+        );
+
+        // Stage 3: trigger real OSC Blocked -> Idle transition via private gate file.
+        std::fs::write(&gate, b"go").unwrap();
+        let d_idle_dl = Instant::now() + Duration::from_secs(3);
+        while !client
+            .program_status(id)
+            .unwrap()
+            .status
+            .is_some_and(|s| s.state == crate::terminal::State::Idle)
+            && Instant::now() < d_idle_dl
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            client
+                .program_status(id)
+                .unwrap()
+                .status
+                .is_some_and(|s| s.state == crate::terminal::State::Idle),
+            "{}",
+            diag("daemon_idle", &tab)
+        );
+        tab.sync_state().unwrap();
+        assert!(
+            tab.program_status()
+                .1
+                .is_some_and(|s| s.state == crate::terminal::State::Idle),
+            "{}",
+            diag("window_idle", &tab)
+        );
+
+        tab.write_user(b"\r").unwrap();
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut got = Vec::new();
+        while Instant::now() < deadline {
+            got = std::fs::read(&capture).unwrap_or_default();
+            if got.len() >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let win_half_after = tab.input.half_written();
+        let daemon_half_after = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+        server.shutdown();
+
+        assert_eq!(got, b"x\r");
+        assert!(
+            !win_half_after && !daemon_half_after,
+            "normal Enter after leaving Blocked must clear half_written (win={win_half_after}, daemon={daemon_half_after})"
+        );
+    }
 }
