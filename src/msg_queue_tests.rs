@@ -2067,6 +2067,7 @@ fn review6_1_two_windows_share_folder_only_first_owns_file() {
 struct ScrolledTransport {
     scrolled: AtomicBool,
     scroll_calls: AtomicUsize,
+    deliver_calls: AtomicUsize,
     empty_box: Arc<Snapshot>,
     history_view: Arc<Snapshot>,
 }
@@ -2087,7 +2088,11 @@ impl SessionTransport for ScrolledTransport {
         self.scrolled.store(false, Ordering::Release);
     }
     fn snapshot(&self) -> Arc<Snapshot> {
-        Arc::clone(&self.history_view)
+        if self.scrolled.load(Ordering::Acquire) {
+            Arc::clone(&self.history_view)
+        } else {
+            Arc::clone(&self.empty_box)
+        }
     }
     fn fresh_snapshot(&self) -> std::io::Result<Arc<Snapshot>> {
         if self.scrolled.load(Ordering::Acquire) {
@@ -2148,9 +2153,14 @@ impl SessionTransport for ScrolledTransport {
         Ok(())
     }
     fn deliver(&self, _: Message) -> deliver::Answer {
-        deliver::Answer::Not {
-            why: deliver::Why::NoBox,
-            stashed: false,
+        self.deliver_calls.fetch_add(1, Ordering::AcqRel);
+        if self.scrolled.load(Ordering::Acquire) {
+            deliver::Answer::Not {
+                why: deliver::Why::NoBox,
+                stashed: false,
+            }
+        } else {
+            deliver::Answer::Sent(deliver::Draft::None)
         }
     }
     fn hold_input(&self, _: Hold) {}
@@ -2171,7 +2181,7 @@ impl SessionTransport for ScrolledTransport {
 }
 
 #[test]
-fn review6_5_box_check_scrolls_to_bottom_when_scrolled_up() {
+fn review7_1_box_check_never_scrolls_and_reports_scrolled_up() {
     let line = "─".repeat(80);
     let empty_box = Arc::new(crate::terminal::snapshot_from_vt(
         80,
@@ -2180,17 +2190,223 @@ fn review6_5_box_check_scrolls_to_bottom_when_scrolled_up() {
     ));
     let mut scrolled_snap = crate::terminal::snapshot_from_vt(80, 24, b"older scrollback");
     scrolled_snap.scroll_offset = 12;
-    let transport = ScrolledTransport {
+    let transport = Arc::new(ScrolledTransport {
         scrolled: AtomicBool::new(true),
         scroll_calls: AtomicUsize::new(0),
+        deliver_calls: AtomicUsize::new(0),
         empty_box,
         history_view: Arc::new(scrolled_snap),
+    });
+
+    // Direct checks never scroll the user's view back to the bottom.
+    for _ in 0..3 {
+        let checked = check_box_from_transport(Program::Agy, &*transport);
+        assert_ne!(checked, BoxCheck::Empty);
+        assert_eq!(
+            transport.scroll_calls.load(Ordering::Acquire),
+            0,
+            "box check must never scroll the user's view"
+        );
+        assert!(transport.scrolled.load(Ordering::Acquire));
+    }
+
+    // Queue flow: several checks while scrolled up leave the offset untouched
+    // and report "the tab is scrolled up" for both Inspector and sender.
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-scroll".to_owned();
+    session.live = Some(10);
+    session.program = Program::Agy;
+    session.reported = true;
+    session.status = Status::Idle;
+    let mut msg = sample(1, "tab-scroll", Some(1), "wait-for-bottom");
+    msg.expected_program = ProgramKind::Agy;
+    let mut rusterm = crate::resume_guard::tests::rusterm(vec![session]);
+    rusterm.msg_queue.enqueue(msg).unwrap();
+    rusterm
+        .msg_queue
+        .tabs
+        .get_mut("tab-scroll")
+        .unwrap()
+        .phase = Phase::Retry {
+        at: Instant::now() - Duration::from_secs(1),
+        reason: RetryReason::Blocked,
+        delay: RETRY_DELAY,
     };
-    assert_eq!(
-        check_box_from_transport(Program::Agy, &transport),
-        BoxCheck::Empty
+
+    let woke = Arc::new(AtomicUsize::new(0));
+    let woke_tx = Arc::clone(&woke);
+    let (mut harness, state, sessions) =
+        crate::resume_guard::tests::open_with(rusterm, None, move |cx, state| {
+            let (tx, rx) = cx.channel();
+            cx.receive(rx, move |told| {
+                if matches!(told, Told::TextsAreLate) {
+                    woke_tx.fetch_add(1, Ordering::AcqRel);
+                }
+            });
+            state.1.update(|r| r.starts.tx = Some(tx));
+        });
+    sessions.insert_test_transport(10, "tab-scroll", Arc::clone(&transport) as Arc<dyn SessionTransport>);
+
+    for round in 1..=2 {
+        state.1.update(|r| {
+            if let Some(tab) = r.msg_queue.tabs.get_mut("tab-scroll") {
+                if let Phase::Retry { at, .. } = &mut tab.phase {
+                    *at = Instant::now() - Duration::from_secs(1);
+                }
+            }
+            r.move_queued_messages(&sessions);
+        });
+        let limit = Instant::now() + Duration::from_secs(2);
+        while woke.load(Ordering::Acquire) < round && Instant::now() < limit {
+            harness.take_wake(Duration::from_millis(10));
+        }
+        assert!(woke.load(Ordering::Acquire) >= round, "box check did not wake");
+        state.1.update(|r| r.move_queued_messages(&sessions));
+        assert_eq!(
+            transport.scroll_calls.load(Ordering::Acquire),
+            0,
+            "queue check must never scroll the user's view"
+        );
+        assert!(transport.scrolled.load(Ordering::Acquire));
+        assert_eq!(state.0.with(|r| r.msg_queue.count_for_tab("tab-scroll")), 1);
+        assert_eq!(transport.deliver_calls.load(Ordering::Acquire), 0);
+        let block = state
+            .0
+            .with(|r| r.msg_queue.block_reason("tab-scroll"))
+            .expect("scrolled-up block reason");
+        assert!(
+            block.to_lowercase().contains("the tab is scrolled up"),
+            "unexpected Inspector reason: {block}"
+        );
+        let sender_reason = state
+            .0
+            .with(|r| r.msg_queue.queued_reason("tab-scroll", Status::Idle));
+        assert!(
+            sender_reason
+                .to_lowercase()
+                .contains("the tab is scrolled up"),
+            "unexpected sender reason: {sender_reason}"
+        );
+    }
+
+    // Back at the bottom with an empty box: message is handed over once.
+    transport.scrolled.store(false, Ordering::Release);
+    state.1.update(|r| {
+        if let Some(tab) = r.msg_queue.tabs.get_mut("tab-scroll") {
+            if let Phase::Retry { at, .. } = &mut tab.phase {
+                *at = Instant::now() - Duration::from_secs(1);
+            }
+        }
+        r.move_queued_messages(&sessions);
+    });
+    let limit = Instant::now() + Duration::from_secs(2);
+    while transport.deliver_calls.load(Ordering::Acquire) < 1 && Instant::now() < limit {
+        state.1.update(|r| r.move_queued_messages(&sessions));
+        harness.take_wake(Duration::from_millis(10));
+    }
+    state.1.update(|r| r.move_queued_messages(&sessions));
+    assert_eq!(transport.deliver_calls.load(Ordering::Acquire), 1);
+    assert_eq!(state.0.with(|r| r.msg_queue.count_for_tab("tab-scroll")), 0);
+}
+
+#[test]
+fn review7_2_expired_hold_uses_fresh_snapshot_not_cached() {
+    let line = "─".repeat(80);
+    let empty_box = Arc::new(crate::terminal::snapshot_from_vt(
+        80,
+        24,
+        format!("\x1b[?2004h{line}\r\n> \r\n{line}\r\n? for shortcuts\x1b[2;3H").as_bytes(),
+    ));
+    let draft_box = Arc::new(crate::terminal::snapshot_from_vt(
+        80,
+        24,
+        format!("\x1b[?2004h{line}\r\n> first\r\n{line}\r\n? for shortcuts\x1b[2;8H").as_bytes(),
+    ));
+
+    let run_case = |cached: Arc<Snapshot>, fresh: Arc<Snapshot>| -> (Phase, usize, usize) {
+        let transport = Arc::new(SplitSnapshotTransport {
+            cached,
+            fresh: Some(fresh),
+            fresh_calls: AtomicUsize::new(0),
+        });
+        let mut session = crate::resume_guard::tests::tab(None, None);
+        session.tab_id = "tab-hold".to_owned();
+        session.live = Some(10);
+        session.program = Program::Agy;
+        session.reported = true;
+        session.status = Status::Idle;
+        let mut msg = sample(1, "tab-hold", Some(1), "second");
+        msg.expected_program = ProgramKind::Agy;
+        let mut rusterm = crate::resume_guard::tests::rusterm(vec![session]);
+        rusterm.msg_queue.enqueue(msg).unwrap();
+        rusterm
+            .msg_queue
+            .tabs
+            .get_mut("tab-hold")
+            .unwrap()
+            .phase = Phase::Hold {
+            deadline: Some(Instant::now() - Duration::from_secs(1)),
+            reason: HoldReason::Unknown,
+        };
+
+        let woke = Arc::new(AtomicUsize::new(0));
+        let woke_tx = Arc::clone(&woke);
+        let (mut harness, state, sessions) =
+            crate::resume_guard::tests::open_with(rusterm, None, move |cx, state| {
+                let (tx, rx) = cx.channel();
+                cx.receive(rx, move |told| {
+                    if matches!(told, Told::TextsAreLate) {
+                        woke_tx.fetch_add(1, Ordering::AcqRel);
+                    }
+                });
+                state.1.update(|r| r.starts.tx = Some(tx));
+            });
+        sessions.insert_test_transport(
+            10,
+            "tab-hold",
+            Arc::clone(&transport) as Arc<dyn SessionTransport>,
+        );
+
+        state.1.update(|r| r.move_queued_messages(&sessions));
+        let limit = Instant::now() + Duration::from_secs(2);
+        while woke.load(Ordering::Acquire) < 1 && Instant::now() < limit {
+            harness.take_wake(Duration::from_millis(10));
+        }
+        assert!(woke.load(Ordering::Acquire) >= 1, "box check did not wake");
+        state.1.update(|r| r.move_queued_messages(&sessions));
+        (
+            state.0.with(|r| r.msg_queue.phase_of("tab-hold")),
+            state.0.with(|r| r.msg_queue.count_for_tab("tab-hold")),
+            transport.fresh_calls.load(Ordering::Acquire),
+        )
+    };
+
+    // Old empty + fresh full -> MUST stay in Hold (keeps "second" queued).
+    let (phase_a, count_a, fresh_a) = run_case(Arc::clone(&empty_box), Arc::clone(&draft_box));
+    assert!(fresh_a >= 1, "must read fresh snapshot");
+    assert!(
+        matches!(
+            phase_a,
+            Phase::Hold {
+                reason: HoldReason::HasDraft,
+                ..
+            }
+        ),
+        "expected Hold(HasDraft), got {phase_a:?}"
     );
-    assert_eq!(transport.scroll_calls.load(Ordering::Acquire), 1);
+    assert_eq!(count_a, 1);
+
+    // Old full + fresh empty -> MUST leave Hold and advance to handover.
+    let (phase_b, _count_b, fresh_b) = run_case(draft_box, empty_box);
+    assert!(fresh_b >= 1, "must read fresh snapshot");
+    assert!(
+        !matches!(phase_b, Phase::Hold { .. }),
+        "expected to leave Hold when fresh box is empty, got {phase_b:?}"
+    );
+    assert!(
+        matches!(phase_b, Phase::Saving(_) | Phase::HandingOver(_)),
+        "expected handover to start, got {phase_b:?}"
+    );
 }
 
 #[test]

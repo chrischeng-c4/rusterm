@@ -1788,6 +1788,32 @@ impl Sessions {
         Ok(())
     }
 
+    /// Inserts a test `Live` backed by `transport` without spawning a PTY or daemon.
+    #[cfg(test)]
+    pub(crate) fn insert_test_transport(
+        &self,
+        id: SessionId,
+        tab_id: &str,
+        transport: Arc<dyn SessionTransport>,
+    ) {
+        let live = Live::from_transport(
+            id,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(PathBuf::new())),
+            Arc::new(Mutex::new(None)),
+            transport,
+            self.clipboard.clone(),
+        );
+        self.tabs.borrow_mut().insert(
+            id,
+            Tab::Running {
+                live,
+                fallback: None,
+            },
+        );
+        self.tab_ids.borrow_mut().insert(id, tab_id.to_owned());
+    }
+
     pub fn live(&self, id: SessionId) -> Option<Rc<Live>> {
         match self.tab(id)? {
             Tab::Running { live, .. } => Some(live),
