@@ -1655,13 +1655,46 @@ impl LoopSchedulerShared {
 
     fn signal_stop(&self) {
         self.ready.store(false, Ordering::Release);
+        let pending = {
+            let mut ws = self
+                .wake_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            ws.stop = true;
+            ws.gen = ws.gen.wrapping_add(1);
+            self.cv.notify_all();
+            std::mem::take(&mut ws.commands)
+        };
+        for cmd in pending {
+            cmd.reject("loop scheduler is stopping");
+        }
+    }
+
+    fn begin_cycle(&self) -> (u64, usize, bool) {
+        let ws = self
+            .wake_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (ws.gen, ws.commands.len(), ws.stop)
+    }
+
+    fn take_next_command(&self) -> (Option<LoopCommand>, bool) {
         let mut ws = self
             .wake_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        ws.stop = true;
-        ws.gen = ws.gen.wrapping_add(1);
-        self.cv.notify_all();
+        if ws.stop {
+            return (None, true);
+        }
+        (ws.commands.pop_front(), false)
+    }
+
+    fn is_stopped(&self) -> bool {
+        let ws = self
+            .wake_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        ws.stop || !self.ready.load(Ordering::Acquire)
     }
 
     fn mark_finished(&self) {
@@ -2037,27 +2070,31 @@ fn run_loop_scheduler(
     use crate::loops::{AttemptSource, GateDecision, LoopStore, LoopTabPort};
 
     loop {
-        let (start_gen, pending_cmds, should_stop) = {
-            let mut ws = shared
-                .wake_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let cmds = std::mem::take(&mut ws.commands);
-            (ws.gen, cmds, ws.stop)
-        };
+        let (start_gen, cmd_budget, should_stop) = shared.begin_cycle();
         if should_stop {
-            for cmd in pending_cmds {
-                cmd.reject("loop scheduler is stopping");
-            }
             break;
         }
-        for cmd in pending_cmds {
+        let mut stopped = false;
+        for _ in 0..cmd_budget {
+            let (next_cmd, should_stop) = shared.take_next_command();
+            if should_stop {
+                stopped = true;
+                break;
+            }
+            let Some(cmd) = next_cmd else {
+                break;
+            };
             match cmd {
                 LoopCommand::List {
                     caller,
                     tab_id,
                     reply,
                 } => {
+                    if shared.is_stopped() {
+                        finish_loop_reply(&reply, Err("loop scheduler is stopping".into()));
+                        stopped = true;
+                        break;
+                    }
                     let records = driver
                         .engine()
                         .list()
@@ -2071,9 +2108,17 @@ fn run_loop_scheduler(
                         })
                         .cloned()
                         .collect();
+                    if shared.is_stopped() {
+                        finish_loop_reply(&reply, Err("loop scheduler is stopping".into()));
+                        stopped = true;
+                        break;
+                    }
                     finish_loop_reply(&reply, Ok(records));
                 }
             }
+        }
+        if stopped {
+            break;
         }
         let Some(state) = weak_state.upgrade() else {
             break;
@@ -3581,6 +3626,8 @@ fn accept_loop(door: impl Door, stop: UnixStream, state: Arc<DaemonState>, socke
 fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
     let _ = stream.set_read_timeout(Some(RPC_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(RPC_IO_TIMEOUT));
+    let conn_peer = peer_pid_of_stream(&stream)
+        .and_then(|pid| proc_pid_start_us(pid).map(|born_us| PeerStamp { pid, born_us }));
     let Ok(writer_stream) = stream.try_clone() else {
         return;
     };
@@ -3652,7 +3699,8 @@ fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
             make_room(&writer);
         }
         let is_shutdown = matches!(req, DaemonRequest::Shutdown);
-        let resp = dispatch_request_on_conn(&state, req, &mut reader, &mut writer);
+        let resp =
+            dispatch_request_on_conn_with_peer(&state, req, &mut reader, &mut writer, conn_peer);
         if write_json_line(&mut writer, &resp).is_err() {
             break;
         }
@@ -3886,11 +3934,28 @@ fn verify_delivery_met(session: &ManagedSession, expected_met: Option<&str>) -> 
     live_app.as_deref() == Some(expected)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PeerStamp {
+    pid: u32,
+    born_us: u64,
+}
+
+#[cfg(test)]
 fn dispatch_request_on_conn(
     state: &Arc<DaemonState>,
     req: DaemonRequest,
     reader: &mut BufReader<UnixStream>,
     writer: &mut UnixStream,
+) -> DaemonResponse {
+    dispatch_request_on_conn_with_peer(state, req, reader, writer, None)
+}
+
+fn dispatch_request_on_conn_with_peer(
+    state: &Arc<DaemonState>,
+    req: DaemonRequest,
+    reader: &mut BufReader<UnixStream>,
+    writer: &mut UnixStream,
+    conn_peer: Option<PeerStamp>,
 ) -> DaemonResponse {
     if let DaemonRequest::DeliverMessage {
         id,
@@ -3922,7 +3987,7 @@ fn dispatch_request_on_conn(
         );
     }
     if let DaemonRequest::LoopList { tab_id } = req {
-        return handle_loop_list(state, tab_id, writer);
+        return handle_loop_list(state, tab_id, writer, conn_peer);
     }
     dispatch_request(state, req)
 }
@@ -3983,22 +4048,29 @@ fn proc_pid_start_us(_pid: u32) -> Option<u64> {
 fn verify_loop_caller(
     state: &DaemonState,
     stream: &UnixStream,
+    conn_peer: Option<PeerStamp>,
 ) -> Option<crate::loops::CallerContext> {
-    let peer_pid = peer_pid_of_stream(stream)?;
-    let live_born_us = proc_pid_start_us(peer_pid)?;
+    let expected = conn_peer?;
+    let live_pid = peer_pid_of_stream(stream)?;
+    let live_born_us = proc_pid_start_us(live_pid)?;
+    if live_pid != expected.pid || live_born_us != expected.born_us {
+        return None;
+    }
     // Snapshot candidate trusted sessions and release `sessions` lock before checks.
     let candidates: Vec<Arc<ManagedSession>> = state
         .sessions
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .values()
-        .filter(|s| s.origin == SessionOrigin::TrustedDirect && s.transport.pid() == Some(peer_pid))
+        .filter(|s| {
+            s.origin == SessionOrigin::TrustedDirect && s.transport.pid() == Some(expected.pid)
+        })
         .cloned()
         .collect();
     let mut matches: Vec<Arc<ManagedSession>> = candidates
         .into_iter()
         .filter(|s| {
-            s.child_born_us == Some(live_born_us) && s.transport.program_status().0.is_none()
+            s.child_born_us == Some(expected.born_us) && s.transport.program_status().0.is_none()
         })
         .collect();
     if matches.len() != 1 {
@@ -4016,8 +4088,9 @@ fn handle_loop_list(
     state: &Arc<DaemonState>,
     tab_id: Option<String>,
     stream: &UnixStream,
+    conn_peer: Option<PeerStamp>,
 ) -> DaemonResponse {
-    let Some(caller) = verify_loop_caller(state, stream) else {
+    let Some(caller) = verify_loop_caller(state, stream, conn_peer) else {
         return DaemonResponse::Error {
             message: LOOP_UNAUTHORIZED_MSG.into(),
         };
