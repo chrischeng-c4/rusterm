@@ -93,6 +93,10 @@ impl Shared {
 struct State {
     shared: Mutex<Shared>,
     cv: Condvar,
+    #[cfg(test)]
+    test_timeout: Option<Duration>,
+    #[cfg(test)]
+    after_read: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl State {
@@ -100,7 +104,19 @@ impl State {
         Self {
             shared: Mutex::new(Shared::new()),
             cv: Condvar::new(),
+            #[cfg(test)]
+            test_timeout: None,
+            #[cfg(test)]
+            after_read: None,
         }
+    }
+
+    fn effective_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(timeout) = self.test_timeout {
+            return timeout;
+        }
+        tool_timeout()
     }
 
     fn record_error(slot: &Mutex<Option<io::Error>>, err: io::Error) {
@@ -140,12 +156,20 @@ fn write_json_line<W: Write>(writer: &Mutex<W>, resp: &Value) -> io::Result<()> 
 /// invalid/disallowed calls while at most one bounded FIFO worker performs
 /// blocking `msg.send` socket I/O.
 pub fn serve_io<R: BufRead, W: Write + Send>(
-    mut reader: R,
+    reader: R,
     writer: W,
     socket: &Path,
 ) -> io::Result<()> {
+    serve_io_with_state(reader, writer, socket, State::new())
+}
+
+fn serve_io_with_state<R: BufRead, W: Write + Send>(
+    mut reader: R,
+    writer: W,
+    socket: &Path,
+    state: State,
+) -> io::Result<()> {
     let writer = Mutex::new(writer);
-    let state = State::new();
     let first_io_err: Mutex<Option<io::Error>> = Mutex::new(None);
     let mut next_seq: u64 = 1;
 
@@ -315,7 +339,7 @@ fn run_send_job(state: &State, socket: &Path, job: &SendJob) -> Value {
         json!({ "id": 1, "method": "msg.send", "params": job.rpc_params }).to_string();
     request.push('\n');
     let total = request.len();
-    let limit = tool_timeout();
+    let limit = state.effective_timeout();
     let deadline = Instant::now() + limit;
 
     let (sent, late) = write_all_bounded(&stream, request.as_bytes(), deadline);
@@ -337,7 +361,13 @@ fn run_send_job(state: &State, socket: &Path, job: &SendJob) -> Value {
     };
 
     match line {
-        Ok(bytes) => parse_rpc_reply(&bytes),
+        Ok(bytes) => {
+            #[cfg(test)]
+            if let Some(hook) = &state.after_read {
+                hook();
+            }
+            parse_rpc_reply(&bytes)
+        }
         Err(lost) => {
             if is_job_cancelled(state, job.seq) {
                 return if sent == 0 {
@@ -889,6 +919,7 @@ fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
 mod tests {
     use super::*;
     use crate::home::Alone;
+    use std::path::PathBuf;
     use std::process::Command;
 
     const SUBPROC_ENV: &str = "RUSTERM_TEST_SUBPROC_SOCKET_BIND";
@@ -975,5 +1006,638 @@ mod tests {
                 ("RUSTERM_SESSION_ID", "42"),
             ],
         );
+    }
+
+    // --- Controlled in-process seam tests (zero production env switches) ---
+
+    struct ChannelWriter(std::sync::mpsc::Sender<Vec<u8>>);
+
+    impl Write for ChannelWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .send(buf.to_vec())
+                .map_err(|_| io::Error::new(ErrorKind::BrokenPipe, "reader closed"))?;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct ChannelReader {
+        rx: std::sync::mpsc::Receiver<String>,
+        buf: Vec<u8>,
+        pos: usize,
+    }
+
+    impl ChannelReader {
+        fn new(rx: std::sync::mpsc::Receiver<String>) -> Self {
+            Self {
+                rx,
+                buf: Vec::new(),
+                pos: 0,
+            }
+        }
+    }
+
+    impl Read for ChannelReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.buf.len() {
+                match self.rx.recv() {
+                    Ok(line) => {
+                        self.buf = line.into_bytes();
+                        self.pos = 0;
+                    }
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = out.len().min(self.buf.len() - self.pos);
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    struct TestServer {
+        in_tx: Option<std::sync::mpsc::Sender<String>>,
+        out_rx: std::sync::mpsc::Receiver<Vec<u8>>,
+        seen: Vec<Value>,
+        handle: Option<std::thread::JoinHandle<io::Result<()>>>,
+    }
+
+    impl TestServer {
+        fn start(socket: PathBuf, state: State) -> Self {
+            let (in_tx, in_rx) = std::sync::mpsc::channel();
+            let (out_tx, out_rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let reader = io::BufReader::new(ChannelReader::new(in_rx));
+                serve_io_with_state(reader, ChannelWriter(out_tx), &socket, state)
+            });
+            Self {
+                in_tx: Some(in_tx),
+                out_rx,
+                seen: Vec::new(),
+                handle: Some(handle),
+            }
+        }
+
+        fn send(&self, msg: &Value) {
+            let mut line = msg.to_string();
+            line.push('\n');
+            let _ = self.in_tx.as_ref().expect("stdin open").send(line);
+        }
+
+        fn recv_id(&mut self, id: u64, limit: Duration) -> Option<Value> {
+            if let Some(v) = self.seen.iter().find(|v| v["id"] == id) {
+                return Some(v.clone());
+            }
+            let deadline = Instant::now() + limit;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return None;
+                }
+                match self.out_rx.recv_timeout(left) {
+                    Ok(bytes) => {
+                        let text = String::from_utf8_lossy(&bytes);
+                        for line in text.lines() {
+                            if line.trim().is_empty() {
+                                continue;
+                            }
+                            if let Ok(val) = serde_json::from_str::<Value>(line) {
+                                let matched = val["id"] == id;
+                                self.seen.push(val.clone());
+                                if matched {
+                                    return Some(val);
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => return None,
+                }
+            }
+        }
+
+        fn finish(&mut self) -> (Option<io::Result<()>>, Vec<Value>) {
+            drop(self.in_tx.take());
+            let res = self.handle.take().and_then(|h| h.join().ok());
+            while let Ok(bytes) = self.out_rx.try_recv() {
+                let text = String::from_utf8_lossy(&bytes);
+                for line in text.lines() {
+                    if let Ok(val) = serde_json::from_str::<Value>(line) {
+                        self.seen.push(val);
+                    }
+                }
+            }
+            (res, std::mem::take(&mut self.seen))
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            let _ = self.finish();
+        }
+    }
+
+    struct TempSockDir(std::path::PathBuf);
+
+    impl TempSockDir {
+        fn new(label: &str) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let path = std::path::PathBuf::from(format!(
+                "/tmp/rt508-u-{label}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(false)
+                .create(&path)
+                .expect("create private unit sock dir");
+            Self(path)
+        }
+
+        fn sock(&self) -> std::path::PathBuf {
+            self.0.join("s.sock")
+        }
+    }
+
+    impl Drop for TempSockDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn send_call(id: u64, to: &str, msg: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "rusterm_send_message",
+                "arguments": { "to": to, "message": msg }
+            }
+        })
+    }
+
+    fn delivered_reply() -> String {
+        json!({
+            "id": 1,
+            "ok": true,
+            "result": { "deliveries": [{ "id": 1, "status": "delivered" }] }
+        })
+        .to_string()
+            + "\n"
+    }
+
+    #[test]
+    fn queue_deadline_expires_while_waiting_returns_not_done_without_forwarding() {
+        if std::env::var_os(SUBPROC_ENV).is_none() {
+            let dir = TempSockDir::new("qexp");
+            let sock_str = dir.sock().to_str().unwrap().to_owned();
+            run_in_clean_subprocess(
+                "agy_msg_mcp::tests::queue_deadline_expires_while_waiting_returns_not_done_without_forwarding",
+                &[
+                    ("RUSTERM_SOCKET", &sock_str),
+                    ("RUSTERM_TAB_SOCKET", &sock_str),
+                    ("RUSTERM_PROFILE_ID", "synthetic-profile"),
+                    ("RUSTERM_SESSION_ID", "42"),
+                ],
+            );
+            return;
+        }
+        let sock = PathBuf::from(std::env::var("RUSTERM_SOCKET").expect("RUSTERM_SOCKET"));
+
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_peer = std::sync::Arc::clone(&count);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_peer = std::sync::Arc::clone(&stop);
+
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let peer = std::thread::spawn(move || {
+            while !stop_peer.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = io::BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        count_peer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        // Reply immediately so the first job never times out;
+                        // worker is held in `after_read` below instead.
+                        let _ = stream.write_all(delivered_reply().as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let mut state = State::new();
+        state.test_timeout = Some(Duration::from_millis(120));
+        state.after_read = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let rx = release_rx.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+        }));
+        let mut srv = TestServer::start(sock, state);
+
+        srv.send(&send_call(10, "tab-a", "first"));
+        let entered = entered_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        srv.send(&send_call(11, "tab-b", "queued"));
+        // Ping barrier confirms stdin loop remains responsive while worker is blocked.
+        srv.send(&json!({"jsonrpc": "2.0", "id": 12, "method": "ping"}));
+        let ping = srv.recv_id(12, Duration::from_secs(2));
+        // Hold worker in after_read well past job 11's 120 ms total budget.
+        let r11_early = srv.recv_id(11, Duration::from_millis(220));
+        let _ = release_tx.send(());
+        let r11_final = r11_early.or_else(|| srv.recv_id(11, Duration::from_secs(2)));
+        let _ = srv.recv_id(10, Duration::from_secs(2));
+        let (_, _) = srv.finish();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = peer.join();
+
+        assert!(entered, "first job must enter after_read barrier");
+        assert!(ping.is_some(), "ping must answer while worker is blocked");
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "expired queued job must never be forwarded to socket"
+        );
+        let r11 = r11_final.expect("queued job must return not_done");
+        assert_eq!(r11["result"]["isError"], true, "{r11:#?}");
+        assert_eq!(
+            r11["result"]["structuredContent"]["outcome"], "not_done",
+            "{r11:#?}"
+        );
+    }
+
+    #[test]
+    fn queue_deadline_reuses_remaining_budget_for_queued_job() {
+        if std::env::var_os(SUBPROC_ENV).is_none() {
+            let dir = TempSockDir::new("qrem");
+            let sock_str = dir.sock().to_str().unwrap().to_owned();
+            run_in_clean_subprocess(
+                "agy_msg_mcp::tests::queue_deadline_reuses_remaining_budget_for_queued_job",
+                &[
+                    ("RUSTERM_SOCKET", &sock_str),
+                    ("RUSTERM_TAB_SOCKET", &sock_str),
+                    ("RUSTERM_PROFILE_ID", "synthetic-profile"),
+                    ("RUSTERM_SESSION_ID", "42"),
+                ],
+            );
+            return;
+        }
+        let sock = PathBuf::from(std::env::var("RUSTERM_SOCKET").expect("RUSTERM_SOCKET"));
+
+        let (got_first_tx, got_first_rx) = std::sync::mpsc::channel();
+        let (release_first_tx, release_first_rx) = std::sync::mpsc::channel();
+        let (got_second_tx, got_second_rx) = std::sync::mpsc::channel();
+        let (second_eof_tx, second_eof_rx) = std::sync::mpsc::channel();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_peer = std::sync::Arc::clone(&count);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_peer = std::sync::Arc::clone(&stop);
+
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let peer = std::thread::spawn(move || {
+            while !stop_peer.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = io::BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        let read_start = Instant::now();
+                        let got = loop {
+                            if stop_peer.load(std::sync::atomic::Ordering::Relaxed)
+                                || read_start.elapsed() >= Duration::from_secs(2)
+                            {
+                                break false;
+                            }
+                            match reader.read_line(&mut line) {
+                                Ok(0) => break false,
+                                Ok(_) => break true,
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break false,
+                            }
+                        };
+                        if !got {
+                            continue;
+                        }
+                        let n = count_peer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n == 0 {
+                            let _ = got_first_tx.send(());
+                            let _ = release_first_rx.recv_timeout(Duration::from_secs(2));
+                            let _ = stream.write_all(delivered_reply().as_bytes());
+                            let _ = stream.flush();
+                        } else {
+                            let _ = got_second_tx.send(Instant::now());
+                            let start = Instant::now();
+                            let mut sink = [0u8; 8];
+                            while !stop_peer.load(std::sync::atomic::Ordering::Relaxed)
+                                && start.elapsed() < Duration::from_millis(450)
+                            {
+                                match reader.read(&mut sink) {
+                                    Ok(0) => {
+                                        let _ = second_eof_tx.send(Ok(start.elapsed()));
+                                        break;
+                                    }
+                                    Ok(_) => {}
+                                    Err(e)
+                                        if matches!(
+                                            e.kind(),
+                                            ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        let _ = second_eof_tx.send(Err(e.to_string()));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut state = State::new();
+        state.test_timeout = Some(Duration::from_millis(320));
+        let mut srv = TestServer::start(sock, state);
+
+        srv.send(&send_call(10, "tab-a", "first"));
+        let got_first = got_first_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        srv.send(&send_call(11, "tab-b", "second"));
+        // Ping barrier ensures job 11 is queued before we wait out 180 ms of job 10.
+        srv.send(&json!({"jsonrpc": "2.0", "id": 12, "method": "ping"}));
+        let ping = srv.recv_id(12, Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(180));
+        let _ = release_first_tx.send(());
+
+        let got_second = got_second_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        let second_eof = second_eof_rx.recv_timeout(Duration::from_secs(2)).ok();
+        let r11 = srv.recv_id(11, Duration::from_secs(2));
+        let (_, _) = srv.finish();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = peer.join();
+
+        assert!(got_first, "first job must reach fake peer");
+        assert!(ping.is_some(), "ping barrier must respond");
+        assert!(got_second, "second job must reach fake peer");
+        let elapsed = match second_eof {
+            Some(Ok(elapsed)) => elapsed,
+            Some(Err(err)) => panic!("second peer read failed unexpectedly: {err}"),
+            None => panic!("second job must close via EOF using remaining budget"),
+        };
+        assert!(
+            elapsed < Duration::from_millis(240),
+            "second job must reuse remaining ~140 ms budget, not fresh 320 ms: {elapsed:?}"
+        );
+        let r11 = r11.expect("second job response");
+        assert_eq!(r11["result"]["isError"], true, "{r11:#?}");
+        assert_eq!(
+            r11["result"]["structuredContent"]["outcome"], "unknown",
+            "{r11:#?}"
+        );
+    }
+
+    #[test]
+    fn cancel_after_reply_read_reports_unknown_for_delivered_and_preserves_not_done() {
+        if std::env::var_os(SUBPROC_ENV).is_none() {
+            let dir = TempSockDir::new("crace");
+            let sock_str = dir.sock().to_str().unwrap().to_owned();
+            run_in_clean_subprocess(
+                "agy_msg_mcp::tests::cancel_after_reply_read_reports_unknown_for_delivered_and_preserves_not_done",
+                &[
+                    ("RUSTERM_SOCKET", &sock_str),
+                    ("RUSTERM_TAB_SOCKET", &sock_str),
+                    ("RUSTERM_PROFILE_ID", "synthetic-profile"),
+                    ("RUSTERM_SESSION_ID", "42"),
+                ],
+            );
+            return;
+        }
+        let sock = PathBuf::from(std::env::var("RUSTERM_SOCKET").expect("RUSTERM_SOCKET"));
+
+        let mut results = Vec::new();
+        for (label, reply_body, expected_outcome) in [
+            (
+                "not_done then cancelled",
+                json!({
+                    "id": 1,
+                    "ok": false,
+                    "outcome": "not_done",
+                    "error": "target refused"
+                })
+                .to_string()
+                    + "\n",
+                "not_done",
+            ),
+            ("delivered then cancelled", delivered_reply(), "unknown"),
+        ] {
+            let _ = std::fs::remove_file(&sock);
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_peer = std::sync::Arc::clone(&stop);
+            let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count_peer = std::sync::Arc::clone(&count);
+            let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let body = reply_body.clone();
+            let peer = std::thread::spawn(move || {
+                while !stop_peer.load(std::sync::atomic::Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            let mut reader = io::BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                continue;
+                            }
+                            count_peer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let _ = stream.write_all(body.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = std::sync::Mutex::new(release_rx);
+            let mut state = State::new();
+            state.after_read = Some(Box::new(move || {
+                let _ = entered_tx.send(());
+                let rx = release_rx.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+            }));
+            let mut srv = TestServer::start(sock.clone(), state);
+
+            srv.send(&send_call(10, "tab-a", "race"));
+            let entered = entered_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            srv.send(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": 10 }
+            }));
+            srv.send(&json!({"jsonrpc": "2.0", "id": 11, "method": "ping"}));
+            let ping = srv.recv_id(11, Duration::from_secs(2));
+            let _ = release_tx.send(());
+            let r10 = srv.recv_id(10, Duration::from_secs(2));
+            let (_, _) = srv.finish();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = peer.join();
+            let _ = std::fs::remove_file(&sock);
+
+            results.push((
+                label,
+                expected_outcome,
+                entered,
+                ping.is_some(),
+                count.load(std::sync::atomic::Ordering::Relaxed),
+                r10,
+            ));
+        }
+
+        // Assert after both cases ran and cleaned up so both outcomes are visible.
+        for (label, expected_outcome, entered, ping_ok, sent_count, r10) in results {
+            assert!(entered, "{label}: after_read hook must fire");
+            assert!(ping_ok, "{label}: ping barrier must respond");
+            assert_eq!(sent_count, 1, "{label}: must not resend");
+            let r10 = r10.expect("request 10 response");
+            assert_eq!(r10["result"]["isError"], true, "{label}: {r10:#?}");
+            assert_eq!(
+                r10["result"]["structuredContent"]["outcome"], expected_outcome,
+                "{label}: {r10:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn normal_delivery_and_new_request_after_cancel_still_succeed() {
+        if std::env::var_os(SUBPROC_ENV).is_none() {
+            let dir = TempSockDir::new("okafter");
+            let sock_str = dir.sock().to_str().unwrap().to_owned();
+            run_in_clean_subprocess(
+                "agy_msg_mcp::tests::normal_delivery_and_new_request_after_cancel_still_succeed",
+                &[
+                    ("RUSTERM_SOCKET", &sock_str),
+                    ("RUSTERM_TAB_SOCKET", &sock_str),
+                    ("RUSTERM_PROFILE_ID", "synthetic-profile"),
+                    ("RUSTERM_SESSION_ID", "42"),
+                ],
+            );
+            return;
+        }
+        let sock = PathBuf::from(std::env::var("RUSTERM_SOCKET").expect("RUSTERM_SOCKET"));
+
+        let (got_first_tx, got_first_rx) = std::sync::mpsc::channel();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_peer = std::sync::Arc::clone(&count);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_peer = std::sync::Arc::clone(&stop);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let peer = std::thread::spawn(move || {
+            while !stop_peer.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = io::BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let n = count_peer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n == 0 {
+                            let _ = got_first_tx.send(());
+                            let start = Instant::now();
+                            let mut sink = [0u8; 8];
+                            while !stop_peer.load(std::sync::atomic::Ordering::Relaxed)
+                                && start.elapsed() < Duration::from_secs(2)
+                            {
+                                match reader.read(&mut sink) {
+                                    Ok(0) => break,
+                                    Ok(_) => {}
+                                    Err(e)
+                                        if matches!(
+                                            e.kind(),
+                                            ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        } else {
+                            let _ = stream.write_all(delivered_reply().as_bytes());
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut srv = TestServer::start(sock, State::new());
+        srv.send(&send_call(20, "tab-a", "cancel me"));
+        let _ = got_first_rx.recv_timeout(Duration::from_secs(2));
+        srv.send(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 20 }
+        }));
+        let r20 = srv.recv_id(20, Duration::from_secs(2));
+        srv.send(&send_call(21, "tab-b", "after cancel"));
+        let r21 = srv.recv_id(21, Duration::from_secs(2));
+        let (_, _) = srv.finish();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = peer.join();
+
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let r20 = r20.expect("cancelled response");
+        assert_eq!(r20["result"]["isError"], true);
+        assert_eq!(r20["result"]["structuredContent"]["outcome"], "unknown");
+        let r21 = r21.expect("new request response");
+        assert_eq!(r21["result"]["isError"], false);
     }
 }
