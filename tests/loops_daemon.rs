@@ -53,6 +53,7 @@ struct FakePortState {
     enter_confirm: EnterConfirm,
     enter_report_seq: u64,
     store_path: PathBuf,
+    after_pre_enter_switch: Option<(JobIdentity, u64)>,
 }
 
 #[derive(Clone)]
@@ -73,6 +74,7 @@ impl FakeTabPort {
                 enter_confirm: EnterConfirm::Confirmed,
                 enter_report_seq,
                 store_path,
+                after_pre_enter_switch: None,
             })),
         }
     }
@@ -93,6 +95,10 @@ impl FakeTabPort {
 
     fn set_enter_confirm_seq_only(&self, seq: u64) {
         self.state.lock().expect("lock").enter_report_seq = seq;
+    }
+
+    fn switch_obs_after_pre_enter(&self, job: JobIdentity, seq: u64) {
+        self.state.lock().expect("lock").after_pre_enter_switch = Some((job, seq));
     }
 
     fn set_enter_confirm(&self, confirm: EnterConfirm) {
@@ -118,8 +124,8 @@ impl LoopTabPort for FakeTabPort {
     }
 
     fn pre_enter_observe(&self, _expected_text: &str) -> PreEnterObservation {
-        let s = self.state.lock().expect("lock");
-        PreEnterObservation {
+        let mut s = self.state.lock().expect("lock");
+        let pre = PreEnterObservation {
             channel: s.obs.channel.clone(),
             profile: s.obs.profile.clone(),
             tab_id: s.obs.tab_id.clone(),
@@ -127,7 +133,12 @@ impl LoopTabPort for FakeTabPort {
             live_job: s.obs.live_job,
             pasted_text_matches_verbatim: true,
             new_prompt_or_menu_or_shell: false,
+        };
+        if let Some((next_job, next_seq)) = s.after_pre_enter_switch.take() {
+            s.obs.live_job = Some(next_job);
+            s.obs.report_seq = next_seq;
         }
+        pre
     }
 
     fn paste_only(&self, _text: &str) -> Result<(), LoopError> {
@@ -2596,4 +2607,208 @@ fn barrier_legacy_incomplete_hold_diff_attempt_id_does_not_borrow_unknown_eviden
     let hold_json = serde_json::to_value(hold).expect("serialize hold");
     assert!(hold_json.get("report_seq").is_none_or(|v| v.is_null()));
     assert!(hold_json.get("expected_job").is_none_or(|v| v.is_null()));
+}
+
+#[test]
+fn barrier_pre_enter_to_observe_job_switch_does_not_overwrite_a100_with_b1000() {
+    let dir = TempDir::new("barrier-pre-enter-observe-switch");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+    let b = engine
+        .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
+        .expect("add b");
+
+    let port = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 100), path.clone());
+    // pre_enter_observe returns job A (5, 1) cleanly, then switches obs to job B (9, 2)
+    // with high seq=1000 before the immediately following port.observe() call.
+    port.switch_obs_after_pre_enter(job(9, 2), 1000);
+    port.set_enter_confirm(EnterConfirm::Unknown);
+    port.set_enter_confirm_seq_only(0);
+
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let res = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port)
+        .expect("deliver handles pre_enter -> observe job switch as Unknown");
+    assert_eq!(
+        res.outcome.attempt.outcome,
+        AttemptOutcome::UnknownAfterCrash
+    );
+
+    let on_disk = store.load().expect("reload on disk");
+    let att = on_disk.snapshot.records[0]
+        .attempts
+        .last()
+        .expect("persisted unknown attempt");
+    assert_eq!(
+        att.report_seq,
+        Some(100),
+        "A100 intent/hold must not be overwritten by job B's report_seq=1000"
+    );
+    assert_eq!(
+        port.enter_count(),
+        0,
+        "must not submit Enter after pre_enter -> observe switches to job B"
+    );
+
+    driver
+        .resolve_unknown_and_save(&a.id, UnknownResolution::MarkSent, 61_000)
+        .expect("resolve MarkSent");
+    let reloaded = store.load().expect("reload after MarkSent");
+    let mut eng2 = LoopEngine::new();
+    eng2.recover_after_restart(reloaded.snapshot)
+        .expect("recover after MarkSent");
+
+    let mut work_99 = ready_obs("tab-1", "conv-1", job(5, 1), 99);
+    work_99.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        eng2.evaluate_gate(&b.id, &work_99),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert!(matches!(
+        eng2.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 100)),
+        Ok(GateDecision::Wait { .. })
+    ));
+
+    let mut work_101 = ready_obs("tab-1", "conv-1", job(5, 1), 101);
+    work_101.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        eng2.evaluate_gate(&b.id, &work_101),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert_eq!(
+        eng2.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 102)),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        })
+    );
+}
+
+#[test]
+fn barrier_legacy_retained_pending_review_mark_sent_preserves_existing_100_barrier() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = TempDir::new("barrier-legacy-retained-100");
+    let path = dir.path().join("loops.json");
+
+    // Legitimate legacy v2 state: A was removed leaving barrier=100 (no delivered_job);
+    // B is retained with pending_review=true, last_delivered_report_seq=null,
+    // an UnknownAfterCrash attempt missing expected_job/report_seq, and a matching
+    // legacy TabHold missing expected_job/report_seq.
+    let legacy = serde_json::json!({
+        "version": 2,
+        "records": [{
+            "id": "loop-b",
+            "binding": {
+                "channel": "rusterm-test",
+                "profile": "default",
+                "tab_id": "tab-1",
+                "conversation_id": "conv-1"
+            },
+            "label": "b",
+            "prompt": "two",
+            "interval_ms": 60000,
+            "next_due_ms": 60000,
+            "orig_due_ms": null,
+            "missed_count": 0,
+            "waiting_reason": "待查（不重送）",
+            "paused_individual": false,
+            "paused_by_global": false,
+            "pending_review": true,
+            "last_delivered_report_seq": null,
+            "attempts": [{
+                "attempt_id": 2,
+                "at_ms": 60000,
+                "source": "scheduled",
+                "outcome": "unknown_after_crash",
+                "reason": "重啟後結果不明"
+            }]
+        }],
+        "tab_holds": [{
+            "channel": "rusterm-test",
+            "profile": "default",
+            "tab_id": "tab-1",
+            "loop_id": "loop-b",
+            "attempt_id": 2,
+            "at_ms": 60000,
+            "reason": "legacy hold for loop-b"
+        }],
+        "tab_barriers": [{
+            "channel": "rusterm-test",
+            "profile": "default",
+            "tab_id": "tab-1",
+            "delivered_report_seq": 100
+        }]
+    });
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .expect("create 0600 legacy v2 store");
+    std::io::Write::write_all(
+        &mut file,
+        serde_json::to_string(&legacy).unwrap().as_bytes(),
+    )
+    .expect("write legacy v2");
+    drop(file);
+
+    let store = FileLoopStore::new(&path);
+    let loaded = store.load().expect("load legacy v2");
+    let mut eng = LoopEngine::new();
+    eng.recover_after_restart(loaded.snapshot)
+        .expect("recover legacy v2");
+
+    eng.resolve_unknown("loop-b", UnknownResolution::MarkSent, 61_000)
+        .expect("resolve retained legacy pending_review MarkSent");
+    store.save(&eng.snapshot()).expect("save after MarkSent");
+
+    let reloaded = store.load().expect("reload after MarkSent");
+    let mut eng2 = LoopEngine::new();
+    eng2.recover_after_restart(reloaded.snapshot)
+        .expect("recover after MarkSent");
+
+    // Must NOT drop existing barrier 100 down to 0: Working(2) -> Done(3) stays Wait.
+    let mut work_2 = ready_obs("tab-1", "conv-1", job(5, 1), 2);
+    work_2.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        eng2.evaluate_gate("loop-b", &work_2),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert!(
+        matches!(
+            eng2.evaluate_gate("loop-b", &ready_obs("tab-1", "conv-1", job(5, 1), 3)),
+            Ok(GateDecision::Wait { .. })
+        ),
+        "MarkSent on retained legacy pending_review without metadata must not reset barrier 100 to 0"
+    );
+
+    // Working(99) -> Done(100) must also stay Wait.
+    let mut work_99 = ready_obs("tab-1", "conv-1", job(5, 1), 99);
+    work_99.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        eng2.evaluate_gate("loop-b", &work_99),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert!(matches!(
+        eng2.evaluate_gate("loop-b", &ready_obs("tab-1", "conv-1", job(5, 1), 100)),
+        Ok(GateDecision::Wait { .. })
+    ));
+
+    // Fresh Working(101) -> Done(102) on job(5, 1) MUST Allow.
+    let mut work_101 = ready_obs("tab-1", "conv-1", job(5, 1), 101);
+    work_101.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        eng2.evaluate_gate("loop-b", &work_101),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert_eq!(
+        eng2.evaluate_gate("loop-b", &ready_obs("tab-1", "conv-1", job(5, 1), 102)),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        })
+    );
 }
