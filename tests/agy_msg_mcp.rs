@@ -911,3 +911,445 @@ fn send_only_ignores_tools_call_notification_without_id() {
     );
     assert!(response_by_id(&out.responses, 2)["result"].is_object());
 }
+
+struct InteractiveMcp {
+    child: Option<Child>,
+    stdin: Option<std::process::ChildStdin>,
+    out_reader: Option<thread::JoinHandle<()>>,
+    responses_rx: std::sync::mpsc::Receiver<Value>,
+    seen: Vec<Value>,
+}
+
+impl InteractiveMcp {
+    fn spawn(args: &[&str], fake_home: &Path, envs: &[(&str, &str)]) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rusterm"));
+        cmd.alone()
+            .env("HOME", fake_home)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
+        let mut child = cmd.spawn().expect("spawn interactive rusterm mcp");
+        let stdin = child.stdin.take().expect("take stdin");
+        let stdout = child.stdout.take().expect("take stdout");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out_reader = thread::spawn(move || {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Some(Ok(line)) = lines.next() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                    if tx.send(val).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            out_reader: Some(out_reader),
+            responses_rx: rx,
+            seen: Vec::new(),
+        }
+    }
+
+    fn send(&mut self, msg: &Value) -> bool {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return false;
+        };
+        let Ok(mut line) = serde_json::to_string(msg) else {
+            return false;
+        };
+        line.push('\n');
+        stdin.write_all(line.as_bytes()).is_ok() && stdin.flush().is_ok()
+    }
+
+    fn drain_available(&mut self) {
+        while let Ok(val) = self.responses_rx.try_recv() {
+            self.seen.push(val);
+        }
+    }
+
+    fn recv_response_id(&mut self, id: u64, limit: Duration) -> Option<Value> {
+        self.drain_available();
+        if let Some(found) = self.seen.iter().find(|v| v["id"] == id) {
+            return Some(found.clone());
+        }
+        let deadline = Instant::now() + limit;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            match self.responses_rx.recv_timeout(left) {
+                Ok(val) => {
+                    let matched = val["id"] == id;
+                    self.seen.push(val.clone());
+                    if matched {
+                        return Some(val);
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn finish(&mut self) -> (Option<ExitStatus>, Vec<Value>) {
+        // Close stdin first, then wait bounded; kill only our own child if needed.
+        drop(self.stdin.take());
+        let status = self.stop_child();
+        if let Some(reader) = self.out_reader.take() {
+            let _ = reader.join();
+        }
+        self.drain_available();
+        (status, std::mem::take(&mut self.seen))
+    }
+
+    fn stop_child(&mut self) -> Option<ExitStatus> {
+        let mut child = self.child.take()?;
+        let deadline = Instant::now() + EXIT_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    return child.wait().ok();
+                }
+                Ok(None) => thread::sleep(SOCKET_POLL),
+                Err(_) => {
+                    let _ = child.kill();
+                    return child.wait().ok();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for InteractiveMcp {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.stop_child();
+        if let Some(reader) = self.out_reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+struct CancelPeer {
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl CancelPeer {
+    fn finish(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for CancelPeer {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+#[test]
+fn send_only_cancels_matching_inflight_request_and_keeps_ping_responsive() {
+    let dir = PrivateDir::new("cancel");
+    let fake_home = dir.home();
+    let sock_path = dir.socket();
+    let sock_str = sock_path.to_str().unwrap().to_owned();
+
+    let (got_req_tx, got_req_rx) = std::sync::mpsc::channel::<Value>();
+    let (peer_eof_tx, peer_eof_rx) = std::sync::mpsc::channel::<Duration>();
+    let req_count = Arc::new(AtomicU64::new(0));
+    let req_count_peer = Arc::clone(&req_count);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_peer = Arc::clone(&stop);
+
+    let listener = UnixListener::bind(&sock_path).expect("bind cancel socket");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let peer_handle = thread::spawn(move || {
+        while !stop_peer.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    let read_deadline = Instant::now() + Duration::from_secs(4);
+                    let got_line = loop {
+                        if stop_peer.load(Ordering::Relaxed) || Instant::now() >= read_deadline {
+                            break false;
+                        }
+                        match reader.read_line(&mut line) {
+                            Ok(0) => break false,
+                            Ok(_) => break true,
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break false,
+                        }
+                    };
+                    if !got_line {
+                        continue;
+                    }
+                    let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                        continue;
+                    };
+                    req_count_peer.fetch_add(1, Ordering::Relaxed);
+                    let _ = got_req_tx.send(req);
+
+                    // Hold the connection open with no reply until the client
+                    // cancels (closes its socket), stop is signaled, or timeout.
+                    let wait_start = Instant::now();
+                    let mut sink = [0u8; 16];
+                    loop {
+                        if stop_peer.load(Ordering::Relaxed)
+                            || wait_start.elapsed() >= Duration::from_secs(4)
+                        {
+                            break;
+                        }
+                        match std::io::Read::read(&mut reader, &mut sink) {
+                            Ok(0) => {
+                                let _ = peer_eof_tx.send(wait_start.elapsed());
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(SOCKET_POLL);
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let mut peer = CancelPeer {
+        path: sock_path,
+        stop,
+        handle: Some(peer_handle),
+    };
+
+    let mut mcp = InteractiveMcp::spawn(&["mcp", "--send-only"], &fake_home, &bound_env(&sock_str));
+
+    let init_sent = mcp.send(&init_request(1));
+    let init_resp = mcp.recv_response_id(1, Duration::from_secs(2));
+    let call_sent = mcp.send(&tool_call(
+        10,
+        "rusterm_send_message",
+        json!({ "to": "unique-tab", "message": "hold without reply" }),
+    ));
+    let received = got_req_rx.recv_timeout(Duration::from_secs(3)).ok();
+
+    // Wrong-id cancel, then live ping as the synchronization point while id 10
+    // is still held open on the UDS peer.
+    let _ = mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": 999 }
+    }));
+    let _ = mcp.send(&json!({ "jsonrpc": "2.0", "id": 11, "method": "ping" }));
+    let ping_live = mcp.recv_response_id(11, Duration::from_secs(2));
+    let early_eof = peer_eof_rx.try_recv();
+
+    // Now send matching cancel and measure peer EOF before tearing down.
+    let cancel_sent = Instant::now();
+    let _ = mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": 10 }
+    }));
+    let closed_after = peer_eof_rx.recv_timeout(Duration::from_secs(2)).ok();
+    let cancel_elapsed = cancel_sent.elapsed();
+
+    // Complete bounded cleanup before asserting so RED failures never leak.
+    let (status, responses) = mcp.finish();
+    peer.finish();
+
+    assert!(init_sent && init_resp.is_some(), "initialize failed");
+    assert!(call_sent, "failed to send tools/call id 10");
+    let received = received.expect("fake peer must receive in-flight msg.send");
+    assert_eq!(received["method"], "msg.send");
+    assert_eq!(received["params"]["from_session_id"], 42);
+    let ping = ping_live.expect("ping id 11 must respond while request 10 is still held open");
+    assert!(
+        ping["result"].is_object(),
+        "ping must stay responsive: {ping:#?}"
+    );
+    assert!(
+        matches!(early_eof, Err(std::sync::mpsc::TryRecvError::Empty)),
+        "cancelling wrong requestId must not close in-flight request 10: {early_eof:?}"
+    );
+    let closed_after = closed_after
+        .expect("matching notifications/cancelled must close corresponding UDS connection promptly");
+    assert!(
+        cancel_elapsed < Duration::from_secs(2),
+        "cancellation took too long: {closed_after:?}"
+    );
+    assert!(
+        status.is_some_and(|s| s.success()),
+        "expected clean EOF exit, got {status:?}"
+    );
+    assert_eq!(
+        req_count.load(Ordering::Relaxed),
+        1,
+        "cancelled request must never resend"
+    );
+    // Request 10 must not claim success or definite non-delivery once written.
+    if let Some(resp10) = responses.iter().find(|r| r["id"] == 10) {
+        assert_eq!(resp10["result"]["isError"], true, "{resp10:#?}");
+        assert_eq!(
+            resp10["result"]["structuredContent"]["outcome"], "unknown",
+            "in-flight cancel after write must report unknown: {resp10:#?}"
+        );
+        if let Some(text) = resp10["result"]["content"][0]["text"].as_str() {
+            assert_no_fallback_command(text);
+        }
+    }
+    // No response for notification (id == null).
+    assert!(
+        responses.iter().all(|r| !r["id"].is_null()),
+        "notifications/cancelled must not emit a response: {responses:#?}"
+    );
+}
+
+#[test]
+fn send_only_eof_finishes_accepted_request_despite_ask_and_cancel_noise() {
+    let dir = PrivateDir::new("eof");
+    let fake_home = dir.home();
+    let sock = RecordingSocket::start(dir.socket(), |req| {
+        thread::sleep(Duration::from_millis(50));
+        Reply::Json(json!({
+            "id": req["id"],
+            "ok": true,
+            "result": {
+                "deliveries": [
+                    { "id": 7, "session_id": 7, "workspace": "demo", "status": "delivered" }
+                ]
+            }
+        }))
+    });
+    let sock_str = sock.path.to_str().unwrap().to_owned();
+
+    let out = run_mcp(
+        &["mcp", "--send-only"],
+        &fake_home,
+        &bound_env(&sock_str),
+        &[
+            init_request(1),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {
+                    "name": "rusterm_send_message",
+                    "arguments": { "to": "unique-tab", "message": "notification ignored" }
+                }
+            }),
+            tool_call(3, "rusterm_ask_user", json!({ "questions": [] })),
+            tool_call(
+                2,
+                "rusterm_send_message",
+                json!({ "to": "unique-tab", "message": "clean single" }),
+            ),
+        ],
+    );
+    let recorded = sock.finish();
+
+    assert!(out.status.success(), "stderr={:?}", out.stderr);
+    assert_eq!(recorded.len(), 1, "expected exactly 1 RPC: {recorded:#?}");
+    assert_eq!(recorded[0]["params"]["message"], "clean single");
+    assert_eq!(response_by_id(&out.responses, 3)["error"]["code"], -32602);
+    assert_eq!(
+        response_by_id(&out.responses, 2)["result"]["isError"],
+        false
+    );
+}
+
+#[test]
+fn send_only_reuses_id_after_refusal_without_mixing_responses() {
+    let dir = PrivateDir::new("reuse");
+    let fake_home = dir.home();
+    let count = Arc::new(AtomicU64::new(0));
+    let count_srv = Arc::clone(&count);
+    let sock = RecordingSocket::start(dir.socket(), move |req| {
+        let n = count_srv.fetch_add(1, Ordering::Relaxed);
+        if n == 0 {
+            Reply::Json(json!({
+                "id": req["id"],
+                "ok": false,
+                "outcome": "not_done",
+                "error": "target tab not found"
+            }))
+        } else {
+            Reply::Json(json!({
+                "id": req["id"],
+                "ok": true,
+                "result": {
+                    "deliveries": [
+                        { "id": 7, "session_id": 7, "workspace": "demo", "status": "delivered" }
+                    ]
+                }
+            }))
+        }
+    });
+    let sock_str = sock.path.to_str().unwrap().to_owned();
+
+    let mut mcp = InteractiveMcp::spawn(&["mcp", "--send-only"], &fake_home, &bound_env(&sock_str));
+    let _ = mcp.send(&init_request(1));
+    let _ = mcp.recv_response_id(1, Duration::from_secs(2));
+    let _ = mcp.send(&tool_call(
+        2,
+        "rusterm_send_message",
+        json!({ "to": "missing-tab", "message": "first" }),
+    ));
+    let first = mcp.recv_response_id(2, Duration::from_secs(2));
+    let _ = mcp.send(&tool_call(
+        2,
+        "rusterm_send_message",
+        json!({ "to": "unique-tab", "message": "second" }),
+    ));
+    let (status, responses) = mcp.finish();
+    let recorded = sock.finish();
+
+    assert!(
+        status.is_some_and(|s| s.success()),
+        "expected clean EOF exit, got {status:?}"
+    );
+    assert!(first.is_some(), "first id 2 must finish before reuse");
+    assert_eq!(recorded.len(), 2, "each client call forwards once");
+    let id2: Vec<&Value> = responses.iter().filter(|r| r["id"] == 2).collect();
+    assert_eq!(id2.len(), 2, "expected 2 ordered responses for reused id");
+    assert_eq!(id2[0]["result"]["isError"], true);
+    assert_eq!(id2[0]["result"]["structuredContent"]["outcome"], "not_done");
+    assert_eq!(id2[1]["result"]["isError"], false);
+}
