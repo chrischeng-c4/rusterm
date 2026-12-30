@@ -624,3 +624,153 @@ fn review_h_start_gap_timeout_is_recorded() {
     );
     assert_eq!(q.gap_timeouts_recorded(), 1);
 }
+
+#[test]
+fn review3_1_not_reported_and_unknown_job_are_not_retryable() {
+    for why in [
+        deliver::Why::NotReported(Program::Codex),
+        deliver::Why::NotReported(Program::Agy),
+        deliver::Why::UnknownJob,
+    ] {
+        let answer = deliver::Answer::Not {
+            why,
+            stashed: false,
+        };
+        assert!(
+            !is_retryable_delivery(answer),
+            "stale/unreported {why:?} must fail instead of staying queued"
+        );
+        assert!(!is_unclear_delivery(answer));
+    }
+}
+
+#[test]
+fn review3_1_retryable_delivery_never_replies_failed_and_keeps_queued() {
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-r3-1".to_owned();
+    session.live = Some(10);
+    session.program = Program::Claude;
+    session.reported = true;
+    session.status = Status::Idle;
+    let mut rusterm = crate::resume_guard::tests::rusterm(vec![session]);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let mut msg = sample(101, "tab-r3-1", Some(1), "wait-for-draft");
+    msg.direct_reply = Some(DirectReplyHandle(Arc::new(tx)));
+    rusterm.msg_queue.enqueue(msg).unwrap();
+    let now = Instant::now();
+    assert!(matches!(
+        rusterm
+            .msg_queue
+            .next_action("tab-r3-1", idle_claude(), now),
+        QueueAction::Deliver(_)
+    ));
+    // Simulate a retryable delivery result (e.g. draft in input box).
+    let draft = deliver::Answer::Not {
+        why: deliver::Why::HasDraft,
+        stashed: false,
+    };
+    rusterm
+        .msg_queue
+        .finished
+        .lock()
+        .unwrap()
+        .push(FinishedDelivery {
+            tab_id: "tab-r3-1".to_owned(),
+            delivered: false,
+            retryable: true,
+            unclear: false,
+            reason: draft.reason(),
+            to_session_id: Some(10),
+            reply_json: delivery_reply_json(draft, &sample(101, "tab-r3-1", Some(1), "x")),
+        });
+    let (_window, state, sessions) = crate::resume_guard::tests::open(rusterm, None);
+    state.1.update(|r| r.move_queued_messages(&sessions));
+
+    // Message MUST remain queued for retry.
+    assert_eq!(state.0.with(|r| r.msg_queue.count_for_tab("tab-r3-1")), 1);
+    // Sender MUST NOT hear `failed` while the message remains queued!
+    if let Ok(reply) = rx.try_recv() {
+        assert_ne!(
+            reply["status"], "failed",
+            "sender must never hear failed for a queued message: {reply}"
+        );
+    }
+}
+
+#[test]
+fn review3_2_hold_clears_deadline_when_agent_stays_busy_past_30s() {
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-r3-2".to_owned();
+    session.live = Some(10);
+    session.program = Program::Claude;
+    session.reported = true;
+    session.status = Status::Idle;
+    let mut rusterm = crate::resume_guard::tests::rusterm(vec![session]);
+    let now = Instant::now();
+    rusterm
+        .msg_queue
+        .enqueue(sample(201, "tab-r3-2", Some(1), "unclear-msg"))
+        .unwrap();
+    let (_window, state, sessions) = crate::resume_guard::tests::open(rusterm, None);
+    state.1.update(|r| {
+        assert!(matches!(
+            r.msg_queue.next_action("tab-r3-2", idle_claude(), now),
+            QueueAction::Deliver(_)
+        ));
+        // Put hold deadline in the past while agent is Running.
+        r.msg_queue
+            .finish_delivery_unclear("tab-r3-2", now - Duration::from_secs(31));
+        r.workspaces[0].sessions[0].status = Status::Running;
+    });
+    // Window processes the transition to Working/busy.
+    assert!(state.0.with(|r| r.msg_queue_is_due(&sessions)));
+    state.1.update(|r| r.move_queued_messages(&sessions));
+
+    // While agent keeps working past 30 s, there must be NO wake and NO spin!
+    assert!(
+        !state.0.with(|r| r.msg_queue_is_due(&sessions)),
+        "busy agent in hold must not spin on expired hold deadline"
+    );
+    assert!(
+        state.0.with(|r| r.msg_queue.next_wake_at().is_none()),
+        "busy agent in hold must have no timer deadline"
+    );
+}
+
+#[test]
+fn review3_4_writer_error_is_returned_not_treated_as_ok() {
+    let dir = std::env::temp_dir().join(format!("rusterm-mq-err-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // Regular file where a directory is expected guarantees write failure.
+    std::fs::write(&dir, b"not-a-dir").unwrap();
+
+    let mut q = MsgQueue::default();
+    q.enqueue(sample(401, "t1", Some(1), "cannot-save")).unwrap();
+    let result = q.save_for_restart(&dir);
+    let _ = std::fs::remove_file(&dir);
+    assert!(
+        result.is_err(),
+        "failed disk write must return Err, not Ok: {result:?}"
+    );
+}
+
+#[test]
+fn review3_5_hold_deadline_does_not_clear_without_checking_box() {
+    let now = Instant::now();
+    let mut q = MsgQueue::default();
+    q.enqueue(sample(501, "t1", Some(1), "first")).unwrap();
+    q.enqueue(sample(502, "t1", Some(2), "second")).unwrap();
+    assert!(matches!(
+        q.next_action("t1", idle_claude(), now),
+        QueueAction::Deliver(m) if m.id == 501
+    ));
+    q.finish_delivery_unclear("t1", now);
+
+    // At 30 s while idle, the queue must NOT immediately hand over message 502
+    // without first confirming the input box is readable and empty.
+    assert_eq!(
+        q.next_action("t1", idle_claude(), now + HOLD_LIMIT),
+        QueueAction::None,
+        "hold must not deliver next message without verifying an empty input box"
+    );
+}
