@@ -350,6 +350,215 @@ mod tests {
         assert_eq!(agy(">", shortcuts, "\x1b[1;1H"), None);
     }
 
+    /// Renders an `agy` 1.6.5 screen with an optional background task list and
+    /// footer below a second full-width edge (#512).
+    fn agy_with_tasks(
+        cols: usize,
+        box_rows: &str,
+        tasks: &[&str],
+        footer: &str,
+        cursor: &str,
+    ) -> Option<Content> {
+        let edge = format!("\x1b[38;2;60;64;67m{}\x1b[m", "─".repeat(cols));
+        let mut screen = format!("hint\r\n{edge}\r\n{box_rows}\r\n{edge}");
+        if !tasks.is_empty() {
+            for task in tasks {
+                screen.push_str("\r\n");
+                screen.push_str(task);
+            }
+            screen.push_str("\r\n");
+            screen.push_str(&edge);
+        }
+        screen.push_str("\r\n");
+        screen.push_str(footer);
+        screen.push_str(cursor);
+        read_agy(&snapshot_from_vt(cols as u16, 30, screen.as_bytes())).map(|b| b.content)
+    }
+
+    #[test]
+    fn agy_box_with_background_tasks_is_read() {
+        let t1 = "  ● [19:33:52] cargoq test --lib … running";
+        let t2 = "  ● [19:34:05] cargoq clippy --workspace … running";
+        let footer_1 =
+            "? for shortcuts                      auto · … · medium · 1 task(s) · /tasks";
+        let footer_2 =
+            "? for shortcuts                      auto · … · medium · 2 task(s) · /tasks";
+        let at_start = "\x1b[3;3H";
+
+        // No tasks (baseline), 1 task, and 2 tasks at 80 columns.
+        assert_eq!(
+            agy_with_tasks(80, ">", &[], "? for shortcuts", at_start),
+            Some(Content::Empty)
+        );
+        assert_eq!(
+            agy_with_tasks(80, ">", &[t1], footer_1, at_start),
+            Some(Content::Empty)
+        );
+        assert_eq!(
+            agy_with_tasks(80, ">", &[t1, t2], footer_2, at_start),
+            Some(Content::Empty)
+        );
+        // Empty box with grey hint and working footers.
+        let grey = "\x1b[38;2;154;160;166m";
+        let hint = format!("> {grey}Auto mode: edits approved\x1b[m");
+        assert_eq!(
+            agy_with_tasks(80, &hint, &[t1], footer_1, at_start),
+            Some(Content::Empty)
+        );
+        let work_footer =
+            "esc to cancel                        auto · … · medium · 1 task(s) · /tasks";
+        assert_eq!(
+            agy_with_tasks(80, ">", &[t1], work_footer, at_start),
+            Some(Content::Empty)
+        );
+        // Draft, multi-line draft, and shell mode remain protected with tasks.
+        assert_eq!(
+            agy_with_tasks(80, "> my draft", &[t1], "auto · 1 task(s) · /tasks", "\x1b[3;11H"),
+            Some(draft("my draft"))
+        );
+        assert_eq!(
+            agy_with_tasks(
+                80,
+                "> one\r\n  two",
+                &[t1],
+                "auto · 1 task(s) · /tasks",
+                "\x1b[4;6H"
+            ),
+            Some(draft("one\ntwo"))
+        );
+        assert_eq!(
+            agy_with_tasks(
+                80,
+                "!",
+                &[t1],
+                " activated bash mode · esc to cancel",
+                at_start
+            ),
+            Some(Content::Shell)
+        );
+        assert_eq!(
+            agy_with_tasks(
+                80,
+                "! ls",
+                &[t1],
+                "auto · 1 task(s) · /tasks",
+                "\x1b[3;5H"
+            ),
+            Some(Content::Shell)
+        );
+
+        // Narrower terminals: 40 cols and 30 cols (task line and footer wrap).
+        let narrow_footer = "? for shortcuts  1 task(s) · /tasks";
+        assert_eq!(
+            agy_with_tasks(40, ">", &[t1], narrow_footer, at_start),
+            Some(Content::Empty)
+        );
+        let wrapped_footer = "? for shortcuts\r\n1 task(s) · /tasks";
+        assert_eq!(
+            agy_with_tasks(30, ">", &[t1], wrapped_footer, at_start),
+            Some(Content::Empty)
+        );
+
+        // Existing checks and unrecognized text are still refused.
+        // Missing `>` sign.
+        assert_eq!(
+            agy_with_tasks(80, "  text", &[t1], footer_1, at_start),
+            None
+        );
+        // Cursor outside the input box (in the task row or above the box).
+        assert_eq!(agy_with_tasks(80, ">", &[t1], footer_1, "\x1b[5;3H"), None);
+        assert_eq!(agy_with_tasks(80, ">", &[t1], footer_1, "\x1b[1;1H"), None);
+        // Unrecognized row inside the task list section.
+        assert_eq!(
+            agy_with_tasks(80, ">", &["  1. Yes, allow command"], footer_1, at_start),
+            None
+        );
+        // Unrecognized footer with a task list section.
+        assert_eq!(
+            agy_with_tasks(80, ">", &[t1], "press ctrl+c again to exit", at_start),
+            None
+        );
+        // `? for shortcuts` without `N task(s) · /tasks` when a 3rd edge exists.
+        assert_eq!(
+            agy_with_tasks(80, ">", &[t1], "? for shortcuts", at_start),
+            None
+        );
+        // Draft with an unrecognized footer behind a 3rd edge.
+        assert_eq!(
+            agy_with_tasks(80, "> mine", &[t1], "press enter to confirm", "\x1b[3;7H"),
+            None
+        );
+        // `0 task(s) · /tasks` is not a valid task-list footer.
+        assert_eq!(
+            agy_with_tasks(80, ">", &[t1], "? for shortcuts  0 task(s) · /tasks", at_start),
+            None
+        );
+        // Different border color on the task-list bottom edge.
+        let edge = format!("\x1b[38;2;60;64;67m{}\x1b[m", "─".repeat(80));
+        let red_edge = format!("\x1b[31m{}\x1b[m", "─".repeat(80));
+        let mismatch = format!("hint\r\n{edge}\r\n>\r\n{edge}\r\n{t1}\r\n{red_edge}\r\n{footer_1}{at_start}");
+        assert_eq!(read_agy(&snapshot_from_vt(80, 30, mismatch.as_bytes())), None);
+        // Empty task list section between two edges.
+        let empty_list = format!("hint\r\n{edge}\r\n>\r\n{edge}\r\n   \r\n{edge}\r\n{footer_1}{at_start}");
+        assert_eq!(read_agy(&snapshot_from_vt(80, 30, empty_list.as_bytes())), None);
+    }
+
+    #[test]
+    fn agy_box_with_overflow_indicator_excludes_indicator_from_draft() {
+        let edge = format!("\x1b[38;2;60;64;67m{}\x1b[m", "─".repeat(80));
+        let grey = "\x1b[38;2;154;160;166m";
+        for (indicator, dim) in [
+            ("↑ 1 more lines", false),
+            ("↑ 4 more lines", false),
+            ("↑ 2 more lines", true),
+        ] {
+            let first = if dim {
+                format!("> \x1b[2m{indicator}\x1b[m")
+            } else {
+                format!("> {grey}{indicator}\x1b[m")
+            };
+            let body = (2..=14)
+                .map(|n| format!("  line {n}"))
+                .collect::<Vec<_>>()
+                .join("\r\n");
+            let screen = format!("hint\r\n{edge}\r\n{first}\r\n{body}\r\n{edge}\r\n\x1b[16;10H");
+            let expected = (2..=14)
+                .map(|n| format!("line {n}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let found = read_agy(&snapshot_from_vt(80, 30, screen.as_bytes()));
+            assert_eq!(
+                found.map(|b| b.content),
+                Some(draft(&expected)),
+                "{indicator} dim={dim}"
+            );
+        }
+        // Degenerate single-row box with only `↑ 1 more lines`: never Empty.
+        let single = format!("hint\r\n{edge}\r\n> {grey}↑ 1 more lines\x1b[m\r\n{edge}\r\n? for shortcuts\x1b[3;3H");
+        assert_eq!(
+            read_agy(&snapshot_from_vt(80, 30, single.as_bytes())).map(|b| b.content),
+            Some(draft(""))
+        );
+        // Combined with a trailing newline row (blank row where the cursor sits).
+        let trailing = format!(
+            "hint\r\n{edge}\r\n> {grey}↑ 1 more lines\x1b[m\r\n  line 2\r\n  line 3\r\n  \r\n{edge}\r\n\x1b[6;3H"
+        );
+        assert_eq!(
+            read_agy(&snapshot_from_vt(80, 30, trailing.as_bytes())).map(|b| b.content),
+            Some(draft("line 2\nline 3\n"))
+        );
+        // Combined with a background task list below the box.
+        let t1 = "  ● [19:33:52] cargoq test --lib … running";
+        let footer = "auto · … · medium · 1 task(s) · /tasks";
+        let both = format!(
+            "hint\r\n{edge}\r\n> {grey}↑ 1 more lines\x1b[m\r\n  line 2\r\n  line 3\r\n{edge}\r\n{t1}\r\n{edge}\r\n{footer}\x1b[5;9H"
+        );
+        assert_eq!(
+            read_agy(&snapshot_from_vt(80, 30, both.as_bytes())).map(|b| b.content),
+            Some(draft("line 2\nline 3"))
+        );
+    }
+
     #[test]
     fn an_empty_box_is_empty_with_or_without_its_placeholder() {
         let mut claude = FakeClaude::default();
