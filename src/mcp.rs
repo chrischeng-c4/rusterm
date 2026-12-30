@@ -181,7 +181,7 @@ impl MailCalls {
             None | Some(Value::Null) => Map::new(),
             Some(Value::Object(map)) => map.clone(),
             Some(_) => {
-                let _ = ask::write(
+                self.write_err_or_record(
                     writer,
                     &jsonrpc_result(
                         id,
@@ -189,25 +189,34 @@ impl MailCalls {
                             &"Invalid tool arguments: 'arguments' must be a JSON object.".into(),
                         ),
                     ),
+                    active_ids,
+                    ask_calls,
                 );
                 return true;
             }
         };
         let max_body = crate::mailbox::MailboxLimits::default().max_body_bytes;
         if let Err(err) = crate::mailbox::parse_mail_mcp_call(tool_name, &args_obj, max_body) {
-            let _ = ask::write(writer, &jsonrpc_result(id, tool_error(&err.to_string())));
+            self.write_err_or_record(
+                writer,
+                &jsonrpc_result(id, tool_error(&err.to_string())),
+                active_ids,
+                ask_calls,
+            );
             return true;
         }
 
         let key = id.to_string();
         let Some(seq) = active_ids.try_reserve(&key) else {
-            let _ = ask::write(
+            self.write_err_or_record(
                 writer,
                 &jsonrpc_error(
                     id,
                     ERR_INVALID_REQUEST,
                     "Invalid Request: duplicate in-flight request id",
                 ),
+                active_ids,
+                ask_calls,
             );
             return true;
         };
@@ -221,7 +230,7 @@ impl MailCalls {
             if usize::from(state.running) + state.queue.len() >= MAX_MAIL_WORKERS {
                 drop(state);
                 active_ids.release(&key, seq);
-                let _ = ask::write(
+                self.write_err_or_record(
                     writer,
                     &jsonrpc_result(
                         id,
@@ -229,6 +238,8 @@ impl MailCalls {
                             &"too many concurrent mailbox calls; nothing was done".into(),
                         ),
                     ),
+                    active_ids,
+                    ask_calls,
                 );
                 return true;
             }
@@ -392,13 +403,29 @@ impl MailCalls {
                 }
                 active_ids.release(&key, seq);
                 let why = format!("failed to spawn mailbox worker ({err}); nothing was done");
-                let _ = ask::write(
+                self.write_err_or_record(
                     writer,
                     &jsonrpc_result(reply_id_on_err, tool_error_result(&why.into())),
+                    active_ids,
+                    ask_calls,
                 );
             }
         }
         true
+    }
+
+    fn write_err_or_record<W: Write>(
+        &self,
+        writer: &Mutex<W>,
+        message: &Value,
+        active_ids: &ask::ActiveIds,
+        ask_calls: &ask::Calls,
+    ) {
+        if let Err(err) = ask::write(writer, message) {
+            active_ids.record_write_error(&err);
+            self.cancel_all(active_ids);
+            ask_calls.cancel_all(active_ids);
+        }
     }
 }
 
@@ -414,7 +441,7 @@ pub fn serve_io<R: BufRead, W: Write + Send>(
     // The calls of the question tool wait beside the other requests.
     let calls = ask::Calls::default();
     let mail_calls = MailCalls::default();
-    std::thread::scope(|scope| {
+    let served = std::thread::scope(|scope| {
         let mut serve = || -> io::Result<()> {
             let mut line = String::new();
             loop {
@@ -494,7 +521,16 @@ pub fn serve_io<R: BufRead, W: Write + Send>(
             mail_calls.cancel_all(&active_ids);
             served
         }
-    })
+    });
+    // Check for any stdout write error recorded during post-EOF mail drain
+    // strictly after `thread::scope` has joined all workers. Primary stdin
+    // errors already returned `Err` and always take precedence.
+    if served.is_ok() {
+        if let Some(err) = active_ids.take_write_error() {
+            return Err(err);
+        }
+    }
+    served
 }
 
 fn is_duplicate_inflight_id(message: &Value, active_ids: &ask::ActiveIds) -> bool {

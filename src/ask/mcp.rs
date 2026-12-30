@@ -230,7 +230,7 @@ impl Calls {
         let patience = crate::control::limits().tool;
         let key = id.to_string();
         let Some(my_seq) = active_ids.try_reserve(&key) else {
-            let _ = write(
+            if let Err(err) = write(
                 writer,
                 &json!({
                     "jsonrpc": "2.0",
@@ -240,7 +240,10 @@ impl Calls {
                         "message": "Invalid Request: duplicate in-flight request id"
                     }
                 }),
-            );
+            ) {
+                active_ids.record_write_error(&err);
+                self.cancel_all(active_ids);
+            }
             return true;
         };
         let cancel = Cancel::default();
