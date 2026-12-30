@@ -83,7 +83,17 @@ The lower-level persistence primitives are isolated in `src/local_store/` so oth
 | `mail reply <message-id> [--wants-answer] [--key <k>] [--json]` | `rusterm_mail_reply` | CLI: stdin only; MCP: JSON `body` | Never |
 | `mail withdraw <message-id> [--json]` | `rusterm_mail_withdraw` | None | Never |
 
-> **Note**: The `list` (`1..1000`) and `read` (`1..100`) limits above are currently **proposed** defaults pending final confirmation.
+> **Current Code Defaults vs. Approved Specification**: The retention durations in [Section 5](#5-approved-retention-policy) (`14d` unread, `>=7d` read/active-reply, `30d` metadata) are the **approved specification**. By contrast, the numeric quotas and `list`/`read` limits below are **current implementation defaults** (not separately ratified as final product constants):
+>
+> - **Store quotas (`MailboxLimits::default()` in `src/mailbox/types.rs`)**:
+>   - `max_body_bytes`: `65536` (`64 * 1024` UTF-8 bytes)
+>   - `max_unread_per_tab`: `100` unread letters per recipient tab
+>   - `max_sends_per_minute`: `30` sends per sender tab per minute
+>   - `max_messages_per_thread`: `100` messages per thread
+>   - `max_read_batches_per_tab`: `1000` keyed read batches per reader tab
+> - **`list` / `read` limit ranges and omitted defaults (`src/mailbox/command.rs`, `src/mailbox/store.rs`)**:
+>   - `list`: accepted range `1..=1000` (enforced by CLI/MCP parsers; `MailboxStore::list_with_wait_and_bell` clamps via `.min(1000)`), omitted default `50`.
+>   - `read`: accepted range `1..=100` (enforced by CLI/MCP parsers and `MailboxStore::read_with_wait`), omitted default `50`.
 
 - **Idempotency**:
   - `send` / `reply` with `--key` verify full caller identity, `profile_id`, target/`reply_to_id`, `wants_answer`, and payload fingerprint (when present). Matching retries return the original `message_id` without duplicating mail or extending retention; mismatches return `Conflict`/`Forbidden`.
@@ -144,6 +154,11 @@ This section distinguishes implemented behavior and observed synthetic test resu
   - Multi-thread and multi-process contention cover unique ordered claims, concurrent shared `read_key` deduplication, concurrent distinct-key batch reads with disjoint IDs matching exact sent bodies, and post-reopen replay integrity (`integrity_check_copy == "ok"`).
 - **Lifecycle ack, cancellation, deadlines, and control envelope**:
   - `run_mail_job` (commit `9d46e3d5`) captures the exact `lifecycle_gen` inside the same mutex lock as the snapshot and acknowledges only that captured generation after confirmed commit; queued stale `Sync` jobs cannot regress committed newer routes or spuriously advance `rev`/`bell`, and failed/uncommitted/superseded reconciles never acknowledge uncommitted generations.
+  - Per-generation retry budget, stale retry eviction, and atomic deactivation capture (commit `be1399a7`, 4 regression cases passed 3 rounds):
+    - `is_sync_stale` is enforced uniformly across queued `Sync`, timeout retry, and overflow flush so older generations cannot overwrite already-persisted newer state or bump `rev`/`bell`.
+    - Retry budget is tracked per generation (`retry_gen` / `retry_attempt`): only retries within the same generation share the bounded budget, while a newer generation receives a fresh bounded budget.
+    - `current_lifecycle_snapshot_with_gen` captures `lifecycle_gen`, routes, and `pending_root_deactivations` in one lock acquisition inside `StoreLock` (avoiding stale empty pending lists taken before lock acquisition and avoiding lock-order inversions or I/O under locks).
+    - Lifecycle `PostCommit` failures protect the already-committed generation from regression without misreporting mail delivery as succeeded or prematurely clearing unconfirmed explicit deactivations.
   - Ordinary `rename`/`close` sync failures without `pending_deact` or `mail.*` traffic enter bounded retry (`MAX_SYNC_RETRIES = 5`, backoff `20ms..320ms`) and stop after budget exhaustion without busy-looping or creating unused databases.
   - Cold `open_or_init_store_with_cancel` enforces a single monotonic `Instant` deadline from per-root `init_lock` through `ensure_private_dir`, `open_existing_until` / `init_new_until`, and `StoreLock::acquire_until`, rejects mismatched channels on both fast-path and queued-waiter lookups without mutating existing routes/bell, and re-checks cancellation/deadline immediately upon acquiring the lock (including poisoned guards).
   - `control::handle_client` emits the mail-specific envelope (`ok: true`, inner `ok: false`, `outcome: "done"`, `code: "post_commit_error"`) when a timeout hits after a confirmed commit, including commits completing between the first check and `time_out_with_committed`; unstarted cancellations report `NotDone`, and unverifiable outcomes stay `Outcome::Unknown`.

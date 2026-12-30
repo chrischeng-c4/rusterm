@@ -885,7 +885,7 @@ fn multiprocess_concurrent_writes_and_distinct_batch_read_keys() {
             .wait_all(read_deadline)
             .unwrap_or_else(|msg| panic!("{engine:?} readers: {msg}"));
 
-        type BatchLetters = Vec<(String, Option<String>)>;
+        type BatchLetters = Vec<(i64, String, Option<String>)>;
         type KeyedBatch = (String, BatchLetters);
         let mut seen_ids: BTreeSet<String> = BTreeSet::new();
         let mut batches: Vec<KeyedBatch> = Vec::new();
@@ -900,10 +900,15 @@ fn multiprocess_concurrent_writes_and_distinct_batch_read_keys() {
                 .lines()
                 .find_map(|l| l.strip_prefix("BATCH:"))
                 .unwrap_or_else(|| panic!("missing BATCH: line in {txt}"));
-            let (read_key, pairs): (String, Vec<(String, Option<String>)>) =
+            let (read_key, pairs): KeyedBatch =
                 serde_json::from_str(line).expect("parse BATCH payload");
             assert_eq!(pairs.len(), MSGS_PER_SENDER);
-            for (id, body) in &pairs {
+            assert!(
+                pairs.windows(2).all(|w| w[0].0 < w[1].0),
+                "{engine:?}: summary.seq must be strictly increasing within batch {read_key}: {:?}",
+                pairs.iter().map(|(seq, _, _)| *seq).collect::<Vec<_>>()
+            );
+            for (_, id, body) in &pairs {
                 assert!(
                     seen_ids.insert(id.clone()),
                     "{engine:?}: overlapping message_id {id} across distinct read keys"
@@ -923,7 +928,7 @@ fn multiprocess_concurrent_writes_and_distinct_batch_read_keys() {
         );
 
         // Phase 3: Reopen and verify every distinct read key replays its exact original batch,
-        // with zero unread letters left and clean integrity check.
+        // preserving summary.seq order with zero unread letters left and clean integrity check.
         let reopened = MailboxStore::open_existing(make_config(&dir, engine), clock.clone())
             .expect("reopen storm distinct store");
         for (read_key, expected_pairs) in &batches {
@@ -934,10 +939,16 @@ fn multiprocess_concurrent_writes_and_distinct_batch_read_keys() {
                 replay.replayed,
                 "{engine:?}: expected replay for {read_key}"
             );
-            let got_pairs: Vec<(String, Option<String>)> = replay
+            let got_pairs: BatchLetters = replay
                 .letters
                 .iter()
-                .map(|l| (l.summary.message_id.clone(), l.body_utf8.clone()))
+                .map(|l| {
+                    (
+                        l.summary.seq,
+                        l.summary.message_id.clone(),
+                        l.body_utf8.clone(),
+                    )
+                })
                 .collect();
             assert_eq!(&got_pairs, expected_pairs);
         }
@@ -1031,10 +1042,16 @@ fn mp_worker_distinct_batch_read() {
         .read(&caller(TAB_A2), Some(4), Some(&read_key))
         .expect("distinct batch read");
     assert!(!batch.replayed, "first batch read must be fresh");
-    let pairs: Vec<(String, Option<String>)> = batch
+    let pairs: Vec<(i64, String, Option<String>)> = batch
         .letters
         .iter()
-        .map(|l| (l.summary.message_id.clone(), l.body_utf8.clone()))
+        .map(|l| {
+            (
+                l.summary.seq,
+                l.summary.message_id.clone(),
+                l.body_utf8.clone(),
+            )
+        })
         .collect();
     println!(
         "BATCH:{}",
