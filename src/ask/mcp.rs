@@ -11,6 +11,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+#[cfg(test)]
+use super::client::Cancel;
+#[cfg(not(test))]
 use super::client::{self, Cancel};
 
 /// How often a client that asked for progress hears that the question waits.
@@ -52,24 +55,57 @@ impl Drop for AskRunnerGuard {
     }
 }
 
+#[derive(Default)]
+struct ActiveIdsState {
+    next_seq: u64,
+    ids: HashMap<String, u64>,
+}
+
+/// Unified in-flight JSON-RPC request ID reservation shared across concurrent
+/// MCP tool dispatchers (`ask` and `mail`) so duplicate IDs are rejected
+/// atomically before any worker/RPC starts and old completions never release a
+/// newer owner.
+#[derive(Clone, Default)]
+pub(crate) struct ActiveIds(Arc<Mutex<ActiveIdsState>>);
+
+impl ActiveIds {
+    pub(crate) fn try_reserve(&self, key: &str) -> Option<u64> {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.ids.contains_key(key) {
+            return None;
+        }
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.wrapping_add(1);
+        state.ids.insert(key.to_owned(), seq);
+        Some(seq)
+    }
+
+    pub(crate) fn release(&self, key: &str, expected_seq: u64) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.ids.get(key) == Some(&expected_seq) {
+            state.ids.remove(key);
+        }
+    }
+}
+
 /// The calls that wait, by the id of their request.
 #[derive(Clone, Default)]
-pub(crate) struct Calls(Arc<Mutex<HashMap<String, Cancel>>>);
+pub(crate) struct Calls(Arc<Mutex<HashMap<String, (u64, Cancel)>>>);
 
 impl Calls {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Cancel>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (u64, Cancel)>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The client has given up the request `id`.
     pub(crate) fn cancel(&self, id: &Value) {
-        if let Some(call) = self.lock().get(&id.to_string()) {
+        if let Some((_, call)) = self.lock().get(&id.to_string()) {
             call.cancel();
         }
     }
 
     pub(crate) fn cancel_all(&self) {
-        self.lock().values().for_each(Cancel::cancel);
+        self.lock().values().for_each(|(_, call)| call.cancel());
     }
 
     /// Takes the request if it calls this tool, and answers it from a thread of
@@ -80,6 +116,7 @@ impl Calls {
         socket: PathBuf,
         writer: &'scope Mutex<W>,
         scope: &'scope Scope<'scope, '_>,
+        active_ids: &ActiveIds,
     ) -> bool {
         let params = &message["params"];
         let id = message["id"].clone();
@@ -100,9 +137,25 @@ impl Calls {
         let token = params["_meta"]["progressToken"].clone();
         // The limits are those of the thread that serves.
         let patience = crate::control::limits().tool;
-        let (cancel, key) = (Cancel::default(), id.to_string());
-        self.lock().insert(key.clone(), cancel.clone());
+        let key = id.to_string();
+        let Some(my_seq) = active_ids.try_reserve(&key) else {
+            let _ = write(
+                writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32600,
+                        "message": "Invalid Request: duplicate in-flight request id"
+                    }
+                }),
+            );
+            return true;
+        };
+        let cancel = Cancel::default();
+        self.lock().insert(key.clone(), (my_seq, cancel.clone()));
         let calls = self.clone();
+        let ids = active_ids.clone();
         scope.spawn(move || {
             #[cfg(test)]
             let ask = || match &test_runner {
@@ -137,21 +190,30 @@ impl Calls {
                     ask,
                 ),
             };
-            calls.lock().remove(&key);
-            // A cancelled request gets no answer.
+            // A cancelled request gets no answer. Release the ID only after any
+            // response has been written (or cancellation observed).
             let result = match answer {
-                Ok(None) => return,
-                Ok(Some(answer)) => json!({
+                Ok(None) => None,
+                Ok(Some(answer)) => Some(json!({
                     "content": [{"type": "text", "text": answer.to_string()}],
                     "isError": false
-                }),
-                Err(why) => crate::mcp::tool_error(&why),
+                })),
+                Err(why) => Some(crate::mcp::tool_error(&why)),
             };
-            // A client that is gone does not read.
-            let _ = write(
-                writer,
-                &json!({"jsonrpc": "2.0", "id": id, "result": result}),
-            );
+            if let Some(result) = result {
+                // A client that is gone does not read.
+                let _ = write(
+                    writer,
+                    &json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                );
+            }
+            {
+                let mut map = calls.lock();
+                if map.get(&key).is_some_and(|(seq, _)| *seq == my_seq) {
+                    map.remove(&key);
+                }
+            }
+            ids.release(&key, my_seq);
         });
         true
     }

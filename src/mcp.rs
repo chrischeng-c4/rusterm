@@ -60,7 +60,6 @@ struct MailTask {
 
 #[derive(Default)]
 struct MailCallsState {
-    next_seq: u64,
     in_flight: HashMap<String, (u64, crate::ask::client::Cancel)>,
     queue: VecDeque<MailTask>,
     closed: bool,
@@ -89,16 +88,25 @@ impl MailCalls {
     }
 
     /// Stdin I/O error or broken stdout: cancel all queued/in-flight mail
-    /// calls immediately and wake the worker to exit.
-    fn cancel_all(&self) {
-        let mut state = self.lock();
-        state.closed = true;
-        for (_, cancel) in state.in_flight.values() {
-            cancel.cancel();
+    /// calls immediately, release their ID reservations, and wake the worker.
+    fn cancel_all(&self, active_ids: &ask::ActiveIds) {
+        let cleared: Vec<(String, u64)> = {
+            let mut state = self.lock();
+            state.closed = true;
+            let entries: Vec<(String, u64)> = state
+                .in_flight
+                .drain()
+                .map(|(key, (seq, cancel))| {
+                    cancel.cancel();
+                    (key, seq)
+                })
+                .collect();
+            state.queue.clear();
+            entries
+        };
+        for (key, seq) in cleared {
+            active_ids.release(&key, seq);
         }
-        state.queue.clear();
-        state.in_flight.clear();
-        drop(state);
         self.0 .1.notify_all();
     }
 
@@ -108,6 +116,7 @@ impl MailCalls {
         socket: &Path,
         writer: &'scope Mutex<W>,
         scope: &'scope Scope<'scope, '_>,
+        active_ids: &ask::ActiveIds,
     ) -> bool {
         let Some(params_obj) = message.get("params").and_then(Value::as_object) else {
             return false;
@@ -148,22 +157,22 @@ impl MailCalls {
         }
 
         let key = id.to_string();
-        let spawn_worker = {
+        let Some(seq) = active_ids.try_reserve(&key) else {
+            let _ = ask::write(
+                writer,
+                &jsonrpc_error(
+                    id,
+                    ERR_INVALID_REQUEST,
+                    "Invalid Request: duplicate in-flight request id",
+                ),
+            );
+            return true;
+        };
+        let (spawn_worker, reply_id_on_err) = {
             let mut state = self.lock();
-            if state.in_flight.contains_key(&key) {
-                drop(state);
-                let _ = ask::write(
-                    writer,
-                    &jsonrpc_error(
-                        id,
-                        ERR_INVALID_REQUEST,
-                        "Invalid Request: duplicate in-flight request id",
-                    ),
-                );
-                return true;
-            }
             if state.in_flight.len() >= MAX_MAIL_WORKERS {
                 drop(state);
+                active_ids.release(&key, seq);
                 let _ = ask::write(
                     writer,
                     &jsonrpc_result(
@@ -175,13 +184,12 @@ impl MailCalls {
                 );
                 return true;
             }
-            let seq = state.next_seq;
-            state.next_seq = state.next_seq.wrapping_add(1);
             let cancel = crate::ask::client::Cancel::default();
             state.in_flight.insert(key.clone(), (seq, cancel.clone()));
+            let reply_id = id.clone();
             state.queue.push_back(MailTask {
                 id,
-                key,
+                key: key.clone(),
                 seq,
                 socket: socket.to_owned(),
                 rpc_method,
@@ -192,17 +200,18 @@ impl MailCalls {
             if start {
                 state.worker_started = true;
             }
-            start
+            (start, reply_id)
         };
         self.0 .1.notify_one();
 
         if spawn_worker {
             let calls = self.clone();
+            let ids = active_ids.clone();
             #[cfg(test)]
             let inject_spawn_fail = FAIL_NEXT_MAIL_SPAWN.with(|slot| slot.replace(false));
             #[cfg(not(test))]
             let inject_spawn_fail = false;
-            let _ = if inject_spawn_fail {
+            let spawned = if inject_spawn_fail {
                 Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "injected mail worker spawn failure",
@@ -242,42 +251,64 @@ impl MailCalls {
                                 &task.cancel,
                             )
                         };
-                        {
-                            let mut state = calls.lock();
-                            if state
-                                .in_flight
-                                .get(&task.key)
-                                .is_some_and(|(seq, _)| *seq == task.seq)
-                            {
-                                state.in_flight.remove(&task.key);
-                            }
-                        }
                         let result = match outcome {
-                            Ok(None) => continue,
+                            Ok(None) => None,
                             Ok(Some(result)) => {
                                 if result.get("ok").and_then(Value::as_bool) == Some(false) {
                                     let text = serde_json::to_string_pretty(&result)
                                         .unwrap_or_else(|_| result.to_string());
                                     let mut err_val = tool_error(&text);
                                     err_val["structuredContent"] = result;
-                                    err_val
+                                    Some(err_val)
                                 } else {
                                     let text = serde_json::to_string_pretty(&result)
                                         .unwrap_or_else(|_| result.to_string());
-                                    json!({
+                                    Some(json!({
                                         "content": [{ "type": "text", "text": text }],
                                         "isError": false
-                                    })
+                                    }))
                                 }
                             }
-                            Err(err) => tool_error_result(&err),
+                            Err(err) => Some(tool_error_result(&err)),
                         };
-                        if ask::write(writer, &jsonrpc_result(task.id, result)).is_err() {
-                            calls.cancel_all();
+                        let write_err = result.is_some_and(|res| {
+                            ask::write(writer, &jsonrpc_result(task.id, res)).is_err()
+                        });
+                        // Release the ID only after any response write completes (or
+                        // cancellation is observed).
+                        {
+                            let mut state = calls.lock();
+                            if state
+                                .in_flight
+                                .get(&task.key)
+                                .is_some_and(|(s, _)| *s == task.seq)
+                            {
+                                state.in_flight.remove(&task.key);
+                            }
+                        }
+                        ids.release(&task.key, task.seq);
+                        if write_err {
+                            calls.cancel_all(&ids);
                             break;
                         }
                     })
             };
+            if let Err(err) = spawned {
+                {
+                    let mut state = self.lock();
+                    state.queue.retain(|t| t.seq != seq);
+                    if state.in_flight.get(&key).is_some_and(|(s, _)| *s == seq) {
+                        state.in_flight.remove(&key);
+                    }
+                    state.worker_started = false;
+                }
+                active_ids.release(&key, seq);
+                let why = format!("failed to spawn mailbox worker ({err}); nothing was done");
+                let _ = ask::write(
+                    writer,
+                    &jsonrpc_result(reply_id_on_err, tool_error_result(&why.into())),
+                );
+            }
         }
         true
     }
@@ -291,6 +322,7 @@ pub fn serve_io<R: BufRead, W: Write + Send>(
     socket: &Path,
 ) -> io::Result<()> {
     let writer = Mutex::new(writer);
+    let active_ids = ask::ActiveIds::default();
     // The calls of the question tool wait beside the other requests.
     let calls = ask::Calls::default();
     let mail_calls = MailCalls::default();
@@ -315,8 +347,16 @@ pub fn serve_io<R: BufRead, W: Write + Send>(
                         mail_calls.cancel(req_id);
                         None
                     }
-                    Ok(message) if calls.take(&message, socket.to_owned(), &writer, scope) => None,
-                    Ok(message) if mail_calls.take(&message, socket, &writer, scope) => None,
+                    Ok(message)
+                        if calls.take(&message, socket.to_owned(), &writer, scope, &active_ids) =>
+                    {
+                        None
+                    }
+                    Ok(message)
+                        if mail_calls.take(&message, socket, &writer, scope, &active_ids) =>
+                    {
+                        None
+                    }
                     Ok(message) => handle_message(&message, socket),
                     Err(err) => Some(jsonrpc_error(
                         Value::Null,
@@ -338,7 +378,7 @@ pub fn serve_io<R: BufRead, W: Write + Send>(
             mail_calls.finish_gracefully();
         } else {
             // Stdin I/O error: abort pending/in-flight mail calls immediately.
-            mail_calls.cancel_all();
+            mail_calls.cancel_all(&active_ids);
         }
         served
     })
@@ -1704,9 +1744,11 @@ mod tests {
         }
     }
 
+    type MultiPeerResponder = Arc<dyn Fn(usize, &Value) -> Option<Value> + Send + Sync>;
+
     fn spawn_multi_peer(
         sock_path: PathBuf,
-        reply_with: Option<Arc<dyn Fn(usize, &Value) -> Option<Value> + Send + Sync>>,
+        reply_with: Option<MultiPeerResponder>,
     ) -> (
         mpsc::Receiver<String>,
         mpsc::Receiver<()>,
