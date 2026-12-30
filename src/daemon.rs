@@ -20867,4 +20867,278 @@ while time.monotonic() < deadline:
             "pre_job (A) != post_job (B) makes this human turn UNKNOWN; even A's fresh Working->Done must NOT clear it"
         );
     }
+
+    fn run_queued_paste_status_change_case(label: &'static str, osc_body: &'static str, expected: crate::loops::AgentStatus) {
+        use crate::loops::{FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir(label);
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        let before_job = before.live_job.expect("live_job");
+        let pgid = before_job.job_id as i32;
+        let sub = state.register_subscriber();
+        state.set_asking(vec![]);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(move |_job| Some(format!("conv-{label}")))),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let term = Arc::clone(managed.transport.terminal());
+        let port = state.loop_tab_port(info.id).expect("port");
+        let conv = format!("conv-{label}");
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            &conv,
+            label,
+            60_000,
+        );
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let saw_span = Arc::new(AtomicBool::new(false));
+        let saw_span_cb = Arc::clone(&saw_span);
+        let saw_queued = Arc::new(Mutex::new(Vec::new()));
+        let saw_queued_cb = Arc::clone(&saw_queued);
+        let term_cb = Arc::clone(&term);
+        term.set_test_before_master_write_hook(Some(Box::new(move |queued| {
+            *saw_queued_cb.lock().unwrap_or_else(PoisonError::into_inner) = queued.to_vec();
+            if term_cb.test_guard_span_count() > 0 {
+                saw_span_cb.store(true, Ordering::Release);
+            }
+            let _ = entered_tx.try_send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+        })));
+
+        let typed_before = term.test_input_typed();
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        clock.set_ms(60_000);
+        handle.wake();
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("guarded paste must reach before_master_write_hook");
+
+        // Same job/generation, QuestionState::None, no stop: raw status transitions
+        // to Working/Blocked while the guarded paste is queued.
+        state.test_apply_osc_status(info.id, osc_body, Some(pgid));
+        let obs_changed = port.observe();
+        assert_eq!(obs_changed.live_job, Some(before_job));
+        assert_eq!(obs_changed.question, QuestionState::None);
+        assert_eq!(obs_changed.status, Some(expected));
+        assert!(obs_changed.report_seq > before.report_seq);
+
+        let _ = release_tx.try_send(());
+        let parked_after = handle.wait_until_parked(Duration::from_secs(2));
+        handle.stop_and_join();
+
+        let delivered = delivered_count_in_store(&store, &loop_id);
+        let typed_after = term.test_input_typed();
+        let seq_after = port.observe().report_seq;
+        let lock_free = state.try_acquire_loop_delivery_lock(info.id).is_some();
+        let queued_bytes = saw_queued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        state.remove_subscriber(&sub);
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            parked_after,
+            "{label}: scheduler must return to parked state after queued paste refusal"
+        );
+        assert!(saw_span.load(Ordering::Acquire));
+        assert_eq!(queued_bytes, b"\x1b[200~hello loop\x1b[201~");
+        assert_eq!(
+            delivered, 0,
+            "{label}: queued paste must not deliver after same-job status became {expected:?}"
+        );
+        assert_eq!(
+            typed_after, typed_before,
+            "{label}: queued guarded paste must write ZERO bytes after same-job status became {expected:?}"
+        );
+        assert_eq!(seq_after, obs_changed.report_seq);
+        assert!(lock_free);
+    }
+
+    fn run_queued_enter_status_change_case(label: &'static str, osc_body: &'static str, expected: crate::loops::AgentStatus) {
+        use crate::loops::{
+            AttemptOutcome, FileLoopStore, LoopEngine, LoopStore, LoopTabPort, QuestionState,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir(label);
+        let file_store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        let before_job = before.live_job.expect("live_job");
+        let pgid = before_job.job_id as i32;
+        let sub = state.register_subscriber();
+        state.set_asking(vec![]);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(move |_job| Some(format!("conv-{label}")))),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let term = Arc::clone(managed.transport.terminal());
+        let port = state.loop_tab_port(info.id).expect("port");
+        let conv = format!("conv-{label}");
+        let loop_id = seed_single_due_loop(
+            &file_store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            &conv,
+            label,
+            60_000,
+        );
+
+        let (save2_tx, save2_rx) = std::sync::mpsc::sync_channel(1);
+        let (save2_rel_tx, save2_rel_rx) = std::sync::mpsc::sync_channel(1);
+        let paused_store = Arc::new(PauseNthSaveStore::new(
+            file_store.clone(),
+            2,
+            save2_tx,
+            save2_rel_rx,
+        ));
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = Arc::clone(&paused_store) as Arc<dyn LoopStore>;
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        clock.set_ms(60_000);
+        handle.wake();
+        save2_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker must pause at pre-Enter save #2 after paste succeeded");
+
+        let (cr_entered_tx, cr_entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (cr_rel_tx, cr_rel_rx) = std::sync::mpsc::sync_channel(1);
+        let saw_cr_span = Arc::new(AtomicBool::new(false));
+        let saw_cr_span_cb = Arc::clone(&saw_cr_span);
+        let saw_cr = Arc::new(Mutex::new(Vec::new()));
+        let saw_cr_cb = Arc::clone(&saw_cr);
+        let term_cb = Arc::clone(&term);
+        term.set_test_before_master_write_hook(Some(Box::new(move |queued| {
+            *saw_cr_cb.lock().unwrap_or_else(PoisonError::into_inner) = queued.to_vec();
+            if term_cb.test_guard_span_count() > 0 {
+                saw_cr_span_cb.store(true, Ordering::Release);
+            }
+            let _ = cr_entered_tx.try_send(());
+            let _ = cr_rel_rx.recv_timeout(Duration::from_secs(3));
+        })));
+
+        let typed_before_cr = term.test_input_typed();
+        let _ = save2_rel_tx.try_send(());
+        cr_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("queued CR must reach before_master_write_hook");
+
+        state.test_apply_osc_status(info.id, osc_body, Some(pgid));
+        let obs_changed = port.observe();
+        assert_eq!(obs_changed.live_job, Some(before_job));
+        assert_eq!(obs_changed.question, QuestionState::None);
+        assert_eq!(obs_changed.status, Some(expected));
+        assert!(obs_changed.report_seq > before.report_seq);
+
+        let _ = cr_rel_tx.try_send(());
+        let parked_after = handle.wait_until_parked(Duration::from_secs(2));
+        handle.stop_and_join();
+
+        let typed_after = term.test_input_typed();
+        let lock_free = state.try_acquire_loop_delivery_lock(info.id).is_some();
+        let queued_cr = saw_cr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let raw_loaded = file_store
+            .load()
+            .expect("reload snapshot after queued CR status change");
+        let raw_delivered = raw_loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .map_or(0, |r| {
+                r.attempts
+                    .iter()
+                    .filter(|a| a.outcome == AttemptOutcome::Delivered)
+                    .count()
+            });
+        let raw_has_unknown = raw_loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .is_some_and(|r| {
+                r.attempts
+                    .iter()
+                    .any(|a| a.outcome == AttemptOutcome::UnknownAfterCrash)
+            });
+        let mut recovered = LoopEngine::new();
+        recovered
+            .recover_after_restart(raw_loaded.snapshot)
+            .expect("recover snapshot after queued CR status change");
+        let pending_review = recovered.get(&loop_id).expect("loop").pending_review;
+        let next_wake = recovered.next_wake_ms(120_000);
+        state.remove_subscriber(&sub);
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            parked_after,
+            "{label}: scheduler must return to parked state after queued CR refusal"
+        );
+        assert!(saw_cr_span.load(Ordering::Acquire));
+        assert_eq!(queued_cr, b"\r");
+        assert_eq!(
+            typed_after, typed_before_cr,
+            "{label}: queued CR must write ZERO bytes after same-job status became {expected:?}"
+        );
+        assert_eq!(raw_delivered, 0);
+        assert!(raw_has_unknown && pending_review && next_wake.is_none());
+        assert!(lock_free);
+    }
+
+    #[test]
+    fn queued_paste_refused_when_same_job_becomes_working() {
+        run_queued_paste_status_change_case(
+            "qstat-paste-work",
+            "state=working:app=claude-code",
+            crate::loops::AgentStatus::Working,
+        );
+    }
+
+    #[test]
+    fn queued_paste_refused_when_same_job_becomes_blocked() {
+        run_queued_paste_status_change_case(
+            "qstat-paste-blk",
+            "state=blocked:app=claude-code",
+            crate::loops::AgentStatus::Blocked,
+        );
+    }
+
+    #[test]
+    fn queued_enter_held_unknown_when_same_job_becomes_working() {
+        run_queued_enter_status_change_case(
+            "qstat-cr-work",
+            "state=working:app=claude-code",
+            crate::loops::AgentStatus::Working,
+        );
+    }
+
+    #[test]
+    fn queued_enter_held_unknown_when_same_job_becomes_blocked() {
+        run_queued_enter_status_change_case(
+            "qstat-cr-blk",
+            "state=blocked:app=claude-code",
+            crate::loops::AgentStatus::Blocked,
+        );
+    }
 }
