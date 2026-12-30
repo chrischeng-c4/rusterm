@@ -268,6 +268,23 @@ impl MsgQueue {
             .unwrap_or_default()
     }
 
+    pub(crate) fn count_for_tab(&self, tab_id: &str) -> usize {
+        self.tabs.get(tab_id).map_or(0, |q| q.messages.len())
+    }
+
+    pub(crate) fn has_retry_block(&self, tab_id: &str) -> bool {
+        self.tabs
+            .get(tab_id)
+            .is_some_and(|q| q.retry_at.is_some() || q.hold_until_idle)
+    }
+
+    pub(crate) fn oldest_queued_at_ms(&self, tab_id: &str) -> Option<u64> {
+        self.tabs
+            .get(tab_id)
+            .and_then(|q| q.messages.front())
+            .map(|m| m.queued_at_ms)
+    }
+
     pub(crate) fn tab_ids(&self) -> Vec<String> {
         self.tabs.keys().cloned().collect()
     }

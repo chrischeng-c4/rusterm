@@ -1536,6 +1536,7 @@ pub struct Rusterm {
     pub(crate) starts: start_on_show::Starts,
     pub(crate) awaited: held_text::Awaited,
     pub(crate) msg_queue: msg_queue::MsgQueue,
+    pub(crate) expanded_queued_msgs: std::collections::HashSet<u64>,
     pub(crate) refusals: held_text::Refusals,
     /// Why a tab did not resume its conversation, by tab id. For this run.
     pub(crate) notices: std::collections::HashMap<String, resume_notice::Notice>,
@@ -1691,6 +1692,7 @@ impl Rusterm {
             starts: Default::default(),
             awaited: Default::default(),
             msg_queue: Default::default(),
+            expanded_queued_msgs: Default::default(),
             refusals: Default::default(),
             notices: Default::default(),
             two_tabs_hidden: Default::default(),
@@ -1795,11 +1797,22 @@ impl Rusterm {
     /// When the elapsed time that the window shows changes next.
     fn next_tick(&self) -> Option<Instant> {
         let session = self.inspected()?;
-        if session.exit.is_none() && session.status == Status::Idle {
-            return None;
+        let now = (self.clock)();
+        let status_tick = if session.exit.is_none() && session.status == Status::Idle {
+            None
+        } else {
+            session
+                .status_since
+                .map(|since| inspector::next_change(since, now))
+        };
+        let queue_tick = (self.inspector_page == process_page::InspectorPage::Overview)
+            .then(|| self.msg_queue.oldest_queued_at_ms(&session.tab_id))
+            .flatten()
+            .map(|at_ms| msg_queue_view::next_wait_tick(at_ms, msg_queue_view::wall_now_ms(), now));
+        match (status_tick, queue_tick) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
-        let since = session.status_since?;
-        Some(inspector::next_change(since, (self.clock)()))
     }
 
     /// Whether a dialog or a menu is open.

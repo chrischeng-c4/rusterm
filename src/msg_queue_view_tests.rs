@@ -18,6 +18,28 @@ fn sample_msg(id: u64, sender: &str, text: &str, queued_at_ms: u64) -> QueuedMsg
     }
 }
 
+fn labels_of(state: Shared, session: Session) -> Vec<String> {
+    let weaved = weave_desktop::WeaveApp::new(
+        || {},
+        move |_| {
+            let session = session.clone();
+            move || {
+                state
+                    .0
+                    .with(|app| section(app, &session, state, &None))
+                    .unwrap_or_else(|| V::new(Node::new(Role::Group, "")))
+            }
+        },
+    );
+    let runtime = surface_app::Runtime::new(weaved).expect("runtime");
+    runtime
+        .dom()
+        .iter()
+        .map(|(_, node)| node.name().to_owned())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
 #[test]
 fn count_pill_is_hidden_when_empty_and_never_uses_amber() {
     assert!(count_pill("q-pill", 0).is_none());
@@ -92,6 +114,214 @@ fn section_is_implemented_and_contains_no_steer_controls() {
         ))
         .unwrap();
     let state = weave_reactive::signal(rusterm);
-    let built = state.0.with(|app| section(app, &session, state, &None));
-    assert!(built.is_some(), "section should render for queued messages");
+    let labels = labels_of(state, session);
+    let joined = labels.join(" ").to_ascii_lowercase();
+    assert!(joined.contains("layout check done."), "got: {joined}");
+    assert!(!joined.contains("steer"), "no steer text allowed: {joined}");
+}
+
+#[test]
+fn empty_many_and_long_states_render_without_steer() {
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-2".to_owned();
+    session.program = crate::Program::Claude;
+    session.reported = true;
+    session.status = Status::Running;
+
+    // Empty state
+    let empty_app = crate::resume_guard::tests::rusterm(vec![session.clone()]);
+    let empty_state = weave_reactive::signal(empty_app);
+    let empty_labels = labels_of(empty_state, session.clone());
+    assert!(empty_labels.iter().any(|l| l == "No queued messages."));
+
+    // Many (8+) state with scroll container
+    let mut many_app = crate::resume_guard::tests::rusterm(vec![session.clone()]);
+    let now = wall_now_ms();
+    for i in 1..=8 {
+        many_app
+            .msg_queue
+            .enqueue(QueuedMsg {
+                tab_id: "tab-2".to_owned(),
+                ..sample_msg(i, "worker-api", &format!("Item {i}"), now - i * 60_000)
+            })
+            .unwrap();
+    }
+    let many_state = weave_reactive::signal(many_app);
+    let many_labels = labels_of(many_state, session.clone());
+    assert!(many_labels.iter().any(|l| l == "Item 1"));
+    assert!(many_labels.iter().any(|l| l == "Item 8"));
+    assert!(!many_labels.join(" ").to_ascii_lowercase().contains("steer"));
+
+    // Long message (3 h+ wait)
+    let mut long_app = crate::resume_guard::tests::rusterm(vec![session.clone()]);
+    let long_body =
+        "Long queued message content for wrapping and expand/collapse testing. ".repeat(4);
+    long_app
+        .msg_queue
+        .enqueue(QueuedMsg {
+            tab_id: "tab-2".to_owned(),
+            ..sample_msg(99, "planner", &long_body, now - (3 * 3600 + 12 * 60) * 1000)
+        })
+        .unwrap();
+    let long_state = weave_reactive::signal(long_app);
+    let long_labels = labels_of(long_state, session);
+    assert!(long_labels.iter().any(|l| l == "Show more"));
+    assert!(long_labels
+        .iter()
+        .any(|l| l.contains("Waiting for a long time")));
+}
+
+#[cfg(target_os = "macos")]
+fn write_bmp(path: &std::path::Path, shot: &surface_wgpu::Capture) {
+    let mut file = b"BM".to_vec();
+    let length = 54 + shot.rgba.len() as u32;
+    for word in [length, 0, 54, 40, shot.width, shot.height] {
+        file.extend(word.to_le_bytes());
+    }
+    file.extend([1, 0, 32, 0]);
+    file.extend([0; 24]);
+    for row in shot.rgba.chunks(shot.width as usize * 4).rev() {
+        for pixel in row.chunks(4) {
+            file.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+    }
+    std::fs::write(path, file).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn capture_panel(name: &str, size: (f32, f32), setup: impl FnOnce(&mut Rusterm, &mut Session)) {
+    let out_dir = std::path::Path::new("work/part2-screenshots");
+    std::fs::create_dir_all(out_dir).unwrap();
+
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-shot".to_owned();
+    session.program = crate::Program::Claude;
+    session.reported = true;
+    session.status = Status::Running;
+    session.status_since = Some(Instant::now() - Duration::from_secs(240));
+    session.session_name = Some("console".to_owned());
+
+    let mut app = crate::resume_guard::tests::rusterm(vec![session.clone()]);
+    app.window = size;
+    app.inspector_open = true;
+    setup(&mut app, &mut session);
+    app.workspaces[0].sessions[0] = session.clone();
+
+    let state = weave_reactive::signal(app);
+    let weaved = weave_desktop::WeaveApp::new(
+        || {},
+        move |_| {
+            move || {
+                let app_view = state.0.with(|a| {
+                    let s = &a.workspaces[0].sessions[0];
+                    crate::inspector::panel(a, s, state, &None)
+                });
+                V::new(
+                    Node::new(Role::Group, "Root").styled(
+                        Style::row()
+                            .width(Length::Px(size.0))
+                            .height(Length::Px(size.1))
+                            .justify(Align::End)
+                            .background(crate::look::SURFACE),
+                    ),
+                )
+                .children([app_view])
+            }
+        },
+    );
+    let mut runtime = surface_app::Runtime::new(weaved).expect("a window");
+    runtime.set_viewport(size.0, size.1).expect("viewport");
+
+    let instance = wgpu::Instance::default();
+    let adapter =
+        pollster::block_on(surface_wgpu::Renderer::request(&instance, None)).expect("wgpu adapter");
+    let mut gpu = pollster::block_on(surface_wgpu::Renderer::new(
+        &adapter,
+        wgpu::TextureFormat::Rgba8Unorm,
+    ))
+    .expect("wgpu renderer");
+    for font in crate::fonts() {
+        gpu.text.add_font(font);
+    }
+    let mut list = None;
+    for _ in 0..4 {
+        list = Some(
+            runtime
+                .render_extended(size.0, size.1, &mut gpu.text)
+                .expect("frame"),
+        );
+    }
+    let shot = gpu
+        .capture_extended(
+            &list.expect("frame"),
+            size.0 as u32 * 2,
+            size.1 as u32 * 2,
+            2.,
+        )
+        .expect("capture");
+    write_bmp(&out_dir.join(format!("{name}.bmp")), &shot);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "writes headless Part 2 screenshots to work/part2-screenshots"]
+fn capture_part2_screenshots() {
+    let now = wall_now_ms();
+    capture_panel("empty", (320., 560.), |_, _| {});
+    capture_panel("single", (320., 560.), |app, _| {
+        app.msg_queue
+            .enqueue(QueuedMsg {
+                tab_id: "tab-shot".to_owned(),
+                ..sample_msg(
+                    1,
+                    "worker-ui",
+                    "Layout check finished cleanly.",
+                    now - 45_000,
+                )
+            })
+            .unwrap();
+    });
+    capture_panel("many", (320., 620.), |app, _| {
+        for i in 1..=9 {
+            app.msg_queue
+                .enqueue(QueuedMsg {
+                    tab_id: "tab-shot".to_owned(),
+                    ..sample_msg(
+                        i,
+                        if i % 2 == 0 {
+                            "worker-api"
+                        } else {
+                            "worker-ui"
+                        },
+                        &format!("Queued update #{i} waiting for turn end."),
+                        now - i * 90_000,
+                    )
+                })
+                .unwrap();
+        }
+    });
+    capture_panel("long", (320., 620.), |app, _| {
+        let body = "This is a long queued message demonstrating three-line collapsing with an inline Show more toggle, plus a calm long-wait indicator after three hours without using amber. ".repeat(2);
+        app.msg_queue
+            .enqueue(QueuedMsg {
+                tab_id: "tab-shot".to_owned(),
+                ..sample_msg(10, "planner", &body, now - (3 * 3600 + 12 * 60) * 1000)
+            })
+            .unwrap();
+        app.msg_queue
+            .enqueue(QueuedMsg {
+                tab_id: "tab-shot".to_owned(),
+                ..sample_msg(11, "planner", &body, now - 4 * 60_000)
+            })
+            .unwrap();
+        app.expanded_queued_msgs.insert(11);
+    });
+    capture_panel("narrow", (360., 560.), |app, _| {
+        app.msg_queue
+            .enqueue(QueuedMsg {
+                tab_id: "tab-shot".to_owned(),
+                ..sample_msg(20, "worker-ui", "Narrow overlay preview.", now - 120_000)
+            })
+            .unwrap();
+    });
 }

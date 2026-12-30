@@ -430,12 +430,25 @@ pub(crate) fn toggle_button(app: &Rusterm, state: Shared, ui: &Ui) -> V {
         );
         children.push(dot);
     }
-    V::new(
+    let queued = app
+        .current()
+        .and_then(crate::Workspace::current)
+        .map_or(0, |session| app.msg_queue.count_for_tab(&session.tab_id));
+    let toggle = V::new(
         crate::look::focusable(Role::Button, "Toggle Inspector", style).id("inspector-toggle-btn"),
     )
     .children(children)
     .cursor(surface_app::CursorStyle::Pointer)
-    .on_press(toggle_inspector(state, ui))
+    .on_press(toggle_inspector(state, ui));
+    if let Some(pill) = crate::msg_queue_view::count_pill("inspector-queue-count", queued) {
+        group(
+            "",
+            Style::row().gap(6.).align(Align::Center),
+            [toggle, pill],
+        )
+    } else {
+        toggle
+    }
 }
 
 /// A named box, so that a test and a screen reader can find a part.
@@ -926,6 +939,7 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
     let below_status = parts.len();
     parts.extend(task(session));
     parts.extend(subtasks(session));
+    parts.extend(crate::msg_queue_view::section(app, session, state, ui));
     parts.extend(crate::context_view::parts(app, session));
     parts.extend(crate::start_claude_view::parts(app, session, state, ui));
     parts.extend(changes(app, session));
