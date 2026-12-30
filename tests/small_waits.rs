@@ -488,10 +488,7 @@ fn explicit_profile_removal_child_reopen_helper() {
         "child handoff dir must have mode 0700"
     );
     let expected_name_prefix = format!("rt-small-saved-intent-{ppid}-");
-    let dir_name = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
+    let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     assert!(
         dir_name.starts_with(&expected_name_prefix),
         "unexpected child handoff dir name: {dir_name:?}"

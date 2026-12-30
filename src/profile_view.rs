@@ -1093,6 +1093,10 @@ fn remove_when_idle(state: Shared, ui: &Ui, idle: bool) -> Action {
             }
             h.select_profile(0);
             let removed = h.profiles.remove(index);
+            if !h.pending_mail_deactivations.contains(&removed.profile.id) {
+                h.pending_mail_deactivations
+                    .push(removed.profile.id.clone());
+            }
             if let Some(s) = &ui {
                 s.deactivate_mail_profile(&removed.profile.id);
             }

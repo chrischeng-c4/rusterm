@@ -126,6 +126,10 @@ pub(crate) struct Saved {
     /// The switch of `claude_tab` is off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain_terminal: bool,
+    /// Explicitly removed profile IDs waiting for durable mailbox deactivation
+    /// across restarts (#502). Empty when none are pending; older files load cleanly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_mail_deactivations: Vec<String>,
 }
 
 impl std::ops::Deref for Saved {
@@ -567,6 +571,7 @@ mod tests {
             profile_index: 0,
             inspector_open: false,
             plain_terminal: false,
+            pending_mail_deactivations: Vec::new(),
             active: SavedDesk {
                 filter: String::new(),
                 profile: Default::default(),

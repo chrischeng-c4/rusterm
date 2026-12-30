@@ -243,6 +243,8 @@ fn next_root_epoch(dir: &Path) -> u64 {
     *entry
 }
 
+type DeactivationAckSink = Arc<dyn Fn(Vec<String>) + Send + Sync>;
+
 struct HubShared {
     channel: String,
     store_dir: Option<PathBuf>,
@@ -251,6 +253,7 @@ struct HubShared {
     /// yet dequeued by the worker.
     in_flight: std::sync::atomic::AtomicUsize,
     inner: Mutex<HubInner>,
+    ack_sink: Mutex<Option<DeactivationAckSink>>,
 }
 
 impl HubShared {
@@ -322,6 +325,20 @@ impl HubShared {
             inner.snapshot.active_profiles.clone(),
             inner.snapshot.routes.clone(),
         ))
+    }
+
+    fn notify_deactivation_ack(&self, committed: Vec<String>) {
+        if committed.is_empty() {
+            return;
+        }
+        let sink = self
+            .ack_sink
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(sink) = sink {
+            sink(committed);
+        }
     }
 
     fn verify_same_generation(
@@ -632,6 +649,7 @@ impl LiveMailHub {
                 overflow_pending: false,
                 closed: false,
             }),
+            ack_sink: Mutex::new(None),
         });
         let worker_shared = Arc::downgrade(&shared);
         #[cfg(test)]
@@ -871,6 +889,61 @@ impl LiveMailHub {
                     }
                 }
             }
+        }
+    }
+
+    /// Attaches a UI callback notified when explicitly removed profile IDs have
+    /// been durably deactivated (or confirmed to have no initialized mailbox DB).
+    pub fn set_deactivation_ack_sink(&self, sink: Arc<dyn Fn(Vec<String>) + Send + Sync>) {
+        *self
+            .shared
+            .ack_sink
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
+    }
+
+    /// Seeds explicitly removed profile IDs restored from `Saved` into the
+    /// per-root pending registry and immediately enqueues a non-blocking sync
+    /// so restarts finish pending deactivations even without new `mail.*` traffic.
+    pub fn seed_pending_deactivations(&self, profile_ids: &[String]) {
+        let valid: Vec<String> = profile_ids
+            .iter()
+            .filter(|p| !p.trim().is_empty() && !p.contains('\0'))
+            .cloned()
+            .collect();
+        if valid.is_empty() {
+            return;
+        }
+        if let Some(dir) = self.shared.store_dir.as_deref() {
+            for pid in &valid {
+                record_root_deactivation(dir, pid);
+            }
+        }
+        let sync_payload = {
+            let mut inner = self
+                .shared
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for pid in &valid {
+                inner.snapshot.active_profiles.retain(|p| p != pid);
+                for route in &mut inner.snapshot.routes {
+                    if route.profile_id == *pid {
+                        route.open = false;
+                    }
+                }
+            }
+            let next_lifecycle = (
+                inner.snapshot.active_profiles.clone(),
+                inner.snapshot.routes.clone(),
+            );
+            inner.prev_lifecycle = Some(next_lifecycle.clone());
+            inner.lifecycle_gen = inner.lifecycle_gen.saturating_add(1);
+            (!inner.closed && self.shared.store_dir.is_some())
+                .then_some((inner.lifecycle_gen, next_lifecycle))
+        };
+        if let Some((gen, (profiles, routes))) = sync_payload {
+            self.enqueue_sync(gen, profiles, routes);
         }
     }
 
@@ -1215,6 +1288,10 @@ fn run_sync_job(
         Ok(_) => return pending_deact.is_empty(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             shared.ack_lifecycle_gen(gen);
+            if !pending_deact.is_empty() {
+                ack_root_deactivations(shared.store_dir.as_deref(), &pending_deact);
+                shared.notify_deactivation_ack(pending_deact);
+            }
             return true;
         }
         Err(_) => return pending_deact.is_empty(),
@@ -1236,6 +1313,7 @@ fn run_sync_job(
     }) {
         Ok(committed_deact) => {
             ack_root_deactivations(shared.store_dir.as_deref(), &committed_deact);
+            shared.notify_deactivation_ack(committed_deact);
             if shared.is_current_authority() {
                 shared.ack_lifecycle_gen(gen);
             }
@@ -1301,6 +1379,7 @@ fn run_mail_job(
         }
     };
     ack_root_deactivations(shared.store_dir.as_deref(), &committed_deact);
+    shared.notify_deactivation_ack(committed_deact);
     #[cfg(test)]
     fire_hub_hook(worker_hook, HubTestPoint::AfterReconcileBeforeMailRpc);
     struct HubAuthority<'a> {

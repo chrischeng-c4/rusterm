@@ -1649,6 +1649,9 @@ pub struct Rusterm {
     pub features: GlobalFeatureFlags,
     /// Tabs opened from now on get no Rusterm skills and no startup text.
     pub plain_terminal: bool,
+    /// Explicitly removed profile IDs waiting for durable mailbox deactivation
+    /// across restarts (#502).
+    pub pending_mail_deactivations: Vec<String>,
 }
 
 /// The size of the window until the host says another.
@@ -1734,6 +1737,7 @@ impl Rusterm {
             inspector_open: false,
             inspector_overlay_open: false,
             plain_terminal: false,
+            pending_mail_deactivations: Vec::new(),
             inspector_page: Default::default(),
             changes: Default::default(),
             context: Default::default(),
@@ -2712,6 +2716,7 @@ impl Rusterm {
             font_size,
             inspector_open: self.inspector_open,
             plain_terminal: self.plain_terminal,
+            pending_mail_deactivations: self.pending_mail_deactivations.clone(),
         }
     }
     fn save_desk(&self, desk: &ProfileState) -> SavedDesk {
@@ -3875,6 +3880,10 @@ fn window(
             .map(restart_window::tab_ids)
             .unwrap_or_default();
         let kept_for_dedupe = kept.clone();
+        let startup_pending_deactivations = kept
+            .as_ref()
+            .map(|s| s.pending_mail_deactivations.clone())
+            .unwrap_or_default();
         let status = found
             .map(|(_, status)| status)
             .filter(|_| sessions.is_daemon_connected());
@@ -3889,6 +3898,7 @@ fn window(
             h.daemon_pid = sessions.daemon_pid();
             h
         };
+        rusterm.pending_mail_deactivations = startup_pending_deactivations.clone();
         rusterm.panel.tx = Some(profile_tx);
         let (resume_tx, watched) = cx.channel();
         rusterm.resume_tx = Some(resume_tx);
@@ -4151,9 +4161,22 @@ fn window(
             mail_channel.clone(),
             sessions.mail_root().map(Path::to_path_buf),
         );
+        let (mail_deact_ack_tx, mail_deact_ack_rx) = cx.channel::<Vec<String>>();
+        mail_hub.set_deactivation_ack_sink(Arc::new(move |committed| {
+            let _ = mail_deact_ack_tx.send(committed);
+        }));
         mail_hub
             .update_snapshot(state.with(|h| collect_mail_snapshot(h, &sessions, &mail_channel)));
+        if !startup_pending_deactivations.is_empty() {
+            mail_hub.seed_pending_deactivations(&startup_pending_deactivations);
+        }
         sessions.set_mail_hub(Arc::clone(&mail_hub));
+        cx.receive(mail_deact_ack_rx, move |committed| {
+            set_state.update(|h| {
+                h.pending_mail_deactivations
+                    .retain(|pid| !committed.contains(pid));
+            });
+        });
         {
             let mail_sessions = Rc::clone(&sessions);
             effect(move || {
@@ -9206,6 +9229,7 @@ mod tests {
             profile_index: 0,
             inspector_open: false,
             plain_terminal: false,
+            pending_mail_deactivations: Vec::new(),
             active: SavedDesk {
                 filter: String::new(),
                 profile: Default::default(),
@@ -10032,6 +10056,7 @@ mod tests {
             profile_index: 0,
             inspector_open: false,
             plain_terminal: false,
+            pending_mail_deactivations: Vec::new(),
             active: SavedDesk {
                 filter: String::new(),
                 profile: Default::default(),
@@ -10128,6 +10153,7 @@ mod tests {
             profile_index: 0,
             inspector_open: false,
             plain_terminal: false,
+            pending_mail_deactivations: Vec::new(),
             active: SavedDesk {
                 filter: String::new(),
                 profile: Default::default(),
