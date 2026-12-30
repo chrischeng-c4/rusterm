@@ -2816,3 +2816,96 @@ fn review8_1_no_lock_file_when_empty_and_two_windows_lazy_lock() {
     assert_eq!(t2.calls.load(Ordering::Acquire), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn review9_1_late_lock_backs_off_when_saved_queue_exists() {
+    let dir = temp_dir("rusterm-mq-r9-late-lock");
+    let now = Instant::now();
+
+    // Window B starts first with no saved queue (no lock file created yet).
+    let mut session_b = crate::resume_guard::tests::tab(None, None);
+    session_b.tab_id = "tab-b".to_owned();
+    session_b.live = Some(20);
+    session_b.program = Program::Claude;
+    session_b.reported = true;
+    session_b.status = Status::Idle;
+    let mut win_b = crate::resume_guard::tests::rusterm(vec![session_b]);
+    let loaded_b = win_b.start_msg_queue_from_disk(&dir, now);
+    assert!(loaded_b.queued.is_empty());
+    assert!(!dir.join(LOCK_FILE).exists());
+    assert!(win_b.msg_queue.store_dir().is_none());
+
+    // Window A opens on the same folder, saves a queued message, and exits.
+    let mut win_a =
+        crate::resume_guard::tests::rusterm(vec![crate::resume_guard::tests::tab(None, None)]);
+    let _ = win_a.start_msg_queue_from_disk(&dir, now);
+    win_a
+        .msg_queue
+        .enqueue(sample(101, "tab-a", Some(1), "from-a"))
+        .unwrap();
+    let dir_a = win_a.msg_queue.ensure_store_dir().expect("win_a owns lock");
+    assert_eq!(dir_a, dir);
+    win_a.msg_queue.save_for_restart(&dir_a).unwrap();
+    let before_bytes = std::fs::read(dir.join(RESTART_FILE)).unwrap();
+    drop(win_a);
+
+    // Window B now gets its first message, sends and delivers it, and ends.
+    let entered_b = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_b = Arc::new((Mutex::new(true), Condvar::new()));
+    let transport_b = Arc::new(GatedDeliveryTransport {
+        calls: AtomicUsize::new(0),
+        entered: Arc::clone(&entered_b),
+        release: Arc::clone(&release_b),
+    });
+    let woke_b = Arc::new(AtomicUsize::new(0));
+    let woke_b_tx = Arc::clone(&woke_b);
+    let (mut h_b, s_b, sessions_b) =
+        crate::resume_guard::tests::open_with(win_b, None, move |cx, state| {
+            let (tx, rx) = cx.channel();
+            cx.receive(rx, move |told| {
+                if matches!(told, Told::TextsAreLate) {
+                    woke_b_tx.fetch_add(1, Ordering::AcqRel);
+                }
+            });
+            state.1.update(|r| r.starts.tx = Some(tx));
+        });
+    sessions_b.insert_test_transport(
+        20,
+        "tab-b",
+        Arc::clone(&transport_b) as Arc<dyn SessionTransport>,
+    );
+    let mut msg_b = sample(202, "tab-b", Some(2), "from-b");
+    msg_b.expected_live = Some(20);
+    s_b.1.update(|r| {
+        r.msg_queue.enqueue(msg_b).unwrap();
+        r.move_queued_messages(&sessions_b);
+    });
+    let limit = Instant::now() + Duration::from_secs(2);
+    while s_b
+        .0
+        .with(|r| matches!(r.msg_queue.phase_of("tab-b"), Phase::Saving(_) | Phase::HandingOver(_)))
+        && Instant::now() < limit
+    {
+        h_b.take_wake(Duration::from_millis(10));
+        s_b.1.update(|r| r.move_queued_messages(&sessions_b));
+    }
+    assert_eq!(transport_b.calls.load(Ordering::Acquire), 1);
+    assert!(
+        s_b.0.with(|r| r.msg_queue.store_dir()).is_none(),
+        "window B must give up the lock and stay in memory when A's file exists"
+    );
+    drop((h_b, s_b, sessions_b));
+
+    // Window A's saved queue file must be unchanged byte for byte.
+    let after_bytes = std::fs::read(dir.join(RESTART_FILE)).unwrap();
+    assert_eq!(after_bytes, before_bytes);
+
+    // Window C starts and gets window A's message once.
+    let mut win_c =
+        crate::resume_guard::tests::rusterm(vec![crate::resume_guard::tests::tab(None, None)]);
+    let loaded_c = win_c.start_msg_queue_from_disk(&dir, now);
+    assert_eq!(loaded_c.queued.len(), 1);
+    assert_eq!(loaded_c.queued[0].id, 101);
+    assert_eq!(loaded_c.queued[0].raw_message, "from-a");
+    let _ = std::fs::remove_dir_all(&dir);
+}
