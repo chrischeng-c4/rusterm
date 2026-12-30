@@ -16220,4 +16220,351 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn scheduler_wakes_waiting_loop_on_draft_clear_even_when_sibling_old_conv_stops() {
+        use crate::loops::{
+            AttemptOutcome, BoxState, CallerContext, FileLoopStore, LoopBinding, LoopEngine,
+            LoopStore, LoopTabPort, NewLoopSpec,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("park-mixed-stop-wait");
+        let sentinel = dir.join("clear-draft");
+        let allow_echo = dir.join("allow-echo");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let state = Arc::new(DaemonState::new());
+        let (info, before) =
+            spawn_draft_clear_responder_in_daemon(&state, &sentinel, &allow_echo, "conv-new");
+        let port = state.loop_tab_port(info.id).expect("port");
+
+        // Seed TWO due loops on the same tab:
+        // 1. Old conversation -> hits `GateDecision::Stop`.
+        // 2. Live conversation -> hits `GateDecision::Wait` on draft `my draft`.
+        let caller = CallerContext {
+            channel: before.channel.clone(),
+            profile: before.profile.clone(),
+            verified: true,
+        };
+        let mut seed = LoopEngine::new();
+        let old_rec = seed
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: before.channel.clone(),
+                        profile: before.profile.clone(),
+                        tab_id: before.tab_id.clone(),
+                        conversation_id: "conv-old".to_owned(),
+                    },
+                    label: "old-conv".to_owned(),
+                    prompt: "stale loop".to_owned(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("seed old-conv loop");
+        let new_rec = seed
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: before.channel.clone(),
+                        profile: before.profile.clone(),
+                        tab_id: before.tab_id.clone(),
+                        conversation_id: "conv-new".to_owned(),
+                    },
+                    label: "new-conv".to_owned(),
+                    prompt: "hello loop".to_owned(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("seed new-conv loop");
+        let old_id = old_rec.id;
+        let new_id = new_rec.id;
+        store
+            .save(&seed.snapshot())
+            .expect("persist both due loops");
+
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+
+        // Verify persisted wait metadata for the surviving loop while parked.
+        let parked = store.load().expect("load parked mixed snapshot");
+        let new_parked = parked
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == new_id)
+            .expect("surviving new-conv record");
+        assert_eq!(
+            new_parked.waiting_reason.as_deref(),
+            Some("等你清空輸入"),
+            "surviving loop must persist exact waiting_reason"
+        );
+        assert_eq!(new_parked.next_due_ms, 60_000);
+        assert_eq!(
+            new_parked.orig_due_ms,
+            Some(60_000),
+            "surviving loop must preserve orig_due_ms=60000"
+        );
+        assert_eq!(new_parked.missed_count, 1);
+        assert!(new_parked.attempts.is_empty());
+
+        let old_parked = parked
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == old_id)
+            .expect("old-conv record must still exist as stopped");
+        assert!(
+            old_parked.paused_individual,
+            "old-conv sibling must be paused_individual"
+        );
+        assert_eq!(
+            old_parked.waiting_reason.as_deref(),
+            Some("分頁對話已變更"),
+            "old-conv sibling must record exact waiting_reason"
+        );
+        assert_eq!(
+            old_parked.attempts.len(),
+            1,
+            "old-conv sibling must persist exactly 1 Stopped attempt"
+        );
+        assert_eq!(old_parked.attempts[0].outcome, AttemptOutcome::Stopped);
+        assert!(
+            old_parked
+                .attempts
+                .iter()
+                .all(|a| a.outcome != AttemptOutcome::Delivered),
+            "old-conv sibling must never have Delivered"
+        );
+
+        // Trigger draft clear via PTY redraw (NO new OSC, NO manual wake).
+        fs::write(&sentinel, b"1").expect("write clear-draft sentinel");
+        let clear_dl = Instant::now() + Duration::from_secs(2);
+        while !matches!(port.observe().box_state, BoxState::Empty) {
+            assert!(
+                Instant::now() < clear_dl,
+                "timed out waiting for draft clear"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            port.observe().report_seq,
+            before.report_seq,
+            "draft clear redraw must not emit a new OSC status report"
+        );
+        fs::write(&allow_echo, b"1").expect("release echo gate");
+
+        let deliver_dl = Instant::now() + Duration::from_secs(2);
+        while port.observe().report_seq == before.report_seq && Instant::now() < deliver_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let seq_after = port.observe().report_seq;
+        handle.stop_and_join();
+        let final_snap = store.load().expect("reload final mixed snapshot").snapshot;
+        let new_delivered = final_snap
+            .records
+            .iter()
+            .find(|r| r.id == new_id)
+            .map_or(0, |r| {
+                r.attempts
+                    .iter()
+                    .filter(|a| a.outcome == AttemptOutcome::Delivered)
+                    .count()
+            });
+        let old_delivered = final_snap
+            .records
+            .iter()
+            .find(|r| r.id == old_id)
+            .map_or(0, |r| {
+                r.attempts
+                    .iter()
+                    .filter(|a| a.outcome == AttemptOutcome::Delivered)
+                    .count()
+            });
+        state.shutdown();
+        let _ = fs::remove_file(&allow_echo);
+        let _ = fs::remove_file(&sentinel);
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(old_delivered, 0, "old-conv loop must never deliver");
+        assert_eq!(
+            new_delivered, 1,
+            "sibling GateDecision::Stop must not suppress input-clear watch for waiting live-conv loop"
+        );
+        assert!(seq_after > before.report_seq);
+    }
+
+    #[test]
+    fn scheduler_wakes_and_delivers_once_when_buffered_human_enter_replays_on_lock_drop() {
+        use crate::loops::{BoxState, FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("park-replay-cr");
+        let human_received = dir.join("human-received");
+        let allow_echo = dir.join("allow-echo");
+        let human_received_s = human_received.to_string_lossy();
+        let allow_echo_s = allow_echo.to_string_lossy();
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let state = Arc::new(DaemonState::new());
+        let edge = "─".repeat(80);
+        let inner = format!(
+            "stty -echo -icanon -isig -icrnl min 0 time 20 || {{ printf '\\033[2;1H\\033[K❯ STTY_FAILED\\033[2;14H'; exit 1; }}; \
+             printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ \\r\\n%s\\r\\nready\\033[2;3H' '{edge}' '{edge}'; \
+             pre=$(dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
+             if [ \"$pre\" = '780d' ]; then \
+               printf '1' > '{human_received_s}'; \
+             else \
+               printf '\\033[2;1H\\033[K❯ PRE_MISMATCH\\033[2;15H'; \
+             fi; \
+             got=$(dd bs=1 count=22 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
+             if [ \"$got\" = '1b5b3230307e68656c6c6f206c6f6f701b5b3230317e' ]; then \
+               j=0; while [ ! -f '{allow_echo_s}' ] && [ $j -lt 500 ]; do sleep 0.01; j=$((j+1)); done; \
+               if [ -f '{allow_echo_s}' ]; then \
+                 printf '\\033[2;1H\\033[K❯ hello loop\\033[2;13H'; \
+               else \
+                 printf '\\033[2;1H\\033[K❯ ECHO_GATE_TIMEOUT\\033[2;20H'; \
+               fi; \
+             else \
+               printf '\\033[2;1H\\033[K❯ PASTE_MISMATCH\\033[2;17H'; \
+             fi; \
+             cr=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
+             if [ \"$cr\" = '0d' ]; then \
+               printf '\\033]7501;state=working:app=claude-code\\007\\033[2;1H\\033[K❯ \\033[2;3H'; \
+             fi; \
+             exec /bin/cat"
+        );
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
+            "-c",
+            "set -m; /bin/sh -c \"$1\" rusterm-fg",
+            "rusterm-shell",
+            &inner,
+        ]);
+        options.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn replay-cr responder");
+        let before = wait_for_responder_ready(&state, &info, true);
+        state.set_loop_question_state(info.id, QuestionState::None);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-replay-cr".to_owned()))),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let port = state.loop_tab_port(info.id).expect("port");
+
+        // Form a real HalfLine before parking the due loop.
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"x"),
+            DaemonResponse::Ok
+        ));
+        assert!(matches!(port.observe().box_state, BoxState::HalfLine));
+
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-replay-cr",
+            "park-replay-cr",
+            60_000,
+        );
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+        let parked = store.load().expect("load parked replay-cr snapshot");
+        let parked_rec = parked
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .expect("parked loop");
+        assert_eq!(
+            parked_rec.waiting_reason.as_deref(),
+            Some("偵測到未送出的半行輸入"),
+            "held replay loop must persist exact waiting_reason"
+        );
+        assert_eq!(parked_rec.next_due_ms, 60_000);
+        assert_eq!(parked_rec.orig_due_ms, Some(60_000));
+        assert_eq!(parked_rec.missed_count, 1);
+        assert!(parked_rec.attempts.is_empty());
+
+        // Hold delivery lock while human Enter arrives -> buffered, half_written stays true.
+        let guard = state
+            .try_acquire_loop_delivery_lock(info.id)
+            .expect("acquire delivery lock");
+        let seq_before_cr = managed.transport.user_input_seq();
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"\r"),
+            DaemonResponse::Ok
+        ));
+        assert_eq!(
+            managed.transport.user_input_seq(),
+            seq_before_cr + 1,
+            "buffered human Enter must increment user_input_seq by exactly 1"
+        );
+        assert!(
+            managed.transport.user_half_written(),
+            "half_written must remain true while buffered CR awaits lock drop"
+        );
+        assert!(
+            !human_received.exists(),
+            "human-received marker must NOT exist before delivery lock is dropped"
+        );
+
+        // Drop guard to replay buffered CR (NO new OSC, NO clock move, NO manual wake).
+        drop(guard);
+        let human_dl = Instant::now() + Duration::from_secs(2);
+        while !human_received.exists() {
+            assert!(
+                Instant::now() < human_dl,
+                "timed out waiting for exact 780d after buffered CR replay"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            managed.transport.user_input_seq(),
+            seq_before_cr + 1,
+            "replaying buffered human CR must not double-count user_input_seq"
+        );
+        assert!(
+            !managed.transport.user_half_written(),
+            "replayed human CR must clear user_half_written"
+        );
+        assert!(matches!(port.observe().box_state, BoxState::Empty));
+        assert_eq!(
+            port.observe().report_seq,
+            before.report_seq,
+            "replayed human CR must not emit a new OSC status report"
+        );
+        fs::write(&allow_echo, b"1").expect("release echo gate");
+
+        let deliver_dl = Instant::now() + Duration::from_secs(2);
+        while port.observe().report_seq == before.report_seq && Instant::now() < deliver_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let seq_after = port.observe().report_seq;
+        handle.stop_and_join();
+        let delivered = delivered_count_in_store(&store, &loop_id);
+        state.shutdown();
+        let _ = fs::remove_file(&allow_echo);
+        let _ = fs::remove_file(&human_received);
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(
+            delivered, 1,
+            "scheduler must wake and deliver once after buffered human CR replays on lock drop"
+        );
+        assert!(seq_after > before.report_seq);
+    }
 }
