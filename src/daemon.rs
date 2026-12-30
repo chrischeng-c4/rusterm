@@ -6877,4 +6877,394 @@ mod tests {
             "legacy daemon fallback must deliver exact bracketed MSG + Enter"
         );
     }
+
+    #[test]
+    fn deliver_message_respects_met_program_and_refuses_when_daemon_program_differs() {
+        let capture = CaptureFile::new("msg-met-mismatch");
+        let state = Arc::new(DaemonState::new());
+        let info = spawn_empty_msg_capture_box(&state, &capture);
+        let (sock_guard, stop, server) =
+            spawn_test_daemon_socket(Arc::clone(&state), "msg-met-mismatch");
+
+        let client = Arc::new(
+            crate::daemon_client::DaemonClient::connect_any_version(&sock_guard.sock)
+                .expect("connect test daemon client"),
+        );
+        let queue = crate::tab_input::Queue::new(&client, info.id, Arc::new(NoopTabHeard));
+        let seq_before = state.get_transport(info.id).expect("t").user_input_seq();
+
+        // Original window message met "other-agent", while live daemon tab runs "claude-code".
+        let met = crate::deliver::Met::default();
+        let _ = met.set("other-agent".to_owned());
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let msg = crate::deliver::Message {
+            text: "MSG".into(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now() - Duration::from_secs(1),
+            whom: crate::deliver::For::Anyone,
+            met,
+        };
+        queue
+            .put(crate::tab_input::Change::Message {
+                message: msg,
+                reply: reply_tx,
+            })
+            .expect("enqueue Change::Message");
+        let ans = reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reply received");
+        let seq_after = state.get_transport(info.id).expect("t").user_input_seq();
+        let received = capture.wait_for_len(1, Duration::from_millis(200));
+
+        drop(queue);
+        drop(client);
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+        state.shutdown();
+        drop(sock_guard);
+
+        assert_eq!(seq_after, seq_before);
+        assert!(
+            matches!(ans, crate::deliver::Answer::Not { .. }),
+            "DeliverMessage must refuse when original met program differs from live daemon app (got {ans:?})"
+        );
+        assert!(
+            received.is_empty(),
+            "DeliverMessage must send 0 bytes when original met program differs from live daemon app"
+        );
+    }
+
+    #[test]
+    fn deliver_message_with_mid_flight_cancelled_call_before_daemon_lock_must_not_send() {
+        run_deliver_message_cancel_proxy_case("msg-mid-cancel", true);
+    }
+
+    #[test]
+    fn deliver_message_through_same_proxy_without_cancel_delivers_once() {
+        run_deliver_message_cancel_proxy_case("msg-proxy-ok", false);
+    }
+
+    fn run_deliver_message_cancel_proxy_case(label: &str, cancel_in_flight: bool) {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let capture = CaptureFile::new(label);
+        let state = Arc::new(DaemonState::new());
+        let info = spawn_empty_msg_capture_box(&state, &capture);
+        let (real_guard, real_stop, real_server) =
+            spawn_test_daemon_socket(Arc::clone(&state), &format!("{label}-real"));
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!("/tmp/rlc-{}-{n}", std::process::id()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("create 0700 cancel proxy dir");
+        let proxy_guard = SocketDirGuard {
+            sock: dir.join("p.sock"),
+            dir,
+        };
+        let listener = UnixListener::bind(&proxy_guard.sock).expect("bind cancel proxy");
+        listener.set_nonblocking(true).expect("nonblocking proxy");
+
+        let reached_deliver = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_deliver = Arc::new((Mutex::new(false), Condvar::new()));
+        let upstream_finished_deliver = Arc::new(AtomicBool::new(false));
+        let reached_srv = Arc::clone(&reached_deliver);
+        let release_srv = Arc::clone(&release_deliver);
+        let finished_srv = Arc::clone(&upstream_finished_deliver);
+        let proxy_stop = Arc::new(AtomicBool::new(false));
+        let proxy_stop_srv = Arc::clone(&proxy_stop);
+        let real_sock = real_guard.sock.clone();
+        let outer_deadline = Instant::now() + Duration::from_secs(8);
+        let proxy = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !proxy_stop_srv.load(Ordering::Acquire) && Instant::now() < outer_deadline {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        let Ok(upstream) = UnixStream::connect(&real_sock) else {
+                            continue;
+                        };
+                        let _ = client.set_nonblocking(false);
+                        let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+                        let _ = client.set_write_timeout(Some(Duration::from_secs(3)));
+                        // Allow up to 3s for real daemon `try_now` (150ms QUIET/BEFORE_ENTER)
+                        // while bounding total worker lifetime by `outer_deadline` (8s).
+                        let _ = upstream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = upstream.set_write_timeout(Some(Duration::from_secs(3)));
+                        let reached = Arc::clone(&reached_srv);
+                        let release = Arc::clone(&release_srv);
+                        let finished = Arc::clone(&finished_srv);
+                        let stop_w = Arc::clone(&proxy_stop_srv);
+                        workers.push(thread::spawn(move || {
+                            let Ok(client_clone) = client.try_clone() else {
+                                return;
+                            };
+                            let Ok(upstream_clone) = upstream.try_clone() else {
+                                return;
+                            };
+                            let mut requests = BufReader::new(client_clone);
+                            let mut answers = BufReader::new(upstream_clone);
+                            let (mut client, mut upstream) = (client, upstream);
+                            let (mut req_line, mut resp_line) = (String::new(), String::new());
+                            while !stop_w.load(Ordering::Acquire) && Instant::now() < outer_deadline
+                            {
+                                match requests.read_line(&mut req_line) {
+                                    Ok(0) => break,
+                                    Ok(_) => {
+                                        let is_deliver =
+                                            req_line.contains(r#""op":"deliver_message""#);
+                                        if is_deliver {
+                                            {
+                                                let (l, cv) = &*reached;
+                                                *l.lock().unwrap_or_else(PoisonError::into_inner) =
+                                                    true;
+                                                cv.notify_all();
+                                            }
+                                            let (l, cv) = &*release;
+                                            let dl = (Instant::now() + Duration::from_secs(3))
+                                                .min(outer_deadline);
+                                            let mut g =
+                                                l.lock().unwrap_or_else(PoisonError::into_inner);
+                                            while !*g && !stop_w.load(Ordering::Acquire) {
+                                                let now = Instant::now();
+                                                if now >= dl {
+                                                    break;
+                                                }
+                                                g = cv
+                                                    .wait_timeout(g, dl - now)
+                                                    .unwrap_or_else(PoisonError::into_inner)
+                                                    .0;
+                                            }
+                                        }
+                                        if upstream.write_all(req_line.as_bytes()).is_err()
+                                            || upstream.flush().is_err()
+                                        {
+                                            break;
+                                        }
+                                        match answers.read_line(&mut resp_line) {
+                                            Ok(0) => break,
+                                            Ok(_) => {
+                                                if is_deliver {
+                                                    finished.store(true, Ordering::Release);
+                                                }
+                                            }
+                                            Err(_) => break,
+                                        }
+                                        if client.write_all(resp_line.as_bytes()).is_err()
+                                            || client.flush().is_err()
+                                        {
+                                            break;
+                                        }
+                                        req_line.clear();
+                                        resp_line.clear();
+                                    }
+                                    Err(e)
+                                        if e.kind() == io::ErrorKind::WouldBlock
+                                            || e.kind() == io::ErrorKind::TimedOut =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let client = Arc::new(
+            crate::daemon_client::DaemonClient::connect_any_version(&proxy_guard.sock)
+                .expect("connect cancel proxy client"),
+        );
+        let queue = crate::tab_input::Queue::new(&client, info.id, Arc::new(NoopTabHeard));
+        let seq_before = state.get_transport(info.id).expect("t").user_input_seq();
+        let call = crate::control::Call::default();
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let msg = crate::deliver::Message {
+            text: "MSG".into(),
+            paste: false,
+            call: call.clone(),
+            came: Instant::now() - Duration::from_secs(1),
+            whom: crate::deliver::For::Anyone,
+            met: Default::default(),
+        };
+        queue
+            .put(crate::tab_input::Change::Message {
+                message: msg,
+                reply: reply_tx,
+            })
+            .expect("enqueue Change::Message");
+
+        let hit_proxy = {
+            let (l, cv) = &*reached_deliver;
+            let dl = Instant::now() + Duration::from_secs(3);
+            let mut g = l.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*g {
+                let now = Instant::now();
+                if now >= dl {
+                    break;
+                }
+                g = cv
+                    .wait_timeout(g, dl - now)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            *g
+        };
+        if cancel_in_flight {
+            // Cancel original Call while DeliverMessage is held between preflight and daemon.
+            call.test_cancel();
+        }
+        {
+            let (l, cv) = &*release_deliver;
+            *l.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cv.notify_all();
+        }
+        let ans = reply_rx
+            .recv_timeout(Duration::from_secs(4))
+            .expect("reply received");
+        let expected = b"\x1b[200~MSG\x1b[201~\r";
+        let received = if cancel_in_flight {
+            capture.wait_for_len(1, Duration::from_millis(200))
+        } else {
+            capture.wait_for_len(expected.len(), Duration::from_secs(2))
+        };
+        let seq_after = state.get_transport(info.id).expect("t").user_input_seq();
+        let daemon_finished = upstream_finished_deliver.load(Ordering::Acquire);
+
+        drop(queue);
+        drop(client);
+        proxy_stop.store(true, Ordering::Release);
+        let _ = proxy.join();
+        real_stop.store(true, Ordering::Release);
+        let _ = real_server.join();
+        state.shutdown();
+        drop(proxy_guard);
+        drop(real_guard);
+
+        assert!(hit_proxy, "proxy must have intercepted DeliverMessage");
+        assert!(
+            daemon_finished,
+            "real daemon must have received and finished DeliverMessage (got ans={ans:?}, received_len={})",
+            received.len()
+        );
+        assert_eq!(seq_after, seq_before);
+        if cancel_in_flight {
+            assert!(
+                matches!(
+                    ans,
+                    crate::deliver::Answer::Not {
+                        why: crate::deliver::Why::Gone,
+                        ..
+                    }
+                ) && received.is_empty(),
+                "mid-flight cancelled Call must return Why::Gone and send 0 bytes (ans={ans:?}, received_len={})",
+                received.len()
+            );
+        } else {
+            assert_eq!(ans, crate::deliver::Answer::Sent(crate::deliver::Draft::None));
+            assert_eq!(received, expected);
+        }
+    }
+
+    #[test]
+    fn answer_from_delivery_reply_preserves_typed_behind_and_stashed_and_safe_control_delivers_once(
+    ) {
+        use crate::deliver::{Answer, Draft, Why};
+
+        assert_eq!(
+            crate::daemon_client::answer_from_delivery_reply(DeliveryReply {
+                sent: false,
+                stashed: true,
+                busy: false,
+                draft: None,
+                reason: Some("TypedBehind".into()),
+            }),
+            Answer::Not {
+                why: Why::TypedBehind,
+                stashed: true,
+            }
+        );
+        assert_eq!(
+            crate::daemon_client::answer_from_delivery_reply(DeliveryReply {
+                sent: false,
+                stashed: false,
+                busy: true,
+                draft: None,
+                reason: Some("delivery lock is busy".into()),
+            }),
+            Answer::Not {
+                why: Why::Slow,
+                stashed: false,
+            }
+        );
+        assert_eq!(
+            crate::daemon_client::answer_from_delivery_reply(DeliveryReply {
+                sent: true,
+                stashed: false,
+                busy: false,
+                draft: Some("restored".into()),
+                reason: None,
+            }),
+            Answer::Sent(Draft::Restored)
+        );
+
+        // Positive safe control: matching `met = "claude-code"`, uncancelled Call,
+        // no human key -> delivers exact bracketed MSG + Enter once, seq +0.
+        let capture = CaptureFile::new("msg-safe-ctrl");
+        let state = Arc::new(DaemonState::new());
+        let info = spawn_empty_msg_capture_box(&state, &capture);
+        let (sock_guard, stop, server) =
+            spawn_test_daemon_socket(Arc::clone(&state), "msg-safe-ctrl");
+        let client = Arc::new(
+            crate::daemon_client::DaemonClient::connect_any_version(&sock_guard.sock)
+                .expect("connect safe ctrl client"),
+        );
+        let queue = crate::tab_input::Queue::new(&client, info.id, Arc::new(NoopTabHeard));
+        let seq_before = state.get_transport(info.id).expect("t").user_input_seq();
+        let met = crate::deliver::Met::default();
+        let _ = met.set("claude-code".to_owned());
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let msg = crate::deliver::Message {
+            text: "MSG".into(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now() - Duration::from_secs(1),
+            whom: crate::deliver::For::Anyone,
+            met,
+        };
+        queue
+            .put(crate::tab_input::Change::Message {
+                message: msg,
+                reply: reply_tx,
+            })
+            .expect("enqueue safe control");
+        let ans = reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("safe control reply");
+        let expected = b"\x1b[200~MSG\x1b[201~\r";
+        let received = capture.wait_for_len(expected.len(), Duration::from_secs(2));
+        let seq_after = state.get_transport(info.id).expect("t").user_input_seq();
+
+        drop(queue);
+        drop(client);
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+        state.shutdown();
+        drop(sock_guard);
+
+        assert_eq!(ans, Answer::Sent(Draft::None));
+        assert_eq!(seq_after, seq_before);
+        assert_eq!(received, expected);
+    }
 }
