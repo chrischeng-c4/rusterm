@@ -161,7 +161,7 @@ A tab that the window runs and a tab of `rustermd` behave the same.
 - **A search that fails or gets no answer in time** shows no match for a new query and keeps the last result for the same one. Rusterm writes one line to its log for each connection.
 - **Clear**: removes the scrollback (`clear_scrollback`) and keeps the running program. The selection and the matches are dropped, and an open search runs again on what is left.
 - **A `rustermd` that does not know these requests** (`search`, `scroll_to_match`, `clear_scrollback`) answers `invalid request`. Find then shows no match, Clear changes nothing, and Rusterm writes one line to its log for each connection. There is no message in the window: no released `rustermd` lacks them.
-- **Why the protocol version stays 2**: protocol 2 is not released yet, so the requests are part of it. After 0.7.0, a new request needs either a higher version or this kind of detection.
+- **Why the protocol version stays 2**: these requests were added before protocol 2 was released in 0.7.0, so they are part of protocol 2. Any new request after 0.7.0 needs either a higher version or this kind of detection.
 - **Every transport implements every function**: `SessionTransport` has no default methods, so a missing one is a build error. An empty default is what made Find and Clear do nothing.
 
 ## 2. Keyboard, IME & Claude Code `!` Smart Paste
