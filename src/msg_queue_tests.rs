@@ -216,10 +216,12 @@ fn restart_handoff_uses_0600_and_deletes_file_after_read() {
     assert_eq!(loaded.len(), 2);
     assert_eq!(loaded[0].id, 7);
     assert_eq!(loaded[1].id, 8);
-    assert!(!path.exists(), "handoff file must be deleted after reading");
+    // Review item E: valid file stays until the next state is persisted.
+    assert!(path.exists(), "handoff file stays until next write");
 
-    // Reading again yields nothing (no duplicate delivery).
-    assert!(restored.load_after_restart(&dir).is_empty());
+    // Writing an empty queue removes it cleanly.
+    MsgQueue::default().save_for_restart(&dir).unwrap();
+    assert!(!path.exists(), "empty queue write removes handoff file");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -498,4 +500,122 @@ fn review12_rpc_queue_next_withdraw_and_history_states() {
     let right_sender = serde_json::json!({ "id": id2, "_caller": { "session_id": 9 } });
     let withdrawn = crate::rpc_msg_withdraw(state, &right_sender).unwrap();
     assert_eq!(withdrawn["status"], "withdrawn");
+}
+
+#[test]
+fn review_a_hold_is_due_when_agent_becomes_running_and_times_out() {
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-hold".to_owned();
+    session.program = Program::Claude;
+    session.reported = true;
+    session.status = Status::Idle;
+    let mut rusterm = crate::resume_guard::tests::rusterm(vec![session]);
+    let now = Instant::now();
+    rusterm
+        .msg_queue
+        .enqueue(sample(1, "tab-hold", Some(1), "one"))
+        .unwrap();
+    rusterm
+        .msg_queue
+        .enqueue(sample(2, "tab-hold", Some(2), "two"))
+        .unwrap();
+    let sessions = Sessions::default();
+    assert!(matches!(
+        rusterm.msg_queue.next_action("tab-hold", idle_claude(), now),
+        QueueAction::Deliver(m) if m.id == 1
+    ));
+    rusterm.msg_queue.finish_delivery_unclear("tab-hold", now);
+
+    // Agent becomes Running while hold is active -> `msg_queue_is_due` MUST return true
+    // so the window observes busy and sets `hold_saw_busy`!
+    rusterm.workspaces[0].sessions[0].status = Status::Running;
+    assert!(
+        rusterm.msg_queue_is_due(&sessions),
+        "msg_queue_is_due must wake on Running during unclear-delivery hold"
+    );
+    rusterm.move_queued_messages(&sessions);
+
+    // Now agent returns to Idle -> hold should clear and `msg_queue_is_due` returns true.
+    rusterm.workspaces[0].sessions[0].status = Status::Idle;
+    assert!(rusterm.msg_queue_is_due(&sessions));
+}
+
+#[test]
+fn review_c_more_unclear_delivery_variants_are_flagged() {
+    for why in [
+        deliver::Why::Unknown,
+        deliver::Why::QuestionCame,
+        deliver::Why::QuestionBehind,
+        deliver::Why::ShellBehind,
+        deliver::Why::MenuBehind,
+        deliver::Why::OtherInput,
+        deliver::Why::EndedTyped,
+    ] {
+        assert!(
+            is_unclear_delivery(deliver::Answer::Not {
+                why,
+                stashed: false,
+            }),
+            "expected {why:?} to be unclear"
+        );
+    }
+}
+
+#[test]
+fn review_e_valid_restart_file_is_kept_until_next_write() {
+    let dir = std::env::temp_dir().join(format!("rusterm-mq-keep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut q = MsgQueue::default();
+    q.enqueue(sample(1, "tab-a", Some(1), "keep-me")).unwrap();
+    q.save_for_restart(&dir).unwrap();
+    let path = dir.join(RESTART_FILE);
+    assert!(path.exists());
+
+    let mut restored = MsgQueue::default();
+    let loaded = restored.load_snapshot_after_restart(&dir, Instant::now());
+    assert_eq!(loaded.queued.len(), 1);
+    assert!(
+        path.exists(),
+        "valid handoff file must be kept until the next state is written"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn review_f_msg_queue_is_due_recognizes_failed_status() {
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-fail".to_owned();
+    session.program = Program::Claude;
+    session.reported = true;
+    session.status = Status::Failed;
+    let mut rusterm = crate::resume_guard::tests::rusterm(vec![session]);
+    rusterm
+        .msg_queue
+        .enqueue(sample(1, "tab-fail", Some(1), "after-fail"))
+        .unwrap();
+    let sessions = Sessions::default();
+    assert!(
+        rusterm.msg_queue_is_due(&sessions),
+        "queue behind Status::Failed must be due so it does not stall"
+    );
+}
+
+#[test]
+fn review_h_start_gap_timeout_is_recorded() {
+    let now = Instant::now();
+    let mut q = MsgQueue::default();
+    q.enqueue(sample(1, "t1", Some(1), "one")).unwrap();
+    assert!(matches!(
+        q.next_action("t1", idle_claude(), now),
+        QueueAction::Deliver(m) if m.id == 1
+    ));
+    q.finish_delivery("t1", true, false, now, Duration::from_secs(1), RETRY_DELAY);
+    assert_eq!(q.gap_timeouts_recorded(), 0);
+    assert_eq!(
+        q.observe_status("t1", Status::Idle, now + Duration::from_secs(2)),
+        Some(GapOutcome::TimedOut)
+    );
+    assert_eq!(q.gap_timeouts_recorded(), 1);
 }
