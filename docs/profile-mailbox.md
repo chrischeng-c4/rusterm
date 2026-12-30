@@ -1,6 +1,6 @@
 # Profile Mailbox Specification
 
-> **Status**: Target specification for Rusterm **#502** (documentation only). No code wiring, CLI/MCP integration, or verification results are claimed by this document.
+> **Status**: Implementation and targeted verification are in progress on `feat/profile-mailbox-502` for Rusterm **#502** / **#506** (shared `rusterm::local_store`, `rusterm::mailbox`, CLI/MCP 7 operations, `LiveMailHub`, per-window deactivation flushing, and `control` timeout/outcome handling are implemented in code). Full-suite verification is **not** yet complete; see [Section 8](#8-current-verification-status-and-unverified-scope) for what is actually tested versus unverified.
 
 ## 1. Overview and Scope
 
@@ -120,7 +120,7 @@ Approved retention rules enforced inside every transaction before returning data
 
 ## 7. Verification Rules
 
-Target verification criteria to be implemented and run with isolated temporary stores and synthetic data (never real user data or Hive):
+Target verification criteria evaluated with isolated temporary stores and synthetic data (never real user data or Hive); see [Section 8](#8-current-verification-status-and-unverified-scope) for current evidence versus unverified scope:
 
 1. New connection verifies `PRAGMA journal_mode = DELETE` and `PRAGMA secure_delete = ON` readback `1`.
 2. Pre-open `format` marker checks, missing DB refusal, corrupt DB preservation, schema/table verification, and refusal to initialize over existing store files.
@@ -130,3 +130,32 @@ Target verification criteria to be implemented and run with isolated temporary s
 6. Retention boundaries (14-day unread expiry, 7-day read body retention from `max(first_read, last_active_reply)`, non-extending reopen/retry, 30-day metadata expiry) and raw-byte zero-residue checks for short, overflow, reopened, and rolled-back writes.
 7. Body redaction across `Debug`, `MailAuditRecord`, non-body outputs, and parse errors; control-character escaping in human and JSON output; non-zero exit on stdout write/flush failure.
 8. Concurrent multi-thread and multi-process contention with zero message loss, single claim per message in sequence order, and read-only `PRAGMA integrity_check == "ok"` on a byte copy of the closed database.
+
+## 8. Current Verification Status and Unverified Scope
+
+This section distinguishes implemented behavior and observed synthetic test results from scope that has **not** been verified yet.
+
+### Verified in Synthetic Isolated Tests
+
+- **Dual-engine storage qualification (`tests/profile_mailbox_qualification.rs`, commit `8adbefbf`)**: Run against two separate `0700` temporary databases using `rsqlite-db` @ `d266e5d2ed01e58ba6716eea9faa4b7633273185` and `rusqlite 0.40.2` (never dual-writing one file). Three consecutive rounds passed **5 passed / 0 failed / 3 ignored child worker entry points** (spawned by the parent tests via `.alone()` with bounded RAII child cleanup):
+  - Every new connection reads back `PRAGMA journal_mode = DELETE` and `PRAGMA secure_delete = ON` (`1`).
+  - Short bodies, cross-page overflow bodies, `UPDATE` followed by deletion, reopen, and `MidTransactionBeforeCommit` rollback leave zero raw canary bytes in the main database file (and rollback sidefiles) without `VACUUM`, with raw marker preserved and `integrity_check_copy == "ok"`.
+  - `ManualClock` retention checks verify 14-day unread expiry, Day 8 first read retaining 7 days, non-extending Day 10 reply retry, non-extending withdrawn reply, and zero raw residue without `VACUUM`.
+  - Multi-thread and multi-process contention cover unique ordered claims, concurrent shared `read_key` deduplication, concurrent distinct-key batch reads with disjoint IDs matching exact sent bodies, and post-reopen replay integrity (`integrity_check_copy == "ok"`).
+- **Lifecycle ack, cancellation, deadlines, and control envelope**:
+  - `run_mail_job` (commit `9d46e3d5`) captures the exact `lifecycle_gen` inside the same mutex lock as the snapshot and acknowledges only that captured generation after confirmed commit; queued stale `Sync` jobs cannot regress committed newer routes or spuriously advance `rev`/`bell`, and failed/uncommitted/superseded reconciles never acknowledge uncommitted generations.
+  - Ordinary `rename`/`close` sync failures without `pending_deact` or `mail.*` traffic enter bounded retry (`MAX_SYNC_RETRIES = 5`, backoff `20ms..320ms`) and stop after budget exhaustion without busy-looping or creating unused databases.
+  - Cold `open_or_init_store_with_cancel` enforces a single monotonic `Instant` deadline from per-root `init_lock` through `ensure_private_dir`, `open_existing_until` / `init_new_until`, and `StoreLock::acquire_until`, rejects mismatched channels on both fast-path and queued-waiter lookups without mutating existing routes/bell, and re-checks cancellation/deadline immediately upon acquiring the lock (including poisoned guards).
+  - `control::handle_client` emits the mail-specific envelope (`ok: true`, inner `ok: false`, `outcome: "done"`, `code: "post_commit_error"`) when a timeout hits after a confirmed commit, including commits completing between the first check and `time_out_with_committed`; unstarted cancellations report `NotDone`, and unverifiable outcomes stay `Outcome::Unknown`.
+  - Per-window `DeactFlushTracker` owned by `Sessions` isolates queued/in-flight/retry profile deactivation flushes across windows sharing the same UI thread and retries after a first `Saver::writing` failure on the next successful save without reopening.
+- **End-to-end wiring and quiet foreground PTY (`tests/mailbox_wiring_e2e.rs`: 11 tests; `tests/mailbox_lifecycle_e2e.rs`: 7 tests)**:
+  - Covers bidirectional CLI/MCP round-trips of all 7 operations, idempotent retries, human-readable formatting, broken stdout pipe (`EPIPE`) post-commit error recovery, cross-window root isolation, reopen durability, and refusal of missing store roots or self-claimed caller fields.
+  - `busy_draft_recipient_receives_mail_without_pty_input_focus_or_process_change` passed **3 consecutive single-test rounds** using a real foreground synthetic Python PTY stand-in (`tcgetpgrp == getpgrp`, `OSC 7501 app=claude:state=working`), actual `Event::Text` unsent draft typing (no Enter), focus held on a third tab, nonce-verified live PID/PGID/draft stability, zero new raw PTY input bytes, and both CLI and MCP letters arriving as `waiting` and readable after controlled release. (The initial sandboxed attempt failed opening `/dev/tty` with `EPERM`; the test passed under the same isolated conditions once `/dev/tty` access was permitted.)
+
+### Explicitly Not Yet Verified
+
+- Three logged-in real agent runtimes (`claude`, `codex`, `agy`).
+- WAL journal mode, high-volume throughput, and long-duration soak testing.
+- Non-macOS or multi-platform behavior.
+- Live installed app (`Rusterm.app` / `Rusterm Preview.app`) and release/DMG packaging state.
+- Full repository test suite completion on the final branch head (no all-green release claim is made).
