@@ -1146,8 +1146,9 @@ fn the_command_line_names_a_tab_that_has_not_started() {
     let (_, error) = cli(&mut desk, &["tab", "read", "tab-0"]);
     assert_eq!(error, "error: tab 'tab-0' has not started");
     let (sent, _) = cli(&mut desk, &["msg", "send", "@all", "hi"]);
-    // The program in tab 4 has no input box to write into.
-    let all = "Delivered to 0 tabs. Not sent to 4 tabs that have not started.";
+    // The program in tab 4 has no readable input box yet, so its message is queued
+    // instead of dropped (docs/message-queue.md).
+    let all = "Delivered to 0 tabs. Queued for 1 tab. Not sent to 4 tabs that have not started.";
     assert_eq!(sent.lines().next(), Some(all));
     for (args, said) in [
         (&["tab", "pin", "tab-0"][..], "Pinned tab 'tab-0'"),
