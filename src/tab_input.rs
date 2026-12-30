@@ -642,7 +642,17 @@ impl Shared {
             return Ok(false);
         }
         let last = steps.last().map(|(_, bytes)| bytes.clone());
-        self.write_all(steps, course)?;
+        let info = self.client.hello(crate::daemon::DAEMON_PROTOCOL_VERSION)?;
+        match (info.supports_atomic_delivery, info.supports_delivery_auth) {
+            (true, true) => self.client.write_checked_steps(self.id, &steps)?,
+            (false, false) => self.write_all(steps, course)?,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "incompatible daemon version for WriteCheckedSteps",
+                ));
+            }
+        }
         if let Some(last) = last.filter(|_| asks(&now)) {
             lock(&self.last_keys).no_text(&last);
         }

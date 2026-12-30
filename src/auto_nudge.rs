@@ -854,6 +854,16 @@ type Calls = Arc<Mutex<Vec<thread::JoinHandle<()>>>>;
 /// Types `line` when the input box is empty, and says so to the window.
 /// Holds the shared per-tab delivery lock across the box re-check, paste,
 /// delayed Enter (`CONTROL_SUBMIT_DELAY`), and buffered human-key replay.
+fn nudge_status_blocks(transport: &dyn crate::transport::SessionTransport) -> bool {
+    let (exit, status) = transport.program_status();
+    if exit.is_some() {
+        return true;
+    }
+    status.as_ref().is_some_and(|s| {
+        s.app.is_some() && matches!(s.state, State::Blocked | State::Working | State::Error)
+    })
+}
+
 fn type_line(state: &DaemonState, id: u64, line: &Line, debounce_ms: u64) {
     let Some(_guard) = state.try_acquire_loop_delivery_lock(id) else {
         return;
@@ -861,9 +871,13 @@ fn type_line(state: &DaemonState, id: u64, line: &Line, debounce_ms: u64) {
     let Some(transport) = state.get_transport(id) else {
         return;
     };
-    // Re-check input box while holding the delivery lock so a draft, menu,
-    // shell mode, cut box, or stashed draft that arrived before lock
-    // acquisition is never overwritten.
+    // Re-check status, asking state, and input box while holding the delivery
+    // lock so a permission wait, question panel, draft, menu, shell mode, cut
+    // box, or stashed draft that arrived before lock acquisition is never overwritten.
+    if state.is_session_asking(id) || nudge_status_blocks(transport.as_ref()) {
+        return;
+    }
+    let initial_job = state.session_live_job(id);
     let screen = transport.snapshot();
     let empty = input_box::read(&screen).is_some_and(|b| {
         b.content == Content::Empty && !b.shell && !b.stashed && !b.cut && !b.menu
@@ -875,6 +889,18 @@ fn type_line(state: &DaemonState, id: u64, line: &Line, debounce_ms: u64) {
         .send_control_input(&line.prompt, false)
         .and_then(|()| {
             thread::sleep(crate::transport::CONTROL_SUBMIT_DELAY);
+            // Re-verify target job/generation, asking state, and permission/work
+            // status before submitting Enter. Human keys buffered after paste
+            // while `_guard` is held are preserved and replayed after Enter.
+            if state.is_session_asking(id)
+                || nudge_status_blocks(transport.as_ref())
+                || (initial_job.is_some() && state.session_live_job(id) != initial_job)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "auto-nudge target or status changed before Enter",
+                ));
+            }
             transport.send_control_input("", true)
         });
     if res.is_ok() {
@@ -1710,15 +1736,16 @@ mod tests {
 
         let daemon = Arc::new(DaemonState::new());
         let edge = "─".repeat(80);
-        let script = format!(
+        let inner = format!(
             "stty -echo -icanon -isig -icrnl || exit 1; \
              printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ \\r\\n%s\\r\\nready\\033[2;3H' '{edge}' '{edge}'; \
              exec /bin/cat >> \"$1\""
         );
         let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp").args([
             "-c",
-            &script,
-            "rusterm-nudge-boundary-tui",
+            "set -m; /bin/sh -c \"$1\" rusterm-nudge-fg \"$2\"",
+            "rusterm-nudge-shell",
+            &inner,
             cap_path.to_str().expect("utf8 path"),
         ]);
         opts.alone();
@@ -1739,6 +1766,7 @@ mod tests {
                 let screen = transport.snapshot();
                 if input_box::read(&screen).is_some_and(|b| b.content == Content::Empty)
                     && screen.cursor_cell.is_some()
+                    && daemon.session_live_job(info.id).is_some()
                 {
                     break;
                 }
@@ -1756,18 +1784,50 @@ mod tests {
             input_box::read(&transport.snapshot()).is_some_and(|b| b.content == Content::Empty),
             "synthetic box must be recognized as Empty before calling type_line"
         );
+        let (_, init_status) = transport.program_status();
+        assert_eq!(
+            init_status.as_ref().and_then(|s| s.app.as_deref()),
+            Some("claude-code"),
+            "initial synthetic foreground status must report app=claude-code"
+        );
+        assert_eq!(
+            init_status.as_ref().map(|s| s.state),
+            Some(State::Done),
+            "initial synthetic foreground status must report State::Done"
+        );
+        assert!(
+            daemon.session_live_job(info.id).is_some(),
+            "synthetic independent foreground job (PGID, generation) must be observed before injecting Blocked"
+        );
         (daemon, info.id, dir, cap_path)
     }
 
     #[test]
     fn auto_nudge_type_line_refuses_when_permission_wait_before_lock() {
         let (daemon, sid, dir, cap_path) = spawn_nudge_boundary_box("pre");
-        let pid = daemon
+        let (pgid, gen) = daemon
+            .session_live_job(sid)
+            .expect("observed live foreground job");
+        daemon.test_apply_osc_status(sid, "state=blocked:app=claude-code", Some(pgid as i32));
+        let (_, status) = daemon
             .get_transport(sid)
             .expect("transport")
-            .pid()
-            .expect("pid") as i32;
-        daemon.test_apply_osc_status(sid, "state=blocked:app=claude-code", Some(pid));
+            .program_status();
+        assert_eq!(
+            status.as_ref().and_then(|s| s.app.as_deref()),
+            Some("claude-code"),
+            "injected Blocked status must keep app=claude-code"
+        );
+        assert_eq!(
+            status.as_ref().map(|s| s.state),
+            Some(State::Blocked),
+            "program_status() must report State::Blocked before type_line"
+        );
+        assert_eq!(
+            daemon.session_live_job(sid),
+            Some((pgid, gen)),
+            "foreground job (PGID, generation) must match after Blocked injection"
+        );
 
         let line = Line {
             prompt: "NUDGE".into(),
@@ -1796,11 +1856,9 @@ mod tests {
     #[test]
     fn auto_nudge_type_line_aborts_enter_when_permission_wait_arrives_after_paste() {
         let (daemon, sid, dir, cap_path) = spawn_nudge_boundary_box("mid");
-        let pid = daemon
-            .get_transport(sid)
-            .expect("transport")
-            .pid()
-            .expect("pid") as i32;
+        let (pgid, gen) = daemon
+            .session_live_job(sid)
+            .expect("observed live foreground job");
         let hook_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hook_fired_cb = Arc::clone(&hook_fired);
         let daemon_cb = Arc::clone(&daemon);
@@ -1808,7 +1866,30 @@ mod tests {
             sid,
             Some(Box::new(move || {
                 hook_fired_cb.store(true, std::sync::atomic::Ordering::Release);
-                daemon_cb.test_apply_osc_status(sid, "state=blocked:app=claude-code", Some(pid));
+                daemon_cb.test_apply_osc_status(
+                    sid,
+                    "state=blocked:app=claude-code",
+                    Some(pgid as i32),
+                );
+                let (_, status) = daemon_cb
+                    .get_transport(sid)
+                    .expect("transport")
+                    .program_status();
+                assert_eq!(
+                    status.as_ref().and_then(|s| s.app.as_deref()),
+                    Some("claude-code"),
+                    "injected mid-nudge Blocked status must keep app=claude-code"
+                );
+                assert_eq!(
+                    status.as_ref().map(|s| s.state),
+                    Some(State::Blocked),
+                    "program_status() must report State::Blocked after paste"
+                );
+                assert_eq!(
+                    daemon_cb.session_live_job(sid),
+                    Some((pgid, gen)),
+                    "foreground job (PGID, generation) must match after mid-nudge Blocked injection"
+                );
             })),
         );
 

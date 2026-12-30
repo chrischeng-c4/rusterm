@@ -333,6 +333,14 @@ pub(crate) enum DaemonRequest {
         id: SessionId,
         bytes_b64: String,
     },
+    /// Atomic programmatic write of pre-checked steps (e.g. `Change::Checked`)
+    /// holding the shared per-tab `loop_delivery_held` lock across all steps.
+    /// Fails immediately when the lock is busy; never buffers as human
+    /// `WriteUser`, never bumps `user_input_seq`, and never retries on disconnect.
+    WriteCheckedSteps {
+        id: SessionId,
+        steps: Vec<(u64, String)>,
+    },
     /// Atomic programmatic message delivery holding the shared per-tab
     /// `loop_delivery_held` lock across draft check, paste, echo verification,
     /// Enter, and buffered human-key replay. Never buffers as human `WriteUser`
@@ -546,6 +554,7 @@ impl DaemonRequest {
             self,
             Self::SpawnSession { .. }
                 | Self::WriteUser { .. }
+                | Self::WriteCheckedSteps { .. }
                 | Self::DeliverMessage { .. }
                 | Self::SendControlInput { .. }
                 | Self::Resize { .. }
@@ -1677,6 +1686,26 @@ impl DaemonState {
                 .unwrap_or_else(PoisonError::into_inner) = state;
             self.bump_status_notifier();
         }
+    }
+
+    pub(crate) fn session_live_job(&self, id: SessionId) -> Option<(u32, u64)> {
+        self.get_managed(id)?
+            .transport
+            .terminal()
+            .loop_status_snapshot(None)
+            .and_then(|s| Some((s.job_id?, s.job_generation?)))
+    }
+
+    pub(crate) fn is_session_asking(&self, id: SessionId) -> bool {
+        self.get_managed(id).is_some_and(|session| {
+            matches!(
+                *session
+                    .question_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+                crate::loops::QuestionState::OpenHere
+            )
+        })
     }
 
     /// Returns a [`crate::loops::LoopTabPort`] backed by the real
@@ -3287,6 +3316,42 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
                     message: err.to_string(),
                 },
             }
+        }
+        DaemonRequest::WriteCheckedSteps { id, steps } => {
+            let Some(session) = state.get_managed(id) else {
+                return DaemonResponse::Error {
+                    message: format!("unknown session {id}"),
+                };
+            };
+            let Some(_guard) = state.try_acquire_loop_delivery_lock(id) else {
+                return DaemonResponse::Error {
+                    message: format!("session {id} delivery lock is busy"),
+                };
+            };
+            if session.transport.terminal().input_closed() {
+                return DaemonResponse::Error {
+                    message: "terminal input is closed".into(),
+                };
+            }
+            for (pause_ms, bytes_b64) in steps {
+                let bytes = match BASE64.decode(bytes_b64.as_bytes()) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        return DaemonResponse::Error {
+                            message: format!("invalid base64 payload: {err}"),
+                        };
+                    }
+                };
+                if pause_ms > 0 {
+                    thread::sleep(Duration::from_millis(pause_ms));
+                }
+                if let Err(err) = session.transport.write_delivery_bytes(&bytes) {
+                    return DaemonResponse::Error {
+                        message: err.to_string(),
+                    };
+                }
+            }
+            DaemonResponse::Ok
         }
         DaemonRequest::DeliverMessage { .. } => DaemonResponse::Error {
             message: "DeliverMessage requires explicit authorization handshake".into(),

@@ -649,6 +649,7 @@ impl DaemonClient {
                 | DaemonRequest::Shutdown
                 | DaemonRequest::TypeAtPrompt { .. }
                 | DaemonRequest::Pipeline { .. }
+                | DaemonRequest::WriteCheckedSteps { .. }
                 | DaemonRequest::DeliverMessage { .. }
         ) {
             return Err(first_err);
@@ -1026,6 +1027,23 @@ impl DaemonClient {
         }
         *taken += 1;
         Ok(Turn(&self.patient))
+    }
+
+    pub fn write_checked_steps(
+        &self,
+        id: SessionId,
+        steps: &[(Duration, Vec<u8>)],
+    ) -> io::Result<()> {
+        let encoded = steps
+            .iter()
+            .map(|(pause, bytes)| {
+                (
+                    pause.as_millis().min(u64::MAX as u128) as u64,
+                    BASE64.encode(bytes),
+                )
+            })
+            .collect();
+        expect_ok(self.request(DaemonRequest::WriteCheckedSteps { id, steps: encoded })?)
     }
 
     pub fn deliver_message(
