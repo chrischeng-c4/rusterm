@@ -87,11 +87,14 @@ impl Drop for AskRunnerGuard {
     }
 }
 
+type WriteErrorHook = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Default)]
 struct ActiveIdsState {
     next_seq: u64,
     ids: HashMap<String, u64>,
     fatal_write_err: Option<(io::ErrorKind, String)>,
+    on_write_error: Vec<WriteErrorHook>,
 }
 
 /// Unified in-flight JSON-RPC request ID reservation shared across concurrent
@@ -144,10 +147,23 @@ impl ActiveIds {
         }
     }
 
-    pub(crate) fn record_write_error(&self, err: &io::Error) {
+    pub(crate) fn on_write_error(&self, hook: WriteErrorHook) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.fatal_write_err.is_none() {
-            state.fatal_write_err = Some((err.kind(), err.to_string()));
+        state.on_write_error.push(hook);
+    }
+
+    pub(crate) fn record_write_error(&self, err: &io::Error) {
+        let hooks = {
+            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.fatal_write_err.is_none() {
+                state.fatal_write_err = Some((err.kind(), err.to_string()));
+            }
+            state.on_write_error.clone()
+        };
+        // Invoke cancellation hooks strictly after releasing `ActiveIds` lock
+        // so waiters cancel immediately without lock inversion.
+        for hook in hooks {
+            hook();
         }
     }
 
@@ -282,11 +298,16 @@ impl Calls {
                                     "message": "The question still waits for the user.",
                                 },
                             });
-                            let mut w = writer.lock().unwrap_or_else(PoisonError::into_inner);
-                            if progress_ids.is_owner(&progress_key, my_seq) {
-                                if let Err(err) = write_locked(&mut *w, &progress) {
-                                    progress_ids.record_write_error(&err);
+                            let write_err = {
+                                let mut w = writer.lock().unwrap_or_else(PoisonError::into_inner);
+                                if progress_ids.is_owner(&progress_key, my_seq) {
+                                    write_locked(&mut *w, &progress).err()
+                                } else {
+                                    None
                                 }
+                            };
+                            if let Some(err) = write_err {
+                                progress_ids.record_write_error(&err);
                             }
                         },
                         ask,

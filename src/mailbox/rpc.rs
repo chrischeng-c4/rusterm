@@ -1436,7 +1436,7 @@ fn run_mail_job(
     }
 
     let before_commit = || job.call.begin();
-    let on_committed = || job.call.exists("the mailbox command was carried out");
+    let on_committed = || job.call.mark_committed();
     let observer = crate::local_store::handle::CommitObserver {
         before_commit: &before_commit,
         on_committed: &on_committed,
@@ -5202,8 +5202,11 @@ pub(crate) mod tests {
             Ok(())
         });
 
-        let (_temp, store, hub, peer_a, sync_done_rx, _guard) =
-            setup_begin_hub_fixture("timeout-after-commit", Some(fault), Some(Arc::clone(&armed)));
+        let (_temp, store, hub, peer_a, sync_done_rx, _guard) = setup_begin_hub_fixture(
+            "timeout-after-commit",
+            Some(fault),
+            Some(Arc::clone(&armed)),
+        );
 
         let call = Call::default();
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);

@@ -441,6 +441,15 @@ pub fn serve_io<R: BufRead, W: Write + Send>(
     // The calls of the question tool wait beside the other requests.
     let calls = ask::Calls::default();
     let mail_calls = MailCalls::default();
+    {
+        let cancel_ids = active_ids.clone();
+        let cancel_asks = calls.clone();
+        let cancel_mails = mail_calls.clone();
+        active_ids.on_write_error(Arc::new(move || {
+            cancel_mails.cancel_all(&cancel_ids);
+            cancel_asks.cancel_all(&cancel_ids);
+        }));
+    }
     let served = std::thread::scope(|scope| {
         let mut serve = || -> io::Result<()> {
             let mut line = String::new();

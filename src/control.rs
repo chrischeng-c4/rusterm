@@ -197,6 +197,8 @@ pub(crate) struct Call {
     note: Arc<Mutex<(String, Outcome)>>,
     /// An error of the command does not say that nothing was done.
     in_doubt: Arc<AtomicBool>,
+    /// Mail-only: transaction commit is durably confirmed (`COMMIT` or reconciliation).
+    confirmed_commit: Arc<AtomicBool>,
     /// Claude Code did not work in the last look before the message was sent.
     pub(crate) idle: Arc<AtomicBool>,
     /// Dropped when nobody has the call any more.
@@ -211,6 +213,7 @@ impl Default for Call {
             told: Arc::default(),
             note: Arc::new(Mutex::new((String::new(), Outcome::Unknown))),
             in_doubt: Arc::default(),
+            confirmed_commit: Arc::default(),
             idle: Arc::default(),
             work: Arc::default(),
         }
@@ -261,6 +264,17 @@ impl Call {
         self.in_doubt.store(true, Ordering::SeqCst);
     }
 
+    /// Mail-only: records that the transaction commit has been durably
+    /// confirmed so a subsequent control timeout reports `done` /
+    /// `post_commit_error` instead of `Outcome::Unknown`.
+    pub(crate) fn mark_committed(&self) {
+        self.confirmed_commit.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_committed(&self) -> bool {
+        self.confirmed_commit.load(Ordering::SeqCst)
+    }
+
     fn outcome(&self) -> Outcome {
         match self.in_doubt.load(Ordering::SeqCst) {
             true => Outcome::Unknown,
@@ -274,6 +288,12 @@ impl Call {
         let begun = self.give_up();
         if !left {
             self.told.store(true, Ordering::SeqCst);
+        }
+        if self.confirmed_commit.load(Ordering::SeqCst) {
+            return (
+                format!("timed out waiting for {APP} UI; the mailbox command was carried out"),
+                Outcome::NotDone,
+            );
         }
         let note = self.note.lock().unwrap_or_else(PoisonError::into_inner);
         match (note.0.is_empty(), begun) {
@@ -762,6 +782,18 @@ fn handle_client(
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if call.is_committed() {
+                        let (msg, _) = call.time_out(left_us, nothing);
+                        break ControlResponse::ok(
+                            id,
+                            serde_json::json!({
+                                "ok": false,
+                                "outcome": "done",
+                                "code": "post_commit_error",
+                                "message": msg,
+                            }),
+                        );
+                    }
                     let (error, outcome) = call.time_out(left_us, nothing);
                     break ControlResponse::err(id, error).unless_known(outcome);
                 }
