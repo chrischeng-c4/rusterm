@@ -10,7 +10,7 @@
 #[path = "support/home.rs"]
 mod home;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -601,6 +601,53 @@ fn same_process_multithread_contention_and_shared_read_key_reopen_integrity() {
     }
 }
 
+struct ChildGroup(Vec<std::process::Child>);
+
+impl ChildGroup {
+    fn push(&mut self, child: std::process::Child) {
+        self.0.push(child);
+    }
+
+    fn wait_all(&mut self, deadline: Instant) -> Result<Vec<std::process::Output>, String> {
+        let mut outputs = Vec::with_capacity(self.0.len());
+        while !self.0.is_empty() {
+            let mut child = self.0.remove(0);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(None) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("mp worker timed out".to_owned());
+                    }
+                    Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("try_wait failed: {err}"));
+                    }
+                }
+            }
+            let out = child
+                .wait_with_output()
+                .map_err(|err| format!("wait_with_output failed: {err}"))?;
+            outputs.push(out);
+        }
+        Ok(outputs)
+    }
+}
+
+impl Drop for ChildGroup {
+    fn drop(&mut self) {
+        for mut child in self.0.drain(..) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 #[test]
 fn multiprocess_delivery_and_shared_read_key_reopen_integrity() {
     let temp = TempDir::new("mp-qual");
@@ -617,53 +664,6 @@ fn multiprocess_delivery_and_shared_read_key_reopen_integrity() {
                 .expect("seed mp");
         }
         drop(store);
-
-        struct ChildGroup(Vec<std::process::Child>);
-
-        impl ChildGroup {
-            fn push(&mut self, child: std::process::Child) {
-                self.0.push(child);
-            }
-
-            fn wait_all(&mut self, deadline: Instant) -> Result<Vec<std::process::Output>, String> {
-                let mut outputs = Vec::with_capacity(self.0.len());
-                while !self.0.is_empty() {
-                    let mut child = self.0.remove(0);
-                    loop {
-                        match child.try_wait() {
-                            Ok(Some(_)) => break,
-                            Ok(None) if Instant::now() < deadline => {
-                                std::thread::sleep(Duration::from_millis(10));
-                            }
-                            Ok(None) => {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                return Err("mp worker timed out".to_owned());
-                            }
-                            Err(err) => {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                return Err(format!("try_wait failed: {err}"));
-                            }
-                        }
-                    }
-                    let out = child
-                        .wait_with_output()
-                        .map_err(|err| format!("wait_with_output failed: {err}"))?;
-                    outputs.push(out);
-                }
-                Ok(outputs)
-            }
-        }
-
-        impl Drop for ChildGroup {
-            fn drop(&mut self) {
-                for mut child in self.0.drain(..) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-        }
 
         let mut group = ChildGroup(Vec::new());
         for _ in 0..4 {
@@ -755,5 +755,289 @@ fn mp_worker_shared_read_key() {
     println!(
         "RK:{}",
         serde_json::to_string(&(batch.replayed, pairs)).expect("serialize RK")
+    );
+}
+
+fn wait_for_file(path: &Path, deadline: Instant, label: &str) {
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "timed out waiting for {label}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn multiprocess_concurrent_writes_and_distinct_batch_read_keys() {
+    const SENDERS: usize = 3;
+    const MSGS_PER_SENDER: usize = 4;
+    const READERS: usize = 3;
+    const TOTAL_MSGS: usize = SENDERS * MSGS_PER_SENDER;
+
+    let temp = TempDir::new("mp-storm-distinct");
+    let exe = std::env::current_exe().expect("current_exe");
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+
+    for engine in BOTH_ENGINES {
+        let dir = temp.sub_private(engine.as_str());
+        let coord = temp.sub_private(&format!("coord-{}", engine.as_str()));
+        let store = MailboxStore::init_new(make_config(&dir, engine), clock.clone())
+            .expect("init storm distinct store");
+        store
+            .register_route(PROFILE_A, TAB_A2, "ws", "reader", Some(2))
+            .expect("register reader");
+        for i in 0..SENDERS {
+            let tab = format!("00000000-0000-4000-9000-{i:012}");
+            store
+                .register_route(PROFILE_A, &tab, "ws", &format!("s{i}"), Some(20 + i as i64))
+                .expect("register sender");
+        }
+        drop(store);
+
+        // Phase 1: 3 independent sender processes start together via file barrier.
+        let send_go = coord.join("send.go");
+        let send_deadline = Instant::now() + Duration::from_secs(20);
+        let mut senders = ChildGroup(Vec::new());
+        for i in 0..SENDERS {
+            let child = Command::new(&exe)
+                .alone()
+                .args([
+                    "--exact",
+                    "mp_worker_storm_distinct_send",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("RUSTERM_TEST_MB_DIR", &dir)
+                .env("RUSTERM_TEST_MB_COORD", &coord)
+                .env("RUSTERM_TEST_MB_ENGINE", engine.as_str())
+                .env("RUSTERM_TEST_MB_WORKER", i.to_string())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn storm sender");
+            senders.push(child);
+        }
+        for i in 0..SENDERS {
+            wait_for_file(
+                &coord.join(format!("ready-s{i}")),
+                send_deadline,
+                &format!("{engine:?} sender {i} ready"),
+            );
+        }
+        fs::write(&send_go, b"go").expect("release senders");
+        let send_outputs = senders
+            .wait_all(send_deadline)
+            .unwrap_or_else(|msg| panic!("{engine:?} senders: {msg}"));
+        let mut sent_map: BTreeMap<String, String> = BTreeMap::new();
+        for out in send_outputs {
+            assert!(
+                out.status.success(),
+                "{engine:?}: sender failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let txt = String::from_utf8(out.stdout).expect("sender stdout utf8");
+            let line = txt
+                .lines()
+                .find_map(|l| l.strip_prefix("SENT:"))
+                .unwrap_or_else(|| panic!("missing SENT: line in {txt}"));
+            let items: Vec<(String, String)> =
+                serde_json::from_str(line).expect("parse SENT payload");
+            assert_eq!(items.len(), MSGS_PER_SENDER);
+            for (id, body) in items {
+                assert!(
+                    sent_map.insert(id, body).is_none(),
+                    "{engine:?}: duplicate sent message_id"
+                );
+            }
+        }
+        assert_eq!(sent_map.len(), TOTAL_MSGS);
+
+        // Phase 2: 3 independent reader processes with distinct read keys start together.
+        let read_go = coord.join("read.go");
+        let read_deadline = Instant::now() + Duration::from_secs(20);
+        let mut readers = ChildGroup(Vec::new());
+        for r in 0..READERS {
+            let child = Command::new(&exe)
+                .alone()
+                .args([
+                    "--exact",
+                    "mp_worker_distinct_batch_read",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("RUSTERM_TEST_MB_DIR", &dir)
+                .env("RUSTERM_TEST_MB_COORD", &coord)
+                .env("RUSTERM_TEST_MB_ENGINE", engine.as_str())
+                .env("RUSTERM_TEST_MB_WORKER", r.to_string())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn batch reader");
+            readers.push(child);
+        }
+        for r in 0..READERS {
+            wait_for_file(
+                &coord.join(format!("ready-r{r}")),
+                read_deadline,
+                &format!("{engine:?} reader {r} ready"),
+            );
+        }
+        fs::write(&read_go, b"go").expect("release readers");
+        let read_outputs = readers
+            .wait_all(read_deadline)
+            .unwrap_or_else(|msg| panic!("{engine:?} readers: {msg}"));
+
+        type BatchLetters = Vec<(String, Option<String>)>;
+        type KeyedBatch = (String, BatchLetters);
+        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+        let mut batches: Vec<KeyedBatch> = Vec::new();
+        for out in read_outputs {
+            assert!(
+                out.status.success(),
+                "{engine:?}: reader failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let txt = String::from_utf8(out.stdout).expect("reader stdout utf8");
+            let line = txt
+                .lines()
+                .find_map(|l| l.strip_prefix("BATCH:"))
+                .unwrap_or_else(|| panic!("missing BATCH: line in {txt}"));
+            let (read_key, pairs): (String, Vec<(String, Option<String>)>) =
+                serde_json::from_str(line).expect("parse BATCH payload");
+            assert_eq!(pairs.len(), MSGS_PER_SENDER);
+            for (id, body) in &pairs {
+                assert!(
+                    seen_ids.insert(id.clone()),
+                    "{engine:?}: overlapping message_id {id} across distinct read keys"
+                );
+                assert_eq!(
+                    body.as_deref(),
+                    sent_map.get(id).map(String::as_str),
+                    "{engine:?}: body mismatch for message_id {id}"
+                );
+            }
+            batches.push((read_key, pairs));
+        }
+        assert_eq!(
+            seen_ids,
+            sent_map.keys().cloned().collect::<BTreeSet<_>>(),
+            "{engine:?}: union of claimed batches must equal all sent IDs"
+        );
+
+        // Phase 3: Reopen and verify every distinct read key replays its exact original batch,
+        // with zero unread letters left and clean integrity check.
+        let reopened = MailboxStore::open_existing(make_config(&dir, engine), clock.clone())
+            .expect("reopen storm distinct store");
+        for (read_key, expected_pairs) in &batches {
+            let replay = reopened
+                .read(&caller(TAB_A2), Some(MSGS_PER_SENDER), Some(read_key))
+                .expect("replay distinct batch after reopen");
+            assert!(
+                replay.replayed,
+                "{engine:?}: expected replay for {read_key}"
+            );
+            let got_pairs: Vec<(String, Option<String>)> = replay
+                .letters
+                .iter()
+                .map(|l| (l.summary.message_id.clone(), l.body_utf8.clone()))
+                .collect();
+            assert_eq!(&got_pairs, expected_pairs);
+        }
+        let listed = reopened
+            .list(&caller(TAB_A2), false, Some(TOTAL_MSGS + 5))
+            .expect("list after reopen");
+        assert_eq!(listed.len(), TOTAL_MSGS);
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|l| l.state == LetterState::Waiting)
+                .count(),
+            0,
+            "{engine:?}: no unread letters may remain"
+        );
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|l| l.state == LetterState::Read)
+                .count(),
+            TOTAL_MSGS
+        );
+        assert_integrity_ok(&dir, &temp, &format!("mp-distinct-{}", engine.as_str()));
+    }
+}
+
+#[test]
+#[ignore = "spawned by multiprocess_concurrent_writes_and_distinct_batch_read_keys"]
+fn mp_worker_storm_distinct_send() {
+    let dir = PathBuf::from(std::env::var_os("RUSTERM_TEST_MB_DIR").expect("dir"));
+    let coord = PathBuf::from(std::env::var_os("RUSTERM_TEST_MB_COORD").expect("coord"));
+    let engine = parse_engine(&std::env::var("RUSTERM_TEST_MB_ENGINE").expect("engine"));
+    let worker: usize = std::env::var("RUSTERM_TEST_MB_WORKER")
+        .expect("worker")
+        .parse()
+        .expect("parse worker");
+
+    fs::write(coord.join(format!("ready-s{worker}")), b"ready").expect("mark sender ready");
+    wait_for_file(
+        &coord.join("send.go"),
+        Instant::now() + Duration::from_secs(15),
+        "send.go",
+    );
+
+    let store = MailboxStore::open_existing(make_config(&dir, engine), Arc::new(SystemClock))
+        .expect("open sender store");
+    let tab = format!("00000000-0000-4000-9000-{worker:012}");
+    let me = caller(&tab);
+    let mut sent = Vec::with_capacity(4);
+    for m in 0..4 {
+        let body = format!("storm-distinct-{worker}-{m}");
+        let res = store
+            .send(
+                &me,
+                TAB_A2,
+                &body,
+                false,
+                Some(&format!("sdk-{worker}-{m}")),
+            )
+            .expect("storm send");
+        sent.push((res.message_id, body));
+    }
+    println!(
+        "SENT:{}",
+        serde_json::to_string(&sent).expect("serialize SENT")
+    );
+}
+
+#[test]
+#[ignore = "spawned by multiprocess_concurrent_writes_and_distinct_batch_read_keys"]
+fn mp_worker_distinct_batch_read() {
+    let dir = PathBuf::from(std::env::var_os("RUSTERM_TEST_MB_DIR").expect("dir"));
+    let coord = PathBuf::from(std::env::var_os("RUSTERM_TEST_MB_COORD").expect("coord"));
+    let engine = parse_engine(&std::env::var("RUSTERM_TEST_MB_ENGINE").expect("engine"));
+    let worker: usize = std::env::var("RUSTERM_TEST_MB_WORKER")
+        .expect("worker")
+        .parse()
+        .expect("parse worker");
+
+    fs::write(coord.join(format!("ready-r{worker}")), b"ready").expect("mark reader ready");
+    wait_for_file(
+        &coord.join("read.go"),
+        Instant::now() + Duration::from_secs(15),
+        "read.go",
+    );
+
+    let store = MailboxStore::open_existing(make_config(&dir, engine), Arc::new(SystemClock))
+        .expect("open reader store");
+    let read_key = format!("mp-batch-{worker}");
+    let batch = store
+        .read(&caller(TAB_A2), Some(4), Some(&read_key))
+        .expect("distinct batch read");
+    assert!(!batch.replayed, "first batch read must be fresh");
+    let pairs: Vec<(String, Option<String>)> = batch
+        .letters
+        .iter()
+        .map(|l| (l.summary.message_id.clone(), l.body_utf8.clone()))
+        .collect();
+    println!(
+        "BATCH:{}",
+        serde_json::to_string(&(read_key, pairs)).expect("serialize BATCH")
     );
 }
