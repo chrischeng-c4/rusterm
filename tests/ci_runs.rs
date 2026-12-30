@@ -581,6 +581,10 @@ fn read_by_code() -> BTreeSet<String> {
 /// repository: the file and a part of the line. Add a line here only when that
 /// is so. For a document that is read, extend the list in `scripts/ci-files.sh`.
 const READS_NO_DOCUMENT: &[(&str, &str)] = &[
+    (
+        ".github/workflows/ci.yml",
+        "name: \"linux: fmt, names, docs\"",
+    ),
     ("scripts/licenses.py", "Rusterm.app (docs/bundled-rush.md)"),
     ("src/discover.rs", "create_dir_all(root.join(\"docs\"))"),
     ("src/discover.rs", "\"repo/feat/docs\""),
@@ -595,13 +599,16 @@ const READS_NO_DOCUMENT: &[(&str, &str)] = &[
 ];
 
 /// Files that name many documents and are not searched.
-const NOT_SEARCHED: [&str; 3] = [
+const NOT_SEARCHED: [&str; 5] = [
     // The list itself.
     "scripts/ci-files.sh",
     "tests/ci_runs.rs",
     // It reads every document, and so it runs for each change
     // (`scripts/ci-names.sh`).
     "tests/names.rs",
+    // It checks docs/README.md and links/anchors (`scripts/ci-docs.sh`).
+    "scripts/ci-docs.sh",
+    "tests/docs_index.rs",
 ];
 
 /// The paths in `line` that begin with the folder `docs` or `design`, also
@@ -989,6 +996,7 @@ fn the_linux_jobs_do_what_the_documents_say() {
     let linux = job(&all, "linux");
     assert!(linux.contains("run: cargo fmt --all -- --check\n"));
     assert!(linux.contains("run: ./scripts/ci-names.sh\n"));
+    assert!(linux.contains("run: ./scripts/ci-docs.sh\n"));
     let files = job(&all, "files");
     for line in [
         "      documents: ${{ steps.files.outputs.documents }}\n",
