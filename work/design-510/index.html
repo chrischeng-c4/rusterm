@@ -1,0 +1,1796 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rusterm #510 — 待送訊息佇列（Tab Inspector 設計稿 v1）</title>
+<style>
+  :root {
+    /* Hangar Material Dark tokens from src/look.rs */
+    --surface-lowest: #091115;
+    --surface: #0f1d23;
+    --dialog: #14252c;
+    --surface-high: #1a2f38;
+    --secondary-container: #1e3a4a;
+    --on-secondary-container: #cde7f5;
+    --on-surface: #e1e8ec;
+    --on-surface-variant: #8b9da7;
+    --outline: #52646e;
+    --primary: #38bdf8;
+    --primary-container: #123548;
+    --waiting: #ffb95f;
+    --warning-container: #3a2a12;
+    --running: #38bdf8;
+    --done: #4ee6aa;
+    --error: #ffb4ab;
+    --error-container: #4a181c;
+    --font-ui: "Roboto Flex", -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #060b0e;
+    color: var(--on-surface);
+    font-family: var(--font-ui);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .canvas {
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 20px 24px 36px;
+  }
+
+  /* Design review toolbar (not part of the Rusterm UI) */
+  .review-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+    margin-bottom: 18px;
+    background: var(--surface);
+    border: 1px solid var(--surface-high);
+    border-radius: 12px;
+  }
+  .review-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .review-title h1 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 500;
+    color: var(--on-surface);
+  }
+  .draft-badge {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--secondary-container);
+    color: var(--on-secondary-container);
+  }
+  .review-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .review-nav button {
+    font-family: var(--font-ui);
+    font-size: 12px;
+    padding: 5px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--surface-high);
+    background: var(--dialog);
+    color: var(--on-surface-variant);
+    cursor: pointer;
+    transition: background 0.12s, color 0.12s, border-color 0.12s;
+  }
+  .review-nav button:hover {
+    background: var(--surface-high);
+    color: var(--on-surface);
+  }
+  .review-nav button.active {
+    background: var(--primary-container);
+    color: var(--primary);
+    border-color: var(--primary);
+    font-weight: 500;
+  }
+
+  .scene { display: none; }
+  .scene.active { display: block; }
+
+  .scene-head {
+    margin-bottom: 14px;
+  }
+  .scene-head h2 {
+    margin: 0 0 4px;
+    font-size: 16px;
+    font-weight: 500;
+    color: var(--on-surface);
+  }
+  .scene-head p {
+    margin: 0;
+    color: var(--on-surface-variant);
+    font-size: 13px;
+  }
+  .rec-callout {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--primary-container);
+    border-left: 3px solid var(--primary);
+    color: var(--on-secondary-container);
+    font-size: 12.5px;
+  }
+
+  /* Simulated Rusterm desktop window */
+  .window-shell {
+    background: var(--surface);
+    border: 1px solid var(--surface-high);
+    border-radius: 14px;
+    overflow: hidden;
+    display: grid;
+    grid-template-columns: 200px 1fr;
+    min-height: 620px;
+  }
+  .window-shell.narrow {
+    max-width: 720px;
+    grid-template-columns: 1fr;
+    position: relative;
+  }
+
+  .sidebar {
+    background: var(--surface);
+    border-right: 1px solid var(--surface-high);
+    padding: 12px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .sidebar-label {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--on-surface-variant);
+    padding: 0 6px;
+    letter-spacing: 0.04em;
+  }
+  .tab-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    color: var(--on-surface-variant);
+    font-size: 12.5px;
+  }
+  .tab-item.active {
+    background: var(--surface-high);
+    color: var(--on-surface);
+    font-weight: 500;
+  }
+  .tab-item-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .tab-name {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+  .dot-running { background: var(--running); }
+  .dot-idle { background: var(--done); }
+  .dot-waiting { background: var(--waiting); }
+
+  /* Quiet non-amber queue count pill */
+  .queue-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--secondary-container);
+    color: var(--on-secondary-container);
+    font-size: 11px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+    border: 1px solid rgba(205, 231, 245, 0.14);
+  }
+  .ask-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--warning-container);
+    color: var(--waiting);
+    font-size: 11px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+
+  .main-area {
+    display: flex;
+    flex-direction: column;
+    padding: 8px 12px 12px;
+    gap: 8px;
+    min-width: 0;
+    background: var(--surface);
+  }
+  .context-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 4px 2px;
+    height: 32px;
+  }
+  .context-path {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--on-surface-variant);
+  }
+  .context-branch {
+    color: var(--on-surface);
+    background: var(--surface-high);
+    padding: 1px 7px;
+    border-radius: 6px;
+    font-size: 11px;
+  }
+  .inspector-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid var(--surface-high);
+    background: var(--dialog);
+    color: var(--on-surface);
+    font-family: var(--font-ui);
+    font-size: 12px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .inspector-toggle .dot-q {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--waiting);
+  }
+
+  .workspace-split {
+    display: flex;
+    gap: 8px;
+    flex: 1;
+    min-height: 0;
+    position: relative;
+  }
+  .terminal-pane {
+    flex: 1;
+    min-width: 0;
+    background: var(--surface-lowest);
+    border-radius: 14px;
+    padding: 14px 16px;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--on-surface);
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .term-line { margin: 0 0 2px; white-space: pre-wrap; word-break: break-word; }
+  .term-dim { color: var(--on-surface-variant); }
+  .term-primary { color: var(--primary); }
+  .term-done { color: var(--done); }
+  .term-wait { color: var(--waiting); }
+  .term-box {
+    margin-top: 12px;
+    border-top: 1px solid var(--outline);
+    border-bottom: 1px solid var(--outline);
+    padding: 6px 2px;
+    color: var(--on-surface);
+    font-size: 12px;
+  }
+  .term-footer {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--on-surface-variant);
+    margin-top: 8px;
+  }
+
+  /* 320 px Tab Inspector matching src/inspector.rs */
+  .inspector-pane {
+    width: 320px;
+    flex-shrink: 0;
+    background: var(--dialog);
+    border-radius: 16px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    max-height: 620px;
+    border: 1px solid rgba(255,255,255,0.03);
+  }
+  .inspector-pane.tall {
+    max-height: none;
+  }
+  .inspector-pane.overlay {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    box-shadow: -12px 0 32px rgba(0, 0, 0, 0.55);
+    border: 1px solid var(--outline);
+    z-index: 10;
+    max-height: none;
+  }
+  .insp-head {
+    padding: 16px 16px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  .insp-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .insp-title-text {
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--on-surface);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .insp-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .icon-btn {
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 7px;
+    border: none;
+    background: var(--surface-high);
+    color: var(--on-surface-variant);
+    font-family: var(--font-ui);
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+  .icon-btn:hover { color: var(--on-surface); }
+
+  .insp-status {
+    padding: 0 16px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12.5px;
+    flex-shrink: 0;
+  }
+  .insp-status-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 500;
+  }
+  .insp-status-left.running { color: var(--running); }
+  .insp-status-left.idle { color: var(--done); }
+  .insp-status-left.waiting { color: var(--waiting); }
+  .insp-status-time {
+    color: var(--on-surface-variant);
+    font-size: 12px;
+  }
+
+  /* Page bar matching src/process_page.rs */
+  .page-bar {
+    display: flex;
+    align-items: flex-end;
+    gap: 16px;
+    padding: 0 16px;
+    border-bottom: 1px solid var(--surface-high);
+    flex-shrink: 0;
+  }
+  .page-bar.crowded {
+    gap: 9px;
+    padding: 0 12px;
+  }
+  .page-tab {
+    display: inline-flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 13px;
+    color: var(--on-surface-variant);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .page-bar.crowded .page-tab {
+    font-size: 11.5px;
+  }
+  .page-tab.active {
+    color: var(--on-surface);
+    font-weight: 500;
+  }
+  .page-tab.muted {
+    color: var(--outline);
+  }
+  .page-tab-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .page-tab-underline {
+    height: 3px;
+    border-radius: 1.5px;
+    background: transparent;
+  }
+  .page-tab.active .page-tab-underline {
+    background: var(--primary);
+  }
+  .tab-dot-amber {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--waiting);
+  }
+  .tab-count-quiet {
+    font-size: 10px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--secondary-container);
+    color: var(--on-secondary-container);
+    font-variant-numeric: tabular-nums;
+    line-height: 15px;
+  }
+
+  .insp-scroll {
+    padding: 14px 16px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    overflow-y: auto;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .section-label {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--on-surface-variant);
+    letter-spacing: 0.03em;
+  }
+  .section-hint {
+    font-size: 11px;
+    color: var(--on-surface-variant);
+    margin: -2px 0 8px;
+    line-height: 1.4;
+  }
+
+  .kv-block {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 12.5px;
+  }
+  .kv-title { color: var(--on-surface); font-weight: 500; }
+  .kv-sub { color: var(--on-surface-variant); font-size: 12px; }
+
+  .divider {
+    height: 1px;
+    background: var(--surface-high);
+  }
+
+  /* Message queue card */
+  .q-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .q-list.scrollable {
+    max-height: 310px;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+  .q-list.scrollable::-webkit-scrollbar { width: 5px; }
+  .q-list.scrollable::-webkit-scrollbar-thumb {
+    background: var(--outline);
+    border-radius: 3px;
+  }
+  .q-card {
+    background: var(--surface-high);
+    border-radius: 12px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    border: 1px solid transparent;
+  }
+  .q-card.focus-ring {
+    border-color: var(--on-secondary-container);
+    box-shadow: 0 0 0 1px var(--on-secondary-container);
+  }
+  .q-card.state-sending {
+    border-color: rgba(56, 189, 248, 0.45);
+  }
+  .q-card.state-delivered {
+    background: rgba(78, 230, 170, 0.08);
+    border-color: rgba(78, 230, 170, 0.35);
+  }
+  .q-card.state-failed {
+    background: var(--error-container);
+    border-color: rgba(255, 180, 171, 0.4);
+  }
+  .q-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--on-surface-variant);
+  }
+  .q-meta-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .q-order {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: var(--secondary-container);
+    color: var(--on-secondary-container);
+    flex-shrink: 0;
+  }
+  .q-sender {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--on-surface);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .q-wait {
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+  }
+  .q-text {
+    font-size: 12.5px;
+    color: var(--on-surface);
+    word-break: break-word;
+    white-space: pre-wrap;
+  }
+  .q-text.clamped {
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .q-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 2px;
+  }
+  .btn-link {
+    background: none;
+    border: none;
+    padding: 2px 0;
+    font-family: var(--font-ui);
+    font-size: 11.5px;
+    color: var(--primary);
+    cursor: pointer;
+  }
+  .btn-steer {
+    font-family: var(--font-ui);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: 8px;
+    border: none;
+    background: var(--secondary-container);
+    color: var(--on-secondary-container);
+    cursor: pointer;
+    margin-left: auto;
+  }
+  .btn-steer:hover:not(:disabled) {
+    background: var(--primary-container);
+    color: var(--primary);
+  }
+  .btn-steer:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .btn-confirm {
+    font-family: var(--font-ui);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: 8px;
+    border: none;
+    background: var(--primary);
+    color: var(--surface-lowest);
+    cursor: pointer;
+  }
+  .btn-cancel {
+    font-family: var(--font-ui);
+    font-size: 11.5px;
+    padding: 4px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--outline);
+    background: transparent;
+    color: var(--on-surface);
+    cursor: pointer;
+  }
+  .confirm-box {
+    margin-top: 4px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: var(--dialog);
+    border: 1px solid var(--outline);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--on-surface);
+  }
+  .confirm-row {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  .reason-line {
+    font-size: 11.5px;
+    line-height: 1.38;
+    color: var(--on-surface-variant);
+    padding-top: 2px;
+  }
+  .reason-line.error { color: var(--error); }
+  .reason-line.done { color: var(--done); }
+  .reason-line.sending { color: var(--primary); }
+  .reason-line.blocked { color: var(--waiting); }
+
+  .empty-card {
+    background: var(--surface-high);
+    border-radius: 12px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .empty-title { font-size: 13px; font-weight: 500; color: var(--on-surface); }
+  .empty-sub { font-size: 12px; color: var(--on-surface-variant); }
+
+  /* Multi-panel grids for state galleries */
+  .gallery-3 {
+    display: grid;
+    grid-template-columns: repeat(3, 320px);
+    gap: 18px;
+    align-items: start;
+  }
+  .gallery-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(320px, 1fr));
+    gap: 18px;
+    align-items: start;
+  }
+  .panel-caption {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--on-surface);
+    margin: 0 0 8px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .panel-subcap {
+    font-size: 11.5px;
+    color: var(--on-surface-variant);
+    margin: 6px 0 0;
+  }
+
+  .info-card {
+    background: var(--surface);
+    border: 1px solid var(--surface-high);
+    border-radius: 12px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .info-card h3 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--on-surface);
+  }
+  .info-card p, .info-card li {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--on-surface-variant);
+    line-height: 1.5;
+  }
+  .info-card ul, .info-card ol {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .info-card strong { color: var(--on-surface); font-weight: 500; }
+
+  .compare-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 12px;
+    border-radius: 10px;
+    background: var(--dialog);
+    border: 1px solid var(--surface-high);
+  }
+  .kbd {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--surface-high);
+    color: var(--on-surface);
+    border: 1px solid var(--outline);
+  }
+  .open-q {
+    background: var(--dialog);
+    border: 1px solid var(--surface-high);
+    border-left: 3px solid var(--primary);
+    border-radius: 10px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .open-q-title {
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--on-surface);
+  }
+  .open-q-rec {
+    font-size: 12.5px;
+    color: var(--on-secondary-container);
+  }
+  .open-q-why {
+    font-size: 12px;
+    color: var(--on-surface-variant);
+  }
+  .invariant-pill {
+    display: inline-block;
+    font-size: 11.5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--surface-high);
+    color: var(--on-surface);
+    margin: 2px 4px 2px 0;
+  }
+</style>
+</head>
+<body>
+<div class="canvas">
+  <header class="review-bar">
+    <div class="review-title">
+      <h1>Rusterm #510 · 待送訊息佇列（Tab Inspector）</h1>
+      <span class="draft-badge">設計草稿 v1 · 尚未核准</span>
+    </div>
+    <nav class="review-nav" id="scene-nav" aria-label="設計檢視切換">
+      <button data-scene="placement-a" class="active">1A 建議位置（概覽）</button>
+      <button data-scene="placement-b">1B 比較（第 5 分頁）</button>
+      <button data-scene="counts">2 空 / 單則 / 長訊息</button>
+      <button data-scene="many">2 超過 8 則捲動</button>
+      <button data-scene="steer">3–4 插話與結果</button>
+      <button data-scene="blocked">5 無法插話</button>
+      <button data-scene="turn-end">6 回合結束交接</button>
+      <button data-scene="indicators">7–8 提示與窄視窗</button>
+      <button data-scene="questions">待決定問題</button>
+    </nav>
+  </header>
+
+  <!-- Scene 1A: Recommended placement (section inside Overview) -->
+  <section class="scene active" id="scene-placement-a">
+    <div class="scene-head">
+      <h2>方案 A（建議）：放在「概覽」頁面的「待送訊息」區塊</h2>
+      <p>保留既有 4 個分頁（概覽・程序・問答・排程），320 px 面板不擁擠，打開概覽就能同時看見代理狀態與等待中的訊息。</p>
+      <div class="rec-callout"><strong>建議：</strong>採用方案 A（「概覽」內的「待送訊息」區塊）。320 px 寬度的分頁列已有 4 個項目（概覽、程序、問答、排程），不新增第 5 個分頁可避免標籤擁擠，也能同時看見代理狀態與等待中的訊息。</div>
+    </div>
+    <div class="window-shell">
+      <aside class="sidebar">
+        <div class="sidebar-label">工作區 · demo-app</div>
+        <div class="tab-item active">
+          <div class="tab-item-left">
+            <span class="status-dot dot-running"></span>
+            <span class="tab-name">console</span>
+          </div>
+          <span class="queue-pill" title="3 則訊息等待代理回合結束">3</span>
+        </div>
+        <div class="tab-item">
+          <div class="tab-item-left">
+            <span class="status-dot dot-running"></span>
+            <span class="tab-name">worker-ui</span>
+          </div>
+        </div>
+        <div class="tab-item">
+          <div class="tab-item-left">
+            <span class="status-dot dot-waiting"></span>
+            <span class="tab-name">worker-api</span>
+          </div>
+          <span class="ask-pill" title="有提問等待你回答">?</span>
+        </div>
+        <div class="tab-item">
+          <div class="tab-item-left">
+            <span class="status-dot dot-idle"></span>
+            <span class="tab-name">worker-docs</span>
+          </div>
+        </div>
+      </aside>
+      <main class="main-area">
+        <div class="context-row">
+          <div class="context-path">
+            <span>demo-app</span>
+            <span class="context-branch">main</span>
+          </div>
+          <button class="inspector-toggle" type="button">
+            <span>Inspector</span>
+            <span class="queue-pill">3</span>
+          </button>
+        </div>
+        <div class="workspace-split">
+          <div class="terminal-pane">
+            <div>
+              <p class="term-line term-primary">❯ 正在彙整 worker-ui 與 worker-api 的變更範圍…</p>
+              <p class="term-line term-dim">  ● 讀取 docs/api-contract.md</p>
+              <p class="term-line term-dim">  ● 比對 PR #48 測試結果</p>
+              <p class="term-line">  這回合完成後，再處理其他代理寄來的訊息。</p>
+            </div>
+            <div>
+              <div class="term-box"><span class="term-dim">❯ 輸入訊息…</span></div>
+              <div class="term-footer">
+                <span>代理執行中 · 焦點在終端機</span>
+                <span>新訊息不會搶走焦點</span>
+              </div>
+            </div>
+          </div>
+          <aside class="inspector-pane" aria-label="Tab Inspector">
+            <div class="insp-head">
+              <div class="insp-title">
+                <span class="status-dot dot-running"></span>
+                <span class="insp-title-text">console</span>
+              </div>
+              <div class="insp-actions">
+                <button class="icon-btn" type="button">關閉</button>
+              </div>
+            </div>
+            <div class="insp-status">
+              <div class="insp-status-left running">執行中</div>
+              <div class="insp-status-time">4 分鐘</div>
+            </div>
+            <div class="page-bar" role="tablist">
+              <div class="page-tab active" role="tab">
+                <span class="page-tab-label">概覽</span>
+                <span class="page-tab-underline"></span>
+              </div>
+              <div class="page-tab" role="tab">
+                <span class="page-tab-label">程序</span>
+                <span class="page-tab-underline"></span>
+              </div>
+              <div class="page-tab muted" role="tab">
+                <span class="page-tab-label">問答</span>
+                <span class="page-tab-underline"></span>
+              </div>
+              <div class="page-tab muted" role="tab" title="預留給 #400">
+                <span class="page-tab-label">排程</span>
+                <span class="page-tab-underline"></span>
+              </div>
+            </div>
+            <div class="insp-scroll">
+              <div class="kv-block">
+                <span class="section-label">目前任務</span>
+                <span class="kv-title">彙整 PR #48 驗證結果</span>
+                <span class="kv-sub">子任務 2 項進行中</span>
+              </div>
+              <div class="divider"></div>
+              <section>
+                <div class="section-head">
+                  <span class="section-label">待送訊息</span>
+                  <span class="queue-pill">3 則等待</span>
+                </div>
+                <p class="section-hint">預設等這一輪結束後依序送出。「插話送出」會不等回合結束，現在就把這則訊息交給代理。</p>
+                <div class="q-list" id="interactive-queue"></div>
+              </section>
+              <div class="divider"></div>
+              <div class="kv-block">
+                <span class="section-label">變更與資源</span>
+                <span class="kv-sub">3 個檔案 +42 -11 · 4 個程序 · 184 MB</span>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </main>
+    </div>
+  </section>
+
+  <!-- Scene 1B: Alternative placement (5th page in page bar) -->
+  <section class="scene" id="scene-placement-b">
+    <div class="scene-head">
+      <h2>方案 B（不建議）：在分頁列新增第 5 個「訊息」分頁</h2>
+      <p>雖然有完整捲動空間，但 320 px（內容寬 288 px）塞入 5 個分頁後字級必須縮小、間距變緊，而且停在「概覽」時看不到訊息內容。</p>
+    </div>
+    <div class="window-shell">
+      <aside class="sidebar">
+        <div class="sidebar-label">工作區 · demo-app</div>
+        <div class="tab-item active">
+          <div class="tab-item-left">
+            <span class="status-dot dot-running"></span>
+            <span class="tab-name">console</span>
+          </div>
+          <span class="queue-pill">3</span>
+        </div>
+      </aside>
+      <main class="main-area">
+        <div class="context-row">
+          <div class="context-path"><span>demo-app</span><span class="context-branch">main</span></div>
+          <button class="inspector-toggle" type="button"><span>Inspector</span><span class="queue-pill">3</span></button>
+        </div>
+        <div class="workspace-split">
+          <div class="terminal-pane">
+            <div>
+              <p class="term-line term-primary">❯ 正在執行驗證腳本…</p>
+              <p class="term-line term-dim">  （右側 320 px 分頁列已放入 5 個項目）</p>
+            </div>
+            <div class="term-footer"><span>比較用畫面：分頁列擁擠</span><span>未採用</span></div>
+          </div>
+          <aside class="inspector-pane">
+            <div class="insp-head">
+              <div class="insp-title"><span class="status-dot dot-running"></span><span class="insp-title-text">console</span></div>
+              <button class="icon-btn" type="button">關閉</button>
+            </div>
+            <div class="insp-status">
+              <div class="insp-status-left running">執行中</div>
+              <div class="insp-status-time">4 分鐘</div>
+            </div>
+            <div class="page-bar crowded" role="tablist">
+              <div class="page-tab"><span class="page-tab-label">概覽</span><span class="page-tab-underline"></span></div>
+              <div class="page-tab"><span class="page-tab-label">程序</span><span class="page-tab-underline"></span></div>
+              <div class="page-tab muted"><span class="page-tab-label">問答</span><span class="page-tab-underline"></span></div>
+              <div class="page-tab active">
+                <span class="page-tab-label">訊息 <span class="tab-count-quiet">3</span></span>
+                <span class="page-tab-underline"></span>
+              </div>
+              <div class="page-tab muted"><span class="page-tab-label">排程</span><span class="page-tab-underline"></span></div>
+            </div>
+            <div class="insp-scroll">
+              <p class="section-hint">⚠ 缺點：加上「排程」（#400 預留）後共有 5 個分頁，320 px 寬度需縮小字級與間距；使用者在「概覽」時還得多點一次才能看見訊息內容。</p>
+              <div class="q-card">
+                <div class="q-meta">
+                  <div class="q-meta-left"><span class="q-order">#1</span><span class="q-sender">worker-ui</span></div>
+                  <span class="q-wait">等待 2 分</span>
+                </div>
+                <div class="q-text">排版檢查完成，寬度 320 px 無截斷。</div>
+                <div class="q-actions"><button class="btn-steer" type="button">插話送出</button></div>
+              </div>
+              <div class="q-card">
+                <div class="q-meta">
+                  <div class="q-meta-left"><span class="q-order">#2</span><span class="q-sender">worker-api</span></div>
+                  <span class="q-wait">等待 45 秒</span>
+                </div>
+                <div class="q-text">API 測試通過，待確認錯誤碼說明。</div>
+                <div class="q-actions"><button class="btn-steer" type="button">插話送出</button></div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </main>
+    </div>
+  </section>
+
+  <!-- Scene 2: Empty, Single, Long (shortened + expanded) -->
+  <section class="scene" id="scene-counts">
+    <div class="scene-head">
+      <h2>訊息數量與長度狀態：空佇列、單則、長訊息（收合 / 展開）</h2>
+      <p>每則卡片顯示：順序（#1）、寄送者名稱、等待時間、訊息內容，以及「插話送出」按鈕。</p>
+    </div>
+    <div class="gallery-3">
+      <div>
+        <div class="panel-caption">沒有待送訊息</div>
+        <aside class="inspector-pane">
+          <div class="insp-head">
+            <div class="insp-title"><span class="status-dot dot-idle"></span><span class="insp-title-text">worker-docs</span></div>
+            <button class="icon-btn" type="button">關閉</button>
+          </div>
+          <div class="insp-status">
+            <div class="insp-status-left idle">待機</div>
+            <div class="insp-status-time">1 分鐘</div>
+          </div>
+          <div class="page-bar">
+            <div class="page-tab active"><span class="page-tab-label">概覽</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab"><span class="page-tab-label">程序</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">問答</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">排程</span><span class="page-tab-underline"></span></div>
+          </div>
+          <div class="insp-scroll">
+            <div class="section-head"><span class="section-label">待送訊息</span></div>
+            <div class="empty-card">
+              <div class="empty-title">目前沒有待送訊息</div>
+              <div class="empty-sub">其他代理寄來的訊息會在回合結束前暫存在這裡。</div>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <div>
+        <div class="panel-caption">只有 1 則訊息</div>
+        <aside class="inspector-pane">
+          <div class="insp-head">
+            <div class="insp-title"><span class="status-dot dot-running"></span><span class="insp-title-text">console</span></div>
+            <button class="icon-btn" type="button">關閉</button>
+          </div>
+          <div class="insp-status">
+            <div class="insp-status-left running">執行中</div>
+            <div class="insp-status-time">2 分鐘</div>
+          </div>
+          <div class="page-bar">
+            <div class="page-tab active"><span class="page-tab-label">概覽</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab"><span class="page-tab-label">程序</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">問答</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">排程</span><span class="page-tab-underline"></span></div>
+          </div>
+          <div class="insp-scroll">
+            <div class="section-head">
+              <span class="section-label">待送訊息</span>
+              <span class="queue-pill">1 則等待</span>
+            </div>
+            <p class="section-hint">預設等這輪結束後送出。按「插話送出」會不等回合結束，現在就把這則交給代理。</p>
+            <div class="q-card">
+              <div class="q-meta">
+                <div class="q-meta-left"><span class="q-order">#1</span><span class="q-sender">worker-ui</span></div>
+                <span class="q-wait">等待 32 秒</span>
+              </div>
+              <div class="q-text">按鈕間距已照確認過的設計稿修正，並補上窄視窗預覽。</div>
+              <div class="q-actions">
+                <button class="btn-steer" type="button">插話送出</button>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <div>
+        <div class="panel-caption">長訊息（可收合 / 展開）</div>
+        <aside class="inspector-pane tall">
+          <div class="insp-head">
+            <div class="insp-title"><span class="status-dot dot-running"></span><span class="insp-title-text">console</span></div>
+            <button class="icon-btn" type="button">關閉</button>
+          </div>
+          <div class="insp-status">
+            <div class="insp-status-left running">執行中</div>
+            <div class="insp-status-time">6 分鐘</div>
+          </div>
+          <div class="page-bar">
+            <div class="page-tab active"><span class="page-tab-label">概覽</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab"><span class="page-tab-label">程序</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">問答</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">排程</span><span class="page-tab-underline"></span></div>
+          </div>
+          <div class="insp-scroll">
+            <div class="section-head">
+              <span class="section-label">待送訊息</span>
+              <span class="queue-pill">2 則等待</span>
+            </div>
+            <div class="q-card">
+              <div class="q-meta">
+                <div class="q-meta-left"><span class="q-order">#1</span><span class="q-sender">planner</span></div>
+                <span class="q-wait">等待 3 分</span>
+              </div>
+              <div class="q-text clamped">已完成本週三個模組的風險盤點：第一，面板切換時不可影響終端機列數；第二，待送訊息的計數顏色必須與提問等待的琥珀色區隔；第三，長訊息預設只顯示三行，讓排在後面的訊息仍能被看見；第四，窄視窗改用右側覆蓋層並保留原本的焦點規則。</div>
+              <div class="q-actions">
+                <button class="btn-link" type="button">展開全文</button>
+                <button class="btn-steer" type="button">插話送出</button>
+              </div>
+            </div>
+            <div class="q-card">
+              <div class="q-meta">
+                <div class="q-meta-left"><span class="q-order">#2</span><span class="q-sender">planner</span></div>
+                <span class="q-wait">等待 1 分</span>
+              </div>
+              <div class="q-text">（展開後）已完成本週三個模組的風險盤點：第一，面板切換時不可影響終端機列數；第二，待送訊息的計數顏色必須與提問等待的琥珀色區隔；第三，長訊息預設只顯示三行，讓排在後面的訊息仍能被看見；第四，窄視窗改用右側覆蓋層並保留原本的焦點規則。</div>
+              <div class="q-actions">
+                <button class="btn-link" type="button">收合</button>
+                <button class="btn-steer" type="button">插話送出</button>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </section>
+
+  <!-- Scene 2B: Many (8+ messages, scrolling) -->
+  <section class="scene" id="scene-many">
+    <div class="scene-head">
+      <h2>多則訊息（9 則，區塊內捲動）</h2>
+      <p>訊息數量多時，佇列區塊內部獨立捲動，上方的狀態列、分頁列與任務摘要仍固定可讀，不影響終端機尺寸。</p>
+    </div>
+    <div class="gallery-2" style="grid-template-columns: 320px 1fr;">
+      <aside class="inspector-pane">
+        <div class="insp-head">
+          <div class="insp-title"><span class="status-dot dot-running"></span><span class="insp-title-text">console</span></div>
+          <button class="icon-btn" type="button">關閉</button>
+        </div>
+        <div class="insp-status">
+          <div class="insp-status-left running">執行中</div>
+          <div class="insp-status-time">14 分鐘</div>
+        </div>
+        <div class="page-bar">
+          <div class="page-tab active"><span class="page-tab-label">概覽</span><span class="page-tab-underline"></span></div>
+          <div class="page-tab"><span class="page-tab-label">程序</span><span class="page-tab-underline"></span></div>
+          <div class="page-tab muted"><span class="page-tab-label">問答</span><span class="page-tab-underline"></span></div>
+          <div class="page-tab muted"><span class="page-tab-label">排程</span><span class="page-tab-underline"></span></div>
+        </div>
+        <div class="insp-scroll">
+          <div class="section-head">
+            <span class="section-label">待送訊息</span>
+            <span class="queue-pill">9 則等待</span>
+          </div>
+          <div class="q-list scrollable" id="many-list"></div>
+          <div class="divider"></div>
+          <div class="kv-block">
+            <span class="section-label">變更與資源</span>
+            <span class="kv-sub">3 個檔案 +42 -11 · 4 個程序</span>
+          </div>
+        </div>
+      </aside>
+      <div class="info-card">
+        <h3>大量訊息時的排版原則</h3>
+        <ul>
+          <li><strong>固定先進先出（FIFO）順序：</strong>新訊息永遠加在最後面，不跳動使用者正在閱讀的卡片。</li>
+          <li><strong>區塊內捲動：</strong>超過可視高度後在佇列區域內捲動，不會把「目前任務」或上方分頁列擠掉，也不會產生水平捲軸。</li>
+          <li><strong>不加入未要求的功能：</strong>沒有優先級、沒有回覆框、沒有搜尋欄。</li>
+          <li><strong>捲動不搶焦點：</strong>新訊息到達時保持目前的捲動位置，不強制跳到頂端或底端。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- Scene 3-4: Steer confirmation & delivery results -->
+  <section class="scene" id="scene-steer">
+    <div class="scene-head">
+      <h2>插話確認與送出結果（確認一次・送出中・已交付・失敗原因）</h2>
+      <p>決定：按下「插話送出」後在卡片內多問一次（就地確認，不開模態視窗）。因為插話會打斷代理目前正在執行的回合且無法撤回，就地兩顆按鈕能避免誤觸，又不會遮住終端機或改變版面高度。</p>
+    </div>
+    <div class="gallery-3">
+      <div>
+        <div class="panel-caption">步驟 1：卡片內二次確認</div>
+        <aside class="inspector-pane">
+          <div class="insp-head">
+            <div class="insp-title"><span class="status-dot dot-running"></span><span class="insp-title-text">console</span></div>
+            <button class="icon-btn" type="button">關閉</button>
+          </div>
+          <div class="page-bar">
+            <div class="page-tab active"><span class="page-tab-label">概覽</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab"><span class="page-tab-label">程序</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">問答</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">排程</span><span class="page-tab-underline"></span></div>
+          </div>
+          <div class="insp-scroll">
+            <div class="section-head"><span class="section-label">待送訊息</span><span class="queue-pill">2 則等待</span></div>
+            <div class="q-card focus-ring">
+              <div class="q-meta">
+                <div class="q-meta-left"><span class="q-order">#1</span><span class="q-sender">worker-api</span></div>
+                <span class="q-wait">等待 1 分</span>
+              </div>
+              <div class="q-text">先停一下，登入端點的欄位名稱改了，請先看新的規格。</div>
+              <div class="confirm-box">
+                <div>要現在把這則交給代理嗎？會插進目前的回合中，送出後無法收回。</div>
+                <div class="confirm-row">
+                  <button class="btn-cancel" type="button">取消</button>
+                  <button class="btn-confirm" type="button">確定插話</button>
+                </div>
+              </div>
+            </div>
+            <div class="q-card">
+              <div class="q-meta">
+                <div class="q-meta-left"><span class="q-order">#2</span><span class="q-sender">worker-docs</span></div>
+                <span class="q-wait">等待 20 秒</span>
+              </div>
+              <div class="q-text">說明文件已同步更新。</div>
+              <div class="q-actions"><button class="btn-steer" type="button">插話送出</button></div>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <div>
+        <div class="panel-caption">步驟 2：正在送出 &amp; 已交給代理</div>
+        <aside class="inspector-pane">
+          <div class="insp-head">
+            <div class="insp-title"><span class="status-dot dot-running"></span><span class="insp-title-text">console</span></div>
+            <button class="icon-btn" type="button">關閉</button>
+          </div>
+          <div class="page-bar">
+            <div class="page-tab active"><span class="page-tab-label">概覽</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab"><span class="page-tab-label">程序</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">問答</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">排程</span><span class="page-tab-underline"></span></div>
+          </div>
+          <div class="insp-scroll">
+            <div class="section-head"><span class="section-label">待送訊息</span><span class="queue-pill">1 則等待</span></div>
+            <div class="q-card state-sending">
+              <div class="q-meta">
+                <div class="q-meta-left"><span class="q-order">#1</span><span class="q-sender">worker-api</span></div>
+                <span class="q-wait">剛剛</span>
+              </div>
+              <div class="q-text">先停一下，登入端點的欄位名稱改了，請先看新的規格。</div>
+              <div class="reason-line sending">正在送出…（避免重複，按鈕已停用）</div>
+            </div>
+            <div class="q-card state-delivered">
+              <div class="q-meta">
+                <div class="q-meta-left"><span class="q-order">✓</span><span class="q-sender">worker-ui</span></div>
+                <span class="q-wait">2 秒前</span>
+              </div>
+              <div class="q-text">排版檢查完成，寬度 320 px 無截斷。</div>
+              <div class="reason-line done">已交給代理，隨後會從等待清單移除。</div>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <div>
+        <div class="panel-caption">步驟 3：送出失敗（顯示原因）</div>
+        <aside class="inspector-pane">
+          <div class="insp-head">
+            <div class="insp-title"><span class="status-dot dot-running"></span><span class="insp-title-text">console</span></div>
+            <button class="icon-btn" type="button">關閉</button>
+          </div>
+          <div class="page-bar">
+            <div class="page-tab active"><span class="page-tab-label">概覽</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab"><span class="page-tab-label">程序</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">問答</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">排程</span><span class="page-tab-underline"></span></div>
+          </div>
+          <div class="insp-scroll">
+            <div class="section-head"><span class="section-label">待送訊息</span><span class="queue-pill">1 則等待</span></div>
+            <div class="q-card state-failed">
+              <div class="q-meta">
+                <div class="q-meta-left"><span class="q-order">#1</span><span class="q-sender">worker-api</span></div>
+                <span class="q-wait">等待 1 分</span>
+              </div>
+              <div class="q-text">先停一下，登入端點的欄位名稱改了，請先看新的規格。</div>
+              <div class="reason-line error">送出失敗：代理的輸入框沒有接收內容，這則訊息仍保留在佇列中，不會重複送出。</div>
+              <div class="q-actions">
+                <button class="btn-steer" type="button">再試一次</button>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </section>
+
+  <!-- Scene 5: Steer not possible now -->
+  <section class="scene" id="scene-blocked">
+    <div class="scene-head">
+      <h2>目前無法插話的三種情況</h2>
+      <p>任何會打擾使用者的狀態（權限確認、提問、草稿）都不會被插話繞過；不支援插話的代理（例如 agy，尚未實測）則直接隱藏或停用按鈕並說明。</p>
+    </div>
+    <div class="gallery-3">
+      <div>
+        <div class="panel-caption">等待權限確認或提問回答</div>
+        <aside class="inspector-pane">
+          <div class="insp-head">
+            <div class="insp-title"><span class="status-dot dot-waiting"></span><span class="insp-title-text">worker-api</span></div>
+            <button class="icon-btn" type="button">關閉</button>
+          </div>
+          <div class="insp-status">
+            <div class="insp-status-left waiting">等待權限確認</div>
+            <div class="insp-status-time">1 分鐘</div>
+          </div>
+          <div class="page-bar">
+            <div class="page-tab active"><span class="page-tab-label">概覽</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab"><span class="page-tab-label">程序</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab"><span class="page-tab-label">問答 <span class="tab-dot-amber"></span></span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">排程</span><span class="page-tab-underline"></span></div>
+          </div>
+          <div class="insp-scroll">
+            <div class="section-head"><span class="section-label">待送訊息</span><span class="queue-pill">1 則等待</span></div>
+            <div class="q-card">
+              <div class="q-meta">
+                <div class="q-meta-left"><span class="q-order">#1</span><span class="q-sender">console</span></div>
+                <span class="q-wait">等待 40 秒</span>
+              </div>
+              <div class="q-text">完成後請把測試結果回報過來。</div>
+              <div class="reason-line blocked">代理正在等待權限確認或回答問題，目前無法插話。</div>
+              <div class="q-actions"><button class="btn-steer" type="button" disabled>插話送出</button></div>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <div>
+        <div class="panel-caption">輸入框有使用者的草稿</div>
+        <aside class="inspector-pane">
+          <div class="insp-head">
+            <div class="insp-title"><span class="status-dot dot-running"></span><span class="insp-title-text">console</span></div>
+            <button class="icon-btn" type="button">關閉</button>
+          </div>
+          <div class="insp-status">
+            <div class="insp-status-left running">執行中</div>
+            <div class="insp-status-time">3 分鐘</div>
+          </div>
+          <div class="page-bar">
+            <div class="page-tab active"><span class="page-tab-label">概覽</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab"><span class="page-tab-label">程序</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">問答</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">排程</span><span class="page-tab-underline"></span></div>
+          </div>
+          <div class="insp-scroll">
+            <div class="section-head"><span class="section-label">待送訊息</span><span class="queue-pill">1 則等待</span></div>
+            <div class="q-card">
+              <div class="q-meta">
+                <div class="q-meta-left"><span class="q-order">#1</span><span class="q-sender">worker-ui</span></div>
+                <span class="q-wait">等待 1 分</span>
+              </div>
+              <div class="q-text">預覽圖已更新完成。</div>
+              <div class="reason-line blocked">輸入框有尚未送出的草稿，目前無法插話。你的草稿會保持原樣。</div>
+              <div class="q-actions"><button class="btn-steer" type="button" disabled>插話送出</button></div>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <div>
+        <div class="panel-caption">代理不支援插話（例如 agy）</div>
+        <aside class="inspector-pane">
+          <div class="insp-head">
+            <div class="insp-title"><span class="status-dot dot-running"></span><span class="insp-title-text">worker-docs (agy)</span></div>
+            <button class="icon-btn" type="button">關閉</button>
+          </div>
+          <div class="insp-status">
+            <div class="insp-status-left running">執行中</div>
+            <div class="insp-status-time">5 分鐘</div>
+          </div>
+          <div class="page-bar">
+            <div class="page-tab active"><span class="page-tab-label">概覽</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab"><span class="page-tab-label">程序</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">問答</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">排程</span><span class="page-tab-underline"></span></div>
+          </div>
+          <div class="insp-scroll">
+            <div class="section-head"><span class="section-label">待送訊息</span><span class="queue-pill">1 則等待</span></div>
+            <div class="q-card">
+              <div class="q-meta">
+                <div class="q-meta-left"><span class="q-order">#1</span><span class="q-sender">console</span></div>
+                <span class="q-wait">等待 2 分</span>
+              </div>
+              <div class="q-text">請補充 README 的安裝說明。</div>
+              <div class="reason-line">此代理不支援插話（agy 尚未實測），訊息會在這一輪結束後依序送出。</div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </section>
+
+  <!-- Scene 6: Turn ended handover -->
+  <section class="scene" id="scene-turn-end">
+    <div class="scene-head">
+      <h2>回合結束自動交接</h2>
+      <p>代理結束目前的回合後，佇列最前面的訊息會自動交給代理並離開清單，後面的訊息順勢往前遞補。</p>
+    </div>
+    <div class="gallery-2" style="grid-template-columns: 320px 320px;">
+      <div>
+        <div class="panel-caption">回合剛結束，正在交接 #1</div>
+        <aside class="inspector-pane">
+          <div class="insp-head">
+            <div class="insp-title"><span class="status-dot dot-idle"></span><span class="insp-title-text">console</span></div>
+            <button class="icon-btn" type="button">關閉</button>
+          </div>
+          <div class="insp-status">
+            <div class="insp-status-left idle">回合結束 · 交接中</div>
+            <div class="insp-status-time">剛剛</div>
+          </div>
+          <div class="page-bar">
+            <div class="page-tab active"><span class="page-tab-label">概覽</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab"><span class="page-tab-label">程序</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">問答</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">排程</span><span class="page-tab-underline"></span></div>
+          </div>
+          <div class="insp-scroll">
+            <div class="section-head"><span class="section-label">待送訊息</span><span class="queue-pill">2 則等待</span></div>
+            <div class="q-card state-delivered">
+              <div class="q-meta">
+                <div class="q-meta-left"><span class="q-order">✓</span><span class="q-sender">worker-ui</span></div>
+                <span class="q-wait">已送出</span>
+              </div>
+              <div class="q-text">排版檢查完成，寬度 320 px 無截斷。</div>
+              <div class="reason-line done">回合結束，已自動交給代理。</div>
+            </div>
+            <div class="q-card">
+              <div class="q-meta">
+                <div class="q-meta-left"><span class="q-order">#2</span><span class="q-sender">worker-api</span></div>
+                <span class="q-wait">等待 45 秒</span>
+              </div>
+              <div class="q-text">API 測試通過，待確認錯誤碼說明。</div>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <div>
+        <div class="panel-caption">交接完成（剩餘訊息往前遞補）</div>
+        <aside class="inspector-pane">
+          <div class="insp-head">
+            <div class="insp-title"><span class="status-dot dot-running"></span><span class="insp-title-text">console</span></div>
+            <button class="icon-btn" type="button">關閉</button>
+          </div>
+          <div class="insp-status">
+            <div class="insp-status-left running">執行中</div>
+            <div class="insp-status-time">剛剛</div>
+          </div>
+          <div class="page-bar">
+            <div class="page-tab active"><span class="page-tab-label">概覽</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab"><span class="page-tab-label">程序</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">問答</span><span class="page-tab-underline"></span></div>
+            <div class="page-tab muted"><span class="page-tab-label">排程</span><span class="page-tab-underline"></span></div>
+          </div>
+          <div class="insp-scroll">
+            <div class="section-head"><span class="section-label">待送訊息</span><span class="queue-pill">1 則等待</span></div>
+            <div class="q-card">
+              <div class="q-meta">
+                <div class="q-meta-left"><span class="q-order">#1</span><span class="q-sender">worker-api</span></div>
+                <span class="q-wait">等待 48 秒</span>
+              </div>
+              <div class="q-text">API 測試通過，待確認錯誤碼說明。</div>
+              <div class="q-actions"><button class="btn-steer" type="button">插話送出</button></div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </section>
+
+  <!-- Scene 7-8: Outside quiet indicators & Narrow overlay + Keyboard focus -->
+  <section class="scene" id="scene-indicators">
+    <div class="scene-head">
+      <h2>外部靜音提示（不使用琥珀色）與窄視窗覆蓋層／鍵盤焦點規則</h2>
+      <p>新訊息到達時絕不搶焦點、不自動打開 Inspector、不改變終端機尺寸。</p>
+    </div>
+    <div class="gallery-2">
+      <div class="info-card">
+        <h3>外部提示顏色對照（避免與提問混淆）</h3>
+        <div class="compare-row">
+          <div>
+            <strong>等待你回答的提問 / 權限</strong>
+            <div style="font-size:11.5px;color:var(--on-surface-variant);">需要你操作才能繼續（#501）</div>
+          </div>
+          <span class="ask-pill">● 提問 1（琥珀色）</span>
+        </div>
+        <div class="compare-row">
+          <div>
+            <strong>等待回合結束的訊息</strong>
+            <div style="font-size:11.5px;color:var(--on-surface-variant);">被動等待代理完成回合，不打擾你</div>
+          </div>
+          <span class="queue-pill">3（靜音灰藍）</span>
+        </div>
+        <p><strong>放置位置：</strong></p>
+        <ul>
+          <li><strong>分頁列項目：</strong>右側顯示靜音灰藍色數字膠囊 <span class="queue-pill">3</span>。</li>
+          <li><strong>Inspector 切換按鈕：</strong>Inspector 收合時，按鈕右側顯示同樣的靜音數字 <span class="queue-pill">3</span>。</li>
+        </ul>
+        <div class="divider"></div>
+        <h3>鍵盤焦點順序與終端機隔離</h3>
+        <ol>
+          <li>焦點在終端機時，<strong>佇列不攔截任何按鍵</strong>。</li>
+          <li>打開 Inspector（<span class="kbd">⌘I</span>）後，以 <span class="kbd">Tab</span> 依序移動：
+            「返回 / 關閉」→ 分頁列 → 每則卡片的「展開 / 收合」→「插話送出」→（開啟就地確認時）「取消」→「確定插話」。</li>
+          <li>在窄視窗覆蓋層按下 <span class="kbd">Esc</span> 的優先順序（對齊 #501）：
+            1. 取消輸入法組字 → 2. 關閉卡片內的就地確認 → 3. 關閉覆蓋層並把焦點還給終端機。</li>
+        </ol>
+      </div>
+
+      <div>
+        <div class="panel-caption">窄視窗（&lt; 60 欄）：右側暫時覆蓋層，不壓縮終端機</div>
+        <div class="window-shell narrow" style="min-height: 460px;">
+          <main class="main-area">
+            <div class="context-row">
+              <div class="context-path"><span>demo-app</span><span class="context-branch">main</span></div>
+              <button class="inspector-toggle" type="button"><span>Inspector</span><span class="queue-pill">2</span></button>
+            </div>
+            <div class="workspace-split">
+              <div class="terminal-pane">
+                <div>
+                  <p class="term-line term-primary">❯ cargo test --workspace</p>
+                  <p class="term-line term-dim">  終端機欄數維持不變</p>
+                  <p class="term-line term-dim">  覆蓋層不會壓縮 PTY</p>
+                </div>
+                <div class="term-footer"><span>58 欄（窄視窗）</span><span>終端機尺寸未變</span></div>
+              </div>
+              <aside class="inspector-pane overlay" style="width: min(320px, calc(100% - 24px));">
+                <div class="insp-head">
+                  <div class="insp-title"><span class="status-dot dot-running"></span><span class="insp-title-text">console</span></div>
+                  <div class="insp-actions">
+                    <button class="icon-btn" type="button">返回</button>
+                    <button class="icon-btn" type="button">關閉</button>
+                  </div>
+                </div>
+                <div class="page-bar">
+                  <div class="page-tab active"><span class="page-tab-label">概覽</span><span class="page-tab-underline"></span></div>
+                  <div class="page-tab"><span class="page-tab-label">程序</span><span class="page-tab-underline"></span></div>
+                  <div class="page-tab muted"><span class="page-tab-label">問答</span><span class="page-tab-underline"></span></div>
+                  <div class="page-tab muted"><span class="page-tab-label">排程</span><span class="page-tab-underline"></span></div>
+                </div>
+                <div class="insp-scroll">
+                  <div class="section-head"><span class="section-label">待送訊息</span><span class="queue-pill">2 則等待</span></div>
+                  <div class="q-card focus-ring">
+                    <div class="q-meta">
+                      <div class="q-meta-left"><span class="q-order">#1</span><span class="q-sender">worker-ui</span></div>
+                      <span class="q-wait">等待 1 分</span>
+                    </div>
+                    <div class="q-text">窄視窗預覽已確認，覆蓋層不會壓縮終端機。</div>
+                    <div class="q-actions"><button class="btn-steer" type="button">插話送出</button></div>
+                  </div>
+                  <div class="q-card">
+                    <div class="q-meta">
+                      <div class="q-meta-left"><span class="q-order">#2</span><span class="q-sender">worker-api</span></div>
+                      <span class="q-wait">等待 30 秒</span>
+                    </div>
+                    <div class="q-text">錯誤碼清單已整理好。</div>
+                    <div class="q-actions"><button class="btn-steer" type="button">插話送出</button></div>
+                  </div>
+                </div>
+              </aside>
+            </div>
+          </main>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Scene 9: Open questions for the owner (max 3) -->
+  <section class="scene" id="scene-questions">
+    <div class="scene-head">
+      <h2>留給負責人決定的問題（共 3 題，附建議）</h2>
+      <p>以下問題在 #510 尚未定案，實作前需要確認；其餘「預設等回合結束、Tab Inspector 顯示、使用者可逐則插話」已依負責人 2026-12-30 的決定固定。</p>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:12px;">
+      <div class="open-q">
+        <div class="open-q-title">1. 回合結束時，是一次送出一則訊息，還是把等待中的全部合併送出？</div>
+        <div class="open-q-rec"><strong>建議：</strong>一次送出一則（先進先出）。</div>
+        <div class="open-q-why">理由：不同寄送者的任務混在同一則訊息裡，代理容易漏做或混淆上下文；一次一則也最符合佇列的語意。</div>
+      </div>
+      <div class="open-q">
+        <div class="open-q-title">2. 使用者能不能在 Inspector 裡移除訊息，或調整它們的順序？</div>
+        <div class="open-q-rec"><strong>建議：</strong>這一版先不做調整順序；若需要控制，只提供單則「撤回／移除」即可。</div>
+        <div class="open-q-why">理由：320 px 面板空間有限，加上拖曳或上下移按鈕會讓每張卡片過於擁擠，且 FIFO 順序加上「插話送出」已能處理插隊需求。</div>
+      </div>
+      <div class="open-q">
+        <div class="open-q-title">3. 視窗或 rustermd 重開後，待送訊息佇列要不要保留？</div>
+        <div class="open-q-rec"><strong>建議：</strong>先只保留在 rustermd 存活期間的記憶體中，不跨重開寫入硬碟。</div>
+        <div class="open-q-why">理由：目前已有 #502 規劃統一信箱儲存；先不自建第二份檔案儲存，避免日後重複與狀態不一致。</div>
+      </div>
+
+      <div class="info-card" style="margin-top:4px;">
+        <h3>已遵守的介面不變量</h3>
+        <div>
+          <span class="invariant-pill">不搶奪焦點</span>
+          <span class="invariant-pill">不自動開啟 Inspector</span>
+          <span class="invariant-pill">不改變終端機尺寸</span>
+          <span class="invariant-pill">不使用琥珀色標示訊息數量</span>
+          <span class="invariant-pill">不加入優先級 / 回覆 / 搜尋</span>
+          <span class="invariant-pill">agy 插話標記為尚未實測</span>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+  const navButtons = Array.from(document.querySelectorAll('#scene-nav button'));
+  const scenes = Array.from(document.querySelectorAll('.scene'));
+
+  function showScene(id) {
+    navButtons.forEach((b) => b.classList.toggle('active', b.dataset.scene === id));
+    scenes.forEach((s) => s.classList.toggle('active', s.id === 'scene-' + id));
+  }
+
+  navButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.scene;
+      history.replaceState(null, '', '#' + id);
+      showScene(id);
+    });
+  });
+
+  // Render interactive queue inside Scene 1A
+  const queueData = [
+    {
+      id: 1,
+      sender: 'worker-ui',
+      wait: '2 分',
+      text: '排版檢查完成，寬度 320 px 下沒有標籤被截斷，也已確認不影響終端機列數。',
+      long: false,
+      expanded: false,
+      state: 'waiting', // waiting | confirm | sending | delivered
+    },
+    {
+      id: 2,
+      sender: 'worker-api',
+      wait: '45 秒',
+      text: '登入流程的錯誤碼對照表已更新，這輪結束後請幫我確認是否還有缺漏；如果有需要，我可以順便把邊界條件測試補齊，並把回應格式整理成簡短表格放在說明文件裡。',
+      long: true,
+      expanded: false,
+      state: 'waiting',
+    },
+    {
+      id: 3,
+      sender: 'worker-docs',
+      wait: '18 秒',
+      text: '使用說明草稿已就緒，等你確認。',
+      long: false,
+      expanded: false,
+      state: 'waiting',
+    },
+  ];
+
+  function renderInteractiveQueue() {
+    const root = document.getElementById('interactive-queue');
+    if (!root) return;
+    root.innerHTML = '';
+    queueData.forEach((item, idx) => {
+      const card = document.createElement('div');
+      card.className = 'q-card';
+      if (item.state === 'confirm') card.classList.add('focus-ring');
+      if (item.state === 'sending') card.classList.add('state-sending');
+      if (item.state === 'delivered') card.classList.add('state-delivered');
+
+      const meta = document.createElement('div');
+      meta.className = 'q-meta';
+      const orderText = item.state === 'delivered' ? '✓' : '#' + (idx + 1);
+      meta.innerHTML = `<div class="q-meta-left"><span class="q-order">${orderText}</span><span class="q-sender">${item.sender}</span></div><span class="q-wait">等待 ${item.wait}</span>`;
+      card.appendChild(meta);
+
+      const textEl = document.createElement('div');
+      textEl.className = 'q-text' + (item.long && !item.expanded ? ' clamped' : '');
+      textEl.textContent = item.text;
+      card.appendChild(textEl);
+
+      if (item.state === 'confirm') {
+        const box = document.createElement('div');
+        box.className = 'confirm-box';
+        box.innerHTML = '<div>要現在把這則交給代理嗎？會插進目前的回合中，送出後無法收回。</div>';
+        const row = document.createElement('div');
+        row.className = 'confirm-row';
+        const cancel = document.createElement('button');
+        cancel.className = 'btn-cancel';
+        cancel.type = 'button';
+        cancel.textContent = '取消';
+        cancel.onclick = () => { item.state = 'waiting'; renderInteractiveQueue(); };
+        const confirm = document.createElement('button');
+        confirm.className = 'btn-confirm';
+        confirm.type = 'button';
+        confirm.textContent = '確定插話';
+        confirm.onclick = () => {
+          item.state = 'sending';
+          renderInteractiveQueue();
+          setTimeout(() => { item.state = 'delivered'; renderInteractiveQueue(); }, 700);
+        };
+        row.appendChild(cancel);
+        row.appendChild(confirm);
+        box.appendChild(row);
+        card.appendChild(box);
+      } else if (item.state === 'sending') {
+        const line = document.createElement('div');
+        line.className = 'reason-line sending';
+        line.textContent = '正在送出…';
+        card.appendChild(line);
+      } else if (item.state === 'delivered') {
+        const line = document.createElement('div');
+        line.className = 'reason-line done';
+        line.textContent = '已交給代理，隨後將離開清單。';
+        card.appendChild(line);
+      } else {
+        const actions = document.createElement('div');
+        actions.className = 'q-actions';
+        if (item.long) {
+          const toggle = document.createElement('button');
+          toggle.className = 'btn-link';
+          toggle.type = 'button';
+          toggle.textContent = item.expanded ? '收合' : '展開全文';
+          toggle.onclick = () => { item.expanded = !item.expanded; renderInteractiveQueue(); };
+          actions.appendChild(toggle);
+        }
+        const steer = document.createElement('button');
+        steer.className = 'btn-steer';
+        steer.type = 'button';
+        steer.textContent = '插話送出';
+        steer.onclick = () => { item.state = 'confirm'; renderInteractiveQueue(); };
+        actions.appendChild(steer);
+        card.appendChild(actions);
+      }
+
+      root.appendChild(card);
+    });
+  }
+
+  // Render 9 messages for Scene 2B
+  const manySamples = [
+    ['worker-ui', '11 分', '首頁狀態膠囊間距已調整完成。'],
+    ['worker-api', '9 分', '錯誤訊息已統一改成白話中文。'],
+    ['worker-docs', '7 分', 'README 補充了窄視窗操作說明。'],
+    ['planner', '6 分', '請確認下一階段先做單一代理還是全部。'],
+    ['worker-ui', '5 分', '深色主題對比度檢查通過。'],
+    ['worker-api', '4 分', '補充了佇列順序的邊界測試案例。'],
+    ['worker-docs', '3 分', '已移除舊的過時截圖連結。'],
+    ['worker-ui', '2 分', '鍵盤 Tab 焦點順序已核對。'],
+    ['worker-api', '35 秒', '等待你的最終確認。'],
+  ];
+  const manyRoot = document.getElementById('many-list');
+  if (manyRoot) {
+    manySamples.forEach(([sender, wait, text], i) => {
+      const card = document.createElement('div');
+      card.className = 'q-card';
+      card.innerHTML = `
+        <div class="q-meta">
+          <div class="q-meta-left"><span class="q-order">#${i + 1}</span><span class="q-sender">${sender}</span></div>
+          <span class="q-wait">等待 ${wait}</span>
+        </div>
+        <div class="q-text">${text}</div>
+        <div class="q-actions"><button class="btn-steer" type="button">插話送出</button></div>
+      `;
+      manyRoot.appendChild(card);
+    });
+  }
+
+  renderInteractiveQueue();
+
+  // Support URL hash scene selection for headless PNG captures
+  const initialHash = location.hash.replace(/^#/, '');
+  if (initialHash && document.getElementById('scene-' + initialHash)) {
+    showScene(initialHash);
+  }
+</script>
+</body>
+</html>
