@@ -38,14 +38,11 @@ fn rule_allows_folder(target: &str, folder: &Path) -> bool {
 }
 
 fn rule_blocks_folder(target: &str, folder: &Path) -> bool {
-    if target == "*" {
+    if target == "*" || target.starts_with('~') || target.contains(['*', '?', '[']) {
         return true;
     }
     let rule_path = Path::new(target);
-    if !rule_path.is_absolute() {
-        return false;
-    }
-    if has_parent_dir(rule_path) {
+    if !rule_path.is_absolute() || has_parent_dir(rule_path) {
         return true;
     }
     folder.starts_with(rule_path) || rule_path.starts_with(folder)
@@ -78,9 +75,9 @@ pub fn decide(
     {
         return Decision::LeaveOutRush;
     }
-    let has_sandbox_or_mode = flags
-        .iter()
-        .any(|a| a == "--sandbox" || a == "--mode" || a.starts_with("--mode="));
+    let has_sandbox_or_mode = flags.iter().any(|a| {
+        a == "--sandbox" || a.starts_with("--sandbox=") || a == "--mode" || a.starts_with("--mode=")
+    });
 
     let Some(text) = settings else {
         return Decision::LeaveOutRush;

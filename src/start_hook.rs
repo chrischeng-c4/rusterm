@@ -127,7 +127,11 @@ fn codex_hook_config(script_path: &str) -> io::Result<String> {
     ))
 }
 
-const AGY_SANDBOX_NOTE: &str = "Inside the sandbox of `agy`, `git` in a worktree, `gh`, `rusterm` and builds that download fail; run them outside of the sandbox from the start, in their plain form, and never go around a refused permission.";
+const AGY_SANDBOX_NOTE: &str = concat!(
+    "Inside the sandbox of `agy`, `git` in a worktree, `gh`, `",
+    crate::names::cli!(),
+    "` and builds that download fail; run them outside of the sandbox from the start, in their plain form, and never go around a refused permission."
+);
 
 /// What the script prints for `agent`.
 pub(crate) fn output(agent: &str) -> String {
