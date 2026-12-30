@@ -5159,4 +5159,441 @@ while time.monotonic() < deadline:
             "unheld Claude Code run_shown CR must mark human_turn_blocking=true"
         );
     }
+
+    #[derive(Clone, Copy)]
+    enum HcsProxyMode {
+        HelloOmitted,
+        HelloFalse,
+        ErrorAfterAdvertise,
+        DisconnectAfterRead,
+    }
+
+    fn rewrite_hello_hcs(answer: &str, mode: HcsProxyMode) -> String {
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(answer.trim()) else {
+            return answer.to_owned();
+        };
+        let Some(obj) = value.as_object_mut() else {
+            return answer.to_owned();
+        };
+        obj.insert("supports_atomic_delivery".into(), serde_json::json!(true));
+        obj.insert("supports_delivery_auth".into(), serde_json::json!(true));
+        obj.insert("supports_loop_gate".into(), serde_json::json!(true));
+        match mode {
+            HcsProxyMode::HelloOmitted => {
+                obj.remove("supports_human_command_steps");
+            }
+            HcsProxyMode::HelloFalse => {
+                obj.insert(
+                    "supports_human_command_steps".into(),
+                    serde_json::json!(false),
+                );
+            }
+            HcsProxyMode::ErrorAfterAdvertise | HcsProxyMode::DisconnectAfterRead => {
+                obj.insert(
+                    "supports_human_command_steps".into(),
+                    serde_json::json!(true),
+                );
+            }
+        }
+        let mut out = serde_json::to_string(&value).expect("serialize rewritten hello");
+        out.push('\n');
+        out
+    }
+
+    fn run_legacy_hcs_proxy_case(label: &str, mode: HcsProxyMode) {
+        use crate::daemon::{DaemonServer, SpawnSessionRequest};
+        use crate::daemon_client::DaemonClient;
+        use crate::window_transport::{Readers, WindowTransport};
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::atomic::AtomicUsize;
+
+        let priv_dir = PrivateRunShownDir::new(label);
+        let real = priv_dir.dir.join("real.sock");
+        let proxy_sock = priv_dir.dir.join("proxy.sock");
+        let server = DaemonServer::start(&real).expect("start private daemon");
+
+        let py = r#"
+import os, select, sys, termios, time
+rx_path = sys.argv[1]
+fd = 0
+attrs = termios.tcgetattr(fd)
+attrs[0] &= ~(termios.ICRNL)
+attrs[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
+attrs[6][termios.VMIN] = 0
+attrs[6][termios.VTIME] = 0
+termios.tcsetattr(fd, termios.TCSANOW, attrs)
+t0 = time.monotonic()
+os.write(1, b"\x1b]7501;app=claude-code:state=done\x07\x1b[?2004h  ! echo run_ok\r\nREADY\r\n")
+deadline = t0 + 10.0
+while time.monotonic() < deadline:
+    r, _, _ = select.select([fd], [], [], 0.02)
+    if r:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        ms = int((time.monotonic() - t0) * 1000)
+        with open(rx_path, "a") as f:
+            f.write(f"{ms}:{chunk.hex()}\n")
+"#;
+        let mut opts = SpawnOptions::new("/bin/sh", "/tmp")
+            .args([
+                "-c",
+                "set -m; /usr/bin/python3 -I -B -u -c \"$1\" \"$2\"; rc=$?; exit $rc",
+                "rusterm-shell",
+                py,
+                priv_dir.rx_log.to_str().expect("utf8 rx_log path"),
+            ])
+            .env("PATH", "/usr/bin:/bin")
+            .size(120, 12);
+        opts.alone();
+        let info = server
+            .state()
+            .spawn_session(SpawnSessionRequest::from_options("ws".into(), opts, false))
+            .expect("spawn claude responder");
+
+        // Wait until the daemon's real terminal parser has ingested READY, BP, and app=claude-code.
+        let direct_client = DaemonClient::connect(&real).expect("connect direct daemon");
+        let daemon_ready_dl = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = direct_client
+                .snapshot(info.id)
+                .expect("poll daemon snapshot");
+            let st = direct_client
+                .program_status(info.id)
+                .expect("poll daemon status");
+            let is_claude = st.status.as_ref().and_then(|s| s.app.as_deref()) == Some("claude-code");
+            if is_claude && snap.bracketed_paste && snap.text().contains("READY") {
+                break;
+            }
+            assert!(
+                Instant::now() < daemon_ready_dl,
+                "timed out waiting for direct daemon parse (claude={is_claude}, bp={}, text={:?})",
+                snap.bracketed_paste,
+                snap.text()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(direct_client);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let counting = Arc::new(AtomicBool::new(false));
+        let write_user_count = Arc::new(AtomicUsize::new(0));
+        let write_checked_count = Arc::new(AtomicUsize::new(0));
+        let write_hcs_count = Arc::new(AtomicUsize::new(0));
+        let listener = UnixListener::bind(&proxy_sock).expect("bind private proxy");
+        listener.set_nonblocking(true).expect("nonblocking proxy");
+
+        let real_bg = real.clone();
+        let stop_bg = Arc::clone(&stop);
+        let counting_bg = Arc::clone(&counting);
+        let wu_bg = Arc::clone(&write_user_count);
+        let wc_bg = Arc::clone(&write_checked_count);
+        let hcs_bg = Arc::clone(&write_hcs_count);
+        let proxy = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            let outer_deadline = Instant::now() + Duration::from_secs(15);
+            while !stop_bg.load(Ordering::Acquire) && Instant::now() < outer_deadline {
+                match listener.accept() {
+                    Ok((client_s, _)) => {
+                        let Ok(server_s) = UnixStream::connect(&real_bg) else {
+                            break;
+                        };
+                        let _ = client_s.set_nonblocking(false);
+                        let _ = server_s.set_nonblocking(false);
+                        let _ = client_s.set_read_timeout(Some(Duration::from_millis(250)));
+                        let _ = client_s.set_write_timeout(Some(Duration::from_secs(2)));
+                        let _ = server_s.set_read_timeout(Some(Duration::from_millis(250)));
+                        let _ = server_s.set_write_timeout(Some(Duration::from_secs(2)));
+                        let stop_w = Arc::clone(&stop_bg);
+                        let counting_w = Arc::clone(&counting_bg);
+                        let wu_w = Arc::clone(&wu_bg);
+                        let wc_w = Arc::clone(&wc_bg);
+                        let hcs_w = Arc::clone(&hcs_bg);
+                        workers.push(std::thread::spawn(move || {
+                            let Ok(req_clone) = client_s.try_clone() else {
+                                return;
+                            };
+                            let Ok(ans_clone) = server_s.try_clone() else {
+                                return;
+                            };
+                            let mut requests = BufReader::new(req_clone);
+                            let mut answers = BufReader::new(ans_clone);
+                            let (mut client_w, mut server_w) = (client_s, server_s);
+                            let (mut request, mut answer) = (String::new(), String::new());
+                            while !stop_w.load(Ordering::Acquire) && Instant::now() < outer_deadline
+                            {
+                                request.clear();
+                                answer.clear();
+                                match requests.read_line(&mut request) {
+                                    Ok(0) => return,
+                                    Ok(_) => {}
+                                    Err(e)
+                                        if matches!(
+                                            e.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => return,
+                                }
+                                let op = serde_json::from_str::<serde_json::Value>(request.trim())
+                                    .ok()
+                                    .and_then(|v| v.get("op").and_then(|o| o.as_str()).map(str::to_owned));
+                                let active = counting_w.load(Ordering::Acquire);
+                                if active {
+                                    match op.as_deref() {
+                                        Some("write_user") => {
+                                            wu_w.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                        Some("write_checked_steps") => {
+                                            wc_w.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                        Some("write_human_command_steps") => {
+                                            hcs_w.fetch_add(1, Ordering::SeqCst);
+                                            match mode {
+                                                HcsProxyMode::ErrorAfterAdvertise => {
+                                                    let err = "{\"kind\":\"error\",\"message\":\"simulated human command failure\"}\n";
+                                                    let _ = client_w.write_all(err.as_bytes());
+                                                    let _ = client_w.flush();
+                                                    continue;
+                                                }
+                                                HcsProxyMode::DisconnectAfterRead => {
+                                                    return;
+                                                }
+                                                HcsProxyMode::HelloOmitted
+                                                | HcsProxyMode::HelloFalse => {}
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if server_w.write_all(request.as_bytes()).is_err() {
+                                    return;
+                                }
+                                let got_answer = loop {
+                                    if stop_w.load(Ordering::Acquire)
+                                        || Instant::now() >= outer_deadline
+                                    {
+                                        return;
+                                    }
+                                    match answers.read_line(&mut answer) {
+                                        Ok(0) => return,
+                                        Ok(_) => break true,
+                                        Err(e)
+                                            if matches!(
+                                                e.kind(),
+                                                std::io::ErrorKind::WouldBlock
+                                                    | std::io::ErrorKind::TimedOut
+                                            ) =>
+                                        {
+                                            continue;
+                                        }
+                                        Err(_) => return,
+                                    }
+                                };
+                                if !got_answer {
+                                    return;
+                                }
+                                if op.as_deref() == Some("hello") {
+                                    answer = rewrite_hello_hcs(&answer, mode);
+                                }
+                                if client_w.write_all(answer.as_bytes()).is_err() {
+                                    return;
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            stop_bg.store(true, Ordering::Release);
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        struct StopProxy {
+            stop: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for StopProxy {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        let mut _proxy_guard = StopProxy {
+            stop: Arc::clone(&stop),
+            handle: Some(proxy),
+        };
+
+        let client = Arc::new(DaemonClient::connect(&proxy_sock).expect("connect proxy"));
+        let readers = Readers::start(&client, || {}, |_| {}).expect("start readers");
+        let tab =
+            WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
+        tab.set_shown(true);
+        let transport: Arc<dyn SessionTransport> = Arc::new(tab);
+        let live = Live::from_transport(
+            info.id,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Mutex::new(PathBuf::from("/tmp"))),
+            Arc::new(Mutex::new(None)),
+            transport,
+            Clipboard::memory(),
+        );
+        let ready_dl = Instant::now() + Duration::from_secs(5);
+        let seen = loop {
+            live.refresh();
+            let snap = live.shown.borrow().snapshot.clone();
+            let block = live
+                .shown
+                .borrow()
+                .bang_blocks
+                .iter()
+                .find(|b| b.command == "echo run_ok")
+                .cloned();
+            if live.transport.is_current()
+                && live.is_claude_code()
+                && snap.bracketed_paste
+                && snap.text().contains("READY")
+            {
+                if let Some(block) = block {
+                    break SeenCommand {
+                        screen: snap,
+                        block,
+                    };
+                }
+            }
+            assert!(
+                Instant::now() < ready_dl,
+                "timed out waiting for proxy live ready (current={}, claude={}, bp={}, text={:?})",
+                live.transport.is_current(),
+                live.is_claude_code(),
+                snap.bracketed_paste,
+                snap.text()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let fresh = client
+            .snapshot(info.id)
+            .expect("fresh snapshot for seen verification");
+        assert!(
+            links::still_shown(&fresh, &seen.screen, &seen.block),
+            "fresh snapshot must still show clicked echo run_ok block"
+        );
+        let seq_before = client
+            .program_status(info.id)
+            .expect("status before")
+            .user_input_seq;
+
+        counting.store(true, Ordering::Release);
+        live.run_shown("echo run_ok", Some(&seen));
+        let flushed_cmd = live.transport.flush(Instant::now() + Duration::from_secs(5));
+        let hcs_after_cmd = write_hcs_count.load(Ordering::SeqCst);
+        let wu_after_cmd = write_user_count.load(Ordering::SeqCst);
+        let wc_after_cmd = write_checked_count.load(Ordering::SeqCst);
+        let seq_after_cmd = client
+            .program_status(info.id)
+            .expect("status after cmd")
+            .user_input_seq;
+        let rx_after_cmd = read_logged_rx_bytes(&priv_dir.rx_log);
+
+        let (flushed_key, rx_final, seq_after_key) = match mode {
+            HcsProxyMode::HelloOmitted | HcsProxyMode::HelloFalse => {
+                live.transport
+                    .write_user(b"k")
+                    .expect("ordinary key must still work after refused legacy run_shown");
+                let fk = live.transport.flush(Instant::now() + Duration::from_secs(5));
+                let dl = Instant::now() + Duration::from_secs(2);
+                let got = loop {
+                    let bytes = read_logged_rx_bytes(&priv_dir.rx_log);
+                    if bytes.contains(&b'k') || Instant::now() >= dl {
+                        break bytes;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                };
+                let seq = client
+                    .program_status(info.id)
+                    .expect("status after key")
+                    .user_input_seq;
+                (fk, got, seq)
+            }
+            HcsProxyMode::ErrorAfterAdvertise | HcsProxyMode::DisconnectAfterRead => {
+                (true, rx_after_cmd.clone(), seq_after_cmd)
+            }
+        };
+
+        live.end();
+        drop(live);
+        drop(readers);
+        drop(client);
+        stop.store(true, Ordering::Release);
+        if let Some(h) = _proxy_guard.handle.take() {
+            let _ = h.join();
+        }
+        server.shutdown();
+
+        assert!(flushed_cmd, "queue flush after run_shown must finish");
+        assert!(flushed_key, "queue flush after ordinary key must finish");
+        assert_eq!(wu_after_cmd, 0, "must never fall back to WriteUser");
+        assert_eq!(
+            wc_after_cmd, 0,
+            "must never fall back to WriteCheckedSteps"
+        );
+        assert!(
+            rx_after_cmd.is_empty(),
+            "no command bytes may reach PTY (got {rx_after_cmd:?})"
+        );
+        assert_eq!(
+            seq_after_cmd, seq_before,
+            "rejected/failed run_shown must not increment user_input_seq"
+        );
+        match mode {
+            HcsProxyMode::HelloOmitted | HcsProxyMode::HelloFalse => {
+                assert_eq!(
+                    hcs_after_cmd, 0,
+                    "unsupported daemon must never receive write_human_command_steps"
+                );
+                assert_eq!(
+                    rx_final, b"k",
+                    "existing connection must still deliver ordinary human key once"
+                );
+                assert_eq!(seq_after_key, seq_before + 1);
+            }
+            HcsProxyMode::ErrorAfterAdvertise | HcsProxyMode::DisconnectAfterRead => {
+                assert_eq!(
+                    hcs_after_cmd, 1,
+                    "advertised daemon must receive write_human_command_steps exactly once without retry"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn run_shown_legacy_hello_omitted_refuses_without_writes_and_keeps_connection() {
+        run_legacy_hcs_proxy_case("hcs-leg-omit", HcsProxyMode::HelloOmitted);
+    }
+
+    #[test]
+    fn run_shown_legacy_hello_false_refuses_without_writes_and_keeps_connection() {
+        run_legacy_hcs_proxy_case("hcs-leg-false", HcsProxyMode::HelloFalse);
+    }
+
+    #[test]
+    fn run_shown_advertised_error_sends_once_with_no_fallback_or_retry() {
+        run_legacy_hcs_proxy_case("hcs-adv-err", HcsProxyMode::ErrorAfterAdvertise);
+    }
+
+    #[test]
+    fn run_shown_advertised_disconnect_sends_once_with_no_fallback_or_retry() {
+        run_legacy_hcs_proxy_case("hcs-adv-disc", HcsProxyMode::DisconnectAfterRead);
+    }
 }
