@@ -4151,21 +4151,7 @@ fn window(
             effect(move || {
                 let _part = part("save");
                 let next = state.with(|rusterm| next_if_changed(&mut last.borrow_mut(), rusterm));
-                if let Some(next) = next {
-                    let queued_deact = profile_view::take_queued_deactivations();
-                    if queued_deact.is_empty() {
-                        saver.save(next);
-                    } else {
-                        for pid in queued_deact {
-                            profile_view::flush_deactivation(
-                                &saver,
-                                pid,
-                                next.clone(),
-                                deact_tx.clone(),
-                            );
-                        }
-                    }
-                }
+                profile_view::dispatch_save_if_changed(&saver, next, &deact_tx);
             });
         }
         // Pure-memory mailbox lifecycle hub & bounded FIFO background worker.
@@ -4187,17 +4173,18 @@ fn window(
         sessions.set_mail_hub(Arc::clone(&mail_hub));
         {
             let deact_sessions = Rc::clone(&sessions);
-            cx.receive(deact_flush_rx, move |(seq, profile_id, result)| {
-                if profile_view::take_deactivation_flush(seq, &profile_id) && result.is_ok() {
-                    let still_pending = state.with(|h| {
-                        h.pending_mail_deactivations
-                            .iter()
-                            .any(|id| id == &profile_id)
-                    });
-                    if still_pending {
-                        deact_sessions.deactivate_mail_profile(&profile_id);
-                    }
-                }
+            cx.receive(deact_flush_rx, move |reply| {
+                profile_view::handle_deactivation_flush_reply(
+                    reply,
+                    |profile_id| {
+                        state.with(|h| {
+                            h.pending_mail_deactivations
+                                .iter()
+                                .any(|id| id == profile_id)
+                        })
+                    },
+                    &deact_sessions,
+                );
             });
         }
         cx.receive(mail_deact_ack_rx, move |committed| {
