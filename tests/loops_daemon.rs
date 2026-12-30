@@ -1054,7 +1054,10 @@ fn barrier_restart_with_original_loop_a_present_keeps_job_b_barrier_and_after_re
     let mut eng3 = LoopEngine::new();
     eng3.recover_after_restart(b3_snapshot.clone())
         .expect("recover 2 with a present");
-    assert!(eng3.get(&a.id).is_some(), "original loop a must still exist");
+    assert!(
+        eng3.get(&a.id).is_some(),
+        "original loop a must still exist"
+    );
     assert!(matches!(
         eng3.evaluate_gate(&c.id, &ready_obs("tab-1", "conv-1", job(9, 2), 3)),
         Ok(GateDecision::Wait { .. })
@@ -1178,4 +1181,313 @@ fn barrier_restart_rejects_scalar_seq_crossover_across_jobs_and_generations() {
         eng3.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 102)),
         Ok(GateDecision::Wait { .. })
     ));
+}
+
+#[test]
+fn barrier_legacy_missing_delivered_job_rejects_crossover_and_allows_same_job_sequence() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = TempDir::new("barrier-legacy-cross");
+    let path = dir.path().join("loops.json");
+    let legacy = serde_json::json!({
+        "version": 2,
+        "records": [{
+            "id": "loop-legacy-cross",
+            "binding": {
+                "channel": "rusterm-test",
+                "profile": "default",
+                "tab_id": "tab-1",
+                "conversation_id": "conv-1"
+            },
+            "label": "legacy-cross",
+            "prompt": "hello",
+            "interval_ms": 60000,
+            "next_due_ms": 60000,
+            "orig_due_ms": null,
+            "missed_count": 0,
+            "waiting_reason": null,
+            "paused_individual": false,
+            "paused_by_global": false,
+            "pending_review": false,
+            "last_delivered_report_seq": 100,
+            "attempts": []
+        }],
+        "tab_holds": [],
+        "tab_barriers": [{
+            "channel": "rusterm-test",
+            "profile": "default",
+            "tab_id": "tab-1",
+            "delivered_report_seq": 100
+        }]
+    });
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .expect("create 0600 legacy store");
+    std::io::Write::write_all(
+        &mut file,
+        serde_json::to_string(&legacy).unwrap().as_bytes(),
+    )
+    .expect("write legacy");
+    drop(file);
+
+    let loaded = FileLoopStore::new(&path).load().expect("load legacy");
+    let mut eng = LoopEngine::new();
+    eng.recover_after_restart(loaded.snapshot)
+        .expect("recover legacy");
+
+    // Job B Working(101) must NOT unlock C Done(102) (same PGID different gen) or D Done(102).
+    let mut work_b = ready_obs("tab-1", "conv-1", job(9, 2), 101);
+    work_b.status = Some(AgentStatus::Working);
+    let _ = eng.evaluate_gate("loop-legacy-cross", &work_b);
+    assert!(matches!(
+        eng.evaluate_gate("loop-legacy-cross", &ready_obs("tab-1", "conv-1", job(9, 3), 102)),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert!(matches!(
+        eng.evaluate_gate("loop-legacy-cross", &ready_obs("tab-1", "conv-1", job(11, 4), 102)),
+        Ok(GateDecision::Wait { .. })
+    ));
+
+    // Only a complete fresh Working(103) -> Done(104) on the SAME job/gen unlocks (staying > 100).
+    let mut work_c = ready_obs("tab-1", "conv-1", job(9, 3), 103);
+    work_c.status = Some(AgentStatus::Working);
+    let _ = eng.evaluate_gate("loop-legacy-cross", &work_c);
+    assert_eq!(
+        eng.evaluate_gate("loop-legacy-cross", &ready_obs("tab-1", "conv-1", job(9, 3), 104)),
+        Ok(GateDecision::Allow {
+            live_job: job(9, 3)
+        })
+    );
+}
+
+#[test]
+fn barrier_mark_sent_at_new_seq_clears_prior_working_before_and_after_restart() {
+    let dir = TempDir::new("barrier-mark-sent-new-seq");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+    let b = engine
+        .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
+        .expect("add b");
+
+    // Step 1: deliver `a` on job A at seq=100.
+    let port_100 = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 100), path.clone());
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let r1 = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port_100)
+        .expect("deliver a seq 100");
+    assert_eq!(r1.outcome.attempt.outcome, AttemptOutcome::Delivered);
+
+    // Step 2: observe fresh A Working(101) -> Done(102).
+    let mut work_101 = ready_obs("tab-1", "conv-1", job(5, 1), 101);
+    work_101.status = Some(AgentStatus::Working);
+    let _ = driver.engine_mut().evaluate_gate(&b.id, &work_101);
+    assert_eq!(
+        driver
+            .engine()
+            .evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 102)),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        }),
+        "precondition: A Working(101)->Done(102) must unlock before unknown attempt"
+    );
+
+    // Step 3: new attempt on `b` at A seq=102 ends UnknownAfterCrash; user chooses MarkSent.
+    let port_102 = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 102), path.clone());
+    port_102.set_enter_confirm(EnterConfirm::Unknown);
+    let r2 = driver
+        .deliver_due_once(&b.id, AttemptSource::Scheduled, 120_000, &port_102)
+        .expect("deliver b unknown at 102");
+    assert_eq!(r2.outcome.attempt.outcome, AttemptOutcome::UnknownAfterCrash);
+
+    driver
+        .resolve_unknown_and_save(&b.id, UnknownResolution::MarkSent, 121_000)
+        .expect("resolve MarkSent at 102");
+
+    // In-memory: old Done(102) MUST stay Wait (prior Working(101) cleared).
+    assert!(matches!(
+        driver
+            .engine()
+            .evaluate_gate(&a.id, &ready_obs("tab-1", "conv-1", job(5, 1), 102)),
+        Ok(GateDecision::Wait { .. })
+    ));
+
+    // After restart: old Done(102) MUST stay Wait; only fresh Working(103)->Done(104) unlocks.
+    let loaded = FileLoopStore::new(&path).load().expect("reload");
+    let mut restarted = LoopEngine::new();
+    restarted
+        .recover_after_restart(loaded.snapshot)
+        .expect("recover");
+    assert!(matches!(
+        restarted.evaluate_gate(&a.id, &ready_obs("tab-1", "conv-1", job(5, 1), 102)),
+        Ok(GateDecision::Wait { .. })
+    ));
+    let mut work_103 = ready_obs("tab-1", "conv-1", job(5, 1), 103);
+    work_103.status = Some(AgentStatus::Working);
+    let _ = restarted.evaluate_gate(&a.id, &work_103);
+    assert_eq!(
+        restarted.evaluate_gate(&a.id, &ready_obs("tab-1", "conv-1", job(5, 1), 104)),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        })
+    );
+}
+
+#[test]
+fn barrier_legacy_without_tab_barriers_takes_max_record_seq_regardless_of_order() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let make_rec = |id: &str, seq: u64| {
+        serde_json::json!({
+            "id": id,
+            "binding": {
+                "channel": "rusterm-test",
+                "profile": "default",
+                "tab_id": "tab-1",
+                "conversation_id": "conv-1"
+            },
+            "label": id,
+            "prompt": "hello",
+            "interval_ms": 60000,
+            "next_due_ms": 60000,
+            "orig_due_ms": null,
+            "missed_count": 0,
+            "waiting_reason": null,
+            "paused_individual": false,
+            "paused_by_global": false,
+            "pending_review": false,
+            "last_delivered_report_seq": seq,
+            "attempts": []
+        })
+    };
+
+    for (tag, records) in [
+        ("low-first", vec![make_rec("r-10", 10), make_rec("r-100", 100)]),
+        ("high-first", vec![make_rec("r-100", 100), make_rec("r-10", 10)]),
+    ] {
+        let dir = TempDir::new(tag);
+        let path = dir.path().join("loops.json");
+        let snap = serde_json::json!({
+            "version": 2,
+            "records": records,
+            "tab_holds": [],
+            "tab_barriers": []
+        });
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .expect("create 0600 legacy no-barrier store");
+        std::io::Write::write_all(&mut file, serde_json::to_string(&snap).unwrap().as_bytes())
+            .expect("write legacy");
+        drop(file);
+
+        let loaded = FileLoopStore::new(&path).load().expect("load legacy");
+        let mut eng = LoopEngine::new();
+        eng.recover_after_restart(loaded.snapshot)
+            .expect("recover legacy");
+
+        // Must take max(10, 100) == 100 regardless of record order:
+        // Working(11)->Done(12) MUST stay Wait!
+        let mut work_11 = ready_obs("tab-1", "conv-1", job(5, 1), 11);
+        work_11.status = Some(AgentStatus::Working);
+        let _ = eng.evaluate_gate("r-10", &work_11);
+        assert!(
+            matches!(
+                eng.evaluate_gate("r-10", &ready_obs("tab-1", "conv-1", job(5, 1), 12)),
+                Ok(GateDecision::Wait { .. })
+            ),
+            "order {tag}: must take max legacy record seq 100 (Working 11 -> Done 12 stays Wait)"
+        );
+
+        // Fresh Working(101)->Done(102) MUST Allow.
+        let mut work_101 = ready_obs("tab-1", "conv-1", job(5, 1), 101);
+        work_101.status = Some(AgentStatus::Working);
+        let _ = eng.evaluate_gate("r-10", &work_101);
+        assert_eq!(
+            eng.evaluate_gate("r-10", &ready_obs("tab-1", "conv-1", job(5, 1), 102)),
+            Ok(GateDecision::Allow {
+                live_job: job(5, 1)
+            })
+        );
+    }
+}
+
+#[test]
+fn barrier_resolve_tab_hold_mark_sent_after_removing_record_clears_prior_working() {
+    let dir = TempDir::new("barrier-resolve-hold-removed");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+    let b = engine
+        .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
+        .expect("add b");
+
+    // Deliver `a` on job A seq=100.
+    let port_100 = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 100), path.clone());
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let r1 = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port_100)
+        .expect("deliver a seq 100");
+    assert_eq!(r1.outcome.attempt.outcome, AttemptOutcome::Delivered);
+
+    // Observe fresh A Working(101) -> Done(102).
+    let mut work_101 = ready_obs("tab-1", "conv-1", job(5, 1), 101);
+    work_101.status = Some(AgentStatus::Working);
+    let _ = driver.engine_mut().evaluate_gate(&b.id, &work_101);
+    assert_eq!(
+        driver
+            .engine()
+            .evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 102)),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        })
+    );
+
+    // Unknown attempt on `b` at 102, then remove `b`, leaving a tab-level hold with no pending record.
+    let port_102 = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 102), path.clone());
+    port_102.set_enter_confirm(EnterConfirm::Unknown);
+    let r2 = driver
+        .deliver_due_once(&b.id, AttemptSource::Scheduled, 120_000, &port_102)
+        .expect("deliver b unknown at 102");
+    assert_eq!(r2.outcome.attempt.outcome, AttemptOutcome::UnknownAfterCrash);
+    let _ = driver.engine_mut().remove(&b.id).expect("remove b leaving tab hold");
+
+    // Resolve the orphaned tab hold as MarkSent: prior Working(101) MUST NOT stay reusable!
+    driver
+        .engine_mut()
+        .resolve_tab_hold(&caller(), "tab-1", UnknownResolution::MarkSent, 121_000)
+        .expect("resolve orphaned tab hold as MarkSent");
+    assert!(
+        matches!(
+            driver
+                .engine()
+                .evaluate_gate(&a.id, &ready_obs("tab-1", "conv-1", job(5, 1), 102)),
+            Ok(GateDecision::Wait { .. })
+        ),
+        "resolve_tab_hold(MarkSent) after removing record must clear prior Working evidence"
+    );
+
+    // Only a fresh Working(103)->Done(104) unlocks.
+    let mut work_103 = ready_obs("tab-1", "conv-1", job(5, 1), 103);
+    work_103.status = Some(AgentStatus::Working);
+    let _ = driver.engine_mut().evaluate_gate(&a.id, &work_103);
+    assert_eq!(
+        driver
+            .engine()
+            .evaluate_gate(&a.id, &ready_obs("tab-1", "conv-1", job(5, 1), 104)),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        })
+    );
 }
