@@ -1132,3 +1132,305 @@ pub fn tool_definitions() -> Value {
     }
     tools
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io::Read;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
+
+    const WAIT_LIMIT: Duration = Duration::from_secs(3);
+
+    struct ShortTempDir(PathBuf);
+
+    impl ShortTempDir {
+        fn new(prefix: &str) -> Self {
+            static NONCE: AtomicU64 = AtomicU64::new(0);
+            let pid = std::process::id();
+            for _ in 0..32 {
+                let n = NONCE.fetch_add(1, Ordering::Relaxed);
+                let path = PathBuf::from(format!("/tmp/{prefix}-{pid}-{n}"));
+                let mut builder = std::fs::DirBuilder::new();
+                builder.mode(0o700);
+                if builder.create(&path).is_ok() {
+                    return Self(path);
+                }
+            }
+            panic!("failed to create unique 0700 temp directory under /tmp");
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ShortTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct ChannelReader {
+        rx: mpsc::Receiver<String>,
+        buf: VecDeque<u8>,
+    }
+
+    impl Read for ChannelReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.buf.is_empty() {
+                match self.rx.recv() {
+                    Ok(line) => self.buf.extend(line.into_bytes()),
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = out.len().min(self.buf.len());
+            for (dst, src) in out[..n].iter_mut().zip(self.buf.drain(..n)) {
+                *dst = src;
+            }
+            Ok(n)
+        }
+    }
+
+    struct ChannelWriter {
+        tx: mpsc::SyncSender<Value>,
+        partial: Vec<u8>,
+    }
+
+    impl Write for ChannelWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.partial.extend_from_slice(buf);
+            while let Some(pos) = self.partial.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.partial.drain(..=pos).collect();
+                let value: Value = serde_json::from_slice(&line)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                let _ = self.tx.try_send(value);
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct ServerGuard {
+        stop: Arc<AtomicBool>,
+        release_tx: mpsc::SyncSender<()>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for ServerGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = self.release_tx.try_send(());
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn mail_tool_call_is_nonblocking_and_cancellable_by_matching_id() {
+        let dir = ShortTempDir::new("mcp-mail-cxl");
+        let sock_path = dir.path().join("c.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind synthetic control socket");
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let (mail_seen_tx, mail_seen_rx) = mpsc::sync_channel::<String>(1);
+        let (peer_closed_tx, peer_closed_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+
+        let server_thread = std::thread::Builder::new()
+            .name("mcp-mail-cancel-peer".into())
+            .spawn(move || {
+                let deadline = Instant::now() + WAIT_LIMIT;
+                let stream = loop {
+                    if stop_bg.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                        return;
+                    }
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => return,
+                    }
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                let mut reader = io::BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut req_line = String::new();
+                loop {
+                    if stop_bg.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                        return;
+                    }
+                    match reader.read_line(&mut req_line) {
+                        Ok(0) => return,
+                        Ok(_) => break,
+                        Err(err)
+                            if err.kind() == io::ErrorKind::WouldBlock
+                                || err.kind() == io::ErrorKind::TimedOut =>
+                        {
+                            continue;
+                        }
+                        Err(_) => return,
+                    }
+                }
+                let req: Value = serde_json::from_str(req_line.trim()).expect("parse control req");
+                let method = req["method"].as_str().unwrap_or_default().to_owned();
+                let _ = mail_seen_tx.try_send(method);
+
+                // Hold the socket open without replying until either released or client closes.
+                let mut probe = [0u8; 1];
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+                loop {
+                    if stop_bg.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                        return;
+                    }
+                    if release_rx.try_recv().is_ok() {
+                        return;
+                    }
+                    match (&stream).read(&mut probe) {
+                        Ok(0) => {
+                            let _ = peer_closed_tx.try_send(());
+                            return;
+                        }
+                        Err(err)
+                            if err.kind() == io::ErrorKind::WouldBlock
+                                || err.kind() == io::ErrorKind::TimedOut =>
+                        {
+                            continue;
+                        }
+                        Err(_) => {
+                            let _ = peer_closed_tx.try_send(());
+                            return;
+                        }
+                        Ok(_) => continue,
+                    }
+                }
+            })
+            .expect("spawn synthetic control peer");
+        let guard = ServerGuard {
+            stop,
+            release_tx: release_tx.clone(),
+            thread: Some(server_thread),
+        };
+
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<String>(8);
+        let (stdout_tx, stdout_rx) = mpsc::sync_channel::<Value>(8);
+        let (served_tx, served_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        let sock_for_serve = sock_path.clone();
+
+        std::thread::Builder::new()
+            .name("mcp-serve-io-test".into())
+            .spawn(move || {
+                let reader = io::BufReader::new(ChannelReader {
+                    rx: stdin_rx,
+                    buf: VecDeque::new(),
+                });
+                let writer = ChannelWriter {
+                    tx: stdout_tx,
+                    partial: Vec::new(),
+                };
+                let _ = served_tx.try_send(serve_io(reader, writer, &sock_for_serve));
+            })
+            .expect("spawn serve_io");
+
+        // 1. Send valid mail.list tool call (held unanswered by peer).
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "rusterm_mail_list",
+                        "arguments": {}
+                    }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send mail tool call");
+        let method = mail_seen_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("control peer must receive mail.list request");
+        assert_eq!(method, "mail.list");
+
+        // 2. Cancel an unrelated id; must not abort id 10.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "requestId": 999 }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send wrong-id cancel");
+
+        // 3. Send ping while mail.list is still held unanswered; ping MUST reply immediately.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "ping"
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send ping");
+
+        let ping_resp = stdout_rx.recv_timeout(WAIT_LIMIT);
+        let Ok(ping_resp) = ping_resp else {
+            // Release held socket so the blocked serve_io thread exits cleanly on RED.
+            let _ = release_tx.try_send(());
+            drop(stdin_tx);
+            let _ = served_rx.recv_timeout(WAIT_LIMIT);
+            drop(guard);
+            panic!("serve_io blocked ping while rusterm_mail_list was waiting for control reply");
+        };
+        assert_eq!(ping_resp["id"], json!(11));
+        assert_eq!(ping_resp["result"], json!({}));
+
+        // Wrong-id cancel must not have closed the mail.list peer socket.
+        assert!(
+            peer_closed_rx.try_recv().is_err(),
+            "cancelling unrelated requestId 999 must not close request 10"
+        );
+
+        // 4. Cancel the matching mail.list id; worker must stop waiting (close peer socket).
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "requestId": 10 }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send matching cancel");
+
+        let closed = peer_closed_rx.recv_timeout(WAIT_LIMIT);
+        let _ = release_tx.try_send(());
+        drop(stdin_tx);
+        let _ = served_rx.recv_timeout(WAIT_LIMIT);
+        drop(guard);
+        assert!(
+            closed.is_ok(),
+            "matching notifications/cancelled for requestId 10 must stop waiting on control socket"
+        );
+    }
+}

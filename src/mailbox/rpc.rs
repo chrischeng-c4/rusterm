@@ -656,11 +656,16 @@ impl LiveMailHub {
         let worker_hook = HUB_TEST_HOOK.with(|slot| slot.borrow().clone());
         #[cfg(test)]
         let worker_peer_lookup = PEER_LOOKUP_HOOK.with(|slot| slot.borrow().clone());
+        #[cfg(test)]
+        let worker_lock_hook = crate::local_store::lock::current_test_hook();
         let _ = thread::Builder::new()
             .name("mail-worker".into())
             .spawn(move || {
                 #[cfg(test)]
                 let _worker_peer_guard = worker_peer_lookup.map(PeerLookupGuard::install);
+                #[cfg(test)]
+                let _worker_lock_guard =
+                    worker_lock_hook.map(crate::local_store::TestHookGuard::install);
                 let mut retry_attempt: u32 = 0;
                 let mut retry_job: Option<(u64, Vec<String>, Vec<RouteSnapshot>)> = None;
                 loop {
@@ -4264,6 +4269,191 @@ mod tests {
         assert!(
             matches!(err, MailboxError::Forbidden { .. }),
             "expected Forbidden after deactivation retry, got: {err:?}"
+        );
+    }
+
+    fn run_mail_send_contended_flock_case(cancel_while_waiting: bool) -> (Vec<String>, bool) {
+        let temp = OwnedTempDir::new(if cancel_while_waiting {
+            "call-gone-while-locked"
+        } else {
+            "call-alive-while-locked"
+        });
+        let store = init_store_pair(&temp);
+        store
+            .register_route(
+                TEST_PROFILE,
+                FIXED_RECIPIENT_ID,
+                "ws-tx",
+                FIXED_RECIPIENT_NAME,
+                Some(30),
+            )
+            .expect("register fixed recipient");
+
+        // Pre-register store so worker hits mail.lock inside reconcile_lifecycle_with
+        // (after passing the initial `job.call.gone` check).
+        struct RegistryGuard(PathBuf);
+        impl Drop for RegistryGuard {
+            fn drop(&mut self) {
+                store_registry()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&self.0);
+            }
+        }
+        let store_dir = store.config().dir.clone();
+        store_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(store_dir.clone(), Arc::clone(&store));
+        let _reg_guard = RegistryGuard(store_dir.clone());
+
+        let (sync_done_tx, sync_done_rx) = mpsc::sync_channel::<()>(4);
+        let (contended_tx, contended_rx) = mpsc::sync_channel::<()>(1);
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_for_hub = Arc::clone(&armed);
+        let in_mail_job = Arc::new(AtomicBool::new(false));
+        let in_mail_job_for_hub = Arc::clone(&in_mail_job);
+        let in_mail_job_for_lock = Arc::clone(&in_mail_job);
+        let mail_worker_tid: Arc<Mutex<Option<thread::ThreadId>>> = Arc::new(Mutex::new(None));
+        let mail_worker_tid_for_hub = Arc::clone(&mail_worker_tid);
+        let mail_deq_once = Arc::new(AtomicBool::new(false));
+        let contended_once = Arc::new(AtomicBool::new(false));
+
+        let worker_hook: Arc<HubTestHook> = Arc::new(move |pt| match pt {
+            HubTestPoint::WorkerJobDequeued
+                if armed_for_hub.load(Ordering::SeqCst)
+                    && !mail_deq_once.swap(true, Ordering::SeqCst) =>
+            {
+                let mut slot = mail_worker_tid_for_hub
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *slot = Some(thread::current().id());
+                in_mail_job_for_hub.store(true, Ordering::SeqCst);
+            }
+            HubTestPoint::AfterDirtyCheckEmptyBeforeRecv => {
+                let _ = sync_done_tx.try_send(());
+            }
+            _ => {}
+        });
+
+        let lock_hook: Arc<crate::local_store::LockTestHook> = Arc::new(move |pt| {
+            if pt == crate::local_store::LockTestPoint::HelperContendedFlock
+                && in_mail_job_for_lock.load(Ordering::SeqCst)
+                && !contended_once.swap(true, Ordering::SeqCst)
+            {
+                let _ = contended_tx.try_send(());
+            }
+        });
+
+        let pin_a = SpawnPin {
+            leader_pid: 4242,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let peer_a = PeerCred {
+            pid: 4242,
+            sid: 4242,
+            started_us: 1_700_000_000_000_000,
+            leader_started_us: 1_700_000_000_000_000,
+        };
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
+        let hub = {
+            let _worker_guard = HubTestHookGuard::install(worker_hook);
+            let _lock_guard = crate::local_store::TestHookGuard::install(lock_hook);
+            LiveMailHub::new(TEST_CHANNEL.into(), Some(store_dir))
+        };
+        hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: FIXED_RECIPIENT_ID.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: FIXED_RECIPIENT_NAME.to_owned(),
+                    numeric_session_id: Some(30),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![(tab_a_context(), Some(pin_a))],
+        });
+        // Wait for the initial snapshot sync to finish before arming the mail barrier.
+        sync_done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("initial snapshot sync must finish");
+        armed.store(true, Ordering::SeqCst);
+
+        let lock_path = store.config().dir.join("mail.lock");
+        let lock_guard = FileLockGuard::lock_exclusive(&lock_path);
+
+        let call = Call::default();
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(if cancel_while_waiting { 950 } else { 951 }),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": "synthetic-contended-body",
+                    "key": if cancel_while_waiting { "call-gone-1" } else { "call-alive-1" },
+                }),
+            },
+            reply: reply_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: call.clone(),
+        });
+
+        // Wait until this mail.send worker's flock helper truly hits contention on mail.lock.
+        contended_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("mail.send worker must hit HelperContendedFlock on mail.lock");
+        assert!(
+            mail_worker_tid
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some(),
+            "mail.send worker thread must be captured before contention"
+        );
+
+        if cancel_while_waiting {
+            call.gone.store(true, Ordering::SeqCst);
+        }
+        drop(lock_guard);
+
+        sync_done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must finish after lock release");
+        let replied_ok = reply_rx
+            .try_recv()
+            .ok()
+            .is_some_and(|resp| resp.error.is_none());
+        (list_sent_ids(&store), replied_ok)
+    }
+
+    #[test]
+    fn caller_gone_while_waiting_on_lock_cancels_mail_send_without_committing() {
+        let (sent_ids, _replied_ok) = run_mail_send_contended_flock_case(true);
+        assert!(
+            sent_ids.is_empty(),
+            "mail.send whose Call.gone became true while waiting on mail.lock must NOT commit"
+        );
+    }
+
+    #[test]
+    fn caller_alive_while_waiting_on_lock_commits_mail_send() {
+        let (sent_ids, replied_ok) = run_mail_send_contended_flock_case(false);
+        assert!(
+            replied_ok && sent_ids.len() == 1,
+            "uncancelled mail.send waiting on mail.lock must commit exactly once, replied_ok={replied_ok}, count={}",
+            sent_ids.len()
         );
     }
 }

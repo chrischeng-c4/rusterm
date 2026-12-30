@@ -194,7 +194,7 @@ pub(super) fn clock_now() -> Instant {
 }
 
 #[cfg(test)]
-pub(super) fn current_test_hook() -> Option<Arc<LockTestHook>> {
+pub(crate) fn current_test_hook() -> Option<Arc<LockTestHook>> {
     TEST_HOOK.with(|slot| slot.borrow().clone())
 }
 

@@ -1140,4 +1140,20 @@ mod tests {
         assert_eq!(error, "the caller closed its connection; nothing was done");
         drop(server);
     }
+
+    #[test]
+    fn unless_known_preserves_explicit_unknown_outcome() {
+        let mut resp = ControlResponse::err(json!(1), "outcome unknown");
+        resp.outcome = Some(Outcome::Unknown);
+        let preserved = resp.unless_known(Outcome::NotDone);
+        assert_eq!(
+            preserved.outcome,
+            Some(Outcome::Unknown),
+            "unless_known must never downgrade an explicit Unknown outcome to NotDone"
+        );
+
+        let not_done = ControlResponse::err(json!(2), "rejected before begin")
+            .unless_known(Outcome::NotDone);
+        assert_eq!(not_done.outcome, Some(Outcome::NotDone));
+    }
 }
