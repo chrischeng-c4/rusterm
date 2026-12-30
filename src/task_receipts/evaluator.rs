@@ -411,6 +411,8 @@ impl LiveTargetResolver for FakeTerminalOwner {
             workspace_key: tab.workspace_key.clone(),
             tab_id: tab.tab_id.clone(),
             work_root: tab.work_root.clone(),
+            daemon_reachable: tab.daemon_reachable,
+            workspace_console_tab_id: tab.workspace_console_tab_id.clone(),
             tab_reopen_epoch: tab.tab_reopen_epoch,
             live_instance: tab.live_instance.clone(),
         })

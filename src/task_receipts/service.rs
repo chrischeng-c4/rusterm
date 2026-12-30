@@ -80,6 +80,24 @@ fn verify_revision_work_root(
     Ok(())
 }
 
+fn verify_live_target_authority(
+    live: &LiveTargetState,
+    caller_console_tab_id: &str,
+) -> Result<(), ReceiptError> {
+    if !live.daemon_reachable {
+        return Err(ReceiptError::UnknownIdentity);
+    }
+    let current_console = live
+        .workspace_console_tab_id
+        .as_deref()
+        .ok_or(ReceiptError::UnknownIdentity)?;
+    validate_id(current_console)?;
+    if !strict_ids_equal(Some(current_console), Some(caller_console_tab_id)) {
+        return Err(ReceiptError::UnauthorizedReviewer);
+    }
+    Ok(())
+}
+
 fn verify_live_target_scope_and_root(
     live: &LiveTargetState,
     expected_profile: &str,
@@ -233,6 +251,7 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                 &target_worker.tab_id,
                 &server_work_root,
             )?;
+            verify_live_target_authority(&live, &caller.tab_id)?;
 
             let cached = snap.check_idempotency(
                 &caller.profile_id,
