@@ -92,7 +92,7 @@ From 2026-12-29 on, new designs live in **Folio** (project **Rusterm Design**), 
 - `#466` (vertical option rows, single-choice advance, and arrow navigation): `design/v0.9.5/ask-flow-466.html`, from Folio **Rusterm Design** asset `design-rusterm-ask-flow-466` version `1` (SHA-256 `f6edb5f2538d6ba35692712bbaf339352d1451cf5eb4b54d3e4eb295be4315fc`).
 - `#499` (workspace console question forwarding): `design/v0.9.5/ask-forward-499.html`, from Folio **Rusterm Design** asset `design-rusterm-ask-forward-499` version `1` (SHA-256 `7eda55b8da3abd11960397989221594d241e8e0e5872c28cd3f5e529d48e2410`).
 - `#501` (questions in Tab Inspector and narrow overlay): `design/v0.9.5/ask-inspector-501.html`, from Folio **Rusterm Design** asset `design-rusterm-ask-inspector-501` version `1` (SHA-256 `6d3cdc4860af7b8e6f65db65fb9b0a622291907db049639701d6ee2b5bd7b8a3`).
-- `#510` (message queue in Tab Inspector `Overview`): `design/v0.9.5/msg-queue-510.html`, from Folio **Rusterm Design** asset `design-rusterm-msg-queue-510` version `1` (SHA-256 `56aa531b742810d4460293822b538368c578dba55f6ab3f5122079de5f2f3f71`).
+- `#510` (message queue in Tab Inspector `Overview`): `design/v0.9.5/msg-queue-510.html`, from Folio **Rusterm Design** asset `design-rusterm-msg-queue-510` version `1` (SHA-256 `1376c78d4787780f108763df734cb0e1d2360dd16387ec419bf14f0b15732cc9`).
 
 `design/v0.7.1/` was taken after 0.7.1, from the artboards as corrected for #191. To keep it to what 0.7.1 showed, the source of `v0.7.1` was compared with the source of 0.8.0 (`8047afc`), and:
 
