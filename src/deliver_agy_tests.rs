@@ -6,9 +6,7 @@ use crate::terminal::{program_status_from_vt, snapshot_from_vt};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-#[path = "../tests/support/fake_agy.rs"]
-mod fake_agy;
-use fake_agy::FakeAgy;
+use super::fake_agy::FakeAgy;
 
 /// A tab with the stand-in. Time passes only in the pauses.
 struct AgyTab {

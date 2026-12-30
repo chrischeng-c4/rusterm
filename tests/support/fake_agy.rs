@@ -164,9 +164,20 @@ impl FakeAgy {
         };
         let mut lines = vec!["  Antigravity CLI 1.6.4".to_owned()];
         for sent in &self.sent {
-            // One row each, so that the box stays where it is.
+            // One row each (clipped by display width), so the cursor row stays exact.
             let sent = format!("> SENT<{}>", sent.replace('\n', "|"));
-            lines.push(sent.chars().take(self.columns - 1).collect());
+            let mut clipped = String::new();
+            let mut used = 0usize;
+            let limit = self.columns.saturating_sub(1);
+            for ch in sent.chars() {
+                let cw = width(ch);
+                if used + cw > limit {
+                    break;
+                }
+                clipped.push(ch);
+                used += cw;
+            }
+            lines.push(clipped);
         }
         let edge = format!("\x1b[38;2;60;64;67m{}\x1b[m", "─".repeat(self.columns));
         let mut cursor = None;
@@ -180,7 +191,12 @@ impl FakeAgy {
                 .sign_override
                 .unwrap_or(if self.shell { '!' } else { '>' });
             lines.push(edge.clone());
-            let hint = format!("{GREY}Auto mode: edits are approved\x1b[m");
+            let hint_limit = self.columns.saturating_sub(2);
+            let hint_text: String = "Auto mode: edits are approved"
+                .chars()
+                .take(hint_limit)
+                .collect();
+            let hint = format!("{GREY}{hint_text}\x1b[m");
             let mut overflow_indicator: Option<String> = None;
             let mut owned_rows: Vec<String> = if shown.is_empty() {
                 vec![if self.shell || self.working {

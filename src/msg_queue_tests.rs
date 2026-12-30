@@ -2914,10 +2914,8 @@ fn review9_1_late_lock_backs_off_when_saved_queue_exists() {
 
 #[test]
 fn agy_queue_reads_box_with_tasks_and_tall_draft() {
+    use crate::deliver::fake_agy::FakeAgy;
     use crate::terminal::snapshot_from_vt;
-    #[path = "../tests/support/fake_agy.rs"]
-    mod fake_agy_q;
-    use fake_agy_q::FakeAgy;
 
     // 0, 1, and multiple tasks on empty box -> Empty.
     for tasks in [
@@ -2958,10 +2956,8 @@ fn agy_queue_reads_box_with_tasks_and_tall_draft() {
 
 #[test]
 fn agy_queue_delivers_with_tasks_and_tall_message_without_stalling() {
+    use crate::deliver::fake_agy::FakeAgy;
     use crate::terminal::{program_status_from_vt, snapshot_from_vt};
-    #[path = "../tests/support/fake_agy.rs"]
-    mod fake_agy_run;
-    use fake_agy_run::FakeAgy;
 
     struct AgyQueueTransport {
         agy: Mutex<FakeAgy>,
@@ -3149,11 +3145,24 @@ fn agy_queue_delivers_with_tasks_and_tall_message_without_stalling() {
         met: deliver::Met::default(),
     };
     let ans1 = deliver::deliver_until_if(&transport, &msg1, now + Duration::from_secs(5), || false);
-    assert_eq!(ans1, DeliverOr::Answer(deliver::Answer::Sent(deliver::Draft::None)));
+    assert_eq!(
+        ans1,
+        DeliverOr::Answer(deliver::Answer::Sent(deliver::Draft::None))
+    );
     finish_delivered(&mut q, "agy-tab", &d1, now);
     // Simulate agy reporting working then returning to idle.
-    q.apply_event("agy-tab", StepEvent::Tick, working_agy, now + Duration::from_secs(1));
-    q.apply_event("agy-tab", StepEvent::Tick, idle_agy, now + Duration::from_secs(2));
+    q.apply_event(
+        "agy-tab",
+        StepEvent::Tick,
+        working_agy,
+        now + Duration::from_secs(1),
+    );
+    q.apply_event(
+        "agy-tab",
+        StepEvent::Tick,
+        idle_agy,
+        now + Duration::from_secs(2),
+    );
 
     // Deliver #2 right behind #1 — must not stall!
     let d2 = start_next(&mut q, "agy-tab", idle_agy, now + Duration::from_secs(2))
@@ -3166,13 +3175,11 @@ fn agy_queue_delivers_with_tasks_and_tall_message_without_stalling() {
         whom: For::Anyone,
         met: deliver::Met::default(),
     };
-    let ans2 = deliver::deliver_until_if(
-        &transport,
-        &msg2,
-        now + Duration::from_secs(7),
-        || false,
+    let ans2 = deliver::deliver_until_if(&transport, &msg2, now + Duration::from_secs(7), || false);
+    assert_eq!(
+        ans2,
+        DeliverOr::Answer(deliver::Answer::Sent(deliver::Draft::None))
     );
-    assert_eq!(ans2, DeliverOr::Answer(deliver::Answer::Sent(deliver::Draft::None)));
     finish_delivered(&mut q, "agy-tab", &d2, now + Duration::from_secs(3));
 
     let sent = transport.agy.lock().unwrap().sent.clone();
