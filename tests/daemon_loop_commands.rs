@@ -574,3 +574,143 @@ fn verified_tab_peer_lists_only_own_profile_and_tab_without_writing() {
         "read-only loop_list must never modify store file"
     );
 }
+
+#[test]
+fn raw_spawn_session_peer_with_self_claimed_binding_is_rejected() {
+    if std::env::var_os(HELPER_ENV).as_deref() == Some("query".as_ref()) {
+        helper_query_loop_list();
+        return;
+    }
+
+    let dir = PrivateDir::new("rawsp");
+    let ctl_socket = dir.path().join("ctl.sock");
+    let socket = dir.path().join("pty.sock");
+    let store_path = dir.path().join("pty.sock.loops.json");
+    let ready_path = dir.path().join("parent-ready");
+    let out_path = dir.path().join("helper-result.json");
+    let initial_bytes = seed_snapshot_bytes();
+    write_0600(&store_path, &initial_bytes);
+
+    let state = Arc::new(DaemonState::new());
+    let handle = state
+        .attach_loop_scheduler_with_lock(&store_path, Arc::new(SystemLoopClock))
+        .expect("attach loop scheduler");
+    let server = DaemonServer::start_with_state(&socket, Arc::clone(&state)).expect("start server");
+    let harness = TestHarness {
+        gate_path: Some(ready_path.clone()),
+        server: Some(server),
+        handle: Some(handle),
+    };
+    wait_hello_ready(&socket);
+
+    // Send an unauthenticated ordinary raw SpawnSessionRequest with a
+    // self-claimed default binding and valid UUID tab_id.
+    let exe = std::env::current_exe().expect("current test exe");
+    let opts = isolated_helper_options(
+        &exe,
+        "raw_spawn_session_peer_with_self_claimed_binding_is_rejected",
+        dir.path(),
+        &ctl_socket,
+        &socket,
+        TAB_A1,
+        "query",
+        &ready_path,
+        Some(&out_path),
+    );
+    let spawn_req = SpawnSessionRequest {
+        binding: Binding {
+            profile_id: "default".into(),
+            auth_source: AuthSource::Native,
+        },
+        workspace: "ws".into(),
+        options: WireSpawnOptions::from(&opts),
+        fallback: false,
+        asked: None,
+    };
+    let (_, spawn_resp) = send_json_line(
+        &socket,
+        &json!({
+            "op": "spawn_session",
+            "request": serde_json::to_value(&spawn_req).expect("serialize SpawnSessionRequest"),
+        }),
+    );
+
+    if spawn_resp["kind"] == "error" {
+        // If unauthenticated raw spawn itself is rejected by future hardening,
+        // verify it is an explicit identity refusal rather than a fixture/serde error.
+        let msg = spawn_resp["message"].as_str().unwrap_or("");
+        assert_eq!(
+            msg, UNAUTHORIZED_MSG,
+            "raw spawn rejection must be an explicit identity refusal (got {spawn_resp})"
+        );
+        harness.finish();
+        assert_eq!(
+            fs::read(&store_path).expect("read store after"),
+            initial_bytes,
+            "rejected raw spawn must never modify store file"
+        );
+        return;
+    }
+
+    assert_eq!(
+        spawn_resp["kind"], "session_spawned",
+        "expected session_spawned for raw SpawnSessionRequest fixture (got {spawn_resp})"
+    );
+    let session_id = spawn_resp["session"]["id"]
+        .as_u64()
+        .expect("spawned session id");
+    assert_live_session_identity(&state, session_id, TAB_A1, "default");
+
+    // Release helper only after raw spawn completed and session is verified live.
+    write_0600_idempotent(&ready_path, b"ready").expect("write ready sentinel");
+
+    let deadline = Instant::now() + HELPER_TIMEOUT;
+    let exited = loop {
+        if state
+            .get_session_info(session_id)
+            .is_some_and(|info| info.exit.is_some())
+        {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    harness.finish();
+
+    assert!(exited, "raw-spawned helper tab must exit within {HELPER_TIMEOUT:?}");
+    let report_bytes = fs::read(&out_path).expect("helper must write result JSON");
+    let report: Value = serde_json::from_slice(&report_bytes).expect("parse helper report");
+
+    for case in ["all", "a1", "b1"] {
+        let resp = &report[case]["json"];
+        let raw = report[case]["raw"].as_str().expect("raw response string");
+        assert_eq!(
+            resp["kind"], "error",
+            "peer from unauthenticated raw spawn_session must be rejected on `{case}` (got {resp})"
+        );
+        assert_eq!(
+            resp["message"], UNAUTHORIZED_MSG,
+            "must return documented unauthorized message on `{case}` (got {resp})"
+        );
+        for forbidden in [
+            "secret-alpha",
+            "secret-alpha-2",
+            "secret-beta",
+            "loop-a1",
+            "loop-a2",
+            "loop-b1",
+        ] {
+            assert!(
+                !raw.contains(forbidden),
+                "unauthorized response on `{case}` must not leak `{forbidden}` (got {raw})"
+            );
+        }
+    }
+    assert_eq!(
+        fs::read(&store_path).expect("read store after"),
+        initial_bytes,
+        "rejected loop_list from raw-spawned peer must never modify store file"
+    );
+}
