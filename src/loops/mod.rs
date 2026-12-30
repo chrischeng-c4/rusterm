@@ -1202,12 +1202,22 @@ impl LoopEngine {
 
         self.records = staged_snapshot.records;
         self.last_unknown_report_seq.remove(&ticket.loop_id);
+        // Only treat Enter confirmation as a fresh Working report when the raw
+        // `enter_seq_opt` returned by `confirm_enter` is strictly greater than
+        // BOTH the pre-Enter `intent_seq` and `active.begin_report_seq` (never
+        // infer Working from equality or from a maxed baseline).
+        let confirmed_working_seq =
+            enter_seq_opt.filter(|&seq| seq > intent_seq && seq > active.begin_report_seq);
+        let (barrier_delivered_seq, barrier_working_seq) = match confirmed_working_seq {
+            Some(working_seq) => (intent_seq, working_seq),
+            None => (final_seq, 0),
+        };
         self.tab_barriers.insert(
             barrier_key,
             TabTurnBarrier {
                 delivered_job: Some(active.expected_job),
-                delivered_report_seq: final_seq,
-                new_working_seq: BarrierSeq::new(0),
+                delivered_report_seq: barrier_delivered_seq,
+                new_working_seq: BarrierSeq::new(barrier_working_seq),
             },
         );
         Ok(DeliveryOutcome {

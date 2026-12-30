@@ -1567,6 +1567,7 @@ struct LoopSchedulerShared {
     wake_state: Mutex<LoopWakeState>,
     cv: Condvar,
     loop_count: AtomicUsize,
+    has_active_loops: AtomicBool,
     wake_count: AtomicU64,
     #[cfg(test)]
     waiting: AtomicBool,
@@ -1805,6 +1806,12 @@ fn run_loop_scheduler(
         shared
             .loop_count
             .store(driver.engine().list().len(), Ordering::Release);
+        let has_active = driver
+            .engine()
+            .list()
+            .iter()
+            .any(|r| !r.paused_individual && !r.paused_by_global && !r.pending_review);
+        shared.has_active_loops.store(has_active, Ordering::Release);
         let after_ms = clock.now_ms();
         let next_wake = if skipped_missing_tab && !delivered_any {
             // Do not spin at 1ms when a due loop's tab is temporarily absent;
@@ -2227,6 +2234,7 @@ impl DaemonState {
             }),
             cv: Condvar::new(),
             loop_count: AtomicUsize::new(0),
+            has_active_loops: AtomicBool::new(false),
             wake_count: AtomicU64::new(0),
             #[cfg(test)]
             waiting: AtomicBool::new(false),
@@ -2268,6 +2276,11 @@ impl DaemonState {
         shared
             .loop_count
             .store(engine.list().len(), Ordering::Release);
+        let has_active = engine
+            .list()
+            .iter()
+            .any(|r| !r.paused_individual && !r.paused_by_global && !r.pending_review);
+        shared.has_active_loops.store(has_active, Ordering::Release);
 
         // If recovery or initial persistence failed, do NOT spawn any worker
         // and keep `supports_loop_gate` false.
@@ -2323,7 +2336,9 @@ impl DaemonState {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
         {
-            sched.notify();
+            if sched.has_active_loops.load(Ordering::Acquire) {
+                sched.notify();
+            }
         }
     }
 
