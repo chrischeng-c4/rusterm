@@ -20474,4 +20474,223 @@ while time.monotonic() < deadline:
             "same-read Working->Done batch must wake scheduler and deliver once without manual wake (wakes_before={w_before_wd}, wakes_after={wakes_after_wd}, after_advance_blocking={blk_a}, cleared_after_jobs={cleared_after_jobs}, delivered={delivered_final})"
         );
     }
+
+    #[test]
+    fn human_submit_separate_esc_then_enter_arms_blocking() {
+        let (state, info, capture) = spawn_raw_capture_cat_in_daemon("esc-then-enter");
+        let term = Arc::clone(
+            state
+                .get_managed(info.id)
+                .expect("managed")
+                .transport
+                .terminal(),
+        );
+
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"\x1b"),
+            DaemonResponse::Ok
+        ));
+        let got_esc = capture.wait_for_len(1, Duration::from_secs(2));
+        let blocking_after_esc = term.is_human_turn_blocking();
+
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"\r"),
+            DaemonResponse::Ok
+        ));
+        let got_both = capture.wait_for_len(2, Duration::from_secs(2));
+        let blocking_after_enter = term.is_human_turn_blocking();
+        state.shutdown();
+
+        assert_eq!(got_esc, b"\x1b");
+        assert!(
+            !blocking_after_esc,
+            "standalone Escape must NOT arm human turn blocking"
+        );
+        assert_eq!(got_both, b"\x1b\r");
+        assert!(
+            blocking_after_enter,
+            "independent WriteUser(CR) after an earlier separate WriteUser(ESC) MUST be treated as real human Enter, not Alt+Enter"
+        );
+    }
+
+    #[test]
+    fn human_submit_same_batch_alt_enter_does_not_arm() {
+        let (state, info, capture) = spawn_raw_capture_cat_in_daemon("same-batch-alt-enter");
+        let term = Arc::clone(
+            state
+                .get_managed(info.id)
+                .expect("managed")
+                .transport
+                .terminal(),
+        );
+
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"\x1b\r"),
+            DaemonResponse::Ok
+        ));
+        let got = capture.wait_for_len(2, Duration::from_secs(2));
+        let blocking = term.is_human_turn_blocking();
+        state.shutdown();
+
+        assert_eq!(got, b"\x1b\r");
+        assert!(
+            !blocking,
+            "same-batch Alt+Enter (`ESC CR`) must NOT arm human turn blocking"
+        );
+    }
+
+    #[test]
+    fn human_submit_io_exits_boundedly_on_terminate_while_marker_queued() {
+        let (state, info, _capture) = spawn_raw_capture_cat_in_daemon("submit-terminate-spin");
+        let term = Arc::clone(
+            state
+                .get_managed(info.id)
+                .expect("managed")
+                .transport
+                .terminal(),
+        );
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        term.set_test_before_master_write_hook(Some(Box::new(move |queued| {
+            if queued == b"x\r" {
+                let _ = entered_tx.try_send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(3));
+            }
+        })));
+
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"x\r"),
+            DaemonResponse::Ok
+        ));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("queued human submit must pause inside before_master_write_hook");
+
+        // Trigger terminate while the human submit marker is still queued in `input.bytes`.
+        term.terminate();
+        let _ = release_tx.try_send(());
+
+        let exit_dl = Instant::now() + Duration::from_secs(2);
+        while !term.input_closed() && Instant::now() < exit_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let exited_cleanly = term.input_closed();
+
+        // Fallback cleanup ONLY if the IO thread spun on `input.closed`/`shutdown`:
+        // clear the input queue on our own synthetic terminal so `state.shutdown()`
+        // stays bounded. Never treat fallback cleanup as test success.
+        if !exited_cleanly {
+            term.test_close_input();
+        }
+        state.shutdown();
+
+        assert!(
+            exited_cleanly,
+            "IO thread must close input and exit write loop boundedly when terminate() races with a queued human submit marker (no infinite continue spin)"
+        );
+    }
+
+    #[test]
+    fn human_turn_completion_emits_single_status_changed_event() {
+        use crate::loops::{AgentStatus, LoopTabPort};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("human-turn-status-dedupe");
+        let human_received = dir.join("human-received");
+        let loop_paste_seen = dir.join("loop-paste-seen");
+        let allow_working = dir.join("allow-working");
+        let allow_done = dir.join("allow-done");
+        let rx_log = dir.join("pty-rx");
+        let state = Arc::new(DaemonState::new());
+        let (info, _before) = spawn_human_turn_responder_in_daemon(
+            &state,
+            &human_received,
+            &loop_paste_seen,
+            &allow_working,
+            &allow_done,
+            &rx_log,
+            "conv-human-status-dedupe",
+        );
+        let port = state.loop_tab_port(info.id).expect("port");
+        let status_events = Arc::new(AtomicU64::new(0));
+        let status_events_cb = Arc::clone(&status_events);
+        let target_id = info.id;
+        state.add_event_listener(Arc::new(move |ev| {
+            if let DaemonEvent::StatusChanged { id, .. } = ev {
+                if id == target_id {
+                    status_events_cb.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }));
+
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"x\r"),
+            DaemonResponse::Ok
+        ));
+        let hr_dl = Instant::now() + Duration::from_secs(2);
+        while !human_received.exists() && Instant::now() < hr_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let saw_human = human_received.exists();
+        let blocked_after_cr = !port.observe().previous_turn_completed;
+
+        // Allow same-job Working, wait for its StatusChanged event, then let
+        // `status_limiter` settle past STATUS_INTERVAL before recording baseline.
+        let before_work_ev = status_events.load(Ordering::Acquire);
+        fs::write(&allow_working, b"1").expect("allow working");
+        let work_dl = Instant::now() + Duration::from_secs(2);
+        while (port.observe().status != Some(AgentStatus::Working)
+            || status_events.load(Ordering::Acquire) == before_work_ev)
+            && Instant::now() < work_dl
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let obs_work = port.observe();
+        let after_work_ev = status_events.load(Ordering::Acquire);
+        let settle_dl = Instant::now() + STATUS_INTERVAL.saturating_mul(2);
+        while Instant::now() < settle_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let baseline = status_events.load(Ordering::Acquire);
+
+        // Allow same-job Done: human phase clears, visible Done, and across 3
+        // STATUS_INTERVALs exactly ONE additional StatusChanged event is emitted.
+        fs::write(&allow_done, b"1").expect("allow done");
+        let clear_dl = Instant::now() + Duration::from_secs(2);
+        while (!port.observe().previous_turn_completed
+            || port.observe().status != Some(AgentStatus::Done))
+            && Instant::now() < clear_dl
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let obs_done = port.observe();
+        let observe_dl = Instant::now() + STATUS_INTERVAL.saturating_mul(3);
+        while Instant::now() < observe_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let added_events = status_events.load(Ordering::Acquire).saturating_sub(baseline);
+
+        state.shutdown();
+        let _ = fs::remove_file(&rx_log);
+        let _ = fs::remove_file(&allow_done);
+        let _ = fs::remove_file(&allow_working);
+        let _ = fs::remove_file(&loop_paste_seen);
+        let _ = fs::remove_file(&human_received);
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(saw_human);
+        assert!(blocked_after_cr);
+        assert_eq!(obs_work.status, Some(AgentStatus::Working));
+        assert!(
+            after_work_ev > before_work_ev,
+            "Working transition must emit a StatusChanged event before settling baseline (before={before_work_ev}, after={after_work_ev})"
+        );
+        assert!(obs_done.previous_turn_completed);
+        assert_eq!(obs_done.status, Some(AgentStatus::Done));
+        assert_eq!(
+            added_events, 1,
+            "human turn completion must emit exactly ONE StatusChanged event across 3 STATUS_INTERVALs (got {added_events})"
+        );
+    }
 }
