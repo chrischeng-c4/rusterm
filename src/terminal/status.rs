@@ -608,6 +608,7 @@ pub(super) struct Records {
     kept: Vec<Record>,
     reports: u64,
     human_turn: HumanTurnPhase,
+    human_turn_cleared_notice: bool,
 }
 
 impl Records {
@@ -802,6 +803,10 @@ impl Records {
         !matches!(self.human_turn, HumanTurnPhase::Clear)
     }
 
+    pub(crate) fn take_human_turn_cleared_notice(&mut self) -> bool {
+        std::mem::take(&mut self.human_turn_cleared_notice)
+    }
+
     fn advance_human_turn(&mut self, sender: Option<i32>, report_seq: u64, state: State) {
         let Some(pgid) = sender else {
             return;
@@ -843,6 +848,7 @@ impl Records {
         };
         if root.sender == Some(job.0) && root.leader_born == Some(job.1) {
             self.human_turn = HumanTurnPhase::Clear;
+            self.human_turn_cleared_notice = true;
         } else if root.sender == Some(job.0) && root.leader_born.is_some() {
             self.human_turn = HumanTurnPhase::AwaitingWorking {
                 job: Some(job),

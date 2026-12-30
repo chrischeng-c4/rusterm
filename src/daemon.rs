@@ -20686,7 +20686,9 @@ while time.monotonic() < deadline:
         while Instant::now() < observe_dl {
             thread::sleep(Duration::from_millis(10));
         }
-        let added_events = status_events.load(Ordering::Acquire).saturating_sub(baseline);
+        let added_events = status_events
+            .load(Ordering::Acquire)
+            .saturating_sub(baseline);
 
         state.shutdown();
         let _ = fs::remove_file(&rx_log);

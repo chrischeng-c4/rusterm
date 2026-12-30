@@ -287,6 +287,9 @@ impl Io {
         let mut notify = Vec::new();
         let mut master = &self.shared.master;
         while !input.bytes.is_empty() {
+            if input.closed || self.shared.shutdown.load(Ordering::Acquire) {
+                break;
+            }
             let front_guard = input
                 .guard_spans
                 .front()
@@ -423,6 +426,44 @@ impl Io {
                     .guard_spans
                     .front()
                     .map_or(front.len(), |span| span.offset.min(front.len()));
+                let will_finish_submit = input
+                    .human_submit_offsets
+                    .front()
+                    .is_some_and(|&off| off <= limit);
+                let pre_snapshot = if will_finish_submit {
+                    // Snapshot foreground job & root report_seq BEFORE master.write
+                    // without ever holding `input` while locking `screen`.
+                    let expected_off = input.human_submit_offsets.front().copied();
+                    drop(input);
+                    let pre_job = jobs.live_foreground_job();
+                    let pre_seq = {
+                        let screen = self.shared.screen.lock();
+                        screen
+                            .records
+                            .loop_status_snapshot(None)
+                            .map_or(0, |s| s.report_seq)
+                    };
+                    input = self.shared.input();
+                    if input.closed
+                        || self.shared.shutdown.load(Ordering::Acquire)
+                        || input.bytes.is_empty()
+                    {
+                        break;
+                    }
+                    if input.guard_spans.front().is_some_and(|s| s.offset == 0)
+                        || input.human_submit_offsets.front().copied() != expected_off
+                    {
+                        continue;
+                    }
+                    Some((pre_job, pre_seq))
+                } else {
+                    None
+                };
+                let (front, _) = input.bytes.as_slices();
+                let limit = input
+                    .guard_spans
+                    .front()
+                    .map_or(front.len(), |span| span.offset.min(front.len()));
                 match master.write(&front[..limit]) {
                     Ok(0) => break,
                     Ok(count) => {
@@ -443,9 +484,9 @@ impl Io {
                             *off = off.saturating_sub(count);
                         }
                         if finished_submits > 0 {
-                            // Never lock `screen` while holding `input`. Record
-                            // `begin_human_turn` before decrementing `pending`
-                            // so no gap ever appears as Clear mid-transition.
+                            // Never lock `screen` while holding `input`. Anchor
+                            // to the pre-write job snapshot so a foreground switch
+                            // A -> B across `master.write` can never impersonate A.
                             drop(input);
                             #[cfg(test)]
                             {
@@ -459,13 +500,23 @@ impl Io {
                                     hook();
                                 }
                             }
-                            let live_job = jobs.live_foreground_job();
+                            let (live_job, base_seq) = match pre_snapshot {
+                                Some((pre_job, pre_seq)) => {
+                                    // Require BOTH pre-write and post-write kernel
+                                    // foreground identities `(pgid, leader_born)` to
+                                    // match; any change or unknown identity stays
+                                    // conservatively unattributed (`None`).
+                                    let post_job = jobs.live_foreground_job();
+                                    let verified = match (pre_job, post_job) {
+                                        (Some(pre), Some(post)) if pre == post => Some(pre),
+                                        _ => None,
+                                    };
+                                    (verified, pre_seq)
+                                }
+                                None => (None, 0),
+                            };
                             {
                                 let mut screen = self.shared.screen.lock();
-                                let base_seq = screen
-                                    .records
-                                    .loop_status_snapshot(None)
-                                    .map_or(0, |s| s.report_seq);
                                 screen.records.begin_human_turn(live_job, base_seq);
                             }
                             self.shared

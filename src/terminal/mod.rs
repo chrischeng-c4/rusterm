@@ -229,56 +229,91 @@ impl AuthEpochGuard {
     }
 }
 
-/// Detects a true human command submit boundary in `bytes`, following
-/// `deliver.rs:half_written_after` Enter / Kitty-13u rules while ignoring
-/// `Ctrl+C`, `Alt+Enter`, and any `\r` inside bracketed paste (across chunks).
-/// Returns the 1-based end byte offset within `bytes` when a submit is found.
-fn human_submit_end_offset(in_paste: &mut bool, bytes: &[u8]) -> Option<usize> {
-    if bytes.is_empty() {
-        return None;
-    }
-    const PASTE_START: &[u8] = b"\x1b[200~";
-    const PASTE_END: &[u8] = b"\x1b[201~";
+/// Tiny fixed-size streaming state machine detecting true human command submit
+/// boundaries across arbitrarily split chunks (never buffers any human text).
+/// Recognizes Enter (`\r`, including non-tail `x\ry`) and Kitty Enter
+/// (`ESC[13u`), while ignoring `Ctrl+C`, `Alt+Enter`, `ESC[99;5u`, and any `\r`
+/// inside bracketed paste (`ESC[200~ ... ESC[201~`, even when delimiters are
+/// split across separate writes).
+#[derive(Default)]
+struct HumanSubmitParser {
+    in_paste: bool,
+    delim_match: u8,
+    kitty_match: u8,
+    prev_esc: bool,
+}
 
-    let mut pos = 0;
-    let mut last_outside: Option<&[u8]> = None;
-    while pos < bytes.len() {
-        if *in_paste {
-            let rel = bytes[pos..]
-                .windows(PASTE_END.len())
-                .position(|w| w == PASTE_END)?;
-            pos += rel + PASTE_END.len();
-            *in_paste = false;
-        } else if let Some(rel) = bytes[pos..]
-            .windows(PASTE_START.len())
-            .position(|w| w == PASTE_START)
-        {
-            if rel > 0 {
-                last_outside = Some(&bytes[pos..pos + rel]);
+impl HumanSubmitParser {
+    fn feed(&mut self, bytes: &[u8]) -> Option<usize> {
+        const PASTE_START: &[u8] = b"\x1b[200~";
+        const PASTE_END: &[u8] = b"\x1b[201~";
+        const KITTY_ENTER: &[u8] = b"\x1b[13u";
+
+        // `prev_esc` tracks same-batch Alt+Enter (`ESC CR`) only; an
+        // independent `WriteUser(ESC)` followed by `WriteUser(CR)` must treat
+        // the second call as a real human Enter.
+        self.prev_esc = false;
+        let mut last_submit_end: Option<usize> = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            if self.in_paste {
+                let expected = PASTE_END[self.delim_match as usize];
+                if b == expected {
+                    self.delim_match += 1;
+                    if self.delim_match as usize == PASTE_END.len() {
+                        self.in_paste = false;
+                        self.delim_match = 0;
+                        self.kitty_match = 0;
+                        self.prev_esc = false;
+                    }
+                } else {
+                    self.delim_match = u8::from(b == 0x1b);
+                }
+                continue;
             }
-            pos += rel + PASTE_START.len();
-            *in_paste = true;
-        } else {
-            last_outside = Some(&bytes[pos..]);
-            break;
-        }
-    }
 
-    let tail = last_outside?;
-    if matches!(tail, b"\x03" | b"\x1b[99;5u") {
-        return None;
-    }
-    if tail == b"\x1b[13u" || (tail.ends_with(b"\r") && !tail.ends_with(b"\x1b\r")) {
-        Some(bytes.len())
-    } else {
-        None
+            // Track bracketed paste start across split chunks.
+            let expected_start = PASTE_START[self.delim_match as usize];
+            if b == expected_start {
+                self.delim_match += 1;
+                if self.delim_match as usize == PASTE_START.len() {
+                    self.in_paste = true;
+                    self.delim_match = 0;
+                    self.kitty_match = 0;
+                    self.prev_esc = false;
+                    continue;
+                }
+            } else {
+                self.delim_match = u8::from(b == 0x1b);
+            }
+
+            // Track Kitty Enter (`ESC[13u`) across split chunks.
+            let expected_kitty = KITTY_ENTER[self.kitty_match as usize];
+            if b == expected_kitty {
+                self.kitty_match += 1;
+                if self.kitty_match as usize == KITTY_ENTER.len() {
+                    last_submit_end = Some(i + 1);
+                    self.kitty_match = 0;
+                    self.prev_esc = false;
+                    continue;
+                }
+            } else {
+                self.kitty_match = u8::from(b == 0x1b);
+            }
+
+            // Detect plain Enter (`\r`) outside paste, excluding Alt+Enter (`\x1b\r`).
+            if b == b'\r' && !self.prev_esc {
+                last_submit_end = Some(i + 1);
+            }
+            self.prev_esc = b == 0x1b;
+        }
+        last_submit_end
     }
 }
 
 struct Input {
     bytes: VecDeque<u8>,
     deferred_replay: VecDeque<u8>,
-    human_in_bracketed_paste: bool,
+    human_parser: HumanSubmitParser,
     human_submit_offsets: VecDeque<usize>,
     deferred_submit_offsets: VecDeque<usize>,
     guard_spans: VecDeque<GuardSpan>,
@@ -297,7 +332,7 @@ impl Default for Input {
         Self {
             bytes: VecDeque::new(),
             deferred_replay: VecDeque::new(),
-            human_in_bracketed_paste: false,
+            human_parser: HumanSubmitParser::default(),
             human_submit_offsets: VecDeque::new(),
             deferred_submit_offsets: VecDeque::new(),
             guard_spans: VecDeque::new(),
@@ -363,7 +398,7 @@ impl Input {
         }
         let base = self.bytes.len();
         self.take(bytes);
-        if let Some(end) = human_submit_end_offset(&mut self.human_in_bracketed_paste, bytes) {
+        if let Some(end) = self.human_parser.feed(bytes) {
             self.human_submit_offsets.push_back(base + end);
             true
         } else {
@@ -377,7 +412,7 @@ impl Input {
         }
         let base = self.deferred_replay.len();
         self.take_deferred_replay(bytes);
-        if let Some(end) = human_submit_end_offset(&mut self.human_in_bracketed_paste, bytes) {
+        if let Some(end) = self.human_parser.feed(bytes) {
             self.deferred_submit_offsets.push_back(base + end);
             true
         } else {
@@ -500,8 +535,13 @@ impl Shared {
     }
 
     fn report_status(&self) {
-        let changed = self.screen.lock().status_changed();
-        if changed {
+        let (status_changed, human_turn_cleared) = {
+            let mut screen = self.screen.lock();
+            let status_changed = screen.status_changed();
+            let human_turn_cleared = screen.records.take_human_turn_cleared_notice();
+            (status_changed, human_turn_cleared)
+        };
+        if status_changed || human_turn_cleared {
             (self.status)();
         }
     }
@@ -520,6 +560,14 @@ impl Shared {
         input.closed = true;
         input.bytes = VecDeque::new();
         input.deferred_replay = VecDeque::new();
+        let cleared =
+            input.human_submit_offsets.len() as u64 + input.deferred_submit_offsets.len() as u64;
+        input.human_submit_offsets.clear();
+        input.deferred_submit_offsets.clear();
+        if cleared > 0 {
+            self.human_submit_pending
+                .fetch_sub(cleared, Ordering::Release);
+        }
         let notify = input.fail_all_spans();
         drop(input);
         for (tx, outcome) in notify {
