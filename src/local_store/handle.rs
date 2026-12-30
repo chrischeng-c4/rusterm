@@ -258,17 +258,25 @@ impl StoreHandle {
         init_meta: impl FnOnce(&mut dyn SqlEngine, &FormatMarker, i64) -> Result<(), StoreError>,
         fault: Option<FaultHook>,
     ) -> Result<Self, StoreError> {
+        let wait = LockWait::with_timeout(spec.lock_timeout);
+        Self::init_new_with_wait(spec, clock, &wait, schema_statements, init_meta, fault)
+    }
+
+    pub fn init_new_with_wait(
+        spec: StoreSpec,
+        clock: Arc<dyn Clock>,
+        wait: &LockWait,
+        schema_statements: &[&str],
+        init_meta: impl FnOnce(&mut dyn SqlEngine, &FormatMarker, i64) -> Result<(), StoreError>,
+        fault: Option<FaultHook>,
+    ) -> Result<Self, StoreError> {
         if spec.channel.trim().is_empty() || spec.channel.contains('\0') {
             return Err(StoreError::InvalidInput(
                 "channel must be non-empty and contain no NUL".into(),
             ));
         }
         ensure_private_dir(&spec.dir)?;
-        let wait = LockWait {
-            timeout: spec.lock_timeout,
-            cancel: None,
-        };
-        let _lock = StoreLock::acquire(&spec.dir, &spec.lock_file, &wait)?;
+        let _lock = StoreLock::acquire(&spec.dir, &spec.lock_file, wait)?;
         refuse_existing_store_files(&spec.dir, &spec.marker_file, &spec.db_file)?;
 
         let db_path = spec.dir.join(&spec.db_file);

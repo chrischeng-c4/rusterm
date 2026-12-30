@@ -64,26 +64,84 @@ fn store_registry() -> &'static Mutex<HashMap<PathBuf, Arc<MailboxStore>>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Resolves or initializes the private `MailboxStore` for `dir` and `channel`.
-pub fn open_or_init_store(dir: PathBuf, channel: &str) -> Result<Arc<MailboxStore>, MailboxError> {
-    let mut reg = store_registry()
+/// Per-root coordination lock so concurrent cold opens of the same root
+/// serialize without creating duplicate writers, while unrelated roots never
+/// block each other or hold the global `store_registry()` mutex across I/O.
+fn root_init_locks() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn root_init_lock(dir: &Path) -> Arc<Mutex<()>> {
+    let mut map = root_init_locks()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if let Some(existing) = reg.get(&dir) {
-        return Ok(Arc::clone(existing));
+    Arc::clone(
+        map.entry(dir.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+/// Resolves or initializes the private `MailboxStore` for `dir` and `channel`.
+pub fn open_or_init_store(dir: PathBuf, channel: &str) -> Result<Arc<MailboxStore>, MailboxError> {
+    open_or_init_store_with_cancel(dir, channel, None)
+}
+
+/// Same as [`open_or_init_store`], but cancels cold `StoreLock` acquisition
+/// promptly when `cancel` is triggered and never holds the global registry
+/// mutex across filesystem or lock waits.
+pub fn open_or_init_store_with_cancel(
+    dir: PathBuf,
+    channel: &str,
+    cancel: Option<CancelFlag>,
+) -> Result<Arc<MailboxStore>, MailboxError> {
+    {
+        let reg = store_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = reg.get(&dir) {
+            return Ok(Arc::clone(existing));
+        }
+    }
+    if cancel.as_ref().is_some_and(CancelFlag::is_cancelled) {
+        return Err(MailboxError::Cancelled {
+            message: "mailbox request cancelled before opening store".into(),
+        });
+    }
+    let init_lock = root_init_lock(&dir);
+    let _per_root = init_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    {
+        let reg = store_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = reg.get(&dir) {
+            return Ok(Arc::clone(existing));
+        }
+    }
+    if cancel.as_ref().is_some_and(CancelFlag::is_cancelled) {
+        return Err(MailboxError::Cancelled {
+            message: "mailbox request cancelled before opening store".into(),
+        });
     }
     ensure_private_dir(&dir)?;
     let config = MailboxConfig::new(dir.clone(), channel, EngineKind::Rsqlite);
+    let mut wait = LockWait::with_timeout(config.lock_timeout);
+    if let Some(flag) = cancel {
+        wait = wait.with_cancel(flag);
+    }
     let clock = Arc::new(SystemClock);
     let marker_path = dir.join(super::foundation::FORMAT_FILE);
     let store = if marker_path.exists() {
-        MailboxStore::open_existing(config, clock)?
+        MailboxStore::open_existing_with_wait(config, clock, &wait)?
     } else {
-        MailboxStore::init_new(config, clock)?
+        MailboxStore::init_new_with_wait(config, clock, &wait)?
     };
     let arc = Arc::new(store);
-    reg.insert(dir, Arc::clone(&arc));
-    Ok(arc)
+    let mut reg = store_registry()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let entry = reg.entry(dir).or_insert_with(|| Arc::clone(&arc));
+    Ok(Arc::clone(entry))
 }
 
 /// Snapshot of a known tab synced from the window into `mail_routes`.
@@ -1385,15 +1443,16 @@ fn run_mail_job(
         ));
         return;
     };
-    let store = match open_or_init_store(store_dir, &shared.channel) {
-        Ok(s) => s,
-        Err(err) => {
-            let _ = job
-                .reply
-                .send(ControlResponse::err(job.id, err.to_string()));
-            return;
-        }
-    };
+    let store =
+        match open_or_init_store_with_cancel(store_dir, &shared.channel, Some(cancel.clone())) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = job
+                    .reply
+                    .send(ControlResponse::err(job.id, err.to_string()));
+                return;
+            }
+        };
     let wait = LockWait::with_timeout(store.config().lock_timeout).with_cancel(cancel.clone());
     if !shared.is_current_authority() {
         let _ = job.reply.send(ControlResponse::err(
@@ -5978,7 +6037,9 @@ pub(crate) mod tests {
 
         // Prove no format marker, DB, or sidefiles exist before mail.send hits init_new.
         assert!(
-            !cold_dir.join(super::super::foundation::FORMAT_FILE).exists(),
+            !cold_dir
+                .join(super::super::foundation::FORMAT_FILE)
+                .exists(),
             "new cold root must have no format marker before mail.send"
         );
         for name in ["mail.db", "mail.db-wal", "mail.db-shm", "mail.db-journal"] {
@@ -6032,6 +6093,18 @@ pub(crate) mod tests {
 
         let store = open_or_init_store(cold_dir, TEST_CHANNEL)
             .expect("same cold root must init cleanly after unlock");
+        store
+            .register_route(TEST_PROFILE, TAB_A, "ws-tx", "sender", Some(10))
+            .expect("register sender route after unlock");
+        store
+            .register_route(
+                TEST_PROFILE,
+                FIXED_RECIPIENT_ID,
+                "ws-tx",
+                FIXED_RECIPIENT_NAME,
+                Some(30),
+            )
+            .expect("register recipient route after unlock");
         assert!(
             list_sent_ids(&store).is_empty(),
             "cancelled cold init_new must not commit any letter"

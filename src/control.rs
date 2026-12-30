@@ -271,6 +271,7 @@ impl Call {
         self.confirmed_commit.store(true, Ordering::SeqCst);
     }
 
+    #[cfg(test)]
     pub(crate) fn is_committed(&self) -> bool {
         self.confirmed_commit.load(Ordering::SeqCst)
     }
@@ -284,7 +285,13 @@ impl Call {
 
     /// The error of a time-out. The flag is set first, so whoever reads it
     /// after this makes nothing that the text does not have.
+    #[cfg(test)]
     fn time_out(&self, left: bool, nothing: &str) -> (String, Outcome) {
+        let (msg, outcome, _) = self.time_out_with_committed(left, nothing);
+        (msg, outcome)
+    }
+
+    fn time_out_with_committed(&self, left: bool, nothing: &str) -> (String, Outcome, bool) {
         let begun = self.give_up();
         if !left {
             self.told.store(true, Ordering::SeqCst);
@@ -293,17 +300,19 @@ impl Call {
             return (
                 format!("timed out waiting for {APP} UI; the mailbox command was carried out"),
                 Outcome::NotDone,
+                true,
             );
         }
         let note = self.note.lock().unwrap_or_else(PoisonError::into_inner);
-        match (note.0.is_empty(), begun) {
+        let (msg, outcome) = match (note.0.is_empty(), begun) {
             (true, true) => (timed_out(true, nothing), Outcome::Unknown),
             (true, false) => (timed_out(false, nothing), Outcome::NotDone),
             (false, _) => (
                 format!("timed out waiting for {APP} UI; {}", note.0),
                 note.1,
             ),
-        }
+        };
+        (msg, outcome, false)
     }
 
     /// The caller does not wait any longer. Whether the command has begun: in
@@ -782,25 +791,27 @@ fn handle_client(
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if call.is_committed() {
-                        let (msg, _) = call.time_out(left_us, nothing);
+                    #[cfg(test)]
+                    if !call.is_committed() {
+                        if let Some(hook) =
+                            tests::BEFORE_TIMEOUT_DECISION_HOOK.with(|slot| slot.borrow().clone())
+                        {
+                            hook();
+                        }
+                    }
+                    let (error, outcome, committed) =
+                        call.time_out_with_committed(left_us, nothing);
+                    if committed {
                         break ControlResponse::ok(
                             id,
                             serde_json::json!({
                                 "ok": false,
                                 "outcome": "done",
                                 "code": "post_commit_error",
-                                "message": msg,
+                                "message": error,
                             }),
                         );
                     }
-                    #[cfg(test)]
-                    if let Some(hook) =
-                        tests::BEFORE_TIMEOUT_DECISION_HOOK.with(|slot| slot.borrow().clone())
-                    {
-                        hook();
-                    }
-                    let (error, outcome) = call.time_out(left_us, nothing);
                     break ControlResponse::err(id, error).unless_known(outcome);
                 }
                 // The window dropped it. The caller may have closed only its

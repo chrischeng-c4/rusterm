@@ -428,7 +428,16 @@ pub struct MailboxStore {
 
 impl MailboxStore {
     pub fn init_new(config: MailboxConfig, clock: Arc<dyn Clock>) -> Result<Self, MailboxError> {
-        Self::init_new_inner(config, clock, None)
+        let wait = LockWait::with_timeout(config.lock_timeout);
+        Self::init_new_inner(config, clock, &wait, None)
+    }
+
+    pub fn init_new_with_wait(
+        config: MailboxConfig,
+        clock: Arc<dyn Clock>,
+        wait: &LockWait,
+    ) -> Result<Self, MailboxError> {
+        Self::init_new_inner(config, clock, wait, None)
     }
 
     pub fn init_new_with_fault(
@@ -436,16 +445,25 @@ impl MailboxStore {
         clock: Arc<dyn Clock>,
         fault: FaultHook,
     ) -> Result<Self, MailboxError> {
-        Self::init_new_inner(config, clock, Some(adapt_fault_hook(fault)))
+        let wait = LockWait::with_timeout(config.lock_timeout);
+        Self::init_new_inner(config, clock, &wait, Some(adapt_fault_hook(fault)))
     }
 
     fn init_new_inner(
         config: MailboxConfig,
         clock: Arc<dyn Clock>,
+        wait: &LockWait,
         fault: Option<local_store::FaultHook>,
     ) -> Result<Self, MailboxError> {
         let spec = store_spec(&config);
-        let handle = StoreHandle::init_new(spec, clock, SCHEMA_STATEMENTS, init_mail_meta, fault)?;
+        let handle = StoreHandle::init_new_with_wait(
+            spec,
+            clock,
+            wait,
+            SCHEMA_STATEMENTS,
+            init_mail_meta,
+            fault,
+        )?;
         Ok(Self {
             config,
             handle,
@@ -459,6 +477,20 @@ impl MailboxStore {
     ) -> Result<Self, MailboxError> {
         let spec = store_spec(&config);
         let handle = StoreHandle::open_existing(spec, clock, verify_mail_meta)?;
+        Ok(Self {
+            config,
+            handle,
+            last_bell_error: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    pub fn open_existing_with_wait(
+        config: MailboxConfig,
+        clock: Arc<dyn Clock>,
+        wait: &LockWait,
+    ) -> Result<Self, MailboxError> {
+        let spec = store_spec(&config);
+        let handle = StoreHandle::open_existing_with_wait(spec, clock, wait, verify_mail_meta)?;
         Ok(Self {
             config,
             handle,
