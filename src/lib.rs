@@ -15,6 +15,7 @@ use crate::strip::StripController;
 #[cfg(test)]
 extern crate self as rusterm;
 
+mod agy_msg_mcp;
 mod agy_resume;
 mod agy_scan;
 #[cfg(test)]

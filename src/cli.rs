@@ -153,6 +153,8 @@ pub enum Command {
         json: bool,
     },
     Mcp,
+    /// Send-only MCP stdio server for `agy` tabs (`docs/agy-messaging.md`).
+    McpSendOnly,
     /// A new worktree, tab and agent (`docs/new-work.md`).
     NewWork {
         request: crate::new_work::Request,
@@ -186,6 +188,7 @@ pub fn maybe_run(args: &[String]) -> Option<i32> {
     let mut stderr = io::stderr();
     match parsed {
         Ok(Command::Mcp) => Some(crate::mcp::run_stdio()),
+        Ok(Command::McpSendOnly) => Some(crate::agy_msg_mcp::run_stdio()),
         other => Some(execute_parsed(
             other,
             &socket_path(),
@@ -280,6 +283,7 @@ fn execute_parsed<W: Write, E: Write>(
             }
         },
         Ok(Command::Mcp) => crate::mcp::run_stdio(),
+        Ok(Command::McpSendOnly) => crate::agy_msg_mcp::run_stdio(),
         Ok(Command::AskHook(args)) => {
             crate::ask::hook::run(socket, &args, &mut io::stdin().lock(), stdout)
         }
@@ -822,12 +826,13 @@ fn parse_mcp(args: &[String]) -> Result<Command, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         return Ok(Command::Help(HelpTopic::Mcp));
     }
-    if let Some(arg) = args.first() {
-        return Err(format!(
+    match args {
+        [] => Ok(Command::Mcp),
+        [flag] if flag == "--send-only" => Ok(Command::McpSendOnly),
+        [arg, ..] => Err(format!(
             "unexpected argument '{arg}' for '{CLI} mcp'. Run '{CLI} mcp --help' for usage."
-        ));
+        )),
     }
-    Ok(Command::Mcp)
 }
 
 fn parse_ws(args: &[String], default_ws: Option<&str>) -> Result<Command, String> {

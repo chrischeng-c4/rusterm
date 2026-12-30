@@ -274,7 +274,7 @@ fn assert_no_fallback_command(text: &str) {
     );
 }
 
-fn bound_env<'a>(socket: &'a str) -> Vec<(&'a str, &'a str)> {
+fn bound_env(socket: &str) -> Vec<(&str, &str)> {
     vec![
         ("RUSTERM_SOCKET", socket),
         ("RUSTERM_TAB_SOCKET", socket),
@@ -314,7 +314,10 @@ fn send_only_initialize_and_tools_list_expose_only_send_message() {
         out.stderr,
         out.stdout
     );
-    assert!(recorded.is_empty(), "discovery must not touch socket: {recorded:#?}");
+    assert!(
+        recorded.is_empty(),
+        "discovery must not touch socket: {recorded:#?}"
+    );
 
     let init = response_by_id(&out.responses, 1);
     let instructions = init["result"]["instructions"]
