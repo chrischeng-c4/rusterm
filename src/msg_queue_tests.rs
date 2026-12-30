@@ -2020,3 +2020,179 @@ fn review5_1_box_check_uses_fresh_snapshot_not_cached_snapshot() {
     );
     assert_eq!(failed.fresh_calls.load(Ordering::Acquire), 1);
 }
+
+#[test]
+fn review6_1_two_windows_share_folder_only_first_owns_file() {
+    let dir = temp_dir("rusterm-mq-r6-lock");
+    let now = Instant::now();
+    let mut seed = MsgQueue::default();
+    seed.enqueue(sample(1, "tab-a", Some(1), "only-once"))
+        .unwrap();
+    seed.save_for_restart(&dir).unwrap();
+
+    // First window owns the lock and loads the queued message.
+    let mut win1 = crate::resume_guard::tests::rusterm(vec![crate::resume_guard::tests::tab(
+        None, None,
+    )]);
+    let loaded1 = win1.start_msg_queue_from_disk(&dir, now);
+    assert_eq!(loaded1.queued.len(), 1);
+    assert_eq!(loaded1.queued[0].id, 1);
+
+    // Second window against the SAME folder must NOT load or overwrite win1's file.
+    let mut win2 = crate::resume_guard::tests::rusterm(vec![crate::resume_guard::tests::tab(
+        None, None,
+    )]);
+    let loaded2 = win2.start_msg_queue_from_disk(&dir, now);
+    assert!(
+        loaded2.queued.is_empty(),
+        "second window must not load the first window's saved queue"
+    );
+    assert!(loaded2.failed_unknown.is_empty());
+    win2.msg_queue
+        .enqueue(sample(2, "tab-b", Some(2), "in-memory-only"))
+        .unwrap();
+    // win2's in-memory message must not overwrite win1's file on disk.
+    let bytes = std::fs::read(dir.join(RESTART_FILE)).unwrap();
+    let disk: PersistedSnapshot = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(disk.queued.len(), 1);
+    assert_eq!(disk.queued[0].id, 1);
+
+    // After the first window ends (drops its lock), a new window gets the queue.
+    drop(win1);
+    let mut win3 = crate::resume_guard::tests::rusterm(vec![crate::resume_guard::tests::tab(
+        None, None,
+    )]);
+    let loaded3 = win3.start_msg_queue_from_disk(&dir, now);
+    assert_eq!(loaded3.queued.len(), 1);
+    assert_eq!(loaded3.queued[0].id, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct ScrolledTransport {
+    scrolled: AtomicBool,
+    scroll_calls: AtomicUsize,
+    empty_box: Arc<Snapshot>,
+    history_view: Arc<Snapshot>,
+}
+
+impl SessionTransport for ScrolledTransport {
+    fn write_user(&self, _: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn send_control_input(&self, _: &str, _: bool) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn resize(&self, _: u16, _: u16, _: u16, _: u16) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn scroll(&self, _: i32) {}
+    fn scroll_to_bottom(&self) {
+        self.scroll_calls.fetch_add(1, Ordering::AcqRel);
+        self.scrolled.store(false, Ordering::Release);
+    }
+    fn snapshot(&self) -> Arc<Snapshot> {
+        Arc::clone(&self.history_view)
+    }
+    fn fresh_snapshot(&self) -> std::io::Result<Arc<Snapshot>> {
+        if self.scrolled.load(Ordering::Acquire) {
+            Ok(Arc::clone(&self.history_view))
+        } else {
+            Ok(Arc::clone(&self.empty_box))
+        }
+    }
+    fn tail_lines(&self, _: usize) -> Vec<String> {
+        Vec::new()
+    }
+    fn text_between(&self, _: crate::terminal::Position, _: crate::terminal::Position) -> String {
+        String::new()
+    }
+    fn copy_between(
+        &self,
+        _: crate::terminal::Position,
+        _: crate::terminal::Position,
+        done: CopyDone,
+    ) {
+        done(Some(String::new()));
+    }
+    fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
+        (None, None)
+    }
+    fn acknowledge_status(&self) {}
+    fn prompt(&self) -> Prompt {
+        Prompt::Busy
+    }
+    fn type_at_prompt(&self, _: &str) -> std::io::Result<Prompt> {
+        Ok(Prompt::Busy)
+    }
+    fn pid(&self) -> Option<u32> {
+        None
+    }
+    fn terminate(&self) {}
+    fn wait(&self) {}
+    fn user_input_seq(&self) -> u64 {
+        0
+    }
+    fn search(&self, _: &str, done: SearchDone) {
+        done(Some(Vec::new()));
+    }
+    fn scroll_to_match(&self, _: &str, _: SearchMatch) -> Option<SearchMatch> {
+        None
+    }
+    fn clear_scrollback(&self) -> bool {
+        false
+    }
+    fn follow_match(&self, _: &str, _: SearchMatch, done: FollowDone) {
+        done(None);
+    }
+    fn clear_later(&self, done: ClearDone) {
+        done(false);
+    }
+    fn write_checked(&self, _: usize, _: MakeSteps, done: SentDone) -> std::io::Result<()> {
+        done(false);
+        Ok(())
+    }
+    fn deliver(&self, _: Message) -> deliver::Answer {
+        deliver::Answer::Not {
+            why: deliver::Why::NoBox,
+            stashed: false,
+        }
+    }
+    fn hold_input(&self, _: Hold) {}
+    fn drop_input(&self) {}
+    fn flush(&self, _: Instant) -> bool {
+        true
+    }
+    fn logical_line(&self, _: usize) -> Option<LogicalLine> {
+        None
+    }
+    fn set_shown(&self, _: bool) {}
+    fn sync_state(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn is_current(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn review6_5_box_check_scrolls_to_bottom_when_scrolled_up() {
+    let line = "─".repeat(80);
+    let empty_box = Arc::new(crate::terminal::snapshot_from_vt(
+        80,
+        24,
+        format!("\x1b[?2004h{line}\r\n> \r\n{line}\r\n? for shortcuts\x1b[2;3H").as_bytes(),
+    ));
+    let mut scrolled_snap = crate::terminal::snapshot_from_vt(80, 24, b"older scrollback");
+    scrolled_snap.scroll_offset = 12;
+    let transport = ScrolledTransport {
+        scrolled: AtomicBool::new(true),
+        scroll_calls: AtomicUsize::new(0),
+        empty_box,
+        history_view: Arc::new(scrolled_snap),
+    };
+    assert_eq!(
+        check_box_from_transport(Program::Agy, &transport),
+        BoxCheck::Empty
+    );
+    assert_eq!(transport.scroll_calls.load(Ordering::Acquire), 1);
+}

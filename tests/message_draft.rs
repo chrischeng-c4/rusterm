@@ -1165,9 +1165,22 @@ fn hidden_tab_hold_checks_fresh_screen_after_draft_cleared() {
     let sent2 = answer(&mut app, &asked2).expect("an answer");
     assert_eq!(sent2["deliveries"][0]["status"], "queued", "{sent2}");
 
-    // Delete the stuck first text directly in rustermd while tab 1 stays hidden.
+    // Keep "first" in the box past the 30 s Hold deadline while tab 1 stays
+    // hidden: a stale empty cached screen must NOT end Hold and send "second".
+    let stay_until = Instant::now() + Duration::from_secs(32);
+    while Instant::now() < stay_until {
+        app.harness.take_wake(Duration::from_millis(50));
+        let text = screen(&app, 1);
+        assert!(
+            !text.contains("SENT<[Message from rusterm] second>"),
+            "Hold ended prematurely while first text was still in the hidden box:\n{text}"
+        );
+    }
+    assert!(screen(&app, 1).contains("first"), "first must still be in box");
+
+    // Now delete the stuck first text directly in rustermd while tab 1 stays hidden.
     app.direct.write_user(1, &[0x7f; 40]).expect("clear box");
-    let deadline = Instant::now() + Duration::from_secs(42);
+    let deadline = Instant::now() + Duration::from_secs(40);
     loop {
         app.harness.take_wake(Duration::from_millis(50));
         let text = screen(&app, 1);
