@@ -509,6 +509,11 @@ impl Default for LoopEngine {
     }
 }
 
+struct GateEvaluation {
+    decision: GateDecision,
+    wait_for_input_clear: bool,
+}
+
 impl LoopEngine {
     pub fn new() -> Self {
         Self::default()
@@ -882,31 +887,46 @@ impl LoopEngine {
         now_ms: u64,
         store: &dyn LoopStore,
     ) -> Result<DeliveryTicket, LoopError> {
+        self.begin_delivery_with_watch_flag(loop_id, source, obs, now_ms, store)
+            .map_err(|(err, _)| err)
+    }
+
+    pub(crate) fn begin_delivery_with_watch_flag(
+        &mut self,
+        loop_id: &str,
+        source: AttemptSource,
+        obs: &TabObservation,
+        now_ms: u64,
+        store: &dyn LoopStore,
+    ) -> Result<DeliveryTicket, (LoopError, bool)> {
         let idx = self
             .records
             .iter()
             .position(|r| r.id == loop_id)
-            .ok_or_else(|| LoopError::NotFound(loop_id.into()))?;
+            .ok_or_else(|| (LoopError::NotFound(loop_id.into()), false))?;
 
         if is_paused(&self.records[idx]) {
-            return Err(LoopError::Paused);
+            return Err((LoopError::Paused, false));
         }
         if self.records[idx].pending_review
             || self
                 .tab_holds
                 .contains_key(&TabKey::from_binding(&self.records[idx].binding))
         {
-            return Err(LoopError::PendingReview);
+            return Err((LoopError::PendingReview, false));
         }
         if matches!(
             source,
             AttemptSource::Scheduled | AttemptSource::Catchup | AttemptSource::Restart
         ) && now_ms < self.records[idx].next_due_ms
         {
-            return Err(LoopError::StoreFailed(format!(
-                "loop not yet due: now={now_ms} < next_due={}",
-                self.records[idx].next_due_ms
-            )));
+            return Err((
+                LoopError::StoreFailed(format!(
+                    "loop not yet due: now={now_ms} < next_due={}",
+                    self.records[idx].next_due_ms
+                )),
+                false,
+            ));
         }
 
         let target_key = TabKey::from_binding(&self.records[idx].binding);
@@ -915,18 +935,55 @@ impl LoopEngine {
             .values()
             .any(|t| TabKey::from_binding(&t.binding) == target_key)
         {
-            return Err(LoopError::DuplicateAttempt);
+            return Err((LoopError::DuplicateAttempt, false));
         }
 
-        let live_job = match self.evaluate_gate_for_record(&self.records[idx], obs) {
+        let eval = self.evaluate_gate_for_record_with_meta(&self.records[idx], obs);
+        let live_job = match eval.decision {
             GateDecision::Allow { live_job } => live_job,
             GateDecision::Stop { reason } => {
                 self.stop_record_at(idx, source, now_ms, &reason);
-                return Err(LoopError::BindingChanged);
+                store.save(&self.snapshot()).map_err(|err| (err, false))?;
+                return Err((LoopError::BindingChanged, false));
             }
             GateDecision::Wait { reason } => {
-                self.records[idx].waiting_reason = Some(reason.clone());
-                return Err(LoopError::StoreFailed(format!("gate blocked: {reason}")));
+                let next_reason = Some(reason.clone());
+                let changed = if matches!(
+                    source,
+                    AttemptSource::Scheduled | AttemptSource::Catchup | AttemptSource::Restart
+                ) {
+                    let overdue = now_ms.saturating_sub(self.records[idx].next_due_ms);
+                    let missed = overdue
+                        .checked_div(self.records[idx].interval_ms)
+                        .map(|n| n.saturating_add(1))
+                        .unwrap_or(self.records[idx].missed_count.max(1));
+                    let next_orig_due = self.records[idx]
+                        .orig_due_ms
+                        .or(Some(self.records[idx].next_due_ms));
+                    let next_missed = self.records[idx].missed_count.max(missed);
+                    let changed = self.records[idx].waiting_reason != next_reason
+                        || self.records[idx].orig_due_ms != next_orig_due
+                        || self.records[idx].missed_count != next_missed;
+                    self.records[idx].waiting_reason = next_reason;
+                    self.records[idx].orig_due_ms = next_orig_due;
+                    self.records[idx].missed_count = next_missed;
+                    changed
+                } else {
+                    // `AttemptSource::Manual`: update ONLY `waiting_reason` — never
+                    // fabricate or overwrite pending `orig_due_ms`/`missed_count`/`next_due_ms`.
+                    let changed = self.records[idx].waiting_reason != next_reason;
+                    self.records[idx].waiting_reason = next_reason;
+                    changed
+                };
+                if changed {
+                    store
+                        .save(&self.snapshot())
+                        .map_err(|err| (err, eval.wait_for_input_clear))?;
+                }
+                return Err((
+                    LoopError::StoreFailed(format!("gate blocked: {reason}")),
+                    eval.wait_for_input_clear,
+                ));
             }
         };
 
@@ -943,7 +1000,7 @@ impl LoopEngine {
 
         let mut staged_snapshot = self.snapshot();
         staged_snapshot.records[idx].attempts.push(attempt);
-        store.save(&staged_snapshot)?;
+        store.save(&staged_snapshot).map_err(|err| (err, false))?;
 
         self.next_attempt_id = self.next_attempt_id.saturating_add(1);
         self.records = staged_snapshot.records;
@@ -1478,6 +1535,28 @@ impl LoopEngine {
     }
 
     fn evaluate_gate_for_record(&self, rec: &LoopRecord, obs: &TabObservation) -> GateDecision {
+        self.evaluate_gate_for_record_with_meta(rec, obs).decision
+    }
+
+    fn evaluate_gate_for_record_with_meta(
+        &self,
+        rec: &LoopRecord,
+        obs: &TabObservation,
+    ) -> GateEvaluation {
+        let mut wait_for_input_clear = false;
+        let decision = self.evaluate_gate_inner(rec, obs, &mut wait_for_input_clear);
+        GateEvaluation {
+            decision,
+            wait_for_input_clear,
+        }
+    }
+
+    fn evaluate_gate_inner(
+        &self,
+        rec: &LoopRecord,
+        obs: &TabObservation,
+        wait_for_input_clear: &mut bool,
+    ) -> GateDecision {
         // 1. Permanent 4-part binding mismatch -> STOP.
         if obs.channel != rec.binding.channel
             || obs.profile != rec.binding.profile
@@ -1640,26 +1719,31 @@ impl LoopEngine {
         match obs.box_state {
             BoxState::Empty => {}
             BoxState::Draft(_) => {
+                *wait_for_input_clear = true;
                 return GateDecision::Wait {
                     reason: "等你清空輸入".into(),
                 };
             }
             BoxState::HalfLine => {
+                *wait_for_input_clear = true;
                 return GateDecision::Wait {
                     reason: "偵測到未送出的半行輸入".into(),
                 };
             }
             BoxState::Menu => {
+                *wait_for_input_clear = true;
                 return GateDecision::Wait {
                     reason: "輸入框選單開啟中".into(),
                 };
             }
             BoxState::ShellMode => {
+                *wait_for_input_clear = true;
                 return GateDecision::Wait {
                     reason: "終端處於指令模式".into(),
                 };
             }
             BoxState::Unknown => {
+                *wait_for_input_clear = true;
                 return GateDecision::Wait {
                     reason: "無法確認輸入框狀態".into(),
                 };

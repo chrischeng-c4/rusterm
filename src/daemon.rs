@@ -2298,12 +2298,15 @@ struct SchedulerStore {
     inner: Arc<dyn crate::loops::LoopStore>,
     shared: Arc<LoopSchedulerShared>,
     save_failed: AtomicBool,
+    save_count: AtomicU64,
 }
 
 impl crate::loops::LoopStore for SchedulerStore {
     fn save(&self, snapshot: &crate::loops::LoopSnapshot) -> Result<(), crate::loops::LoopError> {
         let res = self.inner.save(snapshot);
-        if res.is_err() {
+        if res.is_ok() {
+            self.save_count.fetch_add(1, Ordering::AcqRel);
+        } else {
             // Latch failure immediately (even when callers convert Err into
             // `Ok(Unknown)`), revoke `supports_loop_gate`, and signal stop.
             self.save_failed.store(true, Ordering::Release);
@@ -2479,15 +2482,53 @@ fn run_loop_scheduler(
                 if shared.stop_requested() || state.is_shutting_down() {
                     break 'deliver;
                 }
-                let _ =
-                    driver.deliver_due_once(&decided_id, AttemptSource::Scheduled, now_ms, &port);
-                delivered_any = true;
+                let saves_before = store_ref.save_count.load(Ordering::Acquire);
+                let (run_res, wait_for_input_clear) = driver.deliver_due_once_with_watch_flag(
+                    &decided_id,
+                    AttemptSource::Scheduled,
+                    now_ms,
+                    &port,
+                );
+                let saved_during_delivery =
+                    store_ref.save_count.load(Ordering::Acquire) > saves_before;
                 if store_ref.save_failed.load(Ordering::Acquire) {
                     shared.signal_stop();
                     break 'deliver;
                 }
-                // At most one delivery per wake cycle, then re-evaluate fresh `now_ms`.
-                break 'deliver;
+                match run_res {
+                    Ok(_) => {
+                        delivered_any = true;
+                        // At most one delivery per wake cycle, then re-evaluate fresh `now_ms`.
+                        break 'deliver;
+                    }
+                    Err(_) => {
+                        // If `begin_delivery` skipped saving because the second-observe
+                        // Wait record itself was unchanged, still persist any earlier
+                        // `on_tick` Stop/Wait changes from this same cycle.
+                        if !saved_during_delivery
+                            && (had_stop || wait_changed)
+                            && store_ref.save(&driver.engine().snapshot()).is_err()
+                        {
+                            shared.signal_stop();
+                            break 'deliver;
+                        }
+                        // For any box-state Wait reported by the typed second-observe
+                        // evaluation, register the one-shot watch FIRST, then re-check
+                        // the cheap predicate so a clear racing inside `store.save()`
+                        // never misses a wakeup (and non-box Waits never spin).
+                        let still_active = driver.engine().get(&decided_id).is_some_and(|r| {
+                            !r.paused_individual && !r.paused_by_global && !r.pending_review
+                        });
+                        if still_active && wait_for_input_clear {
+                            let watch_gen = shared.set_input_watch(session_id);
+                            kept_watch_ids.insert(session_id);
+                            if is_loop_input_box_clear(&session_ref) {
+                                shared.fire_input_watch_if_gen(session_id, watch_gen);
+                            }
+                        }
+                        continue 'deliver;
+                    }
+                }
             }
             if had_wait && !matches!(obs.box_state, crate::loops::BoxState::Empty) {
                 // Register one-shot watch FIRST, then re-check the cheap box +
@@ -3088,6 +3129,7 @@ impl DaemonState {
             inner: store,
             shared: Arc::clone(&shared),
             save_failed: AtomicBool::new(false),
+            save_count: AtomicU64::new(0),
         });
         let store_ref = Arc::clone(&sched_store);
         let driver_store: Arc<dyn crate::loops::LoopStore> = sched_store;
@@ -16807,7 +16849,9 @@ mod tests {
         assert!(attempts_empty);
     }
 
-    fn spawn_working_sibling_b(state: &Arc<DaemonState>) -> (SessionInfo, crate::loops::TabObservation) {
+    fn spawn_working_sibling_b(
+        state: &Arc<DaemonState>,
+    ) -> (SessionInfo, crate::loops::TabObservation) {
         use crate::loops::QuestionState;
 
         let edge = "─".repeat(80);
@@ -16926,8 +16970,13 @@ mod tests {
             .expect("persist seeded a and b");
 
         let clock = Arc::new(FakeLoopClock::new(0));
-        let targeted_store = inject_stop_save_fault
-            .then(|| Arc::new(FailOnTargetedStopSaveStore::new(file_store.clone(), id_a.clone(), id_b.clone())));
+        let targeted_store = inject_stop_save_fault.then(|| {
+            Arc::new(FailOnTargetedStopSaveStore::new(
+                file_store.clone(),
+                id_a.clone(),
+                id_b.clone(),
+            ))
+        });
         let sched_store: Arc<dyn LoopStore> = match &targeted_store {
             Some(ts) => Arc::clone(ts) as Arc<dyn LoopStore>,
             None => file_store.clone() as Arc<dyn LoopStore>,
@@ -16962,27 +17011,22 @@ mod tests {
         let seq_b_after = port_b.observe().report_seq;
         handle.stop_and_join();
 
-        let snap = file_store.load().expect("reload after sibling run").snapshot;
-        let delivered_a = snap
-            .records
-            .iter()
-            .find(|r| r.id == id_a)
-            .map_or(0, |r| {
-                r.attempts
-                    .iter()
-                    .filter(|a| a.outcome == AttemptOutcome::Delivered)
-                    .count()
-            });
-        let delivered_b = snap
-            .records
-            .iter()
-            .find(|r| r.id == id_b)
-            .map_or(0, |r| {
-                r.attempts
-                    .iter()
-                    .filter(|a| a.outcome == AttemptOutcome::Delivered)
-                    .count()
-            });
+        let snap = file_store
+            .load()
+            .expect("reload after sibling run")
+            .snapshot;
+        let delivered_a = snap.records.iter().find(|r| r.id == id_a).map_or(0, |r| {
+            r.attempts
+                .iter()
+                .filter(|a| a.outcome == AttemptOutcome::Delivered)
+                .count()
+        });
+        let delivered_b = snap.records.iter().find(|r| r.id == id_b).map_or(0, |r| {
+            r.attempts
+                .iter()
+                .filter(|a| a.outcome == AttemptOutcome::Delivered)
+                .count()
+        });
         let a_stopped = snap.records.iter().find(|r| r.id == id_a).is_some_and(|r| {
             r.paused_individual
                 && r.waiting_reason.as_deref() == Some("分頁對話已變更")
@@ -17086,30 +17130,31 @@ mod tests {
                             && !r.pending_review
                             && r.waiting_reason.as_deref() == Some("等你清空輸入")
                     });
-                if is_wait && !self.clear_triggered.swap(true, Ordering::AcqRel) {
-                    if fs::write(&self.clear_sentinel, b"1").is_ok() {
-                        if let Some(st) = self.weak_state.upgrade() {
-                            if let Some(session) = st.get_managed(self.target_id) {
-                                let dl = Instant::now() + Duration::from_secs(2);
-                                while Instant::now() < dl {
-                                    let empty = matches!(
-                                        read_loop_input_box(&session).as_ref(),
-                                        Some(b)
-                                            if !b.menu
-                                                && !b.shell
-                                                && !b.cut
-                                                && !b.stashed
-                                                && matches!(
-                                                    b.content,
-                                                    crate::input_box::Content::Empty
-                                                )
-                                    );
-                                    if empty {
-                                        self.clear_seen_after_save.store(true, Ordering::Release);
-                                        break;
-                                    }
-                                    thread::sleep(Duration::from_millis(5));
+                if is_wait
+                    && !self.clear_triggered.swap(true, Ordering::AcqRel)
+                    && fs::write(&self.clear_sentinel, b"1").is_ok()
+                {
+                    if let Some(st) = self.weak_state.upgrade() {
+                        if let Some(session) = st.get_managed(self.target_id) {
+                            let dl = Instant::now() + Duration::from_secs(2);
+                            while Instant::now() < dl {
+                                let empty = matches!(
+                                    read_loop_input_box(&session).as_ref(),
+                                    Some(b)
+                                        if !b.menu
+                                            && !b.shell
+                                            && !b.cut
+                                            && !b.stashed
+                                            && matches!(
+                                                b.content,
+                                                crate::input_box::Content::Empty
+                                            )
+                                );
+                                if empty {
+                                    self.clear_seen_after_save.store(true, Ordering::Release);
+                                    break;
                                 }
+                                thread::sleep(Duration::from_millis(5));
                             }
                         }
                     }
@@ -17239,8 +17284,7 @@ mod tests {
         clock.set_ms(60_000);
         handle.wake();
         let clear_dl = Instant::now() + Duration::from_secs(2);
-        while !hook_store.clear_seen_after_save.load(Ordering::Acquire)
-            && Instant::now() < clear_dl
+        while !hook_store.clear_seen_after_save.load(Ordering::Acquire) && Instant::now() < clear_dl
         {
             thread::sleep(Duration::from_millis(10));
         }

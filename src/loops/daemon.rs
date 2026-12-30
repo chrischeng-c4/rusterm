@@ -85,7 +85,24 @@ impl DaemonLoopDriver {
         now_ms: u64,
         port: &dyn LoopTabPort,
     ) -> Result<LoopRunResult, LoopError> {
-        self.deliver_due_once_with_hook(loop_id, source, now_ms, port, |_engine, _port| {})
+        self.deliver_due_once_with_watch_flag(loop_id, source, now_ms, port)
+            .0
+    }
+
+    pub(crate) fn deliver_due_once_with_watch_flag(
+        &mut self,
+        loop_id: &str,
+        source: AttemptSource,
+        now_ms: u64,
+        port: &dyn LoopTabPort,
+    ) -> (Result<LoopRunResult, LoopError>, bool) {
+        self.deliver_due_once_with_hook_and_watch(
+            loop_id,
+            source,
+            now_ms,
+            port,
+            |_engine, _port| {},
+        )
     }
 
     /// Same as [`Self::deliver_due_once`], invoking `after_paste` strictly
@@ -102,21 +119,42 @@ impl DaemonLoopDriver {
     where
         F: FnOnce(&mut LoopEngine, &dyn LoopTabPort),
     {
+        self.deliver_due_once_with_hook_and_watch(loop_id, source, now_ms, port, after_paste)
+            .0
+    }
+
+    fn deliver_due_once_with_hook_and_watch<F>(
+        &mut self,
+        loop_id: &str,
+        source: AttemptSource,
+        now_ms: u64,
+        port: &dyn LoopTabPort,
+        after_paste: F,
+    ) -> (Result<LoopRunResult, LoopError>, bool)
+    where
+        F: FnOnce(&mut LoopEngine, &dyn LoopTabPort),
+    {
         let obs = port.observe();
         let (prompt, expected_binding) = {
-            let rec = self
-                .engine
-                .get(loop_id)
-                .ok_or_else(|| LoopError::NotFound(loop_id.into()))?;
+            let Some(rec) = self.engine.get(loop_id) else {
+                return (Err(LoopError::NotFound(loop_id.into())), false);
+            };
             (rec.prompt.clone(), rec.binding.clone())
         };
 
         // Durable write-ahead persistence of `InFlight` (including expected job
         // generation and raw report_seq) happens inside `begin_delivery` before
         // `paste_only` is ever invoked.
-        let ticket =
-            self.engine
-                .begin_delivery(loop_id, source, &obs, now_ms, self.store.as_ref())?;
+        let ticket = match self.engine.begin_delivery_with_watch_flag(
+            loop_id,
+            source,
+            &obs,
+            now_ms,
+            self.store.as_ref(),
+        ) {
+            Ok(ticket) => ticket,
+            Err((err, wait_for_input_clear)) => return (Err(err), wait_for_input_clear),
+        };
         let expected_job = ticket.expected_job();
 
         let paste_ok = port
@@ -127,7 +165,7 @@ impl DaemonLoopDriver {
         let pre_enter_seq = port.observe().report_seq;
 
         let enter_report_seq = Cell::new(None);
-        let mut outcome = self.engine.finish_delivery_with_confirm_and_seq(
+        let mut outcome = match self.engine.finish_delivery_with_confirm_and_seq(
             ticket,
             &pre_enter,
             paste_ok,
@@ -144,16 +182,22 @@ impl DaemonLoopDriver {
                 enter_report_seq.set(Some(seq));
                 (confirm, Some(seq))
             },
-        )?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => return (Err(err), false),
+        };
 
         // Always drain and return human keys buffered during delivery,
         // whether Enter succeeded, aborted, or was invalidated mid-flight.
         outcome.returned_human_keys = port.drain_buffered_human_keys();
 
-        Ok(LoopRunResult {
-            outcome,
-            enter_report_seq: enter_report_seq.get(),
-        })
+        (
+            Ok(LoopRunResult {
+                outcome,
+                enter_report_seq: enter_report_seq.get(),
+            }),
+            false,
+        )
     }
 
     /// Stage the resolution on a clone and commit to memory ONLY after durable
