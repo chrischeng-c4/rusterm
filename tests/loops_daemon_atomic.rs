@@ -616,3 +616,86 @@ fn pre_enter_intent_save_failure_sends_zero_enter_and_preserves_keys_and_hold() 
         Err(LoopError::PendingReview)
     );
 }
+
+#[test]
+fn confirm_seq_equal_to_pre_enter_intent_seq_does_not_unlock_newer_done_without_working() {
+    let store = Arc::new(RecordingStore::new());
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+
+    // Round 1 starts at Done(10) (`begin_report_seq = 10`).
+    let port = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 10));
+    // Before Enter, seq advances to Done(15) (`intent_seq = 15`), and
+    // confirm_and_submit_enter returns `(Confirmed, 15)` — equal to `intent_seq`
+    // (no strictly newer Working report was observed after Enter).
+    let port_for_pre = port.clone();
+    port.set_on_pre_enter(move || {
+        port_for_pre.set_enter_report_seq(15);
+    });
+
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let res = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port)
+        .expect("round 1 deliver ok");
+    assert!(res.outcome.sent_enter);
+    assert_eq!(res.enter_report_seq, Some(15));
+    assert_eq!(port.enter_count(), 1);
+    let pastes_after_r1 = port
+        .events()
+        .iter()
+        .filter(|e| e.as_str() == "paste")
+        .count();
+    assert_eq!(pastes_after_r1, 1);
+
+    // Without restarting, inject a newer Done(16) on the same job/generation
+    // with NO new Working report after Enter. Next round MUST stay Wait with 0 extra paste.
+    let done_16 = ready_obs("tab-1", "conv-1", job(5, 1), 16);
+    assert!(
+        matches!(
+            driver.engine().evaluate_gate(&a.id, &done_16),
+            Ok(GateDecision::Wait { .. })
+        ),
+        "confirm seq == pre-Enter intent seq (15 == 15) must NOT treat Done(15) as Working and unlock Done(16)"
+    );
+    port.set_enter_report_seq(16);
+    let err = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 120_000, &port)
+        .expect_err("must not deliver on Done(16) without new Working");
+    assert!(
+        matches!(err, LoopError::StoreFailed(_) | LoopError::BindingChanged),
+        "unexpected error: {err:?}"
+    );
+    let pastes_after_done_16 = port
+        .events()
+        .iter()
+        .filter(|e| e.as_str() == "paste")
+        .count();
+    assert_eq!(
+        pastes_after_done_16, pastes_after_r1,
+        "must send 0 extra pastes on Done(16) without new Working"
+    );
+
+    // After a real new Working(17) -> strictly newer Done(18) on same job/generation,
+    // next round unlocks and delivers exactly once.
+    let mut working_17 = ready_obs("tab-1", "conv-1", job(5, 1), 17);
+    working_17.status = Some(AgentStatus::Working);
+    working_17.previous_turn_completed = false;
+    let _ = driver.engine().evaluate_gate(&a.id, &working_17);
+
+    let done_18 = ready_obs("tab-1", "conv-1", job(5, 1), 18);
+    assert!(
+        matches!(
+            driver.engine().evaluate_gate(&a.id, &done_18),
+            Ok(GateDecision::Allow { .. })
+        ),
+        "new Working(17) followed by Done(18) must unlock next round"
+    );
+    port.set_enter_report_seq(18);
+    let res2 = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 120_000, &port)
+        .expect("round 2 deliver ok");
+    assert!(res2.outcome.sent_enter);
+    assert_eq!(port.enter_count(), 2);
+}
