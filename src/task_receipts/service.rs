@@ -341,6 +341,12 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
             .ok_or(ReceiptError::UntrustedWorkRoot)
             .and_then(canonical_work_root)?;
 
+        // Fail closed when no server-owned live target resolver is configured.
+        let resolver = self
+            .live_target_resolver
+            .as_ref()
+            .ok_or(ReceiptError::UnknownIdentity)?;
+
         let fp = canonical_fingerprint(&req)?;
 
         self.store.with_write_tx(|snap| {
@@ -367,6 +373,27 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
             if !bindings_match_lifecycle(caller_binding, &task.binding) {
                 return Err(ReceiptError::UnknownIdentity);
             }
+
+            // Re-verify live worker state AFTER acquiring the store lock (store -> owner order).
+            // Resolver MUST NOT call back into the store.
+            let live = resolver
+                .lookup_live_target(
+                    &caller.profile_id,
+                    &caller.workspace_key,
+                    &task.worker_tab_id,
+                )
+                .ok_or(ReceiptError::UnknownIdentity)?;
+            verify_live_target_scope_and_root(
+                &live,
+                &caller.profile_id,
+                &caller.workspace_key,
+                &task.worker_tab_id,
+                &task_root,
+            )?;
+            if !live.daemon_reachable {
+                return Err(ReceiptError::UnknownIdentity);
+            }
+            verify_live_target_instance(&live, caller_binding)?;
 
             if let Some(cached) = snap.check_idempotency(
                 &caller.profile_id,
@@ -462,6 +489,12 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
         validate_text(&req.reason_code, false)?;
         validate_text(&req.note, true)?;
 
+        // Fail closed when no server-owned live target resolver is configured.
+        let resolver = self
+            .live_target_resolver
+            .as_ref()
+            .ok_or(ReceiptError::UnknownIdentity)?;
+
         let fp = canonical_fingerprint(&req)?;
 
         self.store.with_write_tx(|snap| {
@@ -484,6 +517,19 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
             if !strict_ids_equal(Some(&req.assignment_id), Some(&task.assignment_id)) {
                 return Err(ReceiptError::NotLatestAssignment);
             }
+
+            // Re-verify live daemon reachability and currently designated workspace console
+            // AFTER acquiring the store lock (store -> owner order), BEFORE idempotency replay.
+            let live = resolver
+                .lookup_live_target(&caller.profile_id, &task.workspace_key, &task.worker_tab_id)
+                .ok_or(ReceiptError::UnknownIdentity)?;
+            if !strict_ids_equal(Some(&live.profile_id), Some(&caller.profile_id))
+                || !strict_ids_equal(Some(&live.workspace_key), Some(&task.workspace_key))
+                || !strict_ids_equal(Some(&live.tab_id), Some(&task.worker_tab_id))
+            {
+                return Err(ReceiptError::CallerIdentityMismatch);
+            }
+            verify_live_target_authority(&live, &caller.tab_id)?;
 
             if let Some(cached) = snap.check_idempotency(
                 &caller.profile_id,

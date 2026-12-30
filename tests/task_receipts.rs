@@ -5633,7 +5633,14 @@ fn submit_rejects_after_lock_wait_when_worker_closed_reopened_replaced_unreachab
         let other_repo = TempDir::new(&format!("qsub-other-{mutate_kind}"));
         let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/qsub");
         let (_, _) = init_repo_with_feature_branch(other_repo.path(), "feat/qsub");
-        let tb = binding("tab-qsub", AgentKind::Codex, 603, Some("conv-qsub-old"), 1, 5);
+        let tb = binding(
+            "tab-qsub",
+            AgentKind::Codex,
+            603,
+            Some("conv-qsub-old"),
+            1,
+            5,
+        );
         let replacement = instance(AgentKind::Codex, 699, Some("conv-qsub-new"));
         let tab = live_tab(&ws, console_id, &tb, repo.path(), "feat/qsub");
         let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
@@ -5945,10 +5952,7 @@ fn submit_and_review_succeed_after_lock_wait_and_exact_retry_replays() {
             s_start_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("wait for lock holder");
-            svc_s.submit_report(
-                &worker_caller(ws, tb_s, Some(&root_s)),
-                submit_req_thread,
-            )
+            svc_s.submit_report(&worker_caller(ws, tb_s, Some(&root_s)), submit_req_thread)
         });
         service
             .store()
