@@ -59,6 +59,7 @@ pub struct CliPrVerifier {
 
 struct CmdOutput {
     success: bool,
+    code: Option<i32>,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
 }
@@ -241,6 +242,7 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<CmdOu
                 }
                 return Ok(CmdOutput {
                     success: st.success(),
+                    code: st.code(),
                     stdout,
                     stderr,
                 });
@@ -443,16 +445,32 @@ fn resolve_remote(
     hint: Option<&PrHint>,
 ) -> Result<ParsedRemote, PrFailure> {
     let branch_remote_key = format!("branch.{branch}.remote");
-    let remote_name = run_git(repo_root, &["config", "--get", &branch_remote_key])
-        .ok()
-        .filter(|o| o.success)
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "origin".to_owned());
+    let remote_name = match run_git(repo_root, &["config", "--get", &branch_remote_key]) {
+        Ok(o) if o.success => {
+            let name = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+            if name.is_empty() {
+                "origin".to_owned()
+            } else {
+                name
+            }
+        }
+        Ok(o) if o.code == Some(1) && o.stdout.is_empty() && o.stderr.is_empty() => {
+            "origin".to_owned()
+        }
+        _ => return Err(PrFailure::InvalidRemote),
+    };
+    if remote_name.starts_with('-')
+        || remote_name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(PrFailure::InvalidRemote);
+    }
 
-    let url_key = format!("remote.{remote_name}.url");
-    let out =
-        run_git(repo_root, &["config", "--get", &url_key]).map_err(|_| PrFailure::InvalidRemote)?;
+    // `git remote get-url -- <name>` returns the first effective fetch URL with `insteadOf`
+    // applied, while `--` prevents remote names from being parsed as options.
+    let out = run_git(repo_root, &["remote", "get-url", "--", &remote_name])
+        .map_err(|_| PrFailure::InvalidRemote)?;
     if !out.success {
         return Err(PrFailure::InvalidRemote);
     }
@@ -786,8 +804,42 @@ fn parse_gitlab_entries(
     PrLookupOutcome::NotFound
 }
 
+fn strip_redirecting_git_env(cmd: &mut Command) {
+    // Strip repo/worktree/index/discovery/config-injection variables on the child ONLY,
+    // preserving the target repository's own local config (such as `url.<base>.insteadOf`).
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+        "GIT_SUPER_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_NAMESPACE",
+        "GIT_GRAFT_FILE",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ] {
+        cmd.env_remove(key);
+    }
+    for (k, _) in std::env::vars_os() {
+        if let Some(name) = k.to_str() {
+            if name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_") {
+                cmd.env_remove(&k);
+            }
+        }
+    }
+}
+
 fn run_git(repo_root: &Path, args: &[&str]) -> Result<CmdOutput, CmdError> {
     let mut cmd = Command::new("git");
+    strip_redirecting_git_env(&mut cmd);
     cmd.arg("-C")
         .arg(repo_root)
         .args([
@@ -1010,13 +1062,38 @@ pub fn verify_non_code_artifact(
         Err(()) => reasons.push(RetentionReason::ArtifactMissingOrUnverifiable),
     }
 
-    // Check git worktree status fail-closed for both outer root and the artifact's actual
-    // containing directory (covers nested git repos inside non-repos or clean outer repos).
-    check_git_worktree_for_dir(&canon_root, &mut reasons);
-    if let Some(file_dir) = canon_file.parent() {
-        if file_dir != canon_root {
-            check_git_worktree_for_dir(file_dir, &mut reasons);
+    // Check git worktree status fail-closed across the artifact's parent directory and every
+    // ancestor up to `canon_root` (inclusive), catching broken/symlinked/dirty nested `.git`
+    // entries at any intermediate depth.
+    let mut checked_root = false;
+    let mut check_dir = canon_file.parent();
+    while let Some(dir) = check_dir {
+        let dot_git = dir.join(".git");
+        match fs::symlink_metadata(&dot_git) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                push_unique_reason(&mut reasons, RetentionReason::WorktreeCheckFailed);
+                if dir == canon_root {
+                    checked_root = true;
+                }
+            }
+            Ok(_) => {
+                check_git_worktree_for_dir(dir, &mut reasons);
+                if dir == canon_root {
+                    checked_root = true;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => {
+                push_unique_reason(&mut reasons, RetentionReason::WorktreeCheckFailed);
+            }
         }
+        if dir == canon_root {
+            break;
+        }
+        check_dir = dir.parent();
+    }
+    if !checked_root {
+        check_git_worktree_for_dir(&canon_root, &mut reasons);
     }
 
     reasons
