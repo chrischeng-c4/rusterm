@@ -44,9 +44,9 @@ pub fn run_stdio() -> i32 {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MailPhase {
-    AfterResultBeforeOutput,
-    AfterWriteBeforeRelease,
-    AfterWriteErrorHandled,
+    ResultBeforeOutput,
+    WriteBeforeRelease,
+    WriteErrorHandled,
 }
 
 #[cfg(test)]
@@ -75,6 +75,7 @@ struct MailTask {
 struct MailCallsState {
     in_flight: HashMap<String, (u64, crate::ask::client::Cancel)>,
     queue: VecDeque<MailTask>,
+    running: bool,
     closed: bool,
     worker_started: bool,
 }
@@ -87,9 +88,23 @@ impl MailCalls {
         self.0 .0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn cancel(&self, id: &Value) {
-        if let Some((_, cancel)) = self.lock().in_flight.get(&id.to_string()) {
-            cancel.cancel();
+    /// Cancels `id` immediately without waiting on the output lock. A queued
+    /// task is synchronously removed from the queue (freeing its capacity slot
+    /// at once), while an actively running task keeps the physical `running`
+    /// slot until the worker exits.
+    fn cancel(&self, id: &Value, active_ids: &ask::ActiveIds) {
+        let key = id.to_string();
+        let removed = {
+            let mut state = self.lock();
+            let entry = state.in_flight.remove(&key);
+            if let Some((seq, ref cancel)) = entry {
+                cancel.cancel();
+                state.queue.retain(|t| t.seq != seq);
+            }
+            entry
+        };
+        if let Some((seq, _)) = removed {
+            active_ids.release(&key, seq);
         }
     }
 
@@ -130,6 +145,7 @@ impl MailCalls {
         writer: &'scope Mutex<W>,
         scope: &'scope Scope<'scope, '_>,
         active_ids: &ask::ActiveIds,
+        ask_calls: &ask::Calls,
     ) -> bool {
         let Some(params_obj) = message.get("params").and_then(Value::as_object) else {
             return false;
@@ -146,6 +162,9 @@ impl MailCalls {
         let id = message["id"].clone();
         if id.is_null() {
             return false;
+        }
+        if active_ids.has_write_error() {
+            return true;
         }
         let args_obj = match params_obj.get("arguments") {
             None | Some(Value::Null) => Map::new(),
@@ -183,7 +202,12 @@ impl MailCalls {
         };
         let (spawn_worker, reply_id_on_err) = {
             let mut state = self.lock();
-            if state.in_flight.len() >= MAX_MAIL_WORKERS {
+            if state.closed || active_ids.has_write_error() {
+                drop(state);
+                active_ids.release(&key, seq);
+                return true;
+            }
+            if usize::from(state.running) + state.queue.len() >= MAX_MAIL_WORKERS {
                 drop(state);
                 active_ids.release(&key, seq);
                 let _ = ask::write(
@@ -220,6 +244,7 @@ impl MailCalls {
         if spawn_worker {
             let calls = self.clone();
             let ids = active_ids.clone();
+            let asks = ask_calls.clone();
             #[cfg(test)]
             let inject_spawn_fail = FAIL_NEXT_MAIL_SPAWN.with(|slot| slot.replace(false));
             #[cfg(test)]
@@ -239,9 +264,12 @@ impl MailCalls {
                             let mut state = calls.lock();
                             loop {
                                 if let Some(task) = state.queue.pop_front() {
+                                    state.running = true;
                                     break Some(task);
                                 }
                                 if state.closed {
+                                    state.running = false;
+                                    state.worker_started = false;
                                     break None;
                                 }
                                 state = calls
@@ -270,7 +298,7 @@ impl MailCalls {
                         let observed_id = task.id.clone();
                         #[cfg(test)]
                         if let Some(ref hook) = mail_phase_hook {
-                            hook(MailPhase::AfterResultBeforeOutput, &observed_id);
+                            hook(MailPhase::ResultBeforeOutput, &observed_id);
                         }
                         let result = match outcome {
                             Ok(None) => None,
@@ -292,15 +320,30 @@ impl MailCalls {
                             }
                             Err(err) => Some(tool_error_result(&err)),
                         };
-                        let write_err = result.is_some_and(|res| {
-                            ask::write(writer, &jsonrpc_result(task.id, res)).is_err()
-                        });
+                        // Lock order: writer -> ActiveIds. Atomically claim and
+                        // release the ID inside the writer critical section so
+                        // cancellation never waits on output and stale replies
+                        // are never written.
+                        let write_err = {
+                            let mut w = writer.lock().unwrap_or_else(PoisonError::into_inner);
+                            if !ids.claim_and_release(&task.key, task.seq) {
+                                None
+                            } else if let Some(res) = result {
+                                ask::write_locked(&mut *w, &jsonrpc_result(task.id, res)).err()
+                            } else {
+                                None
+                            }
+                        };
+                        let had_write_err = if let Some(err) = write_err {
+                            ids.record_write_error(&err);
+                            true
+                        } else {
+                            false
+                        };
                         #[cfg(test)]
                         if let Some(ref hook) = mail_phase_hook {
-                            hook(MailPhase::AfterWriteBeforeRelease, &observed_id);
+                            hook(MailPhase::WriteBeforeRelease, &observed_id);
                         }
-                        // Release the ID only after any response write completes (or
-                        // cancellation is observed).
                         {
                             let mut state = calls.lock();
                             if state
@@ -310,13 +353,18 @@ impl MailCalls {
                             {
                                 state.in_flight.remove(&task.key);
                             }
+                            state.running = false;
                         }
-                        ids.release(&task.key, task.seq);
-                        if write_err {
+                        if had_write_err {
                             calls.cancel_all(&ids);
+                            asks.cancel_all(&ids);
+                            {
+                                let mut state = calls.lock();
+                                state.worker_started = false;
+                            }
                             #[cfg(test)]
                             if let Some(ref hook) = mail_phase_hook {
-                                hook(MailPhase::AfterWriteErrorHandled, &observed_id);
+                                hook(MailPhase::WriteErrorHandled, &observed_id);
                             }
                             break;
                         }
@@ -359,8 +407,14 @@ pub fn serve_io<R: BufRead, W: Write + Send>(
         let mut serve = || -> io::Result<()> {
             let mut line = String::new();
             loop {
+                if let Some(err) = active_ids.take_write_error() {
+                    return Err(err);
+                }
                 line.clear();
                 let read = reader.read_line(&mut line)?;
+                if let Some(err) = active_ids.take_write_error() {
+                    return Err(err);
+                }
                 if read == 0 {
                     return Ok(());
                 }
@@ -372,9 +426,17 @@ pub fn serve_io<R: BufRead, W: Write + Send>(
                 let response = match serde_json::from_str::<Value>(trimmed) {
                     Ok(message) if message["method"] == "notifications/cancelled" => {
                         let req_id = &message["params"]["requestId"];
-                        calls.cancel(req_id);
-                        mail_calls.cancel(req_id);
+                        calls.cancel(req_id, &active_ids);
+                        mail_calls.cancel(req_id, &active_ids);
                         None
+                    }
+                    Ok(message) if is_duplicate_inflight_id(&message, &active_ids) => {
+                        let id = message.get("id").cloned().unwrap_or(Value::Null);
+                        Some(jsonrpc_error(
+                            id,
+                            ERR_INVALID_REQUEST,
+                            "Invalid Request: duplicate in-flight request id",
+                        ))
                     }
                     Ok(message)
                         if calls.take(&message, socket.to_owned(), &writer, scope, &active_ids) =>
@@ -382,7 +444,14 @@ pub fn serve_io<R: BufRead, W: Write + Send>(
                         None
                     }
                     Ok(message)
-                        if mail_calls.take(&message, socket, &writer, scope, &active_ids) =>
+                        if mail_calls.take(
+                            &message,
+                            socket,
+                            &writer,
+                            scope,
+                            &active_ids,
+                            &calls,
+                        ) =>
                     {
                         None
                     }
@@ -395,22 +464,43 @@ pub fn serve_io<R: BufRead, W: Write + Send>(
                 };
 
                 if let Some(resp) = response {
-                    ask::write(&writer, &resp)?;
+                    if let Err(err) = ask::write(&writer, &resp) {
+                        active_ids.record_write_error(&err);
+                        return Err(active_ids.take_write_error().unwrap_or(err));
+                    }
                 }
             }
         };
         let served = serve();
         // Nobody can hear question answers any more.
-        calls.cancel_all();
+        calls.cancel_all(&active_ids);
         if served.is_ok() {
             // Clean stdin EOF: drain already-accepted mail calls in FIFO order.
             mail_calls.finish_gracefully();
+            served
         } else {
-            // Stdin I/O error: abort pending/in-flight mail calls immediately.
+            // Stdin/stdout I/O error: abort pending/in-flight mail calls immediately.
             mail_calls.cancel_all(&active_ids);
+            served
         }
-        served
     })
+}
+
+fn is_duplicate_inflight_id(message: &Value, active_ids: &ask::ActiveIds) -> bool {
+    let Some(obj) = message.as_object() else {
+        return false;
+    };
+    let Some(id) = obj.get("id").filter(|id| !id.is_null()) else {
+        return false;
+    };
+    if obj
+        .get("method")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.starts_with("notifications/"))
+    {
+        return false;
+    }
+    active_ids.contains(&id.to_string())
 }
 
 fn handle_message(message: &Value, socket: &Path) -> Option<Value> {
@@ -2686,7 +2776,7 @@ mod tests {
         let resume_rx = Arc::new(Mutex::new(resume_rx));
         let first_once = Arc::new(AtomicBool::new(false));
         let phase_hook: Arc<MailPhaseHook> = Arc::new(move |phase, id| {
-            if phase == MailPhase::AfterResultBeforeOutput
+            if phase == MailPhase::ResultBeforeOutput
                 && *id == json!(70)
                 && !first_once.swap(true, Ordering::SeqCst)
             {
@@ -3187,7 +3277,7 @@ mod tests {
             spawn_multi_peer(sock_path.clone(), Some(responder));
         let (write_handled_tx, write_handled_rx) = mpsc::sync_channel::<()>(1);
         let phase_hook: Arc<MailPhaseHook> = Arc::new(move |phase, id| {
-            if phase == MailPhase::AfterWriteErrorHandled && *id == json!(81) {
+            if phase == MailPhase::WriteErrorHandled && *id == json!(81) {
                 let _ = write_handled_tx.try_send(());
             }
         });
@@ -3275,7 +3365,7 @@ mod tests {
         let resume_rx = Arc::new(Mutex::new(resume_rx));
         let first_once = Arc::new(AtomicBool::new(false));
         let phase_hook: Arc<MailPhaseHook> = Arc::new(move |phase, id| {
-            if phase == MailPhase::AfterWriteBeforeRelease
+            if phase == MailPhase::WriteBeforeRelease
                 && *id == json!(73)
                 && !first_once.swap(true, Ordering::SeqCst)
             {

@@ -91,16 +91,23 @@ impl Drop for AskRunnerGuard {
 struct ActiveIdsState {
     next_seq: u64,
     ids: HashMap<String, u64>,
+    fatal_write_err: Option<(io::ErrorKind, String)>,
 }
 
 /// Unified in-flight JSON-RPC request ID reservation shared across concurrent
 /// MCP tool dispatchers (`ask` and `mail`) so duplicate IDs are rejected
-/// atomically before any worker/RPC starts and old completions never release a
-/// newer owner.
+/// atomically before any worker/RPC starts, cancellation wins without waiting
+/// on the output lock, and old completions never release or overwrite a newer
+/// owner.
 #[derive(Clone, Default)]
 pub(crate) struct ActiveIds(Arc<Mutex<ActiveIdsState>>);
 
 impl ActiveIds {
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.ids.contains_key(key)
+    }
+
     pub(crate) fn try_reserve(&self, key: &str) -> Option<u64> {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if state.ids.contains_key(key) {
@@ -112,11 +119,49 @@ impl ActiveIds {
         Some(seq)
     }
 
+    pub(crate) fn is_owner(&self, key: &str, expected_seq: u64) -> bool {
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.ids.get(key) == Some(&expected_seq)
+    }
+
+    /// Atomically verifies that `(key, expected_seq)` still owns the ID and
+    /// releases it. Callers MUST hold the `writer` mutex so cancellation cannot
+    /// race with emitting a stale reply.
+    pub(crate) fn claim_and_release(&self, key: &str, expected_seq: u64) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.ids.get(key) == Some(&expected_seq) {
+            state.ids.remove(key);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn release(&self, key: &str, expected_seq: u64) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if state.ids.get(key) == Some(&expected_seq) {
             state.ids.remove(key);
         }
+    }
+
+    pub(crate) fn record_write_error(&self, err: &io::Error) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.fatal_write_err.is_none() {
+            state.fatal_write_err = Some((err.kind(), err.to_string()));
+        }
+    }
+
+    pub(crate) fn has_write_error(&self) -> bool {
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.fatal_write_err.is_some()
+    }
+
+    pub(crate) fn take_write_error(&self) -> Option<io::Error> {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .fatal_write_err
+            .take()
+            .map(|(kind, msg)| io::Error::new(kind, msg))
     }
 }
 
@@ -129,15 +174,27 @@ impl Calls {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The client has given up the request `id`.
-    pub(crate) fn cancel(&self, id: &Value) {
-        if let Some((_, call)) = self.lock().get(&id.to_string()) {
+    /// The client has given up the request `id`. Releases its ID reservation
+    /// immediately without waiting on the output lock.
+    pub(crate) fn cancel(&self, id: &Value, active_ids: &ActiveIds) {
+        let key = id.to_string();
+        let removed = self.lock().remove(&key);
+        if let Some((seq, call)) = removed {
             call.cancel();
+            active_ids.release(&key, seq);
         }
     }
 
-    pub(crate) fn cancel_all(&self) {
-        self.lock().values().for_each(|(_, call)| call.cancel());
+    pub(crate) fn cancel_all(&self, active_ids: &ActiveIds) {
+        let entries: Vec<(String, u64, Cancel)> = self
+            .lock()
+            .drain()
+            .map(|(key, (seq, call))| (key, seq, call))
+            .collect();
+        for (key, seq, call) in entries {
+            call.cancel();
+            active_ids.release(&key, seq);
+        }
     }
 
     /// Takes the request if it calls this tool, and answers it from a thread of
@@ -207,25 +264,32 @@ impl Calls {
             let _ = (&socket, patience);
             let answer = match token.is_null() {
                 true => ask(),
-                false => with_progress(
-                    PROGRESS,
-                    |count| {
-                        let progress = json!({
-                            "jsonrpc": "2.0",
-                            "method": "notifications/progress",
-                            "params": {
-                                "progressToken": token,
-                                "progress": count,
-                                "message": "The question still waits for the user.",
-                            },
-                        });
-                        let _ = write(writer, &progress);
-                    },
-                    ask,
-                ),
+                false => {
+                    let progress_ids = ids.clone();
+                    let progress_key = key.clone();
+                    with_progress(
+                        PROGRESS,
+                        |count| {
+                            let progress = json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/progress",
+                                "params": {
+                                    "progressToken": token,
+                                    "progress": count,
+                                    "message": "The question still waits for the user.",
+                                },
+                            });
+                            let mut w = writer.lock().unwrap_or_else(PoisonError::into_inner);
+                            if progress_ids.is_owner(&progress_key, my_seq) {
+                                if let Err(err) = write_locked(&mut *w, &progress) {
+                                    progress_ids.record_write_error(&err);
+                                }
+                            }
+                        },
+                        ask,
+                    )
+                }
             };
-            // A cancelled request gets no answer. Release the ID only after any
-            // response has been written (or cancellation observed).
             #[cfg(test)]
             if let Some(ref hook) = phase_hook {
                 hook(AskPhase::AfterResultBeforeOutput, &id);
@@ -238,37 +302,52 @@ impl Calls {
                 })),
                 Err(why) => Some(crate::mcp::tool_error(&why)),
             };
-            if let Some(result) = result {
-                // A client that is gone does not read.
-                let _ = write(
-                    writer,
-                    &json!({"jsonrpc": "2.0", "id": id, "result": result}),
-                );
+            // Lock order: writer -> ActiveIds. Claim ownership and emit the
+            // full line atomically; if cancellation already released the ID,
+            // emit nothing.
+            let write_err = {
+                let mut w = writer.lock().unwrap_or_else(PoisonError::into_inner);
+                if !ids.claim_and_release(&key, my_seq) {
+                    None
+                } else if let Some(result) = result {
+                    write_locked(
+                        &mut *w,
+                        &json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                    )
+                    .err()
+                } else {
+                    None
+                }
+            };
+            if let Some(err) = write_err {
+                ids.record_write_error(&err);
             }
             #[cfg(test)]
             if let Some(ref hook) = phase_hook {
                 hook(AskPhase::AfterWriteBeforeRelease, &id);
             }
-            {
-                let mut map = calls.lock();
-                if map.get(&key).is_some_and(|(seq, _)| *seq == my_seq) {
-                    map.remove(&key);
-                }
+            let mut map = calls.lock();
+            if map.get(&key).is_some_and(|(seq, _)| *seq == my_seq) {
+                map.remove(&key);
             }
-            ids.release(&key, my_seq);
         });
         true
     }
 }
 
-/// One message of the server.
-pub(crate) fn write<W: Write>(writer: &Mutex<W>, message: &Value) -> io::Result<()> {
+/// Writes one JSON-RPC message while the caller already holds the `writer` lock.
+pub(crate) fn write_locked<W: Write>(writer: &mut W, message: &Value) -> io::Result<()> {
     let mut line = serde_json::to_vec(message)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     line.push(b'\n');
-    let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
     writer.write_all(&line)?;
     writer.flush()
+}
+
+/// One message of the server.
+pub(crate) fn write<W: Write>(writer: &Mutex<W>, message: &Value) -> io::Result<()> {
+    let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
+    write_locked(&mut *writer, message)
 }
 
 /// Runs `work` and calls `say` with 1, 2, … every `every` until it ends.
