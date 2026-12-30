@@ -146,7 +146,7 @@ fn tool_definition() -> Value {
             "properties": {
                 "to": {
                     "type": "string",
-                    "description": "Destination tab selector (numeric session_id, tab_id UUID, tab name, workspace:tab-name, or @all)."
+                    "description": "Single destination tab selector (numeric session_id, tab_id UUID, tab name, or workspace:tab-name). Broadcast selectors like @all are not allowed."
                 },
                 "message": {
                     "type": "string",
@@ -209,16 +209,25 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
         Err(why) => return jsonrpc_result(id, tool_error(Outcome::NotDone, &why)),
     };
 
-    let rpc_params = json!({
-        "to": to,
-        "message": message,
-        "_caller": caller,
-    });
+    let mut rpc_params = Map::new();
+    rpc_params.insert("to".to_owned(), Value::String(to));
+    rpc_params.insert("message".to_owned(), Value::String(message));
+    rpc_params.insert("from_session_id".to_owned(), json!(caller.session_id));
+    if let Some(workspace) = caller.workspace {
+        rpc_params.insert("caller_workspace".to_owned(), Value::String(workspace));
+    }
+    rpc_params.insert(
+        "_caller".to_owned(),
+        json!({
+            "session_id": caller.session_id,
+            "profile_id": caller.profile_id,
+        }),
+    );
 
     // Forward exactly once. Never retry automatically and never suggest a
     // fallback terminal command.
     let mut patience = Patience::of_a_tool();
-    match ask(socket, "msg.send", rpc_params, &mut patience) {
+    match ask(socket, "msg.send", Value::Object(rpc_params), &mut patience) {
         Ok(result) => {
             let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string());
             jsonrpc_result(
@@ -262,6 +271,7 @@ fn validate_send_args(args: &Map<String, Value>) -> Result<(String, String), Str
         Some(_) => return Err(format!("'to' for {TOOL_NAME} must be a string.")),
         None => return Err(format!("Missing required argument 'to' for {TOOL_NAME}.")),
     };
+    validate_target(&to)?;
     let message = match args.get("message") {
         Some(Value::String(value)) => value.clone(),
         Some(_) => return Err(format!("'message' for {TOOL_NAME} must be a string.")),
@@ -274,10 +284,34 @@ fn validate_send_args(args: &Map<String, Value>) -> Result<(String, String), Str
     Ok((to, message))
 }
 
-/// Derives `_caller` strictly from the calling Rusterm tab's own environment
-/// binding. Fails closed when any binding variable is missing, malformed, or
-/// does not match `socket`.
-fn verified_caller(socket: &Path) -> Result<Value, String> {
+fn validate_target(to: &str) -> Result<(), String> {
+    let trimmed = to.trim();
+    if trimmed.is_empty() {
+        return Err(format!("'to' for {TOOL_NAME} must not be blank."));
+    }
+    if trimmed.eq_ignore_ascii_case("@all") {
+        return Err(format!(
+            "Broadcast selector '{trimmed}' is not allowed for {TOOL_NAME}."
+        ));
+    }
+    if to.chars().any(char::is_control) {
+        return Err(format!(
+            "'to' for {TOOL_NAME} must be a single line without control characters."
+        ));
+    }
+    Ok(())
+}
+
+struct VerifiedCaller {
+    session_id: u64,
+    profile_id: String,
+    workspace: Option<String>,
+}
+
+/// Derives caller identity strictly from the calling Rusterm tab's own
+/// environment binding. Fails closed when any binding variable is missing,
+/// malformed, or does not match `socket`.
+fn verified_caller(socket: &Path) -> Result<VerifiedCaller, String> {
     let owner_var = var!("TAB_SOCKET");
     let has_owner = std::env::var_os(owner_var).is_some_and(|v| !v.is_empty());
     if !has_owner {
@@ -297,10 +331,15 @@ fn verified_caller(socket: &Path) -> Result<Value, String> {
     let session_id = session_raw
         .parse::<u64>()
         .map_err(|_| "Invalid calling tab session binding.".to_owned())?;
-    Ok(json!({
-        "session_id": session_id,
-        "profile_id": profile_id,
-    }))
+    let workspace = std::env::var(var!("WORKSPACE"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    Ok(VerifiedCaller {
+        session_id,
+        profile_id,
+        workspace,
+    })
 }
 
 fn tool_error(outcome: Outcome, message: &str) -> Value {
