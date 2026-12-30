@@ -649,6 +649,7 @@ impl DaemonClient {
                 | DaemonRequest::Shutdown
                 | DaemonRequest::TypeAtPrompt { .. }
                 | DaemonRequest::Pipeline { .. }
+                | DaemonRequest::DeliverMessage { .. }
         ) {
             return Err(first_err);
         }
@@ -1752,23 +1753,7 @@ impl SessionTransport for DaemonSessionTransport {
         };
         if info.supports_atomic_delivery {
             return match self.client.deliver_message(self.id, &message) {
-                Ok(reply) if reply.sent => {
-                    let draft = match reply.draft.as_deref() {
-                        Some("restored") => crate::deliver::Draft::Restored,
-                        Some("stashed") => crate::deliver::Draft::Stashed,
-                        Some("unknown") => crate::deliver::Draft::Unknown,
-                        _ => crate::deliver::Draft::None,
-                    };
-                    Answer::Sent(draft)
-                }
-                Ok(reply) if reply.busy => Answer::Not {
-                    why: crate::deliver::Why::Slow,
-                    stashed: false,
-                },
-                Ok(reply) => Answer::Not {
-                    why: crate::deliver::Why::NoAnswer,
-                    stashed: reply.stashed,
-                },
+                Ok(reply) => answer_from_delivery_reply(reply),
                 Err(_) => Answer::Not {
                     why: crate::deliver::Why::Unknown,
                     stashed: false,
@@ -1814,6 +1799,71 @@ impl SessionTransport for DaemonSessionTransport {
 
     fn is_current(&self) -> bool {
         true
+    }
+}
+
+/// Shared conversion from [`crate::daemon::DeliveryReply`] back to
+/// [`Answer`], preserving draft outcome, busy state, stashed flag, and `Why`.
+pub(crate) fn answer_from_delivery_reply(reply: crate::daemon::DeliveryReply) -> Answer {
+    use crate::deliver::{Draft, Why};
+
+    if reply.sent {
+        let draft = match reply.draft.as_deref() {
+            Some("restored") => Draft::Restored,
+            Some("stashed") => Draft::Stashed,
+            Some("unknown") => Draft::Unknown,
+            _ => Draft::None,
+        };
+        return Answer::Sent(draft);
+    }
+    if reply.busy {
+        return Answer::Not {
+            why: Why::Slow,
+            stashed: reply.stashed,
+        };
+    }
+    let why = match reply.reason.as_deref() {
+        Some("Question") => Why::Question,
+        Some("TwoDrafts") => Why::TwoDrafts,
+        Some("ShellMode") => Why::ShellMode,
+        Some("NoBox") => Why::NoBox,
+        Some("HalfWritten") => Why::HalfWritten,
+        Some("Menu") => Why::Menu,
+        Some("Typing") => Why::Typing,
+        Some("NotDrawn") => Why::NotDrawn,
+        Some("Full") => Why::Full,
+        Some("HasDraft") => Why::HasDraft,
+        Some("DraftThere") => Why::DraftThere,
+        Some("NotShown") => Why::NotShown,
+        Some("NotRead") => Why::NotRead,
+        Some("NotReady") => Why::NotReady,
+        Some("QuestionCame") => Why::QuestionCame,
+        Some("QuestionBehind") => Why::QuestionBehind,
+        Some("ShellBehind") => Why::ShellBehind,
+        Some("MenuBehind") => Why::MenuBehind,
+        Some("UnknownJob") => Why::UnknownJob,
+        Some("CommandLines") => Why::CommandLines,
+        Some("OtherInput") => Why::OtherInput,
+        Some("TypedBehind") => Why::TypedBehind,
+        Some("StillThere") => Why::StillThere,
+        Some("Ended") => Why::Ended,
+        Some("EndedTyped") => Why::EndedTyped,
+        Some("EndedBlank") => Why::EndedBlank,
+        Some("Gone") => Why::Gone,
+        Some("Unknown") => Why::Unknown,
+        Some("Slow") => Why::Slow,
+        Some("NoText") => Why::NoText,
+        Some("NoStash") => Why::NoStash,
+        Some("TakesNothing") => Why::TakesNothing,
+        Some("KeepsBlank") => Why::KeepsBlank,
+        Some("LostFirst") => Why::LostFirst,
+        Some("QuestionFirst") => Why::QuestionFirst,
+        Some("OtherFirst") => Why::OtherFirst,
+        _ => Why::NoAnswer,
+    };
+    Answer::Not {
+        why,
+        stashed: reply.stashed,
     }
 }
 

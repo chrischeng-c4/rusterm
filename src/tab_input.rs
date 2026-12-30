@@ -450,6 +450,86 @@ impl Shared {
                 typed.map(|_| ())
             }
             Change::Message { message, reply } => {
+                // Honor original Call cancellation before any RPC.
+                if message.call.is_gone() {
+                    let _ = reply.send(Answer::Not {
+                        why: deliver::Why::Gone,
+                        stashed: false,
+                    });
+                    return (Ok(()), false);
+                }
+                // Preflight with real `look(course)` so #335 Snapshot(forms=["runs"]),
+                // exit checks, `met` program identity, and safety rules run before
+                // committing to an atomic `DeliverMessage` RPC.
+                let now = match self.look(course) {
+                    Ok(now) => now,
+                    Err(_) => {
+                        let _ = reply.send(Answer::Not {
+                            why: deliver::Why::NoAnswer,
+                            stashed: false,
+                        });
+                        return (Ok(()), false);
+                    }
+                };
+                if now.exit.is_some() {
+                    let _ = reply.send(Answer::Not {
+                        why: deliver::Why::Ended,
+                        stashed: false,
+                    });
+                    return (Ok(()), false);
+                }
+                deliver::meet(&message.met, &now);
+                let half_written = self.half_written.load(Ordering::Acquire);
+                if matches!(
+                    message.whom,
+                    deliver::For::Claude | deliver::For::ClaudeKeys { .. }
+                ) && !now.is_claude_code()
+                {
+                    let _ = reply.send(Answer::Not {
+                        why: deliver::Why::NoBox,
+                        stashed: false,
+                    });
+                    return (Ok(()), false);
+                }
+                if half_written && !now.is_claude_code() {
+                    let _ = reply.send(Answer::Not {
+                        why: deliver::Why::HalfWritten,
+                        stashed: false,
+                    });
+                    return (Ok(()), false);
+                }
+                let info = match self.client.hello(crate::daemon::DAEMON_PROTOCOL_VERSION) {
+                    Ok(info) => info,
+                    // Never treat I/O, disconnect, or protocol errors as an older daemon.
+                    Err(_) => {
+                        let _ = reply.send(Answer::Not {
+                            why: deliver::Why::NoAnswer,
+                            stashed: false,
+                        });
+                        return (Ok(()), false);
+                    }
+                };
+                if info.supports_atomic_delivery {
+                    if message.call.is_gone() {
+                        let _ = reply.send(Answer::Not {
+                            why: deliver::Why::Gone,
+                            stashed: false,
+                        });
+                        return (Ok(()), false);
+                    }
+                    let answer = match self.client.deliver_message(id, &message) {
+                        Ok(reply_info) => {
+                            crate::daemon_client::answer_from_delivery_reply(reply_info)
+                        }
+                        Err(_) => Answer::Not {
+                            why: deliver::Why::Unknown,
+                            stashed: false,
+                        },
+                    };
+                    let _ = reply.send(answer);
+                    return (Ok(()), false);
+                }
+                // Legacy daemon without `supports_atomic_delivery`: keep old `InTurn` path.
                 // The sender hears of a loss, so the log does not.
                 course.left = 0;
                 let mut tab = InTurn {
@@ -852,6 +932,14 @@ mod tests {
                             let _ = requests.read_line(&mut request);
                             return;
                         }
+                        if request.contains(r#""op":"hello""#) {
+                            // Simulate a legacy daemon so these two tests keep
+                            // exercising the WriteUser disconnect contract.
+                            answer = answer.replace(
+                                r#""supports_atomic_delivery":true"#,
+                                r#""supports_atomic_delivery":false"#,
+                            );
+                        }
                         if client.write_all(answer.as_bytes()).is_err() {
                             return;
                         }
@@ -1002,6 +1090,218 @@ mod tests {
     fn a_message_whose_text_is_on_its_way_may_have_been_sent() {
         let (reason, outcome) = closed_while_sending("late-text", 1);
         assert_eq!(outcome, crate::caller::Outcome::Unknown, "{reason}");
+    }
+
+    /// Equivalent disconnect contract for the atomic `Change::Message` path:
+    /// handshake advertises `supports_atomic_delivery: true`, daemon receives
+    /// exactly 1 `DeliverMessage`, proxy drops the reply -> caller gets
+    /// `Why::Unknown`, zero retry, zero legacy `WriteUser` fallback, seq +0.
+    #[test]
+    fn window_atomic_change_message_reply_drop_returns_unknown_without_retry_or_seq_bump() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        struct ProxyDirGuard {
+            dir: std::path::PathBuf,
+            real: std::path::PathBuf,
+            path: std::path::PathBuf,
+        }
+
+        impl Drop for ProxyDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.path);
+                let _ = std::fs::remove_file(&self.real);
+                let _ = std::fs::remove_dir(&self.dir);
+            }
+        }
+
+        struct CleanupGuard {
+            queue: Option<Queue>,
+            client: Option<Arc<DaemonClient>>,
+            stop: Arc<AtomicBool>,
+            proxy: Option<thread::JoinHandle<()>>,
+            server: Option<DaemonServer>,
+            dir_guard: Option<ProxyDirGuard>,
+        }
+
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                if let Some(q) = self.queue.take() {
+                    q.close();
+                }
+                drop(self.client.take());
+                self.stop.store(true, Ordering::Release);
+                if let Some(proxy) = self.proxy.take() {
+                    let _ = proxy.join();
+                }
+                if let Some(server) = self.server.take() {
+                    server.shutdown();
+                }
+                drop(self.dir_guard.take());
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir_guard = (0..64)
+            .find_map(|_| {
+                let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                let dir = std::path::PathBuf::from(format!("/tmp/rtw-{}-{n}", std::process::id()));
+                match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                    Ok(()) => {
+                        let real = dir.join("r.sock");
+                        let path = dir.join("p.sock");
+                        Some(ProxyDirGuard { dir, real, path })
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("create 0700 proxy dir failed: {e}"),
+                }
+            })
+            .expect("allocate unique 0700 /tmp proxy dir");
+        let real = dir_guard.real.clone();
+        let path = dir_guard.path.clone();
+        let server = DaemonServer::start(&real).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut cleanup = CleanupGuard {
+            queue: None,
+            client: None,
+            stop: Arc::clone(&stop),
+            proxy: None,
+            server: Some(server),
+            dir_guard: Some(dir_guard),
+        };
+
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let deliver_count = Arc::new(AtomicUsize::new(0));
+        let write_user_count = Arc::new(AtomicUsize::new(0));
+        let dc_srv = Arc::clone(&deliver_count);
+        let wuc_srv = Arc::clone(&write_user_count);
+        let stop_srv = Arc::clone(&stop);
+        let real_srv = real;
+        let proxy = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        let Ok(upstream) = UnixStream::connect(&real_srv) else {
+                            continue;
+                        };
+                        let _ = client.set_nonblocking(false);
+                        let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+                        let _ = client.set_write_timeout(Some(Duration::from_millis(50)));
+                        let _ = upstream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let _ = upstream.set_write_timeout(Some(Duration::from_millis(50)));
+                        let dc = Arc::clone(&dc_srv);
+                        let wuc = Arc::clone(&wuc_srv);
+                        let stop_w = Arc::clone(&stop_srv);
+                        workers.push(thread::spawn(move || {
+                            let mut requests = BufReader::new(client.try_clone().unwrap());
+                            let mut answers = BufReader::new(upstream.try_clone().unwrap());
+                            let (mut client, mut upstream) = (client, upstream);
+                            let (mut request, mut answer) = (String::new(), String::new());
+                            while !stop_w.load(Ordering::Acquire) {
+                                match requests.read_line(&mut request) {
+                                    Ok(0) => break,
+                                    Ok(_) => {
+                                        if request.contains(r#""op":"write_user""#) {
+                                            wuc.fetch_add(1, Ordering::AcqRel);
+                                        }
+                                        let is_deliver =
+                                            request.contains(r#""op":"deliver_message""#);
+                                        if upstream.write_all(request.as_bytes()).is_err() {
+                                            break;
+                                        }
+                                        match answers.read_line(&mut answer) {
+                                            Ok(0) => break,
+                                            Ok(_) => {}
+                                            Err(_) => break,
+                                        }
+                                        if is_deliver {
+                                            dc.fetch_add(1, Ordering::AcqRel);
+                                            // Drop reply after daemon received & executed DeliverMessage.
+                                            break;
+                                        }
+                                        if client.write_all(answer.as_bytes()).is_err() {
+                                            break;
+                                        }
+                                        request.clear();
+                                        answer.clear();
+                                    }
+                                    Err(e)
+                                        if e.kind() == io::ErrorKind::WouldBlock
+                                            || e.kind() == io::ErrorKind::TimedOut =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+        cleanup.proxy = Some(proxy);
+
+        let client = Arc::new(DaemonClient::connect(&path).unwrap());
+        cleanup.client = Some(Arc::clone(&client));
+        let request = SpawnSessionRequest::from_options(
+            "w".into(),
+            SpawnOptions::new("/bin/cat", "/"),
+            false,
+        );
+        let id = client.spawn_session(request).unwrap().id;
+        let seq_before = client.program_status(id).unwrap().user_input_seq;
+        let queue = Queue::new(&client, id, Arc::<Told>::default() as Arc<dyn Heard>);
+        let (reply, answer_rx) = sync_channel(1);
+        let message = Message {
+            text: "hi".to_owned(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now() - Duration::from_secs(1),
+            whom: Default::default(),
+            met: Default::default(),
+        };
+        queue.put(Change::Message { message, reply }).unwrap();
+        cleanup.queue = Some(queue);
+        let ans = answer_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("atomic Change::Message reply");
+        let seq_after = client.program_status(id).unwrap().user_input_seq;
+        drop(client);
+        drop(cleanup);
+
+        assert_eq!(
+            deliver_count.load(Ordering::Acquire),
+            1,
+            "atomic Change::Message must deliver exactly once even when reply is dropped"
+        );
+        assert_eq!(
+            write_user_count.load(Ordering::Acquire),
+            0,
+            "atomic Change::Message must NOT fall back to legacy WriteUser"
+        );
+        assert_eq!(
+            seq_after, seq_before,
+            "atomic Change::Message must not bump human user_input_seq"
+        );
+        assert!(
+            matches!(
+                ans,
+                Answer::Not {
+                    why: deliver::Why::Unknown,
+                    stashed: false
+                }
+            ),
+            "lost reply after atomic DeliverMessage must return Why::Unknown (got {ans:?})"
+        );
     }
 
     #[test]
