@@ -6184,26 +6184,41 @@ mod tests {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
                         let st = Arc::clone(&state);
+                        let stop_w = Arc::clone(&stop_bg);
                         workers.push(thread::spawn(move || {
                             let Ok(mut writer) = stream.try_clone() else {
                                 return;
                             };
                             let mut reader = BufReader::new(stream);
                             let mut line = String::new();
-                            while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                                let trimmed = line.trim_end();
-                                if !trimmed.is_empty() {
-                                    let req: DaemonRequest = match serde_json::from_str(trimmed) {
-                                        Ok(r) => r,
-                                        Err(_) => break,
-                                    };
-                                    let resp = dispatch_request(&st, req);
-                                    if write_json_line(&mut writer, &resp).is_err() {
-                                        break;
+                            while !stop_w.load(Ordering::Acquire) {
+                                match reader.read_line(&mut line) {
+                                    Ok(0) => break,
+                                    Ok(_) => {
+                                        let trimmed = line.trim_end();
+                                        if !trimmed.is_empty() {
+                                            let req: DaemonRequest =
+                                                match serde_json::from_str(trimmed) {
+                                                    Ok(r) => r,
+                                                    Err(_) => break,
+                                                };
+                                            let resp = dispatch_request(&st, req);
+                                            if write_json_line(&mut writer, &resp).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        line.clear();
                                     }
+                                    Err(e)
+                                        if e.kind() == io::ErrorKind::WouldBlock
+                                            || e.kind() == io::ErrorKind::TimedOut =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
                                 }
-                                line.clear();
                             }
                         }));
                     }
@@ -6363,6 +6378,503 @@ mod tests {
         assert_eq!(
             received, expected,
             "positive msg.send over daemon socket must deliver exact bracketed paste + Enter"
+        );
+    }
+
+    #[test]
+    fn hello_info_missing_capabilities_defaults_false_and_legacy_fallback_works() {
+        // 1. Legacy HelloInfo JSON without capability fields must default both to false.
+        let legacy_json =
+            r#"{"protocol_version":2,"daemon_pid":99,"uptime_secs":12,"session_count":1}"#;
+        let parsed: HelloInfo = serde_json::from_str(legacy_json).expect("parse legacy hello");
+        assert!(
+            !parsed.supports_atomic_delivery,
+            "missing supports_atomic_delivery must default to false"
+        );
+        assert!(
+            !parsed.supports_loop_gate,
+            "missing supports_loop_gate must default to false"
+        );
+
+        // 2. Mock UDS server closes without replying on EVERY Hello (including
+        //    any safe pure-Hello retry). `connect_any_version` does not send
+        //    Hello; `deliver()` sends the first Hello and must fail closed as
+        //    NoAnswer with zero fallback and zero non-Hello requests.
+        let drop_guard = {
+            use std::os::unix::fs::DirBuilderExt;
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = PathBuf::from(format!("/tmp/rld-{}-{nanos}", std::process::id()));
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .expect("create 0700 drop dir");
+            let sock = dir.join("d.sock");
+            SocketDirGuard { dir, sock }
+        };
+        let drop_listener = UnixListener::bind(&drop_guard.sock).expect("bind drop listener");
+        drop_listener
+            .set_nonblocking(true)
+            .expect("nonblocking drop listener");
+        let drop_stop = Arc::new(AtomicBool::new(false));
+        let drop_stop_srv = Arc::clone(&drop_stop);
+        let saw_non_hello = Arc::new(AtomicBool::new(false));
+        let saw_non_hello_srv = Arc::clone(&saw_non_hello);
+        let hello_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hello_count_srv = Arc::clone(&hello_count);
+        let drop_srv = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !drop_stop_srv.load(Ordering::Acquire) {
+                match drop_listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let stop_w = Arc::clone(&drop_stop_srv);
+                        let snh = Arc::clone(&saw_non_hello_srv);
+                        let hc = Arc::clone(&hello_count_srv);
+                        workers.push(thread::spawn(move || {
+                            let mut reader = BufReader::new(stream);
+                            let mut line = String::new();
+                            while !stop_w.load(Ordering::Acquire) {
+                                match reader.read_line(&mut line) {
+                                    Ok(0) => break,
+                                    Ok(_) => {
+                                        let trimmed = line.trim_end();
+                                        if let Ok(req) =
+                                            serde_json::from_str::<DaemonRequest>(trimmed)
+                                        {
+                                            if matches!(req, DaemonRequest::Hello { .. }) {
+                                                hc.fetch_add(1, Ordering::AcqRel);
+                                                // Drop without replying on every Hello.
+                                                break;
+                                            } else {
+                                                snh.store(true, Ordering::Release);
+                                                break;
+                                            }
+                                        }
+                                        line.clear();
+                                    }
+                                    Err(e)
+                                        if e.kind() == io::ErrorKind::WouldBlock
+                                            || e.kind() == io::ErrorKind::TimedOut =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+        let drop_client = Arc::new(
+            crate::daemon_client::DaemonClient::connect_any_version(&drop_guard.sock)
+                .expect("connect drop client"),
+        );
+        let drop_remote =
+            crate::daemon_client::DaemonSessionTransport::unread(drop_client, 1, None);
+        let msg = crate::deliver::Message {
+            text: "MSG".into(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now() - Duration::from_secs(1),
+            whom: crate::deliver::For::Anyone,
+            met: Default::default(),
+        };
+        let ans = drop_remote.deliver(msg);
+        drop_stop.store(true, Ordering::Release);
+        drop(drop_remote);
+        let _ = drop_srv.join();
+        drop(drop_guard);
+        assert!(
+            hello_count.load(Ordering::Acquire) >= 1,
+            "deliver() must have sent a real Hello handshake before failing"
+        );
+        assert!(
+            !saw_non_hello.load(Ordering::Acquire),
+            "handshake drop must NOT fall back to legacy msg or send any non-Hello request"
+        );
+        assert!(
+            matches!(
+                ans,
+                crate::deliver::Answer::Not {
+                    why: crate::deliver::Why::NoAnswer,
+                    stashed: false
+                }
+            ),
+            "handshake error must fail closed as NoAnswer without legacy fallback (got {ans:?})"
+        );
+    }
+
+    struct NoopTabHeard;
+    impl crate::tab_input::Heard for NoopTabHeard {
+        fn starts(&self, _writes: u64) {}
+        fn ends(&self, _typed: bool, _look: bool) {}
+        fn lost(&self, _bytes: usize, _why: &str) {}
+    }
+
+    #[test]
+    fn tab_input_change_message_must_not_buffer_as_human_write_user_while_loop_holds_lock() {
+        let capture = CaptureFile::new("tab-input-msg-lock");
+        let state = Arc::new(DaemonState::new());
+        let info = spawn_empty_msg_capture_box(&state, &capture);
+        let (sock_guard, stop, server) =
+            spawn_test_daemon_socket(Arc::clone(&state), "tab-input-lock");
+
+        let client = Arc::new(
+            crate::daemon_client::DaemonClient::connect_any_version(&sock_guard.sock)
+                .expect("connect test daemon client"),
+        );
+        let queue = crate::tab_input::Queue::new(&client, info.id, Arc::new(NoopTabHeard));
+        let seq_before = state.get_transport(info.id).expect("t").user_input_seq();
+
+        let guard = state
+            .try_acquire_loop_delivery_lock(info.id)
+            .expect("acquire loop lock");
+
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let msg = crate::deliver::Message {
+            text: "MSG".into(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now() - Duration::from_secs(1),
+            whom: crate::deliver::For::Anyone,
+            met: Default::default(),
+        };
+        queue
+            .put(crate::tab_input::Change::Message {
+                message: msg,
+                reply: reply_tx,
+            })
+            .expect("enqueue Change::Message");
+        let _answer = reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("tab_input worker replied");
+
+        let seq_after = state.get_transport(info.id).expect("t").user_input_seq();
+        drop(guard);
+
+        let received = capture.wait_for_len(1, Duration::from_millis(200));
+        drop(queue);
+        drop(client);
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+        state.shutdown();
+        drop(sock_guard);
+
+        assert_eq!(
+            seq_after, seq_before,
+            "window queue Change::Message while loop holds lock must NOT be counted as human WriteUser"
+        );
+        assert!(
+            received.is_empty(),
+            "window queue Change::Message while loop holds lock must NOT be buffered and replayed into PTY"
+        );
+    }
+
+    #[test]
+    fn deliver_message_reply_drop_must_not_retry_and_returns_unknown() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!("/tmp/rlr-{}-{n}", std::process::id()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("create 0700 reply-drop dir");
+        let sock_guard = SocketDirGuard {
+            sock: dir.join("d.sock"),
+            dir,
+        };
+        let listener = UnixListener::bind(&sock_guard.sock).expect("bind reply-drop listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking reply-drop listener");
+
+        let deliver_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let deliver_count_srv = Arc::clone(&deliver_count);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let dc = Arc::clone(&deliver_count_srv);
+                        let stop_w = Arc::clone(&stop_srv);
+                        workers.push(thread::spawn(move || {
+                            let Ok(mut writer) = stream.try_clone() else {
+                                return;
+                            };
+                            let mut reader = BufReader::new(stream);
+                            let mut line = String::new();
+                            while !stop_w.load(Ordering::Acquire) {
+                                match reader.read_line(&mut line) {
+                                    Ok(0) => break,
+                                    Ok(_) => {
+                                        let trimmed = line.trim_end();
+                                        if let Ok(req) =
+                                            serde_json::from_str::<DaemonRequest>(trimmed)
+                                        {
+                                            match req {
+                                                DaemonRequest::Hello { .. } => {
+                                                    let hello = DaemonResponse::Hello(HelloInfo {
+                                                        protocol_version: DAEMON_PROTOCOL_VERSION,
+                                                        daemon_pid: 42,
+                                                        uptime_secs: 1,
+                                                        session_count: 1,
+                                                        supports_atomic_delivery: true,
+                                                        supports_loop_gate: false,
+                                                    });
+                                                    if write_json_line(&mut writer, &hello).is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                                DaemonRequest::DeliverMessage { .. } => {
+                                                    // Simulate daemon executing DeliverMessage and
+                                                    // dropping connection before sending the reply.
+                                                    dc.fetch_add(1, Ordering::AcqRel);
+                                                    break;
+                                                }
+                                                _ => {
+                                                    if write_json_line(
+                                                        &mut writer,
+                                                        &DaemonResponse::Ok,
+                                                    )
+                                                    .is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        line.clear();
+                                    }
+                                    Err(e)
+                                        if e.kind() == io::ErrorKind::WouldBlock
+                                            || e.kind() == io::ErrorKind::TimedOut =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let client = Arc::new(
+            crate::daemon_client::DaemonClient::connect_any_version(&sock_guard.sock)
+                .expect("connect reply-drop client"),
+        );
+        let remote = crate::daemon_client::DaemonSessionTransport::unread(client, 1, None);
+        let msg = crate::deliver::Message {
+            text: "MSG".into(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now() - Duration::from_secs(1),
+            whom: crate::deliver::For::Anyone,
+            met: Default::default(),
+        };
+        let ans = remote.deliver(msg);
+
+        stop.store(true, Ordering::Release);
+        drop(remote);
+        let _ = srv.join();
+        drop(sock_guard);
+
+        assert_eq!(
+            deliver_count.load(Ordering::Acquire),
+            1,
+            "DeliverMessage MUST NOT be retried when reply is dropped after request was sent"
+        );
+        assert!(
+            matches!(
+                ans,
+                crate::deliver::Answer::Not {
+                    why: crate::deliver::Why::Unknown,
+                    stashed: false
+                }
+            ),
+            "lost reply after DeliverMessage must return Why::Unknown (got {ans:?})"
+        );
+    }
+
+    #[test]
+    fn legacy_hello_missing_capabilities_still_delivers_via_legacy_write_user() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let capture = CaptureFile::new("legacy-hello-msg");
+        let state = Arc::new(DaemonState::new());
+        let info = spawn_empty_msg_capture_box(&state, &capture);
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!("/tmp/rll-{}-{n}", std::process::id()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("create 0700 legacy dir");
+        let sock_guard = SocketDirGuard {
+            sock: dir.join("d.sock"),
+            dir,
+        };
+        let listener = UnixListener::bind(&sock_guard.sock).expect("bind legacy listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking legacy listener");
+
+        let deliver_msg_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let write_user_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dmc = Arc::clone(&deliver_msg_count);
+        let wuc = Arc::clone(&write_user_count);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let st_srv = Arc::clone(&state);
+        let srv = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let st = Arc::clone(&st_srv);
+                        let dmc = Arc::clone(&dmc);
+                        let wuc = Arc::clone(&wuc);
+                        let stop_w = Arc::clone(&stop_srv);
+                        workers.push(thread::spawn(move || {
+                            let Ok(mut writer) = stream.try_clone() else {
+                                return;
+                            };
+                            let mut reader = BufReader::new(stream);
+                            let mut line = String::new();
+                            while !stop_w.load(Ordering::Acquire) {
+                                match reader.read_line(&mut line) {
+                                    Ok(0) => break,
+                                    Ok(_) => {
+                                        let trimmed = line.trim_end();
+                                        if let Ok(req) =
+                                            serde_json::from_str::<DaemonRequest>(trimmed)
+                                        {
+                                            match req {
+                                                DaemonRequest::Hello { .. } => {
+                                                    // Legacy HelloInfo JSON omitting both capability fields.
+                                                    let legacy = format!(
+                                                        "{{\"kind\":\"hello\",\"protocol_version\":{DAEMON_PROTOCOL_VERSION},\"daemon_pid\":99,\"uptime_secs\":1,\"session_count\":1}}\n"
+                                                    );
+                                                    if writer.write_all(legacy.as_bytes()).is_err()
+                                                        || writer.flush().is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                                DaemonRequest::DeliverMessage { .. } => {
+                                                    dmc.fetch_add(1, Ordering::AcqRel);
+                                                    let resp = dispatch_request(&st, req);
+                                                    if write_json_line(&mut writer, &resp).is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                                DaemonRequest::WriteUser { .. } => {
+                                                    wuc.fetch_add(1, Ordering::AcqRel);
+                                                    let resp = dispatch_request(&st, req);
+                                                    if write_json_line(&mut writer, &resp).is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                                _ => {
+                                                    let resp = dispatch_request(&st, req);
+                                                    if write_json_line(&mut writer, &resp).is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        line.clear();
+                                    }
+                                    Err(e)
+                                        if e.kind() == io::ErrorKind::WouldBlock
+                                            || e.kind() == io::ErrorKind::TimedOut =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let client = Arc::new(
+            crate::daemon_client::DaemonClient::connect_any_version(&sock_guard.sock)
+                .expect("connect legacy client"),
+        );
+        let remote = crate::daemon_client::DaemonSessionTransport::new(client, info.id);
+        let msg = crate::deliver::Message {
+            text: "MSG".into(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now() - Duration::from_secs(1),
+            whom: crate::deliver::For::Anyone,
+            met: Default::default(),
+        };
+        let _answer = remote.deliver(msg);
+
+        let expected = b"\x1b[200~MSG\x1b[201~\r";
+        let received = capture.wait_for_len(expected.len(), Duration::from_secs(2));
+        stop.store(true, Ordering::Release);
+        drop(remote);
+        let _ = srv.join();
+        state.shutdown();
+        drop(sock_guard);
+
+        assert_eq!(
+            deliver_msg_count.load(Ordering::Acquire),
+            0,
+            "legacy daemon without supports_atomic_delivery must NOT receive DeliverMessage"
+        );
+        assert!(
+            write_user_count.load(Ordering::Acquire) >= 1,
+            "legacy daemon fallback must still use legacy WriteUser path"
+        );
+        assert_eq!(
+            received, expected,
+            "legacy daemon fallback must deliver exact bracketed MSG + Enter"
         );
     }
 }
