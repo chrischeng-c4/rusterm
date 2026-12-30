@@ -1512,6 +1512,31 @@ struct ManagedSession {
 }
 
 impl ManagedSession {
+    fn info(&self) -> SessionInfo {
+        let (exit, status) = self.transport.program_status();
+        SessionInfo {
+            binding: self.binding.clone(),
+            id: self.id,
+            tab_id: Some(self.tab_id.clone()),
+            workspace: self.workspace.clone(),
+            folder: self
+                .folder
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            branch: self
+                .branch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            fallback: self.fallback.clone(),
+            pid: self.transport.pid(),
+            exit,
+            status,
+            user_input_seq: self.wire_input_seq(),
+        }
+    }
+
     /// Single authoritative updater for `question_state` and its monotonic
     /// `question_clear_epoch` (odd = verified `None`; even = revoked/unknown).
     /// Repeated verified `None -> None` updates preserve the epoch so benign
@@ -1644,31 +1669,6 @@ impl ManagedSession {
         self.transport
             .user_input_seq()
             .saturating_add(self.delivered_input_seq.load(Ordering::Acquire))
-    }
-
-    fn info(&self) -> SessionInfo {
-        let (exit, status) = self.transport.program_status();
-        SessionInfo {
-            binding: self.binding.clone(),
-            id: self.id,
-            tab_id: Some(self.tab_id.clone()),
-            workspace: self.workspace.clone(),
-            folder: self
-                .folder
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone(),
-            branch: self
-                .branch
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone(),
-            fallback: self.fallback.clone(),
-            pid: self.transport.pid(),
-            exit,
-            status,
-            user_input_seq: self.wire_input_seq(),
-        }
     }
 
     fn status_reply(&self) -> ProgramStatusReply {

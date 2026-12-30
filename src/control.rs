@@ -289,8 +289,10 @@ impl Call {
         self.gone.store(true, Ordering::SeqCst);
         self.begun.load(Ordering::SeqCst)
     }
+}
 
-    #[cfg(test)]
+#[cfg(test)]
+impl Call {
     pub(crate) fn test_cancel(&self) {
         let _ = self.give_up();
     }
