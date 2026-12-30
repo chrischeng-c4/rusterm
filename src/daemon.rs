@@ -19159,4 +19159,669 @@ mod tests {
         assert!(raw_has_unknown && pending_review && next_wake.is_none());
         assert!(lock_free);
     }
+
+    fn spawn_human_turn_responder_in_daemon(
+        state: &Arc<DaemonState>,
+        human_received: &Path,
+        loop_paste_seen: &Path,
+        allow_working: &Path,
+        allow_done: &Path,
+        rx_log: &Path,
+        conv_id: &'static str,
+    ) -> (SessionInfo, crate::loops::TabObservation) {
+        use crate::loops::QuestionState;
+
+        let py = r#"
+import os, select, sys, termios, time
+human_p, paste_p, work_p, done_p, rx_p = sys.argv[1:6]
+fd = 0
+attrs = termios.tcgetattr(fd)
+attrs[0] &= ~(termios.ICRNL)
+attrs[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
+attrs[6][termios.VMIN] = 0
+attrs[6][termios.VTIME] = 0
+termios.tcsetattr(fd, termios.TCSANOW, attrs)
+edge = "─" * 80
+def emit(s):
+    os.write(1, s.encode("utf-8"))
+emit(f"\x1b[?2004h\x1b]7501;state=done:app=claude-code\x07\x1b[2J\x1b[H{edge}\r\n❯ \r\n{edge}\r\nready\x1b[2;3H")
+paste_seq = b"\x1b[200~hello loop\x1b[201~"
+buf = bytearray()
+human_done = False
+paste_done = False
+enter_done = False
+work_sent = False
+done_sent = False
+deadline = time.monotonic() + 10.0
+while time.monotonic() < deadline:
+    if not work_sent and os.path.exists(work_p):
+        work_sent = True
+        emit("\x1b]7501;state=working:app=claude-code\x07")
+    if not done_sent and os.path.exists(done_p):
+        done_sent = True
+        emit("\x1b]7501;state=done:app=claude-code\x07")
+    r, _, _ = select.select([fd], [], [], 0.02)
+    if r:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        with open(rx_p, "ab") as f:
+            f.write(chunk)
+        if not human_done and bytes(buf).startswith(b"x\r"):
+            human_done = True
+            with open(human_p, "wb") as f:
+                f.write(b"1")
+        if not paste_done and paste_seq in buf:
+            paste_done = True
+            with open(paste_p, "wb") as f:
+                f.write(b"1")
+            emit("\x1b[2;1H\x1b[K❯ hello loop\x1b[2;13H")
+        if paste_done and not enter_done:
+            idx = bytes(buf).find(paste_seq)
+            if idx >= 0 and b"\r" in bytes(buf)[idx + len(paste_seq):]:
+                enter_done = True
+                emit("\x1b]7501;state=working:app=claude-code\x07\x1b[2;1H\x1b[K❯ \x1b[2;3H")
+"#;
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
+            OsString::from("-c"),
+            OsString::from(
+                "set -m; /usr/bin/python3 -I -B -u -c \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\"; rc=$?; exit $rc",
+            ),
+            OsString::from("rusterm-shell"),
+            OsString::from(py),
+            human_received.as_os_str().to_owned(),
+            loop_paste_seen.as_os_str().to_owned(),
+            allow_working.as_os_str().to_owned(),
+            allow_done.as_os_str().to_owned(),
+            rx_log.as_os_str().to_owned(),
+        ]);
+        options.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn human-turn python responder");
+        let before = wait_for_responder_ready(state, &info, true);
+        state.set_loop_question_state(info.id, QuestionState::None);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(move |_job| Some(conv_id.to_owned()))),
+        );
+        let _ = state.loop_tab_port(info.id).expect("port");
+        (info, before)
+    }
+
+    #[test]
+    fn human_enter_queued_in_hook_blocks_loop_paste_ahead() {
+        use crate::loops::{FileLoopStore, LoopStore};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("human-turn-queued");
+        let human_received = dir.join("human-received");
+        let loop_paste_seen = dir.join("loop-paste-seen");
+        let allow_working = dir.join("allow-working");
+        let allow_done = dir.join("allow-done");
+        let rx_log = dir.join("pty-rx");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let state = Arc::new(DaemonState::new());
+        let (info, before) = spawn_human_turn_responder_in_daemon(
+            &state,
+            &human_received,
+            &loop_paste_seen,
+            &allow_working,
+            &allow_done,
+            &rx_log,
+            "conv-human-turn-queued",
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let term = Arc::clone(managed.transport.terminal());
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-human-turn-queued",
+            "human-turn-queued",
+            60_000,
+        );
+
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"x"),
+            DaemonResponse::Ok
+        ));
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+        assert_parked_wait_snapshot(&store, &loop_id);
+
+        // Hold human `\r` inside `before_master_write_hook`.
+        let (cr_entered_tx, cr_entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (cr_rel_tx, cr_rel_rx) = std::sync::mpsc::sync_channel(1);
+        term.set_test_before_master_write_hook(Some(Box::new(move |queued| {
+            if queued == b"\r" {
+                let _ = cr_entered_tx.try_send(());
+                let _ = cr_rel_rx.recv_timeout(Duration::from_secs(3));
+            }
+        })));
+        let w0 = handle.wake_count();
+        let typed_before_cr = term.test_input_typed();
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"\r"),
+            DaemonResponse::Ok
+        ));
+        cr_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("queued human CR must reach before_master_write_hook");
+
+        // Wait for scheduler to react (`wake_count > w0`), then wait boundedly
+        // until it either queues a guarded loop paste OR parks again.
+        let wake_dl = Instant::now() + Duration::from_secs(2);
+        while handle.wake_count() == w0 && Instant::now() < wake_dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let woke = handle.wake_count() > w0;
+        let check_dl = Instant::now() + Duration::from_millis(500);
+        let mut saw_guarded_paste = false;
+        let mut parked_after_wake = false;
+        while Instant::now() < check_dl {
+            if term.test_guard_span_count() > 0 || loop_paste_seen.exists() {
+                saw_guarded_paste = true;
+                break;
+            }
+            if handle.wait_until_parked(Duration::from_millis(10)) {
+                parked_after_wake = true;
+                break;
+            }
+        }
+        let typed_while_held = term.test_input_typed();
+        let rx_while_held = fs::read(&rx_log).unwrap_or_default();
+        let human_seen_while_held = human_received.exists();
+        let delivered_while_queued = delivered_count_in_store(&store, &loop_id);
+        let paste_while_queued = loop_paste_seen.exists();
+        let _ = cr_rel_tx.try_send(());
+        handle.stop_and_join();
+        state.shutdown();
+        let _ = fs::remove_file(&rx_log);
+        let _ = fs::remove_file(&allow_done);
+        let _ = fs::remove_file(&allow_working);
+        let _ = fs::remove_file(&loop_paste_seen);
+        let _ = fs::remove_file(&human_received);
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(woke, "human CR enqueue must wake scheduler (w0={w0})");
+        assert!(
+            saw_guarded_paste || parked_after_wake,
+            "must observe either a queued guarded paste or scheduler re-parked after wake"
+        );
+        assert_eq!(
+            typed_while_held,
+            (typed_before_cr.0 + 1, true),
+            "ordinary Input::take records queued CR as seq+1/ends_line=true at enqueue time"
+        );
+        assert!(
+            !human_seen_while_held && !rx_while_held.contains(&b'\r'),
+            "human CR must still be held before master.write (rx={rx_while_held:?})"
+        );
+        assert!(
+            !saw_guarded_paste,
+            "loop must NOT enqueue guarded paste while human CR is still queued"
+        );
+        assert!(
+            !paste_while_queued,
+            "loop paste must NOT reach PTY while human CR is held"
+        );
+        assert_eq!(delivered_while_queued, 0);
+    }
+
+    #[test]
+    fn human_enter_written_under_stale_done_waits_for_same_job_working_then_done() {
+        use crate::loops::{AgentStatus, FileLoopStore, LoopStore, LoopTabPort};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("human-turn-stale");
+        let human_received = dir.join("human-received");
+        let loop_paste_seen = dir.join("loop-paste-seen");
+        let allow_working = dir.join("allow-working");
+        let allow_done = dir.join("allow-done");
+        let rx_log = dir.join("pty-rx");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let state = Arc::new(DaemonState::new());
+        let (info, before) = spawn_human_turn_responder_in_daemon(
+            &state,
+            &human_received,
+            &loop_paste_seen,
+            &allow_working,
+            &allow_done,
+            &rx_log,
+            "conv-human-turn-stale",
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let term = Arc::clone(managed.transport.terminal());
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-human-turn-stale",
+            "human-turn-stale",
+            60_000,
+        );
+
+        let typed_init = term.test_input_typed();
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        // Keep fake clock at 0 until human `x\r` is actually read by the child
+        // and stale Done / unchanged report_seq are verified.
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"x"),
+            DaemonResponse::Ok
+        ));
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"\r"),
+            DaemonResponse::Ok
+        ));
+        let hr_dl = Instant::now() + Duration::from_secs(2);
+        while !human_received.exists() && Instant::now() < hr_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let saw_human = human_received.exists();
+        let obs_stale = port.observe();
+        let typed_after_human = term.test_input_typed();
+
+        // Now advance due time under stale Done: any early guarded paste is caught.
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+        let early_paste = loop_paste_seen.exists() || term.test_guard_span_count() > 0;
+        let delivered_on_stale = delivered_count_in_store(&store, &loop_id);
+        let typed_on_stale = term.test_input_typed();
+        let rx_on_stale = fs::read(&rx_log).unwrap_or_default();
+
+        // Emit same-job Working -> Done; only then may loop deliver once.
+        fs::write(&allow_working, b"1").expect("allow working");
+        let work_dl = Instant::now() + Duration::from_secs(2);
+        while port.observe().status != Some(AgentStatus::Working) && Instant::now() < work_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let working_obs = port.observe();
+        let delivered_during_work = delivered_count_in_store(&store, &loop_id);
+
+        fs::write(&allow_done, b"1").expect("allow done");
+        let done_dl = Instant::now() + Duration::from_secs(3);
+        while delivered_count_in_store(&store, &loop_id) == 0 && Instant::now() < done_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let delivered_after_done = delivered_count_in_store(&store, &loop_id);
+        let seq_after = port.observe().report_seq;
+        handle.stop_and_join();
+        state.shutdown();
+        let _ = fs::remove_file(&rx_log);
+        let _ = fs::remove_file(&allow_done);
+        let _ = fs::remove_file(&allow_working);
+        let _ = fs::remove_file(&loop_paste_seen);
+        let _ = fs::remove_file(&human_received);
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(saw_human, "python responder must have received exact x\\r");
+        assert_eq!(obs_stale.live_job, before.live_job);
+        assert_eq!(obs_stale.status, Some(AgentStatus::Done));
+        assert_eq!(obs_stale.report_seq, before.report_seq);
+        assert_eq!(
+            typed_after_human.0,
+            typed_init.0 + 2,
+            "only the two human writes (`x` and `\\r`) may be recorded"
+        );
+        assert!(
+            !early_paste
+                && !rx_on_stale
+                    .windows(22)
+                    .any(|w| w == b"\x1b[200~hello loop\x1b[201~"),
+            "loop must NOT paste early under stale Done after human x\\r (rx={rx_on_stale:?})"
+        );
+        assert_eq!(
+            typed_on_stale, typed_after_human,
+            "no loop paste or Enter bytes may be typed under stale Done"
+        );
+        assert_eq!(delivered_on_stale, 0);
+        assert_eq!(working_obs.status, Some(AgentStatus::Working));
+        assert!(working_obs.report_seq > before.report_seq);
+        assert_eq!(delivered_during_work, 0);
+        assert_eq!(
+            delivered_after_done, 1,
+            "loop must deliver once after same-job Working -> Done"
+        );
+        assert!(seq_after > working_obs.report_seq);
+    }
+
+    #[test]
+    fn human_enter_ack_idle_does_not_unlock_loop_and_same_job_completion_delivers_once() {
+        use crate::loops::{AgentStatus, FileLoopStore, LoopStore, LoopTabPort};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("human-turn-ack");
+        let human_received = dir.join("human-received");
+        let loop_paste_seen = dir.join("loop-paste-seen");
+        let allow_working = dir.join("allow-working");
+        let allow_done = dir.join("allow-done");
+        let rx_log = dir.join("pty-rx");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let state = Arc::new(DaemonState::new());
+        let (info, before) = spawn_human_turn_responder_in_daemon(
+            &state,
+            &human_received,
+            &loop_paste_seen,
+            &allow_working,
+            &allow_done,
+            &rx_log,
+            "conv-human-turn-ack",
+        );
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-human-turn-ack",
+            "human-turn-ack",
+            60_000,
+        );
+
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        // Keep clock at 0 until human `x\r` is actually received by the child.
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"x"),
+            DaemonResponse::Ok
+        ));
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"\r"),
+            DaemonResponse::Ok
+        ));
+        let hr_dl = Instant::now() + Duration::from_secs(2);
+        while !human_received.exists() && Instant::now() < hr_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let saw_human = human_received.exists();
+
+        // Acknowledge status and explicitly verify Idle + status_from_ack + unchanged seq.
+        let ack_resp = dispatch_request(&state, DaemonRequest::AcknowledgeStatus { id: info.id });
+        let obs_ack = port.observe();
+
+        // Now advance due time: ack-synthesized Idle must NOT unlock loop.
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+        let paste_after_ack = loop_paste_seen.exists();
+        let delivered_after_ack = delivered_count_in_store(&store, &loop_id);
+
+        // Positive control: observe same-job fresh Working (and let scheduler observe it),
+        // then emit fresh Done and expect exactly one delivery.
+        fs::write(&allow_working, b"1").expect("allow working");
+        let work_dl = Instant::now() + Duration::from_secs(2);
+        while port.observe().status != Some(AgentStatus::Working) && Instant::now() < work_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let obs_work = port.observe();
+        handle.wake();
+        let parked_during_work = handle.wait_until_parked(Duration::from_secs(2));
+        let delivered_during_work = delivered_count_in_store(&store, &loop_id);
+
+        fs::write(&allow_done, b"1").expect("allow done");
+        let done_dl = Instant::now() + Duration::from_secs(3);
+        while delivered_count_in_store(&store, &loop_id) == 0 && Instant::now() < done_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let delivered_final = delivered_count_in_store(&store, &loop_id);
+        let parked_final = handle.wait_until_parked(Duration::from_secs(2));
+
+        handle.stop_and_join();
+        state.shutdown();
+        let _ = fs::remove_file(&rx_log);
+        let _ = fs::remove_file(&allow_done);
+        let _ = fs::remove_file(&allow_working);
+        let _ = fs::remove_file(&loop_paste_seen);
+        let _ = fs::remove_file(&human_received);
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(saw_human, "child must have received exact x\\r");
+        assert!(matches!(ack_resp, DaemonResponse::Ok));
+        assert_eq!(obs_ack.status, Some(AgentStatus::Idle));
+        assert!(obs_ack.status_from_ack);
+        assert_eq!(obs_ack.report_seq, before.report_seq);
+        assert!(
+            !paste_after_ack && delivered_after_ack == 0,
+            "ack-synthesized Idle must not unlock loop after human submission"
+        );
+        assert_eq!(obs_work.status, Some(AgentStatus::Working));
+        assert!(obs_work.report_seq > before.report_seq);
+        assert!(parked_during_work);
+        assert_eq!(delivered_during_work, 0);
+        assert_eq!(delivered_final, 1);
+        assert!(parked_final);
+    }
+
+    #[test]
+    fn human_enter_other_tab_working_done_does_not_unlock_loop_and_same_job_completion_delivers_once(
+    ) {
+        use crate::loops::{AgentStatus, FileLoopStore, LoopStore, LoopTabPort};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("human-turn-other-tab");
+        let human_received = dir.join("human-received");
+        let loop_paste_seen = dir.join("loop-paste-seen");
+        let allow_working = dir.join("allow-working");
+        let allow_done = dir.join("allow-done");
+        let rx_log = dir.join("pty-rx");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, other_info, other_before) = spawn_empty_claude_tui_in_daemon();
+        let other_pgid = other_before.live_job.expect("other live_job").job_id as i32;
+        let other_port = state.loop_tab_port(other_info.id).expect("other port");
+        let (info, before) = spawn_human_turn_responder_in_daemon(
+            &state,
+            &human_received,
+            &loop_paste_seen,
+            &allow_working,
+            &allow_done,
+            &rx_log,
+            "conv-human-turn-other-tab",
+        );
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-human-turn-other-tab",
+            "human-turn-other-tab",
+            60_000,
+        );
+
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        // Keep clock at 0 until human `x\r` is actually received by the child.
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"x"),
+            DaemonResponse::Ok
+        ));
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"\r"),
+            DaemonResponse::Ok
+        ));
+        let hr_dl = Instant::now() + Duration::from_secs(2);
+        while !human_received.exists() && Instant::now() < hr_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let saw_human = human_received.exists();
+
+        // Trigger Working -> Done strictly on our own separate synthetic tab.
+        state.test_apply_osc_status(
+            other_info.id,
+            "state=working:app=claude-code",
+            Some(other_pgid),
+        );
+        let other_work = other_port.observe();
+        state.test_apply_osc_status(
+            other_info.id,
+            "state=done:app=claude-code",
+            Some(other_pgid),
+        );
+        let other_done = other_port.observe();
+        let obs_orig_stale = port.observe();
+
+        // Now advance due time: other tab's Working -> Done must NOT unlock original tab.
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+        let paste_after_other_tab = loop_paste_seen.exists();
+        let delivered_after_other_tab = delivered_count_in_store(&store, &loop_id);
+
+        // Positive control: same-job Working -> Done unlocks exactly once.
+        fs::write(&allow_working, b"1").expect("allow working");
+        let work_dl = Instant::now() + Duration::from_secs(2);
+        while port.observe().status != Some(AgentStatus::Working) && Instant::now() < work_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let obs_work = port.observe();
+        handle.wake();
+        let parked_during_work = handle.wait_until_parked(Duration::from_secs(2));
+        let delivered_during_work = delivered_count_in_store(&store, &loop_id);
+
+        fs::write(&allow_done, b"1").expect("allow done");
+        let done_dl = Instant::now() + Duration::from_secs(3);
+        while delivered_count_in_store(&store, &loop_id) == 0 && Instant::now() < done_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let delivered_final = delivered_count_in_store(&store, &loop_id);
+        let parked_final = handle.wait_until_parked(Duration::from_secs(2));
+
+        handle.stop_and_join();
+        state.shutdown();
+        let _ = fs::remove_file(&rx_log);
+        let _ = fs::remove_file(&allow_done);
+        let _ = fs::remove_file(&allow_working);
+        let _ = fs::remove_file(&loop_paste_seen);
+        let _ = fs::remove_file(&human_received);
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(saw_human, "child must have received exact x\\r");
+        assert_eq!(other_work.status, Some(AgentStatus::Working));
+        assert_eq!(other_done.status, Some(AgentStatus::Done));
+        assert!(other_done.report_seq > other_before.report_seq);
+        assert_eq!(obs_orig_stale.status, Some(AgentStatus::Done));
+        assert_eq!(obs_orig_stale.report_seq, before.report_seq);
+        assert!(
+            !paste_after_other_tab && delivered_after_other_tab == 0,
+            "other owned tab Working->Done must not unlock loop after human submission"
+        );
+        assert_eq!(obs_work.status, Some(AgentStatus::Working));
+        assert!(obs_work.report_seq > before.report_seq);
+        assert!(parked_during_work);
+        assert_eq!(delivered_during_work, 0);
+        assert_eq!(delivered_final, 1);
+        assert!(parked_final);
+    }
+
+    #[test]
+    fn human_held_keys_replay_with_cr_keeps_loop_waiting_for_completion() {
+        use crate::loops::{AgentStatus, FileLoopStore, LoopStore, LoopTabPort};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("human-turn-held");
+        let human_received = dir.join("human-received");
+        let loop_paste_seen = dir.join("loop-paste-seen");
+        let allow_working = dir.join("allow-working");
+        let allow_done = dir.join("allow-done");
+        let rx_log = dir.join("pty-rx");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let state = Arc::new(DaemonState::new());
+        let (info, before) = spawn_human_turn_responder_in_daemon(
+            &state,
+            &human_received,
+            &loop_paste_seen,
+            &allow_working,
+            &allow_done,
+            &rx_log,
+            "conv-human-turn-held",
+        );
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-human-turn-held",
+            "human-turn-held",
+            60_000,
+        );
+
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        let guard = state
+            .try_acquire_loop_delivery_lock(info.id)
+            .expect("acquire delivery lock");
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"x"),
+            DaemonResponse::Ok
+        ));
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"\r"),
+            DaemonResponse::Ok
+        ));
+        assert!(!human_received.exists());
+        drop(guard);
+
+        let hr_dl = Instant::now() + Duration::from_secs(2);
+        while !human_received.exists() && Instant::now() < hr_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let saw_human = human_received.exists();
+
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+        let paste_on_stale = loop_paste_seen.exists();
+        let delivered_on_stale = delivered_count_in_store(&store, &loop_id);
+
+        fs::write(&allow_working, b"1").expect("allow working");
+        let work_dl = Instant::now() + Duration::from_secs(2);
+        while port.observe().status != Some(AgentStatus::Working) && Instant::now() < work_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        fs::write(&allow_done, b"1").expect("allow done");
+        let done_dl = Instant::now() + Duration::from_secs(3);
+        while delivered_count_in_store(&store, &loop_id) == 0 && Instant::now() < done_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let delivered_final = delivered_count_in_store(&store, &loop_id);
+
+        handle.stop_and_join();
+        state.shutdown();
+        let _ = fs::remove_file(&rx_log);
+        let _ = fs::remove_file(&allow_done);
+        let _ = fs::remove_file(&allow_working);
+        let _ = fs::remove_file(&loop_paste_seen);
+        let _ = fs::remove_file(&human_received);
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(saw_human);
+        assert!(
+            !paste_on_stale && delivered_on_stale == 0,
+            "replayed human x\\r under stale Done must keep loop waiting for new completion"
+        );
+        assert_eq!(delivered_final, 1);
+    }
+
+    #[test]
+    fn draft_clear_without_human_submit_still_wakes_without_osc_control() {
+        run_draft_clear_case("human-turn-draft-ctrl", false);
+    }
 }
