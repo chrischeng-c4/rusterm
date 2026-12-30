@@ -1318,6 +1318,8 @@ struct ManagedSession {
     on_confirm_poll_snapshot_hook: Mutex<Option<ConfirmPollSnapshotHook>>,
     #[cfg(test)]
     on_delivery_look_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    on_after_delivery_paste_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     transport: Arc<InProcessTransport>,
     /// Keeps per-session rate limiters alive until the session is closed.
     _output_limiter: Arc<wake::Limiter>,
@@ -2101,6 +2103,8 @@ impl DaemonState {
             on_confirm_poll_snapshot_hook: Mutex::new(None),
             #[cfg(test)]
             on_delivery_look_hook: Mutex::new(None),
+            #[cfg(test)]
+            on_after_delivery_paste_hook: Mutex::new(None),
             transport,
             _output_limiter: output_limiter,
             _status_limiter: status_limiter,
@@ -2690,6 +2694,8 @@ struct LockedDeliveryTab<'a> {
     auth: DeliveryAuth<'a>,
     #[cfg(test)]
     on_look: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    on_after_paste: Option<Box<dyn FnOnce() + Send>>,
 }
 
 fn verify_delivery_preconditions(auth: &mut DeliveryAuth<'_>) -> bool {
@@ -2764,6 +2770,12 @@ impl crate::deliver::Tab for LockedDeliveryTab<'_> {
         self.to.write_delivery_bytes(bytes)?;
         if !bytes.is_empty() {
             self.delivery_writes = self.delivery_writes.saturating_add(1);
+        }
+        #[cfg(test)]
+        if bytes.starts_with(b"\x1b[200~") {
+            if let Some(hook) = self.on_after_paste.take() {
+                hook();
+            }
         }
         Ok(())
     }
@@ -2996,6 +3008,12 @@ fn run_locked_delivery(
         #[cfg(test)]
         on_look: session
             .on_delivery_look_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(),
+        #[cfg(test)]
+        on_after_paste: session
+            .on_after_delivery_paste_hook
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take(),
@@ -9150,6 +9168,438 @@ mod tests {
                 received, b"xMSG\r",
                 "Queue Change::Message to plain shell with half_written=true must still deliver exact xMSG+CR (got {received:?})"
             );
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum BarrierPoint {
+        BeforeDeliverForward,
+        BeforeReadyForward,
+    }
+
+    #[test]
+    fn window_preflight_to_lock_human_key_must_not_send_and_keeps_key() {
+        run_window_barrier_proxy_case("wb-key", BarrierPoint::BeforeDeliverForward, Some(true));
+    }
+
+    #[test]
+    fn window_preflight_to_lock_without_human_key_control_delivers_once() {
+        run_window_barrier_proxy_case("wb-key-ctrl", BarrierPoint::BeforeDeliverForward, None);
+    }
+
+    #[test]
+    fn window_delivery_ready_permission_wait_before_proceed_must_not_send() {
+        run_window_barrier_proxy_case("wb-blocked", BarrierPoint::BeforeReadyForward, Some(false));
+    }
+
+    #[test]
+    fn window_delivery_ready_without_state_change_control_delivers_once() {
+        run_window_barrier_proxy_case("wb-blocked-ctrl", BarrierPoint::BeforeReadyForward, None);
+    }
+
+    fn run_window_barrier_proxy_case(
+        label: &str,
+        point: BarrierPoint,
+        mutate_human_key: Option<bool>,
+    ) {
+        use crate::deliver::{Answer, Draft, For, Message};
+        use crate::loops::LoopTabPort;
+        use std::os::unix::fs::DirBuilderExt;
+
+        let capture = CaptureFile::new(label);
+        let state = Arc::new(DaemonState::new());
+        let info = spawn_empty_msg_capture_box(&state, &capture);
+        let session = state.get_managed(info.id).expect("session");
+        let port = state.loop_tab_port(info.id).expect("port");
+        let pgid = port.observe().live_job.expect("live_job").job_id as i32;
+        let (real_guard, real_stop, real_server) =
+            spawn_test_daemon_socket(Arc::clone(&state), &format!("{label}-real"));
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let proxy_guard = (0..64)
+            .find_map(|_| {
+                let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                let dir = PathBuf::from(format!("/tmp/rlb-{}-{n}", std::process::id()));
+                match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                    Ok(()) => Some(SocketDirGuard {
+                        sock: dir.join("p.sock"),
+                        dir,
+                    }),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("create 0700 barrier proxy dir: {e}"),
+                }
+            })
+            .expect("allocate unique 0700 barrier proxy dir within 64 attempts");
+        let listener = UnixListener::bind(&proxy_guard.sock).expect("bind barrier proxy");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking barrier proxy");
+
+        let reached = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let reached_srv = Arc::clone(&reached);
+        let release_srv = Arc::clone(&release);
+        let proxy_stop = Arc::new(AtomicBool::new(false));
+        let proxy_stop_srv = Arc::clone(&proxy_stop);
+        let real_sock = real_guard.sock.clone();
+        let outer_deadline = Instant::now() + Duration::from_secs(8);
+
+        let wait_release = move |stop_w: &AtomicBool, rel: &(Mutex<bool>, Condvar)| {
+            let dl = (Instant::now() + Duration::from_secs(3)).min(outer_deadline);
+            let mut g = rel.0.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*g && !stop_w.load(Ordering::Acquire) {
+                let now = Instant::now();
+                if now >= dl {
+                    break;
+                }
+                g = rel
+                    .1
+                    .wait_timeout(g, dl - now)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        };
+
+        let proxy = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !proxy_stop_srv.load(Ordering::Acquire) && Instant::now() < outer_deadline {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        let Ok(upstream) = UnixStream::connect(&real_sock) else {
+                            continue;
+                        };
+                        let _ = client.set_nonblocking(false);
+                        let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+                        let _ = client.set_write_timeout(Some(Duration::from_secs(3)));
+                        let _ = upstream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = upstream.set_write_timeout(Some(Duration::from_secs(3)));
+                        let reached_w = Arc::clone(&reached_srv);
+                        let release_w = Arc::clone(&release_srv);
+                        let stop_w = Arc::clone(&proxy_stop_srv);
+                        workers.push(thread::spawn(move || {
+                            let Ok(client_clone) = client.try_clone() else {
+                                return;
+                            };
+                            let Ok(upstream_clone) = upstream.try_clone() else {
+                                return;
+                            };
+                            let mut requests = BufReader::new(client_clone);
+                            let mut answers = BufReader::new(upstream_clone);
+                            let (mut client, mut upstream) = (client, upstream);
+                            let (mut req_line, mut resp_line) = (String::new(), String::new());
+                            while !stop_w.load(Ordering::Acquire) && Instant::now() < outer_deadline
+                            {
+                                match requests.read_line(&mut req_line) {
+                                    Ok(0) => break,
+                                    Ok(_) => {
+                                        let is_deliver =
+                                            req_line.contains(r#""op":"deliver_message""#);
+                                        if matches!(point, BarrierPoint::BeforeDeliverForward)
+                                            && is_deliver
+                                        {
+                                            *reached_w
+                                                .0
+                                                .lock()
+                                                .unwrap_or_else(PoisonError::into_inner) = true;
+                                            reached_w.1.notify_all();
+                                            wait_release(&stop_w, &release_w);
+                                        }
+                                        if upstream.write_all(req_line.as_bytes()).is_err()
+                                            || upstream.flush().is_err()
+                                        {
+                                            break;
+                                        }
+                                        match answers.read_line(&mut resp_line) {
+                                            Ok(0) => break,
+                                            Ok(_) => {
+                                                if resp_line.contains(r#""kind":"delivery_ready""#)
+                                                {
+                                                    if matches!(
+                                                        point,
+                                                        BarrierPoint::BeforeReadyForward
+                                                    ) {
+                                                        *reached_w.0.lock().unwrap_or_else(
+                                                            PoisonError::into_inner,
+                                                        ) = true;
+                                                        reached_w.1.notify_all();
+                                                        wait_release(&stop_w, &release_w);
+                                                    }
+                                                    if client
+                                                        .write_all(resp_line.as_bytes())
+                                                        .is_err()
+                                                        || client.flush().is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                    let mut dec_line = String::new();
+                                                    let dec_ok = loop {
+                                                        if stop_w.load(Ordering::Acquire)
+                                                            || Instant::now() >= outer_deadline
+                                                        {
+                                                            break false;
+                                                        }
+                                                        match requests.read_line(&mut dec_line) {
+                                                            Ok(0) => break false,
+                                                            Ok(_) => break true,
+                                                            Err(e)
+                                                                if e.kind()
+                                                                    == io::ErrorKind::WouldBlock
+                                                                    || e.kind()
+                                                                        == io::ErrorKind::TimedOut =>
+                                                            {
+                                                                continue;
+                                                            }
+                                                            Err(_) => break false,
+                                                        }
+                                                    };
+                                                    if !dec_ok
+                                                        || upstream
+                                                            .write_all(dec_line.as_bytes())
+                                                            .is_err()
+                                                        || upstream.flush().is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                    resp_line.clear();
+                                                    match answers.read_line(&mut resp_line) {
+                                                        Ok(0) | Err(_) => break,
+                                                        Ok(_) => {}
+                                                    }
+                                                }
+                                            }
+                                            Err(_) => break,
+                                        }
+                                        if client.write_all(resp_line.as_bytes()).is_err()
+                                            || client.flush().is_err()
+                                        {
+                                            break;
+                                        }
+                                        req_line.clear();
+                                        resp_line.clear();
+                                    }
+                                    Err(e)
+                                        if e.kind() == io::ErrorKind::WouldBlock
+                                            || e.kind() == io::ErrorKind::TimedOut =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let client = Arc::new(
+            crate::daemon_client::DaemonClient::connect_any_version(&proxy_guard.sock)
+                .expect("connect barrier client"),
+        );
+        let queue = crate::tab_input::Queue::new(&client, info.id, Arc::new(NoopTabHeard));
+        let seq_before = state.get_transport(info.id).expect("t").user_input_seq();
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let msg = Message {
+            text: "MSG".into(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now(),
+            whom: For::Anyone,
+            met: Default::default(),
+        };
+        queue
+            .put(crate::tab_input::Change::Message {
+                message: msg,
+                reply: reply_tx,
+            })
+            .expect("enqueue barrier Change::Message");
+
+        let hit_barrier = {
+            let dl = Instant::now() + Duration::from_secs(3);
+            let mut g = reached.0.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*g {
+                let now = Instant::now();
+                if now >= dl {
+                    break;
+                }
+                g = reached
+                    .1
+                    .wait_timeout(g, dl - now)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            *g
+        };
+
+        if let Some(send_key) = mutate_human_key {
+            if send_key {
+                assert!(matches!(
+                    state.test_dispatch_write_user(info.id, b"x"),
+                    DaemonResponse::Ok
+                ));
+            } else {
+                session
+                    .transport
+                    .terminal()
+                    .test_apply_osc_status("state=blocked:app=claude-code", Some(pgid));
+            }
+        }
+        {
+            *release.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            release.1.notify_all();
+        }
+
+        let ans = reply_rx
+            .recv_timeout(Duration::from_secs(4))
+            .expect("barrier reply");
+        let expected_ctrl = b"\x1b[200~MSG\x1b[201~\r";
+        let received = match mutate_human_key {
+            Some(true) => capture.wait_for_len(1, Duration::from_secs(2)),
+            Some(false) => capture.wait_for_len(1, Duration::from_millis(200)),
+            None => capture.wait_for_len(expected_ctrl.len(), Duration::from_secs(2)),
+        };
+        let seq_after = state.get_transport(info.id).expect("t").user_input_seq();
+
+        drop(queue);
+        drop(client);
+        proxy_stop.store(true, Ordering::Release);
+        let _ = proxy.join();
+        real_stop.store(true, Ordering::Release);
+        let _ = real_server.join();
+        state.shutdown();
+        drop(proxy_guard);
+        drop(real_guard);
+
+        assert!(hit_barrier, "proxy must have reached barrier point");
+        match mutate_human_key {
+            Some(true) => {
+                assert_eq!(seq_after, seq_before + 1);
+                assert!(
+                    matches!(ans, Answer::Not { .. }),
+                    "human key between window look and daemon lock must refuse delivery (got {ans:?})"
+                );
+                assert_eq!(
+                    received, b"x",
+                    "PTY must receive ONLY human key b\"x\" with 0 programmatic bytes"
+                );
+            }
+            Some(false) => {
+                assert_eq!(seq_after, seq_before);
+                assert!(
+                    matches!(ans, Answer::Not { .. }),
+                    "permission wait (Blocked) arriving before Proceed must refuse delivery (got {ans:?})"
+                );
+                assert!(
+                    received.is_empty(),
+                    "permission wait before Proceed must send 0 paste and 0 Enter (got {received:?})"
+                );
+            }
+            None => {
+                assert_eq!(seq_after, seq_before);
+                assert_eq!(ans, Answer::Sent(Draft::None));
+                assert_eq!(received, expected_ctrl);
+            }
+        }
+    }
+
+    #[test]
+    fn deliver_message_post_paste_job_generation_switch_must_not_send_enter() {
+        run_post_paste_switch_case("pp-gen", true);
+    }
+
+    #[test]
+    fn deliver_message_post_paste_without_switch_control_delivers_once() {
+        run_post_paste_switch_case("pp-gen-ctrl", false);
+    }
+
+    fn run_post_paste_switch_case(label: &str, switch_gen: bool) {
+        use crate::deliver::{Answer, Draft, For, Message};
+        use crate::loops::LoopTabPort;
+
+        let capture = CaptureFile::new(label);
+        let state = Arc::new(DaemonState::new());
+        let info = spawn_empty_msg_capture_box(&state, &capture);
+        let session = state.get_managed(info.id).expect("session");
+        let port = state.loop_tab_port(info.id).expect("port");
+        let before_job = port.observe().live_job.expect("live_job");
+        let (sock_guard, stop, server) =
+            spawn_test_daemon_socket(Arc::clone(&state), &format!("{label}-srv"));
+
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_fired_cb = Arc::clone(&hook_fired);
+        let sess_cb = Arc::clone(&session);
+        *session
+            .on_after_delivery_paste_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move || {
+            hook_fired_cb.store(true, Ordering::Release);
+            if switch_gen {
+                let term = sess_cb.transport.terminal();
+                term.set_test_suppress_auto_jobs(true);
+                term.test_set_root_leader_born(before_job.generation.wrapping_add(1));
+            }
+        }));
+
+        let client = Arc::new(
+            crate::daemon_client::DaemonClient::connect_any_version(&sock_guard.sock)
+                .expect("connect post-paste client"),
+        );
+        let queue = crate::tab_input::Queue::new(&client, info.id, Arc::new(NoopTabHeard));
+        let seq_before = state.get_transport(info.id).expect("t").user_input_seq();
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let msg = Message {
+            text: "MSG".into(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now(),
+            whom: For::Anyone,
+            met: Default::default(),
+        };
+        queue
+            .put(crate::tab_input::Change::Message {
+                message: msg,
+                reply: reply_tx,
+            })
+            .expect("enqueue post-paste Change::Message");
+
+        let ans = reply_rx
+            .recv_timeout(Duration::from_secs(4))
+            .expect("post-paste reply");
+        let expected_ctrl = b"\x1b[200~MSG\x1b[201~\r";
+        let received = capture.wait_for_len(expected_ctrl.len(), Duration::from_millis(500));
+        let seq_after = state.get_transport(info.id).expect("t").user_input_seq();
+
+        drop(queue);
+        drop(client);
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+        state.shutdown();
+        drop(sock_guard);
+
+        assert!(
+            hook_fired.load(Ordering::Acquire),
+            "on_after_delivery_paste_hook must have fired after paste"
+        );
+        assert_eq!(seq_after, seq_before);
+        if switch_gen {
+            assert!(
+                matches!(ans, Answer::Not { .. }),
+                "job generation switch between paste and Enter must refuse conservatively (got {ans:?})"
+            );
+            assert!(
+                !received.contains(&b'\r'),
+                "job generation switch between paste and Enter must send 0 Enter (got {received:?})"
+            );
+        } else {
+            assert_eq!(ans, Answer::Sent(Draft::None));
+            assert_eq!(received, expected_ctrl);
         }
     }
 }
