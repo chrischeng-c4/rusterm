@@ -16556,63 +16556,29 @@ mod tests {
 
     #[test]
     fn scheduler_wakes_and_delivers_once_when_buffered_human_enter_replays_on_lock_drop() {
-        use crate::loops::{BoxState, FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+        use crate::loops::{AgentStatus, BoxState, FileLoopStore, LoopStore, LoopTabPort};
 
         let (dir, store_path) = alloc_private_loop_store_dir("park-replay-cr");
         let human_received = dir.join("human-received");
+        let loop_paste_seen = dir.join("loop-paste-seen");
         let allow_echo = dir.join("allow-echo");
-        let human_received_s = human_received.to_string_lossy();
-        let allow_echo_s = allow_echo.to_string_lossy();
+        let allow_working = dir.join("allow-working");
+        let allow_done = dir.join("allow-done");
+        let rx_log = dir.join("pty-rx");
         let store = Arc::new(FileLoopStore::new(&store_path));
         let state = Arc::new(DaemonState::new());
-        let edge = "─".repeat(80);
-        let inner = format!(
-            "stty -echo -icanon -isig -icrnl min 0 time 20 || {{ printf '\\033[2;1H\\033[K❯ STTY_FAILED\\033[2;14H'; exit 1; }}; \
-             printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ \\r\\n%s\\r\\nready\\033[2;3H' '{edge}' '{edge}'; \
-             pre=$(dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
-             if [ \"$pre\" = '780d' ]; then \
-               printf '1' > '{human_received_s}'; \
-             else \
-               printf '\\033[2;1H\\033[K❯ PRE_MISMATCH\\033[2;15H'; \
-             fi; \
-             got=$(dd bs=1 count=22 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
-             if [ \"$got\" = '1b5b3230307e68656c6c6f206c6f6f701b5b3230317e' ]; then \
-               j=0; while [ ! -f '{allow_echo_s}' ] && [ $j -lt 500 ]; do sleep 0.01; j=$((j+1)); done; \
-               if [ -f '{allow_echo_s}' ]; then \
-                 printf '\\033[2;1H\\033[K❯ hello loop\\033[2;13H'; \
-               else \
-                 printf '\\033[2;1H\\033[K❯ ECHO_GATE_TIMEOUT\\033[2;20H'; \
-               fi; \
-             else \
-               printf '\\033[2;1H\\033[K❯ PASTE_MISMATCH\\033[2;17H'; \
-             fi; \
-             cr=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
-             if [ \"$cr\" = '0d' ]; then \
-               printf '\\033]7501;state=working:app=claude-code\\007\\033[2;1H\\033[K❯ \\033[2;3H'; \
-             fi; \
-             exec /bin/cat"
-        );
-        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
-            "-c",
-            "set -m; /bin/sh -c \"$1\" rusterm-fg",
-            "rusterm-shell",
-            &inner,
-        ]);
-        options.alone();
-        let info = state
-            .spawn_session(SpawnSessionRequest::from_options(
-                "ws".into(),
-                options,
-                false,
-            ))
-            .expect("spawn replay-cr responder");
-        let before = wait_for_responder_ready(&state, &info, true);
-        state.set_loop_question_state(info.id, QuestionState::None);
-        state.set_loop_conversation_producer(
-            info.id,
-            Some(Arc::new(|_job| Some("conv-replay-cr".to_owned()))),
+        let (info, before) = spawn_human_turn_responder_with_echo_gate(
+            &state,
+            &human_received,
+            &loop_paste_seen,
+            &allow_working,
+            &allow_done,
+            &rx_log,
+            Some(&allow_echo),
+            "conv-replay-cr",
         );
         let managed = state.get_managed(info.id).expect("managed");
+        let term = Arc::clone(managed.transport.terminal());
         let port = state.loop_tab_port(info.id).expect("port");
 
         // Form a real HalfLine before parking the due loop.
@@ -16675,6 +16641,7 @@ mod tests {
             "human-received marker must NOT exist before delivery lock is dropped"
         );
 
+        let w_before_drop = handle.wake_count();
         // Drop guard to replay buffered CR (NO new OSC, NO clock move, NO manual wake).
         drop(guard);
         let human_dl = Instant::now() + Duration::from_secs(2);
@@ -16700,25 +16667,71 @@ mod tests {
             before.report_seq,
             "replayed human CR must not emit a new OSC status report"
         );
+
+        // §2 contract: scheduler wakes and re-evaluates without OSC/manual wake,
+        // yet keeps ZERO paste / ZERO delivery while the replayed human turn has
+        // not yet completed on the same foreground job.
+        let wake_dl = Instant::now() + Duration::from_secs(2);
+        while handle.wake_count() == w_before_drop && Instant::now() < wake_dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let woke_on_replay = handle.wake_count() > w_before_drop;
+        let parked_on_replay = handle.wait_until_parked(Duration::from_secs(2));
+        let early_paste = loop_paste_seen.exists() || term.test_guard_span_count() > 0;
+        let rx_on_stale = fs::read(&rx_log).unwrap_or_default();
+        let delivered_on_stale = delivered_count_in_store(&store, &loop_id);
         fs::write(&allow_echo, b"1").expect("release echo gate");
 
+        // Now emit real same-job Working -> Done and verify exactly one delivery.
+        fs::write(&allow_working, b"1").expect("allow working");
+        let work_dl = Instant::now() + Duration::from_secs(2);
+        while port.observe().status != Some(AgentStatus::Working) && Instant::now() < work_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let working_obs = port.observe();
+        let parked_during_work = handle.wait_until_parked(Duration::from_secs(2));
+        let delivered_during_work = delivered_count_in_store(&store, &loop_id);
+
+        fs::write(&allow_done, b"1").expect("allow done");
         let deliver_dl = Instant::now() + Duration::from_secs(2);
-        while port.observe().report_seq == before.report_seq && Instant::now() < deliver_dl {
+        while delivered_count_in_store(&store, &loop_id) == 0 && Instant::now() < deliver_dl {
             thread::sleep(Duration::from_millis(10));
         }
         let seq_after = port.observe().report_seq;
         handle.stop_and_join();
         let delivered = delivered_count_in_store(&store, &loop_id);
         state.shutdown();
+        let _ = fs::remove_file(&rx_log);
+        let _ = fs::remove_file(&allow_done);
+        let _ = fs::remove_file(&allow_working);
         let _ = fs::remove_file(&allow_echo);
+        let _ = fs::remove_file(&loop_paste_seen);
         let _ = fs::remove_file(&human_received);
         let _ = fs::remove_file(&store_path);
         let _ = fs::remove_dir(&dir);
 
+        assert!(
+            woke_on_replay,
+            "replayed buffered human CR clearing HalfLine must wake scheduler without manual wake or OSC"
+        );
+        assert!(parked_on_replay);
+        assert!(
+            !early_paste
+                && !rx_on_stale
+                    .windows(22)
+                    .any(|w| w == b"\x1b[200~hello loop\x1b[201~"),
+            "replayed human CR under stale Done must NOT paste early (rx={rx_on_stale:?})"
+        );
+        assert_eq!(delivered_on_stale, 0);
+        assert_eq!(working_obs.status, Some(AgentStatus::Working));
+        assert!(working_obs.report_seq > before.report_seq);
+        assert!(parked_during_work);
+        assert_eq!(delivered_during_work, 0);
         assert_eq!(
             delivered, 1,
             "scheduler must wake and deliver once after buffered human CR replays on lock drop"
         );
+        assert!(seq_after > working_obs.report_seq);
         assert!(seq_after > before.report_seq);
     }
 
