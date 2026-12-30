@@ -6,7 +6,9 @@ Issue [#508](https://github.com/chrischeng-c4/rusterm/issues/508), part of epic
 [#414](https://github.com/chrischeng-c4/rusterm/issues/414), and
 [#422](https://github.com/chrischeng-c4/rusterm/issues/422).
 
-> **Status: design in progress (not yet implemented or available).**
+> **Status: implemented locally, not yet verified on real interactive `agy`.**
+> The 2026-12-30 headless `agy` 1.6.5 check invoked `tools/call` 0 times; do
+> not claim end-to-end real-CLI support yet.
 
 On 2026-12-30 the owner approved a **send-only** scope: a newly launched
 interactive `agy` tab is planned to reply to another tab through
@@ -93,17 +95,20 @@ rusterm wt new --agent agy / rusterm tab open --cwd <dir> --agent agy / Rush 0.9
 
 ### Dedicated send-only MCP stdio server
 
-This design adds a dedicated send-only sub-mode, `rusterm mcp --send-only`,
-independent from the full `rusterm mcp` server (`src/mcp.rs`, `src/cli.rs`).
+This feature adds a dedicated send-only sub-mode, `rusterm mcp --send-only`,
+independent from the full `rusterm mcp` server (`src/mcp.rs`, `src/cli.rs`,
+implemented in `src/agy_msg_mcp.rs`).
 The existing `rusterm mcp` command takes no `serve` subcommand (only no
 arguments or `--help`/`-h`), so `--send-only` is added as a standalone flag for
 this mode.
 
-The candidate MCP configuration file written under Rusterm's `agy` integration
-folder is `<data>/agent-start/agy/.agents/mcp_config.json`, exposing only
-`rusterm_send_message`.
+The managed MCP configuration file written under Rusterm's `agy` integration
+folder is `<data>/agent-start/agy/.agents/mcp_config.json`, using the dedicated
+server key **`"rusterm-agy-send"`** (separate from a user's own `"rusterm"`
+entry), with `args: ["mcp", "--send-only"]`,
+`enabledTools: ["rusterm_send_message"]`, and `eager: true`.
 
-Planned contract:
+Contract:
 
 1. **Tool advertisement (`tools/list`)**: returns **only**
    `rusterm_send_message`. No other tool is listed, even when `RUSTERM_HIVE=1`
@@ -135,14 +140,21 @@ by the server process — never from tool arguments provided by the model:
 - Client-supplied identity or routing override fields (`_caller`,
   `from_session_id`, `from_label`, `caller_workspace`) are rejected by schema
   validation and stripped before sending any RPC request.
-- The server attaches `_caller` (`session_id`, `profile_id`) using the existing
-  `cli::add_caller` check, which requires `RUSTERM_SOCKET` to match
-  `RUSTERM_TAB_SOCKET`.
-- **Fail closed when unowned**: if the send-only server runs without valid
-  tab-owner environment variables (`RUSTERM_SOCKET` / `RUSTERM_TAB_SOCKET`
-  mismatch, missing `RUSTERM_PROFILE_ID`, or missing/invalid
-  `RUSTERM_SESSION_ID`), it must refuse the call with `not_done` rather than
-  acting as an external client or guessing another tab.
+- The server derives and attaches:
+  - `from_session_id` (verified `u64` from `RUSTERM_SESSION_ID`)
+  - `_caller` (`session_id`, `profile_id` from `RUSTERM_SESSION_ID` and `RUSTERM_PROFILE_ID`)
+  - `caller_workspace` (from `RUSTERM_WORKSPACE` when non-empty, only after socket ownership passes)
+  - Never sets `from_label` (the window derives the live sender label from `from_session_id`, so tab renames stay accurate).
+- **Current implementation (socket binding)**: `src/agy_msg_mcp.rs` requires
+  `RUSTERM_TAB_SOCKET` to be present, non-empty, and match the resolved socket,
+  requires `RUSTERM_PROFILE_ID` to be non-blank, and requires
+  `RUSTERM_SESSION_ID` to parse as `u64`. Missing or mismatched values fail
+  closed with `not_done`. However, `run_stdio()` currently resolves the socket
+  via `cli::socket_path()`, which still falls back to the default socket when
+  `RUSTERM_SOCKET` is unset or blank.
+- **Required but not yet implemented (review acceptance)**: refuse the call
+  with `not_done` whenever `RUSTERM_SOCKET` itself is missing or blank, never
+  falling back to the default socket.
 
 ### Existing `msg.send` operation and delivery semantics
 
@@ -150,28 +162,50 @@ The send-only server reuses the existing `msg.send` control-plane method
 ([control-plane.md](control-plane.md)) and its delivery/draft protection rules
 ([message-and-draft.md](message-and-draft.md)):
 
-- **Recipients and errors**: preserves existing rules for numeric `session_id`,
-  tab UUID (`tab_id`), `<tab-name>`, `<workspace>:<tab-name>`, and `@all`,
-  including `ambiguous_target` errors and unavailable/not-started tabs.
-- **Single delivery and sender label**: a delivered message arrives once with
-  the sender label derived from the calling tab.
-- **Refusal (`not_done`)**: validation errors, refused targets, or explicit
-  `outcome: "not_done"` responses return `isError: true` with
-  `structuredContent: { "outcome": "not_done", "error": ... }`.
-- **Cancellation**: `notifications/cancelled` for an in-flight call must be
-  handled accurately without claiming delivery succeeded and without resending.
-  If the request was already sent to the control socket before cancellation, the
-  result is uncertain unless the window explicitly reports `not_done`.
-- **Uncertain result (`unknown`)**: timeout, broken socket, unreadable reply, or
-  any window error with `outcome: "unknown"` (including a message that may have
-  been submitted) returns `isError: true` with
-  `structuredContent: { "outcome": "unknown", "error": ... }`.
-- **Timeout budget**: uses `Patience::of_a_tool()` (45 s) so the tool returns
-  `unknown` before typical 60 s MCP client timeouts.
-- **Never resend automatically**: the server performs at most one `msg.send`
-  request per tool call. It never retries automatically and never suggests or
-  executes a fallback terminal command (such as typing `rusterm msg send` into a
-  terminal).
+- **Current implementation**:
+  - **Single recipient only (`@all` rejected)**: accepts a single destination
+    tab selector (numeric `session_id`, tab UUID `tab_id`, `<tab-name>`, or
+    `<workspace>:<tab-name>`). Rejects `@all` (case/whitespace variants),
+    blank/empty targets, and control/multiline targets with `not_done` and zero
+    socket writes.
+  - **Single delivery and sender label**: forwards `msg.send` at most once per
+    call with derived `from_session_id`, `_caller`, and optional
+    `caller_workspace` (no `from_label`).
+  - **Refusal (`not_done`) and uncertain result (`unknown`)**: explicit
+    `outcome: "not_done"` returns `not_done`; explicit `outcome: "unknown"`,
+    legacy uncertain errors matched by `caller::Outcome::of_an_older_window`,
+    unreadable replies, dropped connections, timeouts, and response lines
+    exceeding the 1 MiB limit (`control::MAX_LINE_BYTES`) return `unknown`.
+    Never resends automatically and never outputs a fallback terminal command.
+  - **Cancellation (partial)**: a single bounded FIFO worker (`MAX_QUEUE = 16`)
+    lets the stdin loop handle `ping` and `notifications/cancelled`
+    immediately, shutting down the cloned UDS stream outside the lock for
+    matching active calls and removing matching queued calls.
+  - **Timeout (socket I/O only)**: applies the 45 s tool timeout
+    (`control::limits().tool`) to socket write/read once a job starts running.
+  - **Synthetic test coverage**: local unit and stdio tests verify tool
+    surface, caller derivation, rejection of `@all`/blank/multiline/spoofed
+    fields, legacy error mapping, 1 MiB line cap, basic cancellation shutdown,
+    and `start_hook` verification/preservation. Real interactive `agy` checks
+    remain unverified (`tools/call` was 0 in the 2026-12-30 headless `agy` 1.6.5
+    run).
+
+- **Required but not yet implemented (review acceptance items)**:
+  1. **Strict `RUSTERM_SOCKET` requirement**: reject missing or blank
+     `RUSTERM_SOCKET` with `not_done` instead of falling back to the default
+     socket.
+  2. **Nested `deliveries` status classification**:
+     - Only a single `deliveries[0].status == "delivered"` counts as success (`isError: false`).
+     - `failed` preserves the reported failure reason (`not_done` unless explicitly uncertain).
+     - `starting` means queued for a not-started tab: not yet confirmed delivered, and **must not be resent**.
+     - Missing, malformed, or multi-entry `deliveries` reports `unknown`.
+  3. **Queue-inclusive 45 s deadline**: the 45 s tool timeout must include
+     queue wait time; a job that times out while still queued before sending
+     must not be sent later.
+  4. **Cancellation vs. reply race**: a cancellation that takes effect after
+     bytes were written and before the result is confirmed must not claim
+     delivery succeeded (`isError: false`); report `unknown` unless the window
+     explicitly confirms `not_done`.
 
 ## Compatibility with existing start hook, settings, and trust
 

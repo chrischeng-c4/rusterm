@@ -131,12 +131,14 @@ model.
 
 ### Pending layout hypothesis: left-side Command Center split
 
-> **Status: unverified hypothesis (not measured, not yet supported).**
+> **Status: synthetic tests verified; real layout and colors still unverified.**
 
 A peer report notes that when a left-side Command Center layout is open, Codex
-may shift its input prompt `›` to the right of a vertical divider `│`. Because
-that layout and its exact colors have not been measured here, Rusterm must not
-claim support for it yet.
+may shift its input prompt `›` to the right of a vertical divider `│`. Synthetic
+VT100 unit and `deliver_agent` tests now cover this split-pane path (excluding
+only completely blank undrawn trailing rows at the bottom of the screen). The
+real Codex Command Center layout and exact colors have **not** been measured
+yet, so real-world support remains unverified.
 
 Design criteria before supporting any split-column receive layout (applicable
 to existing [#442](https://github.com/chrischeng-c4/rusterm/issues/442) and
