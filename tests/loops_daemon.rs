@@ -579,3 +579,430 @@ fn manual_run_now_blocked_on_second_observe_preserves_existing_pending_catchup()
     assert_eq!(rec.missed_count, 3);
     assert!(rec.attempts.is_empty());
 }
+
+#[test]
+fn barrier_restart_blocks_same_job_old_done_even_after_removing_original_loop() {
+    let dir = TempDir::new("barrier-restart-same-job");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+    let b = engine
+        .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
+        .expect("add b");
+
+    let port = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 100), path.clone());
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let res = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port)
+        .expect("deliver a on job A seq 100");
+    assert_eq!(res.outcome.attempt.outcome, AttemptOutcome::Delivered);
+
+    // Remove the original delivered loop `a` and persist the snapshot.
+    let _ = driver.engine_mut().remove(&a.id).expect("remove a");
+    store
+        .save(&driver.engine().snapshot())
+        .expect("save after removing a");
+
+    let loaded = FileLoopStore::new(&path).load().expect("reload");
+    let mut restarted = LoopEngine::new();
+    restarted
+        .recover_after_restart(loaded.snapshot)
+        .expect("recover");
+
+    // Same job A with Done(100) or earlier Done(50) must stay blocked.
+    assert!(matches!(
+        restarted.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 100)),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert!(matches!(
+        restarted.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 50)),
+        Ok(GateDecision::Wait { .. })
+    ));
+
+    // Only a newer normal Working(101) -> Done(102) on job A releases `b`.
+    let mut work = ready_obs("tab-1", "conv-1", job(5, 1), 101);
+    work.status = Some(AgentStatus::Working);
+    let _ = restarted.evaluate_gate(&b.id, &work);
+    assert_eq!(
+        restarted.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 102)),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        })
+    );
+}
+
+#[test]
+fn barrier_restart_allows_new_verified_job_after_fresh_working_done_from_seq_one() {
+    let dir = TempDir::new("barrier-restart-new-job");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+    let b = engine
+        .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
+        .expect("add b");
+
+    let port = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 100), path.clone());
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let res = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port)
+        .expect("deliver a on job A seq 100");
+    assert_eq!(res.outcome.attempt.outcome, AttemptOutcome::Delivered);
+
+    let loaded = FileLoopStore::new(&path).load().expect("reload");
+    let mut restarted = LoopEngine::new();
+    restarted
+        .recover_after_restart(loaded.snapshot)
+        .expect("recover");
+
+    // Same job A old Done(100) must stay blocked.
+    assert!(matches!(
+        restarted.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 100)),
+        Ok(GateDecision::Wait { .. })
+    ));
+
+    // New verified job B (same conversation, different pgid/generation) resets seq to 1.
+    // Bare Done(1) without fresh Working on job B must stay Wait.
+    assert!(matches!(
+        restarted.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(9, 2), 1)),
+        Ok(GateDecision::Wait { .. })
+    ));
+
+    // Working(2) on job B must stay Wait (not Done yet).
+    let mut work_b = ready_obs("tab-1", "conv-1", job(9, 2), 2);
+    work_b.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        restarted.evaluate_gate(&b.id, &work_b),
+        Ok(GateDecision::Wait { .. })
+    ));
+
+    // Fresh Done(3) on the SAME job B MUST allow loop `b` (not permanently
+    // blocked by job A's old seq 100).
+    assert_eq!(
+        restarted.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(9, 2), 3)),
+        Ok(GateDecision::Allow {
+            live_job: job(9, 2)
+        }),
+        "new verified job B with fresh Working(2)->Done(3) must not be permanently blocked by job A's seq 100"
+    );
+}
+
+#[test]
+fn barrier_restart_working_on_job_b_cannot_unlock_done_on_job_c_or_reused_pgid() {
+    let dir = TempDir::new("barrier-restart-mixed-job");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+    let b = engine
+        .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
+        .expect("add b");
+
+    let port = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 100), path.clone());
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let res = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port)
+        .expect("deliver a on job A seq 100");
+    assert_eq!(res.outcome.attempt.outcome, AttemptOutcome::Delivered);
+
+    let loaded = FileLoopStore::new(&path).load().expect("reload");
+    let mut restarted = LoopEngine::new();
+    restarted
+        .recover_after_restart(loaded.snapshot)
+        .expect("recover");
+
+    // Job B emits Working(2).
+    let mut work_b = ready_obs("tab-1", "conv-1", job(9, 2), 2);
+    work_b.status = Some(AgentStatus::Working);
+    let _ = restarted.evaluate_gate(&b.id, &work_b);
+
+    // Same PGID 9 with different birth/generation 3 sending Done(3) must stay Wait.
+    assert!(matches!(
+        restarted.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(9, 3), 3)),
+        Ok(GateDecision::Wait { .. })
+    ));
+
+    // Different PGID 11 / generation 4 sending Done(3) must stay Wait.
+    assert!(matches!(
+        restarted.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(11, 4), 3)),
+        Ok(GateDecision::Wait { .. })
+    ));
+}
+
+#[test]
+fn barrier_restart_after_new_job_b_delivery_does_not_reinject_old_job_a_seq() {
+    let dir = TempDir::new("barrier-restart-job-b-seq");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+    let b = engine
+        .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
+        .expect("add b");
+    let c = engine
+        .add(&caller(), spec("tab-1", "conv-1", "c", "three", 60_000), 0)
+        .expect("add c");
+
+    let port_a = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 100), path.clone());
+    let mut driver1 = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let res_a = driver1
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port_a)
+        .expect("deliver a on job A seq 100");
+    assert_eq!(res_a.outcome.attempt.outcome, AttemptOutcome::Delivered);
+
+    // Remove old loop `a` and persist before restart #1.
+    let _ = driver1.engine_mut().remove(&a.id).expect("remove a");
+    store
+        .save(&driver1.engine().snapshot())
+        .expect("save without a");
+
+    let loaded1 = FileLoopStore::new(&path).load().expect("reload 1");
+    let mut eng2 = LoopEngine::new();
+    eng2.recover_after_restart(loaded1.snapshot)
+        .expect("recover 1");
+
+    // Job B emits Working(2) -> Done(3) and delivers `b` at seq=3.
+    let mut work_b = ready_obs("tab-1", "conv-1", job(9, 2), 2);
+    work_b.status = Some(AgentStatus::Working);
+    let _ = eng2.evaluate_gate(&b.id, &work_b);
+    let port_b = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(9, 2), 3), path.clone());
+    let mut driver2 = DaemonLoopDriver::new(eng2, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let res_b = driver2
+        .deliver_due_once(&b.id, AttemptSource::Scheduled, 120_000, &port_b)
+        .expect("deliver b on job B seq 3");
+    assert_eq!(res_b.outcome.attempt.outcome, AttemptOutcome::Delivered);
+
+    // Restart #2: B's old Done(3) stays Wait; B's fresh Working(4)->Done(5) MUST Allow.
+    let loaded2 = FileLoopStore::new(&path).load().expect("reload 2");
+    let mut eng3 = LoopEngine::new();
+    eng3.recover_after_restart(loaded2.snapshot)
+        .expect("recover 2");
+    assert!(matches!(
+        eng3.evaluate_gate(&c.id, &ready_obs("tab-1", "conv-1", job(9, 2), 3)),
+        Ok(GateDecision::Wait { .. })
+    ));
+    let mut work_b2 = ready_obs("tab-1", "conv-1", job(9, 2), 4);
+    work_b2.status = Some(AgentStatus::Working);
+    let _ = eng3.evaluate_gate(&c.id, &work_b2);
+    assert_eq!(
+        eng3.evaluate_gate(&c.id, &ready_obs("tab-1", "conv-1", job(9, 2), 5)),
+        Ok(GateDecision::Allow {
+            live_job: job(9, 2)
+        }),
+        "old job A seq 100 must not be re-injected over job B's barrier after restart #2"
+    );
+}
+
+#[test]
+fn barrier_restart_legacy_schema_without_delivered_job_stays_conservative() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = TempDir::new("barrier-restart-legacy");
+    let path = dir.path().join("loops.json");
+
+    // Legacy v2 barrier record with no `delivered_job` field, using `rusterm-test`.
+    let legacy = serde_json::json!({
+        "version": 2,
+        "records": [{
+            "id": "loop-legacy-1",
+            "binding": {
+                "channel": "rusterm-test",
+                "profile": "default",
+                "tab_id": "tab-1",
+                "conversation_id": "conv-1"
+            },
+            "label": "legacy",
+            "prompt": "hello",
+            "interval_ms": 60000,
+            "next_due_ms": 60000,
+            "orig_due_ms": null,
+            "missed_count": 0,
+            "waiting_reason": null,
+            "paused_individual": false,
+            "paused_by_global": false,
+            "pending_review": false,
+            "last_delivered_report_seq": 100,
+            "attempts": []
+        }],
+        "tab_holds": [],
+        "tab_barriers": [{
+            "channel": "rusterm-test",
+            "profile": "default",
+            "tab_id": "tab-1",
+            "delivered_report_seq": 100
+        }]
+    });
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .expect("create 0600 legacy v2 store");
+    std::io::Write::write_all(
+        &mut file,
+        serde_json::to_string(&legacy).unwrap().as_bytes(),
+    )
+    .expect("write legacy v2");
+    drop(file);
+
+    let loaded = FileLoopStore::new(&path).load().expect("load legacy v2");
+    let mut restarted = LoopEngine::new();
+    restarted
+        .recover_after_restart(loaded.snapshot)
+        .expect("recover legacy v2");
+
+    // Unknown/legacy delivered_job must stay conservative even on job B Working(2)->Done(3).
+    let mut work_b = ready_obs("tab-1", "conv-1", job(9, 2), 2);
+    work_b.status = Some(AgentStatus::Working);
+    let _ = restarted.evaluate_gate("loop-legacy-1", &work_b);
+    assert!(matches!(
+        restarted.evaluate_gate("loop-legacy-1", &ready_obs("tab-1", "conv-1", job(9, 2), 3)),
+        Ok(GateDecision::Wait { .. })
+    ));
+}
+
+#[test]
+fn barrier_restart_unknown_hold_never_cleared_by_switching_to_job_b() {
+    let dir = TempDir::new("barrier-restart-hold");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut eng = LoopEngine::new();
+    let a = eng
+        .add(&caller(), spec("tab-1", "conv-1", "a2", "one", 60_000), 0)
+        .expect("add a2");
+    let port = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 100), path.clone());
+    port.set_enter_confirm(EnterConfirm::Unknown);
+    let mut driver = DaemonLoopDriver::new(eng, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let res = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port)
+        .expect("deliver unknown");
+    assert_eq!(
+        res.outcome.attempt.outcome,
+        AttemptOutcome::UnknownAfterCrash
+    );
+
+    let loaded = FileLoopStore::new(&path).load().expect("reload hold");
+    let mut restarted = LoopEngine::new();
+    restarted
+        .recover_after_restart(loaded.snapshot)
+        .expect("recover hold");
+    let mut work_b = ready_obs("tab-1", "conv-1", job(9, 2), 2);
+    work_b.status = Some(AgentStatus::Working);
+    let _ = restarted.evaluate_gate(&a.id, &work_b);
+    assert!(matches!(
+        restarted.evaluate_gate(&a.id, &ready_obs("tab-1", "conv-1", job(9, 2), 3)),
+        Ok(GateDecision::Wait { .. })
+    ));
+}
+
+#[test]
+fn barrier_restart_isolates_same_tab_uuid_across_profiles() {
+    let dir = TempDir::new("barrier-restart-profile");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let shared_tab = "11111111-1111-4111-8111-111111111111";
+
+    let caller_default = CallerContext {
+        channel: "rusterm-test".into(),
+        profile: "default".into(),
+        verified: true,
+    };
+    let caller_work = CallerContext {
+        channel: "rusterm-test".into(),
+        profile: "work".into(),
+        verified: true,
+    };
+    let a = engine
+        .add(
+            &caller_default,
+            NewLoopSpec {
+                binding: LoopBinding {
+                    channel: "rusterm-test".into(),
+                    profile: "default".into(),
+                    tab_id: shared_tab.into(),
+                    conversation_id: "conv-1".into(),
+                },
+                label: "default-a".into(),
+                prompt: "one".into(),
+                interval_ms: 60_000,
+            },
+            0,
+        )
+        .expect("add default a");
+    let b = engine
+        .add(
+            &caller_default,
+            NewLoopSpec {
+                binding: LoopBinding {
+                    channel: "rusterm-test".into(),
+                    profile: "default".into(),
+                    tab_id: shared_tab.into(),
+                    conversation_id: "conv-1".into(),
+                },
+                label: "default-b".into(),
+                prompt: "two".into(),
+                interval_ms: 60_000,
+            },
+            0,
+        )
+        .expect("add default b");
+    let w = engine
+        .add(
+            &caller_work,
+            NewLoopSpec {
+                binding: LoopBinding {
+                    channel: "rusterm-test".into(),
+                    profile: "work".into(),
+                    tab_id: shared_tab.into(),
+                    conversation_id: "conv-1".into(),
+                },
+                label: "work-w".into(),
+                prompt: "three".into(),
+                interval_ms: 60_000,
+            },
+            0,
+        )
+        .expect("add work w");
+
+    let port = FakeTabPort::new(
+        ready_obs(shared_tab, "conv-1", job(5, 1), 100),
+        path.clone(),
+    );
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let res = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port)
+        .expect("deliver default a seq 100");
+    assert_eq!(res.outcome.attempt.outcome, AttemptOutcome::Delivered);
+
+    let loaded = FileLoopStore::new(&path).load().expect("reload");
+    let mut restarted = LoopEngine::new();
+    restarted
+        .recover_after_restart(loaded.snapshot)
+        .expect("recover");
+
+    // Profile `default` stays blocked on old Done(100).
+    assert!(matches!(
+        restarted.evaluate_gate(&b.id, &ready_obs(shared_tab, "conv-1", job(5, 1), 100)),
+        Ok(GateDecision::Wait { .. })
+    ));
+
+    // Profile `work` with the same tab UUID is completely unaffected.
+    let mut work_obs = ready_obs(shared_tab, "conv-1", job(9, 2), 2);
+    work_obs.profile = "work".into();
+    assert_eq!(
+        restarted.evaluate_gate(&w.id, &work_obs),
+        Ok(GateDecision::Allow {
+            live_job: job(9, 2)
+        })
+    );
+}
