@@ -448,3 +448,76 @@ fn a_page_over_the_box_gets_nothing() {
     assert_eq!(tab.send("hi"), not(Why::NoBox));
     assert!(tab.writes.is_empty(), "{:?}", tab.writes);
 }
+
+#[test]
+fn split_pane_multiline_chinese_message_is_pasted_and_entered_once() {
+    let mut tab = CodexTab::new(FakeCodex {
+        left_pane: 28,
+        ..FakeCodex::default()
+    });
+    let message = "第一行\n第二行 reply";
+    assert_eq!(tab.send(message), Answer::Sent(Draft::None));
+    assert_eq!(tab.codex.sent, [message]);
+    assert_eq!(
+        tab.writes,
+        [&b"\x1b[200~\xe7\xac\xac\xe4\xb8\x80\xe8\xa1\x8c\r\xe7\xac\xac\xe4\xba\x8c\xe8\xa1\x8c reply \x1b[201~"[..], b"\r"]
+    );
+    assert!(tab.codex.text.is_empty(), "box must be cleared after Enter");
+}
+
+#[test]
+fn split_pane_stuck_enter_is_unknown_and_never_resent() {
+    let mut tab = CodexTab::new(FakeCodex {
+        left_pane: 28,
+        ignores_enter: true,
+        ..FakeCodex::default()
+    });
+    let answer = tab.send("reply");
+    assert_eq!(answer, not(Why::StillThere));
+    assert_eq!(answer.not_sent().expect("why").1, Outcome::Unknown);
+    assert_eq!(tab.writes.iter().filter(|w| *w == ENTER).count(), 1);
+    tab.writes.clear();
+    assert_eq!(tab.send("again"), not(Why::DraftThere));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+    assert_eq!(tab.codex.text.trim(), "reply");
+}
+
+#[test]
+fn split_pane_refuses_draft_question_and_post_paste_menu_or_question() {
+    let mut tab = CodexTab::new(FakeCodex {
+        left_pane: 28,
+        ..FakeCodex::default()
+    });
+    tab.codex.key(b"mine");
+    assert_eq!(tab.send("hi"), not(Why::DraftThere));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+
+    let mut tab = CodexTab::new(FakeCodex {
+        left_pane: 28,
+        asks: true,
+        ..FakeCodex::default()
+    });
+    assert_eq!(tab.send("hi"), not(Why::Question));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+    assert_eq!(tab.codex.allowed, 0);
+
+    let mut tab = CodexTab::new(FakeCodex {
+        left_pane: 28,
+        asks_after_paste: true,
+        ..FakeCodex::default()
+    });
+    assert_eq!(tab.send("hi"), not(Why::QuestionBehind));
+    assert_eq!(tab.writes.len(), 1, "{:?}", tab.writes);
+    assert_eq!(tab.codex.allowed, 0);
+
+    let mut tab = CodexTab::new(FakeCodex {
+        left_pane: 28,
+        menu_stays: true,
+        ..FakeCodex::default()
+    });
+    let why = reason(tab.send("hi"));
+    assert!(why.contains("menu"), "{why}");
+    assert_eq!(tab.writes.len(), 1, "{:?}", tab.writes);
+    not_entered(&tab);
+    assert_eq!(tab.codex.allowed, 0);
+}

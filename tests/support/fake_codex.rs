@@ -47,6 +47,8 @@ pub struct FakeCodex {
     pub ran: Vec<String>,
     /// Enter at a question, which approves the command.
     pub allowed: usize,
+    /// Optional left-side Command Center column width (`0` = full-width layout).
+    pub left_pane: usize,
 }
 
 impl Default for FakeCodex {
@@ -69,6 +71,7 @@ impl Default for FakeCodex {
             sent: Vec::new(),
             ran: Vec::new(),
             allowed: 0,
+            left_pane: 0,
         }
     }
 }
@@ -154,13 +157,19 @@ impl FakeCodex {
 
     /// What it draws before its first report.
     pub fn screen_without_report(&self) -> String {
+        let pane_offset = if self.left_pane > 0 {
+            self.left_pane + 1
+        } else {
+            0
+        };
+        let content_cols = self.columns.saturating_sub(pane_offset);
         // The rows that are no part of the box never wrap.
-        let cut = |row: &str| row.chars().take(self.columns - 1).collect::<String>();
+        let cut = |row: &str| row.chars().take(content_cols.saturating_sub(1)).collect::<String>();
         let mut lines = vec![cut(">_ OpenAI Codex (v0.180.0)")];
         for sent in &self.sent {
             // One row each, as the history of the conversation.
             let sent = format!("SENT<{}>", sent.replace('\n', "|"));
-            let sent = wrap(&sent, self.columns - 4).swap_remove(0);
+            let sent = wrap(&sent, content_cols.saturating_sub(4)).swap_remove(0);
             lines.push(format!("\x1b[1;2m› \x1b[m{sent}"));
         }
         lines.push(String::new());
@@ -175,13 +184,13 @@ impl FakeCodex {
                 lines.push(menu.into());
             }
             let edge = match self.no_colors {
-                true => format!("\x1b[38;2;128;128;128m{}\x1b[m", "─".repeat(self.columns)),
-                false => format!("{BOX}{}\x1b[m", " ".repeat(self.columns)),
+                true => format!("\x1b[38;2;128;128;128m{}\x1b[m", "─".repeat(content_cols)),
+                false => format!("{BOX}{}\x1b[m", " ".repeat(content_cols)),
             };
             let fill = if self.no_colors { "" } else { BOX };
             let empty = self.text.is_empty() && self.mark.is_none();
             let shown = self.mark.clone().unwrap_or_else(|| self.text.clone());
-            let rows = wrap(&shown, self.columns - 4);
+            let rows = wrap(&shown, content_cols.saturating_sub(4));
             let first = rows.len().saturating_sub(self.height);
             lines.push(edge.clone());
             for (n, row) in rows[first..].iter().enumerate() {
@@ -195,7 +204,7 @@ impl FakeCodex {
                     false => "",
                 };
                 let used = 2 + width(row) + if hint.is_empty() { 0 } else { 24 };
-                let mut pad = " ".repeat(self.columns.saturating_sub(used));
+                let mut pad = " ".repeat(content_cols.saturating_sub(used));
                 if n == 0 && first > 0 {
                     pad.pop();
                     pad.push_str("\x1b[2m↑\x1b[22m");
@@ -204,8 +213,8 @@ impl FakeCodex {
             }
             let row = lines.len();
             cursor = Some(match self.at_start || empty {
-                true => (row - (rows.len() - first) + 1, 3),
-                false => (row, 3 + rows.last().map_or(0, |row| width(row))),
+                true => (row - (rows.len() - first) + 1, pane_offset + 3),
+                false => (row, pane_offset + 3 + rows.last().map_or(0, |row| width(row))),
             });
             lines.push(edge);
             lines.push(cut("  stand-in default · /work"));
@@ -213,6 +222,24 @@ impl FakeCodex {
                 true => cut("          Shell mode"),
                 false => cut("  ← for agents · ? for shortcuts"),
             });
+        }
+        if self.left_pane > 0 {
+            lines = lines
+                .into_iter()
+                .enumerate()
+                .map(|(idx, right)| {
+                    let (left_raw, left_used) = if idx == 1 {
+                        ("  Command Center", 16)
+                    } else if idx == 2 {
+                        // Decoy bold prompt in the left pane.
+                        ("\x1b[1m›\x1b[22m decoy", 7)
+                    } else {
+                        ("", 0)
+                    };
+                    let left_pad = " ".repeat(self.left_pane.saturating_sub(left_used));
+                    format!("{left_raw}{left_pad}\x1b[m│{right}")
+                })
+                .collect();
         }
         let mut out = format!("\x1b[?1049h\x1b[?2004h\x1b[H\x1b[J{}", lines.join("\r\n"));
         match cursor.filter(|_| !self.page) {

@@ -133,7 +133,11 @@ fn render_split(opts: &SplitOptions<'_>) -> String {
     let mut out = format!("\x1b[?1049h\x1b[?2004h\x1b[H\x1b[J{}", lines.join("\r\n"));
     if opts.cursor_visible {
         // VT cursor addressing is 1-based.
-        out.push_str(&format!("\x1b[{};{}H\x1b[?25h", cursor_row + 1, cursor_col + 1));
+        out.push_str(&format!(
+            "\x1b[{};{}H\x1b[?25h",
+            cursor_row + 1,
+            cursor_col + 1
+        ));
     } else {
         out.push_str("\x1b[?25l");
     }
