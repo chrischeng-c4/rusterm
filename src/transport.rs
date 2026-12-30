@@ -316,12 +316,14 @@ impl InProcessTransport {
     }
 
     /// Controlled two-phase loop paste guarded at the actual `master.write()`
-    /// boundary against `expected_job = (pgid, leader_born_us)`.
-    pub fn loop_paste_guarded(
+    /// boundary against `expected_job = (pgid, leader_born_us)` and an optional
+    /// lock-free scheduler stop token.
+    pub fn loop_paste_guarded_with_stop(
         &self,
         text: &str,
         expected_job: (i32, u64),
         timeout: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
     ) -> io::Result<GuardWriteOutcome> {
         if text.is_empty() {
             return Ok(GuardWriteOutcome::Complete);
@@ -333,17 +335,21 @@ impl InProcessTransport {
             ));
         }
         let bytes = input::paste(text, true);
-        self.terminal.write_guarded(&bytes, expected_job, timeout)
+        self.terminal
+            .write_guarded_with_stop(&bytes, expected_job, timeout, stop_flag)
     }
 
     /// Submits one `\r` guarded at the actual `master.write()` boundary against
-    /// `expected_job = (pgid, leader_born_us)`.
-    pub fn loop_submit_enter_guarded(
+    /// `expected_job = (pgid, leader_born_us)` and an optional lock-free
+    /// scheduler stop token.
+    pub fn loop_submit_enter_guarded_with_stop(
         &self,
         expected_job: (i32, u64),
         timeout: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
     ) -> io::Result<GuardWriteOutcome> {
-        self.terminal.write_guarded(b"\r", expected_job, timeout)
+        self.terminal
+            .write_guarded_with_stop(b"\r", expected_job, timeout, stop_flag)
     }
 }
 

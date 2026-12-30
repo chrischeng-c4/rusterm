@@ -239,10 +239,21 @@ impl Io {
                 .guard_spans
                 .front()
                 .filter(|span| span.offset == 0)
-                .map(|span| (span.id, span.expected_job, span.deadline));
-            if let Some((span_id, expected_job, deadline)) = front_guard {
+                .map(|span| {
+                    (
+                        span.id,
+                        span.expected_job,
+                        span.deadline,
+                        span.stop_flag.clone(),
+                    )
+                });
+            if let Some((span_id, expected_job, deadline, stop_flag)) = front_guard {
+                let stop_set = stop_flag
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire));
                 if input.closed
                     || self.shared.shutdown.load(Ordering::Acquire)
+                    || stop_set
                     || Instant::now() >= deadline
                 {
                     if let Some(span) = input.remove_span_bytes(0) {
@@ -272,6 +283,9 @@ impl Io {
                     || self.shared.shutdown.load(Ordering::Acquire)
                     || Instant::now() >= deadline
                     || jobs.group() != expected_job.0
+                    || stop_flag
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
                 {
                     if let Some(span) = input.remove_span_bytes(0) {
                         let outcome = if span.written > 0 {

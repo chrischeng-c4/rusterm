@@ -717,9 +717,15 @@ impl Drop for LoopDeliveryGuard {
 pub(crate) struct ManagedLoopTabPort {
     session: Arc<ManagedSession>,
     owns_lock: Mutex<bool>,
+    stop_flag: Option<Arc<AtomicBool>>,
 }
 
 impl ManagedLoopTabPort {
+    fn is_stopped(&self) -> bool {
+        self.stop_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
     fn live_conversation_id(&self, live_job: Option<crate::loops::JobIdentity>) -> Option<String> {
         let producer = self
             .session
@@ -834,6 +840,11 @@ impl ManagedLoopTabPort {
         use crate::input_box::Content;
         use crate::loops::{JobIdentity, QuestionState};
 
+        if self.is_stopped() {
+            return Err(crate::loops::LoopError::StoreFailed(
+                "loop scheduler is stopping".into(),
+            ));
+        }
         let expected_kernel_job: (i32, u64) = {
             let mut held = self
                 .session
@@ -930,10 +941,17 @@ impl ManagedLoopTabPort {
                 .unwrap_or_else(PoisonError::into_inner) = true;
             kernel_job
         };
-        match self.session.transport.loop_paste_guarded(
+        if self.is_stopped() {
+            let _ = self.release_owned_lock();
+            return Err(crate::loops::LoopError::StoreFailed(
+                "loop scheduler is stopping".into(),
+            ));
+        }
+        match self.session.transport.loop_paste_guarded_with_stop(
             text,
             expected_kernel_job,
             LOOP_GUARDED_WRITE_TIMEOUT,
+            self.stop_flag.clone(),
         ) {
             Ok(crate::terminal::GuardWriteOutcome::Complete) => {}
             Ok(crate::terminal::GuardWriteOutcome::RejectedZero) => {
@@ -1049,11 +1067,14 @@ impl ManagedLoopTabPort {
             return (crate::loops::EnterConfirm::Unknown, before_seq);
         }
 
-        match self
-            .session
-            .transport
-            .loop_submit_enter_guarded(expected_kernel_job, LOOP_GUARDED_WRITE_TIMEOUT)
-        {
+        if self.is_stopped() {
+            return (crate::loops::EnterConfirm::Unknown, before_seq);
+        }
+        match self.session.transport.loop_submit_enter_guarded_with_stop(
+            expected_kernel_job,
+            LOOP_GUARDED_WRITE_TIMEOUT,
+            self.stop_flag.clone(),
+        ) {
             Ok(crate::terminal::GuardWriteOutcome::Complete) => {}
             Ok(crate::terminal::GuardWriteOutcome::RejectedZero)
             | Ok(crate::terminal::GuardWriteOutcome::PartialUnknown)
@@ -1732,6 +1753,9 @@ struct LoopWakeState {
 struct LoopSchedulerShared {
     wake_state: Mutex<LoopWakeState>,
     cv: Condvar,
+    /// Lock-free one-way stop signal propagated to scheduler-owned guarded PTY
+    /// writes so queued/partial/retry writes abort immediately on `signal_stop()`.
+    stop_flag: Arc<AtomicBool>,
     loop_count: AtomicUsize,
     has_active_loops: AtomicBool,
     wake_count: AtomicU64,
@@ -1751,6 +1775,7 @@ impl LoopSchedulerShared {
     }
 
     fn signal_stop(&self) {
+        self.stop_flag.store(true, Ordering::Release);
         self.ready.store(false, Ordering::Release);
         let pending = {
             let mut ws = self
@@ -1786,7 +1811,14 @@ impl LoopSchedulerShared {
         (ws.commands.pop_front(), false)
     }
 
+    fn stop_requested(&self) -> bool {
+        self.stop_flag.load(Ordering::Acquire)
+    }
+
     fn is_stopped(&self) -> bool {
+        if self.stop_flag.load(Ordering::Acquire) {
+            return true;
+        }
         let ws = self
             .wake_state
             .lock()
@@ -2225,6 +2257,9 @@ fn run_loop_scheduler(
         }
 
         let now_ms = clock.now_ms();
+        if shared.stop_requested() || state.is_shutting_down() {
+            break;
+        }
         // Collect candidate `(loop_id, binding)` entries without holding any daemon lock.
         let candidates: Vec<(String, crate::loops::LoopBinding)> = driver
             .engine()
@@ -2243,6 +2278,9 @@ fn run_loop_scheduler(
         let mut skipped_missing_tab = false;
         let mut seen_tabs = BTreeSet::new();
         'deliver: for (_loop_id, binding) in candidates {
+            if shared.stop_requested() || state.is_shutting_down() {
+                break 'deliver;
+            }
             let tab_key = (
                 binding.channel.clone(),
                 binding.profile.clone(),
@@ -2258,8 +2296,12 @@ fn run_loop_scheduler(
             let port = ManagedLoopTabPort {
                 session,
                 owns_lock: Mutex::new(false),
+                stop_flag: Some(Arc::clone(&shared.stop_flag)),
             };
             let obs = port.observe();
+            if shared.stop_requested() || state.is_shutting_down() {
+                break 'deliver;
+            }
             let before_meta: Vec<(String, u64, Option<String>)> = driver
                 .engine()
                 .list()
@@ -2299,6 +2341,9 @@ fn run_loop_scheduler(
                         .is_some_and(|(_, m, w)| *m != r.missed_count || w != &r.waiting_reason)
                 });
             if let Some(decided_id) = allow_id {
+                if shared.stop_requested() || state.is_shutting_down() {
+                    break 'deliver;
+                }
                 let _ =
                     driver.deliver_due_once(&decided_id, AttemptSource::Scheduled, now_ms, &port);
                 delivered_any = true;
@@ -2315,7 +2360,10 @@ fn run_loop_scheduler(
                 break 'deliver;
             }
         }
-        if store_ref.save_failed.load(Ordering::Acquire) {
+        if store_ref.save_failed.load(Ordering::Acquire)
+            || shared.stop_requested()
+            || state.is_shutting_down()
+        {
             break;
         }
 
@@ -2554,6 +2602,7 @@ impl DaemonState {
         self.get_managed(id).map(|session| ManagedLoopTabPort {
             session,
             owns_lock: Mutex::new(false),
+            stop_flag: None,
         })
     }
 
@@ -2814,6 +2863,7 @@ impl DaemonState {
                 commands: VecDeque::new(),
             }),
             cv: Condvar::new(),
+            stop_flag: Arc::new(AtomicBool::new(false)),
             loop_count: AtomicUsize::new(0),
             has_active_loops: AtomicBool::new(false),
             wake_count: AtomicU64::new(0),
@@ -14849,10 +14899,11 @@ mod tests {
         ) -> Result<(), crate::loops::LoopError> {
             use crate::loops::AttemptOutcome;
             let n = self.save_calls.fetch_add(1, Ordering::AcqRel) + 1;
-            let has_in_flight = snapshot
-                .records
-                .iter()
-                .any(|r| r.attempts.iter().any(|a| a.outcome == AttemptOutcome::InFlight));
+            let has_in_flight = snapshot.records.iter().any(|r| {
+                r.attempts
+                    .iter()
+                    .any(|a| a.outcome == AttemptOutcome::InFlight)
+            });
             let res = self.inner.save(snapshot);
             if n == self.pause_on {
                 self.paused_save_ok.store(res.is_ok(), Ordering::Release);
@@ -15035,7 +15086,10 @@ mod tests {
         let _ = fs::remove_file(&store_path);
         let _ = fs::remove_dir(&dir);
 
-        assert!(save_ok && saw_in_flight, "save #1 must succeed with InFlight");
+        assert!(
+            save_ok && saw_in_flight,
+            "save #1 must succeed with InFlight"
+        );
         assert_eq!(delivered, 0);
         assert_eq!(
             typed_after, typed_before,
@@ -15145,7 +15199,10 @@ mod tests {
         let _ = fs::remove_file(&store_path);
         let _ = fs::remove_dir(&dir);
 
-        assert!(save_ok && saw_in_flight, "save #2 must succeed with InFlight");
+        assert!(
+            save_ok && saw_in_flight,
+            "save #2 must succeed with InFlight"
+        );
         assert!(
             pasted_before_stop,
             "precondition: paste must already be echoed before pre-Enter intent save #2"
@@ -15350,7 +15407,9 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let raw_loaded = file_store.load().expect("reload snapshot after queued CR stop");
+        let raw_loaded = file_store
+            .load()
+            .expect("reload snapshot after queued CR stop");
         let raw_delivered = raw_loaded
             .snapshot
             .records
@@ -15383,7 +15442,10 @@ mod tests {
         let _ = fs::remove_dir(&dir);
 
         assert!(saw_cr_span.load(Ordering::Acquire));
-        assert_eq!(queued_cr, b"\r", "queued bytes inside Enter hook must be exact CR");
+        assert_eq!(
+            queued_cr, b"\r",
+            "queued bytes inside Enter hook must be exact CR"
+        );
         assert_eq!(
             typed_after, typed_before_cr,
             "queued CR must never be written to terminal after scheduler stop"

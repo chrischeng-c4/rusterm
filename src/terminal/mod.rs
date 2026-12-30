@@ -202,6 +202,9 @@ struct GuardSpan {
     expected_job: (i32, u64),
     /// Hard wall-clock deadline; once reached, remaining bytes are dropped.
     deadline: Instant,
+    /// Optional one-way scheduler stop token checked lock-free before every
+    /// `master.write()` covering this span (never blocks ordinary/human writes).
+    stop_flag: Option<Arc<AtomicBool>>,
     /// Bytes already handed to `master.write`.
     written: usize,
     /// Result channel waited on without holding `input`/`screen`/`session` locks.
@@ -408,11 +411,22 @@ impl Shared {
         }
     }
 
+    #[cfg(test)]
     fn write_guarded(
         &self,
         bytes: &[u8],
         expected_job: (i32, u64),
         timeout: Duration,
+    ) -> std::io::Result<GuardWriteOutcome> {
+        self.write_guarded_with_stop(bytes, expected_job, timeout, None)
+    }
+
+    fn write_guarded_with_stop(
+        &self,
+        bytes: &[u8],
+        expected_job: (i32, u64),
+        timeout: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
     ) -> std::io::Result<GuardWriteOutcome> {
         if bytes.is_empty() {
             return Ok(GuardWriteOutcome::Complete);
@@ -420,11 +434,23 @@ impl Shared {
         if expected_job.0 <= 1 {
             return Ok(GuardWriteOutcome::RejectedZero);
         }
+        if stop_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Ok(GuardWriteOutcome::RejectedZero);
+        }
         let deadline = Instant::now() + timeout;
         let (tx, rx) = mpsc::sync_channel(1);
         let span_id = {
             let mut input = self.input();
             if input.closed {
+                return Ok(GuardWriteOutcome::RejectedZero);
+            }
+            if stop_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
                 return Ok(GuardWriteOutcome::RejectedZero);
             }
             #[cfg(test)]
@@ -452,6 +478,7 @@ impl Shared {
                 remaining: bytes.len(),
                 expected_job,
                 deadline,
+                stop_flag,
                 written: 0,
                 result: tx,
             });
@@ -983,7 +1010,22 @@ impl Terminal {
         expected_job: (i32, u64),
         timeout: Duration,
     ) -> std::io::Result<GuardWriteOutcome> {
-        self.shared.write_guarded(bytes, expected_job, timeout)
+        self.shared
+            .write_guarded_with_stop(bytes, expected_job, timeout, None)
+    }
+
+    /// Same as [`Self::write_guarded`], additionally checking a lock-free
+    /// one-way `stop_flag` right before every `master.write()` call covering
+    /// this span. Never blocks or removes non-guarded/human bytes.
+    pub fn write_guarded_with_stop(
+        &self,
+        bytes: &[u8],
+        expected_job: (i32, u64),
+        timeout: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
+    ) -> std::io::Result<GuardWriteOutcome> {
+        self.shared
+            .write_guarded_with_stop(bytes, expected_job, timeout, stop_flag)
     }
 
     /// `None` while the program runs.
