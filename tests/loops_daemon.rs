@@ -432,3 +432,150 @@ fn daemon_restart_after_mark_sent_rejects_old_working_and_old_done() {
         })
     );
 }
+
+#[test]
+fn manual_run_now_blocked_on_second_observe_does_not_create_pending_catchup() {
+    let dir = TempDir::new("manual-blocked-empty");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+    store.save(&engine.snapshot()).expect("persist initial");
+
+    let ready = ready_obs("tab-1", "conv-1", job(5, 1), 10);
+    assert_eq!(
+        engine.run_now(&caller(), &a.id, &ready, 130_000),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        })
+    );
+
+    let mut blocked = ready_obs("tab-1", "conv-1", job(5, 1), 10);
+    blocked.question = QuestionState::OpenHere;
+    let port = FakeTabPort::new(blocked, path.clone());
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+
+    let res = driver.deliver_due_once(&a.id, AttemptSource::Manual, 130_000, &port);
+    assert!(
+        res.is_err(),
+        "manual delivery blocked by OpenHere must fail"
+    );
+    assert!(port.events().is_empty(), "must not paste or submit");
+    assert_eq!(port.enter_count(), 0);
+
+    let mem = driver.engine().get(&a.id).expect("in-memory record");
+    assert_eq!(mem.waiting_reason.as_deref(), Some("等待你回覆問題"));
+    assert_eq!(mem.next_due_ms, 60_000);
+    assert_eq!(
+        mem.orig_due_ms, None,
+        "manual Wait must not fabricate orig_due_ms when none was pending"
+    );
+    assert_eq!(
+        mem.missed_count, 0,
+        "manual Wait must not fabricate missed_count when none was pending"
+    );
+    assert!(mem.attempts.is_empty());
+
+    // Raw persisted snapshot must record the new waiting_reason without pending catchup.
+    let loaded = FileLoopStore::new(&path).load().expect("reload raw");
+    let raw = loaded
+        .snapshot
+        .records
+        .iter()
+        .find(|r| r.id == a.id)
+        .expect("raw record");
+    assert_eq!(raw.waiting_reason.as_deref(), Some("等待你回覆問題"));
+    assert_eq!(raw.next_due_ms, 60_000);
+    assert_eq!(raw.orig_due_ms, None);
+    assert_eq!(raw.missed_count, 0);
+    assert!(raw.attempts.is_empty());
+
+    let mut restarted = LoopEngine::new();
+    restarted
+        .recover_after_restart(loaded.snapshot)
+        .expect("recover");
+    let rec = restarted.get(&a.id).expect("recovered record");
+    assert_eq!(rec.waiting_reason, None);
+    assert_eq!(rec.next_due_ms, 60_000);
+    assert_eq!(rec.orig_due_ms, None);
+    assert_eq!(rec.missed_count, 0);
+    assert!(rec.attempts.is_empty());
+}
+
+#[test]
+fn manual_run_now_blocked_on_second_observe_preserves_existing_pending_catchup() {
+    let dir = TempDir::new("manual-blocked-pending");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+
+    // Establish an existing pending catchup (`missed=3`, `orig_due=Some(60_000)`).
+    let mut draft = ready_obs("tab-1", "conv-1", job(5, 1), 10);
+    draft.box_state = BoxState::Draft("wip".into());
+    let _ = engine.on_tick(180_000, &draft).expect("on_tick draft");
+    let pre = engine.get(&a.id).expect("pre record");
+    assert_eq!(pre.missed_count, 3);
+    assert_eq!(pre.orig_due_ms, Some(60_000));
+    assert_eq!(pre.next_due_ms, 60_000);
+    store.save(&engine.snapshot()).expect("persist pending");
+
+    let ready = ready_obs("tab-1", "conv-1", job(5, 1), 10);
+    assert_eq!(
+        engine.run_now(&caller(), &a.id, &ready, 300_000),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        })
+    );
+
+    let mut blocked = ready_obs("tab-1", "conv-1", job(5, 1), 10);
+    blocked.question = QuestionState::OpenHere;
+    let port = FakeTabPort::new(blocked, path.clone());
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+
+    let res = driver.deliver_due_once(&a.id, AttemptSource::Manual, 300_000, &port);
+    assert!(
+        res.is_err(),
+        "manual delivery blocked by OpenHere must fail"
+    );
+    assert!(port.events().is_empty(), "must not paste or submit");
+    assert_eq!(port.enter_count(), 0);
+
+    let mem = driver.engine().get(&a.id).expect("in-memory record");
+    assert_eq!(mem.waiting_reason.as_deref(), Some("等待你回覆問題"));
+    assert_eq!(mem.next_due_ms, 60_000);
+    assert_eq!(mem.orig_due_ms, Some(60_000));
+    assert_eq!(
+        mem.missed_count, 3,
+        "manual Wait must preserve existing pending missed_count=3"
+    );
+    assert!(mem.attempts.is_empty());
+
+    let loaded = FileLoopStore::new(&path).load().expect("reload raw");
+    let raw = loaded
+        .snapshot
+        .records
+        .iter()
+        .find(|r| r.id == a.id)
+        .expect("raw record");
+    assert_eq!(raw.waiting_reason.as_deref(), Some("等待你回覆問題"));
+    assert_eq!(raw.next_due_ms, 60_000);
+    assert_eq!(raw.orig_due_ms, Some(60_000));
+    assert_eq!(raw.missed_count, 3);
+    assert!(raw.attempts.is_empty());
+
+    let mut restarted = LoopEngine::new();
+    restarted
+        .recover_after_restart(loaded.snapshot)
+        .expect("recover");
+    let rec = restarted.get(&a.id).expect("recovered record");
+    assert_eq!(rec.waiting_reason, None);
+    assert_eq!(rec.next_due_ms, 60_000);
+    assert_eq!(rec.orig_due_ms, Some(60_000));
+    assert_eq!(rec.missed_count, 3);
+    assert!(rec.attempts.is_empty());
+}
