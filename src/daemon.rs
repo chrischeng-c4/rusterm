@@ -17027,4 +17027,624 @@ mod tests {
     fn scheduler_begin_delivery_stop_without_save_fault_still_delivers_sibling_b() {
         run_begin_delivery_stop_with_sibling_case("gate-save-ctrl", false);
     }
+
+    struct CountingSaveStore {
+        inner: Arc<crate::loops::FileLoopStore>,
+        save_calls: AtomicUsize,
+    }
+
+    impl CountingSaveStore {
+        fn new(inner: Arc<crate::loops::FileLoopStore>) -> Self {
+            Self {
+                inner,
+                save_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl crate::loops::LoopStore for CountingSaveStore {
+        fn load(&self) -> Result<crate::loops::SnapshotLoadResult, crate::loops::LoopError> {
+            self.inner.load()
+        }
+
+        fn save(
+            &self,
+            snapshot: &crate::loops::LoopSnapshot,
+        ) -> Result<(), crate::loops::LoopError> {
+            self.save_calls.fetch_add(1, Ordering::AcqRel);
+            self.inner.save(snapshot)
+        }
+    }
+
+    struct ClearDraftOnWaitSaveStore {
+        inner: Arc<crate::loops::FileLoopStore>,
+        loop_id: String,
+        clear_sentinel: PathBuf,
+        weak_state: std::sync::Weak<DaemonState>,
+        target_id: SessionId,
+        clear_triggered: AtomicBool,
+        clear_seen_after_save: AtomicBool,
+    }
+
+    impl crate::loops::LoopStore for ClearDraftOnWaitSaveStore {
+        fn load(&self) -> Result<crate::loops::SnapshotLoadResult, crate::loops::LoopError> {
+            self.inner.load()
+        }
+
+        fn save(
+            &self,
+            snapshot: &crate::loops::LoopSnapshot,
+        ) -> Result<(), crate::loops::LoopError> {
+            let res = self.inner.save(snapshot);
+            if res.is_ok() {
+                let is_wait = snapshot
+                    .records
+                    .iter()
+                    .find(|r| r.id == self.loop_id)
+                    .is_some_and(|r| {
+                        !r.paused_individual
+                            && !r.pending_review
+                            && r.waiting_reason.as_deref() == Some("等你清空輸入")
+                    });
+                if is_wait && !self.clear_triggered.swap(true, Ordering::AcqRel) {
+                    if fs::write(&self.clear_sentinel, b"1").is_ok() {
+                        if let Some(st) = self.weak_state.upgrade() {
+                            if let Some(session) = st.get_managed(self.target_id) {
+                                let dl = Instant::now() + Duration::from_secs(2);
+                                while Instant::now() < dl {
+                                    let empty = matches!(
+                                        read_loop_input_box(&session).as_ref(),
+                                        Some(b)
+                                            if !b.menu
+                                                && !b.shell
+                                                && !b.cut
+                                                && !b.stashed
+                                                && matches!(
+                                                    b.content,
+                                                    crate::input_box::Content::Empty
+                                                )
+                                    );
+                                    if empty {
+                                        self.clear_seen_after_save.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                    thread::sleep(Duration::from_millis(5));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            res
+        }
+    }
+
+    #[test]
+    fn scheduler_second_observe_draft_clear_during_wait_save_wakes_and_delivers_once() {
+        use crate::loops::{FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("gate-wake-draft");
+        let show_draft = dir.join("show-draft");
+        let clear_draft = dir.join("clear-draft");
+        let allow_echo = dir.join("allow-echo");
+        let show_s = show_draft.to_string_lossy();
+        let clear_s = clear_draft.to_string_lossy();
+        let allow_s = allow_echo.to_string_lossy();
+        let file_store = Arc::new(FileLoopStore::new(&store_path));
+        let state = Arc::new(DaemonState::new());
+        let edge = "─".repeat(80);
+        let inner = format!(
+            "stty -echo -icanon -isig -icrnl min 0 time 20 || {{ printf '\\033[2;1H\\033[K❯ STTY_FAILED\\033[2;14H'; exit 1; }}; \
+             printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ \\r\\n%s\\r\\nready\\033[2;3H' '{edge}' '{edge}'; \
+             i=0; while [ ! -f '{show_s}' ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; \
+             if [ -f '{show_s}' ]; then printf '\\033[2;1H\\033[K❯ my draft\\033[2;11H'; fi; \
+             k=0; while [ ! -f '{clear_s}' ] && [ $k -lt 500 ]; do sleep 0.01; k=$((k+1)); done; \
+             if [ -f '{clear_s}' ]; then printf '\\033[2;1H\\033[K❯ \\033[2;3H'; fi; \
+             got=$(dd bs=1 count=22 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
+             if [ \"$got\" = '1b5b3230307e68656c6c6f206c6f6f701b5b3230317e' ]; then \
+               j=0; while [ ! -f '{allow_s}' ] && [ $j -lt 500 ]; do sleep 0.01; j=$((j+1)); done; \
+               if [ -f '{allow_s}' ]; then \
+                 printf '\\033[2;1H\\033[K❯ hello loop\\033[2;13H'; \
+               else \
+                 printf '\\033[2;1H\\033[K❯ ECHO_GATE_TIMEOUT\\033[2;20H'; \
+               fi; \
+             else \
+               printf '\\033[2;1H\\033[K❯ PASTE_MISMATCH\\033[2;17H'; \
+             fi; \
+             cr=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
+             if [ \"$cr\" = '0d' ]; then \
+               printf '\\033]7501;state=working:app=claude-code\\007\\033[2;1H\\033[K❯ \\033[2;3H'; \
+             fi; \
+             exec /bin/cat"
+        );
+        let mut opts = SpawnOptions::new("/bin/sh", "/tmp").args([
+            "-c",
+            "set -m; /bin/sh -c \"$1\" rusterm-fg",
+            "rusterm-shell",
+            &inner,
+        ]);
+        opts.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options("ws".into(), opts, false))
+            .expect("spawn gate-wake responder");
+        let before = wait_for_responder_ready(&state, &info, true);
+        state.set_loop_question_state(info.id, QuestionState::None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let show_write_ok = Arc::new(AtomicBool::new(false));
+        let show_write_ok_cb = Arc::clone(&show_write_ok);
+        let draft_seen = Arc::new(AtomicBool::new(false));
+        let draft_seen_cb = Arc::clone(&draft_seen);
+        let weak_state = Arc::downgrade(&state);
+        let target_id = info.id;
+        let show_cb = show_draft.clone();
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(move |_job| {
+                let n = calls_cb.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    // Trigger draft redraw ONLY after `on_tick`'s observe already
+                    // read Empty box, without calling `port.observe()` recursively.
+                    if fs::write(&show_cb, b"1").is_ok() {
+                        show_write_ok_cb.store(true, Ordering::Release);
+                        if let Some(st) = weak_state.upgrade() {
+                            if let Some(session) = st.get_managed(target_id) {
+                                let dl = Instant::now() + Duration::from_secs(2);
+                                while Instant::now() < dl {
+                                    let has_draft = matches!(
+                                        read_loop_input_box(&session).as_ref(),
+                                        Some(b)
+                                            if matches!(
+                                                &b.content,
+                                                crate::input_box::Content::Draft(t) if t == "my draft"
+                                            )
+                                    );
+                                    if has_draft {
+                                        draft_seen_cb.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                    thread::sleep(Duration::from_millis(5));
+                                }
+                            }
+                        }
+                    }
+                }
+                Some("conv-gate-wake".to_owned())
+            })),
+        );
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &file_store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-gate-wake",
+            "gate-wake-draft",
+            60_000,
+        );
+        let hook_store = Arc::new(ClearDraftOnWaitSaveStore {
+            inner: file_store.clone(),
+            loop_id: loop_id.clone(),
+            clear_sentinel: clear_draft.clone(),
+            weak_state: Arc::downgrade(&state),
+            target_id: info.id,
+            clear_triggered: AtomicBool::new(false),
+            clear_seen_after_save: AtomicBool::new(false),
+        });
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = Arc::clone(&hook_store) as Arc<dyn LoopStore>;
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        clock.set_ms(60_000);
+        handle.wake();
+        let clear_dl = Instant::now() + Duration::from_secs(2);
+        while !hook_store.clear_seen_after_save.load(Ordering::Acquire)
+            && Instant::now() < clear_dl
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let conv_calls = calls.load(Ordering::Acquire);
+        let show_ok = show_write_ok.load(Ordering::Acquire);
+        let draft_ok = draft_seen.load(Ordering::Acquire);
+        let clear_triggered = hook_store.clear_triggered.load(Ordering::Acquire);
+        let clear_empty_ok = hook_store.clear_seen_after_save.load(Ordering::Acquire);
+        assert_eq!(
+            port.observe().report_seq,
+            before.report_seq,
+            "no new OSC report before allow-echo"
+        );
+        fs::write(&allow_echo, b"1").expect("release allow-echo");
+
+        let deliver_dl = Instant::now() + Duration::from_secs(2);
+        while port.observe().report_seq == before.report_seq && Instant::now() < deliver_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let seq_after = port.observe().report_seq;
+        handle.stop_and_join();
+        let delivered = delivered_count_in_store(&file_store, &loop_id);
+        state.shutdown();
+        let _ = fs::remove_file(&allow_echo);
+        let _ = fs::remove_file(&clear_draft);
+        let _ = fs::remove_file(&show_draft);
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(show_ok, "show-draft sentinel write must succeed");
+        assert!(
+            draft_ok,
+            "bounded poll inside producer must actually observe Draft('my draft') before second observe"
+        );
+        assert!(
+            clear_triggered,
+            "Wait save must persist '等你清空輸入' and trigger clear-draft before returning"
+        );
+        assert!(
+            clear_empty_ok,
+            "bounded poll after Wait save must actually observe Empty before returning Ok"
+        );
+        assert!(
+            conv_calls >= 2,
+            "must observe in both on_tick and begin_delivery (got {conv_calls})"
+        );
+        assert_eq!(
+            delivered, 1,
+            "draft cleared during Wait save must still wake scheduler and deliver once without new OSC"
+        );
+        assert!(seq_after > before.report_seq);
+    }
+
+    #[test]
+    fn scheduler_second_observe_wait_across_skipped_intervals_persists_full_missed_count() {
+        use crate::loops::{FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("gate-wake-missed");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        state.set_loop_question_state(info.id, QuestionState::None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let weak_state = Arc::downgrade(&state);
+        let target_id = info.id;
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(move |_job| {
+                let n = calls_cb.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    if let Some(st) = weak_state.upgrade() {
+                        if let Some(s) = st.get_managed(target_id) {
+                            *s.question_state
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) = QuestionState::OpenHere;
+                        }
+                    }
+                }
+                Some("conv-gate-missed".to_owned())
+            })),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-gate-missed",
+            "gate-wake-missed",
+            60_000,
+        );
+
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        let typed_before = managed.transport.terminal().test_input_typed();
+        // Jump from due=60_000 to now=300_000 -> (300_000 - 60_000)/60_000 + 1 == 5.
+        run_due_cycle_and_assert_parked(&handle, &clock, 300_000);
+
+        let conv_calls = calls.load(Ordering::Acquire);
+        let typed_after = managed.transport.terminal().test_input_typed();
+        let seq_after = port.observe().report_seq;
+        handle.stop_and_join();
+        let loaded = store.load().expect("reload missed snapshot");
+        let rec = loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .expect("persisted loop");
+        let reason = rec.waiting_reason.clone();
+        let orig_due = rec.orig_due_ms;
+        let missed = rec.missed_count;
+        let attempts_empty = rec.attempts.is_empty();
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(conv_calls >= 2);
+        assert_eq!(typed_after, typed_before);
+        assert_eq!(seq_after, before.report_seq);
+        assert_eq!(reason.as_deref(), Some("等待你回覆問題"));
+        assert_eq!(orig_due, Some(60_000));
+        assert_eq!(
+            missed, 5,
+            "second-observe Wait at now=300000 with due=60000/interval=60000 must persist missed_count=5"
+        );
+        assert!(attempts_empty);
+    }
+
+    #[test]
+    fn scheduler_second_observe_identical_wait_skips_redundant_save() {
+        use crate::loops::{FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("gate-wake-nosave");
+        let file_store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        state.set_loop_question_state(info.id, QuestionState::OpenHere);
+        let arm_flip = Arc::new(AtomicBool::new(false));
+        let arm_flip_cb = Arc::clone(&arm_flip);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let weak_state = Arc::downgrade(&state);
+        let target_id = info.id;
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(move |_job| {
+                if arm_flip_cb.load(Ordering::Acquire) {
+                    let n = calls_cb.fetch_add(1, Ordering::AcqRel);
+                    if n == 0 {
+                        if let Some(st) = weak_state.upgrade() {
+                            if let Some(s) = st.get_managed(target_id) {
+                                *s.question_state
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner) =
+                                    QuestionState::OpenHere;
+                            }
+                        }
+                    }
+                }
+                Some("conv-gate-nosave".to_owned())
+            })),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &file_store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-gate-nosave",
+            "gate-wake-nosave",
+            60_000,
+        );
+
+        let counting_store = Arc::new(CountingSaveStore::new(file_store.clone()));
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = Arc::clone(&counting_store) as Arc<dyn LoopStore>;
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        // Cycle 1: `on_tick` persists Wait ("等待你回覆問題", orig_due=60_000, missed=1).
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+        let saves_after_cycle1 = counting_store.save_calls.load(Ordering::Acquire);
+        assert_eq!(
+            saves_after_cycle1, 1,
+            "cycle 1 must persist initial Wait once"
+        );
+
+        // Cycle 2: same clock=60_000; clear question so `on_tick` returns Allow,
+        // while `conversation_producer` restores OpenHere so `begin_delivery` sees
+        // the exact same Wait state (reason/orig_due/missed unchanged).
+        let typed_before = managed.transport.terminal().test_input_typed();
+        arm_flip.store(true, Ordering::Release);
+        {
+            let mut ws = handle
+                .shared
+                .wake_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let w0 = handle.wake_count();
+            *managed
+                .question_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = QuestionState::None;
+            ws.gen = ws.gen.wrapping_add(1);
+            handle.shared.cv.notify_all();
+            drop(ws);
+            let dl = Instant::now() + Duration::from_secs(2);
+            while handle.wake_count() <= w0 {
+                assert!(Instant::now() < dl, "cycle 2 did not wake");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+        let conv_calls_cycle2 = calls.load(Ordering::Acquire);
+        let saves_after_cycle2 = counting_store.save_calls.load(Ordering::Acquire);
+        let typed_after = managed.transport.terminal().test_input_typed();
+        let seq_after = port.observe().report_seq;
+        handle.stop_and_join();
+        let delivered = delivered_count_in_store(&file_store, &loop_id);
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(conv_calls_cycle2 >= 2);
+        assert_eq!(delivered, 0);
+        assert_eq!(typed_after, typed_before);
+        assert_eq!(seq_after, before.report_seq);
+        assert_eq!(
+            saves_after_cycle2, saves_after_cycle1,
+            "identical second-observe Wait must not trigger a redundant store.save()"
+        );
+    }
+
+    #[test]
+    fn scheduler_second_observe_identical_wait_with_dirty_sibling_stop_persists_both() {
+        use crate::loops::{
+            AttemptOutcome, CallerContext, FileLoopStore, LoopBinding, LoopEngine, LoopStore,
+            LoopTabPort, NewLoopSpec, QuestionState,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("gate-wake-dirty-sib");
+        let file_store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        state.set_loop_question_state(info.id, QuestionState::OpenHere);
+        let arm_flip = Arc::new(AtomicBool::new(false));
+        let arm_flip_cb = Arc::clone(&arm_flip);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let weak_state = Arc::downgrade(&state);
+        let target_id = info.id;
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(move |_job| {
+                if arm_flip_cb.load(Ordering::Acquire) {
+                    let n = calls_cb.fetch_add(1, Ordering::AcqRel);
+                    if n == 0 {
+                        if let Some(st) = weak_state.upgrade() {
+                            if let Some(s) = st.get_managed(target_id) {
+                                *s.question_state
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner) =
+                                    QuestionState::OpenHere;
+                            }
+                        }
+                    }
+                }
+                Some("conv-dirty-new".to_owned())
+            })),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let port = state.loop_tab_port(info.id).expect("port");
+        let caller = CallerContext {
+            channel: before.channel.clone(),
+            profile: before.profile.clone(),
+            verified: true,
+        };
+        let mut seed = LoopEngine::new();
+        // Add `old_loop` (due at 200_000) BEFORE `new_loop` (due at 120_000):
+        // in cycle 1 (now=120_000) `old_loop` is not yet due and is skipped;
+        // in cycle 2 (now=200_000) `old_loop` runs first and hits Stop, then
+        // `new_loop` hits Allow -> second-observe identical Wait.
+        let old_rec = seed
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: before.channel.clone(),
+                        profile: before.profile.clone(),
+                        tab_id: before.tab_id.clone(),
+                        conversation_id: "conv-dirty-old".to_owned(),
+                    },
+                    label: "dirty-old".to_owned(),
+                    prompt: "stale loop".to_owned(),
+                    interval_ms: 200_000,
+                },
+                0,
+            )
+            .expect("seed old loop");
+        // `new_loop`: interval=120_000, due at 120_000. At now=200_000,
+        // `(200_000 - 120_000)/120_000 + 1 == 1` so missed_count stays 1.
+        let new_rec = seed
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: before.channel.clone(),
+                        profile: before.profile.clone(),
+                        tab_id: before.tab_id.clone(),
+                        conversation_id: "conv-dirty-new".to_owned(),
+                    },
+                    label: "dirty-new".to_owned(),
+                    prompt: "hello loop".to_owned(),
+                    interval_ms: 120_000,
+                },
+                0,
+            )
+            .expect("seed new loop");
+        let new_id = new_rec.id;
+        let old_id = old_rec.id;
+        file_store
+            .save(&seed.snapshot())
+            .expect("persist seeded loops");
+
+        let counting_store = Arc::new(CountingSaveStore::new(file_store.clone()));
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = Arc::clone(&counting_store) as Arc<dyn LoopStore>;
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        // Cycle 1 at now=120_000: only `new_loop` is due -> persists initial Wait.
+        run_due_cycle_and_assert_parked(&handle, &clock, 120_000);
+        let saves_after_cycle1 = counting_store.save_calls.load(Ordering::Acquire);
+        assert_eq!(saves_after_cycle1, 1);
+
+        // Cycle 2 at now=200_000: `old_loop` becomes due and hits Stop, while
+        // `new_loop` hits the identical Wait on second observe (missed still 1).
+        let typed_before = managed.transport.terminal().test_input_typed();
+        arm_flip.store(true, Ordering::Release);
+        {
+            let mut ws = handle
+                .shared
+                .wake_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let w0 = handle.wake_count();
+            clock.set_ms(200_000);
+            *managed
+                .question_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = QuestionState::None;
+            ws.gen = ws.gen.wrapping_add(1);
+            handle.shared.cv.notify_all();
+            drop(ws);
+            let dl = Instant::now() + Duration::from_secs(2);
+            while handle.wake_count() <= w0 {
+                assert!(Instant::now() < dl, "cycle 2 did not wake");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+        let conv_calls_cycle2 = calls.load(Ordering::Acquire);
+        let saves_after_cycle2 = counting_store.save_calls.load(Ordering::Acquire);
+        let typed_after = managed.transport.terminal().test_input_typed();
+        let seq_after = port.observe().report_seq;
+        handle.stop_and_join();
+
+        let snap = file_store
+            .load()
+            .expect("reload dirty sibling snapshot")
+            .snapshot;
+        let old_final = snap
+            .records
+            .iter()
+            .find(|r| r.id == old_id)
+            .expect("old loop record");
+        let new_final = snap
+            .records
+            .iter()
+            .find(|r| r.id == new_id)
+            .expect("new loop record");
+        let old_stopped = old_final.paused_individual
+            && old_final.waiting_reason.as_deref() == Some("分頁對話已變更")
+            && old_final.attempts.len() == 1
+            && old_final.attempts[0].outcome == AttemptOutcome::Stopped;
+        let new_unchanged_wait = !new_final.paused_individual
+            && new_final.waiting_reason.as_deref() == Some("等待你回覆問題")
+            && new_final.orig_due_ms == Some(120_000)
+            && new_final.missed_count == 1
+            && new_final.attempts.is_empty();
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(conv_calls_cycle2 >= 2);
+        assert_eq!(typed_after, typed_before);
+        assert_eq!(seq_after, before.report_seq);
+        assert_eq!(
+            saves_after_cycle2,
+            saves_after_cycle1 + 1,
+            "dirty sibling Stop in same cycle must persist exactly once alongside unchanged Wait"
+        );
+        assert!(old_stopped, "old sibling must be persisted as Stopped");
+        assert!(
+            new_unchanged_wait,
+            "new loop Wait metadata must remain unchanged"
+        );
+    }
 }
