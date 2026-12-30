@@ -6705,20 +6705,15 @@ fn non_code_artifact_inside_nested_dirty_git_repo_is_retained() {
     git(&nested_a, &["commit", "-m", "track spec A"]);
 
     // Positive control: clean nested git repo with matching SHA passes.
-    assert!(verify_non_code_artifact(
-        outer_non_repo.path(),
-        Path::new("nested/spec.md"),
-        &sha_a
-    )
-    .is_empty());
+    assert!(
+        verify_non_code_artifact(outer_non_repo.path(), Path::new("nested/spec.md"), &sha_a)
+            .is_empty()
+    );
 
     // Untracked file inside nested repo MUST retain despite matching artifact SHA.
     fs::write(nested_a.join("wip.tmp"), "dirty\n").expect("write untracked");
-    let dirty_a = verify_non_code_artifact(
-        outer_non_repo.path(),
-        Path::new("nested/spec.md"),
-        &sha_a,
-    );
+    let dirty_a =
+        verify_non_code_artifact(outer_non_repo.path(), Path::new("nested/spec.md"), &sha_a);
     assert!(
         dirty_a.contains(&RetentionReason::DirtyWorktree),
         "expected DirtyWorktree for untracked file in nested repo, got {dirty_a:?}"
@@ -6744,14 +6739,12 @@ fn non_code_artifact_inside_nested_dirty_git_repo_is_retained() {
 
     // Positive control: both outer and nested repos clean.
     assert!(
-        verify_non_code_artifact(outer_repo.path(), Path::new("nested/spec.md"), &sha_b)
-            .is_empty()
+        verify_non_code_artifact(outer_repo.path(), Path::new("nested/spec.md"), &sha_b).is_empty()
     );
 
     // Uncommitted modification to another tracked file inside nested repo MUST retain.
     fs::write(nested_b.join("other.md"), "modified\n").expect("modify other B");
-    let dirty_b =
-        verify_non_code_artifact(outer_repo.path(), Path::new("nested/spec.md"), &sha_b);
+    let dirty_b = verify_non_code_artifact(outer_repo.path(), Path::new("nested/spec.md"), &sha_b);
     assert!(
         dirty_b.contains(&RetentionReason::DirtyWorktree),
         "expected DirtyWorktree for modified file in nested repo, got {dirty_b:?}"
@@ -7016,9 +7009,15 @@ exit 0"#,
         parent_exiting_file.exists(),
         done_file.exists(),
     );
-    assert!(parent_started_file.exists(), "missing parent.started: {state}");
+    assert!(
+        parent_started_file.exists(),
+        "missing parent.started: {state}"
+    );
     assert!(ready_file.exists(), "missing grandchild.ready: {state}");
-    assert!(parent_exiting_file.exists(), "missing parent.exiting: {state}");
+    assert!(
+        parent_exiting_file.exists(),
+        "missing parent.exiting: {state}"
+    );
     assert!(done_file.exists(), "missing grandchild.done: {state}");
     assert_eq!(
         outcome,
@@ -7028,5 +7027,362 @@ exit 0"#,
     assert!(
         elapsed < std::time::Duration::from_millis(700),
         "timeout MUST return within budget without waiting for grandchild sleep ({state})"
+    );
+}
+
+#[test]
+fn cli_pr_verifier_handles_port_ambiguous_label_and_custom_gitlab_host() {
+    let dir = TempDir::new("remote-extra");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    let repo_port = dir.path().join("repo-port");
+    let (_, sha_port) = init_repo_with_feature_branch(&repo_port, "feat/extra");
+    git(
+        &repo_port,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://gitlab.example.invalid:8443/example-group/demo-repo.git",
+        ],
+    );
+
+    let repo_ambig = dir.path().join("repo-ambig");
+    let (_, sha_ambig) = init_repo_with_feature_branch(&repo_ambig, "feat/extra");
+    git(
+        &repo_ambig,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://gitlab-news.example.invalid/example-group/demo-repo.git",
+        ],
+    );
+
+    let repo_custom_gl = dir.path().join("repo-custom-gl");
+    let (_, sha_custom) = init_repo_with_feature_branch(&repo_custom_gl, "feat/extra");
+    git(
+        &repo_custom_gl,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://git.corp.example.invalid/example-group/demo-repo.git",
+        ],
+    );
+
+    let repo_gh_def = dir.path().join("repo-gh-def");
+    let (_, sha_gh) = init_repo_with_feature_branch(&repo_gh_def, "feat/extra");
+    git(
+        &repo_gh_def,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example-org/demo-repo.git",
+        ],
+    );
+
+    let repo_gl_def = dir.path().join("repo-gl-def");
+    let (_, sha_gl) = init_repo_with_feature_branch(&repo_gl_def, "feat/extra");
+    git(
+        &repo_gl_def,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://gitlab.com/example-group/demo-repo.git",
+        ],
+    );
+
+    let argv_log = dir.path().join("extra-argv.log");
+    let gh_stub = write_stub_script(
+        dir.path(),
+        "gh-extra-stub",
+        &format!(
+            r#"echo "gh $*" >> "{log}"
+case "$*" in
+  *"--hostname github.com"*"repos/example-org/demo-repo/pulls"*)
+    echo '[{{"number":41,"state":"merged","draft":false,"merged_at":"2026-12-30T10:00:00Z","head":{{"ref":"feat/extra","sha":"{sha_gh}","repo":{{"full_name":"example-org/demo-repo"}}}},"base":{{"repo":{{"full_name":"example-org/demo-repo"}}}}}}]'
+    ;;
+  *)
+    echo '[]'
+    ;;
+esac"#,
+            log = argv_log.display(),
+        ),
+    );
+    let glab_stub = write_stub_script(
+        dir.path(),
+        "glab-extra-stub",
+        &format!(
+            r#"echo "glab $*" >> "{log}"
+case "$*" in
+  *"--hostname git.corp.example.invalid"*projects/example-group%2Fdemo-repo*)
+    echo '{{"id":303,"path_with_namespace":"example-group/demo-repo"}}'
+    ;;
+  *"--hostname git.corp.example.invalid"*merge_requests*)
+    echo '[{{"iid":33,"state":"merged","draft":false,"source_branch":"feat/extra","source_project_id":303,"target_project_id":303,"sha":"{sha_custom}"}}]'
+    ;;
+  *"--hostname gitlab.com"*projects/example-group%2Fdemo-repo*)
+    echo '{{"id":404,"path_with_namespace":"example-group/demo-repo"}}'
+    ;;
+  *"--hostname gitlab.com"*merge_requests*)
+    echo '[{{"iid":44,"state":"merged","draft":false,"source_branch":"feat/extra","source_project_id":404,"target_project_id":404,"sha":"{sha_gl}"}}]'
+    ;;
+  *"--hostname gitlab.example.invalid:8443"*projects/example-group%2Fdemo-repo*)
+    echo '{{"id":505,"path_with_namespace":"example-group/demo-repo"}}'
+    ;;
+  *"--hostname gitlab.example.invalid:8443"*merge_requests*)
+    echo '[{{"iid":55,"state":"merged","draft":false,"source_branch":"feat/extra","source_project_id":505,"target_project_id":505,"sha":"{sha_port}"}}]'
+    ;;
+  *projects/example-group%2Fdemo-repo*)
+    echo '{{"id":999,"path_with_namespace":"example-group/demo-repo"}}'
+    ;;
+  *merge_requests*)
+    echo '[{{"iid":99,"state":"merged","draft":false,"source_branch":"feat/extra","source_project_id":999,"target_project_id":999,"sha":"{sha_ambig}"}}]'
+    ;;
+  *)
+    echo '[]'
+    ;;
+esac"#,
+            log = argv_log.display(),
+        ),
+    );
+    let verifier = CliPrVerifier {
+        gh_path: gh_stub,
+        glab_path: glab_stub,
+        search_path: vec![dir.path().to_path_buf()],
+        page_size: 20,
+        max_pages: 3,
+        timeout: std::time::Duration::from_secs(2),
+    };
+
+    // 1. Non-default HTTPS port MUST NOT silently drop :8443 and match gitlab.example.invalid.
+    let port_outcome = verifier.check_branch(
+        &repo_port,
+        "feat/extra",
+        Some(&PrHint {
+            provider: PrProvider::GitLab,
+            number: 55,
+        }),
+    );
+    assert!(
+        port_outcome == PrLookupOutcome::Failed(PrFailure::InvalidRemote)
+            || port_outcome
+                == PrLookupOutcome::Merged {
+                    pr_number: 55,
+                    head_oid: sha_port,
+                },
+        "non-default port :8443 must be preserved or rejected with InvalidRemote, got {port_outcome:?}"
+    );
+
+    // 2. Host merely containing `gitlab-` without provider hint MUST NOT be auto-classified.
+    let ambig_outcome = verifier.check_branch(&repo_ambig, "feat/extra", None);
+    assert_eq!(
+        ambig_outcome,
+        PrLookupOutcome::Failed(PrFailure::InvalidRemote),
+        "ambiguous host containing gitlab- without explicit provider cue must fail closed"
+    );
+
+    // 3. Legitimate custom GitLab host without `gitlab` substring works with explicit GitLab hint.
+    assert_eq!(
+        verifier.check_branch(
+            &repo_custom_gl,
+            "feat/extra",
+            Some(&PrHint {
+                provider: PrProvider::GitLab,
+                number: 33,
+            }),
+        ),
+        PrLookupOutcome::Merged {
+            pr_number: 33,
+            head_oid: sha_custom,
+        },
+        "custom GitLab host with explicit hint must query exact hostname git.corp.example.invalid"
+    );
+
+    // 4. Default github.com and gitlab.com continue to work without regression.
+    assert_eq!(
+        verifier.check_branch(
+            &repo_gh_def,
+            "feat/extra",
+            Some(&PrHint {
+                provider: PrProvider::GitHub,
+                number: 41,
+            }),
+        ),
+        PrLookupOutcome::Merged {
+            pr_number: 41,
+            head_oid: sha_gh,
+        }
+    );
+    assert_eq!(
+        verifier.check_branch(
+            &repo_gl_def,
+            "feat/extra",
+            Some(&PrHint {
+                provider: PrProvider::GitLab,
+                number: 44,
+            }),
+        ),
+        PrLookupOutcome::Merged {
+            pr_number: 44,
+            head_oid: sha_gl,
+        }
+    );
+}
+
+#[test]
+fn cli_pr_verifier_closes_pipe_read_end_after_grandchild_timeout() {
+    let dir = TempDir::new("grandchild-epipe");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let repo = dir.path().join("repo");
+    let (_, _) = init_repo_with_feature_branch(&repo, "feat/epipe");
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example-org/demo-repo.git",
+        ],
+    );
+
+    let preflight_file = dir.path().join("preflight.done");
+    let parent_started_file = dir.path().join("parent.started");
+    let parent_exiting_file = dir.path().join("parent.exiting");
+    let ready_file = dir.path().join("grandchild.ready");
+    let release_file = dir.path().join("grandchild.release");
+    let probe_file = dir.path().join("grandchild.probe");
+    let done_file = dir.path().join("grandchild.done");
+    let gh_stub = write_stub_script(
+        dir.path(),
+        "gh-epipe-stub",
+        &format!(
+            r#"if [ ! -f "{preflight}" ]; then
+  echo preflight > "{preflight}"
+  echo '[]'
+  exit 0
+fi
+echo started > "{started}"
+(
+  trap '' HUP
+  trap '' PIPE
+  echo ready > "{ready}"
+  i=0
+  while [ "$i" -lt 50 ]; do
+    if [ -f "{release}" ]; then
+      break
+    fi
+    /bin/sleep 0.02
+    i=$((i + 1))
+  done
+  if printf 'x\n'; then
+    echo open > "{probe}"
+  else
+    echo epipe > "{probe}"
+  fi
+  echo done > "{done}"
+) &
+w=0
+while [ ! -f "{ready}" ] && [ "$w" -lt 10 ]; do
+  /bin/sleep 0.005
+  w=$((w + 1))
+done
+if [ ! -f "{ready}" ]; then
+  exit 2
+fi
+echo exiting > "{exiting}"
+exit 0"#,
+            preflight = preflight_file.display(),
+            started = parent_started_file.display(),
+            ready = ready_file.display(),
+            release = release_file.display(),
+            probe = probe_file.display(),
+            done = done_file.display(),
+            exiting = parent_exiting_file.display(),
+        ),
+    );
+
+    let preflight_verifier = CliPrVerifier {
+        gh_path: gh_stub.clone(),
+        glab_path: dir.path().join("no-glab"),
+        search_path: vec![dir.path().to_path_buf()],
+        page_size: 20,
+        max_pages: 2,
+        timeout: std::time::Duration::from_secs(2),
+    };
+    assert_eq!(
+        preflight_verifier.check_branch(
+            &repo,
+            "feat/epipe",
+            Some(&PrHint {
+                provider: PrProvider::GitHub,
+                number: 1,
+            }),
+        ),
+        PrLookupOutcome::NotFound
+    );
+    assert!(preflight_file.exists() && !parent_started_file.exists() && !ready_file.exists());
+
+    let verifier = CliPrVerifier {
+        gh_path: gh_stub,
+        glab_path: dir.path().join("no-glab"),
+        search_path: vec![dir.path().to_path_buf()],
+        page_size: 20,
+        max_pages: 2,
+        timeout: std::time::Duration::from_millis(150),
+    };
+    let start = std::time::Instant::now();
+    let outcome = verifier.check_branch(
+        &repo,
+        "feat/epipe",
+        Some(&PrHint {
+            provider: PrProvider::GitHub,
+            number: 1,
+        }),
+    );
+    let elapsed = start.elapsed();
+
+    let _ = fs::write(&release_file, b"release\n");
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    while !done_file.exists() && std::time::Instant::now() < wait_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let state = format!(
+        "started={}, ready={}, exiting={}, done={}, elapsed={elapsed:?}, outcome={outcome:?}",
+        parent_started_file.exists(),
+        ready_file.exists(),
+        parent_exiting_file.exists(),
+        done_file.exists(),
+    );
+    assert!(
+        parent_started_file.exists(),
+        "missing parent.started: {state}"
+    );
+    assert!(ready_file.exists(), "missing grandchild.ready: {state}");
+    assert!(
+        parent_exiting_file.exists(),
+        "missing parent.exiting: {state}"
+    );
+    assert!(done_file.exists(), "missing grandchild.done: {state}");
+    assert_eq!(
+        outcome,
+        PrLookupOutcome::Failed(PrFailure::Timeout),
+        "grandchild timeout must fail conservatively ({state})"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(700),
+        "timeout must return within budget ({state})"
+    );
+    let probe = fs::read_to_string(&probe_file)
+        .expect("read probe result")
+        .trim()
+        .to_owned();
+    assert_eq!(
+        probe, "epipe",
+        "pipe read end MUST be closed after timeout so reader thread cannot block forever ({state})"
     );
 }
