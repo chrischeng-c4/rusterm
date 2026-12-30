@@ -262,12 +262,50 @@ dialog of `agy`, the tab is shown as waiting, and the user answers it.
 
 The macOS sandbox of `agy` 1.6.x denies reading `~/Library/Application Support`
 by default, unless a rule of the user allows it. Up to Rusterm 0.9.2 the shims
-of the Rush shell were there, so no command ran. They are in `~/.<channel>/rush`
-now ([rush-runtime.md](rush-runtime.md),
-[#456](https://github.com/chrischeng-c4/rusterm/issues/456)).
+of the Rush shell were there, so no command ran. Rusterm 0.9.3 moved them to
+`~/.<channel>/rush` ([rush-runtime.md](rush-runtime.md),
+[#456](https://github.com/chrischeng-c4/rusterm/issues/456)), **but moving the
+folder was not enough**: measured on 2026-12-30 with `agy` 1.6.5
+(`--no-server --sandbox -p`, Rusterm 0.9.4, Rush 0.9.4), the sandbox still
+refuses to execute the shims from `~/.<channel>/rush` without read rules for
+both the shim folder and the `rush` binary folder behind it.
 
-**An `agy` tab that was opened before the update has to be opened again.** Its
-environment names the old folder.
+When Rusterm starts `agy` through `wt exec` (`rusterm wt new --agent agy` or
+`rusterm tab open --agent agy`), it reads `~/.gemini/antigravity-cli/settings.json`
+without writing anything to it:
+
+- If `permissions.allow` allows reading both the shim folder and the real `rush`
+  folder behind the symlinks (with no matching `deny` or `ask` `read_file` rule),
+  or if the sandbox is surely off (`enableTerminalSandbox: false`, `agentMode`
+  present and not `"auto"`, and neither `--sandbox` nor `--mode` on the command
+  line), Rusterm keeps Rush on `PATH`.
+- Otherwise (including when `--settings` is passed, or the settings file is
+  missing, unreadable, invalid, or too large), Rusterm leaves the Rush shim
+  folder out of `PATH` (and resets `SHELL` only if it points into the shim
+  folder) for that single `agy` process. `agy` then falls back to `/bin/zsh`
+  inside its sandbox.
+
+**What is lost without the two rules:** commands of `agy` do not go through
+Rush, so Rush's deletion guard and short output do not apply there. To keep
+`agy` going through Rush with its sandbox on, add both rules to
+`permissions.allow` in `~/.gemini/antigravity-cli/settings.json` (example with
+a made-up home folder):
+
+```json
+"read_file(/Users/alice/.rusterm/rush/shims)",
+"read_file(/Users/alice/.rusterm/rush/bin)"
+```
+
+Inside the sandbox of `agy`, `git` in a worktree, `gh`, `rusterm` and builds
+that download fail. The start text for `agy` ([start-hook.md](start-hook.md))
+tells the agent to run them outside of the sandbox from the start, in their
+plain form, and never to go around a refused permission.
+
+**An open `agy` tab keeps the settings of its start.** Restart the tab to pick
+up newly added rules or a new shim folder. An `agy` typed directly by the user
+or resumed in a shell is not covered yet (that belongs to a separate change in
+Rush).
+
 The folder is chosen by `rustermd`: while the one from before the update runs
 (“Restart Rusterm” replaces only the window), new tabs get the old folder too.
 Quit with “Stop all” once.

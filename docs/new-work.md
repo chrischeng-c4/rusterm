@@ -85,7 +85,13 @@ Its arguments are `--no-server`, `--model=<model>` and `--effort=<level>` when g
 - `--no-server` keeps the session in the tab: without it a user setting can attach `agy` to a shared server, and then the agent's commands would not have the environment of this tab. Only this mode was measured.
 - The levels of `--effort` are those of Claude Code. `agy` also knows `none`, which is not taken.
 - `--session-name` names the pane (as for `claude`); `agy` itself has no `--name` flag, so the name is not passed on its command line.
-- The [start text](start-hook.md) comes by the hook: `wt exec` adds the `agy` arguments of `RUSTERM_AGENT_ARGS` in front. It gets no skill.
+- The [start text](start-hook.md) comes by the hook: `wt exec` adds the `agy` arguments of `RUSTERM_AGENT_ARGS` in front. It gets no skill. For `agy` only, the start text also says that inside the sandbox `git` in a worktree, `gh`, `rusterm` and builds that download fail, so the agent should run them outside of the sandbox from the start, in their plain form, and never go around a refused permission.
+- **Rush shims and the sandbox** ([#456](https://github.com/chrischeng-c4/rusterm/issues/456)). When `wt exec` starts `agy` and `RUSH_SHIM_DIR` is set, it reads `~/.gemini/antigravity-cli/settings.json` (without writing to it). Unless the user's `permissions.allow` lets the sandbox read both the shim folder and the real `rush` folder behind its symlinks (with no matching `deny` or `ask` `read_file` rule), or the sandbox is surely off (`enableTerminalSandbox: false`, `agentMode` set and not `"auto"`, and no `--sandbox` or `--mode` argument), `wt exec` leaves the shim folder out of `PATH` for that `agy` process (and sets `SHELL` to the real shell only when it points into the shim folder). Without those two rules, commands of `agy` do not go through Rush, so Rush's deletion guard and short output do not apply there. Example rules (made-up home folder):
+  ```json
+  "read_file(/Users/alice/.rusterm/rush/shims)",
+  "read_file(/Users/alice/.rusterm/rush/bin)"
+  ```
+  An open tab keeps the settings of its start. An `agy` typed directly by the user is not covered yet (that is a separate change in Rush).
 - Not measured: whether a task whose first line starts with `/` or `!` is read by `agy` as one of its commands.
 - A folder that `agy` does not know yet makes it ask whether to trust it. Rusterm does not answer and does not write that setting.
 
