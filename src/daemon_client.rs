@@ -1033,6 +1033,15 @@ impl DaemonClient {
         id: SessionId,
         message: &Message,
     ) -> io::Result<crate::daemon::DeliveryReply> {
+        self.deliver_message_checked(id, message, None)
+    }
+
+    pub fn deliver_message_checked(
+        &self,
+        id: SessionId,
+        message: &Message,
+        expected_user_input_seq: Option<u64>,
+    ) -> io::Result<crate::daemon::DeliveryReply> {
         let whom = match message.whom {
             crate::deliver::For::Anyone => crate::daemon::DeliveryFor::Anyone,
             crate::deliver::For::Claude => crate::daemon::DeliveryFor::Claude,
@@ -1054,6 +1063,7 @@ impl DaemonClient {
             met: message.met.get().cloned(),
             require_auth: true,
             came_age_ms,
+            expected_user_input_seq,
         };
         // Dedicated non-pooled connection so no other request can interleave
         // or misread the single-use DeliveryReady -> DeliveryDecision exchange.

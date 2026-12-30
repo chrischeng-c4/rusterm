@@ -356,6 +356,10 @@ pub(crate) enum DaemonRequest {
         /// (relative duration only; never serializes a local `Instant`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         came_age_ms: Option<u64>,
+        /// `user_input_seq` observed by the window during its preflight `look()`.
+        /// Rejected before writing if any human key arrived before lock acquire.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_user_input_seq: Option<u64>,
     },
     /// Single-use proceed/cancel decision sent by the client on the same
     /// dedicated connection immediately after [`DaemonResponse::DeliveryReady`].
@@ -2743,6 +2747,20 @@ fn verify_delivery_preconditions(auth: &mut DeliveryAuth<'_>) -> bool {
         }));
         return false;
     }
+    let (_, live_status) = auth.session.transport.program_status();
+    if live_status
+        .as_ref()
+        .is_some_and(|s| s.app.is_some() && s.state == crate::terminal::State::Blocked)
+    {
+        auth.post_auth_error = Some(DaemonResponse::Delivery(DeliveryReply {
+            sent: false,
+            stashed: false,
+            busy: false,
+            draft: None,
+            reason: Some("Question".into()),
+        }));
+        return false;
+    }
     true
 }
 
@@ -2767,6 +2785,12 @@ impl crate::deliver::Tab for LockedDeliveryTab<'_> {
     }
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes == b"\r" && !verify_delivery_preconditions(&mut self.auth) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "delivery precondition changed before Enter",
+            ));
+        }
         self.to.write_delivery_bytes(bytes)?;
         if !bytes.is_empty() {
             self.delivery_writes = self.delivery_writes.saturating_add(1);
@@ -2888,6 +2912,7 @@ fn dispatch_request_on_conn(
         met,
         require_auth,
         came_age_ms,
+        expected_user_input_seq,
     } = req
     {
         if !require_auth {
@@ -2903,6 +2928,7 @@ fn dispatch_request_on_conn(
             whom,
             met,
             came_age_ms,
+            expected_user_input_seq,
             reader,
             writer,
         );
@@ -2919,6 +2945,7 @@ fn handle_authorized_delivery(
     whom: DeliveryFor,
     met: Option<String>,
     came_age_ms: Option<u64>,
+    expected_user_input_seq: Option<u64>,
     reader: &mut BufReader<UnixStream>,
     writer: &mut UnixStream,
 ) -> DaemonResponse {
@@ -2950,7 +2977,19 @@ fn handle_authorized_delivery(
             reason: Some("NoBox".into()),
         });
     }
-    let initial_user_input_seq = session.transport.user_input_seq();
+    let live_user_input_seq = session.transport.user_input_seq();
+    if let Some(expected_seq) = expected_user_input_seq {
+        if live_user_input_seq != expected_seq {
+            return DaemonResponse::Delivery(DeliveryReply {
+                sent: false,
+                stashed: false,
+                busy: false,
+                draft: None,
+                reason: Some("OtherInput".into()),
+            });
+        }
+    }
+    let initial_user_input_seq = live_user_input_seq;
     let initial_job = session
         .transport
         .terminal()

@@ -520,15 +520,19 @@ impl Shared {
                             });
                             return (Ok(()), false);
                         }
-                        let answer = match self.client.deliver_message(id, &message) {
-                            Ok(reply_info) => {
-                                crate::daemon_client::answer_from_delivery_reply(reply_info)
-                            }
-                            Err(_) => Answer::Not {
-                                why: deliver::Why::Unknown,
-                                stashed: false,
-                            },
-                        };
+                        let answer =
+                            match self
+                                .client
+                                .deliver_message_checked(id, &message, Some(now.typed))
+                            {
+                                Ok(reply_info) => {
+                                    crate::daemon_client::answer_from_delivery_reply(reply_info)
+                                }
+                                Err(_) => Answer::Not {
+                                    why: deliver::Why::Unknown,
+                                    stashed: false,
+                                },
+                            };
                         let _ = reply.send(answer);
                         return (Ok(()), false);
                     }
