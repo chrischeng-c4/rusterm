@@ -1329,6 +1329,16 @@ impl MsgQueue {
         let dir = self.store.candidate_dir.take()?;
         match try_acquire_store_lock(&dir) {
             Ok(Some(lock)) => {
+                // Another window may have written a saved queue after we
+                // started with an empty folder. Release the lock, leave its
+                // file untouched, and keep our queue only in memory.
+                match std::fs::symlink_metadata(dir.join(RESTART_FILE)) {
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    _ => {
+                        drop(lock);
+                        return None;
+                    }
+                }
                 self.store = StoreOwner {
                     candidate_dir: Some(dir.clone()),
                     dir: Some(dir.clone()),

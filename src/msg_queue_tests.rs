@@ -2881,10 +2881,12 @@ fn review9_1_late_lock_backs_off_when_saved_queue_exists() {
         r.move_queued_messages(&sessions_b);
     });
     let limit = Instant::now() + Duration::from_secs(2);
-    while s_b
-        .0
-        .with(|r| matches!(r.msg_queue.phase_of("tab-b"), Phase::Saving(_) | Phase::HandingOver(_)))
-        && Instant::now() < limit
+    while s_b.0.with(|r| {
+        matches!(
+            r.msg_queue.phase_of("tab-b"),
+            Phase::Saving(_) | Phase::HandingOver(_)
+        )
+    }) && Instant::now() < limit
     {
         h_b.take_wake(Duration::from_millis(10));
         s_b.1.update(|r| r.move_queued_messages(&sessions_b));
