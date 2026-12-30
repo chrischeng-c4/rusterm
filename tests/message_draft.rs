@@ -538,7 +538,8 @@ fn a_message_to_all_has_one_result_for_each_tab() {
     assert_eq!(of(0)["status"], "delivered");
     assert_eq!(of(1)["status"], "delivered");
     assert_eq!(of(1)["draft"], "restored");
-    assert_eq!(of(2)["status"], "failed");
+    // A Claude with two drafts now stays queued per docs/message-queue.md.
+    assert_eq!(of(2)["status"], "queued");
     assert!(of(2)["reason"].as_str().unwrap().contains("stashed"));
     assert!(screen(&app, 1).contains("SENT<[Message from me] hello>"));
 
@@ -786,21 +787,37 @@ fn agy_gets_a_message_once_and_a_draft_or_a_question_is_left_alone() {
         until(&app, id, "agy", |text| text.contains("Antigravity CLI"));
     }
 
-    let sent = send(&mut app, 1, "one\ntwo").expect("sent");
-    assert_eq!(sent["sent"], true, "{sent}");
-    // `tab.send` puts the stand-in `agy` into `working`, so `msg.send` now
-    // queues instead of interrupting the running turn (docs/message-queue.md).
+    // First send a two-line message via `msg.send` while `agy` is idle:
+    // it arrives once and transitions the stand-in `agy` into `working`.
     let asked = ask(
         &app,
         "msg.send",
         json!({"to": "1", "message": "hello\nthere"}),
     );
     let sent = answer(&mut app, &asked).expect("an answer");
-    assert_eq!(sent["deliveries"][0]["status"], "queued", "{sent}");
+    assert_eq!(sent["deliveries"][0]["status"], "delivered", "{sent}");
+    let text = screen(&app, 1);
+    assert!(text.contains("SENT<hello|there>"), "{text}");
+    assert_eq!(text.matches("SENT<").count(), 1, "{text}");
+
+    // `tab.send` writes live input immediately while `agy` is working.
+    let sent = send(&mut app, 1, "one\ntwo").expect("sent");
+    assert_eq!(sent["sent"], true, "{sent}");
     let text = screen(&app, 1);
     assert!(text.contains("SENT<one|two>"), "{text}");
-    assert!(!text.contains("hello|there>"), "{text}");
-    assert_eq!(text.matches("SENT<").count(), 1, "{text}");
+    assert_eq!(text.matches("SENT<").count(), 2, "{text}");
+
+    // While `agy` is working, `msg.send` queues instead of interrupting.
+    let asked = ask(
+        &app,
+        "msg.send",
+        json!({"to": "1", "message": "while\nbusy"}),
+    );
+    let sent = answer(&mut app, &asked).expect("an answer");
+    assert_eq!(sent["deliveries"][0]["status"], "queued", "{sent}");
+    let text = screen(&app, 1);
+    assert!(!text.contains("while|busy>"), "{text}");
+    assert_eq!(text.matches("SENT<").count(), 2, "{text}");
 
     let error = send(&mut app, 2, "the message").expect_err("a draft");
     assert!(error.contains("has a draft"), "{error}");

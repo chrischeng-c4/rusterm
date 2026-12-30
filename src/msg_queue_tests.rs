@@ -324,7 +324,39 @@ fn retryable_block_keeps_message_queued_and_backs_off() {
         }
     ));
     assert!(start_next(&mut q, "t1", idle_claude(), now + Duration::from_secs(1)).is_none());
-    let retried = start_next(&mut q, "t1", idle_claude(), now + RETRY_DELAY).unwrap();
+    let effs = q.apply_event("t1", StepEvent::Tick, idle_claude(), now + RETRY_DELAY);
+    assert_eq!(effs, vec![StepEffect::CheckBox]);
+    let save_effs = q.apply_event(
+        "t1",
+        StepEvent::BoxChecked {
+            result: BoxCheck::Empty,
+        },
+        idle_claude(),
+        now + RETRY_DELAY,
+    );
+    let saved = save_effs
+        .into_iter()
+        .find_map(|e| match e {
+            StepEffect::SaveForHandover(m) => Some(m),
+            _ => None,
+        })
+        .unwrap();
+    let deliver_effs = q.apply_event(
+        "t1",
+        StepEvent::Saved {
+            msg_id: saved.id,
+            result: Ok(()),
+        },
+        idle_claude(),
+        now + RETRY_DELAY,
+    );
+    let retried = deliver_effs
+        .into_iter()
+        .find_map(|e| match e {
+            StepEffect::StartDelivery(m) => Some(m),
+            _ => None,
+        })
+        .unwrap();
     assert_eq!(retried.id, 1);
 }
 
@@ -1259,7 +1291,7 @@ fn review3_5_hold_deadline_does_not_clear_without_checking_box() {
     assert_eq!(effs, vec![StepEffect::CheckBox]);
     assert!(matches!(
         q.phase_of("t1"),
-        Phase::Hold { deadline, .. } if deadline > now + HOLD_LIMIT
+        Phase::Hold { deadline: Some(d), .. } if d > now + HOLD_LIMIT
     ));
 
     // Draft in box -> stays in Hold for another 30 s with draft reason.
@@ -1275,8 +1307,8 @@ fn review3_5_hold_deadline_does_not_clear_without_checking_box() {
         q.phase_of("t1"),
         Phase::Hold {
             reason: HoldReason::HasDraft,
-            deadline,
-        } if deadline == now + 2 * HOLD_LIMIT
+            deadline: Some(d),
+        } if d == now + 2 * HOLD_LIMIT
     ));
     assert!(q.block_reason("t1").unwrap().contains("text"));
 
@@ -1293,8 +1325,8 @@ fn review3_5_hold_deadline_does_not_clear_without_checking_box() {
         q.phase_of("t1"),
         Phase::Hold {
             reason: HoldReason::Unreadable,
-            deadline,
-        } if deadline == now + 3 * HOLD_LIMIT
+            deadline: Some(d),
+        } if d == now + 3 * HOLD_LIMIT
     ));
     assert!(q.block_reason("t1").unwrap().contains("cannot be read"));
 
@@ -1382,21 +1414,27 @@ fn exhaustive_phase_matrix_never_spins() {
         Phase::Retry {
             at: base + Duration::from_secs(2),
             reason: RetryReason::Blocked,
+            delay: Duration::from_secs(2),
         },
         Phase::Retry {
             at: base + Duration::from_secs(2),
             reason: RetryReason::SaveFailed,
+            delay: Duration::from_secs(2),
         },
         Phase::Hold {
-            deadline: base + Duration::from_secs(30),
+            deadline: None,
             reason: HoldReason::Unknown,
         },
         Phase::Hold {
-            deadline: base + Duration::from_secs(30),
+            deadline: Some(base + Duration::from_secs(30)),
+            reason: HoldReason::Unknown,
+        },
+        Phase::Hold {
+            deadline: Some(base + Duration::from_secs(30)),
             reason: HoldReason::HasDraft,
         },
         Phase::Hold {
-            deadline: base + Duration::from_secs(30),
+            deadline: Some(base + Duration::from_secs(30)),
             reason: HoldReason::Unreadable,
         },
     ];
@@ -1431,6 +1469,7 @@ fn exhaustive_phase_matrix_never_spins() {
                                             exited,
                                             live,
                                         };
+                                        // 1. Tick invariant (due never spins; non-due wake is future).
                                         let due = phase_is_due(&phase, front, state, now);
                                         if !due {
                                             if let Some(wake) = phase_next_wake(&phase) {
@@ -1439,36 +1478,125 @@ fn exhaustive_phase_matrix_never_spins() {
                                                     "non-due phase {phase:?} had overdue wake at {now:?}: {state:?}"
                                                 );
                                             }
-                                            continue;
-                                        }
-                                        let (next, effs) =
-                                            step(phase.clone(), StepEvent::Tick, front, state, now);
-                                        let next_wake = phase_next_wake(&next);
-                                        let changed_phase = next != phase;
-                                        let drained = effs
-                                            .iter()
-                                            .any(|e| matches!(e, StepEffect::FailTab { .. }));
-                                        let pushed_wake_future = next_wake.is_some_and(|w| w > now);
-                                        assert!(
-                                            changed_phase || drained || pushed_wake_future,
-                                            "due wake spun: phase={phase:?} state={state:?} has_waiting={has_waiting} now={now:?} -> next={next:?} effs={effs:?}"
-                                        );
-                                        if !drained {
-                                            let next_front = if effs
+                                        } else {
+                                            let (next, effs) = step(
+                                                phase.clone(),
+                                                StepEvent::Tick,
+                                                front,
+                                                state,
+                                                now,
+                                            );
+                                            let next_wake = phase_next_wake(&next);
+                                            let changed_phase = next != phase;
+                                            let drained = effs
                                                 .iter()
-                                                .any(|e| matches!(e, StepEffect::PopFront))
+                                                .any(|e| matches!(e, StepEffect::FailTab { .. }));
+                                            let pushed_wake_future =
+                                                next_wake.is_some_and(|w| w > now);
+                                            assert!(
+                                                changed_phase || drained || pushed_wake_future,
+                                                "due wake spun: phase={phase:?} state={state:?} has_waiting={has_waiting} now={now:?} -> next={next:?} effs={effs:?}"
+                                            );
+                                        }
+
+                                        // 2. Non-Tick events: Saved, Delivered, BoxChecked.
+                                        let other_events = [
+                                            StepEvent::Saved {
+                                                msg_id: msg.id,
+                                                result: Ok(()),
+                                            },
+                                            StepEvent::Saved {
+                                                msg_id: msg.id,
+                                                result: Err("disk".to_owned()),
+                                            },
+                                            StepEvent::Saved {
+                                                msg_id: msg.id + 99,
+                                                result: Ok(()),
+                                            },
+                                            StepEvent::Delivered {
+                                                msg_id: msg.id,
+                                                delivered: true,
+                                                retryable: false,
+                                                unclear: false,
+                                                reason: None,
+                                                to_session_id: live,
+                                                reply_json: serde_json::json!({}),
+                                            },
+                                            StepEvent::Delivered {
+                                                msg_id: msg.id,
+                                                delivered: false,
+                                                retryable: false,
+                                                unclear: true,
+                                                reason: Some(RESULT_UNKNOWN.to_owned()),
+                                                to_session_id: live,
+                                                reply_json: serde_json::json!({}),
+                                            },
+                                            StepEvent::Delivered {
+                                                msg_id: msg.id,
+                                                delivered: false,
+                                                retryable: true,
+                                                unclear: false,
+                                                reason: Some("draft".to_owned()),
+                                                to_session_id: live,
+                                                reply_json: serde_json::json!({}),
+                                            },
+                                            StepEvent::Delivered {
+                                                msg_id: msg.id,
+                                                delivered: false,
+                                                retryable: false,
+                                                unclear: false,
+                                                reason: Some("fatal".to_owned()),
+                                                to_session_id: live,
+                                                reply_json: serde_json::json!({}),
+                                            },
+                                            StepEvent::Delivered {
+                                                msg_id: msg.id + 99,
+                                                delivered: true,
+                                                retryable: false,
+                                                unclear: false,
+                                                reason: None,
+                                                to_session_id: live,
+                                                reply_json: serde_json::json!({}),
+                                            },
+                                            StepEvent::BoxChecked {
+                                                result: BoxCheck::Empty,
+                                            },
+                                            StepEvent::BoxChecked {
+                                                result: BoxCheck::HasDraft,
+                                            },
+                                            StepEvent::BoxChecked {
+                                                result: BoxCheck::Unreadable,
+                                            },
+                                        ];
+                                        for ev in other_events {
+                                            let (next, effs) =
+                                                step(phase.clone(), ev, front, state, now);
+                                            // Hold with empty queue must never schedule a 30 s wake.
+                                            if !has_waiting {
+                                                if let Phase::Hold { deadline, .. } = &next {
+                                                    if !matches!(
+                                                        phase,
+                                                        Phase::Hold {
+                                                            deadline: Some(_),
+                                                            ..
+                                                        }
+                                                    ) {
+                                                        assert!(
+                                                            deadline.is_none(),
+                                                            "empty Hold scheduled a wake: {next:?}"
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            // Never start delivery from any event except Saving -> HandingOver.
+                                            if effs
+                                                .iter()
+                                                .any(|e| matches!(e, StepEffect::StartDelivery(_)))
                                             {
-                                                None
-                                            } else {
-                                                front
-                                            };
-                                            if let Some(w) = next_wake {
                                                 assert!(
-                                                    w > now
-                                                        || phase_is_due(
-                                                            &next, next_front, state, now
-                                                        ),
-                                                    "next wake in past without due flag: {next:?}"
+                                                    matches!(phase, Phase::Saving(_))
+                                                        && matches!(next, Phase::HandingOver(_)),
+                                                    "StartDelivery outside Saving->HandingOver: {phase:?} -> {next:?}"
                                                 );
                                             }
                                         }
@@ -1494,4 +1622,246 @@ fn review3_6_empty_queue_has_no_timer_or_wake() {
     assert!(state.0.with(|r| r.msg_queue.next_wake_at().is_none()));
     state.1.update(|r| r.move_queued_messages(&sessions));
     assert!(state.0.with(|r| r.msg_queue.timer_for.is_none()));
+}
+
+#[test]
+fn review4_1_restart_schedules_wake_for_restored_await_start_and_hold() {
+    for (label, is_hold) in [("await_start", false), ("hold", true)] {
+        let dir = temp_dir(&format!("rusterm-mq-r4-1-{label}"));
+        let now = Instant::now();
+        let mut q = MsgQueue::default();
+        let msg = sample(1, "tab-r4", Some(1), "waiting-behind");
+        q.enqueue(msg).unwrap();
+        let tab = q.tabs.get_mut("tab-r4").unwrap();
+        tab.phase = if is_hold {
+            Phase::Hold {
+                deadline: Some(now + Duration::from_millis(60)),
+                reason: HoldReason::Unknown,
+            }
+        } else {
+            Phase::AwaitStart {
+                deadline: now + Duration::from_millis(60),
+            }
+        };
+        q.save_for_restart(&dir).unwrap();
+
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_rx = Arc::clone(&woke);
+        let session = crate::resume_guard::tests::tab(None, None);
+        let rusterm = crate::resume_guard::tests::rusterm(vec![session]);
+        let dir_for_setup = dir.clone();
+        let (mut harness, state, _sessions) =
+            crate::resume_guard::tests::open_with(rusterm, None, move |cx, state| {
+                let (tx, rx) = cx.channel();
+                cx.receive(rx, move |told| {
+                    if matches!(told, Told::TextsAreLate) {
+                        woke_rx.store(true, Ordering::Release);
+                    }
+                });
+                state.1.update(|r| {
+                    r.starts.tx = Some(tx);
+                    let loaded = r.start_msg_queue_from_disk(&dir_for_setup, Instant::now());
+                    assert_eq!(loaded.queued.len(), 1, "{label}");
+                });
+            });
+        assert!(
+            state.0.with(|r| r.msg_queue.timer_for.is_some()),
+            "{label}: restart must arm wake timer immediately"
+        );
+        let limit = Instant::now() + Duration::from_secs(2);
+        while !woke.load(Ordering::Acquire) && Instant::now() < limit {
+            harness.take_wake(Duration::from_millis(20));
+        }
+        assert!(
+            woke.load(Ordering::Acquire),
+            "{label}: restored timer must wake the window"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn review4_3_snapshot_stores_body_once_fits_many_full_tabs_and_fails_rejected() {
+    let dir = temp_dir("rusterm-mq-r4-3");
+    let big_body = "x".repeat(MAX_MESSAGE_BYTES);
+    let mut q = MsgQueue::default();
+    for i in 1..=35u64 {
+        let mut m = sample(i, "tab-big", Some(1), &big_body);
+        m.formatted = format_message(&m.from_label, m.from_session_id, &m.raw_message);
+        q.enqueue(m).unwrap();
+    }
+    q.save_for_restart(&dir).unwrap();
+    let bytes = std::fs::read(dir.join(RESTART_FILE)).unwrap();
+    let raw_json = String::from_utf8(bytes).unwrap();
+    assert!(
+        !raw_json.contains("\"formatted\""),
+        "formatted copy must not be persisted"
+    );
+    assert!(
+        raw_json.len() < 3 * 1024 * 1024,
+        "35 full 64 KiB messages stored once should fit well under 3 MiB, got {}",
+        raw_json.len()
+    );
+
+    // A snapshot with 51 waiting messages for one tab rejects #51 visibly as failed_rejected.
+    let mut extra = Vec::new();
+    for i in 1..=(MAX_QUEUED_PER_TAB as u64 + 1) {
+        extra.push(sample(i, "tab-over", Some(1), "ok"));
+    }
+    let snap = PersistedSnapshot {
+        queued: extra,
+        in_flight: Vec::new(),
+        gaps: Vec::new(),
+        holds: Vec::new(),
+    };
+    std::fs::write(dir.join(RESTART_FILE), serde_json::to_vec(&snap).unwrap()).unwrap();
+    let mut restored = MsgQueue::default();
+    let loaded = restored.load_snapshot_after_restart(&dir, Instant::now());
+    assert_eq!(loaded.queued.len(), MAX_QUEUED_PER_TAB);
+    assert_eq!(loaded.failed_rejected.len(), 1);
+    assert_eq!(
+        loaded.failed_rejected[0].0.id,
+        MAX_QUEUED_PER_TAB as u64 + 1
+    );
+    assert_eq!(
+        loaded.queued[0].formatted,
+        format_message("sender-1", Some(1), "ok")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn review4_3_retry_cannot_exceed_max_queued_per_tab() {
+    let now = Instant::now();
+    let mut q = MsgQueue::default();
+    for i in 1..=(MAX_QUEUED_PER_TAB as u64) {
+        q.enqueue(sample(i, "t1", Some(1), "ok")).unwrap();
+    }
+    // Pop message #1 into Saving/HandingOver (49 left in VecDeque, 1 reserved in phase).
+    let handed = start_next(&mut q, "t1", idle_claude(), now).unwrap();
+    assert_eq!(handed.id, 1);
+    // A 51st message must be rejected while #1 is in flight!
+    assert_eq!(
+        q.enqueue(sample(999, "t1", Some(1), "overflow")),
+        Err(EnqueueError::TooMany)
+    );
+    // Retryable failure pushes #1 back safely at exactly MAX_QUEUED_PER_TAB (50).
+    q.apply_event(
+        "t1",
+        StepEvent::Delivered {
+            msg_id: handed.id,
+            delivered: false,
+            retryable: true,
+            unclear: false,
+            reason: Some("draft".to_owned()),
+            to_session_id: Some(10),
+            reply_json: serde_json::json!({}),
+        },
+        idle_claude(),
+        now,
+    );
+    assert_eq!(q.count_for_tab("t1"), MAX_QUEUED_PER_TAB);
+}
+
+#[test]
+fn review4_6_empty_hold_has_no_periodic_wake_until_busy_or_new_message() {
+    let now = Instant::now();
+    let mut q = MsgQueue::default();
+    q.enqueue(sample(1, "t1", Some(1), "unclear")).unwrap();
+    let first = start_next(&mut q, "t1", idle_claude(), now).unwrap();
+    finish_unclear(&mut q, "t1", &first, now);
+
+    assert_eq!(q.count_for_tab("t1"), 0);
+    assert!(matches!(
+        q.phase_of("t1"),
+        Phase::Hold { deadline: None, .. }
+    ));
+    assert!(q.next_wake_at().is_none());
+    assert!(!phase_is_due(
+        &q.phase_of("t1"),
+        None,
+        idle_claude(),
+        now + Duration::from_secs(3600)
+    ));
+
+    // Adding a new message wakes Hold immediately to check the box.
+    q.enqueue(sample(2, "t1", Some(1), "next")).unwrap();
+    assert!(phase_is_due(
+        &q.phase_of("t1"),
+        q.list_for_tab("t1").first().copied(),
+        idle_claude(),
+        now
+    ));
+    let effs = q.apply_event("t1", StepEvent::Tick, idle_claude(), now);
+    assert_eq!(effs, vec![StepEffect::CheckBox]);
+}
+
+#[test]
+fn review4_6_blocked_retry_checks_box_without_disk_writes_and_backs_off_to_30s() {
+    let now = Instant::now();
+    let mut q = MsgQueue::default();
+    q.enqueue(sample(1, "t1", Some(1), "wait")).unwrap();
+    let msg = start_next(&mut q, "t1", idle_claude(), now).unwrap();
+    q.apply_event(
+        "t1",
+        StepEvent::Delivered {
+            msg_id: msg.id,
+            delivered: false,
+            retryable: true,
+            unclear: false,
+            reason: Some("draft".to_owned()),
+            to_session_id: Some(10),
+            reply_json: serde_json::json!({}),
+        },
+        idle_claude(),
+        now,
+    );
+
+    let mut t = now;
+    let mut observed = Vec::new();
+    for expected in [4u64, 8, 16, 30, 30] {
+        let at = q.next_wake_at().unwrap();
+        t = at;
+        let prev = phase_persist_key(&q.phase_of("t1"), q.count_for_tab("t1"));
+        let effs = q.apply_event("t1", StepEvent::Tick, idle_claude(), t);
+        let next = phase_persist_key(&q.phase_of("t1"), q.count_for_tab("t1"));
+        assert_eq!(effs, vec![StepEffect::CheckBox]);
+        assert!(
+            !should_persist_step(Some(prev), Some(next), &effs),
+            "blocked retry box check must not write to disk"
+        );
+        // Box still has a draft: no SaveForHandover, no disk write.
+        let prev2 = phase_persist_key(&q.phase_of("t1"), q.count_for_tab("t1"));
+        let box_effs = q.apply_event(
+            "t1",
+            StepEvent::BoxChecked {
+                result: BoxCheck::HasDraft,
+            },
+            idle_claude(),
+            t,
+        );
+        let next2 = phase_persist_key(&q.phase_of("t1"), q.count_for_tab("t1"));
+        assert!(box_effs.is_empty());
+        assert!(!should_persist_step(Some(prev2), Some(next2), &box_effs));
+        let Phase::Retry { delay, .. } = q.phase_of("t1") else {
+            panic!("expected Retry");
+        };
+        observed.push(delay.as_secs());
+        assert_eq!(delay.as_secs(), expected);
+    }
+    assert_eq!(observed, vec![4, 8, 16, 30, 30]);
+
+    // Once the box is empty, Retry moves straight to Saving (now writes to disk).
+    let effs = q.apply_event(
+        "t1",
+        StepEvent::BoxChecked {
+            result: BoxCheck::Empty,
+        },
+        idle_claude(),
+        t,
+    );
+    assert!(matches!(q.phase_of("t1"), Phase::Saving(_)));
+    assert!(effs
+        .iter()
+        .any(|e| matches!(e, StepEffect::SaveForHandover(_))));
 }

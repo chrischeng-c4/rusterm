@@ -3965,10 +3965,11 @@ fn window(
             restart_window::tab_ids(&rusterm.saved()),
         );
         if let Some(dir) = restart_window::data_dir() {
-            let loaded = rusterm
-                .msg_queue
-                .load_snapshot_after_restart(&dir, Instant::now());
-            if !loaded.queued.is_empty() || !loaded.failed_unknown.is_empty() {
+            let loaded = rusterm.start_msg_queue_from_disk(&dir, Instant::now());
+            if !loaded.queued.is_empty()
+                || !loaded.failed_unknown.is_empty()
+                || !loaded.failed_rejected.is_empty()
+            {
                 restore_msg_history_snapshot(loaded);
             }
         }
@@ -8644,11 +8645,7 @@ fn rpc_msg_send(
         vec![text_target(state, sessions, &lookup)?]
     };
 
-    let prefix = match from_session_id {
-        Some(sid) => format!("[Message from {from_label} (#{sid})] "),
-        None => format!("[Message from {from_label}] "),
-    };
-    let formatted = format!("{prefix}{message}");
+    let formatted = msg_queue::format_message(&from_label, from_session_id, &message);
     let profile_id = state.with(|rusterm| rusterm.profile.id.clone());
     let record_label = from_label.clone();
     let record_message = message.clone();
@@ -9127,6 +9124,9 @@ fn restore_msg_history_snapshot(loaded: msg_queue::RestartLoad) {
     };
     for msg in loaded.failed_unknown {
         push(msg, "failed", Some(msg_queue::UNKNOWN_AFTER_RESTART));
+    }
+    for (msg, reason) in loaded.failed_rejected {
+        push(msg, "failed", Some(reason));
     }
     for msg in loaded.queued {
         push(msg, "queued", None);

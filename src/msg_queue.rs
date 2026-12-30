@@ -35,6 +35,8 @@ pub(crate) const START_GAP_LIMIT: Duration = Duration::from_secs(30);
 pub(crate) const HOLD_LIMIT: Duration = Duration::from_secs(30);
 /// Backoff when delivery is blocked or persistence fails.
 pub(crate) const RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Maximum backoff delay while a draft/prompt stays in the input box.
+pub(crate) const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Hard cap for persistence waits (pre-typing, quit, and restart).
 pub(crate) const SAVE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Total delivery attempt window while re-checking working state each try.
@@ -43,8 +45,9 @@ pub(crate) const DELIVERY_WINDOW: Duration = Duration::from_secs(5);
 pub(crate) const SENDER_WAIT_LIMIT: Duration = Duration::from_secs(6);
 /// File name inside the channel data dir for window-restart handoff.
 pub(crate) const RESTART_FILE: &str = "msg-queue-restart.json";
-/// Hard size limit for the restart handoff file (refuse larger files).
-pub(crate) const MAX_RESTART_FILE_BYTES: usize = 4 * 1024 * 1024;
+/// Hard size limit for the restart handoff file (fits 50 full 64 KiB messages
+/// across many tabs when each message body is stored once).
+pub(crate) const MAX_RESTART_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// Reason recorded when an in-flight message survives a window restart/crash.
 pub(crate) const UNKNOWN_AFTER_RESTART: &str = "handed over before restart; result is not known";
 /// Reason recorded when a delivery outcome is unclear/unknown.
@@ -171,6 +174,18 @@ pub(crate) fn wait_for_replies(
         .collect()
 }
 
+/// Builds the prefixed terminal message from sender metadata and raw text.
+pub(crate) fn format_message(
+    from_label: &str,
+    from_session_id: Option<SessionId>,
+    raw_message: &str,
+) -> String {
+    match from_session_id {
+        Some(sid) => format!("[Message from {from_label} (#{sid})] {raw_message}"),
+        None => format!("[Message from {from_label}] {raw_message}"),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct QueuedMsg {
     pub(crate) id: u64,
@@ -180,6 +195,9 @@ pub(crate) struct QueuedMsg {
     pub(crate) from_session_id: Option<SessionId>,
     pub(crate) from_label: String,
     pub(crate) raw_message: String,
+    /// Derived from `from_label`, `from_session_id`, and `raw_message` on load
+    /// so each message body is persisted only once.
+    #[serde(skip)]
     pub(crate) formatted: String,
     pub(crate) expected_program: ProgramKind,
     pub(crate) expected_live: Option<SessionId>,
@@ -321,11 +339,17 @@ pub(crate) enum Phase {
     Retry {
         at: Instant,
         reason: RetryReason,
+        delay: Duration,
     },
     Hold {
-        deadline: Instant,
+        deadline: Option<Instant>,
         reason: HoldReason,
     },
+}
+
+/// Exponential retry backoff capped at [`MAX_RETRY_DELAY`] (2 -> 4 -> 8 -> 16 -> 30 s).
+pub(crate) fn next_retry_delay(prev: Duration) -> Duration {
+    prev.max(RETRY_DELAY).saturating_mul(2).min(MAX_RETRY_DELAY)
 }
 
 /// Snapshot of the current tab state passed into the pure state machine.
@@ -476,6 +500,7 @@ pub(crate) fn step(
                     Phase::Retry {
                         at: now + RETRY_DELAY,
                         reason: RetryReason::SaveFailed,
+                        delay: RETRY_DELAY,
                     },
                     vec![
                         StepEffect::PushFront(without_reply(&msg)),
@@ -529,7 +554,7 @@ pub(crate) fn step(
             } else if unclear {
                 (
                     Phase::Hold {
-                        deadline: now + HOLD_LIMIT,
+                        deadline: front.is_some().then_some(now + HOLD_LIMIT),
                         reason: HoldReason::Unknown,
                     },
                     vec![StepEffect::SettleUnknown {
@@ -544,6 +569,7 @@ pub(crate) fn step(
                     Phase::Retry {
                         at: now + RETRY_DELAY,
                         reason: RetryReason::Blocked,
+                        delay: RETRY_DELAY,
                     },
                     vec![
                         StepEffect::PushFront(without_reply(&msg)),
@@ -593,7 +619,7 @@ pub(crate) fn step(
             }
             (Phase::Working, Vec::new())
         }
-        (Phase::Retry { at, reason }, StepEvent::Tick) => {
+        (Phase::Retry { at, reason, delay }, StepEvent::Tick) => {
             let Some(msg) = front else {
                 return (Phase::Ready, Vec::new());
             };
@@ -601,6 +627,38 @@ pub(crate) fn step(
                 return (Phase::Ready, vec![StepEffect::FailTab { reason: fail }]);
             }
             if now >= at {
+                if !state.reported || !is_idle(state.status) {
+                    return (Phase::Ready, Vec::new());
+                }
+                if reason == RetryReason::Blocked {
+                    let next_delay = next_retry_delay(delay);
+                    return (
+                        Phase::Retry {
+                            at: now + next_delay,
+                            reason,
+                            delay: next_delay,
+                        },
+                        vec![StepEffect::CheckBox],
+                    );
+                }
+                return (
+                    Phase::Saving(msg.clone()),
+                    vec![
+                        StepEffect::PopFront,
+                        StepEffect::SaveForHandover(msg.clone()),
+                    ],
+                );
+            }
+            (Phase::Retry { at, reason, delay }, Vec::new())
+        }
+        (Phase::Retry { at, reason, delay }, StepEvent::BoxChecked { result }) => match result {
+            BoxCheck::Empty => {
+                let Some(msg) = front else {
+                    return (Phase::Ready, Vec::new());
+                };
+                if let Some(fail) = fail_reason(msg, state) {
+                    return (Phase::Ready, vec![StepEffect::FailTab { reason: fail }]);
+                }
                 if state.reported && is_idle(state.status) {
                     return (
                         Phase::Saving(msg.clone()),
@@ -610,10 +668,12 @@ pub(crate) fn step(
                         ],
                     );
                 }
-                return (Phase::Ready, Vec::new());
+                (Phase::Ready, Vec::new())
             }
-            (Phase::Retry { at, reason }, Vec::new())
-        }
+            BoxCheck::HasDraft | BoxCheck::Unreadable => {
+                (Phase::Retry { at, reason, delay }, Vec::new())
+            }
+        },
         (Phase::Hold { deadline, reason }, StepEvent::Tick) => {
             if let Some(fail) = front.and_then(|f| fail_reason(f, state)) {
                 return (Phase::Ready, vec![StepEffect::FailTab { reason: fail }]);
@@ -624,29 +684,36 @@ pub(crate) fn step(
             if is_busy(state.status) {
                 return (Phase::Working, Vec::new());
             }
-            if now >= deadline {
-                return (
+            match deadline {
+                None if front.is_some() => (
                     Phase::Hold {
-                        deadline: now + HOLD_LIMIT,
+                        deadline: Some(now + HOLD_LIMIT),
                         reason,
                     },
                     vec![StepEffect::CheckBox],
-                );
+                ),
+                Some(d) if now >= d => (
+                    Phase::Hold {
+                        deadline: front.is_some().then_some(now + HOLD_LIMIT),
+                        reason,
+                    },
+                    vec![StepEffect::CheckBox],
+                ),
+                _ => (Phase::Hold { deadline, reason }, Vec::new()),
             }
-            (Phase::Hold { deadline, reason }, Vec::new())
         }
         (Phase::Hold { .. }, StepEvent::BoxChecked { result }) => match result {
             BoxCheck::Empty => (Phase::Ready, Vec::new()),
             BoxCheck::HasDraft => (
                 Phase::Hold {
-                    deadline: now + HOLD_LIMIT,
+                    deadline: front.is_some().then_some(now + HOLD_LIMIT),
                     reason: HoldReason::HasDraft,
                 },
                 Vec::new(),
             ),
             BoxCheck::Unreadable => (
                 Phase::Hold {
-                    deadline: now + HOLD_LIMIT,
+                    deadline: front.is_some().then_some(now + HOLD_LIMIT),
                     reason: HoldReason::Unreadable,
                 },
                 Vec::new(),
@@ -686,7 +753,10 @@ pub(crate) fn phase_is_due(
             front.is_some_and(|f| fail_reason(f, state).is_some())
                 || (front.is_none() && tab_gone_or_shell(state))
                 || is_busy(state.status)
-                || now >= *deadline
+                || match deadline {
+                    Some(d) => now >= *d,
+                    None => front.is_some(),
+                }
         }
     }
 }
@@ -695,9 +765,67 @@ pub(crate) fn phase_is_due(
 pub(crate) fn phase_next_wake(phase: &Phase) -> Option<Instant> {
     match phase {
         Phase::Ready | Phase::Saving(_) | Phase::HandingOver(_) | Phase::Working => None,
-        Phase::AwaitStart { deadline } | Phase::Hold { deadline, .. } => Some(*deadline),
+        Phase::AwaitStart { deadline } => Some(*deadline),
+        Phase::Hold { deadline, .. } => *deadline,
         Phase::Retry { at, .. } => Some(*at),
     }
+}
+
+/// Compact representation of the persistable part of a tab's state.
+/// Ignores transient backoff/box-check deadlines so retrying a persistent draft
+/// never causes needless disk writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PersistKey {
+    Ready(usize),
+    Saving(u64, usize),
+    HandingOver(u64, usize),
+    AwaitStart(usize),
+    Working(usize),
+    Retry(RetryReason, usize),
+    Hold(HoldReason, usize),
+}
+
+fn phase_persist_key(phase: &Phase, len: usize) -> PersistKey {
+    match phase {
+        Phase::Ready => PersistKey::Ready(len),
+        Phase::Saving(msg) => PersistKey::Saving(msg.id, len),
+        Phase::HandingOver(msg) => PersistKey::HandingOver(msg.id, len),
+        Phase::AwaitStart { .. } => PersistKey::AwaitStart(len),
+        Phase::Working => PersistKey::Working(len),
+        Phase::Retry { reason, .. } => PersistKey::Retry(*reason, len),
+        Phase::Hold { reason, .. } => PersistKey::Hold(*reason, len),
+    }
+}
+
+fn should_persist_step(
+    prev: Option<PersistKey>,
+    next: Option<PersistKey>,
+    effects: &[StepEffect],
+) -> bool {
+    if effects.iter().any(|e| {
+        matches!(
+            e,
+            StepEffect::PopFront
+                | StepEffect::PushFront(_)
+                | StepEffect::FailMsg { .. }
+                | StepEffect::SettleDelivered { .. }
+                | StepEffect::SettleUnknown { .. }
+                | StepEffect::SettleFailed { .. }
+                | StepEffect::LogGapTimeout
+        )
+    }) {
+        // `SaveForHandover` enqueues its own snapshot immediately afterward.
+        return !effects
+            .iter()
+            .any(|e| matches!(e, StepEffect::SaveForHandover(_)));
+    }
+    if effects
+        .iter()
+        .any(|e| matches!(e, StepEffect::SaveForHandover(_)))
+    {
+        return false;
+    }
+    prev != next
 }
 
 struct TabQueue {
@@ -718,12 +846,21 @@ impl TabQueue {
     fn is_idle(&self) -> bool {
         self.messages.is_empty() && matches!(self.phase, Phase::Ready)
     }
+
+    fn reserved_len(&self) -> usize {
+        self.messages.len()
+            + usize::from(matches!(
+                self.phase,
+                Phase::Saving(_) | Phase::HandingOver(_)
+            ))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RestartLoad {
     pub(crate) queued: Vec<QueuedMsg>,
     pub(crate) failed_unknown: Vec<QueuedMsg>,
+    pub(crate) failed_rejected: Vec<(QueuedMsg, &'static str)>,
 }
 
 /// Persisted snapshot format keeping waiting messages, in-flight messages,
@@ -747,7 +884,8 @@ pub(crate) struct PersistedGap {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PersistedHold {
     tab_id: String,
-    remaining_ms: u64,
+    #[serde(default)]
+    remaining_ms: Option<u64>,
     reason: HoldReason,
 }
 
@@ -1135,7 +1273,7 @@ impl MsgQueue {
             return Err(EnqueueError::TooLarge);
         }
         let q = self.tabs.entry(msg.tab_id.clone()).or_default();
-        if q.messages.len() >= MAX_QUEUED_PER_TAB {
+        if q.reserved_len() >= MAX_QUEUED_PER_TAB {
             return Err(EnqueueError::TooMany);
         }
         q.messages.push_back(msg);
@@ -1250,7 +1388,14 @@ impl MsgQueue {
                     q.messages.pop_front();
                 }
                 StepEffect::PushFront(msg) => {
-                    q.messages.push_front(msg);
+                    if q.messages.len() >= MAX_QUEUED_PER_TAB {
+                        out.push(StepEffect::FailMsg {
+                            msg,
+                            reason: EnqueueError::TooMany.message(),
+                        });
+                    } else {
+                        q.messages.push_front(msg);
+                    }
                 }
                 StepEffect::FailTab { reason } => {
                     drained = q.messages.drain(..).collect();
@@ -1318,9 +1463,10 @@ impl MsgQueue {
                     });
                 }
                 Phase::Hold { deadline, reason } => {
-                    let remaining_ms =
-                        u64::try_from(deadline.saturating_duration_since(now).as_millis())
-                            .unwrap_or(u64::MAX);
+                    let remaining_ms = deadline.map(|d| {
+                        u64::try_from(d.saturating_duration_since(now).as_millis())
+                            .unwrap_or(u64::MAX)
+                    });
                     holds.push(PersistedHold {
                         tab_id: tab_id.clone(),
                         remaining_ms,
@@ -1403,9 +1549,15 @@ impl MsgQueue {
         };
 
         let mut restored = Vec::with_capacity(snap.queued.len());
-        for msg in snap.queued {
-            if self.enqueue(msg.clone()).is_ok() {
-                restored.push(msg);
+        let mut failed_rejected = Vec::new();
+        for mut msg in snap.queued {
+            if msg.formatted.is_empty() {
+                msg.formatted =
+                    format_message(&msg.from_label, msg.from_session_id, &msg.raw_message);
+            }
+            match self.enqueue(msg.clone()) {
+                Ok(()) => restored.push(msg),
+                Err(err) => failed_rejected.push((msg, err.message())),
             }
         }
         for gap in snap.gaps {
@@ -1421,21 +1573,28 @@ impl MsgQueue {
         for hold in snap.holds {
             let q = self.tabs.entry(hold.tab_id).or_default();
             q.phase = Phase::Hold {
-                deadline: now + Duration::from_millis(hold.remaining_ms),
+                deadline: hold.remaining_ms.map(|ms| now + Duration::from_millis(ms)),
                 reason: hold.reason,
             };
         }
-        for msg in &snap.in_flight {
+        let mut failed_unknown = Vec::with_capacity(snap.in_flight.len());
+        for mut msg in snap.in_flight {
+            if msg.formatted.is_empty() {
+                msg.formatted =
+                    format_message(&msg.from_label, msg.from_session_id, &msg.raw_message);
+            }
             let q = self.tabs.entry(msg.tab_id.clone()).or_default();
             if matches!(q.phase, Phase::Ready) {
                 q.phase = Phase::AwaitStart {
                     deadline: now + START_GAP_LIMIT,
                 };
             }
+            failed_unknown.push(msg);
         }
         RestartLoad {
             queued: restored,
-            failed_unknown: snap.in_flight,
+            failed_unknown,
+            failed_rejected,
         }
     }
 
@@ -1606,17 +1765,37 @@ impl Rusterm {
         }
     }
 
+    /// Loads the restart snapshot and immediately arms any timer required by
+    /// restored `AwaitStart` or `Hold` phases.
+    pub(crate) fn start_msg_queue_from_disk(&mut self, dir: &Path, now: Instant) -> RestartLoad {
+        let loaded = self.msg_queue.load_snapshot_after_restart(dir, now);
+        self.schedule_queue_wake(now);
+        loaded
+    }
+
     pub(crate) fn move_queued_messages(&mut self, sessions: &Sessions) {
         let now = Instant::now();
-        let mut changed = false;
+        let mut persist_needed = false;
 
         // 1. Apply completed background events (Saved / Delivered / BoxChecked).
         for pending in self.msg_queue.drain_events() {
-            changed = true;
             let state = self.queue_tab_state(&pending.tab_id, sessions);
+            let prev_tag = self
+                .msg_queue
+                .tabs
+                .get(&pending.tab_id)
+                .map(|q| phase_persist_key(&q.phase, q.messages.len()));
             let effects = self
                 .msg_queue
                 .apply_event(&pending.tab_id, pending.event, state, now);
+            let next_tag = self
+                .msg_queue
+                .tabs
+                .get(&pending.tab_id)
+                .map(|q| phase_persist_key(&q.phase, q.messages.len()));
+            if should_persist_step(prev_tag, next_tag, &effects) {
+                persist_needed = true;
+            }
             self.execute_queue_effects(&pending.tab_id, effects, state, sessions, now);
         }
 
@@ -1633,15 +1812,27 @@ impl Rusterm {
                 if !due {
                     break;
                 }
-                changed = true;
+                let prev_tag = self
+                    .msg_queue
+                    .tabs
+                    .get(&tab_id)
+                    .map(|q| phase_persist_key(&q.phase, q.messages.len()));
                 let effects = self
                     .msg_queue
                     .apply_event(&tab_id, StepEvent::Tick, state, now);
+                let next_tag = self
+                    .msg_queue
+                    .tabs
+                    .get(&tab_id)
+                    .map(|q| phase_persist_key(&q.phase, q.messages.len()));
+                if should_persist_step(prev_tag, next_tag, &effects) {
+                    persist_needed = true;
+                }
                 self.execute_queue_effects(&tab_id, effects, state, sessions, now);
             }
         }
 
-        if changed {
+        if persist_needed {
             if let Some(dir) = crate::restart_window::data_dir() {
                 let _ = self.msg_queue.persist_async(dir);
             }
