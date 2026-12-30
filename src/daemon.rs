@@ -11838,4 +11838,289 @@ mod tests {
             "active scheduler must still wake on status notification"
         );
     }
+
+    struct FailNthSaveStore {
+        inner: Arc<crate::loops::FileLoopStore>,
+        save_count: AtomicU64,
+        fail_on_call: u64,
+        target_loop_id: Mutex<Option<String>>,
+        failed_phase: Mutex<Option<(crate::loops::AttemptOutcome, Option<u64>, usize)>>,
+    }
+
+    impl crate::loops::LoopStore for FailNthSaveStore {
+        fn save(
+            &self,
+            snapshot: &crate::loops::LoopSnapshot,
+        ) -> Result<(), crate::loops::LoopError> {
+            let n = self.save_count.fetch_add(1, Ordering::AcqRel) + 1;
+            if n == self.fail_on_call {
+                let target = self
+                    .target_loop_id
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                if let Some(ref tid) = target {
+                    if let Some(rec) = snapshot.records.iter().find(|r| &r.id == tid) {
+                        if let Some(att) = rec.attempts.last() {
+                            *self
+                                .failed_phase
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) =
+                                Some((att.outcome, att.report_seq, rec.attempts.len()));
+                        }
+                    }
+                }
+                return Err(crate::loops::LoopError::StoreFailed(format!(
+                    "injected deliver_due_once save #{n} failure"
+                )));
+            }
+            self.inner.save(snapshot)
+        }
+
+        fn load(&self) -> Result<crate::loops::SnapshotLoadResult, crate::loops::LoopError> {
+            self.inner.load()
+        }
+    }
+
+    #[test]
+    fn daemon_scheduler_deliver_pre_paste_save_failure_closes_gate_and_blocks_sibling() {
+        run_scheduler_delivery_save_failure_case("sched-fail-s1", 1);
+    }
+
+    #[test]
+    fn daemon_scheduler_deliver_pre_enter_intent_save_failure_closes_gate_and_blocks_sibling() {
+        run_scheduler_delivery_save_failure_case("sched-fail-s2", 2);
+    }
+
+    #[test]
+    fn daemon_scheduler_deliver_post_enter_outcome_save_failure_closes_gate_and_blocks_sibling() {
+        run_scheduler_delivery_save_failure_case("sched-fail-s3", 3);
+    }
+
+    fn run_scheduler_delivery_save_failure_case(label: &str, fail_on_call: u64) {
+        use crate::loops::{
+            AttemptOutcome, CallerContext, FileLoopStore, LoopBinding, LoopEngine, LoopStore,
+            NewLoopSpec,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir(label);
+        let file_store = Arc::new(FileLoopStore::new(&store_path));
+        let capture_a = CaptureFile::new(&format!("{label}-a"));
+        let capture_b = CaptureFile::new(&format!("{label}-b"));
+        let trigger_a = CaptureFile::new(&format!("{label}-ta"));
+        let marker_a = CaptureFile::new(&format!("{label}-ma"));
+        let trigger_b = CaptureFile::new(&format!("{label}-tb"));
+        let marker_b = CaptureFile::new(&format!("{label}-mb"));
+
+        let state = Arc::new(DaemonState::new());
+        let (info_a, obs_a) =
+            spawn_two_round_claude_tui_in_daemon(&state, &capture_a, &trigger_a, &marker_a);
+        let (info_b, obs_b) =
+            spawn_two_round_claude_tui_in_daemon(&state, &capture_b, &trigger_b, &marker_b);
+        state.apply_asking_snapshot(Some(&[]));
+        state.set_loop_conversation_producer(
+            info_a.id,
+            Some(Arc::new(|_job| Some("conv-fail-a".to_owned()))),
+        );
+        state.set_loop_conversation_producer(
+            info_b.id,
+            Some(Arc::new(|_job| Some("conv-fail-b".to_owned()))),
+        );
+
+        let caller = CallerContext {
+            channel: obs_a.channel.clone(),
+            profile: obs_a.profile.clone(),
+            verified: true,
+        };
+        let mut seed = LoopEngine::new();
+        let rec_a = seed
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: obs_a.channel.clone(),
+                        profile: obs_a.profile.clone(),
+                        tab_id: obs_a.tab_id.clone(),
+                        conversation_id: "conv-fail-a".to_owned(),
+                    },
+                    label: "fail-a".to_owned(),
+                    prompt: "hello loop".to_owned(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("seed loop a");
+        let rec_b = seed
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: obs_b.channel.clone(),
+                        profile: obs_b.profile.clone(),
+                        tab_id: obs_b.tab_id.clone(),
+                        conversation_id: "conv-fail-b".to_owned(),
+                    },
+                    label: "sibling-b".to_owned(),
+                    prompt: "hello loop".to_owned(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("seed sibling loop b");
+        let id_a = rec_a.id;
+        let id_b = rec_b.id;
+        file_store
+            .save(&seed.snapshot())
+            .expect("persist seeded loops");
+
+        let fault_store = Arc::new(FailNthSaveStore {
+            inner: Arc::clone(&file_store),
+            save_count: AtomicU64::new(0),
+            fail_on_call,
+            target_loop_id: Mutex::new(Some(id_a.clone())),
+            failed_phase: Mutex::new(None),
+        });
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = fault_store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert_eq!(handle.loop_count(), 2);
+        assert!(state.hello_info().supports_loop_gate);
+
+        // Make both loop_a and sibling loop_b due simultaneously.
+        clock.set_ms(60_000);
+        handle.wake();
+
+        let dl_save = Instant::now() + Duration::from_secs(2);
+        while fault_store.save_count.load(Ordering::Acquire) < fail_on_call
+            && Instant::now() < dl_save
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let saves_seen = fault_store.save_count.load(Ordering::Acquire);
+
+        // Give the scheduler a bounded moment to react and revoke ready.
+        let dl_gate = Instant::now() + Duration::from_millis(300);
+        while state.hello_info().supports_loop_gate && Instant::now() < dl_gate {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let gate_after_fail = state.hello_info().supports_loop_gate;
+
+        let expected_a: &[u8] = match fail_on_call {
+            1 => b"",
+            2 => b"\x1b[200~hello loop\x1b[201~",
+            _ => b"\x1b[200~hello loop\x1b[201~\r",
+        };
+        let received_a = if expected_a.is_empty() {
+            capture_a.wait_for_len(1, Duration::from_millis(200))
+        } else {
+            capture_a.wait_for_len(expected_a.len(), Duration::from_secs(2))
+        };
+        let received_b = capture_b.wait_for_len(1, Duration::from_millis(200));
+
+        // Inspect disk state BEFORE removing `store_path`.
+        let loaded = file_store.load().expect("reload store after save failure");
+        let a_delivered = loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == id_a)
+            .is_some_and(|r| {
+                r.attempts
+                    .iter()
+                    .any(|a| a.outcome == AttemptOutcome::Delivered)
+            });
+        let b_delivered = loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == id_b)
+            .is_some_and(|r| {
+                r.attempts
+                    .iter()
+                    .any(|a| a.outcome == AttemptOutcome::Delivered)
+            });
+        let mut recovered = LoopEngine::new();
+        recovered
+            .recover_after_restart(loaded.snapshot)
+            .expect("recover snapshot after save failure");
+        let a_recovered_pending = recovered.get(&id_a).is_some_and(|r| r.pending_review);
+
+        let failed_phase = *fault_store
+            .failed_phase
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        handle.stop_and_join();
+        state.shutdown();
+        let final_received_a = fs::read(&capture_a.path).unwrap_or_default();
+        let final_received_b = fs::read(&capture_b.path).unwrap_or_default();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            saves_seen >= fail_on_call,
+            "deliver_due_once must have reached save #{fail_on_call} (saw {saves_seen})"
+        );
+        let (phase_outcome, phase_seq, phase_attempt_count) =
+            failed_phase.expect("FailNthSaveStore must record loop_a attempted phase");
+        match fail_on_call {
+            1 => {
+                assert_eq!(
+                    phase_outcome,
+                    AttemptOutcome::InFlight,
+                    "save #1 must fail on pre-paste InFlight save"
+                );
+                assert_eq!(phase_attempt_count, 1);
+                assert_eq!(
+                    phase_seq,
+                    Some(obs_a.report_seq),
+                    "save #1 pre-paste InFlight must carry begin_report_seq"
+                );
+            }
+            2 => {
+                assert_eq!(
+                    phase_outcome,
+                    AttemptOutcome::InFlight,
+                    "save #2 must fail on pre-Enter intent InFlight save"
+                );
+                assert_eq!(phase_attempt_count, 1);
+                assert!(
+                    phase_seq.is_some_and(|s| s >= obs_a.report_seq),
+                    "save #2 pre-Enter intent must carry report_seq >= begin_report_seq"
+                );
+            }
+            _ => {
+                assert_eq!(
+                    phase_outcome,
+                    AttemptOutcome::Delivered,
+                    "save #3 must fail on post-Enter Delivered outcome save (never Unknown)"
+                );
+                assert_eq!(phase_attempt_count, 1);
+            }
+        }
+        assert_eq!(
+            received_a, expected_a,
+            "save #{fail_on_call} failure must produce exact bytes on loop_a (got {received_a:?}, final={final_received_a:?})"
+        );
+        assert!(
+            !a_delivered,
+            "save #{fail_on_call} failure must NEVER report loop_a as Delivered on disk"
+        );
+        assert!(
+            received_b.is_empty() && final_received_b.is_empty() && !b_delivered,
+            "save #{fail_on_call} failure must block due sibling loop_b (got {} bytes, final {} bytes, b_delivered={b_delivered})",
+            received_b.len(),
+            final_received_b.len()
+        );
+        if fail_on_call >= 2 {
+            assert!(
+                a_recovered_pending,
+                "save #{fail_on_call} failure after persisted InFlight must recover loop_a as pending_review"
+            );
+        }
+        assert!(
+            !gate_after_fail,
+            "save #{fail_on_call} failure inside deliver_due_once must revoke supports_loop_gate"
+        );
+    }
 }
