@@ -77,6 +77,7 @@ fn strip_inline_code(line: &str) -> String {
 }
 
 /// Collects reference-link definitions `[label]: target` outside code fences.
+/// Reference definitions whose target wraps onto the next line are not checked.
 fn collect_ref_defs(lines: &[(usize, String)]) -> BTreeMap<String, String> {
     let mut defs = BTreeMap::new();
     for (_, raw) in lines {
@@ -119,20 +120,27 @@ fn extract_links(markdown: &str) -> Vec<(usize, String)> {
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'[' {
-                // Find matching closing `]`.
+                // Find matching closing `]`, respecting nested brackets such as `[API [v2]]`.
                 let mut j = i + 1;
+                let mut bdepth = 1usize;
                 while j < bytes.len() {
                     if bytes[j] == b'\\' && j + 1 < bytes.len() {
                         j += 2;
                         continue;
                     }
-                    if bytes[j] == b']' {
-                        break;
+                    if bytes[j] == b'[' {
+                        bdepth += 1;
+                    } else if bytes[j] == b']' {
+                        bdepth -= 1;
+                        if bdepth == 0 {
+                            break;
+                        }
                     }
                     j += 1;
                 }
-                if j >= bytes.len() {
-                    break;
+                if bdepth != 0 {
+                    i += 1;
+                    continue;
                 }
                 let text = &line[i + 1..j];
                 let next = bytes.get(j + 1).copied();
@@ -428,16 +436,30 @@ fn all_documents_lines(markdown: &str) -> Vec<(usize, String)> {
     out
 }
 
-fn has_status_and_summary(bullet_line: &str) -> bool {
+const LEGEND_STATUSES: [&str; 4] = ["active", "partial", "embedded", "historical"];
+
+fn check_entry_status_and_summary(bullet_line: &str) -> Result<(), &'static str> {
     let mut parts = bullet_line.split(" — ");
     let _link = parts.next();
     let status = parts.next().map(str::trim).unwrap_or("");
     let summary: String = parts.collect::<Vec<_>>().join(" — ");
-    !status.is_empty() && !summary.trim().is_empty()
+    if status.is_empty() || summary.trim().is_empty() {
+        return Err("must include status and summary");
+    }
+    let first_word = status
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches('`');
+    if !LEGEND_STATUSES.contains(&first_word) {
+        return Err("must use a status from the legend");
+    }
+    Ok(())
 }
 
 /// Validates that `docs/README.md` indexes every `docs/*.md` file under
-/// `## All documents` with both a status and a summary, and lists no missing file.
+/// `## All documents` (using only each entry's first link) with a legend status
+/// and a summary, and lists no missing file.
 fn check_index(root: &Path) -> Vec<String> {
     let mut errors = Vec::new();
     let readme_path = root.join("docs/README.md");
@@ -453,28 +475,30 @@ fn check_index(root: &Path) -> Vec<String> {
         if !(trimmed.starts_with("- ") || trimmed.starts_with("* ")) {
             continue;
         }
-        for (_, target) in extract_links(&line) {
-            if is_external_link(&target) {
-                continue;
-            }
-            let (path_part, _) = split_target(&target);
-            if path_part.is_empty() {
-                continue;
-            }
-            let resolved = normalize_path(&docs_dir.join(path_part));
-            if resolved.parent() == Some(docs_dir.as_path()) {
-                if let Some(name) = resolved.file_name().and_then(|n| n.to_str()) {
-                    if name.ends_with(".md") && name != "README.md" {
-                        listed.insert(name.to_owned());
-                        if !resolved.is_file() {
-                            errors.push(format!(
-                                "docs/README.md:{line_no}: lists nonexistent file docs/{name}"
-                            ));
-                        } else if !has_status_and_summary(trimmed) {
-                            errors.push(format!(
-                                "docs/README.md:{line_no}: entry for docs/{name} must include status and summary"
-                            ));
-                        }
+        // Only the first link on the entry line counts as the indexed document.
+        let Some((_, target)) = extract_links(&line).into_iter().next() else {
+            continue;
+        };
+        if is_external_link(&target) {
+            continue;
+        }
+        let (path_part, _) = split_target(&target);
+        if path_part.is_empty() {
+            continue;
+        }
+        let resolved = normalize_path(&docs_dir.join(path_part));
+        if resolved.parent() == Some(docs_dir.as_path()) {
+            if let Some(name) = resolved.file_name().and_then(|n| n.to_str()) {
+                if name.ends_with(".md") && name != "README.md" {
+                    listed.insert(name.to_owned());
+                    if !resolved.is_file() {
+                        errors.push(format!(
+                            "docs/README.md:{line_no}: lists nonexistent file docs/{name}"
+                        ));
+                    } else if let Err(reason) = check_entry_status_and_summary(trimmed) {
+                        errors.push(format!(
+                            "docs/README.md:{line_no}: entry for docs/{name} {reason}"
+                        ));
                     }
                 }
             }
