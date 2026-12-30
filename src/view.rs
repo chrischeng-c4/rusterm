@@ -1816,7 +1816,15 @@ fn tab_row(index: usize, session: &Session, selected: bool, state: Shared, ui: &
             .shrink_to_fit_width();
         View::new(name).children([medium(&title(session.name()), 13., ink)])
     };
-    parts.extend([body, text(session.program.label(), 11., OUTLINE), pad(2.)]);
+    let queued = state
+        .0
+        .with(|app| app.msg_queue.count_for_tab(&session.tab_id));
+    parts.push(body);
+    if let Some(pill) = crate::msg_queue_view::count_pill(&format!("tab-row-{index}-queue"), queued)
+    {
+        parts.push(pill);
+    }
+    parts.extend([text(session.program.label(), 11., OUTLINE), pad(2.)]);
     let label = format!("{}, {}", session.display_name(), session.program.label());
     let label = spoken(session, label);
     let id = format!("tab-row-{index}");
@@ -2010,6 +2018,11 @@ fn tab(
         parts.push(badge);
     }
     parts.extend(crate::context_view::chip(app, index, session));
+    let queued = app.msg_queue.count_for_tab(&session.tab_id);
+    if let Some(pill) = crate::msg_queue_view::count_pill(&format!("session-{index}-queue"), queued)
+    {
+        parts.push(pill);
+    }
     let mut style = Style::row()
         .height(Length::Px(TAB_HEIGHT))
         .radius(8.)

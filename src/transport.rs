@@ -130,6 +130,10 @@ pub trait SessionTransport: Send + Sync {
     /// Returns the latest immutable screen snapshot.
     fn snapshot(&self) -> Arc<Snapshot>;
 
+    /// Fetches the live screen snapshot right now (for example from `rustermd`
+    /// when a tab is hidden). May wait, so the thread that draws does not call it.
+    fn fresh_snapshot(&self) -> io::Result<Arc<Snapshot>>;
+
     /// Returns up to `max_lines` logical bottom lines across scrollback
     /// history and visible screen rows, with trailing whitespace trimmed.
     fn tail_lines(&self, max_lines: usize) -> Vec<String>;
@@ -394,6 +398,10 @@ impl SessionTransport for InProcessTransport {
 
     fn snapshot(&self) -> Arc<Snapshot> {
         self.terminal.snapshot()
+    }
+
+    fn fresh_snapshot(&self) -> io::Result<Arc<Snapshot>> {
+        Ok(self.terminal.snapshot())
     }
 
     fn tail_lines(&self, max_lines: usize) -> Vec<String> {

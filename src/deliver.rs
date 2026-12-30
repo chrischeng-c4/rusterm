@@ -378,7 +378,7 @@ pub enum Answer {
 impl Answer {
     /// Whether another try can be better. With a draft that was put aside it
     /// would see another box.
-    fn passes(self) -> bool {
+    pub(crate) fn passes(self) -> bool {
         matches!(self, Self::Not { why, stashed: false } if why.passes())
     }
 
@@ -501,6 +501,47 @@ pub(crate) fn deliver_until(to: &dyn SessionTransport, message: &Message, end: I
             to.acknowledge_status();
         }
         return answer;
+    }
+}
+
+/// Outcome of a strict-deadline delivery attempt that can stop early.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeliverOr {
+    /// `deliver` ran and returned this answer.
+    Answer(Answer),
+    /// Stopped before attempting delivery because `should_stop` returned `true`.
+    Stopped,
+}
+
+/// Like [`deliver_until`], except it obeys `end` strictly (never extends it to
+/// [`WAITS`]) and calls `should_stop` before every attempt, including the
+/// first. Existing callers keep using [`deliver`] and [`deliver_until`].
+pub(crate) fn deliver_until_if(
+    to: &dyn SessionTransport,
+    message: &Message,
+    end: Instant,
+    mut should_stop: impl FnMut() -> bool,
+) -> DeliverOr {
+    loop {
+        if should_stop() {
+            return DeliverOr::Stopped;
+        }
+        let answer = to.deliver(message.clone());
+        if matches!(answer, Answer::Sent(_)) {
+            to.acknowledge_status();
+            return DeliverOr::Answer(answer);
+        }
+        if !answer.passes() {
+            return DeliverOr::Answer(answer);
+        }
+        let now = Instant::now();
+        if now >= end {
+            return DeliverOr::Answer(answer);
+        }
+        let wait = NEXT_TRY.min(end.saturating_duration_since(now));
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
     }
 }
 

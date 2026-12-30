@@ -538,12 +538,13 @@ fn a_message_to_all_has_one_result_for_each_tab() {
     assert_eq!(of(0)["status"], "delivered");
     assert_eq!(of(1)["status"], "delivered");
     assert_eq!(of(1)["draft"], "restored");
-    assert_eq!(of(2)["status"], "failed");
+    // A Claude with two drafts now stays queued per docs/message-queue.md.
+    assert_eq!(of(2)["status"], "queued");
     assert!(of(2)["reason"].as_str().unwrap().contains("stashed"));
     assert!(screen(&app, 1).contains("SENT<[Message from me] hello>"));
 
     let history = app.call("msg.history", json!({"session_id": 2}));
-    assert_eq!(history["messages"][0]["status"], "failed", "{history}");
+    assert_eq!(history["messages"][0]["status"], "queued", "{history}");
 }
 
 /// It types on purpose what it is told, as before.
@@ -735,9 +736,14 @@ fn stand_in_agy() {
             }
         }
     }
+    let mut ignore_first_enter = false;
     match setup.split_once('=') {
         Some(("draft", text)) => agy.key(text.as_bytes()),
         _ if setup == "question" => agy.asks = Some("permission"),
+        _ if setup == "ignore-first-enter" => {
+            agy.ignores_enter = true;
+            ignore_first_enter = true;
+        }
         _ => assert_eq!(setup, ""),
     }
     let mut bytes = [0; 65536];
@@ -747,7 +753,13 @@ fn stand_in_agy() {
         let _ = out.write_all(agy.screen().as_bytes());
         let _ = out.flush();
         match std::io::stdin().read(&mut bytes) {
-            Ok(n @ 1..) => agy.key(&bytes[..n]),
+            Ok(n @ 1..) => {
+                agy.key(&bytes[..n]);
+                if ignore_first_enter && bytes[..n].contains(&b'\r') {
+                    agy.ignores_enter = false;
+                    ignore_first_enter = false;
+                }
+            }
             _ => return,
         }
     }
@@ -786,8 +798,8 @@ fn agy_gets_a_message_once_and_a_draft_or_a_question_is_left_alone() {
         until(&app, id, "agy", |text| text.contains("Antigravity CLI"));
     }
 
-    let sent = send(&mut app, 1, "one\ntwo").expect("sent");
-    assert_eq!(sent["sent"], true, "{sent}");
+    // First send a two-line message via `msg.send` while `agy` is idle:
+    // it arrives once and transitions the stand-in `agy` into `working`.
     let asked = ask(
         &app,
         "msg.send",
@@ -796,8 +808,29 @@ fn agy_gets_a_message_once_and_a_draft_or_a_question_is_left_alone() {
     let sent = answer(&mut app, &asked).expect("an answer");
     assert_eq!(sent["deliveries"][0]["status"], "delivered", "{sent}");
     let text = screen(&app, 1);
+    assert!(
+        text.contains("SENT<[Message from rusterm] hello|there>"),
+        "{text}"
+    );
+    assert_eq!(text.matches("SENT<").count(), 1, "{text}");
+
+    // `tab.send` writes live input immediately while `agy` is working.
+    let sent = send(&mut app, 1, "one\ntwo").expect("sent");
+    assert_eq!(sent["sent"], true, "{sent}");
+    let text = screen(&app, 1);
     assert!(text.contains("SENT<one|two>"), "{text}");
-    assert!(text.contains("hello|there>"), "{text}");
+    assert_eq!(text.matches("SENT<").count(), 2, "{text}");
+
+    // While `agy` is working, `msg.send` queues instead of interrupting.
+    let asked = ask(
+        &app,
+        "msg.send",
+        json!({"to": "1", "message": "while\nbusy"}),
+    );
+    let sent = answer(&mut app, &asked).expect("an answer");
+    assert_eq!(sent["deliveries"][0]["status"], "queued", "{sent}");
+    let text = screen(&app, 1);
+    assert!(!text.contains("while|busy>"), "{text}");
     assert_eq!(text.matches("SENT<").count(), 2, "{text}");
 
     let error = send(&mut app, 2, "the message").expect_err("a draft");
@@ -1051,10 +1084,59 @@ fn a_codex_that_has_not_reported_gets_nothing() {
     until(&app, 5, "the question", |text| {
         text.contains("Yes, proceed")
     });
-    refused(&mut app, 5, "waits for an answer");
+    // `id = 5` has reported `blocked:kind=permission` (Waiting), so `tab.send`
+    // refuses while `msg.send` queues without typing (docs/message-queue.md).
+    let error = send(&mut app, 5, "the message").expect_err("nothing to type into");
+    assert!(error.contains("waits for an answer"), "{error}");
+    let asked = ask(
+        &app,
+        "msg.send",
+        json!({"to": "5", "message": "the message"}),
+    );
+    let sent = answer(&mut app, &asked).expect("an answer");
+    assert_eq!(sent["deliveries"][0]["status"], "queued", "{sent}");
+    let text = screen(&app, 5);
+    assert!(!text.contains("GOT<"), "5: {text}");
     for id in 1..=4 {
         until(&app, id, "codex", |text| text.contains("OpenAI Codex"));
         refused(&mut app, id, "has not reported");
     }
     std::fs::remove_dir_all(&folder).expect("removed");
+}
+
+#[test]
+fn hidden_tab_gets_queued_message_once_draft_is_cleared() {
+    empty_home();
+    // Tab 0 stays visible in the foreground; tab 1 stays hidden in the background.
+    let mut app = App::with("hidden-draft", Clipboard::memory(), |client| {
+        for options in [sh(ECHO), agy("draft=mine")] {
+            let tab = SpawnSessionRequest::from_options("w".into(), options, false);
+            client.spawn_session(tab).expect("spawn");
+        }
+    });
+    until(&app, 1, "agy", |text| text.contains("Antigravity CLI"));
+
+    let asked = ask(
+        &app,
+        "msg.send",
+        json!({"to": "1", "message": "after draft"}),
+    );
+    let sent = answer(&mut app, &asked).expect("an answer");
+    assert_eq!(sent["deliveries"][0]["status"], "queued", "{sent}");
+
+    // Clear the draft directly in rustermd while tab 1 stays hidden.
+    app.direct.write_user(1, &[0x7f; 4]).expect("clear draft");
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        app.harness.take_wake(Duration::from_millis(50));
+        let text = screen(&app, 1);
+        if text.contains("SENT<[Message from rusterm] after draft>") {
+            assert_eq!(text.matches("SENT<").count(), 1, "{text}");
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "hidden tab never received queued message after draft was cleared:\n{text}"
+        );
+    }
 }

@@ -4079,6 +4079,9 @@ mod tests {
         fn snapshot(&self) -> Arc<Snapshot> {
             self.inner.snapshot()
         }
+        fn fresh_snapshot(&self) -> std::io::Result<Arc<Snapshot>> {
+            self.inner.fresh_snapshot()
+        }
         fn tail_lines(&self, max: usize) -> Vec<String> {
             self.inner.tail_lines(max)
         }

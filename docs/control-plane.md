@@ -188,8 +188,11 @@ When the shell of `workspace.create` does not start, the answer is an error and 
 
 | Method | Parameters | Result | Notes |
 |---|---|---|---|
-| `msg.send` | `to` (selector or `@all`), `message` (string), optional `from_session_id`, `from_label`, `caller_workspace` | `{ "deliveries": [...] }`, one for each tab: `id`, `session_id`, `workspace`, `status` (`delivered`, `failed`, or `starting` for a tab that starts for it, then with `tab_id` and `name` and a `session_id` that can be `null`), `reason` when it failed, `draft` (`restored`, `stashed` or `unknown`) when a draft was put aside; with `@all` also `"not_started"`: how many tabs were skipped because they have not started | Prepends a sender label and submits it. A draft in the input box is put aside and comes back; when that is not safe, the message is tried again for 5 s and then `failed` ([message-and-draft.md](message-and-draft.md)). `deliver_when` and CLI `--when-idle` do not wait for an idle agent. Messages are recorded in a 500-item history. |
-| `msg.history` | `workspace` (optional), `session_id` (optional), `limit` (integer, default `50`) | `{ "messages": [...] }` | Returns recent cross-session message records (`starting`, `delivered` or `failed`). `starting`: the message waits until Claude is ready in a tab that had not started. |
+| `msg.send` | `to` (selector or `@all`), `message` (string), optional `from_session_id`, `from_label`, `caller_workspace` | `{ "deliveries": [...] }`, one for each tab: `id`, `session_id`, `workspace`, `status` (`delivered`, `failed`, `queued` when the agent is busy/waiting or messages wait ahead, or `starting` for a tab that starts for it, then with `tab_id` and `name` and a `session_id` that can be `null`), `reason` when it failed, `draft` (`restored`, `stashed` or `unknown`) when a draft was put aside; with `@all` also `"not_started"`: how many tabs were skipped because they have not started | Prepends a sender label and submits it when the agent is idle (`Idle`, `Done`) with no queue ahead, or queues it when the agent is `Running` or `Waiting` (CLI `--when-idle` stays valid and means the default). Delivered via [message-and-draft.md](message-and-draft.md) so a user draft is preserved. Limits: 50 queued messages per tab, 64 KiB per message. Messages are recorded in a 500-item history. |
+| `msg.history` | `workspace` (optional), `session_id` (optional), `limit` (integer, default `50`) | `{ "messages": [...] }` | Returns recent cross-session message records (`starting`, `queued`, `delivered`, `taken`, `withdrawn` or `failed`). `starting`: waits until Claude is ready in a tab that had not started. `queued`: waits in the tab's queue until the agent finishes its turn or claims it with `msg.next`. |
+| `msg.queue` | caller tab (`_caller`) | `{ "messages": [...] }` | **Read-only.** Lists waiting messages for the caller's own tab in FIFO order without removing them. |
+| `msg.next` | caller tab (`_caller`) | `{ "message": { ... } \| null }` | **Not read-only.** Pops and returns the first waiting message for the caller's own tab and marks history status `taken`. Races safely with automatic handover so each message is given to one side only. |
+| `msg.withdraw` | `id` (integer), caller tab (`_caller`) | `{ "id": n, "status": "withdrawn" }` | Removes a still-waiting message sent by the caller and marks history status `withdrawn`. Refuses messages sent by another tab or already handed over. |
 
 ### Sibling Worktree Creation (`ensure_worktree`)
 
@@ -255,8 +258,11 @@ rusterm tab send <id> <text> [--no-enter] [--paste] [--json]
 rusterm tab wait <target> [--json]
 rusterm tab auto-nudge <target> <inherit|on|off> [--json]
 
-rusterm msg send <to> <message> [--json]
+rusterm msg send <to> <message> [--when-idle] [--json]
 rusterm msg history [--ws <workspace>] [--session <id>] [--limit 50] [--json]
+rusterm msg queue [--json]
+rusterm msg next [--json]
+rusterm msg withdraw <id> [--json]
 rusterm daemon <run|status|stop>
 rusterm mcp
 ```
