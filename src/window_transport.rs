@@ -1089,6 +1089,13 @@ impl SessionTransport for WindowTransport {
 }
 
 #[cfg(test)]
+impl WindowTransport {
+    pub(crate) fn half_written_for_test(&self) -> bool {
+        self.input.half_written()
+    }
+}
+
+#[cfg(test)]
 #[path = "subscription_tests.rs"]
 mod subscription_tests;
 

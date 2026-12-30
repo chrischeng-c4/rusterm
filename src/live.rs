@@ -5596,4 +5596,760 @@ while time.monotonic() < deadline:
     fn run_shown_advertised_disconnect_sends_once_with_no_fallback_or_retry() {
         run_legacy_hcs_proxy_case("hcs-adv-disc", HcsProxyMode::DisconnectAfterRead);
     }
+
+    struct HcsProxyGuard {
+        stop: Arc<AtomicBool>,
+        release_tx: mpsc::SyncSender<()>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl HcsProxyGuard {
+        fn stop_and_join(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = self.release_tx.try_send(());
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    impl Drop for HcsProxyGuard {
+        fn drop(&mut self) {
+            self.stop_and_join();
+        }
+    }
+
+    struct HcsQueueHarness {
+        proxy_guard: HcsProxyGuard,
+        server: crate::daemon::DaemonServer,
+        priv_dir: PrivateRunShownDir,
+        client: Arc<crate::daemon_client::DaemonClient>,
+        readers: Arc<crate::window_transport::Readers>,
+        tab: Arc<crate::window_transport::WindowTransport>,
+        info: crate::daemon::SessionInfo,
+        live: Rc<Live>,
+        seen: SeenCommand,
+        counting: Arc<AtomicBool>,
+        drop_next_wu: Arc<AtomicBool>,
+        wu_count: Arc<std::sync::atomic::AtomicUsize>,
+        dropped_wu_count: Arc<std::sync::atomic::AtomicUsize>,
+        wc_count: Arc<std::sync::atomic::AtomicUsize>,
+        hcs_count: Arc<std::sync::atomic::AtomicUsize>,
+        entered_rx: Option<mpsc::Receiver<()>>,
+        release_tx: Option<mpsc::SyncSender<()>>,
+    }
+
+    impl HcsQueueHarness {
+        fn start(
+            label: &str,
+            expect_claude: bool,
+            hello_mode: HcsProxyMode,
+            pause_hello: bool,
+        ) -> Self {
+            use crate::daemon::{DaemonServer, SpawnSessionRequest};
+            use crate::daemon_client::DaemonClient;
+            use crate::window_transport::{Readers, WindowTransport};
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::{UnixListener, UnixStream};
+            use std::sync::atomic::AtomicUsize;
+
+            let priv_dir = PrivateRunShownDir::new(label);
+            let real = priv_dir.dir.join("real.sock");
+            let proxy_sock = priv_dir.dir.join("proxy.sock");
+            let server = DaemonServer::start(&real).expect("start private daemon");
+
+            let banner = if expect_claude {
+                "\x1b]7501;app=claude-code:state=done\x07\x1b[?2004h  ! echo run_ok\r\nREADY\r\n"
+            } else {
+                "  ! echo run_ok\r\nREADY\r\n"
+            };
+            let py = r#"
+import os, select, sys, termios, time
+rx_path, banner = sys.argv[1:3]
+fd = 0
+attrs = termios.tcgetattr(fd)
+attrs[0] &= ~(termios.ICRNL)
+attrs[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
+attrs[6][termios.VMIN] = 0
+attrs[6][termios.VTIME] = 0
+termios.tcsetattr(fd, termios.TCSANOW, attrs)
+t0 = time.monotonic()
+os.write(1, banner.encode("utf-8"))
+deadline = t0 + 10.0
+while time.monotonic() < deadline:
+    r, _, _ = select.select([fd], [], [], 0.02)
+    if r:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        ms = int((time.monotonic() - t0) * 1000)
+        with open(rx_path, "a") as f:
+            f.write(f"{ms}:{chunk.hex()}\n")
+"#;
+            let mut opts = SpawnOptions::new("/bin/sh", "/tmp")
+                .args([
+                    "-c",
+                    "set -m; /usr/bin/python3 -I -B -u -c \"$1\" \"$2\" \"$3\"; rc=$?; exit $rc",
+                    "rusterm-shell",
+                    py,
+                    priv_dir.rx_log.to_str().expect("utf8 rx_log path"),
+                    banner,
+                ])
+                .env("PATH", "/usr/bin:/bin")
+                .size(120, 12);
+            opts.alone();
+            let info = server
+                .state()
+                .spawn_session(SpawnSessionRequest::from_options("ws".into(), opts, false))
+                .expect("spawn queue harness responder");
+
+            let direct_client = DaemonClient::connect(&real).expect("connect direct daemon");
+            let daemon_ready_dl = Instant::now() + Duration::from_secs(5);
+            loop {
+                let snap = direct_client
+                    .snapshot(info.id)
+                    .expect("poll daemon snapshot");
+                let st = direct_client
+                    .program_status(info.id)
+                    .expect("poll daemon status");
+                let app = st.status.as_ref().and_then(|s| s.app.as_deref());
+                let mode_ok = if expect_claude {
+                    app == Some("claude-code") && snap.bracketed_paste
+                } else {
+                    app.is_none() && !snap.bracketed_paste
+                };
+                if mode_ok && snap.text().contains("READY") {
+                    break;
+                }
+                assert!(
+                    Instant::now() < daemon_ready_dl,
+                    "timed out waiting for direct daemon parse (app={app:?}, bp={}, text={:?})",
+                    snap.bracketed_paste,
+                    snap.text()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(direct_client);
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let counting = Arc::new(AtomicBool::new(false));
+            let drop_next_wu = Arc::new(AtomicBool::new(false));
+            let wu_count = Arc::new(AtomicUsize::new(0));
+            let dropped_wu_count = Arc::new(AtomicUsize::new(0));
+            let wc_count = Arc::new(AtomicUsize::new(0));
+            let hcs_count = Arc::new(AtomicUsize::new(0));
+            let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+            let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+            let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+            let paused_once = Arc::new(AtomicBool::new(false));
+
+            let listener = UnixListener::bind(&proxy_sock).expect("bind private proxy");
+            listener.set_nonblocking(true).expect("nonblocking proxy");
+
+            let real_bg = real.clone();
+            let stop_bg = Arc::clone(&stop);
+            let counting_bg = Arc::clone(&counting);
+            let drop_wu_bg = Arc::clone(&drop_next_wu);
+            let wu_bg = Arc::clone(&wu_count);
+            let dropped_wu_bg = Arc::clone(&dropped_wu_count);
+            let wc_bg = Arc::clone(&wc_count);
+            let hcs_bg = Arc::clone(&hcs_count);
+            let entered_bg = entered_tx;
+            let release_bg = Arc::clone(&release_rx);
+            let paused_bg = Arc::clone(&paused_once);
+            let proxy = std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                let outer_deadline = Instant::now() + Duration::from_secs(15);
+                while !stop_bg.load(Ordering::Acquire) && Instant::now() < outer_deadline {
+                    match listener.accept() {
+                        Ok((client_s, _)) => {
+                            let Ok(server_s) = UnixStream::connect(&real_bg) else {
+                                break;
+                            };
+                            let _ = client_s.set_nonblocking(false);
+                            let _ = server_s.set_nonblocking(false);
+                            let _ = client_s.set_read_timeout(Some(Duration::from_millis(250)));
+                            let _ = client_s.set_write_timeout(Some(Duration::from_secs(2)));
+                            let _ = server_s.set_read_timeout(Some(Duration::from_millis(250)));
+                            let _ = server_s.set_write_timeout(Some(Duration::from_secs(2)));
+                            let stop_w = Arc::clone(&stop_bg);
+                            let counting_w = Arc::clone(&counting_bg);
+                            let drop_wu_w = Arc::clone(&drop_wu_bg);
+                            let wu_w = Arc::clone(&wu_bg);
+                            let dropped_wu_w = Arc::clone(&dropped_wu_bg);
+                            let wc_w = Arc::clone(&wc_bg);
+                            let hcs_w = Arc::clone(&hcs_bg);
+                            let entered_w = entered_bg.clone();
+                            let release_w = Arc::clone(&release_bg);
+                            let paused_w = Arc::clone(&paused_bg);
+                            workers.push(std::thread::spawn(move || {
+                                let Ok(req_clone) = client_s.try_clone() else {
+                                    return;
+                                };
+                                let Ok(ans_clone) = server_s.try_clone() else {
+                                    return;
+                                };
+                                let mut requests = BufReader::new(req_clone);
+                                let mut answers = BufReader::new(ans_clone);
+                                let (mut client_w, mut server_w) = (client_s, server_s);
+                                let (mut request, mut answer) = (String::new(), String::new());
+                                while !stop_w.load(Ordering::Acquire)
+                                    && Instant::now() < outer_deadline
+                                {
+                                    request.clear();
+                                    answer.clear();
+                                    match requests.read_line(&mut request) {
+                                        Ok(0) => return,
+                                        Ok(_) => {}
+                                        Err(e)
+                                            if matches!(
+                                                e.kind(),
+                                                std::io::ErrorKind::WouldBlock
+                                                    | std::io::ErrorKind::TimedOut
+                                            ) =>
+                                        {
+                                            continue;
+                                        }
+                                        Err(_) => return,
+                                    }
+                                    let op =
+                                        serde_json::from_str::<serde_json::Value>(request.trim())
+                                            .ok()
+                                            .and_then(|v| {
+                                                v.get("op")
+                                                    .and_then(|o| o.as_str())
+                                                    .map(str::to_owned)
+                                            });
+                                    let active = counting_w.load(Ordering::Acquire);
+                                    if active {
+                                        match op.as_deref() {
+                                            Some("hello") if pause_hello => {
+                                                if !paused_w.swap(true, Ordering::AcqRel) {
+                                                    let _ = entered_w.try_send(());
+                                                    let rx = release_w
+                                                        .lock()
+                                                        .unwrap_or_else(PoisonError::into_inner)
+                                                        .take();
+                                                    if let Some(rx) = rx {
+                                                        let _ =
+                                                            rx.recv_timeout(Duration::from_secs(5));
+                                                    }
+                                                    if stop_w.load(Ordering::Acquire) {
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                            Some("write_user") => {
+                                                if drop_wu_w.swap(false, Ordering::AcqRel) {
+                                                    dropped_wu_w.fetch_add(1, Ordering::SeqCst);
+                                                    return;
+                                                }
+                                                wu_w.fetch_add(1, Ordering::SeqCst);
+                                            }
+                                            Some("write_checked_steps") => {
+                                                wc_w.fetch_add(1, Ordering::SeqCst);
+                                            }
+                                            Some("write_human_command_steps") => {
+                                                hcs_w.fetch_add(1, Ordering::SeqCst);
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    if server_w.write_all(request.as_bytes()).is_err() {
+                                        return;
+                                    }
+                                    let got_answer = loop {
+                                        if stop_w.load(Ordering::Acquire)
+                                            || Instant::now() >= outer_deadline
+                                        {
+                                            return;
+                                        }
+                                        match answers.read_line(&mut answer) {
+                                            Ok(0) => return,
+                                            Ok(_) => break true,
+                                            Err(e)
+                                                if matches!(
+                                                    e.kind(),
+                                                    std::io::ErrorKind::WouldBlock
+                                                        | std::io::ErrorKind::TimedOut
+                                                ) =>
+                                            {
+                                                continue;
+                                            }
+                                            Err(_) => return,
+                                        }
+                                    };
+                                    if !got_answer {
+                                        return;
+                                    }
+                                    if op.as_deref() == Some("hello") {
+                                        answer = rewrite_hello_hcs(&answer, hello_mode);
+                                    }
+                                    if client_w.write_all(answer.as_bytes()).is_err() {
+                                        return;
+                                    }
+                                }
+                            }));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                stop_bg.store(true, Ordering::Release);
+                for w in workers {
+                    let _ = w.join();
+                }
+            });
+
+            let proxy_guard = HcsProxyGuard {
+                stop: Arc::clone(&stop),
+                release_tx: release_tx.clone(),
+                handle: Some(proxy),
+            };
+
+            let client = Arc::new(DaemonClient::connect(&proxy_sock).expect("connect proxy"));
+            let readers = Readers::start(&client, || {}, |_| {}).expect("start readers");
+            let tab = Arc::new(WindowTransport::attach(
+                &client,
+                &readers,
+                &info,
+                Arc::default(),
+                Arc::default(),
+            ));
+            tab.set_shown(true);
+            let transport: Arc<dyn SessionTransport> =
+                Arc::clone(&tab) as Arc<dyn SessionTransport>;
+            let live = Live::from_transport(
+                info.id,
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(Mutex::new(PathBuf::from("/tmp"))),
+                Arc::new(Mutex::new(None)),
+                transport,
+                Clipboard::memory(),
+            );
+            let ready_dl = Instant::now() + Duration::from_secs(5);
+            let seen = loop {
+                live.refresh();
+                let snap = live.shown.borrow().snapshot.clone();
+                let block = live
+                    .shown
+                    .borrow()
+                    .bang_blocks
+                    .iter()
+                    .find(|b| b.command == "echo run_ok")
+                    .cloned();
+                let mode_ok = if expect_claude {
+                    live.is_claude_code() && snap.bracketed_paste
+                } else {
+                    !live.is_claude_code() && !snap.bracketed_paste
+                };
+                if live.transport.is_current() && mode_ok && snap.text().contains("READY") {
+                    if let Some(block) = block {
+                        break SeenCommand {
+                            screen: snap,
+                            block,
+                        };
+                    }
+                }
+                assert!(
+                    Instant::now() < ready_dl,
+                    "timed out waiting for queue harness live ready (current={}, mode_ok={mode_ok}, text={:?})",
+                    live.transport.is_current(),
+                    snap.text()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let fresh = client
+                .snapshot(info.id)
+                .expect("fresh snapshot for seen verification");
+            assert!(
+                links::still_shown(&fresh, &seen.screen, &seen.block),
+                "fresh snapshot must still show clicked echo run_ok block"
+            );
+
+            Self {
+                proxy_guard,
+                server,
+                priv_dir,
+                client,
+                readers,
+                tab,
+                info,
+                live,
+                seen,
+                counting,
+                drop_next_wu,
+                wu_count,
+                dropped_wu_count,
+                wc_count,
+                hcs_count,
+                entered_rx: Some(entered_rx),
+                release_tx: Some(release_tx),
+            }
+        }
+
+        fn shutdown(mut self) {
+            if let Some(tx) = self.release_tx.take() {
+                let _ = tx.try_send(());
+            }
+            self.live.end();
+            drop(self.live);
+            drop(self.tab);
+            drop(self.readers);
+            drop(self.client);
+            self.proxy_guard.stop_and_join();
+            self.server.shutdown();
+        }
+    }
+
+    #[test]
+    fn run_shown_refused_legacy_keeps_already_queued_ordinary_key() {
+        let mut h = HcsQueueHarness::start("hcs-q-leg-keep", true, HcsProxyMode::HelloFalse, true);
+        let seq_before = h
+            .client
+            .program_status(h.info.id)
+            .expect("status before")
+            .user_input_seq;
+        h.counting.store(true, Ordering::Release);
+        h.live.run_shown("echo run_ok", Some(&h.seen));
+
+        let entered = h
+            .entered_rx
+            .take()
+            .expect("entered_rx")
+            .recv_timeout(Duration::from_secs(3));
+        assert!(entered.is_ok(), "proxy must pause pre-dispatch Hello");
+        // Enqueue an ordinary human key while the command is still in flight.
+        h.live
+            .transport
+            .write_user(b"k")
+            .expect("enqueue ordinary key behind run_shown");
+        h.release_tx
+            .take()
+            .expect("release_tx")
+            .send(())
+            .expect("release hello");
+
+        let flushed = h
+            .live
+            .transport
+            .flush(Instant::now() + Duration::from_secs(5));
+        let dl = Instant::now() + Duration::from_secs(2);
+        let rx_final = loop {
+            let bytes = read_logged_rx_bytes(&h.priv_dir.rx_log);
+            if bytes.contains(&b'k') || Instant::now() >= dl {
+                break bytes;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let seq_after = h
+            .client
+            .program_status(h.info.id)
+            .expect("status after")
+            .user_input_seq;
+        let hcs_count = h.hcs_count.load(Ordering::SeqCst);
+        let wc_count = h.wc_count.load(Ordering::SeqCst);
+        h.shutdown();
+
+        assert!(flushed, "queue flush must complete");
+        assert_eq!(hcs_count, 0, "legacy daemon must not receive HCS opcode");
+        assert_eq!(wc_count, 0, "must never fall back to WriteCheckedSteps");
+        assert_eq!(
+            rx_final, b"k",
+            "refusing legacy run_shown must NOT drop already-queued ordinary key 'k'"
+        );
+        assert_eq!(seq_after, seq_before + 1);
+    }
+
+    #[test]
+    fn run_shown_busy_refusal_keeps_already_queued_ordinary_key() {
+        let mut h = HcsQueueHarness::start(
+            "hcs-q-busy-keep",
+            true,
+            HcsProxyMode::ErrorAfterAdvertise,
+            true,
+        );
+        let guard = h
+            .server
+            .state()
+            .try_acquire_loop_delivery_lock(h.info.id)
+            .expect("acquire loop delivery lock");
+        let seq_before = h
+            .client
+            .program_status(h.info.id)
+            .expect("status before")
+            .user_input_seq;
+        h.counting.store(true, Ordering::Release);
+        h.live.run_shown("echo run_ok", Some(&h.seen));
+
+        let entered = h
+            .entered_rx
+            .take()
+            .expect("entered_rx")
+            .recv_timeout(Duration::from_secs(3));
+        assert!(entered.is_ok(), "proxy must pause pre-dispatch Hello");
+        h.live
+            .transport
+            .write_user(b"k")
+            .expect("enqueue ordinary key behind busy run_shown");
+        h.release_tx
+            .take()
+            .expect("release_tx")
+            .send(())
+            .expect("release hello");
+
+        let flushed = h
+            .live
+            .transport
+            .flush(Instant::now() + Duration::from_secs(5));
+        let rx_while_locked = read_logged_rx_bytes(&h.priv_dir.rx_log);
+        drop(guard);
+
+        let dl = Instant::now() + Duration::from_secs(2);
+        let rx_final = loop {
+            let bytes = read_logged_rx_bytes(&h.priv_dir.rx_log);
+            if bytes.contains(&b'k') || Instant::now() >= dl {
+                break bytes;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let seq_after = h
+            .client
+            .program_status(h.info.id)
+            .expect("status after")
+            .user_input_seq;
+        let hcs_count = h.hcs_count.load(Ordering::SeqCst);
+        let wc_count = h.wc_count.load(Ordering::SeqCst);
+        h.shutdown();
+
+        assert!(flushed, "queue flush must complete");
+        assert!(
+            rx_while_locked.is_empty(),
+            "zero bytes may reach PTY while loop lock is held"
+        );
+        assert_eq!(hcs_count, 1, "busy run_shown must send HCS exactly once");
+        assert_eq!(wc_count, 0, "must never fall back to WriteCheckedSteps");
+        assert_eq!(
+            rx_final, b"k",
+            "busy run_shown refusal must NOT drop already-queued ordinary key 'k'"
+        );
+        assert_eq!(seq_after, seq_before + 1);
+    }
+
+    #[test]
+    fn run_shown_dropped_during_hello_dispatches_nothing() {
+        let mut h = HcsQueueHarness::start(
+            "hcs-q-drop-hello",
+            true,
+            HcsProxyMode::ErrorAfterAdvertise,
+            true,
+        );
+        let seq_before = h
+            .client
+            .program_status(h.info.id)
+            .expect("status before")
+            .user_input_seq;
+        h.counting.store(true, Ordering::Release);
+        h.live.run_shown("echo run_ok", Some(&h.seen));
+
+        let entered = h
+            .entered_rx
+            .take()
+            .expect("entered_rx")
+            .recv_timeout(Duration::from_secs(3));
+        assert!(entered.is_ok(), "proxy must pause pre-dispatch Hello");
+        h.live.transport.drop_input();
+        h.release_tx
+            .take()
+            .expect("release_tx")
+            .send(())
+            .expect("release hello");
+
+        let flushed_cmd = h
+            .live
+            .transport
+            .flush(Instant::now() + Duration::from_secs(5));
+        let hcs_after_cmd = h.hcs_count.load(Ordering::SeqCst);
+        let wu_after_cmd = h.wu_count.load(Ordering::SeqCst);
+        let wc_after_cmd = h.wc_count.load(Ordering::SeqCst);
+        let rx_after_cmd = read_logged_rx_bytes(&h.priv_dir.rx_log);
+        let seq_after_cmd = h
+            .client
+            .program_status(h.info.id)
+            .expect("status after cmd")
+            .user_input_seq;
+
+        // Fresh ordinary input after drop must still succeed once.
+        h.live
+            .transport
+            .write_user(b"k")
+            .expect("ordinary key after drop");
+        let flushed_key = h
+            .live
+            .transport
+            .flush(Instant::now() + Duration::from_secs(5));
+        let dl = Instant::now() + Duration::from_secs(2);
+        let rx_final = loop {
+            let bytes = read_logged_rx_bytes(&h.priv_dir.rx_log);
+            if bytes.contains(&b'k') || Instant::now() >= dl {
+                break bytes;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let seq_after_key = h
+            .client
+            .program_status(h.info.id)
+            .expect("status after key")
+            .user_input_seq;
+        h.shutdown();
+
+        assert!(
+            flushed_cmd,
+            "queue flush after cancelled command must finish"
+        );
+        assert!(flushed_key, "queue flush after ordinary key must finish");
+        assert_eq!(
+            hcs_after_cmd, 0,
+            "command cancelled during pre-dispatch Hello must not dispatch HCS opcode"
+        );
+        assert_eq!(wu_after_cmd, 0, "must never fall back to WriteUser");
+        assert_eq!(wc_after_cmd, 0, "must never fall back to WriteCheckedSteps");
+        assert!(rx_after_cmd.is_empty());
+        assert_eq!(seq_after_cmd, seq_before);
+        assert_eq!(rx_final, b"k");
+        assert_eq!(seq_after_key, seq_before + 1);
+    }
+
+    #[test]
+    fn run_shown_clears_prior_half_written_after_submit() {
+        let h = HcsQueueHarness::start(
+            "hcs-q-half-clear",
+            true,
+            HcsProxyMode::ErrorAfterAdvertise,
+            false,
+        );
+        let seq_before = h
+            .client
+            .program_status(h.info.id)
+            .expect("status before")
+            .user_input_seq;
+        h.live
+            .transport
+            .write_user(b"abc")
+            .expect("send half-written draft");
+        let flushed_draft = h
+            .live
+            .transport
+            .flush(Instant::now() + Duration::from_secs(5));
+        let half_before = h.tab.half_written_for_test();
+        let seq_after_draft = h
+            .client
+            .program_status(h.info.id)
+            .expect("status after draft")
+            .user_input_seq;
+
+        h.counting.store(true, Ordering::Release);
+        let expected = b"abc!\x1b[200~echo run_ok\x1b[201~\r";
+        h.live.run_shown("echo run_ok", Some(&h.seen));
+        let flushed_cmd = h
+            .live
+            .transport
+            .flush(Instant::now() + Duration::from_secs(5));
+        let dl = Instant::now() + Duration::from_secs(2);
+        let rx_final = loop {
+            let bytes = read_logged_rx_bytes(&h.priv_dir.rx_log);
+            if bytes.len() >= expected.len() || Instant::now() >= dl {
+                break bytes;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let half_after = h.tab.half_written_for_test();
+        let seq_after = h
+            .client
+            .program_status(h.info.id)
+            .expect("status after cmd")
+            .user_input_seq;
+        h.shutdown();
+
+        assert!(flushed_draft && flushed_cmd);
+        assert!(half_before, "ordinary draft must set half_written=true");
+        assert_eq!(seq_after_draft, seq_before + 1);
+        assert_eq!(rx_final, expected);
+        assert_eq!(seq_after, seq_before + 4);
+        assert!(
+            !half_after,
+            "submitted run_shown CR must clear WindowTransport half_written to false"
+        );
+    }
+
+    #[test]
+    fn run_shown_plain_advances_counted_so_dropped_next_key_retries_once() {
+        let h = HcsQueueHarness::start(
+            "hcs-q-stale-seq",
+            false,
+            HcsProxyMode::ErrorAfterAdvertise,
+            false,
+        );
+        let seq_before = h
+            .client
+            .program_status(h.info.id)
+            .expect("status before")
+            .user_input_seq;
+        h.counting.store(true, Ordering::Release);
+        let cmd_expected = b"echo run_ok\r";
+        h.live.run_shown("echo run_ok", Some(&h.seen));
+        let flushed_cmd = h
+            .live
+            .transport
+            .flush(Instant::now() + Duration::from_secs(5));
+        let cmd_dl = Instant::now() + Duration::from_secs(2);
+        while read_logged_rx_bytes(&h.priv_dir.rx_log).len() < cmd_expected.len()
+            && Instant::now() < cmd_dl
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Next ordinary WriteUser disconnects in proxy before forwarding.
+        h.drop_next_wu.store(true, Ordering::Release);
+        h.live
+            .transport
+            .write_user(b"k")
+            .expect("queue ordinary key after plain run_shown");
+        let flushed_key = h
+            .live
+            .transport
+            .flush(Instant::now() + Duration::from_secs(5));
+        let key_dl = Instant::now() + Duration::from_secs(2);
+        let rx_final = loop {
+            let bytes = read_logged_rx_bytes(&h.priv_dir.rx_log);
+            if bytes.len() > cmd_expected.len() || Instant::now() >= key_dl {
+                break bytes;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let seq_after = h
+            .client
+            .program_status(h.info.id)
+            .expect("status after key")
+            .user_input_seq;
+        let hcs_count = h.hcs_count.load(Ordering::SeqCst);
+        let dropped_wu_count = h.dropped_wu_count.load(Ordering::SeqCst);
+        h.shutdown();
+
+        assert!(flushed_cmd && flushed_key);
+        assert_eq!(hcs_count, 1, "successful plain HCS must never retry");
+        assert_eq!(
+            dropped_wu_count, 1,
+            "proxy must have intercepted and dropped the first WriteUser"
+        );
+        let mut expected = cmd_expected.to_vec();
+        expected.push(b'k');
+        assert_eq!(
+            rx_final, expected,
+            "stale Course::counted must not falsely acknowledge dropped ordinary key 'k'"
+        );
+        assert_eq!(seq_after, seq_before + 2);
+    }
 }
