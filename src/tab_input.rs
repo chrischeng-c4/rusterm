@@ -992,49 +992,139 @@ mod tests {
 
     /// A `rustermd` that is late with one answer: it gets the write of this
     /// number and carries it out, and its answer stays here.
-    fn late_with(write: usize, real: &std::path::Path, path: &std::path::Path) {
+    fn late_with(
+        write: usize,
+        real: &std::path::Path,
+        path: &std::path::Path,
+        stop: Arc<AtomicBool>,
+    ) -> thread::JoinHandle<()> {
         let listener = UnixListener::bind(path).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let real = real.to_owned();
         let writes = Arc::new(AtomicUsize::new(0));
         thread::spawn(move || {
-            for client in listener.incoming().flatten() {
-                let Ok(server) = UnixStream::connect(&real) else {
-                    return;
-                };
-                let writes = Arc::clone(&writes);
-                thread::spawn(move || {
-                    let mut requests = BufReader::new(client.try_clone().unwrap());
-                    let mut answers = BufReader::new(server.try_clone().unwrap());
-                    let (mut client, mut server) = (client, server);
-                    let (mut request, mut answer) = (String::new(), String::new());
-                    while requests.read_line(&mut request).is_ok_and(|n| n > 0) {
-                        server.write_all(request.as_bytes()).unwrap();
-                        if answers.read_line(&mut answer).unwrap() == 0 {
-                            return;
-                        }
-                        let typed = request.contains(r#""op":"write_user""#);
-                        if typed && writes.fetch_add(1, Ordering::SeqCst) + 1 == write {
-                            // Held until the client gives the connection up.
-                            let _ = requests.read_line(&mut request);
-                            return;
-                        }
-                        if request.contains(r#""op":"hello""#) {
-                            // Simulate a legacy daemon so these two tests keep
-                            // exercising the WriteUser disconnect contract.
-                            answer = answer.replace(
-                                r#""supports_atomic_delivery":true"#,
-                                r#""supports_atomic_delivery":false"#,
-                            );
-                        }
-                        if client.write_all(answer.as_bytes()).is_err() {
-                            return;
-                        }
-                        request.clear();
-                        answer.clear();
+            let mut workers = Vec::new();
+            let outer_deadline = Instant::now() + Duration::from_secs(25);
+            while !stop.load(Ordering::Acquire) && Instant::now() < outer_deadline {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        let Ok(server) = UnixStream::connect(&real) else {
+                            break;
+                        };
+                        client.set_nonblocking(false).unwrap();
+                        server.set_nonblocking(false).unwrap();
+                        let _ = client.set_read_timeout(Some(Duration::from_millis(250)));
+                        let _ = client.set_write_timeout(Some(Duration::from_secs(2)));
+                        let _ = server.set_read_timeout(Some(Duration::from_millis(250)));
+                        let _ = server.set_write_timeout(Some(Duration::from_secs(2)));
+                        let writes = Arc::clone(&writes);
+                        let stop_w = Arc::clone(&stop);
+                        workers.push(thread::spawn(move || {
+                            let mut requests = BufReader::new(client.try_clone().unwrap());
+                            let mut answers = BufReader::new(server.try_clone().unwrap());
+                            let (mut client, mut server) = (client, server);
+                            let (mut request, mut answer) = (String::new(), String::new());
+                            while !stop_w.load(Ordering::Acquire) && Instant::now() < outer_deadline
+                            {
+                                request.clear();
+                                answer.clear();
+                                match requests.read_line(&mut request) {
+                                    Ok(0) => return,
+                                    Ok(_) => {}
+                                    Err(e)
+                                        if matches!(
+                                            e.kind(),
+                                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => return,
+                                }
+                                if server.write_all(request.as_bytes()).is_err() {
+                                    return;
+                                }
+                                let got_answer = loop {
+                                    if stop_w.load(Ordering::Acquire)
+                                        || Instant::now() >= outer_deadline
+                                    {
+                                        return;
+                                    }
+                                    match answers.read_line(&mut answer) {
+                                        Ok(0) => return,
+                                        Ok(_) => break true,
+                                        Err(e)
+                                            if matches!(
+                                                e.kind(),
+                                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                            ) =>
+                                        {
+                                            continue;
+                                        }
+                                        Err(_) => return,
+                                    }
+                                };
+                                if !got_answer {
+                                    return;
+                                }
+                                let typed = request.contains(r#""op":"write_user""#);
+                                if typed && writes.fetch_add(1, Ordering::SeqCst) + 1 == write {
+                                    // Held until the client gives the connection up or stop fires.
+                                    while !stop_w.load(Ordering::Acquire)
+                                        && Instant::now() < outer_deadline
+                                    {
+                                        match requests.read_line(&mut request) {
+                                            Ok(0) => break,
+                                            Ok(_) => {}
+                                            Err(e)
+                                                if matches!(
+                                                    e.kind(),
+                                                    io::ErrorKind::WouldBlock
+                                                        | io::ErrorKind::TimedOut
+                                                ) =>
+                                            {
+                                                continue;
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                    return;
+                                }
+                                if request.contains(r#""op":"hello""#) {
+                                    // Simulate a true legacy daemon: all three loop/delivery
+                                    // capability flags are false so these tests keep exercising
+                                    // the WriteUser disconnect contract.
+                                    answer = answer
+                                        .replace(
+                                            r#""supports_atomic_delivery":true"#,
+                                            r#""supports_atomic_delivery":false"#,
+                                        )
+                                        .replace(
+                                            r#""supports_delivery_auth":true"#,
+                                            r#""supports_delivery_auth":false"#,
+                                        )
+                                        .replace(
+                                            r#""supports_loop_gate":true"#,
+                                            r#""supports_loop_gate":false"#,
+                                        );
+                                }
+                                if client.write_all(answer.as_bytes()).is_err() {
+                                    return;
+                                }
+                            }
+                        }));
                     }
-                });
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
             }
-        });
+            stop.store(true, Ordering::Release);
+            for w in workers {
+                let _ = w.join();
+            }
+        })
     }
 
     /// A `rustermd` that notes each question for a screen.
@@ -1119,21 +1209,41 @@ mod tests {
     /// The answer to a message for a shell whose tab is closed while the write
     /// of this number is on its way.
     fn closed_while_sending(name: &str, write: usize) -> (String, crate::caller::Outcome) {
-        let socket = |end: &str| {
-            std::path::PathBuf::from(format!(
-                "/tmp/rt-in-{}-{name}{end}.sock",
-                std::process::id()
-            ))
-        };
-        let (real, path) = (socket("-real"), socket(""));
+        let priv_dir = PrivateSockDir::new(name);
+        let real = priv_dir.dir.join("real.sock");
+        let path = priv_dir.dir.join("proxy.sock");
         let server = DaemonServer::start(&real).unwrap();
-        late_with(write, &real, &path);
+        let stop = Arc::new(AtomicBool::new(false));
+        let proxy = late_with(write, &real, &path, Arc::clone(&stop));
+        struct StopProxy {
+            stop: Arc<AtomicBool>,
+            handle: Option<thread::JoinHandle<()>>,
+        }
+        impl Drop for StopProxy {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        let mut _proxy_guard = StopProxy {
+            stop: Arc::clone(&stop),
+            handle: Some(proxy),
+        };
         let client = Arc::new(DaemonClient::connect(&path).unwrap());
-        let request = SpawnSessionRequest::from_options(
-            "w".into(),
-            SpawnOptions::new("/bin/cat", "/"),
-            false,
+        let hello = client
+            .hello(crate::daemon::DAEMON_PROTOCOL_VERSION)
+            .unwrap();
+        assert!(
+            !hello.supports_atomic_delivery
+                && !hello.supports_delivery_auth
+                && !hello.supports_loop_gate,
+            "legacy proxy must advertise all capabilities false (got {hello:?})"
         );
+        let mut options = SpawnOptions::new("/bin/cat", "/");
+        crate::home::Alone::alone(&mut options);
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
         let id = client.spawn_session(request).unwrap().id;
         let queue = Queue::new(&client, id, Arc::<Told>::default() as Arc<dyn Heard>);
         let (reply, answer) = sync_channel(1);
@@ -1158,8 +1268,13 @@ mod tests {
         queue.close();
         let answer = answer.recv_timeout(Duration::from_secs(20)).unwrap();
         assert_eq!(sent, write as u64);
+        stop.store(true, Ordering::Release);
+        drop(queue);
+        drop(client);
+        if let Some(h) = _proxy_guard.handle.take() {
+            let _ = h.join();
+        }
         server.shutdown();
-        let _ = std::fs::remove_file(&path);
         answer.not_sent().expect("not sent")
     }
 
@@ -1575,5 +1690,201 @@ mod tests {
         );
         assert_eq!(status.user_input_seq, 0);
         assert!(!tail.contains("NEVER"));
+    }
+
+    fn assert_mixed_capability_rejected(label: &str, atomic: bool, auth: bool) {
+        let priv_dir = PrivateSockDir::new(label);
+        let real = priv_dir.dir.join("real.sock");
+        let path = priv_dir.dir.join("proxy.sock");
+        let server = DaemonServer::start(&real).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen_writes = Arc::new(AtomicUsize::new(0));
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let real_bg = real.clone();
+        let stop_bg = Arc::clone(&stop);
+        let writes_bg = Arc::clone(&seen_writes);
+        let proxy = thread::spawn(move || {
+            let mut workers = Vec::new();
+            let outer_deadline = Instant::now() + Duration::from_secs(15);
+            while !stop_bg.load(Ordering::Acquire) && Instant::now() < outer_deadline {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        let Ok(server_conn) = UnixStream::connect(&real_bg) else {
+                            break;
+                        };
+                        client.set_nonblocking(false).unwrap();
+                        server_conn.set_nonblocking(false).unwrap();
+                        let _ = client.set_read_timeout(Some(Duration::from_millis(250)));
+                        let _ = client.set_write_timeout(Some(Duration::from_secs(2)));
+                        let _ = server_conn.set_read_timeout(Some(Duration::from_millis(250)));
+                        let _ = server_conn.set_write_timeout(Some(Duration::from_secs(2)));
+                        let stop_w = Arc::clone(&stop_bg);
+                        let writes_w = Arc::clone(&writes_bg);
+                        workers.push(thread::spawn(move || {
+                            let mut requests = BufReader::new(client.try_clone().unwrap());
+                            let mut answers = BufReader::new(server_conn.try_clone().unwrap());
+                            let (mut client, mut server_conn) = (client, server_conn);
+                            let (mut request, mut answer) = (String::new(), String::new());
+                            while !stop_w.load(Ordering::Acquire) && Instant::now() < outer_deadline
+                            {
+                                request.clear();
+                                answer.clear();
+                                match requests.read_line(&mut request) {
+                                    Ok(0) => return,
+                                    Ok(_) => {}
+                                    Err(e)
+                                        if matches!(
+                                            e.kind(),
+                                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => return,
+                                }
+                                if request.contains(r#""op":"deliver_message""#)
+                                    || request.contains(r#""op":"write_user""#)
+                                    || request.contains(r#""op":"write_checked_steps""#)
+                                    || request.contains(r#""op":"send_control_input""#)
+                                {
+                                    writes_w.fetch_add(1, Ordering::SeqCst);
+                                }
+                                if server_conn.write_all(request.as_bytes()).is_err() {
+                                    return;
+                                }
+                                let got_answer = loop {
+                                    if stop_w.load(Ordering::Acquire)
+                                        || Instant::now() >= outer_deadline
+                                    {
+                                        return;
+                                    }
+                                    match answers.read_line(&mut answer) {
+                                        Ok(0) => return,
+                                        Ok(_) => break true,
+                                        Err(e)
+                                            if matches!(
+                                                e.kind(),
+                                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                            ) =>
+                                        {
+                                            continue;
+                                        }
+                                        Err(_) => return,
+                                    }
+                                };
+                                if !got_answer {
+                                    return;
+                                }
+                                if request.contains(r#""op":"hello""#) {
+                                    answer = answer
+                                        .replace(
+                                            r#""supports_atomic_delivery":true"#,
+                                            &format!(r#""supports_atomic_delivery":{atomic}"#),
+                                        )
+                                        .replace(
+                                            r#""supports_delivery_auth":true"#,
+                                            &format!(r#""supports_delivery_auth":{auth}"#),
+                                        )
+                                        .replace(
+                                            r#""supports_loop_gate":true"#,
+                                            r#""supports_loop_gate":false"#,
+                                        );
+                                }
+                                if client.write_all(answer.as_bytes()).is_err() {
+                                    return;
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            stop_bg.store(true, Ordering::Release);
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        struct StopProxy {
+            stop: Arc<AtomicBool>,
+            handle: Option<thread::JoinHandle<()>>,
+        }
+        impl Drop for StopProxy {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        let mut _proxy_guard = StopProxy {
+            stop: Arc::clone(&stop),
+            handle: Some(proxy),
+        };
+
+        let client = Arc::new(DaemonClient::connect(&path).unwrap());
+        let hello = client
+            .hello(crate::daemon::DAEMON_PROTOCOL_VERSION)
+            .unwrap();
+        assert_eq!(hello.supports_atomic_delivery, atomic);
+        assert_eq!(hello.supports_delivery_auth, auth);
+        assert!(!hello.supports_loop_gate);
+
+        let mut options = SpawnOptions::new("/bin/cat", "/");
+        crate::home::Alone::alone(&mut options);
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
+        let id = client.spawn_session(request).unwrap().id;
+        let queue = Queue::new(&client, id, Arc::<Told>::default() as Arc<dyn Heard>);
+        let (reply, answer) = sync_channel(1);
+        let message = Message {
+            text: "hi".to_owned(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now(),
+            whom: Default::default(),
+            met: Default::default(),
+        };
+        queue.put(Change::Message { message, reply }).unwrap();
+        let got = answer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(queue.flush(Instant::now() + Duration::from_secs(5)));
+
+        let seq = server.state().get_session_info(id).unwrap().user_input_seq;
+        let writes = seen_writes.load(Ordering::SeqCst);
+        stop.store(true, Ordering::Release);
+        queue.close();
+        drop(queue);
+        drop(client);
+        if let Some(h) = _proxy_guard.handle.take() {
+            let _ = h.join();
+        }
+        server.shutdown();
+
+        assert!(
+            matches!(
+                got,
+                Answer::Not {
+                    why: deliver::Why::NoAnswer,
+                    stashed: false
+                }
+            ),
+            "mixed capability ({atomic}, {auth}) must fail closed with NoAnswer (got {got:?})"
+        );
+        assert_eq!(writes, 0, "zero deliver_message/write_user writes allowed");
+        assert_eq!(seq, 0, "user_input_seq must stay 0");
+    }
+
+    #[test]
+    fn change_message_rejects_mixed_capability_false_true_without_writes() {
+        assert_mixed_capability_rejected("mix-ft", false, true);
+    }
+
+    #[test]
+    fn change_message_rejects_mixed_capability_true_false_without_writes() {
+        assert_mixed_capability_rejected("mix-tf", true, false);
     }
 }
