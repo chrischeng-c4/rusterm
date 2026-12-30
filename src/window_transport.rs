@@ -2642,4 +2642,123 @@ mod tests {
             "normal Enter after leaving Blocked must clear half_written (win={win_half_after}, daemon={daemon_half_after})"
         );
     }
+
+    fn spawn_cat_private(label: &str) -> (PrivateSockDir, DaemonServer, Arc<DaemonClient>, u64) {
+        let priv_dir = PrivateSockDir::new(label);
+        let server = DaemonServer::start(&priv_dir.socket).unwrap();
+        let client = Arc::new(DaemonClient::connect(&priv_dir.socket).unwrap());
+        let mut options = SpawnOptions::new("/bin/cat", &priv_dir.dir);
+        crate::home::Alone::alone(&mut options);
+        options
+            .env
+            .push(("HOME".into(), priv_dir.dir.clone().into()));
+        options
+            .env
+            .push(("TMPDIR".into(), priv_dir.dir.clone().into()));
+        options.env.push(("PATH".into(), "/usr/bin:/bin".into()));
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
+        let id = client.spawn_session(request).unwrap().id;
+        (priv_dir, server, client, id)
+    }
+
+    #[test]
+    fn write_checked_steps_multi_step_bumps_wire_seq_per_nonempty_step() {
+        let (_priv_dir, server, client, id) = spawn_cat_private("wcs-seq");
+        let steps = vec![
+            (Duration::ZERO, b"AB".to_vec()),
+            (Duration::ZERO, Vec::new()),
+            (Duration::ZERO, b"CD".to_vec()),
+        ];
+        client.write_checked_steps(id, &steps).unwrap();
+        let status_seq = client.program_status(id).unwrap().user_input_seq;
+        let info_seq = server.state().get_session_info(id).unwrap().user_input_seq;
+        server.shutdown();
+
+        assert_eq!(
+            status_seq, 2,
+            "ProgramStatusReply.user_input_seq must count each non-empty WriteCheckedSteps write (got {status_seq})"
+        );
+        assert_eq!(
+            info_seq, 2,
+            "SessionInfo.user_input_seq must match ProgramStatusReply (got {info_seq})"
+        );
+    }
+
+    #[test]
+    fn send_control_input_never_bumps_wire_seq() {
+        let (_priv_dir, server, client, id) = spawn_cat_private("ctl-seq");
+        client.send_control_input(id, "loop-ctl", true).unwrap();
+        let status_seq = client.program_status(id).unwrap().user_input_seq;
+        let info_seq = server.state().get_session_info(id).unwrap().user_input_seq;
+        server.shutdown();
+
+        assert_eq!(
+            status_seq, 0,
+            "SendControlInput must NEVER bump ProgramStatusReply.user_input_seq"
+        );
+        assert_eq!(
+            info_seq, 0,
+            "SendControlInput must NEVER bump SessionInfo.user_input_seq"
+        );
+    }
+
+    #[test]
+    fn write_checked_steps_busy_never_bumps_wire_seq() {
+        let (_priv_dir, server, client, id) = spawn_cat_private("wcs-busy-seq");
+        let held = server
+            .state()
+            .try_acquire_loop_delivery_lock(id)
+            .expect("acquire loop delivery lock");
+        let res = client.write_checked_steps(id, &[(Duration::ZERO, b"XY".to_vec())]);
+        let status_seq = client.program_status(id).unwrap().user_input_seq;
+        let info_seq = server.state().get_session_info(id).unwrap().user_input_seq;
+        drop(held);
+        server.shutdown();
+
+        assert!(res.is_err(), "busy WriteCheckedSteps must be rejected");
+        assert_eq!(status_seq, 0, "busy rejection must not bump wire seq");
+        assert_eq!(info_seq, 0, "busy rejection must not bump SessionInfo seq");
+    }
+
+    #[test]
+    fn deliver_message_stale_met_returns_ended_not_nobox_and_zero_seq() {
+        let (_priv_dir, server, client, id) = spawn_cat_private("stale-met");
+        let met = Met::default();
+        met.set("claude-code".into()).unwrap();
+        let msg = Message {
+            text: "hello".into(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now(),
+            whom: crate::deliver::For::Anyone,
+            met,
+        };
+        let reply = client
+            .deliver_message_checked(id, &msg, Some(0))
+            .expect("deliver_message_checked RPC");
+        let status_seq = client.program_status(id).unwrap().user_input_seq;
+        let info_seq = server.state().get_session_info(id).unwrap().user_input_seq;
+        server.shutdown();
+
+        assert!(!reply.sent, "stale met must never send");
+        assert_eq!(
+            status_seq, 0,
+            "rejected stale met must not bump ProgramStatusReply.user_input_seq"
+        );
+        assert_eq!(
+            info_seq, 0,
+            "rejected stale met must not bump SessionInfo.user_input_seq"
+        );
+        let ans = crate::daemon_client::answer_from_delivery_reply(reply);
+        assert!(
+            matches!(
+                ans,
+                Answer::Not {
+                    why: Why::Ended,
+                    stashed: false
+                }
+            ),
+            "stale met on plain session must return Why::Ended, NOT NoBox (got {ans:?})"
+        );
+    }
 }
