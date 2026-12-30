@@ -2822,9 +2822,29 @@ fn format_human_result<W: Write>(method: &str, result: &Value, out: &mut W) {
             for answer in result["deliveries"].as_array().into_iter().flatten() {
                 if answer["status"] == "queued" {
                     let id = answer["id"].as_u64().unwrap_or(0);
-                    let _ = writeln!(out, "Queued (id={id}).");
+                    if let Some(reason) = answer["reason"].as_str() {
+                        let _ = writeln!(out, "Queued (id={id}): {reason}.");
+                    } else {
+                        let _ = writeln!(out, "Queued (id={id}).");
+                    }
                 } else {
                     write_pretty_fallback(answer, out);
+                }
+            }
+        }
+        "msg.send"
+            if matches!(
+                result["deliveries"][0]["status"].as_str(),
+                Some("taken" | "withdrawn")
+            ) =>
+        {
+            for answer in result["deliveries"].as_array().into_iter().flatten() {
+                let status = answer["status"].as_str().unwrap_or("unknown");
+                let id = answer["id"].as_u64().unwrap_or(0);
+                if let Some(reason) = answer["reason"].as_str() {
+                    let _ = writeln!(out, "{status} (id={id}): {reason}.");
+                } else {
+                    let _ = writeln!(out, "{status} (id={id}).");
                 }
             }
         }
@@ -3209,26 +3229,47 @@ fn format_msg_all<W: Write>(result: &Value, out: &mut W) {
     let failed = |answer: &&Value| answer["status"] == "failed";
     let held = |answer: &&Value| is_held(answer);
     let queued = |answer: &&Value| is_queued(answer);
+    let ended_in_queue =
+        |answer: &&Value| matches!(answer["status"].as_str(), Some("taken" | "withdrawn"));
     let sent = all.len()
         - all
             .iter()
-            .filter(|a| failed(a) || held(a) || queued(a))
+            .filter(|a| failed(a) || held(a) || queued(a) || ended_in_queue(a))
             .count();
     let queued_count = all.iter().filter(queued).count();
     let tabs = |count: u64| if count == 1 { "tab" } else { "tabs" };
     let left = result["not_started"].as_u64().unwrap_or(0);
     let have = if left == 1 { "has" } else { "have" };
-    let _ = writeln!(
-        out,
-        "Delivered to {sent} {}. Queued for {queued_count} {}. Not sent to {left} {} that {have} not started.",
-        tabs(sent as u64),
-        tabs(queued_count as u64),
-        tabs(left)
-    );
+    if queued_count > 0 {
+        let _ = writeln!(
+            out,
+            "Delivered to {sent} {}. Queued for {queued_count} {}. Not sent to {left} {} that {have} not started.",
+            tabs(sent as u64),
+            tabs(queued_count as u64),
+            tabs(left)
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Delivered to {sent} {}. Not sent to {left} {} that {have} not started.",
+            tabs(sent as u64),
+            tabs(left)
+        );
+    }
     for answer in all.iter().filter(queued) {
         let id = answer["id"].as_u64().unwrap_or(0);
         let name = answer["name"].as_str().unwrap_or("?");
-        let _ = writeln!(out, "Queued for '{name}' (id={id}).");
+        if let Some(reason) = answer["reason"].as_str() {
+            let _ = writeln!(out, "Queued for '{name}' (id={id}): {reason}.");
+        } else {
+            let _ = writeln!(out, "Queued for '{name}' (id={id}).");
+        }
+    }
+    for answer in all.iter().filter(ended_in_queue) {
+        let status = answer["status"].as_str().unwrap_or("unknown");
+        let id = answer["id"].as_u64().unwrap_or(0);
+        let name = answer["name"].as_str().unwrap_or("?");
+        let _ = writeln!(out, "{status} for '{name}' (id={id}).");
     }
     for answer in all.iter().filter(held) {
         format_started(MESSAGE_WAITS, answer, out);

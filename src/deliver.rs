@@ -504,6 +504,47 @@ pub(crate) fn deliver_until(to: &dyn SessionTransport, message: &Message, end: I
     }
 }
 
+/// Outcome of a strict-deadline delivery attempt that can stop early.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeliverOr {
+    /// `deliver` ran and returned this answer.
+    Answer(Answer),
+    /// Stopped before attempting delivery because `should_stop` returned `true`.
+    Stopped,
+}
+
+/// Like [`deliver_until`], except it obeys `end` strictly (never extends it to
+/// [`WAITS`]) and calls `should_stop` before every attempt, including the
+/// first. Existing callers keep using [`deliver`] and [`deliver_until`].
+pub(crate) fn deliver_until_if(
+    to: &dyn SessionTransport,
+    message: &Message,
+    end: Instant,
+    mut should_stop: impl FnMut() -> bool,
+) -> DeliverOr {
+    loop {
+        if should_stop() {
+            return DeliverOr::Stopped;
+        }
+        let answer = to.deliver(message.clone());
+        if matches!(answer, Answer::Sent(_)) {
+            to.acknowledge_status();
+            return DeliverOr::Answer(answer);
+        }
+        if !answer.passes() {
+            return DeliverOr::Answer(answer);
+        }
+        let now = Instant::now();
+        if now >= end {
+            return DeliverOr::Answer(answer);
+        }
+        let wait = NEXT_TRY.min(end.saturating_duration_since(now));
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+    }
+}
+
 /// Waits until it is clear that Claude Code has outlived the text before: while
 /// it shuts down, its box and its report can stay for a moment. It works since
 /// that text, which `worked` says it did not before; or its box and its report

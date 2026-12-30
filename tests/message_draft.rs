@@ -788,17 +788,19 @@ fn agy_gets_a_message_once_and_a_draft_or_a_question_is_left_alone() {
 
     let sent = send(&mut app, 1, "one\ntwo").expect("sent");
     assert_eq!(sent["sent"], true, "{sent}");
+    // `tab.send` puts the stand-in `agy` into `working`, so `msg.send` now
+    // queues instead of interrupting the running turn (docs/message-queue.md).
     let asked = ask(
         &app,
         "msg.send",
         json!({"to": "1", "message": "hello\nthere"}),
     );
     let sent = answer(&mut app, &asked).expect("an answer");
-    assert_eq!(sent["deliveries"][0]["status"], "delivered", "{sent}");
+    assert_eq!(sent["deliveries"][0]["status"], "queued", "{sent}");
     let text = screen(&app, 1);
     assert!(text.contains("SENT<one|two>"), "{text}");
-    assert!(text.contains("hello|there>"), "{text}");
-    assert_eq!(text.matches("SENT<").count(), 2, "{text}");
+    assert!(!text.contains("hello|there>"), "{text}");
+    assert_eq!(text.matches("SENT<").count(), 1, "{text}");
 
     let error = send(&mut app, 2, "the message").expect_err("a draft");
     assert!(error.contains("has a draft"), "{error}");
@@ -1051,7 +1053,19 @@ fn a_codex_that_has_not_reported_gets_nothing() {
     until(&app, 5, "the question", |text| {
         text.contains("Yes, proceed")
     });
-    refused(&mut app, 5, "waits for an answer");
+    // `id = 5` has reported `blocked:kind=permission` (Waiting), so `tab.send`
+    // refuses while `msg.send` queues without typing (docs/message-queue.md).
+    let error = send(&mut app, 5, "the message").expect_err("nothing to type into");
+    assert!(error.contains("waits for an answer"), "{error}");
+    let asked = ask(
+        &app,
+        "msg.send",
+        json!({"to": "5", "message": "the message"}),
+    );
+    let sent = answer(&mut app, &asked).expect("an answer");
+    assert_eq!(sent["deliveries"][0]["status"], "queued", "{sent}");
+    let text = screen(&app, 5);
+    assert!(!text.contains("GOT<"), "5: {text}");
     for id in 1..=4 {
         until(&app, id, "codex", |text| text.contains("OpenAI Codex"));
         refused(&mut app, id, "has not reported");

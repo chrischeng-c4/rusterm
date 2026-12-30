@@ -1,25 +1,28 @@
 //! Per-tab FIFO message queue for busy/waiting agent tabs (#510, Part 1).
 //!
-//! Every message to a reporting non-shell agent tab uses this single queue
-//! path so `in_flight` and the post-delivery start gap are always tracked.
-//! Idle tabs deliver immediately and wait for the real result; busy/waiting
-//! tabs return `queued` with an id immediately. No background timer runs while
-//! all queues are empty.
+//! Every reporting non-shell agent tab goes through one explicit state machine
+//! ([`Phase`] + pure [`step`]). No background timer runs while all queues are
+//! empty. Nothing is typed into a terminal until the `HandingOver` snapshot is
+//! durably written to disk (within [`SAVE_TIMEOUT`]).
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::deliver::{self, For, Message};
+use crate::caller::Outcome;
+use crate::deliver::{self, DeliverOr, For, Message};
+use crate::input_box::{self, Content};
 use crate::live::SessionId;
 use crate::names::CLI;
 use crate::sessions::Sessions;
 use crate::start_on_show::Told;
+use crate::terminal::{Snapshot, State};
 use crate::{control, settle_message_status, Program, Rusterm, Status};
 
 /// Maximum waiting messages per tab.
@@ -28,10 +31,16 @@ pub(crate) const MAX_QUEUED_PER_TAB: usize = 50;
 pub(crate) const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// How long to wait for an agent to report `Running`/`Waiting` after handover.
 pub(crate) const START_GAP_LIMIT: Duration = Duration::from_secs(30);
-/// How long an unclear-delivery hold waits while the agent remains Idle.
+/// How long an unclear-delivery hold waits before checking the input box again.
 pub(crate) const HOLD_LIMIT: Duration = Duration::from_secs(30);
-/// Backoff when delivery is blocked by a user draft or waiting question.
+/// Backoff when delivery is blocked or persistence fails.
 pub(crate) const RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Hard cap for persistence waits (pre-typing, quit, and restart).
+pub(crate) const SAVE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Total delivery attempt window while re-checking working state each try.
+pub(crate) const DELIVERY_WINDOW: Duration = Duration::from_secs(5);
+/// Maximum wait for an idle-tab `msg.send` caller (below the 15 s RPC limit).
+pub(crate) const SENDER_WAIT_LIMIT: Duration = Duration::from_secs(6);
 /// File name inside the channel data dir for window-restart handoff.
 pub(crate) const RESTART_FILE: &str = "msg-queue-restart.json";
 /// Hard size limit for the restart handoff file (refuse larger files).
@@ -40,10 +49,127 @@ pub(crate) const MAX_RESTART_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const UNKNOWN_AFTER_RESTART: &str = "handed over before restart; result is not known";
 /// Reason recorded when a delivery outcome is unclear/unknown.
 pub(crate) const RESULT_UNKNOWN: &str = "result is not known";
+/// Reason reported when saving `HandingOver` fails or times out.
+pub(crate) const SAVE_FAILED_REASON: &str = "could not save queued message; will retry";
 
-/// Optional one-shot channel for an idle-tab sender waiting for the real
-/// delivery answer (`delivered` / `failed` with `reason`, `outcome`, `draft`).
-pub(crate) type DirectReply = std::sync::mpsc::SyncSender<serde_json::Value>;
+/// Non-blocking, at-most-once reply handle for an idle-tab sender waiting for
+/// the real delivery answer (`delivered`, `queued`, `taken`, `withdrawn`, or
+/// `failed` with optional `outcome: "unknown"`).
+struct DirectReplyInner {
+    sent: AtomicBool,
+    tx: mpsc::SyncSender<serde_json::Value>,
+}
+
+/// Clone-safe wrapper around [`DirectReplyInner`]. Never serialized.
+#[derive(Clone)]
+pub(crate) struct DirectReplyHandle(Arc<DirectReplyInner>);
+
+impl DirectReplyHandle {
+    pub(crate) fn channel() -> (Self, mpsc::Receiver<serde_json::Value>) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        (
+            Self(Arc::new(DirectReplyInner {
+                sent: AtomicBool::new(false),
+                tx,
+            })),
+            rx,
+        )
+    }
+
+    /// Sends at most one answer without ever blocking the caller thread.
+    pub(crate) fn send_once(&self, value: serde_json::Value) {
+        if !self.0.sent.swap(true, Ordering::AcqRel) {
+            let _ = self.0.tx.try_send(value);
+        }
+    }
+}
+
+impl std::fmt::Debug for DirectReplyHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DirectReplyHandle")
+    }
+}
+
+impl PartialEq for DirectReplyHandle {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for DirectReplyHandle {}
+
+/// One waiting idle-tab sender sharing a common deadline in `msg.send`.
+pub(crate) struct DirectWaiter {
+    pub(crate) id: u64,
+    pub(crate) session_id: Option<SessionId>,
+    pub(crate) tab_id: String,
+    pub(crate) name: String,
+    pub(crate) workspace: String,
+    pub(crate) rx: mpsc::Receiver<serde_json::Value>,
+}
+
+impl DirectWaiter {
+    fn queued_fallback(self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "session_id": self.session_id,
+            "tab_id": self.tab_id,
+            "name": self.name,
+            "workspace": self.workspace,
+            "status": "queued",
+            "reason": "still waiting in the queue",
+        })
+    }
+}
+
+/// Waits concurrently for all idle-tab senders against one shared `deadline`.
+pub(crate) fn wait_for_replies(
+    waiters: Vec<DirectWaiter>,
+    deadline: Instant,
+) -> Vec<serde_json::Value> {
+    let mut results: Vec<Option<serde_json::Value>> = vec![None; waiters.len()];
+    let mut pending = waiters.len();
+    while pending > 0 {
+        for (idx, waiter) in waiters.iter().enumerate() {
+            if results[idx].is_some() {
+                continue;
+            }
+            match waiter.rx.try_recv() {
+                Ok(value) => {
+                    results[idx] = Some(value);
+                    pending -= 1;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    results[idx] = Some(serde_json::json!({
+                        "id": waiter.id,
+                        "session_id": waiter.session_id,
+                        "tab_id": waiter.tab_id,
+                        "name": waiter.name,
+                        "workspace": waiter.workspace,
+                        "status": "queued",
+                        "reason": "still waiting in the queue",
+                    }));
+                    pending -= 1;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if pending == 0 {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let sleep = Duration::from_millis(10).min(deadline.saturating_duration_since(now));
+        std::thread::sleep(sleep);
+    }
+    results
+        .into_iter()
+        .zip(waiters)
+        .map(|(res, waiter)| res.unwrap_or_else(|| waiter.queued_fallback()))
+        .collect()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct QueuedMsg {
@@ -59,28 +185,10 @@ pub(crate) struct QueuedMsg {
     pub(crate) expected_live: Option<SessionId>,
     pub(crate) queued_at_ms: u64,
     /// Present only for an idle immediate delivery whose caller waits for the
-    /// result (review item B). Never serialized.
+    /// result. Never serialized.
     #[serde(skip)]
     pub(crate) direct_reply: Option<DirectReplyHandle>,
 }
-
-/// Wrapper around `DirectReply` implementing `Debug`/`PartialEq`/`Eq`.
-#[derive(Clone)]
-pub(crate) struct DirectReplyHandle(pub(crate) Arc<DirectReply>);
-
-impl std::fmt::Debug for DirectReplyHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("DirectReplyHandle")
-    }
-}
-
-impl PartialEq for DirectReplyHandle {
-    fn eq(&self, _other: &Self) -> bool {
-        true
-    }
-}
-
-impl Eq for DirectReplyHandle {}
 
 /// Serializable representation of the foreground program family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,53 +241,95 @@ impl WithdrawError {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GapOutcome {
-    Started,
-    TimedOut,
+/// Why the tab is waiting to retry delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RetryReason {
+    SaveFailed,
+    Blocked,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum QueueAction {
-    None,
-    Deliver(QueuedMsg),
-    FailTab {
-        messages: Vec<QueuedMsg>,
-        reason: &'static str,
-    },
-    GapTimedOut,
+/// Why an unclear-delivery hold is still active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HoldReason {
+    Unknown,
+    HasDraft,
+    Unreadable,
 }
 
-#[derive(Clone, Debug)]
-struct AwaitingStart {
-    started: bool,
-    deadline: Instant,
-}
-
-#[derive(Default)]
-struct TabQueue {
-    messages: VecDeque<QueuedMsg>,
-    in_flight: Option<QueuedMsg>,
-    awaiting_start: Option<AwaitingStart>,
-    retry_at: Option<Instant>,
-    /// Set after an unclear delivery outcome; clears when the agent is seen
-    /// busy and idle again, OR after `hold_deadline` expires (review item A).
-    hold_until_idle: bool,
-    hold_saw_busy: bool,
-    hold_deadline: Option<Instant>,
-}
-
-impl TabQueue {
-    fn is_idle(&self) -> bool {
-        self.messages.is_empty()
-            && self.in_flight.is_none()
-            && self.awaiting_start.is_none()
-            && !self.hold_until_idle
+impl HoldReason {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "Previous delivery result unknown — waiting to check the input box.",
+            Self::HasDraft => "Input box still has text — checking again in 30 s.",
+            Self::Unreadable => "Input box cannot be read — checking again in 30 s.",
+        }
     }
 }
 
-/// Snapshot of the current tab state passed into queue scheduling.
-#[derive(Clone, Copy, Debug)]
+/// Result of checking the input box when a `Hold` deadline expires while idle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoxCheck {
+    Empty,
+    HasDraft,
+    Unreadable,
+}
+
+/// Reads whether the agent's input box is readable and empty.
+pub(crate) fn read_box_state(program: Program, screen: &Snapshot) -> BoxCheck {
+    match program {
+        Program::Claude => {
+            if !screen.bracketed_paste {
+                return BoxCheck::Unreadable;
+            }
+            match input_box::read(screen) {
+                Some(found) if found.content == Content::Empty && !found.stashed && !found.menu => {
+                    BoxCheck::Empty
+                }
+                Some(_) => BoxCheck::HasDraft,
+                None => BoxCheck::Unreadable,
+            }
+        }
+        Program::Codex => match input_box::read_codex(screen) {
+            Some(found) if found.content == Content::Empty && !found.shell && !found.menu => {
+                BoxCheck::Empty
+            }
+            Some(_) => BoxCheck::HasDraft,
+            None => BoxCheck::Unreadable,
+        },
+        Program::Agy => match input_box::read_agy(screen) {
+            Some(found) if found.content == Content::Empty => BoxCheck::Empty,
+            Some(_) => BoxCheck::HasDraft,
+            None => BoxCheck::Unreadable,
+        },
+        Program::Shell => BoxCheck::Unreadable,
+    }
+}
+
+/// Single state-machine phase for one tab. Replaces all separate boolean flags
+/// and optional timers so states can never contradict each other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Ready,
+    Saving(QueuedMsg),
+    HandingOver(QueuedMsg),
+    AwaitStart {
+        deadline: Instant,
+    },
+    Working,
+    Retry {
+        at: Instant,
+        reason: RetryReason,
+    },
+    Hold {
+        deadline: Instant,
+        reason: HoldReason,
+    },
+}
+
+/// Snapshot of the current tab state passed into the pure state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TabState {
     pub(crate) exists: bool,
     pub(crate) program: Program,
@@ -189,6 +339,387 @@ pub(crate) struct TabState {
     pub(crate) live: Option<SessionId>,
 }
 
+/// Event fed into [`step`].
+#[derive(Clone, Debug)]
+pub(crate) enum StepEvent {
+    Tick,
+    Saved {
+        msg_id: u64,
+        result: Result<(), String>,
+    },
+    Delivered {
+        msg_id: u64,
+        delivered: bool,
+        retryable: bool,
+        unclear: bool,
+        reason: Option<String>,
+        to_session_id: Option<SessionId>,
+        reply_json: serde_json::Value,
+    },
+    BoxChecked {
+        result: BoxCheck,
+    },
+}
+
+/// Side effect requested by [`step`]; executed by the window shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StepEffect {
+    PopFront,
+    PushFront(QueuedMsg),
+    SaveForHandover(QueuedMsg),
+    StartDelivery(QueuedMsg),
+    FailTab {
+        reason: &'static str,
+    },
+    FailMsg {
+        msg: QueuedMsg,
+        reason: &'static str,
+    },
+    SettleDelivered {
+        msg: QueuedMsg,
+        to_session_id: Option<SessionId>,
+        reply_json: serde_json::Value,
+    },
+    SettleUnknown {
+        msg: QueuedMsg,
+        to_session_id: Option<SessionId>,
+        reason: String,
+        reply_json: serde_json::Value,
+    },
+    SettleFailed {
+        msg: QueuedMsg,
+        to_session_id: Option<SessionId>,
+        reason: Option<String>,
+        reply_json: serde_json::Value,
+    },
+    ReplyQueued {
+        msg: QueuedMsg,
+        reason: String,
+    },
+    LogGapTimeout,
+    CheckBox,
+}
+
+fn is_idle(status: Status) -> bool {
+    matches!(status, Status::Idle | Status::Done | Status::Failed)
+}
+
+fn is_busy(status: Status) -> bool {
+    matches!(status, Status::Running | Status::Waiting)
+}
+
+fn tab_gone_or_shell(state: TabState) -> bool {
+    !state.exists || state.exited || state.program == Program::Shell
+}
+
+fn fail_reason(front: &QueuedMsg, state: TabState) -> Option<&'static str> {
+    if !state.exists {
+        Some("the tab was closed")
+    } else if state.exited || state.program == Program::Shell {
+        Some("the program has ended")
+    } else if ProgramKind::from(state.program) != front.expected_program {
+        Some("the program changed")
+    } else if front.expected_live.is_some() && state.live != front.expected_live {
+        Some("the tab session changed")
+    } else {
+        None
+    }
+}
+
+fn busy_reason(status: Status) -> &'static str {
+    match status {
+        Status::Running => "the agent is working",
+        Status::Waiting => "the agent is waiting for an answer",
+        Status::Idle | Status::Done | Status::Failed => "the agent is busy",
+    }
+}
+
+fn without_reply(msg: &QueuedMsg) -> QueuedMsg {
+    let mut copy = msg.clone();
+    copy.direct_reply = None;
+    copy
+}
+
+/// Pure transition function for one tab queue.
+pub(crate) fn step(
+    phase: Phase,
+    event: StepEvent,
+    front: Option<&QueuedMsg>,
+    state: TabState,
+    now: Instant,
+) -> (Phase, Vec<StepEffect>) {
+    match (phase, event) {
+        (Phase::Ready, StepEvent::Tick) => {
+            let Some(msg) = front else {
+                return (Phase::Ready, Vec::new());
+            };
+            if let Some(reason) = fail_reason(msg, state) {
+                return (Phase::Ready, vec![StepEffect::FailTab { reason }]);
+            }
+            if state.reported && is_idle(state.status) {
+                return (
+                    Phase::Saving(msg.clone()),
+                    vec![
+                        StepEffect::PopFront,
+                        StepEffect::SaveForHandover(msg.clone()),
+                    ],
+                );
+            }
+            (Phase::Ready, Vec::new())
+        }
+        (Phase::Saving(msg), StepEvent::Saved { msg_id, result }) if msg_id == msg.id => {
+            if let Some(reason) = fail_reason(&msg, state) {
+                return (Phase::Ready, vec![StepEffect::FailMsg { msg, reason }]);
+            }
+            if result.is_err() {
+                return (
+                    Phase::Retry {
+                        at: now + RETRY_DELAY,
+                        reason: RetryReason::SaveFailed,
+                    },
+                    vec![
+                        StepEffect::PushFront(without_reply(&msg)),
+                        StepEffect::ReplyQueued {
+                            msg,
+                            reason: SAVE_FAILED_REASON.to_owned(),
+                        },
+                    ],
+                );
+            }
+            if is_busy(state.status) {
+                return (
+                    Phase::Ready,
+                    vec![
+                        StepEffect::PushFront(without_reply(&msg)),
+                        StepEffect::ReplyQueued {
+                            msg,
+                            reason: busy_reason(state.status).to_owned(),
+                        },
+                    ],
+                );
+            }
+            (
+                Phase::HandingOver(msg.clone()),
+                vec![StepEffect::StartDelivery(msg)],
+            )
+        }
+        (
+            Phase::HandingOver(msg),
+            StepEvent::Delivered {
+                msg_id,
+                delivered,
+                retryable,
+                unclear,
+                reason,
+                to_session_id,
+                reply_json,
+            },
+        ) if msg_id == msg.id => {
+            if delivered {
+                (
+                    Phase::AwaitStart {
+                        deadline: now + START_GAP_LIMIT,
+                    },
+                    vec![StepEffect::SettleDelivered {
+                        msg,
+                        to_session_id,
+                        reply_json,
+                    }],
+                )
+            } else if unclear {
+                (
+                    Phase::Hold {
+                        deadline: now + HOLD_LIMIT,
+                        reason: HoldReason::Unknown,
+                    },
+                    vec![StepEffect::SettleUnknown {
+                        msg,
+                        to_session_id,
+                        reason: reason.unwrap_or_else(|| RESULT_UNKNOWN.to_owned()),
+                        reply_json,
+                    }],
+                )
+            } else if retryable {
+                (
+                    Phase::Retry {
+                        at: now + RETRY_DELAY,
+                        reason: RetryReason::Blocked,
+                    },
+                    vec![
+                        StepEffect::PushFront(without_reply(&msg)),
+                        StepEffect::ReplyQueued {
+                            msg,
+                            reason: reason
+                                .unwrap_or_else(|| "input box is busy; will retry".to_owned()),
+                        },
+                    ],
+                )
+            } else {
+                (
+                    Phase::Ready,
+                    vec![StepEffect::SettleFailed {
+                        msg,
+                        to_session_id,
+                        reason,
+                        reply_json,
+                    }],
+                )
+            }
+        }
+        (Phase::AwaitStart { deadline }, StepEvent::Tick) => {
+            if let Some(reason) = front.and_then(|f| fail_reason(f, state)) {
+                return (Phase::Ready, vec![StepEffect::FailTab { reason }]);
+            }
+            if front.is_none() && tab_gone_or_shell(state) {
+                return (Phase::Ready, Vec::new());
+            }
+            if is_busy(state.status) {
+                return (Phase::Working, Vec::new());
+            }
+            if now >= deadline {
+                return (Phase::Ready, vec![StepEffect::LogGapTimeout]);
+            }
+            (Phase::AwaitStart { deadline }, Vec::new())
+        }
+        (Phase::Working, StepEvent::Tick) => {
+            if let Some(reason) = front.and_then(|f| fail_reason(f, state)) {
+                return (Phase::Ready, vec![StepEffect::FailTab { reason }]);
+            }
+            if front.is_none() && tab_gone_or_shell(state) {
+                return (Phase::Ready, Vec::new());
+            }
+            if is_idle(state.status) {
+                return (Phase::Ready, Vec::new());
+            }
+            (Phase::Working, Vec::new())
+        }
+        (Phase::Retry { at, reason }, StepEvent::Tick) => {
+            let Some(msg) = front else {
+                return (Phase::Ready, Vec::new());
+            };
+            if let Some(fail) = fail_reason(msg, state) {
+                return (Phase::Ready, vec![StepEffect::FailTab { reason: fail }]);
+            }
+            if now >= at {
+                if state.reported && is_idle(state.status) {
+                    return (
+                        Phase::Saving(msg.clone()),
+                        vec![
+                            StepEffect::PopFront,
+                            StepEffect::SaveForHandover(msg.clone()),
+                        ],
+                    );
+                }
+                return (Phase::Ready, Vec::new());
+            }
+            (Phase::Retry { at, reason }, Vec::new())
+        }
+        (Phase::Hold { deadline, reason }, StepEvent::Tick) => {
+            if let Some(fail) = front.and_then(|f| fail_reason(f, state)) {
+                return (Phase::Ready, vec![StepEffect::FailTab { reason: fail }]);
+            }
+            if front.is_none() && tab_gone_or_shell(state) {
+                return (Phase::Ready, Vec::new());
+            }
+            if is_busy(state.status) {
+                return (Phase::Working, Vec::new());
+            }
+            if now >= deadline {
+                return (
+                    Phase::Hold {
+                        deadline: now + HOLD_LIMIT,
+                        reason,
+                    },
+                    vec![StepEffect::CheckBox],
+                );
+            }
+            (Phase::Hold { deadline, reason }, Vec::new())
+        }
+        (Phase::Hold { .. }, StepEvent::BoxChecked { result }) => match result {
+            BoxCheck::Empty => (Phase::Ready, Vec::new()),
+            BoxCheck::HasDraft => (
+                Phase::Hold {
+                    deadline: now + HOLD_LIMIT,
+                    reason: HoldReason::HasDraft,
+                },
+                Vec::new(),
+            ),
+            BoxCheck::Unreadable => (
+                Phase::Hold {
+                    deadline: now + HOLD_LIMIT,
+                    reason: HoldReason::Unreadable,
+                },
+                Vec::new(),
+            ),
+        },
+        (phase, _) => (phase, Vec::new()),
+    }
+}
+
+/// Pure due check derived solely from [`Phase`], queue head, tab state, and clock.
+pub(crate) fn phase_is_due(
+    phase: &Phase,
+    front: Option<&QueuedMsg>,
+    state: TabState,
+    now: Instant,
+) -> bool {
+    match phase {
+        Phase::Ready => front.is_some_and(|msg| {
+            fail_reason(msg, state).is_some() || (state.reported && is_idle(state.status))
+        }),
+        Phase::Saving(_) | Phase::HandingOver(_) => false,
+        Phase::AwaitStart { deadline } => {
+            front.is_some_and(|f| fail_reason(f, state).is_some())
+                || (front.is_none() && tab_gone_or_shell(state))
+                || is_busy(state.status)
+                || now >= *deadline
+        }
+        Phase::Working => {
+            front.is_some_and(|f| fail_reason(f, state).is_some())
+                || (front.is_none() && tab_gone_or_shell(state))
+                || is_idle(state.status)
+        }
+        Phase::Retry { at, .. } => {
+            front.is_none() || front.is_some_and(|f| fail_reason(f, state).is_some()) || now >= *at
+        }
+        Phase::Hold { deadline, .. } => {
+            front.is_some_and(|f| fail_reason(f, state).is_some())
+                || (front.is_none() && tab_gone_or_shell(state))
+                || is_busy(state.status)
+                || now >= *deadline
+        }
+    }
+}
+
+/// Pure wake-up deadline derived solely from [`Phase`].
+pub(crate) fn phase_next_wake(phase: &Phase) -> Option<Instant> {
+    match phase {
+        Phase::Ready | Phase::Saving(_) | Phase::HandingOver(_) | Phase::Working => None,
+        Phase::AwaitStart { deadline } | Phase::Hold { deadline, .. } => Some(*deadline),
+        Phase::Retry { at, .. } => Some(*at),
+    }
+}
+
+struct TabQueue {
+    messages: VecDeque<QueuedMsg>,
+    phase: Phase,
+}
+
+impl Default for TabQueue {
+    fn default() -> Self {
+        Self {
+            messages: VecDeque::new(),
+            phase: Phase::Ready,
+        }
+    }
+}
+
+impl TabQueue {
+    fn is_idle(&self) -> bool {
+        self.messages.is_empty() && matches!(self.phase, Phase::Ready)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RestartLoad {
     pub(crate) queued: Vec<QueuedMsg>,
@@ -196,36 +727,32 @@ pub(crate) struct RestartLoad {
 }
 
 /// Persisted snapshot format keeping waiting messages, in-flight messages,
-/// and active post-delivery start gaps.
+/// active start gaps, working flags, and unclear-delivery holds.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct PersistedSnapshot {
-    queued: Vec<QueuedMsg>,
-    in_flight: Vec<QueuedMsg>,
-    gaps: Vec<PersistedGap>,
+pub(crate) struct PersistedSnapshot {
+    pub(crate) queued: Vec<QueuedMsg>,
+    pub(crate) in_flight: Vec<QueuedMsg>,
+    pub(crate) gaps: Vec<PersistedGap>,
+    #[serde(default)]
+    pub(crate) holds: Vec<PersistedHold>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct PersistedGap {
+pub(crate) struct PersistedGap {
     tab_id: String,
     started: bool,
     remaining_ms: u64,
 }
 
-/// Whether `answer` means nothing was typed and the message should remain
-/// queued for retry rather than failing.
-pub(crate) fn is_retryable_delivery(answer: deliver::Answer) -> bool {
-    answer.passes()
-        || matches!(
-            answer,
-            deliver::Answer::Not {
-                why: deliver::Why::QuestionFirst | deliver::Why::OtherFirst,
-                stashed: false
-            }
-        )
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PersistedHold {
+    tab_id: String,
+    remaining_ms: u64,
+    reason: HoldReason,
 }
 
-/// Exhaustive check for unclear delivery outcomes (review item C — no `_`
-/// wildcard so any new `deliver::Why` variant forces an explicit decision).
+/// Exhaustive check for unclear delivery outcomes (no `_` wildcard so any new
+/// `deliver::Why` variant forces an explicit decision).
 pub(crate) fn is_unclear_delivery(answer: deliver::Answer) -> bool {
     use deliver::Why;
     match answer {
@@ -277,6 +804,60 @@ pub(crate) fn is_unclear_delivery(answer: deliver::Answer) -> bool {
     }
 }
 
+/// Exhaustive check for retryable outcomes where nothing was typed and the
+/// message stays queued. `NotReported` and `UnknownJob` are NOT retryable in
+/// the queue so stale/unreported tabs fail cleanly instead of hanging.
+pub(crate) fn is_retryable_delivery(answer: deliver::Answer) -> bool {
+    use deliver::Why;
+    match answer {
+        deliver::Answer::Sent(_) => false,
+        deliver::Answer::Not { stashed: true, .. } => false,
+        deliver::Answer::Not {
+            why,
+            stashed: false,
+        } => match why {
+            Why::Question
+            | Why::TwoDrafts
+            | Why::ShellMode
+            | Why::NoBox
+            | Why::HalfWritten
+            | Why::Menu
+            | Why::Typing
+            | Why::NotDrawn
+            | Why::Full
+            | Why::HasDraft
+            | Why::DraftThere
+            | Why::Slow
+            | Why::QuestionFirst
+            | Why::OtherFirst => true,
+            Why::NotReported(_)
+            | Why::UnknownJob
+            | Why::NoText
+            | Why::NoStash
+            | Why::TakesNothing
+            | Why::KeepsBlank
+            | Why::LostFirst
+            | Why::CommandLines
+            | Why::EndedBlank
+            | Why::Gone
+            | Why::NoAnswer
+            | Why::NotRead
+            | Why::NotReady
+            | Why::NotShown
+            | Why::StillThere
+            | Why::Ended
+            | Why::EndedTyped
+            | Why::TypedBehind
+            | Why::Unknown
+            | Why::QuestionCame
+            | Why::QuestionBehind
+            | Why::ShellBehind
+            | Why::MenuBehind
+            | Why::OtherInput => false,
+        },
+    }
+}
+
 /// Current wall-clock time in Unix milliseconds.
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
@@ -284,73 +865,160 @@ pub(crate) fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-struct FinishedDelivery {
+struct PendingEvent {
     tab_id: String,
-    delivered: bool,
-    retryable: bool,
-    unclear: bool,
-    reason: Option<String>,
-    to_session_id: Option<SessionId>,
-    reply_json: serde_json::Value,
+    event: StepEvent,
 }
 
-/// Single-threaded monotonic background writer (review item D).
-/// Coalesces rapid updates so only the newest snapshot is written and never
-/// regresses to an older state. Supports `flush()` for quit/restart and
-/// pre-typing durability.
+type WriteFn = Arc<dyn Fn(&Path, &PersistedSnapshot, u64) -> Result<(), String> + Send + Sync>;
+type SpawnFn = Arc<dyn Fn(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> + Send + Sync>;
+
+/// Single-threaded monotonic background writer returning real `Result` outcomes
+/// with bounded waits and no hang when spawning fails.
 #[derive(Default)]
 struct WriterState {
     next_seq: u64,
     written_seq: u64,
+    done_seq: u64,
+    last_error: Option<String>,
     pending: Option<(u64, PathBuf, PersistedSnapshot)>,
     running: bool,
 }
 
-#[derive(Clone, Default)]
-struct QueueWriter(Arc<(Mutex<WriterState>, Condvar)>);
+#[derive(Clone)]
+pub(crate) struct QueueWriter {
+    shared: Arc<(Mutex<WriterState>, Condvar)>,
+    write_fn: WriteFn,
+    spawn_fn: SpawnFn,
+}
+
+impl Default for QueueWriter {
+    fn default() -> Self {
+        Self::with_hooks(
+            Arc::new(write_snapshot_atomic),
+            Arc::new(|job| {
+                std::thread::Builder::new()
+                    .name("msg-queue-writer".into())
+                    .spawn(job)
+                    .map(|_| ())
+            }),
+        )
+    }
+}
 
 impl QueueWriter {
-    fn enqueue(&self, dir: PathBuf, snap: PersistedSnapshot) -> u64 {
-        let (lock, cv) = &*self.0;
-        let Ok(mut st) = lock.lock() else {
-            return 0;
-        };
+    pub(crate) fn with_hooks(write_fn: WriteFn, spawn_fn: SpawnFn) -> Self {
+        Self {
+            shared: Arc::new((Mutex::new(WriterState::default()), Condvar::new())),
+            write_fn,
+            spawn_fn,
+        }
+    }
+
+    pub(crate) fn enqueue(&self, dir: PathBuf, snap: PersistedSnapshot) -> Result<u64, String> {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock
+            .lock()
+            .map_err(|_| "writer state unavailable".to_owned())?;
         st.next_seq += 1;
         let seq = st.next_seq;
         st.pending = Some((seq, dir, snap));
         if !st.running {
             st.running = true;
-            let shared = Arc::clone(&self.0);
-            let _ = std::thread::Builder::new()
-                .name("msg-queue-writer".into())
-                .spawn(move || writer_loop(shared));
+            let shared = Arc::clone(&self.shared);
+            let write_fn = Arc::clone(&self.write_fn);
+            if let Err(err) = (self.spawn_fn)(Box::new(move || writer_loop(shared, write_fn))) {
+                let message = format!("cannot start writer thread: {err}");
+                st.running = false;
+                st.pending = None;
+                st.done_seq = seq;
+                st.last_error = Some(message.clone());
+                cv.notify_all();
+                return Err(message);
+            }
         }
         cv.notify_all();
-        seq
+        Ok(seq)
     }
 
-    fn flush(&self, target_seq: u64) {
-        let (lock, cv) = &*self.0;
-        let Ok(mut st) = lock.lock() else {
-            return;
-        };
-        while st.written_seq < target_seq && st.running {
-            let Ok(next) = cv.wait(st) else {
-                break;
-            };
+    pub(crate) fn wait_for(&self, target_seq: u64, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let (lock, cv) = &*self.shared;
+        let mut st = lock
+            .lock()
+            .map_err(|_| "writer state unavailable".to_owned())?;
+        while st.written_seq < target_seq && st.done_seq < target_seq && st.running {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("timed out saving queued messages".to_owned());
+            }
+            let (next, waited) = cv
+                .wait_timeout(st, remaining)
+                .map_err(|_| "writer state unavailable".to_owned())?;
             st = next;
+            if waited.timed_out()
+                && st.written_seq < target_seq
+                && st.done_seq < target_seq
+                && st.running
+            {
+                return Err("timed out saving queued messages".to_owned());
+            }
+        }
+        if st.written_seq >= target_seq {
+            Ok(())
+        } else {
+            Err(st
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "could not save queued messages".to_owned()))
         }
     }
 
-    fn flush_all(&self) {
-        let target = self.0 .0.lock().map(|s| s.next_seq).unwrap_or(0);
-        if target > 0 {
-            self.flush(target);
+    pub(crate) fn enqueue_and_wait(
+        &self,
+        dir: PathBuf,
+        snap: PersistedSnapshot,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let seq = self.enqueue(dir, snap)?;
+        self.wait_for(seq, timeout)
+    }
+
+    pub(crate) fn flush_with_timeout(&self, timeout: Duration) -> Result<(), String> {
+        let target = {
+            let Ok(st) = self.shared.0.lock() else {
+                return Err("writer state unavailable".to_owned());
+            };
+            st.next_seq
+        };
+        if target == 0 {
+            return Ok(());
+        }
+        self.wait_for(target, timeout)
+    }
+}
+
+struct RunningGuard(Arc<(Mutex<WriterState>, Condvar)>);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        if let Ok(mut st) = lock.lock() {
+            if st.running {
+                st.running = false;
+                if st.done_seq < st.next_seq {
+                    st.done_seq = st.next_seq;
+                    st.last_error
+                        .get_or_insert_with(|| "writer thread stopped".to_owned());
+                }
+            }
+            cv.notify_all();
         }
     }
 }
 
-fn writer_loop(shared: Arc<(Mutex<WriterState>, Condvar)>) {
+fn writer_loop(shared: Arc<(Mutex<WriterState>, Condvar)>, write_fn: WriteFn) {
+    let _guard = RunningGuard(Arc::clone(&shared));
     let (lock, cv) = &*shared;
     loop {
         let job = {
@@ -367,12 +1035,24 @@ fn writer_loop(shared: Arc<(Mutex<WriterState>, Condvar)>) {
             }
         };
         let (seq, dir, snap) = job;
-        if let Err(err) = write_snapshot_atomic(&dir, &snap, seq) {
+        let outcome = write_fn(&dir, &snap, seq);
+        if let Err(err) = &outcome {
             eprintln!("{CLI}: could not persist queued messages: {err}");
         }
         if let Ok(mut st) = lock.lock() {
-            if seq > st.written_seq {
-                st.written_seq = seq;
+            if seq > st.done_seq {
+                st.done_seq = seq;
+            }
+            match outcome {
+                Ok(()) => {
+                    if seq > st.written_seq {
+                        st.written_seq = seq;
+                    }
+                    st.last_error = None;
+                }
+                Err(err) => {
+                    st.last_error = Some(err);
+                }
             }
             cv.notify_all();
         }
@@ -382,16 +1062,16 @@ fn writer_loop(shared: Arc<(Mutex<WriterState>, Condvar)>) {
 #[derive(Default)]
 pub(crate) struct MsgQueue {
     tabs: HashMap<String, TabQueue>,
-    finished: Arc<Mutex<Vec<FinishedDelivery>>>,
+    pending_events: Arc<Mutex<Vec<PendingEvent>>>,
     timer_for: Option<Instant>,
     writer: QueueWriter,
     gap_timeouts: u64,
 }
 
 impl MsgQueue {
-    /// Every reporting non-shell agent tab uses this single path (even when
-    /// `Idle`, `Done`, or `Failed`) so `in_flight` and the post-delivery start
-    /// gap are always tracked. Shell tabs and non-reporting programs bypass it.
+    /// Every reporting non-shell agent tab uses this single queue path (even
+    /// when idle) so handover, persistence, and the start gap are always
+    /// tracked. Shell and non-reporting programs bypass it.
     pub(crate) fn should_queue(
         &self,
         _tab_id: &str,
@@ -402,12 +1082,52 @@ impl MsgQueue {
         program != Program::Shell && reported
     }
 
-    /// True if a message sent right now to `tab_id` can be handed over at once
-    /// (tab is Idle/Done/Failed with no queued message, no in-flight delivery,
-    /// no active start gap, and no unclear-delivery hold).
+    /// True if a message sent right now to `tab_id` can start handing over at
+    /// once (tab is idle and has no waiting messages or active phase).
     pub(crate) fn can_deliver_immediately(&self, tab_id: &str, status: Status) -> bool {
-        matches!(status, Status::Idle | Status::Done | Status::Failed)
-            && self.tabs.get(tab_id).is_none_or(TabQueue::is_idle)
+        is_idle(status) && self.tabs.get(tab_id).is_none_or(TabQueue::is_idle)
+    }
+
+    /// Human-readable reason why a newly queued message waits right now.
+    pub(crate) fn queued_reason(&self, tab_id: &str, status: Status) -> &'static str {
+        if let Some(q) = self.tabs.get(tab_id) {
+            if let Some(block) = self.block_reason(tab_id) {
+                return block;
+            }
+            match q.phase {
+                Phase::Saving(_) | Phase::HandingOver(_) | Phase::AwaitStart { .. } => {
+                    return "an earlier message is being handed over";
+                }
+                Phase::Working => return "the agent is working",
+                Phase::Ready if !q.messages.is_empty() => {
+                    return "earlier messages are waiting for this tab";
+                }
+                Phase::Ready | Phase::Retry { .. } | Phase::Hold { .. } => {}
+            }
+        }
+        busy_reason(status)
+    }
+
+    /// Reason shown in the Tab Inspector when a retry or unclear-delivery hold
+    /// blocks handover.
+    pub(crate) fn block_reason(&self, tab_id: &str) -> Option<&'static str> {
+        let q = self.tabs.get(tab_id)?;
+        match q.phase {
+            Phase::Retry {
+                reason: RetryReason::SaveFailed,
+                ..
+            } => Some("Could not save queued message — retrying."),
+            Phase::Retry {
+                reason: RetryReason::Blocked,
+                ..
+            } => Some("Draft or prompt in input box — waiting to retry."),
+            Phase::Hold { reason, .. } => Some(reason.label()),
+            Phase::Ready
+            | Phase::Saving(_)
+            | Phase::HandingOver(_)
+            | Phase::AwaitStart { .. }
+            | Phase::Working => None,
+        }
     }
 
     pub(crate) fn enqueue(&mut self, msg: QueuedMsg) -> Result<(), EnqueueError> {
@@ -433,12 +1153,6 @@ impl MsgQueue {
         self.tabs.get(tab_id).map_or(0, |q| q.messages.len())
     }
 
-    pub(crate) fn has_retry_block(&self, tab_id: &str) -> bool {
-        self.tabs
-            .get(tab_id)
-            .is_some_and(|q| q.retry_at.is_some() || q.hold_until_idle)
-    }
-
     pub(crate) fn oldest_queued_at_ms(&self, tab_id: &str) -> Option<u64> {
         self.tabs
             .get(tab_id)
@@ -451,13 +1165,28 @@ impl MsgQueue {
     }
 
     #[cfg(test)]
+    pub(crate) fn phase_of(&self, tab_id: &str) -> Phase {
+        self.tabs
+            .get(tab_id)
+            .map_or(Phase::Ready, |q| q.phase.clone())
+    }
+
+    #[cfg(test)]
     pub(crate) fn gap_timeouts_recorded(&self) -> u64 {
         self.gap_timeouts
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_writer(&mut self, writer: QueueWriter) {
+        self.writer = writer;
     }
 
     pub(crate) fn take_next_for_tab(&mut self, tab_id: &str) -> Option<QueuedMsg> {
         let q = self.tabs.get_mut(tab_id)?;
         let taken = q.messages.pop_front();
+        if q.messages.is_empty() && matches!(q.phase, Phase::Retry { .. }) {
+            q.phase = Phase::Ready;
+        }
         if q.is_idle() {
             self.tabs.remove(tab_id);
         }
@@ -487,306 +1216,156 @@ impl MsgQueue {
             return Err(WithdrawError::NotSender);
         }
         let removed = q.messages.remove(pos).ok_or(WithdrawError::NotFound)?;
+        if q.messages.is_empty() && matches!(q.phase, Phase::Retry { .. }) {
+            q.phase = Phase::Ready;
+        }
         if q.is_idle() {
             self.tabs.remove(&tab_id);
         }
         Ok(removed)
     }
 
-    /// Observe a status report from `tab_id` to advance any active start gap
-    /// or post-unclear-delivery hold.
-    pub(crate) fn observe_status(
+    /// Runs one event through the pure [`step`] function for `tab_id`, updating
+    /// `phase` and executing queue mutations (`PopFront`, `PushFront`,
+    /// `FailTab`). Returns the remaining side effects for the window shell.
+    pub(crate) fn apply_event(
         &mut self,
         tab_id: &str,
-        status: Status,
-        now: Instant,
-    ) -> Option<GapOutcome> {
-        let q = self.tabs.get_mut(tab_id)?;
-        if q.hold_until_idle {
-            if matches!(status, Status::Running | Status::Waiting) {
-                q.hold_saw_busy = true;
-            } else if (q.hold_saw_busy
-                && matches!(status, Status::Idle | Status::Done | Status::Failed))
-                || q.hold_deadline.is_some_and(|d| now >= d)
-            {
-                q.hold_until_idle = false;
-                q.hold_saw_busy = false;
-                q.hold_deadline = None;
-            }
-        }
-        let gap = q.awaiting_start.as_mut()?;
-        if !gap.started && matches!(status, Status::Running | Status::Waiting) {
-            gap.started = true;
-            return Some(GapOutcome::Started);
-        }
-        if !gap.started && now >= gap.deadline {
-            q.awaiting_start = None;
-            self.gap_timeouts += 1;
-            return Some(GapOutcome::TimedOut);
-        }
-        None
-    }
-
-    /// Decide the next action for `tab_id` without modifying other tabs.
-    pub(crate) fn next_action(
-        &mut self,
-        tab_id: &str,
+        event: StepEvent,
         state: TabState,
         now: Instant,
-    ) -> QueueAction {
+    ) -> Vec<StepEffect> {
         let Some(q) = self.tabs.get_mut(tab_id) else {
-            return QueueAction::None;
+            return Vec::new();
         };
-        if q.in_flight.is_some() {
-            return QueueAction::None;
-        }
-        if q.messages.is_empty() {
-            if q.hold_until_idle {
-                if matches!(state.status, Status::Running | Status::Waiting) {
-                    q.hold_saw_busy = true;
-                } else if (q.hold_saw_busy
-                    && matches!(state.status, Status::Idle | Status::Done | Status::Failed))
-                    || q.hold_deadline.is_some_and(|d| now >= d)
-                {
-                    q.hold_until_idle = false;
-                    q.hold_saw_busy = false;
-                    q.hold_deadline = None;
+        let prev = std::mem::replace(&mut q.phase, Phase::Ready);
+        let front = q.messages.front().cloned();
+        let (next, effects) = step(prev, event, front.as_ref(), state, now);
+        q.phase = next;
+        let mut out = Vec::with_capacity(effects.len());
+        let mut drained = Vec::new();
+        for eff in effects {
+            match eff {
+                StepEffect::PopFront => {
+                    q.messages.pop_front();
                 }
-            }
-            if let Some(gap) = q.awaiting_start.as_ref() {
-                if !gap.started && now >= gap.deadline {
-                    q.awaiting_start = None;
+                StepEffect::PushFront(msg) => {
+                    q.messages.push_front(msg);
+                }
+                StepEffect::FailTab { reason } => {
+                    drained = q.messages.drain(..).collect();
+                    out.push(StepEffect::FailTab { reason });
+                }
+                StepEffect::LogGapTimeout => {
                     self.gap_timeouts += 1;
-                    if q.is_idle() {
-                        self.tabs.remove(tab_id);
-                    }
-                    return QueueAction::GapTimedOut;
+                    out.push(StepEffect::LogGapTimeout);
                 }
-                if gap.started
-                    && matches!(state.status, Status::Idle | Status::Done | Status::Failed)
-                {
-                    q.awaiting_start = None;
-                }
+                other => out.push(other),
             }
-            if q.is_idle() {
-                self.tabs.remove(tab_id);
-            }
-            return QueueAction::None;
         }
-
-        // Fail queued messages if the tab closed, exited to shell, or changed
-        // program/session identity.
-        let front = &q.messages[0];
-        let fail_reason = if !state.exists {
-            Some("the tab was closed")
-        } else if state.exited || state.program == Program::Shell {
-            Some("the program has ended")
-        } else if ProgramKind::from(state.program) != front.expected_program {
-            Some("the program changed")
-        } else if front.expected_live.is_some() && state.live != front.expected_live {
-            Some("the tab session changed")
-        } else {
-            None
-        };
-        if let Some(reason) = fail_reason {
-            let messages: Vec<QueuedMsg> = q.messages.drain(..).collect();
-            q.awaiting_start = None;
-            q.retry_at = None;
-            q.hold_until_idle = false;
-            q.hold_saw_busy = false;
-            q.hold_deadline = None;
+        if q.is_idle() {
             self.tabs.remove(tab_id);
-            return QueueAction::FailTab { messages, reason };
         }
-
-        // Handle post-unclear-delivery hold before sending the next message.
-        if q.hold_until_idle {
-            if matches!(state.status, Status::Running | Status::Waiting) {
-                q.hold_saw_busy = true;
-                return QueueAction::None;
-            }
-            if (q.hold_saw_busy
-                && matches!(state.status, Status::Idle | Status::Done | Status::Failed))
-                || q.hold_deadline.is_some_and(|d| now >= d)
-            {
-                q.hold_until_idle = false;
-                q.hold_saw_busy = false;
-                q.hold_deadline = None;
-            } else {
-                return QueueAction::None;
-            }
-        }
-
-        // Handle post-delivery start gap before sending the next message.
-        if let Some(gap) = q.awaiting_start.as_ref() {
-            if gap.started {
-                if matches!(state.status, Status::Running | Status::Waiting) {
-                    return QueueAction::None;
+        if !drained.is_empty() {
+            // Convert FailTab marker into per-message FailMsg effects so callers
+            // handle each drained message uniformly without keeping extra state.
+            out.retain(|e| !matches!(e, StepEffect::FailTab { .. }));
+            if let Some(reason) = out_fail_reason(front.as_ref(), state) {
+                for msg in drained {
+                    out.push(StepEffect::FailMsg { msg, reason });
                 }
-                q.awaiting_start = None;
-            } else if now >= gap.deadline {
-                q.awaiting_start = None;
-                self.gap_timeouts += 1;
-                return QueueAction::GapTimedOut;
-            } else {
-                return QueueAction::None;
             }
         }
-
-        if let Some(retry_at) = q.retry_at {
-            if now < retry_at {
-                return QueueAction::None;
-            }
-            q.retry_at = None;
-        }
-
-        if !state.reported || !matches!(state.status, Status::Idle | Status::Done | Status::Failed)
-        {
-            return QueueAction::None;
-        }
-
-        let Some(msg) = q.messages.pop_front() else {
-            return QueueAction::None;
-        };
-        q.in_flight = Some(msg.clone());
-        QueueAction::Deliver(msg)
+        out
     }
 
-    pub(crate) fn finish_delivery(
-        &mut self,
-        tab_id: &str,
-        delivered: bool,
-        retryable: bool,
-        now: Instant,
-        gap_limit: Duration,
-        retry_delay: Duration,
-    ) -> Option<QueuedMsg> {
-        let q = self.tabs.get_mut(tab_id)?;
-        let msg = q.in_flight.take()?;
-        if delivered {
-            q.retry_at = None;
-            q.awaiting_start = Some(AwaitingStart {
-                started: false,
-                deadline: now + gap_limit,
-            });
-            Some(msg)
-        } else if retryable {
-            q.messages.push_front(msg.clone());
-            q.retry_at = Some(now + retry_delay);
-            Some(msg)
-        } else {
-            if q.is_idle() {
-                self.tabs.remove(tab_id);
-            }
-            Some(msg)
-        }
-    }
-
-    /// Record an unclear delivery outcome: drop the in-flight message (never
-    /// resend it) and hold the queue until busy→idle OR `HOLD_LIMIT` elapses.
-    pub(crate) fn finish_delivery_unclear(
-        &mut self,
-        tab_id: &str,
-        now: Instant,
-    ) -> Option<QueuedMsg> {
-        let q = self.tabs.get_mut(tab_id)?;
-        let msg = q.in_flight.take()?;
-        q.retry_at = None;
-        q.awaiting_start = None;
-        q.hold_until_idle = true;
-        q.hold_saw_busy = false;
-        q.hold_deadline = Some(now + HOLD_LIMIT);
-        Some(msg)
-    }
-
-    /// Earliest instant a waiting tab needs a wake-up, or `None` when no timer
-    /// is needed (zero extra wake-ups while idle or empty).
+    /// Earliest instant any tab needs a timed wake-up, or `None` when no timer
+    /// is needed. Derived purely from each tab's [`Phase`].
     pub(crate) fn next_wake_at(&self) -> Option<Instant> {
-        let mut earliest: Option<Instant> = None;
-        let mut consider = |t: Instant| {
-            earliest = Some(match earliest {
-                Some(cur) if cur <= t => cur,
-                _ => t,
-            });
-        };
-        for q in self.tabs.values() {
-            if let Some(retry_at) = q.retry_at {
-                consider(retry_at);
-            }
-            if let Some(gap) = q.awaiting_start.as_ref().filter(|g| !g.started) {
-                consider(gap.deadline);
-            }
-            if let Some(hold_deadline) = q.hold_deadline.filter(|_| q.hold_until_idle) {
-                consider(hold_deadline);
-            }
-        }
-        earliest
+        self.tabs
+            .values()
+            .filter_map(|q| phase_next_wake(&q.phase))
+            .min()
     }
 
-    fn persisted_snapshot(&self, now: Instant) -> PersistedSnapshot {
-        let queued: Vec<QueuedMsg> = self
-            .tabs
-            .values()
-            .flat_map(|q| q.messages.iter().cloned())
-            .collect();
-        let in_flight: Vec<QueuedMsg> = self
-            .tabs
-            .values()
-            .filter_map(|q| q.in_flight.clone())
-            .collect();
-        let gaps: Vec<PersistedGap> = self
-            .tabs
-            .iter()
-            .filter_map(|(tab_id, q)| {
-                let gap = q.awaiting_start.as_ref()?;
-                let remaining_ms =
-                    u64::try_from(gap.deadline.saturating_duration_since(now).as_millis())
-                        .unwrap_or(u64::MAX);
-                Some(PersistedGap {
-                    tab_id: tab_id.clone(),
-                    started: gap.started,
-                    remaining_ms,
-                })
-            })
-            .collect();
+    pub(crate) fn persisted_snapshot(&self, now: Instant) -> PersistedSnapshot {
+        let mut queued = Vec::new();
+        let mut in_flight = Vec::new();
+        let mut gaps = Vec::new();
+        let mut holds = Vec::new();
+        for (tab_id, q) in &self.tabs {
+            match &q.phase {
+                // `Saving` holds the message in `in_flight` so coalesced writes
+                // never drop the handover record before `Event::Saved` confirms.
+                Phase::Saving(msg) | Phase::HandingOver(msg) => {
+                    in_flight.push(msg.clone());
+                }
+                Phase::AwaitStart { deadline } => {
+                    let remaining_ms =
+                        u64::try_from(deadline.saturating_duration_since(now).as_millis())
+                            .unwrap_or(u64::MAX);
+                    gaps.push(PersistedGap {
+                        tab_id: tab_id.clone(),
+                        started: false,
+                        remaining_ms,
+                    });
+                }
+                Phase::Working => {
+                    gaps.push(PersistedGap {
+                        tab_id: tab_id.clone(),
+                        started: true,
+                        remaining_ms: 0,
+                    });
+                }
+                Phase::Hold { deadline, reason } => {
+                    let remaining_ms =
+                        u64::try_from(deadline.saturating_duration_since(now).as_millis())
+                            .unwrap_or(u64::MAX);
+                    holds.push(PersistedHold {
+                        tab_id: tab_id.clone(),
+                        remaining_ms,
+                        reason: *reason,
+                    });
+                }
+                Phase::Ready | Phase::Retry { .. } => {}
+            }
+            queued.extend(q.messages.iter().cloned());
+        }
         PersistedSnapshot {
             queued,
             in_flight,
             gaps,
+            holds,
         }
     }
 
-    /// Persist queued messages, in-flight messages, and active start gaps
-    /// synchronously (atomic `0600` file). Never logs message content.
+    /// Persist queued messages, in-flight messages, gaps, and holds synchronously
+    /// within [`SAVE_TIMEOUT`] (atomic `0600` file). Never logs message content.
     pub(crate) fn save_for_restart(&self, dir: &Path) -> Result<(), String> {
-        let seq = self
-            .writer
-            .enqueue(dir.to_path_buf(), self.persisted_snapshot(Instant::now()));
-        if seq > 0 {
-            self.writer.flush(seq);
-        }
-        Ok(())
+        self.writer.enqueue_and_wait(
+            dir.to_path_buf(),
+            self.persisted_snapshot(Instant::now()),
+            SAVE_TIMEOUT,
+        )
     }
 
     /// Schedule a coalesced background write through the single monotonic writer.
-    pub(crate) fn persist_async(&self, dir: PathBuf) -> u64 {
+    pub(crate) fn persist_async(&self, dir: PathBuf) -> Result<u64, String> {
         self.writer
             .enqueue(dir, self.persisted_snapshot(Instant::now()))
     }
 
-    /// Wait for the latest scheduled write (called on quit/restart and before
-    /// typing the first key of an `in_flight` message).
-    pub(crate) fn flush_persist(&self) {
-        self.writer.flush_all();
+    /// Wait up to [`SAVE_TIMEOUT`] for the latest scheduled write (quit/restart).
+    pub(crate) fn flush_persist(&self) -> Result<(), String> {
+        self.writer.flush_with_timeout(SAVE_TIMEOUT)
     }
 
     /// Read queued messages, in-flight messages (returned as `failed_unknown`),
-    /// and active start gaps after a window start/restart.
+    /// active start gaps, and holds after a window start/restart.
     ///
-    /// **Review item E:** valid handoff files are kept on disk until the next
-    /// state write replaces or removes them, so a second quit never loses them.
-    /// Symlinks, oversized files, and corrupt files are refused, deleted, and
-    /// logged without printing content.
+    /// Valid handoff files stay on disk until the next state write replaces or
+    /// removes them, so a second quit never loses them. Symlinks, oversized
+    /// files, and corrupt files are refused, deleted, and logged without content.
     pub(crate) fn load_snapshot_after_restart(&mut self, dir: &Path, now: Instant) -> RestartLoad {
         let target = dir.join(RESTART_FILE);
         let Ok(meta) = std::fs::symlink_metadata(&target) else {
@@ -818,6 +1397,7 @@ impl MsgQueue {
                     queued: legacy,
                     in_flight: Vec::new(),
                     gaps: Vec::new(),
+                    holds: Vec::new(),
                 }
             }
         };
@@ -830,17 +1410,28 @@ impl MsgQueue {
         }
         for gap in snap.gaps {
             let q = self.tabs.entry(gap.tab_id).or_default();
-            q.awaiting_start = Some(AwaitingStart {
-                started: gap.started,
-                deadline: now + Duration::from_millis(gap.remaining_ms),
-            });
+            q.phase = if gap.started {
+                Phase::Working
+            } else {
+                Phase::AwaitStart {
+                    deadline: now + Duration::from_millis(gap.remaining_ms),
+                }
+            };
+        }
+        for hold in snap.holds {
+            let q = self.tabs.entry(hold.tab_id).or_default();
+            q.phase = Phase::Hold {
+                deadline: now + Duration::from_millis(hold.remaining_ms),
+                reason: hold.reason,
+            };
         }
         for msg in &snap.in_flight {
             let q = self.tabs.entry(msg.tab_id.clone()).or_default();
-            q.awaiting_start.get_or_insert(AwaitingStart {
-                started: false,
-                deadline: now + START_GAP_LIMIT,
-            });
+            if matches!(q.phase, Phase::Ready) {
+                q.phase = Phase::AwaitStart {
+                    deadline: now + START_GAP_LIMIT,
+                };
+            }
         }
         RestartLoad {
             queued: restored,
@@ -848,32 +1439,38 @@ impl MsgQueue {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn load_after_restart(&mut self, dir: &Path) -> Vec<QueuedMsg> {
-        self.load_snapshot_after_restart(dir, Instant::now()).queued
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         self.tabs.values().all(TabQueue::is_idle)
     }
 
-    fn drain_finished(&mut self) -> Vec<FinishedDelivery> {
-        let Ok(mut done) = self.finished.lock() else {
+    fn drain_events(&mut self) -> Vec<PendingEvent> {
+        let Ok(mut events) = self.pending_events.lock() else {
             return Vec::new();
         };
-        std::mem::take(&mut *done)
+        std::mem::take(&mut *events)
     }
 
-    fn has_finished(&self) -> bool {
-        self.finished.lock().is_ok_and(|d| !d.is_empty())
+    fn has_events(&self) -> bool {
+        self.pending_events.lock().is_ok_and(|e| !e.is_empty())
     }
+}
+
+fn out_fail_reason(front: Option<&QueuedMsg>, state: TabState) -> Option<&'static str> {
+    front.and_then(|msg| fail_reason(msg, state))
 }
 
 fn write_snapshot_atomic(dir: &Path, snap: &PersistedSnapshot, seq: u64) -> Result<(), String> {
     let target = dir.join(RESTART_FILE);
-    if snap.queued.is_empty() && snap.in_flight.is_empty() && snap.gaps.is_empty() {
-        let _ = std::fs::remove_file(&target);
-        return Ok(());
+    if snap.queued.is_empty()
+        && snap.in_flight.is_empty()
+        && snap.gaps.is_empty()
+        && snap.holds.is_empty()
+    {
+        return match std::fs::remove_file(&target) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("could not remove restart queue file: {err}")),
+        };
     }
     let body = serde_json::to_vec(snap)
         .map_err(|err| format!("could not encode queued messages: {err}"))?;
@@ -885,16 +1482,80 @@ fn write_snapshot_atomic(dir: &Path, snap: &PersistedSnapshot, seq: u64) -> Resu
         .mode(0o600)
         .open(&tmp)
         .map_err(|err| format!("could not create restart queue file: {err}"))?;
-    file.write_all(&body)
-        .map_err(|err| format!("could not write restart queue file: {err}"))?;
+    if let Err(err) = file.write_all(&body) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("could not write restart queue file: {err}"));
+    }
+    if let Err(err) = file.sync_all() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("could not sync restart queue file: {err}"));
+    }
     drop(file);
-    std::fs::rename(&tmp, &target)
-        .map_err(|err| format!("could not commit restart queue file: {err}"))?;
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("could not commit restart queue file: {err}"));
+    }
     Ok(())
+}
+
+pub(crate) fn queued_reply_json(msg: &QueuedMsg, reason: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": msg.id,
+        "session_id": msg.expected_live,
+        "tab_id": msg.tab_id,
+        "workspace": msg.workspace,
+        "status": "queued",
+        "reason": reason,
+    })
+}
+
+pub(crate) fn taken_reply_json(
+    msg: &QueuedMsg,
+    to_session_id: Option<SessionId>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": msg.id,
+        "session_id": to_session_id.or(msg.expected_live),
+        "workspace": msg.workspace,
+        "status": "taken",
+        "reason": "the target tab took this message from its queue",
+    })
+}
+
+pub(crate) fn withdrawn_reply_json(msg: &QueuedMsg) -> serde_json::Value {
+    serde_json::json!({
+        "id": msg.id,
+        "session_id": msg.expected_live,
+        "workspace": msg.workspace,
+        "status": "withdrawn",
+        "reason": "withdrawn by sender before delivery",
+    })
+}
+
+fn failed_reply_json(
+    msg: &QueuedMsg,
+    session_id: Option<SessionId>,
+    reason: &str,
+    unknown: bool,
+) -> serde_json::Value {
+    let mut val = serde_json::json!({
+        "id": msg.id,
+        "session_id": session_id,
+        "workspace": msg.workspace,
+        "status": "failed",
+        "reason": reason,
+    });
+    if unknown {
+        val["outcome"] = serde_json::json!(Outcome::Unknown);
+    }
+    val
 }
 
 fn delivery_reply_json(answer: deliver::Answer, msg: &QueuedMsg) -> serde_json::Value {
     let mut val = crate::delivery(Ok(Some(answer)));
+    if is_unclear_delivery(answer) {
+        val["outcome"] = serde_json::json!(Outcome::Unknown);
+    }
     val["id"] = msg.id.into();
     val["session_id"] = msg.expected_live.into();
     val["workspace"] = msg.workspace.clone().into();
@@ -902,70 +1563,19 @@ fn delivery_reply_json(answer: deliver::Answer, msg: &QueuedMsg) -> serde_json::
 }
 
 impl Rusterm {
-    /// Whether `move_queued_messages` has work right now.
+    /// Whether `move_queued_messages` has work right now. Derived purely from
+    /// pending worker events and [`phase_is_due`].
     pub(crate) fn msg_queue_is_due(&self, sessions: &Sessions) -> bool {
-        if self.msg_queue.is_empty() && !self.msg_queue.has_finished() {
-            return false;
-        }
-        if self.msg_queue.has_finished() {
+        if self.msg_queue.has_events() {
             return true;
+        }
+        if self.msg_queue.is_empty() {
+            return false;
         }
         let now = Instant::now();
         for (tab_id, q) in &self.msg_queue.tabs {
-            if q.in_flight.is_some() {
-                continue;
-            }
             let state = self.queue_tab_state(tab_id, sessions);
-            // Review item A: wake during unclear-delivery hold on busy, idle-after-busy, or deadline.
-            if q.hold_until_idle {
-                if !q.hold_saw_busy && matches!(state.status, Status::Running | Status::Waiting) {
-                    return true;
-                }
-                if q.hold_saw_busy
-                    && matches!(state.status, Status::Idle | Status::Done | Status::Failed)
-                {
-                    return true;
-                }
-                if q.hold_deadline.is_some_and(|d| now >= d) {
-                    return true;
-                }
-                continue;
-            }
-            if let Some(gap) = q.awaiting_start.as_ref() {
-                if !gap.started && matches!(state.status, Status::Running | Status::Waiting) {
-                    return true;
-                }
-                if !gap.started && now >= gap.deadline {
-                    return true;
-                }
-                if gap.started
-                    && matches!(state.status, Status::Idle | Status::Done | Status::Failed)
-                {
-                    return true;
-                }
-                continue;
-            }
-            if q.messages.is_empty() {
-                continue;
-            }
-            let front = &q.messages[0];
-            if !state.exists
-                || state.exited
-                || state.program == Program::Shell
-                || ProgramKind::from(state.program) != front.expected_program
-                || (front.expected_live.is_some() && state.live != front.expected_live)
-            {
-                return true;
-            }
-            if let Some(retry_at) = q.retry_at {
-                if now < retry_at {
-                    continue;
-                }
-            }
-            // Review item F: Status::Failed counts as a finished turn.
-            if state.reported
-                && matches!(state.status, Status::Idle | Status::Done | Status::Failed)
-            {
+            if phase_is_due(&q.phase, q.messages.front(), state, now) {
                 return true;
             }
         }
@@ -999,145 +1609,219 @@ impl Rusterm {
     pub(crate) fn move_queued_messages(&mut self, sessions: &Sessions) {
         let now = Instant::now();
         let mut changed = false;
-        for done in self.msg_queue.drain_finished() {
+
+        // 1. Apply completed background events (Saved / Delivered / BoxChecked).
+        for pending in self.msg_queue.drain_events() {
             changed = true;
-            let msg = if done.unclear {
-                self.msg_queue.finish_delivery_unclear(&done.tab_id, now)
-            } else {
-                self.msg_queue.finish_delivery(
-                    &done.tab_id,
-                    done.delivered,
-                    done.retryable,
-                    now,
-                    START_GAP_LIMIT,
-                    RETRY_DELAY,
-                )
-            };
-            if let Some(msg) = msg {
-                if done.delivered {
-                    settle_message_status(msg.id, done.to_session_id, "delivered", None);
-                    if let Some(reply) = msg.direct_reply {
-                        let _ = reply.0.send(done.reply_json);
-                    }
-                } else if done.unclear {
-                    let reason = done.reason.as_deref().unwrap_or(RESULT_UNKNOWN);
-                    settle_message_status(msg.id, done.to_session_id, "failed", Some(reason));
-                    if let Some(reply) = msg.direct_reply {
-                        let _ = reply.0.send(done.reply_json);
-                    }
-                } else if !done.retryable {
-                    settle_message_status(
-                        msg.id,
-                        done.to_session_id,
-                        "failed",
-                        done.reason.as_deref(),
-                    );
-                    if let Some(reply) = msg.direct_reply {
-                        let _ = reply.0.send(done.reply_json);
-                    }
-                } else if let Some(reply) = msg.direct_reply {
-                    // Direct waiter retries are surfaced directly if needed.
-                    let _ = reply.0.send(done.reply_json);
-                }
-            }
+            let state = self.queue_tab_state(&pending.tab_id, sessions);
+            let effects = self
+                .msg_queue
+                .apply_event(&pending.tab_id, pending.event, state, now);
+            self.execute_queue_effects(&pending.tab_id, effects, state, sessions, now);
         }
 
+        // 2. Drive due tick transitions (bounded loop handles e.g. Working -> Ready -> Saving).
         let tab_ids = self.msg_queue.tab_ids();
         for tab_id in tab_ids {
-            let state = self.queue_tab_state(&tab_id, sessions);
-            // Review item H: record start-gap timeout explicitly.
-            if matches!(
-                self.msg_queue.observe_status(&tab_id, state.status, now),
-                Some(GapOutcome::TimedOut)
-            ) {
+            for _ in 0..3 {
+                let state = self.queue_tab_state(&tab_id, sessions);
+                let due = self
+                    .msg_queue
+                    .tabs
+                    .get(&tab_id)
+                    .is_some_and(|q| phase_is_due(&q.phase, q.messages.front(), state, now));
+                if !due {
+                    break;
+                }
                 changed = true;
-                eprintln!("{CLI}: queued message start-gap timed out for tab {tab_id}; continuing");
-            }
-            match self.msg_queue.next_action(&tab_id, state, now) {
-                QueueAction::None => {}
-                QueueAction::GapTimedOut => {
-                    changed = true;
-                    eprintln!(
-                        "{CLI}: queued message start-gap timed out for tab {tab_id}; continuing"
-                    );
-                }
-                QueueAction::FailTab { messages, reason } => {
-                    changed = true;
-                    for msg in messages {
-                        settle_message_status(msg.id, state.live, "failed", Some(reason));
-                        if let Some(reply) = &msg.direct_reply {
-                            let val = serde_json::json!({
-                                "id": msg.id,
-                                "session_id": state.live,
-                                "workspace": msg.workspace,
-                                "status": "failed",
-                                "reason": reason,
-                            });
-                            let _ = reply.0.send(val);
-                        }
-                    }
-                }
-                QueueAction::Deliver(msg) => {
-                    changed = true;
-                    // Review item D: persist `in_flight` BEFORE typing the first key.
-                    if let Some(dir) = crate::restart_window::data_dir() {
-                        let seq = self.msg_queue.persist_async(dir);
-                        if seq > 0 {
-                            self.msg_queue.writer.flush(seq);
-                        }
-                    }
-                    self.spawn_queued_delivery(msg, state, sessions);
-                }
+                let effects = self
+                    .msg_queue
+                    .apply_event(&tab_id, StepEvent::Tick, state, now);
+                self.execute_queue_effects(&tab_id, effects, state, sessions, now);
             }
         }
 
         if changed {
             if let Some(dir) = crate::restart_window::data_dir() {
-                self.msg_queue.persist_async(dir);
+                let _ = self.msg_queue.persist_async(dir);
             }
         }
         self.schedule_queue_wake(now);
     }
 
-    fn spawn_queued_delivery(&mut self, msg: QueuedMsg, state: TabState, sessions: &Sessions) {
-        let fail_direct = |msg: &QueuedMsg, live_id: Option<SessionId>, reason: &str| {
-            settle_message_status(msg.id, live_id, "failed", Some(reason));
-            if let Some(reply) = &msg.direct_reply {
-                let _ = reply.0.send(serde_json::json!({
-                    "id": msg.id,
-                    "session_id": live_id,
-                    "workspace": msg.workspace,
-                    "status": "failed",
-                    "reason": reason,
-                }));
+    fn execute_queue_effects(
+        &mut self,
+        tab_id: &str,
+        effects: Vec<StepEffect>,
+        state: TabState,
+        sessions: &Sessions,
+        now: Instant,
+    ) {
+        for effect in effects {
+            match effect {
+                StepEffect::PopFront | StepEffect::PushFront(_) | StepEffect::FailTab { .. } => {}
+                StepEffect::LogGapTimeout => {
+                    eprintln!(
+                        "{CLI}: queued message start-gap timed out for tab {tab_id}; continuing"
+                    );
+                }
+                StepEffect::FailMsg { msg, reason } => {
+                    settle_message_status(msg.id, state.live, "failed", Some(reason));
+                    if let Some(ref reply) = msg.direct_reply {
+                        reply.send_once(failed_reply_json(&msg, state.live, reason, false));
+                    }
+                }
+                StepEffect::SettleDelivered {
+                    msg,
+                    to_session_id,
+                    reply_json,
+                } => {
+                    settle_message_status(msg.id, to_session_id, "delivered", None);
+                    if let Some(reply) = msg.direct_reply {
+                        reply.send_once(reply_json);
+                    }
+                }
+                StepEffect::SettleUnknown {
+                    msg,
+                    to_session_id,
+                    reason,
+                    reply_json,
+                } => {
+                    settle_message_status(msg.id, to_session_id, "failed", Some(&reason));
+                    if let Some(reply) = msg.direct_reply {
+                        let mut reply_json = reply_json;
+                        reply_json["outcome"] = serde_json::json!(Outcome::Unknown);
+                        reply.send_once(reply_json);
+                    }
+                }
+                StepEffect::SettleFailed {
+                    msg,
+                    to_session_id,
+                    reason,
+                    reply_json,
+                } => {
+                    settle_message_status(msg.id, to_session_id, "failed", reason.as_deref());
+                    if let Some(reply) = msg.direct_reply {
+                        reply.send_once(reply_json);
+                    }
+                }
+                StepEffect::ReplyQueued { msg, reason } => {
+                    if let Some(ref reply) = msg.direct_reply {
+                        reply.send_once(queued_reply_json(&msg, &reason));
+                    }
+                }
+                StepEffect::SaveForHandover(msg) => {
+                    self.spawn_save_for_handover(msg, state, sessions, now);
+                }
+                StepEffect::StartDelivery(msg) => {
+                    self.spawn_queued_delivery(msg, state, sessions, now);
+                }
+                StepEffect::CheckBox => {
+                    self.spawn_box_check(tab_id, state, sessions, now);
+                }
+            }
+        }
+    }
+
+    fn spawn_save_for_handover(
+        &mut self,
+        msg: QueuedMsg,
+        state: TabState,
+        sessions: &Sessions,
+        now: Instant,
+    ) {
+        let Some(dir) = crate::restart_window::data_dir() else {
+            let event = StepEvent::Saved {
+                msg_id: msg.id,
+                result: Err("no data directory to save queued messages".to_owned()),
+            };
+            let next = self.msg_queue.apply_event(&msg.tab_id, event, state, now);
+            self.execute_queue_effects(&msg.tab_id, next, state, sessions, now);
+            return;
+        };
+        let snap = self.msg_queue.persisted_snapshot(now);
+        let seq = match self.msg_queue.writer.enqueue(dir, snap) {
+            Ok(seq) => seq,
+            Err(err) => {
+                let event = StepEvent::Saved {
+                    msg_id: msg.id,
+                    result: Err(err),
+                };
+                let next = self.msg_queue.apply_event(&msg.tab_id, event, state, now);
+                self.execute_queue_effects(&msg.tab_id, next, state, sessions, now);
+                return;
             }
         };
+        let writer = self.msg_queue.writer.clone();
+        let pending_events = Arc::clone(&self.msg_queue.pending_events);
+        let tx = self.starts.tx.clone();
+        let tab_id = msg.tab_id.clone();
+        let msg_id = msg.id;
+        let spawned = std::thread::Builder::new()
+            .name("msg-queue-save".into())
+            .spawn(move || {
+                let result = writer.wait_for(seq, SAVE_TIMEOUT);
+                if let Ok(mut list) = pending_events.lock() {
+                    list.push(PendingEvent {
+                        tab_id,
+                        event: StepEvent::Saved { msg_id, result },
+                    });
+                }
+                if let Some(tx) = tx {
+                    tx.send(Told::TextsAreLate);
+                }
+            });
+        if let Err(err) = spawned {
+            let event = StepEvent::Saved {
+                msg_id: msg.id,
+                result: Err(format!("cannot start save thread: {err}")),
+            };
+            let next = self.msg_queue.apply_event(&msg.tab_id, event, state, now);
+            self.execute_queue_effects(&msg.tab_id, next, state, sessions, now);
+        }
+    }
+
+    fn spawn_queued_delivery(
+        &mut self,
+        msg: QueuedMsg,
+        state: TabState,
+        sessions: &Sessions,
+        now: Instant,
+    ) {
         let Some(live_id) = state.live else {
-            self.msg_queue.finish_delivery(
-                &msg.tab_id,
-                false,
-                false,
-                Instant::now(),
-                START_GAP_LIMIT,
-                RETRY_DELAY,
-            );
-            fail_direct(&msg, None, "the tab has no terminal");
+            let reason = "the tab has no terminal".to_owned();
+            let reply_json = failed_reply_json(&msg, None, &reason, false);
+            let event = StepEvent::Delivered {
+                msg_id: msg.id,
+                delivered: false,
+                retryable: false,
+                unclear: false,
+                reason: Some(reason),
+                to_session_id: None,
+                reply_json,
+            };
+            let next = self.msg_queue.apply_event(&msg.tab_id, event, state, now);
+            self.execute_queue_effects(&msg.tab_id, next, state, sessions, now);
             return;
         };
         let Some(live) = sessions.live(live_id) else {
-            self.msg_queue.finish_delivery(
-                &msg.tab_id,
-                false,
-                false,
-                Instant::now(),
-                START_GAP_LIMIT,
-                RETRY_DELAY,
-            );
-            fail_direct(&msg, Some(live_id), "the tab has no terminal");
+            let reason = "the tab has no terminal".to_owned();
+            let reply_json = failed_reply_json(&msg, Some(live_id), &reason, false);
+            let event = StepEvent::Delivered {
+                msg_id: msg.id,
+                delivered: false,
+                retryable: false,
+                unclear: false,
+                reason: Some(reason),
+                to_session_id: Some(live_id),
+                reply_json,
+            };
+            let next = self.msg_queue.apply_event(&msg.tab_id, event, state, now);
+            self.execute_queue_effects(&msg.tab_id, next, state, sessions, now);
             return;
         };
         let to = Arc::clone(live.transport());
-        let finished = Arc::clone(&self.msg_queue.finished);
+        let pending_events = Arc::clone(&self.msg_queue.pending_events);
         let tx = self.starts.tx.clone();
         let tab_id = msg.tab_id.clone();
         let whom = match msg.expected_program {
@@ -1153,64 +1837,132 @@ impl Rusterm {
             met: deliver::Met::default(),
         };
         let msg_for_reply = msg.clone();
+        let msg_id = msg.id;
         let spawned = std::thread::Builder::new()
             .name("msg-queue-deliver".into())
             .spawn(move || {
-                // Review item G: re-check working state before each slice of the 5 s window.
-                let overall_end = Instant::now() + Duration::from_secs(5);
-                let answer = loop {
+                let overall_end = Instant::now() + DELIVERY_WINDOW;
+                let mut stopped_state: Option<State> = None;
+                let outcome = deliver::deliver_until_if(&*to, &message, overall_end, || {
                     if let (_exit, Some(status)) = to.program_status() {
-                        if matches!(
-                            status.state,
-                            crate::terminal::State::Working | crate::terminal::State::Blocked
-                        ) {
-                            break deliver::Answer::Not {
-                                why: deliver::Why::Question,
-                                stashed: false,
-                            };
+                        if matches!(status.state, State::Working | State::Blocked) {
+                            stopped_state = Some(status.state);
+                            return true;
                         }
                     }
-                    let slice_end = overall_end.min(Instant::now() + Duration::from_millis(500));
-                    let ans = deliver::deliver_until(&*to, &message, slice_end);
-                    if matches!(ans, deliver::Answer::Sent(_))
-                        || !is_retryable_delivery(ans)
-                        || Instant::now() >= overall_end
-                    {
-                        break ans;
+                    false
+                });
+                let (delivered, retryable, unclear, reason, reply_json) = match outcome {
+                    DeliverOr::Stopped => {
+                        let reason = match stopped_state {
+                            Some(State::Working) => "the agent is working".to_owned(),
+                            _ => "the program waits for an answer of the user".to_owned(),
+                        };
+                        (
+                            false,
+                            true,
+                            false,
+                            Some(reason.clone()),
+                            queued_reply_json(&msg_for_reply, &reason),
+                        )
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    DeliverOr::Answer(answer) => {
+                        let delivered = matches!(answer, deliver::Answer::Sent(_));
+                        let unclear = !delivered && is_unclear_delivery(answer);
+                        let retryable = !delivered && !unclear && is_retryable_delivery(answer);
+                        let reason = answer.reason();
+                        let reply_json = delivery_reply_json(answer, &msg_for_reply);
+                        (delivered, retryable, unclear, reason, reply_json)
+                    }
                 };
-                let delivered = matches!(answer, deliver::Answer::Sent(_));
-                let unclear = !delivered && is_unclear_delivery(answer);
-                let retryable = !delivered && !unclear && is_retryable_delivery(answer);
-                let reason = answer.reason();
-                let reply_json = delivery_reply_json(answer, &msg_for_reply);
-                if let Ok(mut list) = finished.lock() {
-                    list.push(FinishedDelivery {
+                if let Ok(mut list) = pending_events.lock() {
+                    list.push(PendingEvent {
                         tab_id,
-                        delivered,
-                        retryable,
-                        unclear,
-                        reason,
-                        to_session_id: Some(live_id),
-                        reply_json,
+                        event: StepEvent::Delivered {
+                            msg_id,
+                            delivered,
+                            retryable,
+                            unclear,
+                            reason,
+                            to_session_id: Some(live_id),
+                            reply_json,
+                        },
                     });
                 }
                 if let Some(tx) = tx {
                     tx.send(Told::TextsAreLate);
                 }
             });
-        if let Err(error) = spawned {
-            let reason = format!("cannot start a thread: {error}");
-            self.msg_queue.finish_delivery(
-                &msg.tab_id,
-                false,
-                false,
-                Instant::now(),
-                START_GAP_LIMIT,
-                RETRY_DELAY,
-            );
-            fail_direct(&msg, Some(live_id), &reason);
+        if let Err(err) = spawned {
+            let reason = format!("cannot start a thread: {err}");
+            let reply_json = failed_reply_json(&msg, Some(live_id), &reason, false);
+            let event = StepEvent::Delivered {
+                msg_id: msg.id,
+                delivered: false,
+                retryable: false,
+                unclear: false,
+                reason: Some(reason),
+                to_session_id: Some(live_id),
+                reply_json,
+            };
+            let next = self.msg_queue.apply_event(&msg.tab_id, event, state, now);
+            self.execute_queue_effects(&msg.tab_id, next, state, sessions, now);
+        }
+    }
+
+    fn spawn_box_check(
+        &mut self,
+        tab_id: &str,
+        state: TabState,
+        sessions: &Sessions,
+        now: Instant,
+    ) {
+        let Some(live_id) = state.live else {
+            let event = StepEvent::BoxChecked {
+                result: BoxCheck::Unreadable,
+            };
+            let next = self.msg_queue.apply_event(tab_id, event, state, now);
+            self.execute_queue_effects(tab_id, next, state, sessions, now);
+            return;
+        };
+        let Some(live) = sessions.live(live_id) else {
+            let event = StepEvent::BoxChecked {
+                result: BoxCheck::Unreadable,
+            };
+            let next = self.msg_queue.apply_event(tab_id, event, state, now);
+            self.execute_queue_effects(tab_id, next, state, sessions, now);
+            return;
+        };
+        let to = Arc::clone(live.transport());
+        let pending_events = Arc::clone(&self.msg_queue.pending_events);
+        let tx = self.starts.tx.clone();
+        let tab_id_owned = tab_id.to_owned();
+        let program = state.program;
+        let spawned = std::thread::Builder::new()
+            .name("msg-queue-box".into())
+            .spawn(move || {
+                let result = if to.sync_state().is_ok() {
+                    let screen = to.snapshot();
+                    read_box_state(program, &screen)
+                } else {
+                    BoxCheck::Unreadable
+                };
+                if let Ok(mut list) = pending_events.lock() {
+                    list.push(PendingEvent {
+                        tab_id: tab_id_owned,
+                        event: StepEvent::BoxChecked { result },
+                    });
+                }
+                if let Some(tx) = tx {
+                    tx.send(Told::TextsAreLate);
+                }
+            });
+        if spawned.is_err() {
+            let event = StepEvent::BoxChecked {
+                result: BoxCheck::Unreadable,
+            };
+            let next = self.msg_queue.apply_event(tab_id, event, state, now);
+            self.execute_queue_effects(tab_id, next, state, sessions, now);
         }
     }
 
@@ -1219,6 +1971,10 @@ impl Rusterm {
             self.msg_queue.timer_for = None;
             return;
         };
+        if wake_at <= now {
+            self.msg_queue.timer_for = None;
+            return;
+        }
         if self
             .msg_queue
             .timer_for
@@ -1231,12 +1987,16 @@ impl Rusterm {
         };
         self.msg_queue.timer_for = Some(wake_at);
         let delay = wake_at.saturating_duration_since(now);
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("msg-queue-timer".into())
             .spawn(move || {
                 std::thread::sleep(delay);
                 tx.send(Told::TextsAreLate);
-            });
+            })
+            .is_err()
+        {
+            self.msg_queue.timer_for = None;
+        }
     }
 }
 

@@ -4601,7 +4601,9 @@ fn view_of(
         let decision = decide();
         if matches!(decision, CloseDecision::Allow) {
             set_state.update(|h| {
-                h.msg_queue.flush_persist();
+                if let Err(err) = h.msg_queue.flush_persist() {
+                    eprintln!("{CLI}: could not save queued messages before closing: {err}");
+                }
                 h.log_lost_texts();
             });
             if let Some(sessions) = &quit_ui {
@@ -4687,7 +4689,9 @@ pub(crate) fn quit_detach(state: Shared, sessions: &Rc<Sessions>) {
 /// here.
 pub(crate) fn end_window((_, set_state): Shared, sessions: &Sessions) {
     set_state.update(|h| {
-        h.msg_queue.flush_persist();
+        if let Err(err) = h.msg_queue.flush_persist() {
+            eprintln!("{CLI}: could not save queued messages before closing: {err}");
+        }
         h.log_lost_texts();
     });
     sessions.drop_all_kept(typed_ahead::WINDOW_ENDED);
@@ -8701,13 +8705,14 @@ fn rpc_msg_send(
                     .then_some((
                         tab.program,
                         tab.live,
+                        tab.status,
                         h.msg_queue.can_deliver_immediately(&to.tab_id, tab.status),
                     ))
             })
         } else {
             None
         };
-        if let Some((program, live_id, deliver_now)) = queue_meta {
+        if let Some((program, live_id, tab_status, deliver_now)) = queue_meta {
             // Review item #4: a gone/timed-out sender must not enqueue and retry.
             if !call.begin() {
                 return Err("the sender did not wait; nothing was typed".to_owned());
@@ -8726,10 +8731,14 @@ fn rpc_msg_send(
             }
             let queued_profile = state.with(|h| h.profile.id.clone());
             let mut answer = serde_json::json!({ "status": "queued" });
+            if !deliver_now {
+                let reason = state.with(|h| h.msg_queue.queued_reason(&to.tab_id, tab_status));
+                answer["reason"] = reason.into();
+            }
             let id = keep_message(record(&to, &answer));
             let (direct_tx, direct_rx) = if deliver_now {
-                let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                (Some(msg_queue::DirectReplyHandle(Arc::new(tx))), Some(rx))
+                let (tx, rx) = msg_queue::DirectReplyHandle::channel();
+                (Some(tx), Some(rx))
             } else {
                 (None, None)
             };
@@ -8764,12 +8773,19 @@ fn rpc_msg_send(
             } else {
                 set_state.update(|h| {
                     if let Some(dir) = restart_window::data_dir() {
-                        h.msg_queue.persist_async(dir);
+                        let _ = h.msg_queue.persist_async(dir);
                     }
                     h.move_queued_messages(sessions);
                 });
                 if let Some(rx) = direct_rx {
-                    direct_waiters.push((id, to.id, to.workspace.clone(), rx));
+                    direct_waiters.push(msg_queue::DirectWaiter {
+                        id,
+                        session_id: to.id,
+                        tab_id: to.tab_id.clone(),
+                        name: to.name.clone(),
+                        workspace: to.workspace.clone(),
+                        rx,
+                    });
                 } else {
                     answer["id"] = id.into();
                     answer["session_id"] = to.id.into();
@@ -8814,20 +8830,8 @@ fn rpc_msg_send(
     }
     if targets.is_empty() {
         return Ok(Reply::Later(Box::new(move |_| {
-            let waited: Vec<_> = direct_waiters
-                .into_iter()
-                .map(|(id, sid, ws, rx)| {
-                    rx.recv_timeout(std::time::Duration::from_secs(15))
-                        .unwrap_or_else(|_| {
-                            serde_json::json!({
-                                "id": id,
-                                "session_id": sid,
-                                "workspace": ws,
-                                "status": "queued",
-                            })
-                        })
-                })
-                .collect();
+            let deadline = Instant::now() + msg_queue::SENDER_WAIT_LIMIT;
+            let waited = msg_queue::wait_for_replies(direct_waiters, deadline);
             Ok(finish(Vec::new(), waited))
         })));
     }
@@ -8841,8 +8845,12 @@ fn rpc_msg_send(
             whom: deliver::For::Anyone,
             met: deliver::Met::default(),
         };
-        // All tabs at the same time: one can wait for its user.
-        let answers = std::thread::scope(|scope| {
+        let deadline = Instant::now() + msg_queue::SENDER_WAIT_LIMIT;
+        // All tabs and queued idle waiters run concurrently under one shared deadline.
+        let (answers, waited) = std::thread::scope(|scope| {
+            let waiter_handle = (!direct_waiters.is_empty()).then(|| {
+                scope.spawn(move || msg_queue::wait_for_replies(direct_waiters, deadline))
+            });
             let all: Vec<_> = targets
                 .into_iter()
                 .map(|(to, post)| {
@@ -8851,7 +8859,8 @@ fn rpc_msg_send(
                     (to, post)
                 })
                 .collect();
-            all.into_iter()
+            let answers = all
+                .into_iter()
                 .map(|(to, post)| {
                     let answer = post
                         .map_err(|why| (why, Outcome::NotDone))
@@ -8861,22 +8870,12 @@ fn rpc_msg_send(
                         });
                     (to, delivery(answer))
                 })
-                .collect()
+                .collect();
+            let waited = waiter_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            (answers, waited)
         });
-        let waited: Vec<_> = direct_waiters
-            .into_iter()
-            .map(|(id, sid, ws, rx)| {
-                rx.recv_timeout(std::time::Duration::from_secs(15))
-                    .unwrap_or_else(|_| {
-                        serde_json::json!({
-                            "id": id,
-                            "session_id": sid,
-                            "workspace": ws,
-                            "status": "queued",
-                        })
-                    })
-            })
-            .collect();
         Ok(finish(answers, waited))
     })))
 }
@@ -9053,7 +9052,7 @@ fn rpc_msg_next(
         taken = h.msg_queue.take_next_for_tab(&tab_id);
         if taken.is_some() {
             if let Some(dir) = restart_window::data_dir() {
-                h.msg_queue.persist_async(dir);
+                let _ = h.msg_queue.persist_async(dir);
             }
         }
     });
@@ -9061,6 +9060,9 @@ fn rpc_msg_next(
         return Ok(serde_json::json!({ "message": serde_json::Value::Null }));
     };
     let to_sid = state.with(|h| h.place_of(&tab_id).and_then(|p| h.tab_at(p).live));
+    if let Some(reply) = &msg.direct_reply {
+        reply.send_once(msg_queue::taken_reply_json(&msg, to_sid));
+    }
     settle_message_status(msg.id, to_sid, "taken", None);
     Ok(serde_json::json!({
         "message": {
@@ -9087,11 +9089,14 @@ fn rpc_msg_withdraw(
         outcome = h.msg_queue.withdraw(id, Some(caller_sid));
         if outcome.is_ok() {
             if let Some(dir) = restart_window::data_dir() {
-                h.msg_queue.persist_async(dir);
+                let _ = h.msg_queue.persist_async(dir);
             }
         }
     });
     let removed = outcome.map_err(|err| err.message().to_owned())?;
+    if let Some(reply) = &removed.direct_reply {
+        reply.send_once(msg_queue::withdrawn_reply_json(&removed));
+    }
     settle_message_status(removed.id, None, "withdrawn", None);
     Ok(serde_json::json!({ "id": removed.id, "status": "withdrawn" }))
 }

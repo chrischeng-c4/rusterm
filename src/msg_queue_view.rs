@@ -242,10 +242,10 @@ pub(crate) fn section(app: &Rusterm, session: &Session, state: Shared, _ui: &Ui)
     }
     let header = group("", Style::row().align(Align::Center), header_row);
 
-    let reason = waiting_reason(
-        session.status,
-        app.msg_queue.has_retry_block(&session.tab_id),
-    );
+    let reason = app
+        .msg_queue
+        .block_reason(&session.tab_id)
+        .unwrap_or_else(|| waiting_reason(session.status, false));
     let sub = text(reason, 11.5, ON_SURFACE_VARIANT);
     let hint = text(
         "Delivered in order after this turn ends.",
