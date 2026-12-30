@@ -129,6 +129,31 @@ model.
   not count, and neither does a result whose job `rustermd` does not say
   ([message-and-draft.md](message-and-draft.md#a-report-of-an-earlier-run)).
 
+### Pending layout hypothesis: left-side Command Center split
+
+> **Status: unverified hypothesis (not measured, not yet supported).**
+
+A peer report notes that when a left-side Command Center layout is open, Codex
+may shift its input prompt `›` to the right of a vertical divider `│`. Because
+that layout and its exact colors have not been measured here, Rusterm must not
+claim support for it yet.
+
+Design criteria before supporting any split-column receive layout (applicable
+to existing [#442](https://github.com/chrischeng-c4/rusterm/issues/442) and
+`agy` reply delivery in [#508](https://github.com/chrischeng-c4/rusterm/issues/508),
+with no UI changes):
+
+- Confirm the editable box using **all** available signals together: a
+  reliable vertical divider, the right-pane input-box structure, expected column
+  geometry, cursor visibility and placement inside the box, background color,
+  and the tab's waiting/idle report.
+- Never treat a `›` in message history or in the left pane as an editable
+  input box.
+- When evidence is ambiguous or missing, refuse to send rather than guessing.
+- Keep all existing safety protections intact: draft preservation, question and
+  permission blocking, shell-mode blocking, hidden-cursor blocking, post-paste
+  menu blocking, and no automatic resend.
+
 ## Hooks
 
 Decided by the owner on 2026-12-27, for Claude Code, `agy` and Codex together:
