@@ -466,21 +466,24 @@ impl HubShared {
         true
     }
 
-    fn current_lifecycle_snapshot_with_gen(
-        &self,
-        explicit_deactivated: &[String],
-    ) -> Option<(u64, LifecycleSnapshot)> {
+    fn current_lifecycle_snapshot_with_gen(&self) -> Option<(u64, LifecycleSnapshot)> {
         if !self.is_current_authority() {
             return None;
         }
+        // Strict lock order: `inner` -> `root_deactivations` (never reversed;
+        // `deactivate_profile` drops `root_deactivations` before locking `inner`).
+        // Reading both inside one `inner` critical section ensures a deactivation
+        // recorded concurrently with `mail.lock` wait can never be paired as empty
+        // with its newer `lifecycle_gen`.
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if inner.closed {
             return None;
         }
+        let explicit_deactivated = pending_root_deactivations(self.store_dir.as_deref());
         let gen = inner.lifecycle_gen;
         let (profiles, routes) =
             to_lifecycle_pair(&inner.snapshot.active_profiles, &inner.snapshot.routes);
-        Some((gen, (profiles, explicit_deactivated.to_vec(), routes)))
+        Some((gen, (profiles, explicit_deactivated, routes)))
     }
 
     fn is_sync_stale(&self, gen: u64) -> bool {
@@ -727,6 +730,7 @@ enum HubTestPoint {
     AfterReconcileBeforeMailRpc,
     AfterPendingDeactCapturedBeforeReconcile,
     AfterRetryTimeoutFired,
+    AfterStaleRetryCleared,
 }
 
 #[cfg(test)]
@@ -864,8 +868,34 @@ impl LiveMailHub {
                 #[cfg(test)]
                 let _worker_commit_guard =
                     worker_commit_hook.map(crate::local_store::handle::CommitBarrierGuard::install);
+                let mut retry_gen: Option<u64> = None;
                 let mut retry_attempt: u32 = 0;
                 let mut retry_job: Option<(u64, Vec<String>, Vec<RouteSnapshot>)> = None;
+                let record_sync_failure = |shared: &HubShared,
+                                           gen: u64,
+                                           profiles: Vec<String>,
+                                           routes: Vec<RouteSnapshot>,
+                                           retry_gen: &mut Option<u64>,
+                                           retry_attempt: &mut u32,
+                                           retry_job: &mut Option<(
+                    u64,
+                    Vec<String>,
+                    Vec<RouteSnapshot>,
+                )>| {
+                    if *retry_gen == Some(gen) {
+                        *retry_attempt = retry_attempt.saturating_add(1);
+                    } else if retry_gen.is_some_and(|prev| gen < prev) {
+                        return;
+                    } else {
+                        *retry_gen = Some(gen);
+                        *retry_attempt = 1;
+                    }
+                    if shared.is_current_authority() && *retry_attempt < MAX_SYNC_RETRIES {
+                        *retry_job = Some((gen, profiles, routes));
+                    } else {
+                        *retry_job = None;
+                    }
+                };
                 loop {
                     let received = match &retry_job {
                         Some(_) if retry_attempt < MAX_SYNC_RETRIES => {
@@ -877,20 +907,27 @@ impl LiveMailHub {
                                         break;
                                     };
                                     if let Some((gen, profiles, routes)) = retry_job.take() {
-                                        retry_attempt = retry_attempt.saturating_add(1);
-                                        if !run_sync_job(
-                                            &shared,
-                                            gen,
-                                            profiles.clone(),
-                                            routes.clone(),
-                                            #[cfg(test)]
-                                            &worker_hook,
-                                        ) && shared.is_current_authority()
-                                            && retry_attempt < MAX_SYNC_RETRIES
+                                        if shared.is_sync_stale(gen)
+                                            || run_sync_job(
+                                                &shared,
+                                                gen,
+                                                profiles.clone(),
+                                                routes.clone(),
+                                                #[cfg(test)]
+                                                &worker_hook,
+                                            )
                                         {
-                                            retry_job = Some((gen, profiles, routes));
-                                        } else {
                                             retry_attempt = 0;
+                                        } else {
+                                            record_sync_failure(
+                                                &shared,
+                                                gen,
+                                                profiles,
+                                                routes,
+                                                &mut retry_gen,
+                                                &mut retry_attempt,
+                                                &mut retry_job,
+                                            );
                                         }
                                     }
                                     #[cfg(test)]
@@ -910,7 +947,6 @@ impl LiveMailHub {
                         }
                         _ => {
                             retry_job = None;
-                            retry_attempt = 0;
                             rx.recv()
                         }
                     };
@@ -937,23 +973,36 @@ impl LiveMailHub {
                             profiles,
                             routes,
                         } => {
-                            if !shared.is_sync_stale(gen) {
-                                if run_sync_job(
-                                    &shared,
-                                    gen,
-                                    profiles.clone(),
-                                    routes.clone(),
-                                    #[cfg(test)]
-                                    &worker_hook,
-                                ) {
+                            if shared.is_sync_stale(gen) {
+                                if retry_job.as_ref().is_some_and(|(g, _, _)| *g <= gen) {
                                     retry_job = None;
                                     retry_attempt = 0;
-                                } else if shared.is_current_authority() {
-                                    retry_attempt = retry_attempt.saturating_add(1);
-                                    if retry_attempt < MAX_SYNC_RETRIES {
-                                        retry_job = Some((gen, profiles, routes));
-                                    }
+                                    #[cfg(test)]
+                                    fire_hub_hook(
+                                        &worker_hook,
+                                        HubTestPoint::AfterStaleRetryCleared,
+                                    );
                                 }
+                            } else if run_sync_job(
+                                &shared,
+                                gen,
+                                profiles.clone(),
+                                routes.clone(),
+                                #[cfg(test)]
+                                &worker_hook,
+                            ) {
+                                retry_job = None;
+                                retry_attempt = 0;
+                            } else {
+                                record_sync_failure(
+                                    &shared,
+                                    gen,
+                                    profiles,
+                                    routes,
+                                    &mut retry_gen,
+                                    &mut retry_attempt,
+                                    &mut retry_job,
+                                );
                             }
                         }
                     }
@@ -963,7 +1012,12 @@ impl LiveMailHub {
                     // channel is drained, preserving FIFO ordering for queued mail and
                     // preventing lost wakes or stale snapshot regression.
                     if let Some((gen, profiles, routes)) = shared.pending_lifecycle_to_flush() {
-                        if run_sync_job(
+                        if shared.is_sync_stale(gen) {
+                            if retry_job.as_ref().is_some_and(|(g, _, _)| *g <= gen) {
+                                retry_job = None;
+                                retry_attempt = 0;
+                            }
+                        } else if run_sync_job(
                             &shared,
                             gen,
                             profiles.clone(),
@@ -973,10 +1027,16 @@ impl LiveMailHub {
                         ) {
                             retry_job = None;
                             retry_attempt = 0;
-                        } else if shared.is_current_authority() && retry_attempt < MAX_SYNC_RETRIES
-                        {
-                            retry_attempt = retry_attempt.saturating_add(1);
-                            retry_job = Some((gen, profiles, routes));
+                        } else {
+                            record_sync_failure(
+                                &shared,
+                                gen,
+                                profiles,
+                                routes,
+                                &mut retry_gen,
+                                &mut retry_attempt,
+                                &mut retry_job,
+                            );
                         }
                     }
                     #[cfg(test)]
@@ -1602,15 +1662,23 @@ fn run_mail_job(
         ));
         return;
     }
-    let pending_deact = pending_root_deactivations(shared.store_dir.as_deref());
     let reconciled_gen = std::cell::Cell::new(None::<u64>);
+    let reconciled_had_pending = std::cell::Cell::new(false);
     let committed_deact = match store.reconcile_lifecycle_with(&wait, || {
-        let (gen, snap) = shared.current_lifecycle_snapshot_with_gen(&pending_deact)?;
+        let (gen, snap) = shared.current_lifecycle_snapshot_with_gen()?;
+        reconciled_had_pending.set(!snap.1.is_empty());
         reconciled_gen.set(Some(gen));
         Some(snap)
     }) {
         Ok(list) => list,
         Err(err) => {
+            if matches!(err, MailboxError::PostCommit { .. }) && !reconciled_had_pending.get() {
+                if let Some(gen) = reconciled_gen.get() {
+                    if shared.is_current_authority() {
+                        shared.ack_lifecycle_gen(gen);
+                    }
+                }
+            }
             let _ = job
                 .reply
                 .send(ControlResponse::err(job.id, err.to_string()));
@@ -8002,9 +8070,8 @@ pub(crate) mod tests {
             started_us: 1_700_000_000_000_000,
             leader_started_us: 1_700_000_000_000_000,
         };
-        let _peer_guard = PeerLookupGuard::install(Arc::new(move |pid| {
-            (pid == peer_a.pid).then_some(peer_a)
-        }));
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
 
         let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let phase_h = Arc::clone(&phase);
@@ -8031,13 +8098,11 @@ pub(crate) mod tests {
                 let rx = sync2_go_rx.lock().unwrap_or_else(PoisonError::into_inner);
                 let _ = rx.recv_timeout(WAIT_LIMIT);
             }
-            HubTestPoint::AfterWorkerJobBeforeDirtyCheck
-                if phase_h.load(Ordering::SeqCst) >= 2 =>
-            {
+            HubTestPoint::AfterWorkerJobBeforeDirtyCheck if phase_h.load(Ordering::SeqCst) >= 2 => {
                 let n = job_done_h.fetch_add(1, Ordering::SeqCst) + 1;
                 let _ = job_done_tx.try_send(n);
             }
-            HubTestPoint::AfterRetryTimeoutFired => {
+            HubTestPoint::AfterRetryTimeoutFired | HubTestPoint::AfterStaleRetryCleared => {
                 let _ = retry_fired_tx.try_send(());
             }
             HubTestPoint::AfterDirtyCheckEmptyBeforeRecv => {
@@ -8211,9 +8276,8 @@ pub(crate) mod tests {
             started_us: 1_700_000_000_000_000,
             leader_started_us: 1_700_000_000_000_000,
         };
-        let _peer_guard = PeerLookupGuard::install(Arc::new(move |pid| {
-            (pid == peer_a.pid).then_some(peer_a)
-        }));
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
 
         let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let phase_h = Arc::clone(&phase);
@@ -8302,9 +8366,9 @@ pub(crate) mod tests {
             peer_cred: Some(peer_a),
             call: Call::default(),
         });
-        mail_contended_rx
-            .recv_timeout(WAIT_LIMIT)
-            .expect("mail.send must genuinely block on mail.lock after capturing empty pending_deact");
+        mail_contended_rx.recv_timeout(WAIT_LIMIT).expect(
+            "mail.send must genuinely block on mail.lock after capturing empty pending_deact",
+        );
 
         // While mail.send waits on mail.lock, explicitly deactivate PROF_P:
         // records PROF_P in root_deactivations(), increments gen to 2, enqueues Sync(gen=2).
@@ -8314,7 +8378,10 @@ pub(crate) mod tests {
         // #1 mail.send, #2 queued Sync(gen=2).
         drop(lock_guard);
         let mail_reply = reply_rx.recv_timeout(WAIT_LIMIT).expect("mail reply");
-        assert!(mail_reply.ok, "active profile mail.send must succeed: {mail_reply:?}");
+        assert!(
+            mail_reply.ok,
+            "active profile mail.send must succeed: {mail_reply:?}"
+        );
         for expected_n in 1..=2 {
             let got_n = job_done_rx
                 .recv_timeout(WAIT_LIMIT)
@@ -8324,9 +8391,8 @@ pub(crate) mod tests {
 
         // Read DB directly (NO extra mail.* call that could mask the lost deactivation).
         let db_path = dir.join(super::super::foundation::DB_FILE);
-        let mut engine =
-            crate::local_store::open_engine(EngineKind::Rsqlite, &db_path, true)
-                .expect("open db for PROF_P check");
+        let mut engine = crate::local_store::open_engine(EngineKind::Rsqlite, &db_path, true)
+            .expect("open db for PROF_P check");
         let prof_rows = engine
             .query(
                 "SELECT active FROM mail_profiles WHERE profile_id = ?1",
@@ -8349,11 +8415,16 @@ pub(crate) mod tests {
             kind: crate::mailbox::CallerKind::Tab,
         };
         assert!(
-            matches!(store.addresses(&caller_p), Err(MailboxError::Forbidden { .. })),
+            matches!(
+                store.addresses(&caller_p),
+                Err(MailboxError::Forbidden { .. })
+            ),
             "deactivated PROF_P route must be Forbidden"
         );
         assert!(
-            !pending_root_deactivations(Some(&dir)).iter().any(|p| p == PROF_P),
+            !pending_root_deactivations(Some(&dir))
+                .iter()
+                .any(|p| p == PROF_P),
             "pending_root_deactivations must be cleared once PROF_P deactivation commits"
         );
     }
@@ -8425,9 +8496,8 @@ pub(crate) mod tests {
             started_us: 1_700_000_000_000_000,
             leader_started_us: 1_700_000_000_000_000,
         };
-        let _peer_guard = PeerLookupGuard::install(Arc::new(move |pid| {
-            (pid == peer_a.pid).then_some(peer_a)
-        }));
+        let _peer_guard =
+            PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
 
         let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let phase_h = Arc::clone(&phase);
