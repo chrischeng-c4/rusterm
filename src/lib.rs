@@ -17,6 +17,7 @@ extern crate self as rusterm;
 
 mod agy_resume;
 mod agy_scan;
+mod agy_shell;
 #[cfg(test)]
 mod agy_tab_tests;
 mod app_rush;
@@ -3427,6 +3428,24 @@ pub fn live_app_with_daemon(
     )
 }
 
+type WindowClock = Rc<dyn Fn() -> Instant>;
+
+thread_local! {
+    static NEXT_WINDOW_CLOCK: RefCell<Option<WindowClock>> = const { RefCell::new(None) };
+}
+
+/// Installs a clock for the next window created on this thread (for tests).
+#[doc(hidden)]
+pub fn clock_of_the_next_window(clock: impl Fn() -> Instant + 'static) {
+    NEXT_WINDOW_CLOCK.with(|slot| {
+        *slot.borrow_mut() = Some(Rc::new(clock));
+    });
+}
+
+fn take_next_window_clock() -> Option<WindowClock> {
+    NEXT_WINDOW_CLOCK.with(|slot| slot.borrow_mut().take())
+}
+
 /// [`live_app_with_daemon`] with the control socket given by the caller, so
 /// that a test can use its own socket and not the one of the user's Rusterm.
 pub fn live_app_with_daemon_and_control(
@@ -3884,6 +3903,9 @@ fn window(
             h
         };
         rusterm.panel.tx = Some(profile_tx);
+        if let Some(clock) = take_next_window_clock() {
+            rusterm.clock = clock;
+        }
         let (resume_tx, watched) = cx.channel();
         rusterm.resume_tx = Some(resume_tx);
         let (notice_tx, noticed) = cx.channel();

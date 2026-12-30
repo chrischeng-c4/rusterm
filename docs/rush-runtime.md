@@ -30,13 +30,28 @@ macOS 的 Unix socket 路徑上限是 104 bytes（含結尾的 NUL）。`<daemon
 
 | Agent | 依據 | 讀取範圍 |
 |---|---|---|
-| `agy` | 它的 changelog | 預設禁讀 `~/Library/Application Support`；使用者可以用規則放行。 |
+| `agy` | 實測（1.6.5，2026-12-30） | 不只禁讀 `~/Library/Application Support`，也沒有放行 `~/.<通道>/rush`；兩邊都需要使用者的 `read_file` 規則，否則 sandbox 拒絕執行 shim。 |
 | Claude Code | [官方文件](https://code.claude.com/docs/en/sandboxing) | 預設可讀家目錄，可以用 deny 規則禁讀指定路徑。Application Support 與 `~/.rusterm` 沒有提到。 |
 | Codex | [官方文件](https://learn.chatgpt.com/docs/permissions) | 可以把指定路徑設為 `deny`。預設能讀什麼沒有說明。 |
 
 Claude Code 與 Codex 的行為都沒有實測。
 
 使用者若另外設定禁讀整個家目錄的規則，這裡的 shims 也一樣不能執行。
+
+### `agy` 沒有規則時略過 Rush（#456）
+
+實測（`agy` 1.6.5，`--no-server --sandbox -p`，2026-12-30）：只把 shims 移到 `~/.<通道>/rush` 還不夠；沒有讀取規則時，每個指令都以 exit 71 失敗（只改 `SHELL=/bin/zsh` 也一樣，因為 `agy` 從 `PATH` 找 `zsh`）。
+
+當 Rusterm 透過 `wt exec`（`rusterm wt new --agent agy`、`rusterm tab open --agent agy`）啟動 `agy` 時，若使用者的 `~/.gemini/antigravity-cli/settings.json` 沒有放行讀取 shims 與其背後的 `bin` 目錄（且無法確定 sandbox 已關閉），Rusterm 會**只對這一個 `agy` 程序**從 `PATH` 移除 shim 目錄，若 `SHELL` 指進 shim 目錄則改回真實 shell。不會寫入任何 `agy` 設定。
+
+- **失去的保護**：沒有這兩條規則時，`agy` 的指令不經過 Rush，因此 Rush 的刪除防護（deletion guard）與精簡輸出（short output）不會套用在該 `agy` 裡。
+- **保留 Rush 的規則**（以虛構家目錄為例，加入 `~/.gemini/antigravity-cli/settings.json` 的 `permissions.allow`）：
+  ```json
+  "read_file(/Users/alice/.rusterm/rush/shims)",
+  "read_file(/Users/alice/.rusterm/rush/bin)"
+  ```
+- **已開啟的分頁保留啟動時的設定**：加規則後要重新開分頁才會生效。
+- **使用者自己輸入的 `agy` 尚未涵蓋**：在 shell 裡直接打 `agy` 或續接對話，要由 Rush 另外處理。
 
 ### 舊資料夾
 

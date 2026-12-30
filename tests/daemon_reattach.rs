@@ -297,10 +297,12 @@ fn resize_deduplication_avoids_spurious_sigwinch_storms() {
 #[test]
 fn daemon_state_extension_hook_and_condvar_notify_on_status_and_exit() {
     let state = Arc::new(DaemonState::new());
-    let events: Arc<Mutex<Vec<DaemonEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events: Arc<(Mutex<Vec<DaemonEvent>>, std::sync::Condvar)> =
+        Arc::new((Mutex::new(Vec::new()), std::sync::Condvar::new()));
     let captured = Arc::clone(&events);
     state.add_event_listener(Arc::new(move |ev| {
-        captured.lock().unwrap().push(ev);
+        captured.0.lock().unwrap().push(ev);
+        captured.1.notify_all();
     }));
 
     let notifier = state.status_notifier();
@@ -331,7 +333,26 @@ fn daemon_state_extension_hook_and_condvar_notify_on_status_and_exit() {
     let final_ver = *notifier.0.lock().unwrap();
     assert!(final_ver > initial_ver, "Condvar version must advance");
 
-    let seen = events.lock().unwrap().clone();
+    // `bump_status_notifier` runs before `emit_event(StatusChanged)`, so wait
+    // within the same deadline for the event listener to receive it.
+    let seen = {
+        let mut guard = events.0.lock().unwrap();
+        loop {
+            if guard
+                .iter()
+                .any(|e| matches!(e, DaemonEvent::StatusChanged { id, .. } if *id == info.id))
+            {
+                break guard.clone();
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "expected StatusChanged in {:?}",
+                guard.clone()
+            );
+            guard = events.1.wait_timeout(guard, left).unwrap().0;
+        }
+    };
     assert!(
         seen.iter()
             .any(|e| matches!(e, DaemonEvent::SessionOpened { id, .. } if *id == info.id)),
