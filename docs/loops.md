@@ -154,6 +154,32 @@ A delivery is blocked (nothing typed) whenever **any** of the following holds:
 - If a window connects to an older `rustermd` that does not support loops, no loop data is lost, the gate stays closed, and the UI states that a full restart of `rustermd` is required.
 - The bundled loop skill ships with Rusterm and obeys the same integration switch (`RUSTERM_AGENT_CONTEXT=0`) as the other skills.
 
+### Daemon scheduler startup, isolation, and shutdown (`#398` / `#507`)
+
+- **Single owned store and clock**: When `rusterm daemon serve` starts normally, it attaches **at most one** single-writer loop scheduler (`DaemonState::attach_loop_scheduler`) owning that channel's `FileLoopStore` (`loops.json`, `0600`, atomic temp-and-rename) and `SystemLoopClock`.
+- **Instance data path, custom socket mapping, and cross-process isolation**:
+  - Release channel (`com.faberline.rusterm`) uses `~/Library/Application Support/rusterm/loops.json`.
+  - Preview channel (`com.faberline.rusterm.preview`) uses `~/Library/Application Support/rusterm-preview/loops.json`.
+  - Unknown or special channels (including `RUSTERM_HIVE_PREVIEW` or any unrecognized channel mode) **never** fall back to either the Release or Preview store; they default to disabled (`supports_loop_gate = false`).
+  - Tests using an isolated `HOME` keep their default channel store strictly inside that isolated `HOME` and **never** point to real user data. Distinct from isolated-`HOME` defaults, each custom `--socket` / `RUSTERM_PTY_SOCKET` must map to a **unique, isolated store path** that provably does **not** resolve (including after canonicalization/symlinks) to either the Release or Preview `loops.json`. If uniqueness or isolation cannot be proven, the daemon keeps the scheduler unattached and `supports_loop_gate = false`.
+  - Never rely solely on the in-process `DaemonState` slot or an arbitrary caller-supplied store path to prevent two daemon processes from race-writing the same file. Cross-process single-writer protection (an exclusive per-store lock held for the lifetime of the attached scheduler) must be acquired before any `load`, backup, or `save`; a second daemon process observing an already-locked store refuses to attach/write it and keeps `supports_loop_gate = false`.
+- **Waiting when identity or question state is unknown**:
+  - While a tab's live conversation identity is `None`/ambiguous or `AskingChanged` has not been received (`QuestionState::Unverifiable`, or disconnected window), the scheduler waits conservatively with zero paste and zero Enter and never fabricates empty question state or falls back to cached/numeric IDs.
+- **Startup outcomes and capability reporting (`HelloInfo::supports_loop_gate`)**:
+  - **Store does not exist yet** (`NotFound` explicitly confirmed): starts cleanly with an empty in-memory state (`0` loops, parked on `Condvar` with zero wake-ups), marks scheduler ready only after worker spawn succeeds.
+  - **Unreadable or unverifiable path**: any I/O, permission, metadata, or symlink-check error is **never** treated as "does not exist"; existing data stays untouched, the scheduler does not attach, and `supports_loop_gate = false`.
+  - **Corrupt store file**: preserves the corrupt file beside a new empty state file (per `FileLoopStore::load`) and records the warning without crashing `rusterm daemon serve`; if backing up the corrupt file or saving fails, existing data or any complete conservative snapshot and existing corrupt backups must remain preserved (never silently overwritten or discarded), the gate stays `false`, and existing terminal/RPC/auto-nudge features continue unaffected.
+  - **Recovery / initial `save` failure** (e.g., recovering a persisted `InFlight` attempt fails to persist `UnknownAfterCrash` + `tab_holds`): refuses to spawn the scheduler worker, keeps `supports_loop_gate = false`, preserves prior data or a complete conservative snapshot and any existing corrupt backups (no silent overwrite/loss), sends zero bytes, and leaves all other `rusterm daemon serve` capabilities running.
+  - **Duplicate attach / duplicate start**: the in-process scheduler slot is claimed **before** any `store.load()` or `store.save()`. A duplicate `attach_loop_scheduler` call never touches the store, never spawns a second writer, and returns a non-owning handle (`owns_worker = false`) whose `Drop` cannot stop the active worker.
+  - **When `supports_loop_gate` turns `true`**: strictly **after** path isolation, cross-process lock, recovery, required initial save, and worker `thread::spawn` all succeed, while `!shutting_down && !stop && !finished`. If a runtime save error or worker exit occurs, `ready` is revoked immediately (`false`).
+- **Runtime persistence failures (all write sites)**:
+  - Any persistence failure — whether during `on_tick` (`Stop` / `Wait` save) or inside `deliver_due_once` (pre-paste `InFlight` write-ahead save, pre-Enter intent save, or post-Enter outcome save) — immediately stops subsequent scheduling/dispatch (`ready = false`, `stop = true`), preserves pending-review / hold state without blind resending, and never misreports delivery success.
+  - Note: if a directory `fsync` fails after an atomic `rename`, the exact pre-rename byte sequence cannot be guaranteed unchanged; the invariant is that either the prior data or a complete conservative snapshot (plus any existing corrupt backups) remains preserved without silent overwrite/loss, the gate closes (`false`), and blind resending is forbidden.
+- **Graceful shutdown and bounded join**:
+  - Externally, only the owner handle (`owns_worker = true`) and `DaemonState::shutdown()` may signal stop (`ready = false`, `stop = true`, `Condvar::notify_all()`); internally, the scheduler worker itself may also self-stop on a persistence failure (as above).
+  - Stopping waits up to a bounded timeout (`LOOP_SCHEDULER_STOP_TIMEOUT`, currently `5s`) for the worker to mark `finished = true` before calling `JoinHandle::join()` (never joining under daemon/scheduler locks, no `Arc` cycles).
+  - If the worker does not exit before the deadline, the stop routine does not claim completion and keeps the slot occupied with `stop = true` and `ready = false` so no competing writer can be started against the same store.
+
 ## 5. CLI, control plane and MCP (same-conversation stage)
 
 All commands follow the output and exit-code conventions of [control-plane.md](control-plane.md) (`0` done, `1` not done, `2` usage error, `3` outcome unknown).
