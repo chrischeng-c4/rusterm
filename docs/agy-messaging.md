@@ -118,13 +118,15 @@ The managed MCP configuration file written under Rusterm's `agy` integration
 folder is `<data>/agent-start/agy/.agents/mcp_config.json`, using the dedicated
 server key **`"rusterm-agy-send"`** (separate from a user's own `"rusterm"`
 entry), with `args: ["mcp", "--send-only"]`,
-`enabledTools: ["rusterm_send_message"]`, and the target per-tool eager schema
-from [Configure eager tools](https://antigravity.google/docs/mcp/?tab=cli):
+`enabledTools: ["rusterm_send_message"]`, and the locally implemented
+per-tool eager schema from
+[Configure eager tools](https://antigravity.google/docs/mcp/?tab=cli):
 `tools: { "rusterm_send_message": { "eager": true } }` (with no root-level
 `eager` field on the server entry). Pre-registering a tool as eager does not
 grant trust, does not bypass tool approval prompts, and does not mean real
-`agy` has successfully sent a message; why an older config with only
-`enabledTools` (or root-level `eager`) behaved as it did has not been verified.
+`agy` has successfully sent a message; behavior after signing in to real
+`agy` remains untested, and why an older config with only `enabledTools` (or
+root-level `eager`) behaved as it did has not been verified.
 
 Contract:
 

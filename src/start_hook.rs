@@ -181,7 +181,9 @@ pub(crate) fn agent_args(data: &Path) -> io::Result<String> {
                 "command": exe_path,
                 "args": ["mcp", "--send-only"],
                 "enabledTools": ["rusterm_send_message"],
-                "eager": true,
+                "tools": {
+                    "rusterm_send_message": { "eager": true }
+                },
             }
         }
     });
