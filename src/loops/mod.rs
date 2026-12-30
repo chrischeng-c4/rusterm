@@ -363,10 +363,30 @@ impl TabKey {
     }
 }
 
+/// Monotonic/epoch millisecond clock abstraction for the daemon loop scheduler.
+/// Production uses [`SystemLoopClock`]; tests inject a deterministic fake clock.
+pub trait LoopClock: Send + Sync {
+    fn now_ms(&self) -> u64;
+}
+
+/// Real wall-clock millisecond source backed by [`std::time::SystemTime`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemLoopClock;
+
+impl LoopClock for SystemLoopClock {
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u64::MAX as u128) as u64
+    }
+}
+
 /// Persistence boundary for atomic `0600` versioned snapshot storage and fault
 /// injection in tests. Always persists full [`LoopSnapshot`] (records,
 /// prompt-free `tab_holds`, and `tab_barriers`).
-pub trait LoopStore {
+pub trait LoopStore: Send + Sync {
     fn save(&self, snapshot: &LoopSnapshot) -> Result<(), LoopError>;
     fn load(&self) -> Result<SnapshotLoadResult, LoopError>;
 }

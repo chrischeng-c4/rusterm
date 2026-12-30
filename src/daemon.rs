@@ -21,7 +21,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1549,6 +1549,252 @@ pub struct DaemonState {
     opening: RwLock<()>,
     /// The threads that wait for closed sessions to end.
     closing: Mutex<Vec<JoinHandle<()>>>,
+    /// Optional single-writer daemon loop scheduler state (weakly referenced by
+    /// the background thread to prevent `Arc` cycles).
+    loop_scheduler: Mutex<Option<Arc<LoopSchedulerShared>>>,
+}
+
+/// Bounded wait when stopping the single-writer loop scheduler thread.
+const LOOP_SCHEDULER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct LoopWakeState {
+    gen: u64,
+    stop: bool,
+    finished: bool,
+}
+
+struct LoopSchedulerShared {
+    wake_state: Mutex<LoopWakeState>,
+    cv: Condvar,
+    loop_count: AtomicUsize,
+    wake_count: AtomicU64,
+    ready: AtomicBool,
+}
+
+impl LoopSchedulerShared {
+    fn notify(&self) {
+        let mut ws = self
+            .wake_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        ws.gen = ws.gen.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    fn signal_stop(&self) {
+        self.ready.store(false, Ordering::Release);
+        let mut ws = self
+            .wake_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        ws.stop = true;
+        ws.gen = ws.gen.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    fn mark_finished(&self) {
+        self.ready.store(false, Ordering::Release);
+        let mut ws = self
+            .wake_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        ws.finished = true;
+        self.cv.notify_all();
+    }
+
+    fn wait_finished_bounded(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut ws = self
+            .wake_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while !ws.finished {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            ws = self
+                .cv
+                .wait_timeout(ws, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
+}
+
+/// Owned handle to the single background loop scheduler attached to a
+/// [`DaemonState`]. Only the true owner handle (`owns_worker == true`) stops
+/// and bounded-joins the worker thread; duplicate handles never stop it.
+pub(crate) struct LoopSchedulerHandle {
+    shared: Arc<LoopSchedulerShared>,
+    thread: Option<JoinHandle<()>>,
+    owns_worker: bool,
+}
+
+impl LoopSchedulerHandle {
+    pub(crate) fn wake(&self) {
+        self.shared.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loop_count(&self) -> usize {
+        self.shared.loop_count.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wake_count(&self) -> u64 {
+        self.shared.wake_count.load(Ordering::Acquire)
+    }
+
+    fn stop_bounded(&mut self) {
+        if !self.owns_worker {
+            return;
+        }
+        self.shared.signal_stop();
+        let Some(handle) = self.thread.take() else {
+            return;
+        };
+        if handle.thread().id() == thread::current().id() {
+            return;
+        }
+        // Wait with a bounded deadline BEFORE joining so shutdown/Drop never
+        // blocks indefinitely. If the worker does not exit in time, leave the
+        // `loop_scheduler` slot occupied with `stop=true` and `ready=false` so
+        // no competing worker can ever be attached against the same store.
+        if self
+            .shared
+            .wait_finished_bounded(LOOP_SCHEDULER_STOP_TIMEOUT)
+        {
+            let _ = handle.join();
+        }
+    }
+
+    pub(crate) fn stop_and_join(mut self) {
+        self.stop_bounded();
+    }
+}
+
+impl Drop for LoopSchedulerHandle {
+    fn drop(&mut self) {
+        self.stop_bounded();
+    }
+}
+
+fn run_loop_scheduler(
+    weak_state: std::sync::Weak<DaemonState>,
+    shared: Arc<LoopSchedulerShared>,
+    driver: &mut crate::loops::DaemonLoopDriver,
+    clock: Arc<dyn crate::loops::LoopClock>,
+) {
+    use crate::loops::{AttemptSource, GateDecision, LoopTabPort};
+
+    loop {
+        let start_gen = {
+            let ws = shared
+                .wake_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if ws.stop {
+                break;
+            }
+            ws.gen
+        };
+        let Some(state) = weak_state.upgrade() else {
+            break;
+        };
+        if state.is_shutting_down() {
+            break;
+        }
+
+        let now_ms = clock.now_ms();
+        // Collect candidate `(loop_id, binding)` entries without holding any daemon lock.
+        let candidates: Vec<(String, crate::loops::LoopBinding)> = driver
+            .engine()
+            .list()
+            .iter()
+            .filter(|r| {
+                !r.paused_individual
+                    && !r.paused_by_global
+                    && !r.pending_review
+                    && r.next_due_ms <= now_ms
+            })
+            .map(|r| (r.id.clone(), r.binding.clone()))
+            .collect();
+
+        let mut seen_tabs = BTreeSet::new();
+        'deliver: for (_loop_id, binding) in candidates {
+            let tab_key = (
+                binding.channel.clone(),
+                binding.profile.clone(),
+                binding.tab_id.clone(),
+            );
+            if !seen_tabs.insert(tab_key) {
+                continue;
+            }
+            let Some(session) = state.find_unique_session_by_binding(&binding) else {
+                continue;
+            };
+            let port = ManagedLoopTabPort {
+                session,
+                owns_lock: Mutex::new(false),
+            };
+            let obs = port.observe();
+            let Ok(decisions) = driver.engine_mut().on_tick(now_ms, &obs) else {
+                continue;
+            };
+            for (decided_id, decision) in decisions {
+                if matches!(decision, GateDecision::Allow { .. }) {
+                    let _ = driver.deliver_due_once(
+                        &decided_id,
+                        AttemptSource::Scheduled,
+                        now_ms,
+                        &port,
+                    );
+                    // At most one delivery per wake cycle, then re-evaluate fresh `now_ms`.
+                    break 'deliver;
+                }
+            }
+        }
+
+        shared
+            .loop_count
+            .store(driver.engine().list().len(), Ordering::Release);
+        let next_wake = driver.engine().next_wake_ms(clock.now_ms());
+        drop(state);
+
+        let mut ws = shared
+            .wake_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if ws.stop {
+            break;
+        }
+        if ws.gen != start_gen {
+            // An event or clock wakeup arrived during this cycle; re-evaluate immediately.
+            shared.wake_count.fetch_add(1, Ordering::AcqRel);
+            continue;
+        }
+        match next_wake {
+            None => {
+                // Empty store or all loops paused/pending_review: sleep until next event.
+                ws = shared.cv.wait(ws).unwrap_or_else(PoisonError::into_inner);
+            }
+            Some(due_ms) => {
+                let wait_ms = due_ms.saturating_sub(clock.now_ms()).max(1);
+                ws = shared
+                    .cv
+                    .wait_timeout(ws, Duration::from_millis(wait_ms))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
+        if ws.stop {
+            break;
+        }
+        shared.wake_count.fetch_add(1, Ordering::AcqRel);
+    }
+    shared.mark_finished();
 }
 
 impl Default for DaemonState {
@@ -1580,6 +1826,7 @@ impl DaemonState {
             stopping: Mutex::new(false),
             opening: RwLock::new(()),
             closing: Mutex::new(Vec::new()),
+            loop_scheduler: Mutex::new(None),
         }
     }
 
@@ -1634,7 +1881,7 @@ impl DaemonState {
             session_count,
             supports_atomic_delivery: true,
             supports_delivery_auth: true,
-            supports_loop_gate: false,
+            supports_loop_gate: self.is_loop_scheduler_ready(),
         }
     }
 
@@ -1849,11 +2096,161 @@ impl DaemonState {
             .cloned()
     }
 
+    fn is_loop_scheduler_ready(&self) -> bool {
+        if self.is_shutting_down() {
+            return false;
+        }
+        let sched = self
+            .loop_scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(sched) = sched else {
+            return false;
+        };
+        if !sched.ready.load(Ordering::Acquire) {
+            return false;
+        }
+        let ws = sched
+            .wake_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        !ws.stop && !ws.finished
+    }
+
+    fn find_unique_session_by_binding(
+        &self,
+        binding: &crate::loops::LoopBinding,
+    ) -> Option<Arc<ManagedSession>> {
+        if binding.channel != crate::instance_name() {
+            return None;
+        }
+        let matches: Vec<Arc<ManagedSession>> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|s| s.binding.profile_id == binding.profile && s.tab_id == binding.tab_id)
+            .cloned()
+            .collect();
+        if matches.len() == 1 {
+            matches.into_iter().next()
+        } else {
+            None
+        }
+    }
+
+    /// Attaches at most one single-writer, `Condvar`-driven loop scheduler to
+    /// this daemon. Recovers any persisted `InFlight` attempt immediately as
+    /// `UnknownAfterCrash` (`pending_review = true`) and persists the recovered
+    /// snapshot before marking `supports_loop_gate` ready.
+    pub(crate) fn attach_loop_scheduler(
+        self: &Arc<Self>,
+        store: Arc<dyn crate::loops::LoopStore>,
+        clock: Arc<dyn crate::loops::LoopClock>,
+    ) -> LoopSchedulerHandle {
+        {
+            let guard = self
+                .loop_scheduler
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = guard.as_ref() {
+                return LoopSchedulerHandle {
+                    shared: Arc::clone(existing),
+                    thread: None,
+                    owns_worker: false,
+                };
+            }
+        }
+
+        let mut engine = crate::loops::LoopEngine::new();
+        let mut recovered_ok = false;
+        if let Ok(loaded) = store.load() {
+            let had_in_flight = loaded.snapshot.records.iter().any(|r| {
+                r.attempts
+                    .iter()
+                    .any(|a| a.outcome == crate::loops::AttemptOutcome::InFlight)
+            });
+            if engine.recover_after_restart(loaded.snapshot).is_ok() {
+                recovered_ok = if had_in_flight {
+                    store.save(&engine.snapshot()).is_ok()
+                } else {
+                    true
+                };
+            }
+        }
+
+        let initial_count = engine.list().len();
+        let shared = Arc::new(LoopSchedulerShared {
+            wake_state: Mutex::new(LoopWakeState {
+                gen: 0,
+                stop: false,
+                finished: false,
+            }),
+            cv: Condvar::new(),
+            loop_count: AtomicUsize::new(initial_count),
+            wake_count: AtomicU64::new(0),
+            // Stay false until recovery, store save, AND worker spawn all succeed.
+            ready: AtomicBool::new(false),
+        });
+
+        let mut slot = self
+            .loop_scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = slot.as_ref() {
+            return LoopSchedulerHandle {
+                shared: Arc::clone(existing),
+                thread: None,
+                owns_worker: false,
+            };
+        }
+        *slot = Some(Arc::clone(&shared));
+        drop(slot);
+
+        let weak_state = Arc::downgrade(self);
+        let shared_bg = Arc::clone(&shared);
+        let mut driver = crate::loops::DaemonLoopDriver::new(engine, store);
+        let thread = thread::Builder::new()
+            .name("rustermd-loop-scheduler".into())
+            .spawn(move || {
+                run_loop_scheduler(weak_state, shared_bg, &mut driver, clock);
+            })
+            .ok();
+        if thread.is_some() && recovered_ok && !self.is_shutting_down() {
+            let ws = shared
+                .wake_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !ws.stop && !ws.finished {
+                shared.ready.store(true, Ordering::Release);
+            }
+        } else {
+            shared.signal_stop();
+            if thread.is_none() {
+                shared.mark_finished();
+            }
+        }
+        LoopSchedulerHandle {
+            shared,
+            thread,
+            owns_worker: true,
+        }
+    }
+
     fn bump_status_notifier(&self) {
         let (lock, cv) = &*self.status_notifier;
         let mut version = lock.lock().unwrap_or_else(PoisonError::into_inner);
         *version = version.wrapping_add(1);
         cv.notify_all();
+        if let Some(sched) = self
+            .loop_scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            sched.notify();
+        }
     }
 
     fn emit_event(&self, event: DaemonEvent) {
@@ -2326,6 +2723,14 @@ impl DaemonState {
     /// the process ends when the accept loop returns.
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
+        if let Some(sched) = self
+            .loop_scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            sched.signal_stop();
+        }
         {
             // Under the lock, so that nobody falls asleep after this wake.
             let (lock, began) = &self.stop_began;
@@ -10253,7 +10658,7 @@ mod tests {
                     0,
                 )
                 .expect("seed paused loop");
-            seed.pause_one(&caller, &rec.id).expect("pause seeded loop");
+            seed.pause(&rec.id).expect("pause seeded loop");
             store.save(&seed.snapshot()).expect("persist paused loop");
 
             let clock = Arc::new(FakeLoopClock::new(120_000));
@@ -10395,5 +10800,93 @@ mod tests {
         state2.shutdown();
         let _ = fs::remove_file(&store_path);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn daemon_scheduler_duplicate_attach_drop_must_not_stop_first_worker() {
+        use crate::loops::{
+            AttemptOutcome, CallerContext, FileLoopStore, LoopBinding, LoopEngine, LoopStore,
+            LoopTabPort, NewLoopSpec,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("sched-dup");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, _init_obs) = spawn_empty_claude_tui_in_daemon();
+        state.apply_asking_snapshot(Some(&[]));
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-sched-dup".to_owned()))),
+        );
+        let port = state.loop_tab_port(info.id).expect("port");
+        let obs = port.observe();
+        let caller = CallerContext {
+            channel: obs.channel.clone(),
+            profile: obs.profile.clone(),
+            verified: true,
+        };
+        let mut seed = LoopEngine::new();
+        let rec = seed
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: obs.channel.clone(),
+                        profile: obs.profile.clone(),
+                        tab_id: obs.tab_id.clone(),
+                        conversation_id: "conv-sched-dup".to_owned(),
+                    },
+                    label: "dup-attach".to_owned(),
+                    prompt: "hello loop".to_owned(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("seed loop");
+        let loop_id = rec.id;
+        store.save(&seed.snapshot()).expect("persist seeded loop");
+
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let store_1: Arc<dyn LoopStore> = store.clone();
+        let store_2: Arc<dyn LoopStore> = store.clone();
+        let handle1 = state.attach_loop_scheduler(store_1, clock.clone());
+        let handle2 = state.attach_loop_scheduler(store_2, clock.clone());
+        // Dropping the duplicate handle must NOT stop the first owned worker.
+        drop(handle2);
+
+        clock.set_ms(120_000);
+        handle1.wake();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let delivered = loop {
+            let loaded = store.load().expect("reload dup store");
+            let found = loaded
+                .snapshot
+                .records
+                .iter()
+                .find(|r| r.id == loop_id)
+                .is_some_and(|r| {
+                    r.attempts
+                        .iter()
+                        .any(|a| a.outcome == AttemptOutcome::Delivered)
+                });
+            if found || Instant::now() >= deadline {
+                break found;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let still_ready = state.hello_info().supports_loop_gate;
+
+        handle1.stop_and_join();
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            still_ready,
+            "dropping a duplicate LoopSchedulerHandle must keep first worker ready"
+        );
+        assert!(
+            delivered,
+            "dropping a duplicate LoopSchedulerHandle must NOT stop the first worker from delivering"
+        );
     }
 }
