@@ -97,6 +97,10 @@ fn acquire_root_init_lock<'a>(
                 message: "mailbox request cancelled while waiting for store initialization".into(),
             });
         }
+        #[cfg(test)]
+        if fired_wait_hook {
+            tests::fire_same_root_init_before_try_lock_hook(dir);
+        }
         match init_lock.try_lock() {
             Ok(guard) => return Ok(guard),
             Err(std::sync::TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
@@ -6294,12 +6298,94 @@ pub(crate) mod tests {
     thread_local! {
         static SAME_ROOT_INIT_WAIT_HOOK: std::cell::RefCell<Option<SameRootInitWaitHook>> =
             const { std::cell::RefCell::new(None) };
+        static SAME_ROOT_INIT_BEFORE_TRY_LOCK_HOOK: std::cell::RefCell<Option<SameRootInitWaitHook>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     pub(super) fn fire_same_root_init_wait_hook(dir: &Path) {
         let hook = SAME_ROOT_INIT_WAIT_HOOK.with(|slot| slot.borrow().clone());
         if let Some(hook) = hook {
             hook(dir);
+        }
+    }
+
+    pub(super) fn fire_same_root_init_before_try_lock_hook(dir: &Path) {
+        let hook = SAME_ROOT_INIT_BEFORE_TRY_LOCK_HOOK.with(|slot| slot.borrow().clone());
+        if let Some(hook) = hook {
+            hook(dir);
+        }
+    }
+
+    struct SameRootInitBeforeTryLockHookGuard(Option<SameRootInitWaitHook>);
+
+    impl SameRootInitBeforeTryLockHookGuard {
+        fn install(hook: SameRootInitWaitHook) -> Self {
+            let prev =
+                SAME_ROOT_INIT_BEFORE_TRY_LOCK_HOOK.with(|slot| slot.borrow_mut().replace(hook));
+            Self(prev)
+        }
+    }
+
+    impl Drop for SameRootInitBeforeTryLockHookGuard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            SAME_ROOT_INIT_BEFORE_TRY_LOCK_HOOK.with(|slot| {
+                *slot.borrow_mut() = prev;
+            });
+        }
+    }
+
+    fn read_durable_routes(dir: &Path, profile_id: &str) -> Vec<(String, String, String, i64)> {
+        let db_path = dir.join(super::super::foundation::DB_FILE);
+        let wait = LockWait::with_timeout(WAIT_LIMIT);
+        let deadline = std::time::Instant::now() + WAIT_LIMIT;
+        loop {
+            let _guard = crate::local_store::StoreLock::acquire_until(
+                dir,
+                super::super::foundation::LOCK_FILE,
+                &wait,
+                deadline,
+            )
+            .expect("acquire mail.lock for read_durable_routes");
+            let mut engine = match crate::local_store::open_engine(
+                EngineKind::Rsqlite,
+                &db_path,
+                true,
+            ) {
+                Ok(e) => e,
+                Err(crate::local_store::StoreError::Busy(_))
+                    if std::time::Instant::now() < deadline =>
+                {
+                    drop(_guard);
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(err) => panic!("open mail db for read_durable_routes failed: {err}"),
+            };
+            let rows = match engine.query(
+                "SELECT tab_id, name, state, rev FROM mail_routes WHERE profile_id = ?1",
+                &[crate::local_store::SqlValue::Text(profile_id.to_owned())],
+            ) {
+                Ok(rows) => rows,
+                Err(crate::local_store::StoreError::Busy(_))
+                    if std::time::Instant::now() < deadline =>
+                {
+                    drop(_guard);
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(err) => panic!("query mail_routes failed: {err}"),
+            };
+            return rows
+                .into_iter()
+                .map(|r| {
+                    let tab_id = r[0].as_text().expect("tab_id").to_owned();
+                    let name = r[1].as_text().expect("name").to_owned();
+                    let state = r[2].as_text().expect("state").to_owned();
+                    let rev = r[3].as_i64().expect("rev");
+                    (tab_id, name, state, rev)
+                })
+                .collect();
         }
     }
 
@@ -6442,6 +6528,377 @@ pub(crate) mod tests {
         assert!(
             !Arc::ptr_eq(&s1, &other_store),
             "distinct roots must stay isolated store instances"
+        );
+    }
+
+    #[test]
+    fn ordinary_rename_and_close_retry_after_two_tx_failures_without_mail_traffic() {
+        let temp = OwnedTempDir::new("ordinary-sync-retry");
+        let dir = temp.path().join("mailbox");
+        ensure_private_dir(&dir).expect("create private mailbox dir");
+        let _reg_cleanup = BeginRegistryGuard(dir.clone());
+
+        let worker_tid: Arc<Mutex<Option<thread::ThreadId>>> = Arc::new(Mutex::new(None));
+        let worker_tid_for_hook = Arc::clone(&worker_tid);
+        let worker_tid_for_fault = Arc::clone(&worker_tid);
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_for_fault = Arc::clone(&armed);
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_for_fault = Arc::clone(&attempts);
+        let (third_tx, third_rx) = mpsc::sync_channel::<()>(1);
+        let third_once = Arc::new(AtomicBool::new(false));
+
+        let fault: crate::mailbox::FaultHook = Arc::new(move |pt| {
+            if pt == crate::local_store::FaultPoint::MidTransactionBeforeCommit
+                && armed_for_fault.load(Ordering::SeqCst)
+            {
+                let is_worker = {
+                    let slot = worker_tid_for_fault
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    *slot == Some(thread::current().id())
+                };
+                if is_worker {
+                    let n = attempts_for_fault.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n <= 2 {
+                        return Err(MailboxError::Io {
+                            message: format!("injected ordinary sync failure {n}"),
+                        });
+                    }
+                    if !third_once.swap(true, Ordering::SeqCst) {
+                        let _ = third_tx.try_send(());
+                    }
+                }
+            }
+            Ok(())
+        });
+
+        let store = Arc::new(
+            MailboxStore::init_new(
+                MailboxConfig::new(dir.clone(), TEST_CHANNEL, EngineKind::Rsqlite),
+                Arc::new(SystemClock),
+            )
+            .expect("init store")
+            .with_fault_hook(fault),
+        );
+        store
+            .register_route(TEST_PROFILE, TAB_A, "ws-tx", "sender", Some(10))
+            .expect("register sender");
+        store
+            .register_route(TEST_PROFILE, TAB_B, "ws-tx", "orig-name", Some(20))
+            .expect("register TAB_B");
+        let initial_rev = read_durable_routes(&dir, TEST_PROFILE)
+            .into_iter()
+            .find(|(tab_id, _, _, _)| tab_id == TAB_B)
+            .expect("initial TAB_B")
+            .3;
+        store_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dir.clone(), Arc::clone(&store));
+
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(8);
+        let hook: Arc<HubTestHook> = Arc::new(move |pt| match pt {
+            HubTestPoint::WorkerJobDequeued => {
+                *worker_tid_for_hook
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(thread::current().id());
+            }
+            HubTestPoint::AfterDirtyCheckEmptyBeforeRecv => {
+                let _ = done_tx.try_send(());
+            }
+            _ => {}
+        });
+        let hub = {
+            let _guard = HubTestHookGuard::install(hook);
+            LiveMailHub::new(TEST_CHANNEL.into(), Some(dir.clone()))
+        };
+
+        // Warm snapshot with original route name and open state.
+        hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_B.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "orig-name".to_owned(),
+                    numeric_session_id: Some(20),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![],
+        });
+        done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("initial warm snapshot sync");
+
+        // Arm two transient failures for the ordinary rename+close (NO pending_deact, NO mail.*).
+        armed.store(true, Ordering::SeqCst);
+        hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_A.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "sender".to_owned(),
+                    numeric_session_id: Some(10),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: TEST_PROFILE.to_owned(),
+                    tab_id: TAB_B.to_owned(),
+                    workspace: "ws-tx".to_owned(),
+                    name: "renamed-b".to_owned(),
+                    numeric_session_id: Some(20),
+                    open: false,
+                },
+            ],
+            live_tabs: vec![],
+        });
+
+        let recovered = third_rx.recv_timeout(Duration::from_secs(2));
+        armed.store(false, Ordering::SeqCst);
+        let _ = done_rx.recv_timeout(WAIT_LIMIT);
+        let total_attempts = attempts.load(Ordering::SeqCst);
+
+        assert!(
+            recovered.is_ok(),
+            "ordinary rename/close with no pending_deact and no mail.* traffic must retry after two transient failures; attempts={total_attempts}"
+        );
+        assert_eq!(
+            total_attempts, 3,
+            "expected exactly two failures followed by one successful retry"
+        );
+        let routes = read_durable_routes(&dir, TEST_PROFILE);
+        let (_, b_name, b_state, b_rev) = routes
+            .iter()
+            .find(|(tab_id, _, _, _)| tab_id == TAB_B)
+            .expect("TAB_B route");
+        assert_eq!(b_name, "renamed-b");
+        assert_eq!(b_state, "closed");
+        assert!(
+            *b_rev > initial_rev,
+            "ordinary rename/close must advance rev ({initial_rev} -> {b_rev})"
+        );
+        assert!(
+            !routes.iter().any(|(_, name, _, _)| name == "orig-name"),
+            "old route name must not remain after rename"
+        );
+    }
+
+    #[test]
+    fn same_root_warm_store_rejects_mismatched_channel_and_preserves_state() {
+        const CHANNEL_B: &str = "mismatched-channel-b";
+
+        let temp = OwnedTempDir::new("same-root-channel-mismatch");
+        let dir = temp.path().join("mailbox");
+        ensure_private_dir(&dir).expect("create mailbox dir");
+        let _reg_cleanup = BeginRegistryGuard(dir.clone());
+
+        let store_a =
+            open_or_init_store(dir.clone(), TEST_CHANNEL).expect("warm store for channel A");
+        store_a
+            .register_route(TEST_PROFILE, TAB_A, "ws-tx", "sender", Some(10))
+            .expect("register sender on channel A");
+        let rev_before = read_durable_routes(&dir, TEST_PROFILE)
+            .into_iter()
+            .find(|(tab_id, _, _, _)| tab_id == TAB_A)
+            .expect("TAB_A route")
+            .3;
+        let bell_before =
+            fs::read(dir.join(super::super::foundation::BELL_FILE)).expect("read bell before");
+
+        // 1. Warm fast-path request for channel B on the same root must be refused.
+        let fast_err = open_or_init_store_with_cancel(dir.clone(), CHANNEL_B, None);
+        assert!(
+            matches!(fast_err, Err(MailboxError::IncompatibleFormat { .. })),
+            "warm fast-path must reject mismatched channel B on channel A root"
+        );
+
+        // 2. Positive control: same channel A reuses the exact Arc<MailboxStore>.
+        let reused =
+            open_or_init_store_with_cancel(dir.clone(), TEST_CHANNEL, None).expect("reuse A");
+        assert!(
+            Arc::ptr_eq(&reused, &store_a),
+            "same channel A must reuse the existing store instance"
+        );
+
+        // 3. Queued waiter path: channel B waits behind first init of channel A,
+        //    then re-checks registry after lock release and must still be refused.
+        store_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&dir);
+        let init_lock = root_init_lock(&dir);
+        let hold_guard = init_lock.lock().unwrap_or_else(PoisonError::into_inner);
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let dir_for_b = dir.clone();
+        let expected = dir.clone();
+        let waiter_b = thread::spawn(move || {
+            let hook: SameRootInitWaitHook = Arc::new(move |d| {
+                if d == expected.as_path() {
+                    let _ = entered_tx.try_send(());
+                }
+            });
+            let _hook_guard = SameRootInitWaitHookGuard::install(hook);
+            open_or_init_store_with_cancel(dir_for_b, CHANNEL_B, None).map(|_| ())
+        });
+
+        entered_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("queued channel B waiter must hit init_lock WouldBlock");
+        store_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dir.clone(), Arc::clone(&store_a));
+        drop(hold_guard);
+        let queued_res = waiter_b.join().expect("join queued waiter B");
+        assert!(
+            matches!(queued_res, Err(MailboxError::IncompatibleFormat { .. })),
+            "queued waiter for channel B must be rejected after channel A warms registry: {queued_res:?}"
+        );
+
+        // Channel A route, rev, and bell remain completely unchanged.
+        let routes_after = read_durable_routes(&dir, TEST_PROFILE);
+        let (_, _, _, a_rev_after) = routes_after
+            .iter()
+            .find(|(tab_id, _, _, _)| tab_id == TAB_A)
+            .expect("TAB_A still present");
+        assert_eq!(*a_rev_after, rev_before, "channel A rev must not change");
+        assert_eq!(
+            fs::read(dir.join(super::super::foundation::BELL_FILE)).expect("read bell after"),
+            bell_before,
+            "channel A bell must not change"
+        );
+    }
+
+    #[test]
+    fn acquire_root_init_lock_rejects_after_deadline_even_if_lock_becomes_free() {
+        let temp = OwnedTempDir::new("init-lock-deadline");
+        let dir = temp.path().join("mailbox");
+        let init_lock_arc = Arc::new(Mutex::new(()));
+
+        // Case 1: waiter hits WouldBlock, passes cancel check, pauses BEFORE try_lock
+        // while holder still holds the lock. Deadline expires, holder drops the lock,
+        // then waiter runs try_lock — it must reject as Busy rather than returning Ok(guard).
+        let guard = init_lock_arc.lock().unwrap_or_else(PoisonError::into_inner);
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (paused_tx, paused_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let (done_tx, done_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let once = Arc::new(AtomicBool::new(false));
+        let expected = dir.clone();
+        let expected_pause = dir.clone();
+        let dir_for_thread = dir.clone();
+        let lock_for_thread = Arc::clone(&init_lock_arc);
+        let waiter = thread::spawn(move || {
+            let wait_hook: SameRootInitWaitHook = Arc::new(move |d| {
+                if d == expected.as_path() {
+                    let _ = entered_tx.try_send(());
+                }
+            });
+            let pause_hook: SameRootInitWaitHook = Arc::new(move |d| {
+                if d == expected_pause.as_path() && !once.swap(true, Ordering::SeqCst) {
+                    let _ = paused_tx.try_send(());
+                    let rx = release_rx.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = rx.recv_timeout(WAIT_LIMIT);
+                }
+            });
+            let _wait_guard = SameRootInitWaitHookGuard::install(wait_hook);
+            let _pause_guard = SameRootInitBeforeTryLockHookGuard::install(pause_hook);
+            let res = acquire_root_init_lock(
+                &dir_for_thread,
+                &lock_for_thread,
+                Duration::from_millis(80),
+                None,
+            )
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"));
+            let _ = done_tx.send(res);
+        });
+
+        entered_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("waiter must hit WouldBlock");
+        paused_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("waiter must pause after cancel check and before try_lock");
+        // Wait until the 80ms deadline has elapsed while holder still holds the lock,
+        // then release the lock right before unblocking waiter's try_lock.
+        thread::sleep(Duration::from_millis(120));
+        drop(guard);
+        let _ = release_tx.try_send(());
+        let outcome = done_rx.recv_timeout(WAIT_LIMIT).expect("waiter done");
+        let _ = waiter.join();
+        assert!(
+            matches!(outcome, Err(ref msg) if msg.contains("Busy")),
+            "waiter whose deadline already expired before try_lock must return Busy even if lock became free: {outcome:?}"
+        );
+
+        // Case 2: waiter hits WouldBlock, passes cancel check, pauses BEFORE try_lock
+        // while holder still holds the lock. Cancel fires, holder drops the lock,
+        // then waiter runs try_lock — it must reject as Cancelled rather than returning Ok(guard).
+        let guard2 = init_lock_arc.lock().unwrap_or_else(PoisonError::into_inner);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_flag = CancelFlag::from_shared(Arc::clone(&cancel));
+        let (entered2_tx, entered2_rx) = mpsc::sync_channel::<()>(1);
+        let (paused2_tx, paused2_rx) = mpsc::sync_channel::<()>(1);
+        let (release2_tx, release2_rx) = mpsc::sync_channel::<()>(1);
+        let release2_rx = Arc::new(Mutex::new(release2_rx));
+        let (done2_tx, done2_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let once2 = Arc::new(AtomicBool::new(false));
+        let expected2 = dir.clone();
+        let expected2_pause = dir.clone();
+        let dir2 = dir;
+        let lock2 = Arc::clone(&init_lock_arc);
+        let waiter2 = thread::spawn(move || {
+            let wait_hook: SameRootInitWaitHook = Arc::new(move |d| {
+                if d == expected2.as_path() {
+                    let _ = entered2_tx.try_send(());
+                }
+            });
+            let pause_hook: SameRootInitWaitHook = Arc::new(move |d| {
+                if d == expected2_pause.as_path() && !once2.swap(true, Ordering::SeqCst) {
+                    let _ = paused2_tx.try_send(());
+                    let rx = release2_rx.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = rx.recv_timeout(WAIT_LIMIT);
+                }
+            });
+            let _wait_guard = SameRootInitWaitHookGuard::install(wait_hook);
+            let _pause_guard = SameRootInitBeforeTryLockHookGuard::install(pause_hook);
+            let res = acquire_root_init_lock(&dir2, &lock2, WAIT_LIMIT, Some(&cancel_flag))
+                .map(|_| ())
+                .map_err(|e| format!("{e:?}"));
+            let _ = done2_tx.send(res);
+        });
+
+        entered2_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("waiter2 must hit WouldBlock");
+        paused2_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("waiter2 must pause after cancel check and before try_lock");
+        cancel.store(true, Ordering::Release);
+        drop(guard2);
+        let _ = release2_tx.try_send(());
+        let outcome2 = done2_rx.recv_timeout(WAIT_LIMIT).expect("waiter2 done");
+        let _ = waiter2.join();
+        assert!(
+            matches!(outcome2, Err(ref msg) if msg.contains("Cancelled")),
+            "cancelled waiter before try_lock must return Cancelled even if lock became free: {outcome2:?}"
         );
     }
 }
