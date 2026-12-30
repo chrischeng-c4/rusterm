@@ -4827,4 +4827,336 @@ mod tests {
         assert_eq!(extend_span(anchor, after).head, after.1);
         assert_eq!(extend_span(anchor, anchor).anchor, anchor.0);
     }
+
+    struct PrivateRunShownDir {
+        dir: PathBuf,
+        socket: PathBuf,
+        rx_log: PathBuf,
+    }
+
+    impl PrivateRunShownDir {
+        fn new(label: &str) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            use std::sync::atomic::AtomicU64;
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = (0..64)
+                .find_map(|_| {
+                    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                    let d = PathBuf::from(format!(
+                        "/tmp/rt-rs-{}-{label}-{n}",
+                        std::process::id()
+                    ));
+                    match std::fs::DirBuilder::new().mode(0o700).create(&d) {
+                        Ok(()) => Some(d),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                        Err(e) => panic!("create 0700 test dir failed: {e}"),
+                    }
+                })
+                .expect("allocate unique 0700 /tmp dir within 64 attempts");
+            let socket = dir.join("pty.sock");
+            let rx_log = dir.join("rx.log");
+            Self {
+                dir,
+                socket,
+                rx_log,
+            }
+        }
+    }
+
+    impl Drop for PrivateRunShownDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn read_logged_rx_bytes(path: &Path) -> Vec<u8> {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let Some((_ts, hex)) = line.split_once(':') else {
+                continue;
+            };
+            let bytes = hex.as_bytes();
+            let mut i = 0;
+            while i + 1 < bytes.len() {
+                if let (Ok(s), Ok(b)) = (
+                    std::str::from_utf8(&bytes[i..i + 2]),
+                    u8::from_str_radix(
+                        std::str::from_utf8(&bytes[i..i + 2]).unwrap_or("00"),
+                        16,
+                    ),
+                ) {
+                    let _ = s;
+                    out.push(b);
+                }
+                i += 2;
+            }
+        }
+        out
+    }
+
+    fn start_daemon_claude_live(
+        label: &str,
+    ) -> (
+        PrivateRunShownDir,
+        crate::daemon::DaemonServer,
+        Arc<crate::daemon_client::DaemonClient>,
+        Arc<crate::window_transport::Readers>,
+        crate::daemon::SessionInfo,
+        Rc<Live>,
+        SeenCommand,
+    ) {
+        use crate::daemon::{DaemonServer, SpawnSessionRequest};
+        use crate::daemon_client::DaemonClient;
+        use crate::window_transport::{Readers, WindowTransport};
+
+        let priv_dir = PrivateRunShownDir::new(label);
+        let server = DaemonServer::start(&priv_dir.socket).expect("start private daemon");
+        let client = Arc::new(DaemonClient::connect(&priv_dir.socket).expect("connect daemon"));
+        let py = r#"
+import os, select, sys, termios, time
+rx_path = sys.argv[1]
+fd = 0
+attrs = termios.tcgetattr(fd)
+attrs[0] &= ~(termios.ICRNL)
+attrs[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
+attrs[6][termios.VMIN] = 0
+attrs[6][termios.VTIME] = 0
+termios.tcsetattr(fd, termios.TCSANOW, attrs)
+t0 = time.monotonic()
+os.write(1, b"\x1b]7501;app=claude-code:state=done\x07\x1b[?2004h  ! echo run_ok\r\nREADY\r\n")
+deadline = t0 + 10.0
+while time.monotonic() < deadline:
+    r, _, _ = select.select([fd], [], [], 0.02)
+    if r:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        ms = int((time.monotonic() - t0) * 1000)
+        with open(rx_path, "a") as f:
+            f.write(f"{ms}:{chunk.hex()}\n")
+"#;
+        let mut opts = SpawnOptions::new("/bin/sh", "/tmp")
+            .args([
+                "-c",
+                "set -m; /usr/bin/python3 -I -B -u -c \"$1\" \"$2\"; rc=$?; exit $rc",
+                "rusterm-shell",
+                py,
+                priv_dir.rx_log.to_str().expect("utf8 rx_log path"),
+            ])
+            .env("PATH", "/usr/bin:/bin")
+            .size(120, 12);
+        opts.alone();
+        let req = SpawnSessionRequest::from_options("ws".into(), opts, false);
+        let info = client.spawn_session(req).expect("spawn claude responder");
+        // Wait for the daemon's real terminal parser to ingest OSC 7501, DECSET
+        // 2004h, and READY before starting Readers, because Readers::start does
+        // not subscribe to Output notifications.
+        let daemon_ready_dl = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = client.snapshot(info.id).expect("poll daemon snapshot");
+            let st = client
+                .program_status(info.id)
+                .expect("poll daemon program_status");
+            let is_claude = st
+                .status
+                .as_ref()
+                .and_then(|s| s.app.as_deref())
+                == Some("claude-code");
+            if is_claude && snap.bracketed_paste && snap.text().contains("READY") {
+                break;
+            }
+            assert!(
+                Instant::now() < daemon_ready_dl,
+                "timed out waiting for daemon terminal to parse claude responder (claude={is_claude}, bp={}, text={:?})",
+                snap.bracketed_paste,
+                snap.text()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let readers = Readers::start(&client, || {}, |_| {}).expect("start readers");
+        let tab =
+            WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
+        // Mark the tab visible before type erasure so readers keep polling past
+        // the initial blank frame until the responder prints READY.
+        tab.set_shown(true);
+        let transport: Arc<dyn SessionTransport> = Arc::new(tab);
+        let live = Live::from_transport(
+            info.id,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Mutex::new(PathBuf::from("/tmp"))),
+            Arc::new(Mutex::new(None)),
+            transport,
+            Clipboard::memory(),
+        );
+        let ready_dl = Instant::now() + Duration::from_secs(5);
+        let seen = loop {
+            live.refresh();
+            let snap = live.shown.borrow().snapshot.clone();
+            let block = live
+                .shown
+                .borrow()
+                .bang_blocks
+                .iter()
+                .find(|b| b.command == "echo run_ok")
+                .cloned();
+            if live.transport.is_current()
+                && live.is_claude_code()
+                && snap.bracketed_paste
+                && snap.text().contains("READY")
+            {
+                if let Some(block) = block {
+                    break SeenCommand {
+                        screen: snap,
+                        block,
+                    };
+                }
+            }
+            assert!(
+                Instant::now() < ready_dl,
+                "timed out waiting for claude responder ready (current={}, claude={}, bp={}, text={:?})",
+                live.transport.is_current(),
+                live.is_claude_code(),
+                snap.bracketed_paste,
+                snap.text()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let fresh = client
+            .snapshot(info.id)
+            .expect("fresh snapshot for seen verification");
+        assert!(
+            links::still_shown(&fresh, &seen.screen, &seen.block),
+            "fresh snapshot must still show clicked echo run_ok block"
+        );
+        (priv_dir, server, client, readers, info, live, seen)
+    }
+
+    #[test]
+    fn run_shown_busy_loop_lock_rejects_without_buffering_or_replay() {
+        let (priv_dir, server, client, readers, info, live, seen) =
+            start_daemon_claude_live("run-shown-busy");
+        let guard = server
+            .state()
+            .try_acquire_loop_delivery_lock(info.id)
+            .expect("acquire loop delivery lock");
+        let seq_before = client
+            .program_status(info.id)
+            .expect("status before")
+            .user_input_seq;
+
+        // Explicit command execution while the loop delivery lock is held.
+        live.run_shown("echo run_ok", Some(&seen));
+        let flushed_cmd = live.transport.flush(Instant::now() + Duration::from_secs(5));
+
+        // Ordinary human input (arrow key + bracketed paste) while still locked
+        // must remain buffered and replay intact after unlock.
+        let arrow = b"\x1b[A";
+        let human_paste = b"\x1b[200~human\x1b[201~";
+        live.transport
+            .write_user(arrow)
+            .expect("queue ordinary arrow key");
+        live.transport
+            .write_user(human_paste)
+            .expect("queue ordinary human paste");
+        let flushed_human = live.transport.flush(Instant::now() + Duration::from_secs(5));
+        let rx_while_locked = read_logged_rx_bytes(&priv_dir.rx_log);
+
+        drop(guard);
+
+        let mut expected_human = Vec::with_capacity(arrow.len() + human_paste.len());
+        expected_human.extend_from_slice(arrow);
+        expected_human.extend_from_slice(human_paste);
+        let replay_dl = Instant::now() + Duration::from_secs(3);
+        let rx_after = loop {
+            let got = read_logged_rx_bytes(&priv_dir.rx_log);
+            if got.windows(expected_human.len()).any(|w| w == expected_human)
+                || Instant::now() >= replay_dl
+            {
+                break got;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let seq_after = client
+            .program_status(info.id)
+            .expect("status after")
+            .user_input_seq;
+
+        live.end();
+        drop(live);
+        drop(readers);
+        drop(client);
+        server.shutdown();
+
+        assert!(flushed_cmd, "queue flush after run_shown must finish");
+        assert!(flushed_human, "queue flush after human keys must finish");
+        assert!(
+            rx_while_locked.is_empty(),
+            "no bytes may reach PTY while loop lock is held (got {rx_while_locked:?})"
+        );
+        assert_eq!(
+            rx_after, expected_human,
+            "run_shown command must NOT be buffered or replayed on unlock; only ordinary human keys may replay"
+        );
+        assert_eq!(
+            seq_after,
+            seq_before + 2,
+            "only the two ordinary human inputs may count toward user_input_seq"
+        );
+    }
+
+    #[test]
+    fn run_shown_unheld_claude_code_sends_three_ordered_steps() {
+        use crate::loops::LoopTabPort;
+
+        let (priv_dir, server, client, readers, info, live, seen) =
+            start_daemon_claude_live("run-shown-ok");
+        let seq_before = client
+            .program_status(info.id)
+            .expect("status before")
+            .user_input_seq;
+        let expected = b"!\x1b[200~echo run_ok\x1b[201~\r";
+        live.run_shown("echo run_ok", Some(&seen));
+        let flushed = live.transport.flush(Instant::now() + Duration::from_secs(5));
+        let rx_dl = Instant::now() + Duration::from_secs(3);
+        let rx_after = loop {
+            let got = read_logged_rx_bytes(&priv_dir.rx_log);
+            if got.len() >= expected.len() || Instant::now() >= rx_dl {
+                break got;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let seq_after = client
+            .program_status(info.id)
+            .expect("status after")
+            .user_input_seq;
+        let obs_after = server
+            .state()
+            .loop_tab_port(info.id)
+            .expect("loop tab port")
+            .observe();
+
+        live.end();
+        drop(live);
+        drop(readers);
+        drop(client);
+        server.shutdown();
+
+        assert!(flushed, "queue flush after run_shown must finish");
+        assert_eq!(
+            rx_after, expected,
+            "unheld Claude Code run_shown must emit '!', bracketed paste, and CR in exact order"
+        );
+        assert_eq!(
+            seq_after,
+            seq_before + 3,
+            "all three run_shown steps must increment wire user_input_seq"
+        );
+        assert!(
+            !obs_after.previous_turn_completed,
+            "unheld Claude Code run_shown CR must mark human_turn_blocking=true"
+        );
+    }
 }
