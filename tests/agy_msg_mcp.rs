@@ -1205,8 +1205,9 @@ fn send_only_cancels_matching_inflight_request_and_keeps_ping_responsive() {
         matches!(early_eof, Err(std::sync::mpsc::TryRecvError::Empty)),
         "cancelling wrong requestId must not close in-flight request 10: {early_eof:?}"
     );
-    let closed_after = closed_after
-        .expect("matching notifications/cancelled must close corresponding UDS connection promptly");
+    let closed_after = closed_after.expect(
+        "matching notifications/cancelled must close corresponding UDS connection promptly",
+    );
     assert!(
         cancel_elapsed < Duration::from_secs(2),
         "cancellation took too long: {closed_after:?}"
@@ -1352,4 +1353,327 @@ fn send_only_reuses_id_after_refusal_without_mixing_responses() {
     assert_eq!(id2[0]["result"]["isError"], true);
     assert_eq!(id2[0]["result"]["structuredContent"]["outcome"], "not_done");
     assert_eq!(id2[1]["result"]["isError"], false);
+}
+
+fn check_legacy_outcome_case(
+    label: &str,
+    outcome_field: Option<&str>,
+    error_text: &str,
+    expected_outcome: &str,
+) {
+    let dir = PrivateDir::new("leg");
+    let fake_home = dir.home();
+    let error_owned = error_text.to_owned();
+    let outcome_owned = outcome_field.map(str::to_owned);
+    let sock = RecordingSocket::start(dir.socket(), move |req| {
+        let mut body = json!({
+            "id": req["id"],
+            "ok": false,
+            "error": error_owned,
+        });
+        if let Some(outcome) = &outcome_owned {
+            body["outcome"] = json!(outcome);
+        }
+        Reply::Json(body)
+    });
+    let sock_str = sock.path.to_str().unwrap().to_owned();
+
+    let out = run_mcp(
+        &["mcp", "--send-only"],
+        &fake_home,
+        &bound_env(&sock_str),
+        &[
+            init_request(1),
+            tool_call(
+                2,
+                "rusterm_send_message",
+                json!({ "to": "unique-tab", "message": "check outcome" }),
+            ),
+        ],
+    );
+    let recorded = sock.finish();
+
+    assert!(
+        out.status.success(),
+        "{label}: expected exit 0, got {:?}; stderr={:?}",
+        out.status,
+        out.stderr
+    );
+    assert_eq!(recorded.len(), 1, "{label}: must not resend: {recorded:#?}");
+    let resp = response_by_id(&out.responses, 2);
+    assert_eq!(resp["result"]["isError"], true, "{label}: {resp:#?}");
+    assert_eq!(
+        resp["result"]["structuredContent"]["outcome"], expected_outcome,
+        "{label}: {resp:#?}"
+    );
+    if let Some(text) = resp["result"]["content"][0]["text"].as_str() {
+        assert_no_fallback_command(text);
+    }
+}
+
+#[test]
+fn send_only_legacy_may_have_been_sent_is_unknown() {
+    check_legacy_outcome_case(
+        "legacy may have been sent",
+        None,
+        "message may have been sent",
+        "unknown",
+    );
+}
+
+#[test]
+fn send_only_legacy_write_failure_is_unknown() {
+    check_legacy_outcome_case(
+        "legacy write failure",
+        None,
+        "failed to write to terminal: broken pipe",
+        "unknown",
+    );
+}
+
+#[test]
+fn send_only_explicit_and_legacy_not_done_controls() {
+    check_legacy_outcome_case(
+        "legacy definite not done",
+        None,
+        "session 9 not found",
+        "not_done",
+    );
+    check_legacy_outcome_case(
+        "explicit not done",
+        Some("not_done"),
+        "target busy",
+        "not_done",
+    );
+    check_legacy_outcome_case(
+        "explicit unknown",
+        Some("unknown"),
+        "timed out waiting for window",
+        "unknown",
+    );
+}
+
+#[test]
+fn send_only_caps_unbounded_reply_line_and_accepts_fragmented_valid_reply() {
+    // 1. Positive control: valid short reply sent in multiple fragments.
+    {
+        let dir = PrivateDir::new("frag");
+        let fake_home = dir.home();
+        let sock_path = dir.socket();
+        let sock_str = sock_path.to_str().unwrap().to_owned();
+        let req_count = Arc::new(AtomicU64::new(0));
+        let req_count_peer = Arc::clone(&req_count);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_peer = Arc::clone(&stop);
+
+        let listener = UnixListener::bind(&sock_path).expect("bind frag socket");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let handle = thread::spawn(move || {
+            while !stop_peer.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        req_count_peer.fetch_add(1, Ordering::Relaxed);
+                        let parts = [
+                            r#"{"id":1,"ok":true,"#,
+                            r#""result":{"deliveries":["#,
+                            r#"{"id":7,"status":"delivered"}]}}"#,
+                            "\n",
+                        ];
+                        for part in parts {
+                            if stream.write_all(part.as_bytes()).is_err() {
+                                break;
+                            }
+                            let _ = stream.flush();
+                            thread::sleep(Duration::from_millis(15));
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(SOCKET_POLL);
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let mut peer = CancelPeer {
+            path: sock_path,
+            stop,
+            handle: Some(handle),
+        };
+
+        let mut mcp =
+            InteractiveMcp::spawn(&["mcp", "--send-only"], &fake_home, &bound_env(&sock_str));
+        let _ = mcp.send(&init_request(1));
+        let _ = mcp.recv_response_id(1, Duration::from_secs(2));
+        let _ = mcp.send(&tool_call(
+            2,
+            "rusterm_send_message",
+            json!({ "to": "unique-tab", "message": "fragmented ok" }),
+        ));
+        let resp = mcp.recv_response_id(2, Duration::from_secs(2));
+        let (status, _) = mcp.finish();
+        peer.finish();
+
+        assert!(status.is_some_and(|s| s.success()), "status={status:?}");
+        assert_eq!(req_count.load(Ordering::Relaxed), 1);
+        assert_eq!(resp.expect("fragmented reply")["result"]["isError"], false);
+    }
+
+    // 2. RED: peer writes exactly 1 MiB + 1 bytes without a newline, then holds
+    // the socket open. Client must disconnect at the standard 1 MiB line limit
+    // and report unknown.
+    const STANDARD_MAX_LINE: usize = 1024 * 1024;
+    const SEND_TOTAL: usize = STANDARD_MAX_LINE + 1;
+    let dir = PrivateDir::new("huge");
+    let fake_home = dir.home();
+    let sock_path = dir.socket();
+    let sock_str = sock_path.to_str().unwrap().to_owned();
+    let req_count = Arc::new(AtomicU64::new(0));
+    let req_count_peer = Arc::clone(&req_count);
+    let bytes_written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let bytes_written_peer = Arc::clone(&bytes_written);
+    let peer_finished_write = Arc::new(AtomicBool::new(false));
+    let peer_finished_write_peer = Arc::clone(&peer_finished_write);
+    let client_closed = Arc::new(AtomicBool::new(false));
+    let client_closed_peer = Arc::clone(&client_closed);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_peer = Arc::clone(&stop);
+
+    let listener = UnixListener::bind(&sock_path).expect("bind huge socket");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let handle = thread::spawn(move || {
+        let chunk = vec![b'x'; 16 * 1024];
+        while !stop_peer.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    req_count_peer.fetch_add(1, Ordering::Relaxed);
+
+                    let mut written = 0usize;
+                    let mut closed = false;
+                    let write_deadline = Instant::now() + Duration::from_secs(2);
+                    while written < SEND_TOTAL
+                        && !stop_peer.load(Ordering::Relaxed)
+                        && Instant::now() < write_deadline
+                    {
+                        let n = chunk.len().min(SEND_TOTAL - written);
+                        match stream.write(&chunk[..n]) {
+                            Ok(0) => {
+                                closed = true;
+                                break;
+                            }
+                            Ok(more) => {
+                                written += more;
+                                bytes_written_peer.store(written, Ordering::Relaxed);
+                            }
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    ErrorKind::BrokenPipe
+                                        | ErrorKind::ConnectionReset
+                                        | ErrorKind::ConnectionAborted
+                                ) =>
+                            {
+                                closed = true;
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if written == SEND_TOTAL {
+                        peer_finished_write_peer.store(true, Ordering::Relaxed);
+                    }
+                    if !closed {
+                        // Hold briefly so a client without a line limit fails instead
+                        // of accidentally returning `unknown` due to peer EOF.
+                        let hold_start = Instant::now();
+                        let mut sink = [0u8; 16];
+                        while !stop_peer.load(Ordering::Relaxed)
+                            && hold_start.elapsed() < Duration::from_secs(2)
+                        {
+                            match std::io::Read::read(&mut reader, &mut sink) {
+                                Ok(0) => {
+                                    closed = true;
+                                    break;
+                                }
+                                Ok(_) => {}
+                                Err(err)
+                                    if matches!(
+                                        err.kind(),
+                                        ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if closed {
+                        client_closed_peer.store(true, Ordering::Relaxed);
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(SOCKET_POLL);
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let mut peer = CancelPeer {
+        path: sock_path,
+        stop,
+        handle: Some(handle),
+    };
+
+    let mut mcp = InteractiveMcp::spawn(&["mcp", "--send-only"], &fake_home, &bound_env(&sock_str));
+    let _ = mcp.send(&init_request(1));
+    let _ = mcp.recv_response_id(1, Duration::from_secs(2));
+    let _ = mcp.send(&tool_call(
+        2,
+        "rusterm_send_message",
+        json!({ "to": "unique-tab", "message": "huge reply" }),
+    ));
+    let resp = mcp.recv_response_id(2, Duration::from_secs(3));
+    let (status, _) = mcp.finish();
+    peer.finish();
+
+    let written = bytes_written.load(Ordering::Relaxed);
+    let finished_write = peer_finished_write.load(Ordering::Relaxed);
+    assert!(
+        finished_write || written >= STANDARD_MAX_LINE,
+        "peer did not reach 1 MiB limit before stop (written={written}, finished_write={finished_write})"
+    );
+    assert!(
+        client_closed.load(Ordering::Relaxed),
+        "client must close connection when reply exceeds 1 MiB without newline (written={written}, finished_write={finished_write})"
+    );
+    let resp = resp.expect("client must return unknown promptly on oversized reply");
+    assert_eq!(resp["result"]["isError"], true, "{resp:#?}");
+    assert_eq!(
+        resp["result"]["structuredContent"]["outcome"], "unknown",
+        "{resp:#?}"
+    );
+    if let Some(text) = resp["result"]["content"][0]["text"].as_str() {
+        assert_no_fallback_command(text);
+    }
+    assert_eq!(req_count.load(Ordering::Relaxed), 1, "must not resend");
+    assert!(status.is_some_and(|s| s.success()), "status={status:?}");
 }
