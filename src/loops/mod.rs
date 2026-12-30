@@ -525,10 +525,11 @@ impl LoopEngine {
         validate_text(&spec.label)?;
         validate_prompt(&spec.prompt)?;
 
+        let target_key = TabKey::from_binding(&spec.binding);
         let tab_count = self
             .records
             .iter()
-            .filter(|r| r.binding.tab_id == spec.binding.tab_id)
+            .filter(|r| TabKey::from_binding(&r.binding) == target_key)
             .count();
         if tab_count >= MAX_LOOPS_PER_TAB {
             return Err(LoopError::TooManyLoopsOnTab);
@@ -609,7 +610,10 @@ impl LoopEngine {
         let mut stopped_events: Vec<(usize, String)> = Vec::new();
 
         for idx in 0..self.records.len() {
-            if self.records[idx].binding.tab_id != obs.tab_id {
+            if self.records[idx].binding.channel != obs.channel
+                || self.records[idx].binding.profile != obs.profile
+                || self.records[idx].binding.tab_id != obs.tab_id
+            {
                 continue;
             }
             if is_paused(&self.records[idx]) || self.records[idx].pending_review {
@@ -816,10 +820,11 @@ impl LoopEngine {
     }
 
     pub fn restore(&mut self, mut record: LoopRecord, _now_ms: u64) -> Result<(), LoopError> {
+        let target_key = TabKey::from_binding(&record.binding);
         let tab_count = self
             .records
             .iter()
-            .filter(|r| r.binding.tab_id == record.binding.tab_id)
+            .filter(|r| TabKey::from_binding(&r.binding) == target_key)
             .count();
         if tab_count >= MAX_LOOPS_PER_TAB {
             return Err(LoopError::TooManyLoopsOnTab);
@@ -904,11 +909,11 @@ impl LoopEngine {
             )));
         }
 
-        let target_tab = self.records[idx].binding.tab_id.clone();
+        let target_key = TabKey::from_binding(&self.records[idx].binding);
         if self
             .active_tickets
             .values()
-            .any(|t| t.binding.tab_id == target_tab)
+            .any(|t| TabKey::from_binding(&t.binding) == target_key)
         {
             return Err(LoopError::DuplicateAttempt);
         }
@@ -1342,6 +1347,22 @@ impl LoopEngine {
     }
 
     pub fn on_tab_closed(&mut self, tab_id: &str) -> Vec<LoopRecord> {
+        let mut matched_scopes = BTreeSet::new();
+        for rec in &self.records {
+            if rec.binding.tab_id == tab_id {
+                matched_scopes.insert(TabKey::from_binding(&rec.binding));
+            }
+        }
+        for ticket in self.active_tickets.values() {
+            if ticket.binding.tab_id == tab_id {
+                matched_scopes.insert(TabKey::from_binding(&ticket.binding));
+            }
+        }
+        // Ambiguous close across multiple (channel, profile) scopes sharing the
+        // same bare tab UUID: fail closed without removing records or tickets.
+        if matched_scopes.len() > 1 {
+            return Vec::new();
+        }
         let mut closed = Vec::new();
         let mut kept = Vec::new();
         for rec in self.records.drain(..) {
@@ -1806,7 +1827,7 @@ fn clear_pending(rec: &mut LoopRecord) {
 pub(crate) fn validate_loaded_records(records: &[LoopRecord]) -> Result<(), String> {
     let mut seen_ids = BTreeSet::new();
     let mut seen_attempts = BTreeSet::new();
-    let mut tab_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut tab_counts: BTreeMap<TabKey, usize> = BTreeMap::new();
 
     for rec in records {
         if rec.id.is_empty() {
@@ -1832,7 +1853,9 @@ pub(crate) fn validate_loaded_records(records: &[LoopRecord]) -> Result<(), Stri
             .map_err(|_| format!("unsafe control char in label for loop {}", rec.id))?;
         validate_prompt(&rec.prompt).map_err(|_| format!("invalid prompt for loop {}", rec.id))?;
 
-        let count = tab_counts.entry(rec.binding.tab_id.as_str()).or_insert(0);
+        let count = tab_counts
+            .entry(TabKey::from_binding(&rec.binding))
+            .or_insert(0);
         *count += 1;
         if *count > MAX_LOOPS_PER_TAB {
             return Err(format!("too many loops on tab {}", rec.binding.tab_id));

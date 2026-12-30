@@ -2167,7 +2167,11 @@ fn run_loop_scheduler(
                 .engine()
                 .list()
                 .iter()
-                .filter(|r| r.binding.tab_id == obs.tab_id)
+                .filter(|r| {
+                    r.binding.channel == obs.channel
+                        && r.binding.profile == obs.profile
+                        && r.binding.tab_id == obs.tab_id
+                })
                 .map(|r| (r.id.clone(), r.missed_count, r.waiting_reason.clone()))
                 .collect();
             let Ok(decisions) = driver.engine_mut().on_tick(now_ms, &obs) else {
@@ -2186,7 +2190,11 @@ fn run_loop_scheduler(
                 .engine()
                 .list()
                 .iter()
-                .filter(|r| r.binding.tab_id == obs.tab_id)
+                .filter(|r| {
+                    r.binding.channel == obs.channel
+                        && r.binding.profile == obs.profile
+                        && r.binding.tab_id == obs.tab_id
+                })
                 .any(|r| {
                     before_meta
                         .iter()
