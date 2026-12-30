@@ -80,7 +80,7 @@ fn read_limits(shared: &SharedLimits) -> Limits {
 const LOOK_FOR_CALLER: Duration = Duration::from_millis(250);
 
 /// Maximum size of a single line-delimited JSON request (1 MiB).
-const MAX_LINE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 /// Maximum concurrent client handler threads accepted by the server.
 const MAX_ACTIVE_CLIENTS: usize = 32;

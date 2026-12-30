@@ -33,7 +33,7 @@ impl Outcome {
     }
 
     /// What an error of a window says that has no field for it (before #354).
-    fn of_an_older_window(error: &str) -> Self {
+    pub(crate) fn of_an_older_window(error: &str) -> Self {
         let nothing = ["nothing was done", "nothing was typed"];
         let certain = nothing.iter().any(|said| error.ends_with(said));
         let doubt = [
