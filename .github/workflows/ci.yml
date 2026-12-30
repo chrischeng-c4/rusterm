@@ -25,7 +25,7 @@ concurrency:
 jobs:
   # What needs no macOS runs first and for every change, also in documents.
   linux:
-    name: "linux: fmt, names"
+    name: "linux: fmt, names, docs"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -40,6 +40,9 @@ jobs:
       - name: Look for the old name of the app
         if: ${{ !cancelled() }}
         run: ./scripts/ci-names.sh
+      - name: Check docs index and links
+        if: ${{ !cancelled() }}
+        run: ./scripts/ci-docs.sh
 
   files:
     name: "files: only documents?"
