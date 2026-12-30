@@ -4,9 +4,9 @@
 //! keeping separate tables and lifecycle from the mailbox.
 
 use super::model::{
-    bindings_match_lifecycle, strict_ids_equal, validate_binding, validate_id,
-    work_kind_matches_revision, DecisionRecord, DeliveryRecord, ReceiptError, ReportKind,
-    ReviewVerdict, TaskRecord, TaskState,
+    bindings_match_lifecycle, strict_ids_equal, validate_binding, validate_hex_digest, validate_id,
+    work_kind_matches_revision, AssignRequest, DecisionRecord, DeliveryRecord, ReceiptError,
+    ReportKind, ReviewRequest, ReviewVerdict, SubmitReportRequest, TaskRecord, TaskState,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -589,8 +589,201 @@ impl StoreSnapshot {
                 }
             }
         }
+
+        // 5. Validate every idempotency record: uniqueness, scope, op_kind, immutable
+        //    entity bindings, and exact canonical request fingerprint match.
+        let mut seen_idem: BTreeSet<(&str, &str, &str, &str, &str)> = BTreeSet::new();
+        for rec in &self.idempotency {
+            if validate_id(&rec.profile_id).is_err()
+                || validate_id(&rec.workspace_key).is_err()
+                || validate_id(&rec.caller_tab_id).is_err()
+                || validate_id(&rec.key).is_err()
+                || validate_hex_digest(&rec.entry.fingerprint, Some(64)).is_err()
+            {
+                return Err(ReceiptError::StoreCorrupt);
+            }
+            let scope_key = (
+                rec.profile_id.as_str(),
+                rec.workspace_key.as_str(),
+                rec.caller_tab_id.as_str(),
+                rec.op_kind.as_str(),
+                rec.key.as_str(),
+            );
+            if !seen_idem.insert(scope_key) {
+                return Err(ReceiptError::StoreCorrupt);
+            }
+
+            match rec.op_kind.as_str() {
+                "assign" => {
+                    let resp: TaskRecord = serde_json::from_str(&rec.entry.response_json)
+                        .map_err(|_| ReceiptError::StoreCorrupt)?;
+                    if resp.profile_id != rec.profile_id
+                        || resp.workspace_key != rec.workspace_key
+                        || resp.intended_console_tab_id != rec.caller_tab_id
+                        || resp.state != TaskState::Assigned
+                        || resp.version != 1
+                        || resp.latest_delivery_id.is_some()
+                        || resp.latest_decision_id.is_some()
+                    {
+                        return Err(ReceiptError::StoreCorrupt);
+                    }
+                    let Some(task) = self.get_task(&rec.profile_id, &resp.task_id) else {
+                        return Err(ReceiptError::StoreCorrupt);
+                    };
+                    if task.assignment_id != resp.assignment_id
+                        || task.profile_id != resp.profile_id
+                        || task.workspace_key != resp.workspace_key
+                        || task.worker_tab_id != resp.worker_tab_id
+                        || task.intended_console_tab_id != resp.intended_console_tab_id
+                        || task.server_work_root != resp.server_work_root
+                        || task.work_kind != resp.work_kind
+                        || task.binding != resp.binding
+                        || task.summary != resp.summary
+                        || task.created_at_ms != resp.created_at_ms
+                    {
+                        return Err(ReceiptError::StoreCorrupt);
+                    }
+                    let fp_ok =
+                        [None, Some(rec.caller_tab_id.clone())]
+                            .into_iter()
+                            .any(|claimed| {
+                                let req = AssignRequest {
+                                    idempotency_key: rec.key.clone(),
+                                    task_id: resp.task_id.clone(),
+                                    assignment_id: resp.assignment_id.clone(),
+                                    worker_tab_id: resp.worker_tab_id.clone(),
+                                    work_kind: resp.work_kind,
+                                    summary: resp.summary.clone(),
+                                    claimed_caller_tab_id: claimed,
+                                    now_ms: resp.created_at_ms,
+                                };
+                                canonical_fingerprint_hex(&(
+                                    &req,
+                                    &resp.server_work_root,
+                                    &resp.binding,
+                                ))
+                                .is_ok_and(|fp| fp.eq_ignore_ascii_case(&rec.entry.fingerprint))
+                            });
+                    if !fp_ok {
+                        return Err(ReceiptError::StoreCorrupt);
+                    }
+                }
+                "submit" => {
+                    let resp: DeliveryRecord = serde_json::from_str(&rec.entry.response_json)
+                        .map_err(|_| ReceiptError::StoreCorrupt)?;
+                    if resp.returned_terminal || resp.worker_tab_id != rec.caller_tab_id {
+                        return Err(ReceiptError::StoreCorrupt);
+                    }
+                    let Some(task) = self.get_task(&rec.profile_id, &resp.task_id) else {
+                        return Err(ReceiptError::StoreCorrupt);
+                    };
+                    let Some(stored_d) = self.get_delivery(&rec.profile_id, &resp.delivery_id)
+                    else {
+                        return Err(ReceiptError::StoreCorrupt);
+                    };
+                    if task.workspace_key != rec.workspace_key
+                        || stored_d.task_id != resp.task_id
+                        || stored_d.assignment_id != resp.assignment_id
+                        || stored_d.report_kind != resp.report_kind
+                        || stored_d.author_agent != resp.author_agent
+                        || stored_d.worker_tab_id != resp.worker_tab_id
+                        || stored_d.binding != resp.binding
+                        || stored_d.checked_revision != resp.checked_revision
+                        || stored_d.pr_hint != resp.pr_hint
+                        || stored_d.checks != resp.checks
+                        || stored_d.evidence_refs != resp.evidence_refs
+                        || stored_d.unverified_parts != resp.unverified_parts
+                        || stored_d.summary != resp.summary
+                        || stored_d.reported_at_ms != resp.reported_at_ms
+                    {
+                        return Err(ReceiptError::StoreCorrupt);
+                    }
+                    let fp_ok =
+                        [None, Some(rec.caller_tab_id.clone())]
+                            .into_iter()
+                            .any(|claimed| {
+                                let req = SubmitReportRequest {
+                                    idempotency_key: rec.key.clone(),
+                                    task_id: resp.task_id.clone(),
+                                    assignment_id: resp.assignment_id.clone(),
+                                    delivery_id: resp.delivery_id.clone(),
+                                    report_kind: resp.report_kind,
+                                    checked_revision: resp.checked_revision.clone(),
+                                    pr_hint: resp.pr_hint.clone(),
+                                    checks: resp.checks.clone(),
+                                    evidence_refs: resp.evidence_refs.clone(),
+                                    unverified_parts: resp.unverified_parts.clone(),
+                                    summary: resp.summary.clone(),
+                                    claimed_caller_tab_id: claimed,
+                                    now_ms: resp.reported_at_ms,
+                                };
+                                canonical_fingerprint_hex(&req)
+                                    .is_ok_and(|fp| fp.eq_ignore_ascii_case(&rec.entry.fingerprint))
+                            });
+                    if !fp_ok {
+                        return Err(ReceiptError::StoreCorrupt);
+                    }
+                }
+                "review" => {
+                    let resp: DecisionRecord = serde_json::from_str(&rec.entry.response_json)
+                        .map_err(|_| ReceiptError::StoreCorrupt)?;
+                    if resp.reviewer_tab_id != rec.caller_tab_id {
+                        return Err(ReceiptError::StoreCorrupt);
+                    }
+                    let Some(task) = self.get_task(&rec.profile_id, &resp.task_id) else {
+                        return Err(ReceiptError::StoreCorrupt);
+                    };
+                    let Some(stored_dec) = self.get_decision(&rec.profile_id, &resp.decision_id)
+                    else {
+                        return Err(ReceiptError::StoreCorrupt);
+                    };
+                    if task.workspace_key != rec.workspace_key || stored_dec != &resp {
+                        return Err(ReceiptError::StoreCorrupt);
+                    }
+                    let fp_ok =
+                        [None, Some(rec.caller_tab_id.clone())]
+                            .into_iter()
+                            .any(|claimed| {
+                                let req = ReviewRequest {
+                                    idempotency_key: rec.key.clone(),
+                                    decision_id: resp.decision_id.clone(),
+                                    task_id: resp.task_id.clone(),
+                                    assignment_id: resp.assignment_id.clone(),
+                                    delivery_id: resp.delivery_id.clone(),
+                                    reviewed_revision_key: resp.reviewed_revision_key.clone(),
+                                    verdict: resp.verdict,
+                                    reason_code: resp.reason_code.clone(),
+                                    note: resp.note.clone(),
+                                    current_workspace_console_tab_id: Some(
+                                        resp.reviewer_tab_id.clone(),
+                                    ),
+                                    claimed_caller_tab_id: claimed,
+                                    now_ms: resp.decided_at_ms,
+                                };
+                                canonical_fingerprint_hex(&req)
+                                    .is_ok_and(|fp| fp.eq_ignore_ascii_case(&rec.entry.fingerprint))
+                            });
+                    if !fp_ok {
+                        return Err(ReceiptError::StoreCorrupt);
+                    }
+                }
+                _ => return Err(ReceiptError::StoreCorrupt),
+            }
+        }
         Ok(())
     }
+}
+
+fn canonical_fingerprint_hex<T: Serialize>(value: &T) -> Result<String, ReceiptError> {
+    let bytes = serde_json::to_vec(value).map_err(|_| ReceiptError::StoreCorrupt)?;
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    Ok(out)
 }
 
 /// Backend-agnostic transactional persistence contract for task receipts.
@@ -750,6 +943,7 @@ impl ReceiptStore for MemoryStore {
         F: FnOnce(&mut StoreSnapshot) -> Result<T, ReceiptError>,
     {
         let mut guard = self.healthy_guard()?;
+        guard.validate_consistency()?;
         let mut staged = guard.clone();
         let value = f(&mut staged)?;
         staged.validate_consistency()?;

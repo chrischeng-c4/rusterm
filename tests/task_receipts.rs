@@ -8307,7 +8307,11 @@ fn idempotency_snapshot_corruption_rejected_and_historical_replay_preserved() {
     missing_task.task_id = "missing-task-id".to_owned();
     let missing_task_json = serde_json::to_string(&missing_task).expect("missing task json");
 
-    type CorruptCase = (&'static str, &'static str, Box<dyn FnOnce(&mut StoreSnapshot)>);
+    type CorruptCase = (
+        &'static str,
+        &'static str,
+        Box<dyn FnOnce(&mut StoreSnapshot)>,
+    );
     let cases: Vec<CorruptCase> = vec![
         (
             "review response swapped",
@@ -8434,7 +8438,10 @@ fn idempotency_snapshot_corruption_rejected_and_historical_replay_preserved() {
         mutate(&mut corrupt_snap);
         let raw_corrupt = serde_json::to_string(&corrupt_snap).expect("serialize corrupt");
         assert_eq!(corrupt_snap.schema_version, 1, "case '{label}'");
-        assert_ne!(raw_corrupt, base_json, "case '{label}' must actually mutate snapshot");
+        assert_ne!(
+            raw_corrupt, base_json,
+            "case '{label}' must actually mutate snapshot"
+        );
 
         if !matches!(
             MemoryStore::restore_from_json(&raw_corrupt),
