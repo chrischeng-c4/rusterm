@@ -18971,4 +18971,115 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn confirm_must_not_mint_new_auth_after_pre_enter_open_here_then_clear_aba() {
+        use crate::loops::{
+            AttemptOutcome, FileLoopStore, LoopEngine, LoopStore, LoopTabPort, QuestionState,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("ask-pre-enter-aba");
+        let file_store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        let sub = state.register_subscriber();
+        state.set_asking(vec![]);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-ask-pre-aba".to_owned()))),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let term = Arc::clone(managed.transport.terminal());
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &file_store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-ask-pre-aba",
+            "ask-pre-aba",
+            60_000,
+        );
+
+        let (save2_tx, save2_rx) = std::sync::mpsc::sync_channel(1);
+        let (save2_rel_tx, save2_rel_rx) = std::sync::mpsc::sync_channel(1);
+        let paused_store = Arc::new(PauseNthSaveStore::new(
+            file_store.clone(),
+            2,
+            save2_tx,
+            save2_rel_rx,
+        ));
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = Arc::clone(&paused_store) as Arc<dyn LoopStore>;
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        clock.set_ms(60_000);
+        handle.wake();
+        // Phase 1 paste has succeeded; worker is paused at pre-Enter intent save #2
+        // BEFORE entering confirm (not inside queued CR hook).
+        save2_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker must pause at pre-Enter save #2 after paste succeeded");
+
+        let typed_at_save2 = term.test_input_typed();
+        state.set_asking(vec![info.id]);
+        assert_eq!(port.observe().question, QuestionState::OpenHere);
+        state.set_asking(vec![]);
+        assert_eq!(port.observe().question, QuestionState::None);
+
+        let _ = save2_rel_tx.try_send(());
+        let parked_after = handle.wait_until_parked(Duration::from_secs(2));
+        handle.stop_and_join();
+
+        let typed_after = term.test_input_typed();
+        let seq_after = port.observe().report_seq;
+        let lock_free = state.try_acquire_loop_delivery_lock(info.id).is_some();
+        let raw_loaded = file_store
+            .load()
+            .expect("reload snapshot after pre-Enter ABA");
+        let raw_delivered = raw_loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .map_or(0, |r| {
+                r.attempts
+                    .iter()
+                    .filter(|a| a.outcome == AttemptOutcome::Delivered)
+                    .count()
+            });
+        let raw_has_unknown = raw_loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .is_some_and(|r| {
+                r.attempts
+                    .iter()
+                    .any(|a| a.outcome == AttemptOutcome::UnknownAfterCrash)
+            });
+        let mut recovered = LoopEngine::new();
+        recovered
+            .recover_after_restart(raw_loaded.snapshot)
+            .expect("recover snapshot after pre-Enter ABA");
+        let pending_review = recovered.get(&loop_id).expect("loop").pending_review;
+        let next_wake = recovered.next_wake_ms(120_000);
+        state.remove_subscriber(&sub);
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            parked_after,
+            "scheduler must return to parked state after pre-Enter ABA refusal"
+        );
+        assert_eq!(
+            typed_after, typed_at_save2,
+            "confirm must NOT mint a fresh AuthEpochGuard and send CR after pre-Enter OpenHere -> None ABA"
+        );
+        assert_eq!(seq_after, before.report_seq);
+        assert_eq!(raw_delivered, 0);
+        assert!(raw_has_unknown && pending_review && next_wake.is_none());
+        assert!(lock_free);
+    }
 }
