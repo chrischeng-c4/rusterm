@@ -469,3 +469,82 @@ fn slugifies_headings_with_punctuation_code_and_unicode() {
         );
     }
 }
+
+#[test]
+fn ignores_links_outside_all_documents_section() {
+    let repo = TempRepo::new("outside-all-docs");
+    repo.write(
+        "docs/README.md",
+        "## Start here\n\n- [Alpha](alpha.md) — intro\n\n## All documents\n\n- [Beta](beta.md) — `active` — Beta summary.\n",
+    );
+    repo.write("docs/alpha.md", "# Alpha\n");
+    repo.write("docs/beta.md", "# Beta\n");
+    let errors = check_index(&repo.0);
+    assert_eq!(
+        errors,
+        vec!["docs/README.md: missing entry for docs/alpha.md"]
+    );
+}
+
+#[test]
+fn requires_status_and_summary_in_all_documents_entries() {
+    let repo = TempRepo::new("entry-format");
+    repo.write(
+        "docs/README.md",
+        "## All documents\n\n- [Alpha](alpha.md)\n- [Beta](beta.md) — `active` —\n- [Gamma](gamma.md) — `active` — Gamma summary.\n",
+    );
+    repo.write("docs/alpha.md", "# Alpha\n");
+    repo.write("docs/beta.md", "# Beta\n");
+    repo.write("docs/gamma.md", "# Gamma\n");
+    let errors = check_index(&repo.0);
+    assert_eq!(
+        errors,
+        vec![
+            "docs/README.md:3: entry for docs/alpha.md must include status and summary",
+            "docs/README.md:4: entry for docs/beta.md must include status and summary",
+        ]
+    );
+}
+
+#[test]
+fn detects_broken_reference_links() {
+    let repo = TempRepo::new("ref-links");
+    repo.write(
+        "docs/README.md",
+        "See [ok][good], [bad][missing], and [shortcut].\n\n[good]: architecture.md\n[missing]: nope.md\n[shortcut]: also-nope.md#sec\n",
+    );
+    repo.write("docs/architecture.md", "# Architecture\n");
+    let errors = check_links(&repo.0, &CHECKED_LINK_DOCS);
+    assert_eq!(
+        errors,
+        vec![
+            "docs/README.md:1: broken relative link `nope.md`",
+            "docs/README.md:1: broken relative link `also-nope.md#sec`",
+        ]
+    );
+}
+
+#[test]
+fn ignores_html_anchors_inside_inline_code() {
+    let anchors = collect_anchors("Use `<a id=\"gone\"></a>` or `name=\"nope\"` in docs.\n");
+    assert!(!anchors.contains("gone"), "{anchors:?}");
+    assert!(!anchors.contains("nope"), "{anchors:?}");
+}
+
+#[test]
+fn accepts_setext_headings_and_percent_encoded_unicode_anchors() {
+    let repo = TempRepo::new("setext-percent");
+    repo.write(
+        "docs/README.md",
+        "- [One](architecture.md#title-one)\n- [Two](architecture.md#section-two)\n- [Zh](architecture.md#%E6%AD%A3%E5%BC%8F%E7%89%88)\n- [Bad](architecture.md#not-a-heading)\n",
+    );
+    repo.write(
+        "docs/architecture.md",
+        "Title One\n===\n\nSection Two\n---\n\n# 正式版\n\n---\n",
+    );
+    let errors = check_links(&repo.0, &CHECKED_LINK_DOCS);
+    assert_eq!(
+        errors,
+        vec!["docs/README.md:4: broken anchor `not-a-heading` in `architecture.md#not-a-heading`"]
+    );
+}
