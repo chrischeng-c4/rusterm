@@ -1393,6 +1393,10 @@ mod agent_tests;
 pub(crate) mod fake_claude;
 
 #[cfg(test)]
+#[path = "../tests/support/fake_agy.rs"]
+pub(crate) mod fake_agy;
+
+#[cfg(test)]
 mod tests {
     use super::fake_claude::FakeClaude;
     use super::*;

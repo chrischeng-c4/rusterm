@@ -6,9 +6,7 @@ use crate::terminal::{program_status_from_vt, snapshot_from_vt};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-#[path = "../tests/support/fake_agy.rs"]
-mod fake_agy;
-use fake_agy::FakeAgy;
+use super::fake_agy::FakeAgy;
 
 /// A tab with the stand-in. Time passes only in the pauses.
 struct AgyTab {
@@ -213,7 +211,7 @@ fn a_message_that_agy_shows_as_a_mark_is_recognised() {
     for text in [tall, long] {
         let mut tab = AgyTab::new(FakeAgy::default());
         assert_eq!(tab.send(&text), Answer::Sent(Draft::None));
-        assert_eq!(tab.agy.sent, [text]);
+        assert_eq!(tab.agy.sent, [text.as_str()]);
     }
 }
 
@@ -602,4 +600,185 @@ fn a_lost_answer_to_a_write_is_not_known() {
         assert_eq!(answer.not_sent().expect("why").1, Outcome::Unknown);
         assert_eq!(tab.writes.len(), lost, "{:?}", tab.writes);
     }
+}
+
+#[test]
+fn a_message_is_sent_with_one_or_more_background_tasks() {
+    let t1 = "  ● [19:33:52] cargoq test --lib … running".to_owned();
+    let t2 = "  ● [19:34:05] cargoq clippy --workspace … running".to_owned();
+    for (cols, tasks) in [
+        (80, vec![]),
+        (80, vec![t1.clone()]),
+        (80, vec![t1.clone(), t2.clone()]),
+        (40, vec![t1.clone()]),
+        (30, vec![t1]),
+    ] {
+        let mut agy = FakeAgy::default();
+        agy.columns = cols;
+        agy.tasks = tasks;
+        let mut tab = AgyTab::new(agy);
+        assert_eq!(tab.send("hello"), Answer::Sent(Draft::None), "cols={cols}");
+        assert_eq!(tab.agy.sent, ["hello"]);
+    }
+}
+
+#[test]
+fn a_task_ending_between_two_looks_still_delivers() {
+    let mut agy = FakeAgy::default();
+    agy.columns = 80;
+    agy.tasks = vec!["  ● [19:33:52] cargoq test --lib … running".to_owned()];
+    let mut tab = AgyTab::new(agy);
+    tab.during = Some(|tab, pause| {
+        if pause == 1 {
+            tab.agy.tasks.clear();
+        }
+    });
+    assert_eq!(tab.send("after task"), Answer::Sent(Draft::None));
+    assert_eq!(tab.agy.sent, ["after task"]);
+}
+
+#[test]
+fn background_tasks_keep_draft_shell_question_and_unknown_checks() {
+    let task = vec!["  ● [19:33:52] cargoq test --lib … running".to_owned()];
+
+    // Draft in the box is never overwritten.
+    let mut agy = FakeAgy::default();
+    agy.columns = 80;
+    agy.tasks = task.clone();
+    agy.key(b"mine");
+    held_back(&mut AgyTab::new(agy), Why::DraftThere);
+
+    // Shell mode is still refused.
+    let mut agy = FakeAgy::default();
+    agy.columns = 80;
+    agy.tasks = task.clone();
+    agy.key(b"!");
+    held_back(&mut AgyTab::new(agy), Why::ShellMode);
+
+    // Question is still refused.
+    let mut agy = FakeAgy::default();
+    agy.columns = 80;
+    agy.tasks = task.clone();
+    agy.asks = Some("permission");
+    held_back(&mut AgyTab::new(agy), Why::Question);
+
+    // Unrecognized task row is refused.
+    let mut agy = FakeAgy::default();
+    agy.columns = 80;
+    agy.tasks = vec!["  unrecognized dialog line".to_owned()];
+    held_back(&mut AgyTab::new(agy), Why::NoBox);
+
+    // Unrecognized footer behind task list is refused.
+    let mut agy = FakeAgy::default();
+    agy.columns = 80;
+    agy.tasks = task;
+    agy.task_footer = Some("press ctrl+c again to exit".to_owned());
+    held_back(&mut AgyTab::new(agy), Why::NoBox);
+}
+
+#[test]
+fn a_tall_message_with_overflow_indicator_is_sent_once() {
+    // 14 lines with box cap 13 -> `↑ 1 more lines`; 17 lines -> `↑ 4 more lines`.
+    for (line_count, dim, tasks, cols) in [
+        (14, false, false, 80),
+        (14, true, false, 80),
+        (17, false, false, 80),
+        (14, false, true, 80),
+        (14, false, false, 40),
+    ] {
+        let text = (1..=line_count)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut agy = FakeAgy::default();
+        agy.columns = cols;
+        agy.max_box_rows = Some(13);
+        agy.dim_overflow = dim;
+        if tasks {
+            agy.tasks = vec!["  ● [19:33:52] cargoq test --lib … running".to_owned()];
+        }
+        let mut tab = AgyTab::new(agy);
+        assert_eq!(
+            tab.send(&text),
+            Answer::Sent(Draft::None),
+            "lines={line_count} dim={dim} tasks={tasks} cols={cols}"
+        );
+        assert_eq!(tab.agy.sent, [text.as_str()]);
+        assert_eq!(tab.writes.iter().filter(|w| *w == ENTER).count(), 1);
+    }
+}
+
+#[test]
+fn a_tall_wrapped_chinese_message_is_sent_once() {
+    let long_cjk = "這是一段很長的中文測試訊息用來確認輸入框折行後的每一行都能精確比對並送出";
+    let text = format!(
+        "標題行一\n{long_cjk}\n行三\n行四\n行五\n行六\n行七\n行八\n行九\n行十\n行十一\n行十二"
+    );
+    for (cols, right_margin, wrap_words) in [
+        (80, 0, false),
+        (80, 2, false),
+        (50, 0, false),
+        (40, 1, false),
+        (40, 0, true),
+    ] {
+        let mut agy = FakeAgy::default();
+        agy.columns = cols;
+        agy.max_box_rows = Some(10);
+        agy.right_margin = right_margin;
+        agy.wrap_words = wrap_words;
+        let mut tab = AgyTab::new(agy);
+        assert_eq!(
+            tab.send(&text),
+            Answer::Sent(Draft::None),
+            "cols={cols} margin={right_margin} word={wrap_words}"
+        );
+        assert_eq!(tab.agy.sent, [text.as_str()]);
+    }
+}
+
+#[test]
+fn a_tall_message_mismatch_gets_no_enter() {
+    let text = (1..=14)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // Hidden line count off by +1 or -1.
+    for delta in [1, -1] {
+        let mut agy = FakeAgy::default();
+        agy.columns = 80;
+        agy.max_box_rows = Some(12);
+        agy.hidden_delta = delta;
+        let mut tab = AgyTab::new(agy);
+        assert_eq!(tab.send(&text), not(Why::NotShown), "delta={delta}");
+        assert_eq!(tab.writes.len(), 1, "no Enter for delta={delta}");
+        assert!(tab.agy.sent.is_empty());
+    }
+
+    // One visible line differs by a single character.
+    let mut agy = FakeAgy::default();
+    agy.columns = 80;
+    agy.max_box_rows = Some(13);
+    agy.tamper_visible = Some((5, "line X".to_owned()));
+    let mut tab = AgyTab::new(agy);
+    assert_eq!(tab.send(&text), not(Why::NotShown));
+    assert_eq!(tab.writes.len(), 1);
+    assert!(tab.agy.sent.is_empty());
+
+    // User's tall draft already showing `↑ N more lines` before paste.
+    let mut agy = FakeAgy::default();
+    agy.columns = 80;
+    agy.max_box_rows = Some(13);
+    agy.paste(&text);
+    held_back(&mut AgyTab::new(agy), Why::DraftThere);
+
+    // Question appears after the tall message is pasted.
+    let mut agy = FakeAgy::default();
+    agy.columns = 80;
+    agy.max_box_rows = Some(13);
+    agy.asks_after_paste = true;
+    let mut tab = AgyTab::new(agy);
+    assert_eq!(tab.send(&text), not(Why::QuestionBehind));
+    assert_eq!(tab.writes.len(), 1);
+    assert_eq!(tab.agy.allowed, 0);
 }

@@ -2911,3 +2911,278 @@ fn review9_1_late_lock_backs_off_when_saved_queue_exists() {
     assert_eq!(loaded_c.queued[0].raw_message, "from-a");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn agy_queue_reads_box_with_tasks_and_tall_draft() {
+    use crate::deliver::fake_agy::FakeAgy;
+    use crate::terminal::snapshot_from_vt;
+
+    // 0, 1, and multiple tasks on empty box -> Empty.
+    for tasks in [
+        vec![],
+        vec!["  ● [19:33:52] cargoq test --lib … running".to_owned()],
+        vec![
+            "  ● [19:33:52] cargoq test --lib … running".to_owned(),
+            "  ● [19:34:05] cargoq clippy … running".to_owned(),
+        ],
+    ] {
+        let mut agy = FakeAgy::default();
+        agy.columns = 80;
+        agy.tasks = tasks;
+        let snap = snapshot_from_vt(80, 30, agy.screen().as_bytes());
+        assert_eq!(read_box_state(Program::Agy, &snap), BoxCheck::Empty);
+    }
+
+    // Tall draft with `↑ 1 more lines` -> HasDraft (never Empty).
+    let mut agy = FakeAgy::default();
+    agy.columns = 80;
+    agy.max_box_rows = Some(13);
+    agy.paste(
+        &(1..=14)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let snap = snapshot_from_vt(80, 30, agy.screen().as_bytes());
+    assert_eq!(read_box_state(Program::Agy, &snap), BoxCheck::HasDraft);
+
+    // Unrecognized task list -> Unreadable.
+    let mut agy = FakeAgy::default();
+    agy.columns = 80;
+    agy.tasks = vec!["  not a task row".to_owned()];
+    let snap = snapshot_from_vt(80, 30, agy.screen().as_bytes());
+    assert_eq!(read_box_state(Program::Agy, &snap), BoxCheck::Unreadable);
+}
+
+#[test]
+fn agy_queue_delivers_with_tasks_and_tall_message_without_stalling() {
+    use crate::deliver::fake_agy::FakeAgy;
+    use crate::terminal::{program_status_from_vt, snapshot_from_vt};
+
+    struct AgyQueueTransport {
+        agy: Mutex<FakeAgy>,
+        typed: std::sync::atomic::AtomicU64,
+    }
+
+    impl SessionTransport for AgyQueueTransport {
+        fn write_user(&self, bytes: &[u8]) -> std::io::Result<()> {
+            self.typed.fetch_add(1, Ordering::AcqRel);
+            self.agy.lock().unwrap().key(bytes);
+            Ok(())
+        }
+        fn send_control_input(&self, _: &str, _: bool) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn resize(&self, _: u16, _: u16, _: u16, _: u16) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn scroll(&self, _: i32) {}
+        fn scroll_to_bottom(&self) {}
+        fn snapshot(&self) -> Arc<Snapshot> {
+            let agy = self.agy.lock().unwrap();
+            Arc::new(snapshot_from_vt(
+                agy.columns as u16,
+                30,
+                agy.screen().as_bytes(),
+            ))
+        }
+        fn fresh_snapshot(&self) -> std::io::Result<Arc<Snapshot>> {
+            Ok(self.snapshot())
+        }
+        fn tail_lines(&self, _: usize) -> Vec<String> {
+            Vec::new()
+        }
+        fn text_between(
+            &self,
+            _: crate::terminal::Position,
+            _: crate::terminal::Position,
+        ) -> String {
+            String::new()
+        }
+        fn copy_between(
+            &self,
+            _: crate::terminal::Position,
+            _: crate::terminal::Position,
+            done: CopyDone,
+        ) {
+            done(Some(String::new()));
+        }
+        fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
+            let agy = self.agy.lock().unwrap();
+            (None, program_status_from_vt(agy.screen().as_bytes()))
+        }
+        fn acknowledge_status(&self) {}
+        fn prompt(&self) -> Prompt {
+            Prompt::Busy
+        }
+        fn type_at_prompt(&self, _: &str) -> std::io::Result<Prompt> {
+            Ok(Prompt::Busy)
+        }
+        fn pid(&self) -> Option<u32> {
+            None
+        }
+        fn terminate(&self) {}
+        fn wait(&self) {}
+        fn user_input_seq(&self) -> u64 {
+            self.typed.load(Ordering::Acquire)
+        }
+        fn search(&self, _: &str, done: SearchDone) {
+            done(Some(Vec::new()));
+        }
+        fn scroll_to_match(&self, _: &str, _: SearchMatch) -> Option<SearchMatch> {
+            None
+        }
+        fn clear_scrollback(&self) -> bool {
+            false
+        }
+        fn follow_match(&self, _: &str, _: SearchMatch, done: FollowDone) {
+            done(None);
+        }
+        fn clear_later(&self, done: ClearDone) {
+            done(false);
+        }
+        fn write_checked(&self, _: usize, _: MakeSteps, done: SentDone) -> std::io::Result<()> {
+            done(false);
+            Ok(())
+        }
+        fn deliver(&self, message: deliver::Message) -> deliver::Answer {
+            struct Handle<'a>(&'a AgyQueueTransport);
+            impl deliver::Tab for Handle<'_> {
+                fn look(&mut self) -> std::io::Result<crate::transport::Now> {
+                    let (exit, status) = self.0.program_status();
+                    Ok(crate::transport::Now {
+                        screen: self.0.snapshot(),
+                        exit,
+                        status,
+                        typed: self.0.user_input_seq(),
+                    })
+                }
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+                    self.0.write_user(bytes)
+                }
+                fn pause(&mut self, d: Duration) -> std::io::Result<()> {
+                    std::thread::sleep(d);
+                    Ok(())
+                }
+                fn now(&self) -> Instant {
+                    Instant::now()
+                }
+                fn half_written(&self) -> bool {
+                    false
+                }
+                fn at_prompt(&mut self) -> bool {
+                    false
+                }
+                fn to_bottom(&mut self) {}
+            }
+            deliver::try_now(&mut Handle(self), &message)
+        }
+        fn hold_input(&self, _: Hold) {}
+        fn drop_input(&self) {}
+        fn flush(&self, _: Instant) -> bool {
+            true
+        }
+        fn logical_line(&self, _: usize) -> Option<LogicalLine> {
+            None
+        }
+        fn set_shown(&self, _: bool) {}
+        fn sync_state(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn is_current(&self) -> bool {
+            true
+        }
+    }
+
+    let idle_agy = TabState {
+        exists: true,
+        program: Program::Agy,
+        reported: true,
+        status: Status::Idle,
+        exited: false,
+        live: Some(42),
+    };
+    let working_agy = TabState {
+        status: Status::Running,
+        ..idle_agy
+    };
+
+    let mut agy = FakeAgy::default();
+    agy.columns = 80;
+    agy.max_box_rows = Some(13);
+    agy.tasks = vec!["  ● [19:33:52] cargoq test --lib … running".to_owned()];
+    let transport = AgyQueueTransport {
+        agy: Mutex::new(agy),
+        typed: std::sync::atomic::AtomicU64::new(0),
+    };
+
+    let tall_text = (1..=14)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut m1 = sample(1, "agy-tab", Some(1), &tall_text);
+    m1.formatted = tall_text.clone();
+    m1.expected_program = ProgramKind::Agy;
+    m1.expected_live = Some(42);
+    let mut m2 = sample(2, "agy-tab", Some(1), "follow up");
+    m2.formatted = "follow up".to_owned();
+    m2.expected_program = ProgramKind::Agy;
+    m2.expected_live = Some(42);
+
+    let mut q = MsgQueue::default();
+    q.enqueue(m1.clone()).unwrap();
+    q.enqueue(m2.clone()).unwrap();
+    let now = Instant::now();
+
+    // Deliver #1 (tall message while a background task is running).
+    let d1 = start_next(&mut q, "agy-tab", idle_agy, now).expect("m1 handed over");
+    let msg1 = deliver::Message {
+        text: d1.formatted.clone(),
+        paste: false,
+        call: crate::control::Call::default(),
+        came: now,
+        whom: For::Anyone,
+        met: deliver::Met::default(),
+    };
+    let ans1 = deliver::deliver_until_if(&transport, &msg1, now + Duration::from_secs(5), || false);
+    assert_eq!(
+        ans1,
+        DeliverOr::Answer(deliver::Answer::Sent(deliver::Draft::None))
+    );
+    finish_delivered(&mut q, "agy-tab", &d1, now);
+    // Simulate agy reporting working then returning to idle.
+    q.apply_event(
+        "agy-tab",
+        StepEvent::Tick,
+        working_agy,
+        now + Duration::from_secs(1),
+    );
+    q.apply_event(
+        "agy-tab",
+        StepEvent::Tick,
+        idle_agy,
+        now + Duration::from_secs(2),
+    );
+
+    // Deliver #2 right behind #1 — must not stall!
+    let d2 = start_next(&mut q, "agy-tab", idle_agy, now + Duration::from_secs(2))
+        .expect("m2 handed over");
+    let msg2 = deliver::Message {
+        text: d2.formatted.clone(),
+        paste: false,
+        call: crate::control::Call::default(),
+        came: now + Duration::from_secs(2),
+        whom: For::Anyone,
+        met: deliver::Met::default(),
+    };
+    let ans2 = deliver::deliver_until_if(&transport, &msg2, now + Duration::from_secs(7), || false);
+    assert_eq!(
+        ans2,
+        DeliverOr::Answer(deliver::Answer::Sent(deliver::Draft::None))
+    );
+    finish_delivered(&mut q, "agy-tab", &d2, now + Duration::from_secs(3));
+
+    let sent = transport.agy.lock().unwrap().sent.clone();
+    assert_eq!(sent, vec![tall_text, "follow up".to_owned()]);
+    assert!(q.list_for_tab("agy-tab").is_empty());
+}

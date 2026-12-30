@@ -32,6 +32,33 @@ pub struct FakeAgy {
     pub sent: Vec<String>,
     /// Enter at a question: what is chosen there allows.
     pub allowed: usize,
+    /// Background task rows drawn between the input box and a second edge, as
+    /// `agy` 1.6.5 drew them (#512). Each entry should include `● [HH:MM:SS] …`.
+    pub tasks: Vec<String>,
+    /// Optional footer override when tasks are shown (e.g. an unrecognized
+    /// footer or a custom count string).
+    pub task_footer: Option<String>,
+    /// Maximum visible content rows inside the input box. When the wrapped
+    /// message exceeds this, row 0 is replaced with `↑ N more lines`.
+    pub max_box_rows: Option<usize>,
+    /// Columns left unused at the right edge when wrapping inside the box.
+    pub right_margin: usize,
+    /// Wrap on ASCII word boundaries instead of strictly by character width.
+    pub wrap_words: bool,
+    /// Draw the `↑ N more lines` indicator with SGR dim (`\x1b[2m`).
+    pub dim_overflow: bool,
+    /// Shift the displayed `N` in `↑ N more lines` by this amount (to test
+    /// mismatched hidden-line counts).
+    pub hidden_delta: isize,
+    /// Replace one visible line (0-indexed among the visible rows below the
+    /// indicator) to test content-mismatch rejection.
+    pub tamper_visible: Option<(usize, String)>,
+    /// Override the `>` / `!` sign on the first row inside the box.
+    pub sign_override: Option<char>,
+    /// Override the task-list bottom border color with SGR red.
+    pub task_edge_red: bool,
+    /// Skip drawing the second border below the task list.
+    pub no_task_edge: bool,
 }
 
 impl Default for FakeAgy {
@@ -49,6 +76,17 @@ impl Default for FakeAgy {
             other_footer: false,
             sent: Vec::new(),
             allowed: 0,
+            tasks: Vec::new(),
+            task_footer: None,
+            max_box_rows: None,
+            right_margin: 0,
+            wrap_words: false,
+            dim_overflow: false,
+            hidden_delta: 0,
+            tamper_visible: None,
+            sign_override: None,
+            task_edge_red: false,
+            no_task_edge: false,
         }
     }
 }
@@ -126,9 +164,20 @@ impl FakeAgy {
         };
         let mut lines = vec!["  Antigravity CLI 1.6.4".to_owned()];
         for sent in &self.sent {
-            // One row each, so that the box stays where it is.
+            // One row each (clipped by display width), so the cursor row stays exact.
             let sent = format!("> SENT<{}>", sent.replace('\n', "|"));
-            lines.push(sent.chars().take(self.columns - 1).collect());
+            let mut clipped = String::new();
+            let mut used = 0usize;
+            let limit = self.columns.saturating_sub(1);
+            for ch in sent.chars() {
+                let cw = width(ch);
+                if used + cw > limit {
+                    break;
+                }
+                clipped.push(ch);
+                used += cw;
+            }
+            lines.push(clipped);
         }
         let edge = format!("\x1b[38;2;60;64;67m{}\x1b[m", "─".repeat(self.columns));
         let mut cursor = None;
@@ -138,19 +187,53 @@ impl FakeAgy {
             lines.push("  4. No, cancel".into());
         } else {
             let shown = self.mark.clone().unwrap_or_else(|| self.text.clone());
-            let sign = if self.shell { '!' } else { '>' };
+            let sign = self
+                .sign_override
+                .unwrap_or(if self.shell { '!' } else { '>' });
             lines.push(edge.clone());
-            let mut rows: Vec<&str> = shown.split('\n').collect();
-            let hint = format!("{GREY}Auto mode: edits are approved\x1b[m");
-            if shown.is_empty() {
-                // It shows no hint while it works.
-                rows = vec![if self.shell || self.working {
-                    ""
+            let hint_limit = self.columns.saturating_sub(2);
+            let hint_text: String = "Auto mode: edits are approved"
+                .chars()
+                .take(hint_limit)
+                .collect();
+            let hint = format!("{GREY}{hint_text}\x1b[m");
+            let mut overflow_indicator: Option<String> = None;
+            let mut owned_rows: Vec<String> = if shown.is_empty() {
+                vec![if self.shell || self.working {
+                    String::new()
                 } else {
-                    &hint
-                }];
+                    hint
+                }]
+            } else if let Some(max_rows) = self.max_box_rows {
+                let text_width = self.columns.saturating_sub(2 + self.right_margin).max(1);
+                let wrapped = wrap_box_lines(&shown, text_width, self.wrap_words);
+                if wrapped.len() > max_rows && max_rows >= 2 {
+                    let keep = max_rows - 1;
+                    let true_hidden = wrapped.len() - keep;
+                    let shown_hidden = (true_hidden as isize + self.hidden_delta).max(1) as usize;
+                    let label = format!("↑ {shown_hidden} more lines");
+                    overflow_indicator = Some(if self.dim_overflow {
+                        format!("\x1b[2m{label}\x1b[m")
+                    } else {
+                        format!("{GREY}{label}\x1b[m")
+                    });
+                    let mut tail = wrapped[true_hidden..].to_vec();
+                    if let Some((idx, ref replacement)) = self.tamper_visible {
+                        if let Some(slot) = tail.get_mut(idx) {
+                            *slot = replacement.clone();
+                        }
+                    }
+                    tail
+                } else {
+                    wrapped
+                }
+            } else {
+                shown.split('\n').map(str::to_owned).collect()
+            };
+            if let Some(indicator) = overflow_indicator {
+                owned_rows.insert(0, indicator);
             }
-            for (n, row) in rows.iter().enumerate() {
+            for (n, row) in owned_rows.iter().enumerate() {
                 let start = match n {
                     0 => format!("{BLUE}{sign}\x1b[m "),
                     _ => "  ".to_owned(),
@@ -159,18 +242,55 @@ impl FakeAgy {
             }
             let end = match shown.is_empty() {
                 true => 0,
-                false => rows.last().map_or(0, |row| row.chars().map(width).sum()),
+                false => owned_rows
+                    .last()
+                    .map_or(0, |row| row.chars().map(width).sum()),
             };
             cursor = Some((lines.len(), 3 + end));
-            lines.push(edge);
-            let footer = match () {
-                () if self.shell => " activated bash mode · esc to cancel",
-                () if self.working && !self.sent.is_empty() && shown.is_empty() => {
-                    "  Press up to edit queued messages"
+            lines.push(edge.clone());
+            if !self.tasks.is_empty() {
+                for task in &self.tasks {
+                    lines.push(task.clone());
                 }
-                () if self.working => "esc to cancel",
-                () if shown.is_empty() && !self.other_footer => "? for shortcuts",
-                () => "",
+                if !self.no_task_edge {
+                    let task_edge = if self.task_edge_red {
+                        format!("\x1b[31m{}\x1b[m", "─".repeat(self.columns))
+                    } else {
+                        edge
+                    };
+                    lines.push(task_edge);
+                }
+            }
+            let footer = if let Some(ref custom) = self.task_footer {
+                custom.clone()
+            } else {
+                let left = match () {
+                    () if self.shell => " activated bash mode · esc to cancel",
+                    () if self.working && !self.sent.is_empty() && shown.is_empty() => {
+                        "  Press up to edit queued messages"
+                    }
+                    () if self.working => "esc to cancel",
+                    () if shown.is_empty() && !self.other_footer => "? for shortcuts",
+                    () => "",
+                };
+                if self.tasks.is_empty() {
+                    left.to_owned()
+                } else {
+                    let right = format!("{} task(s) · /tasks", self.tasks.len());
+                    let full_right = format!("auto · … · medium · {right}");
+                    if left.is_empty() {
+                        full_right
+                    } else if left.chars().count() + 2 + full_right.chars().count() <= self.columns
+                    {
+                        let gap = self.columns - left.chars().count() - full_right.chars().count();
+                        format!("{left}{}{full_right}", " ".repeat(gap))
+                    } else if left.chars().count() + 2 + right.chars().count() <= self.columns {
+                        let gap = self.columns - left.chars().count() - right.chars().count();
+                        format!("{left}{}{right}", " ".repeat(gap))
+                    } else {
+                        format!("{left}\r\n{right}")
+                    }
+                }
             };
             lines.push(format!("{GREY}{footer}\x1b[m"));
         }
@@ -183,6 +303,77 @@ impl FakeAgy {
             None => out.push_str("\x1b[?25l"),
         }
         out
+    }
+}
+
+fn wrap_box_lines(text: &str, max_width: usize, wrap_words: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for para in text.split('\n') {
+        if para.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        if wrap_words {
+            let mut line = String::new();
+            let mut used = 0usize;
+            for word in para.split(' ') {
+                let ww: usize = word.chars().map(width).sum();
+                if used == 0 {
+                    if ww <= max_width {
+                        line.push_str(word);
+                        used = ww;
+                    } else {
+                        push_wrapped_word(word, max_width, &mut line, &mut used, &mut out);
+                    }
+                } else if used + 1 + ww <= max_width {
+                    line.push(' ');
+                    line.push_str(word);
+                    used += 1 + ww;
+                } else {
+                    out.push(std::mem::take(&mut line));
+                    used = 0;
+                    if ww <= max_width {
+                        line.push_str(word);
+                        used = ww;
+                    } else {
+                        push_wrapped_word(word, max_width, &mut line, &mut used, &mut out);
+                    }
+                }
+            }
+            out.push(line);
+        } else {
+            let mut line = String::new();
+            let mut used = 0usize;
+            for ch in para.chars() {
+                let cw = width(ch);
+                if used > 0 && used + cw > max_width {
+                    out.push(std::mem::take(&mut line));
+                    used = 0;
+                }
+                line.push(ch);
+                used += cw;
+            }
+            out.push(line);
+        }
+    }
+    out
+}
+
+fn push_wrapped_word(
+    word: &str,
+    max_width: usize,
+    line: &mut String,
+    used: &mut usize,
+    out: &mut Vec<String>,
+) {
+    for ch in word.chars() {
+        let cw = width(ch);
+        if *used > 0 && *used + cw > max_width {
+            out.push(std::mem::take(line));
+            *used = 0;
+        }
+        line.push(ch);
+        *used += cw;
     }
 }
 

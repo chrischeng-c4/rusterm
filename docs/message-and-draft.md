@@ -203,7 +203,7 @@ message waits or is refused.
 
 | What the tab shows | What Rusterm does |
 |---|---|
-| Empty box: `>`, the cursor in the third column, and `? for shortcuts` below (`esc to cancel` or `Press up to edit queued messages` while it works) | Pastes the message, sees that the box holds exactly it, and presses Enter |
+| Empty box: `>`, the cursor in the third column, and `? for shortcuts` below (`esc to cancel` or `Press up to edit queued messages` while it works), with or without a background task list below it | Pastes the message, sees that the box holds exactly it, and presses Enter |
 | A text in the box | Does not type |
 | Shell mode | Does not type |
 | `agy` runs in front and has not reported yet (it can ask to trust the folder) | Does not type a text with Enter. The name of the program in front tells: `agy`, or `antigravity`, which the Homebrew command starts |
@@ -221,6 +221,22 @@ after Enter. When that does not show, the answer says that the message may still
 be in the box. A message that `agy` shows as `[Pasted text #1 +N lines]` counts
 when N is its number of lines, and `[Pasted text #1 N chars]` when N is its
 number of letters.
+
+When `agy` 1.6.5 runs one or more background tasks (#512), it draws task rows
+starting with `● ` and a second full-width `─` line below the input box, with
+`N task(s) · /tasks` in the footer. Rusterm reads the box as usual with the same
+checks (`>`, cursor position, draft, shell mode, question). Unrecognized rows in
+the task section or an unrecognized footer are still refused.
+
+When a pasted message is taller than the `agy` box (#512), `agy` keeps `>` on
+the first row inside the box and replaces that line with `↑ N more lines`.
+Before pasting, the box must still be empty. After pasting, Enter is pressed
+only when the visible lines below the indicator match the tail of the pasted
+message line by line and `N` matches the exact number of hidden lines (for the
+box's wrapped line width, including wrapped CJK lines). If either the visible
+lines or the hidden count does not match, Enter is not pressed. With the message
+queue ([message-queue.md](message-queue.md)), both cases deliver once after a
+turn ends without blocking later queued messages.
 
 Ctrl+C does not empty the box of `agy`, so a text that is left there after it
 stops a message, because the box is read. When a question comes up after the
