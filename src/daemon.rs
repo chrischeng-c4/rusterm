@@ -10019,6 +10019,18 @@ mod tests {
         );
         let queue = crate::tab_input::Queue::new(&client, info.id, Arc::new(NoopTabHeard));
         let seq_before = state.get_transport(info.id).expect("t").user_input_seq();
+        let wire_status_before = client
+            .program_status(info.id)
+            .expect("status before")
+            .user_input_seq;
+        let wire_session_before = client
+            .status()
+            .expect("daemon status before")
+            .sessions
+            .into_iter()
+            .find(|s| s.id == info.id)
+            .expect("session before")
+            .user_input_seq;
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         let msg = crate::deliver::Message {
             text: "MSG".into(),
@@ -10046,6 +10058,18 @@ mod tests {
             capture.wait_for_len(expected_ctrl.len(), Duration::from_secs(2))
         };
         let seq_after = state.get_transport(info.id).expect("t").user_input_seq();
+        let wire_status_after = client
+            .program_status(info.id)
+            .expect("status after")
+            .user_input_seq;
+        let wire_session_after = client
+            .status()
+            .expect("daemon status after")
+            .sessions
+            .into_iter()
+            .find(|s| s.id == info.id)
+            .expect("session after")
+            .user_input_seq;
 
         drop(queue);
         drop(client);
@@ -10079,6 +10103,16 @@ mod tests {
                 crate::deliver::Answer::Sent(crate::deliver::Draft::None)
             );
             assert_eq!(received, expected_ctrl);
+            assert_eq!(
+                wire_status_after,
+                wire_status_before + 2,
+                "ProgramStatusReply.user_input_seq must advance +2 on authorized Change::Message (before={wire_status_before}, after={wire_status_after})"
+            );
+            assert_eq!(
+                wire_session_after,
+                wire_session_before + 2,
+                "SessionInfo.user_input_seq from status() must advance +2 on authorized Change::Message (before={wire_session_before}, after={wire_session_after})"
+            );
         }
     }
 

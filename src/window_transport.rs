@@ -2685,6 +2685,66 @@ mod tests {
     }
 
     #[test]
+    fn write_checked_steps_dual_wire_vs_internal_seq() {
+        let (_priv_dir, capture, server, client, _readers, tab) = attached_capture("wcs-dual", "");
+        let id = tab.id;
+        let status_before = client.program_status(id).unwrap().user_input_seq;
+        let session_before = client
+            .status()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.id == id)
+            .unwrap()
+            .user_input_seq;
+        let internal_before = server.state().get_transport(id).unwrap().user_input_seq();
+
+        let steps = vec![
+            (Duration::ZERO, b"AB".to_vec()),
+            (Duration::ZERO, Vec::new()),
+            (Duration::ZERO, b"CD".to_vec()),
+        ];
+        client.write_checked_steps(id, &steps).unwrap();
+
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut got = Vec::new();
+        while Instant::now() < deadline {
+            got = std::fs::read(&capture).unwrap_or_default();
+            if got.len() >= 4 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let status_after = client.program_status(id).unwrap().user_input_seq;
+        let session_after = client
+            .status()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.id == id)
+            .unwrap()
+            .user_input_seq;
+        let internal_after = server.state().get_transport(id).unwrap().user_input_seq();
+        server.shutdown();
+
+        assert_eq!(got, b"ABCD", "PTY must receive exact b\"ABCD\" once");
+        assert_eq!(
+            status_after,
+            status_before + 2,
+            "ProgramStatusReply.user_input_seq must advance +2 (before={status_before}, after={status_after})"
+        );
+        assert_eq!(
+            session_after,
+            session_before + 2,
+            "SessionInfo.user_input_seq from status() must advance +2 (before={session_before}, after={session_after})"
+        );
+        assert_eq!(
+            internal_after, internal_before,
+            "internal transport user_input_seq must stay +0 (before={internal_before}, after={internal_after})"
+        );
+    }
+
+    #[test]
     fn send_control_input_never_bumps_wire_seq() {
         let (_priv_dir, server, client, id) = spawn_cat_private("ctl-seq");
         client.send_control_input(id, "loop-ctl", true).unwrap();
