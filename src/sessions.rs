@@ -292,6 +292,8 @@ pub(crate) struct Sessions {
     mail_root: Option<PathBuf>,
     /// Per-window in-memory mailbox authority hub and background FIFO worker.
     mail_hub: RefCell<Option<Arc<crate::mailbox::rpc::LiveMailHub>>>,
+    /// Per-window queued/in-flight/retry mailbox deactivation flush state.
+    mail_deact_flushes: RefCell<crate::profile_view::DeactFlushTracker>,
     /// Optional connection to a `rustermd` background PTY daemon.
     daemon: Option<DaemonRuntime>,
     /// Why there is none although a `rustermd` was given: a thread for its
@@ -698,6 +700,7 @@ impl Sessions {
             control_server: None,
             mail_root: None,
             mail_hub: RefCell::new(None),
+            mail_deact_flushes: RefCell::default(),
             daemon,
             no_threads,
             auto_nudge_notices,
@@ -765,6 +768,30 @@ impl Sessions {
         if let Some(hub) = self.mail_hub.borrow().as_ref() {
             hub.deactivate_profile(profile_id);
         }
+    }
+
+    pub(crate) fn enqueue_mail_deactivation_flush(&self, profile_id: String) {
+        self.mail_deact_flushes.borrow_mut().enqueue(profile_id);
+    }
+
+    pub(crate) fn take_queued_mail_deactivations(&self) -> Vec<String> {
+        self.mail_deact_flushes.borrow_mut().take_queued()
+    }
+
+    pub(crate) fn record_mail_deactivation_pending(&self, profile_id: String, seq: u64) {
+        self.mail_deact_flushes
+            .borrow_mut()
+            .record_pending(profile_id, seq);
+    }
+
+    pub(crate) fn take_mail_deactivation_pending(&self, seq: u64, profile_id: &str) -> bool {
+        self.mail_deact_flushes
+            .borrow_mut()
+            .take_pending(seq, profile_id)
+    }
+
+    pub(crate) fn mark_mail_deactivation_retry(&self, profile_id: String) {
+        self.mail_deact_flushes.borrow_mut().mark_retry(profile_id);
     }
 
     /// Immediately invalidates any live mailbox caller tied to `id`.

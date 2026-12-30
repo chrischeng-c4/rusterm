@@ -1097,7 +1097,9 @@ fn remove_when_idle(state: Shared, ui: &Ui, idle: bool) -> Action {
                 h.pending_mail_deactivations
                     .push(removed.profile.id.clone());
             }
-            enqueue_deactivation_flush(removed.profile.id);
+            if let Some(s) = &ui {
+                s.enqueue_mail_deactivation_flush(removed.profile.id);
+            }
             go(h, Page::Closed)
         })
     })
@@ -1107,24 +1109,49 @@ pub(crate) type DeactFlushReply = (u64, String, Result<(), String>);
 
 const DEACT_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-thread_local! {
-    static QUEUED_DEACT_FLUSHES: std::cell::RefCell<Vec<String>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    static PENDING_DEACT_FLUSHES: std::cell::RefCell<std::collections::HashMap<String, u64>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+#[derive(Default)]
+pub(crate) struct DeactFlushTracker {
+    queued: Vec<String>,
+    pending: std::collections::HashMap<String, u64>,
+    retry_on_next_save: Vec<String>,
 }
 
-fn enqueue_deactivation_flush(profile_id: String) {
-    QUEUED_DEACT_FLUSHES.with(|q| {
-        let mut list = q.borrow_mut();
-        if !list.contains(&profile_id) {
-            list.push(profile_id);
+impl DeactFlushTracker {
+    pub(crate) fn enqueue(&mut self, profile_id: String) {
+        self.retry_on_next_save.retain(|id| id != &profile_id);
+        if !self.queued.contains(&profile_id) {
+            self.queued.push(profile_id);
         }
-    });
-}
+    }
 
-pub(crate) fn take_queued_deactivations() -> Vec<String> {
-    QUEUED_DEACT_FLUSHES.with(|q| std::mem::take(&mut *q.borrow_mut()))
+    pub(crate) fn take_queued(&mut self) -> Vec<String> {
+        let mut out = std::mem::take(&mut self.queued);
+        for pid in std::mem::take(&mut self.retry_on_next_save) {
+            if !out.contains(&pid) {
+                out.push(pid);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn record_pending(&mut self, profile_id: String, seq: u64) {
+        self.pending.insert(profile_id, seq);
+    }
+
+    pub(crate) fn take_pending(&mut self, seq: u64, profile_id: &str) -> bool {
+        if self.pending.get(profile_id) == Some(&seq) {
+            self.pending.remove(profile_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn mark_retry(&mut self, profile_id: String) {
+        if !self.queued.contains(&profile_id) && !self.retry_on_next_save.contains(&profile_id) {
+            self.retry_on_next_save.push(profile_id);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1137,17 +1164,22 @@ thread_local! {
 }
 
 pub(crate) fn dispatch_save_if_changed(
+    sessions: &Sessions,
     saver: &crate::store::Saver,
     next: Option<crate::store::Saved>,
     deact_tx: &Sender<DeactFlushReply>,
 ) {
     if let Some(next) = next {
-        let queued_deact = take_queued_deactivations();
-        if queued_deact.is_empty() {
+        let queued_deact = sessions.take_queued_mail_deactivations();
+        let flushable: Vec<String> = queued_deact
+            .into_iter()
+            .filter(|pid| next.pending_mail_deactivations.iter().any(|id| id == pid))
+            .collect();
+        if flushable.is_empty() {
             saver.save(next);
         } else {
-            for pid in queued_deact {
-                flush_deactivation(saver, pid, next.clone(), deact_tx.clone());
+            for pid in flushable {
+                flush_deactivation(sessions, saver, pid, next.clone(), deact_tx.clone());
             }
         }
     }
@@ -1158,12 +1190,20 @@ pub(crate) fn handle_deactivation_flush_reply(
     still_pending: impl FnOnce(&str) -> bool,
     sessions: &Sessions,
 ) {
-    if take_deactivation_flush(seq, &profile_id) && result.is_ok() && still_pending(&profile_id) {
-        sessions.deactivate_mail_profile(&profile_id);
+    if !sessions.take_mail_deactivation_pending(seq, &profile_id) {
+        return;
+    }
+    if result.is_ok() {
+        if still_pending(&profile_id) {
+            sessions.deactivate_mail_profile(&profile_id);
+        }
+    } else if still_pending(&profile_id) {
+        sessions.mark_mail_deactivation_retry(profile_id);
     }
 }
 
 pub(crate) fn flush_deactivation(
+    sessions: &Sessions,
     saver: &crate::store::Saver,
     profile_id: String,
     saved: crate::store::Saved,
@@ -1171,14 +1211,13 @@ pub(crate) fn flush_deactivation(
 ) {
     static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
-    PENDING_DEACT_FLUSHES.with(|map| {
-        map.borrow_mut().insert(profile_id.clone(), seq);
-    });
+    sessions.record_mail_deactivation_pending(profile_id.clone(), seq);
     #[cfg(test)]
     let observer = DEACT_FLUSH_OBSERVER.with(|slot| slot.borrow().clone());
     let (done, result) = std::sync::mpsc::channel();
     saver.flush(saved, done);
-    let _ = std::thread::Builder::new()
+    let retry_id = profile_id.clone();
+    let spawned = std::thread::Builder::new()
         .name("mail-deact-flush-wait".into())
         .spawn(move || {
             use std::sync::mpsc::RecvTimeoutError;
@@ -1195,18 +1234,9 @@ pub(crate) fn flush_deactivation(
             }
             answer.send((seq, profile_id, outcome));
         });
-}
-
-pub(crate) fn take_deactivation_flush(seq: u64, profile_id: &str) -> bool {
-    PENDING_DEACT_FLUSHES.with(|map| {
-        let mut map = map.borrow_mut();
-        if map.get(profile_id) == Some(&seq) {
-            map.remove(profile_id);
-            true
-        } else {
-            false
-        }
-    })
+    if spawned.is_err() && sessions.take_mail_deactivation_pending(seq, &retry_id) {
+        sessions.mark_mail_deactivation_retry(retry_id);
+    }
 }
 
 #[cfg(test)]
@@ -1428,14 +1458,10 @@ mod saver_ack_tests {
         )
         .expect("start saver A");
 
-        let rusterm_a_slot = std::cell::RefCell::new(Some(make_two_profile_rusterm(
-            SHARED_PROFILE_ID,
-            "Work A",
-        )));
-        let rusterm_b_slot = std::cell::RefCell::new(Some(make_two_profile_rusterm(
-            SHARED_PROFILE_ID,
-            "Work B",
-        )));
+        let rusterm_a_slot =
+            std::cell::RefCell::new(Some(make_two_profile_rusterm(SHARED_PROFILE_ID, "Work A")));
+        let rusterm_b_slot =
+            std::cell::RefCell::new(Some(make_two_profile_rusterm(SHARED_PROFILE_ID, "Work B")));
         let hub_a_for_app = Arc::clone(&hub_a);
         let hub_b_for_app = Arc::clone(&hub_b);
         let store_a_check = Arc::clone(&store_a);
@@ -1494,7 +1520,7 @@ mod saver_ack_tests {
                 // the real shared save dispatcher on the same UI thread.
                 state_b.1.update(|h| h.inspector_open = !h.inspector_open);
                 let next_b = state_b.0.with(|h| next_if_changed(&mut last_b, h));
-                dispatch_save_if_changed(&saver_b, next_b, &deact_tx_b);
+                dispatch_save_if_changed(&sessions_b, &saver_b, next_b, &deact_tx_b);
                 let b_saved_pending = b_wrote_rx
                     .recv_timeout(WAIT_LIMIT)
                     .expect("saver B must persist Window B change");
@@ -1513,7 +1539,7 @@ mod saver_ack_tests {
 
                 // Step 3: Now Window A runs the real save dispatcher and handles its flush reply.
                 let next_a = state_a.0.with(|h| next_if_changed(&mut last_a, h));
-                dispatch_save_if_changed(&saver_a, next_a, &deact_tx_a);
+                dispatch_save_if_changed(&sessions_a, &saver_a, next_a, &deact_tx_a);
                 let a_saved_pending = a_wrote_rx
                     .recv_timeout(WAIT_LIMIT)
                     .expect("saver A must persist Window A removal");
@@ -1598,7 +1624,11 @@ mod saver_ack_tests {
         const WORK_TAB_ID: &str = "00000000-0000-4000-8000-0000000000c1";
 
         let (_temp, store, hub, _peer, sync_done_rx, _guard) =
-            crate::mailbox::rpc::tests::setup_begin_hub_fixture("saver-retry-no-reopen", None, None);
+            crate::mailbox::rpc::tests::setup_begin_hub_fixture(
+                "saver-retry-no-reopen",
+                None,
+                None,
+            );
         store
             .register_route(WORK_PROFILE_ID, WORK_TAB_ID, "ws-r", "work-r", Some(83))
             .expect("register Work route");
@@ -1664,7 +1694,7 @@ mod saver_ack_tests {
                 // Attempt 1: removal flushes, Saver fails.
                 remove_when_idle(state, &Some(Rc::clone(&sessions)), true)();
                 let next1 = state.0.with(|h| next_if_changed(&mut last, h));
-                dispatch_save_if_changed(&saver, next1, &deact_tx);
+                dispatch_save_if_changed(&sessions, &saver, next1, &deact_tx);
                 let reply1 = obs_rx
                     .recv_timeout(WAIT_LIMIT)
                     .expect("first flush must report failure");
@@ -1683,7 +1713,7 @@ mod saver_ack_tests {
                 // Attempt 2: next unrelated change persists successfully without reopening.
                 state.1.update(|h| h.inspector_open = !h.inspector_open);
                 let next2 = state.0.with(|h| next_if_changed(&mut last, h));
-                dispatch_save_if_changed(&saver, next2, &deact_tx);
+                dispatch_save_if_changed(&sessions, &saver, next2, &deact_tx);
                 ok_rx
                     .recv_timeout(WAIT_LIMIT)
                     .expect("second save must succeed");
@@ -1755,40 +1785,92 @@ mod saver_ack_tests {
         let app = crate::WeaveApp::new(
             || {},
             move |cx| {
+                let (woken_a, _) = cx.channel();
+                let (answered_a, _) = cx.channel();
+                let (tel_a, _) = cx.channel();
+                let (sys_a, _) = cx.channel();
+                let sessions_a = Sessions::new_with_daemon(
+                    || Err("no shell".to_owned()),
+                    crate::Clipboard::memory(),
+                    woken_a,
+                    answered_a,
+                    tel_a,
+                    sys_a,
+                    Arc::new(|_, _| {}),
+                    None,
+                );
+                let (woken_b, _) = cx.channel();
+                let (answered_b, _) = cx.channel();
+                let (tel_b, _) = cx.channel();
+                let (sys_b, _) = cx.channel();
+                let sessions_b = Sessions::new_with_daemon(
+                    || Err("no shell".to_owned()),
+                    crate::Clipboard::memory(),
+                    woken_b,
+                    answered_b,
+                    tel_b,
+                    sys_b,
+                    Arc::new(|_, _| {}),
+                    None,
+                );
                 let (deact_tx_a, _) = cx.channel::<DeactFlushReply>();
                 let (deact_tx_b, _) = cx.channel::<DeactFlushReply>();
 
                 // Single-root stale ACK control: seq1 superseded by seq2.
-                flush_deactivation(&saver, "prof-stale-single".to_owned(), saved.clone(), deact_tx_a.clone());
+                flush_deactivation(
+                    &sessions_a,
+                    &saver,
+                    "prof-stale-single".to_owned(),
+                    saved.clone(),
+                    deact_tx_a.clone(),
+                );
                 let (seq1, id1, res1) = obs_rx
                     .recv_timeout(WAIT_LIMIT)
                     .expect("single stale flush 1");
                 assert!(res1.is_ok() && id1 == "prof-stale-single");
 
-                flush_deactivation(&saver, "prof-stale-single".to_owned(), saved.clone(), deact_tx_a.clone());
+                flush_deactivation(
+                    &sessions_a,
+                    &saver,
+                    "prof-stale-single".to_owned(),
+                    saved.clone(),
+                    deact_tx_a.clone(),
+                );
                 let (seq2, id2, res2) = obs_rx
                     .recv_timeout(WAIT_LIMIT)
                     .expect("single stale flush 2");
                 assert!(res2.is_ok() && id2 == "prof-stale-single" && seq2 != seq1);
 
-                let stale_ignored = !take_deactivation_flush(seq1, "prof-stale-single");
-                let fresh_accepted = take_deactivation_flush(seq2, "prof-stale-single");
+                let stale_ignored =
+                    !sessions_a.take_mail_deactivation_pending(seq1, "prof-stale-single");
+                let fresh_accepted =
+                    sessions_a.take_mail_deactivation_pending(seq2, "prof-stale-single");
 
                 // Cross-root same profile id: flushing B must NOT overwrite A's pending seq.
-                flush_deactivation(&saver, SAME_ID.to_owned(), saved.clone(), deact_tx_a);
-                let (seq_a, id_a, res_a) = obs_rx
-                    .recv_timeout(WAIT_LIMIT)
-                    .expect("root A flush reply");
+                flush_deactivation(
+                    &sessions_a,
+                    &saver,
+                    SAME_ID.to_owned(),
+                    saved.clone(),
+                    deact_tx_a,
+                );
+                let (seq_a, id_a, res_a) =
+                    obs_rx.recv_timeout(WAIT_LIMIT).expect("root A flush reply");
                 assert!(res_a.is_ok() && id_a == SAME_ID);
 
-                flush_deactivation(&saver, SAME_ID.to_owned(), saved.clone(), deact_tx_b);
-                let (seq_b, id_b, res_b) = obs_rx
-                    .recv_timeout(WAIT_LIMIT)
-                    .expect("root B flush reply");
+                flush_deactivation(
+                    &sessions_b,
+                    &saver,
+                    SAME_ID.to_owned(),
+                    saved.clone(),
+                    deact_tx_b,
+                );
+                let (seq_b, id_b, res_b) =
+                    obs_rx.recv_timeout(WAIT_LIMIT).expect("root B flush reply");
                 assert!(res_b.is_ok() && id_b == SAME_ID && seq_b != seq_a);
 
-                let root_a_preserved = take_deactivation_flush(seq_a, SAME_ID);
-                let root_b_preserved = take_deactivation_flush(seq_b, SAME_ID);
+                let root_a_preserved = sessions_a.take_mail_deactivation_pending(seq_a, SAME_ID);
+                let root_b_preserved = sessions_b.take_mail_deactivation_pending(seq_b, SAME_ID);
 
                 *seqs_out.borrow_mut() = Some((
                     stale_ignored,
@@ -1807,13 +1889,19 @@ mod saver_ack_tests {
             .borrow_mut()
             .take()
             .expect("test must capture ACK outcomes");
-        assert!(stale_ignored, "stale seq must not consume newer pending entry");
+        assert!(
+            stale_ignored,
+            "stale seq must not consume newer pending entry"
+        );
         assert!(fresh_accepted, "newer seq must still be accepted");
         assert!(
             root_a_preserved,
             "root B flushing the same profile_id must NOT overwrite or drop root A's pending seq"
         );
-        assert!(root_b_preserved, "root B's own pending seq must be accepted");
+        assert!(
+            root_b_preserved,
+            "root B's own pending seq must be accepted"
+        );
     }
 }
 pub(crate) fn dialog_view(h: &Rusterm, s: Shared, ui: &Ui) -> Option<V> {

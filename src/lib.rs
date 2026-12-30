@@ -4148,10 +4148,11 @@ fn window(
             // Saver when the persisted workspace/tab state actually changed.
             let last = std::cell::RefCell::new(kept_for_dedupe);
             let deact_tx = deact_flush_tx.clone();
+            let save_sessions = Rc::clone(&sessions);
             effect(move || {
                 let _part = part("save");
                 let next = state.with(|rusterm| next_if_changed(&mut last.borrow_mut(), rusterm));
-                profile_view::dispatch_save_if_changed(&saver, next, &deact_tx);
+                profile_view::dispatch_save_if_changed(&save_sessions, &saver, next, &deact_tx);
             });
         }
         // Pure-memory mailbox lifecycle hub & bounded FIFO background worker.
