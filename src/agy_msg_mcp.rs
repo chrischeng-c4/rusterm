@@ -838,3 +838,97 @@ fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    const SUBPROC_ENV: &str = "RUSTERM_TEST_SUBPROC_SOCKET_BIND";
+    const FAKE_SOCK: &str = "/tmp/rt508-synthetic-never-open.sock";
+
+    fn run_in_clean_subprocess(test_name: &str, envs: &[(&str, &str)]) {
+        let exe = std::env::current_exe().expect("current test executable");
+        let mut cmd = Command::new(exe);
+        cmd.env_clear()
+            .env("HOME", crate::home::home())
+            .env("RUSTERM_TEST_HOME", crate::home::home())
+            .env(SUBPROC_ENV, "1")
+            .args(["--exact", test_name, "--nocapture"]);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("spawn isolated unit subprocess");
+        assert!(
+            out.status.success(),
+            "subprocess {test_name} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn missing_rusterm_socket_is_rejected_even_when_tab_socket_matches() {
+        if std::env::var_os(SUBPROC_ENV).is_some() {
+            let err = verified_caller(Path::new(FAKE_SOCK))
+                .err()
+                .expect("missing RUSTERM_SOCKET must fail closed");
+            assert!(
+                err.contains("RUSTERM_SOCKET"),
+                "expected RUSTERM_SOCKET in error: {err:?}"
+            );
+            return;
+        }
+        run_in_clean_subprocess(
+            "agy_msg_mcp::tests::missing_rusterm_socket_is_rejected_even_when_tab_socket_matches",
+            &[
+                ("RUSTERM_TAB_SOCKET", FAKE_SOCK),
+                ("RUSTERM_PROFILE_ID", "synthetic-profile"),
+                ("RUSTERM_SESSION_ID", "42"),
+            ],
+        );
+    }
+
+    #[test]
+    fn blank_rusterm_socket_is_rejected_even_when_tab_socket_matches() {
+        if std::env::var_os(SUBPROC_ENV).is_some() {
+            let err = verified_caller(Path::new(FAKE_SOCK))
+                .err()
+                .expect("blank RUSTERM_SOCKET must fail closed");
+            assert!(
+                err.contains("RUSTERM_SOCKET"),
+                "expected RUSTERM_SOCKET in error: {err:?}"
+            );
+            return;
+        }
+        run_in_clean_subprocess(
+            "agy_msg_mcp::tests::blank_rusterm_socket_is_rejected_even_when_tab_socket_matches",
+            &[
+                ("RUSTERM_SOCKET", "   "),
+                ("RUSTERM_TAB_SOCKET", FAKE_SOCK),
+                ("RUSTERM_PROFILE_ID", "synthetic-profile"),
+                ("RUSTERM_SESSION_ID", "42"),
+            ],
+        );
+    }
+
+    #[test]
+    fn matching_rusterm_socket_and_tab_socket_passes() {
+        if std::env::var_os(SUBPROC_ENV).is_some() {
+            let caller =
+                verified_caller(Path::new(FAKE_SOCK)).expect("complete binding must succeed");
+            assert_eq!(caller.session_id, 42);
+            assert_eq!(caller.profile_id, "synthetic-profile");
+            return;
+        }
+        run_in_clean_subprocess(
+            "agy_msg_mcp::tests::matching_rusterm_socket_and_tab_socket_passes",
+            &[
+                ("RUSTERM_SOCKET", FAKE_SOCK),
+                ("RUSTERM_TAB_SOCKET", FAKE_SOCK),
+                ("RUSTERM_PROFILE_ID", "synthetic-profile"),
+                ("RUSTERM_SESSION_ID", "42"),
+            ],
+        );
+    }
+}

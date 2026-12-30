@@ -1677,3 +1677,316 @@ fn send_only_caps_unbounded_reply_line_and_accepts_fragmented_valid_reply() {
     assert_eq!(req_count.load(Ordering::Relaxed), 1, "must not resend");
     assert!(status.is_some_and(|s| s.success()), "status={status:?}");
 }
+
+fn check_single_delivery_reply(
+    label: &str,
+    reply_json: Value,
+    expected_outcome: &str,
+    expected_text_substr: Option<&str>,
+) {
+    let dir = PrivateDir::new("deliv");
+    let fake_home = dir.home();
+    let sock = RecordingSocket::start(dir.socket(), move |_| Reply::Json(reply_json.clone()));
+    let sock_str = sock.path.to_str().unwrap().to_owned();
+
+    let out = run_mcp(
+        &["mcp", "--send-only"],
+        &fake_home,
+        &bound_env(&sock_str),
+        &[
+            init_request(1),
+            tool_call(
+                2,
+                "rusterm_send_message",
+                json!({ "to": "unique-tab", "message": "check delivery" }),
+            ),
+        ],
+    );
+    let recorded = sock.finish();
+
+    assert!(
+        out.status.success(),
+        "{label}: expected exit 0, got {:?}; stderr={:?}",
+        out.status,
+        out.stderr
+    );
+    assert_eq!(recorded.len(), 1, "{label}: must not resend: {recorded:#?}");
+    let resp = response_by_id(&out.responses, 2);
+    assert_eq!(resp["result"]["isError"], true, "{label}: {resp:#?}");
+    assert_eq!(
+        resp["result"]["structuredContent"]["outcome"], expected_outcome,
+        "{label}: {resp:#?}"
+    );
+    let text = resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("error content text");
+    if let Some(substr) = expected_text_substr {
+        assert!(
+            text.contains(substr),
+            "{label}: expected {substr:?} in {text:?}"
+        );
+    }
+    assert_no_fallback_command(text);
+}
+
+#[test]
+fn send_only_delivery_failed_is_error_not_done_and_preserves_reason() {
+    check_single_delivery_reply(
+        "delivery failed",
+        json!({
+            "id": 1,
+            "ok": true,
+            "result": {
+                "deliveries": [
+                    {
+                        "id": 9,
+                        "session_id": 9,
+                        "workspace": "demo",
+                        "status": "failed",
+                        "reason": "target tab has a draft"
+                    }
+                ]
+            }
+        }),
+        "not_done",
+        Some("target tab has a draft"),
+    );
+}
+
+#[test]
+fn send_only_delivery_failed_with_unknown_or_legacy_uncertain_is_unknown() {
+    check_single_delivery_reply(
+        "delivery failed explicit unknown",
+        json!({
+            "id": 1,
+            "ok": true,
+            "result": {
+                "deliveries": [
+                    {
+                        "id": 9,
+                        "status": "failed",
+                        "outcome": "unknown",
+                        "reason": "connection lost"
+                    }
+                ]
+            }
+        }),
+        "unknown",
+        Some("connection lost"),
+    );
+    check_single_delivery_reply(
+        "delivery failed legacy uncertain",
+        json!({
+            "id": 1,
+            "ok": true,
+            "result": {
+                "deliveries": [
+                    {
+                        "id": 9,
+                        "status": "failed",
+                        "reason": "message is still in the input box after Enter"
+                    }
+                ]
+            }
+        }),
+        "unknown",
+        Some("still in the input box after Enter"),
+    );
+}
+
+#[test]
+fn send_only_delivery_starting_is_unconfirmed_unknown_and_not_resent() {
+    check_single_delivery_reply(
+        "delivery starting",
+        json!({
+            "id": 1,
+            "ok": true,
+            "result": {
+                "deliveries": [
+                    {
+                        "id": 9,
+                        "session_id": null,
+                        "tab_id": "synthetic-tab-id",
+                        "name": "worker",
+                        "status": "starting"
+                    }
+                ]
+            }
+        }),
+        "unknown",
+        Some("starting"),
+    );
+}
+
+#[test]
+fn send_only_missing_empty_multi_invalid_or_malformed_deliveries_is_unknown() {
+    let cases = [
+        ("missing deliveries", json!({"id": 1, "ok": true, "result": {}})),
+        (
+            "empty deliveries",
+            json!({"id": 1, "ok": true, "result": {"deliveries": []}}),
+        ),
+        (
+            "multi deliveries",
+            json!({
+                "id": 1,
+                "ok": true,
+                "result": {
+                    "deliveries": [
+                        {"id": 1, "status": "delivered"},
+                        {"id": 2, "status": "delivered"}
+                    ]
+                }
+            }),
+        ),
+        (
+            "invalid status",
+            json!({
+                "id": 1,
+                "ok": true,
+                "result": {
+                    "deliveries": [
+                        {"id": 1, "status": "queued_bogus"}
+                    ]
+                }
+            }),
+        ),
+    ];
+    for (label, reply) in cases {
+        check_single_delivery_reply(label, reply, "unknown", None);
+    }
+
+    // Raw malformed JSON line from peer.
+    let dir = PrivateDir::new("badjson");
+    let fake_home = dir.home();
+    let sock_path = dir.socket();
+    let sock_str = sock_path.to_str().unwrap().to_owned();
+    let req_count = Arc::new(AtomicU64::new(0));
+    let req_count_peer = Arc::clone(&req_count);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_peer = Arc::clone(&stop);
+    let listener = UnixListener::bind(&sock_path).expect("bind badjson socket");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let handle = thread::spawn(move || {
+        while !stop_peer.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    req_count_peer.fetch_add(1, Ordering::Relaxed);
+                    let _ = stream.write_all(b"not-valid-json\n");
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => thread::sleep(SOCKET_POLL),
+                Err(_) => break,
+            }
+        }
+    });
+    let mut peer = CancelPeer {
+        path: sock_path,
+        stop,
+        handle: Some(handle),
+    };
+    let out = run_mcp(
+        &["mcp", "--send-only"],
+        &fake_home,
+        &bound_env(&sock_str),
+        &[
+            init_request(1),
+            tool_call(
+                2,
+                "rusterm_send_message",
+                json!({ "to": "unique-tab", "message": "malformed" }),
+            ),
+        ],
+    );
+    peer.finish();
+    assert!(out.status.success(), "stderr={:?}", out.stderr);
+    assert_eq!(req_count.load(Ordering::Relaxed), 1);
+    let resp = response_by_id(&out.responses, 2);
+    assert_eq!(resp["result"]["isError"], true, "{resp:#?}");
+    assert_eq!(
+        resp["result"]["structuredContent"]["outcome"], "unknown",
+        "{resp:#?}"
+    );
+    if let Some(text) = resp["result"]["content"][0]["text"].as_str() {
+        assert_no_fallback_command(text);
+    }
+}
+
+#[test]
+fn send_only_rejects_missing_or_blank_tab_socket() {
+    let dir = PrivateDir::new("sockbind");
+    let fake_home = dir.home();
+    let sock = RecordingSocket::start(dir.socket(), |req| {
+        Reply::Json(json!({"id": req["id"], "ok": true, "result": {}}))
+    });
+    let sock_str = sock.path.to_str().unwrap().to_owned();
+
+    // Missing/blank RUSTERM_SOCKET cases live in `src/agy_msg_mcp.rs` unit
+    // subprocess tests so no CLI invocation here can ever touch the real
+    // default socket path.
+    let cases: &[(&str, Vec<(&str, &str)>)] = &[
+        (
+            "missing RUSTERM_TAB_SOCKET",
+            vec![
+                ("RUSTERM_SOCKET", &sock_str),
+                ("RUSTERM_PROFILE_ID", "synthetic-profile"),
+                ("RUSTERM_SESSION_ID", "42"),
+            ],
+        ),
+        (
+            "blank RUSTERM_TAB_SOCKET",
+            vec![
+                ("RUSTERM_SOCKET", &sock_str),
+                ("RUSTERM_TAB_SOCKET", "   "),
+                ("RUSTERM_PROFILE_ID", "synthetic-profile"),
+                ("RUSTERM_SESSION_ID", "42"),
+            ],
+        ),
+    ];
+
+    for (label, envs) in cases {
+        let out = run_mcp(
+            &["mcp", "--send-only"],
+            &fake_home,
+            envs,
+            &[
+                init_request(1),
+                tool_call(
+                    2,
+                    "rusterm_send_message",
+                    json!({ "to": "unique-tab", "message": "hello" }),
+                ),
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{label}: expected exit 0, got {:?}; stderr={:?}",
+            out.status,
+            out.stderr
+        );
+        let resp = response_by_id(&out.responses, 2);
+        assert_eq!(resp["result"]["isError"], true, "{label}: {resp:#?}");
+        assert_eq!(
+            resp["result"]["structuredContent"]["outcome"], "not_done",
+            "{label}: {resp:#?}"
+        );
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("error text");
+        assert_no_fallback_command(text);
+    }
+
+    let recorded = sock.finish();
+    assert!(
+        recorded.is_empty(),
+        "missing/blank socket binding must never write to socket: {recorded:#?}"
+    );
+}
