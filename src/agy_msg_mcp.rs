@@ -383,7 +383,7 @@ fn run_send_job(state: &State, socket: &Path, job: &SendJob) -> Value {
             if let Some(hook) = &state.after_read {
                 hook();
             }
-            let parsed = parse_rpc_reply(&bytes);
+            let parsed = parse_rpc_reply_ex(&bytes);
             // Serialize cancellation vs. result confirmation under the same
             // `Shared` lock that `handle_cancel` updates.
             let cancelled = {
@@ -398,13 +398,13 @@ fn run_send_job(state: &State, socket: &Path, job: &SendJob) -> Value {
                 }
                 cancelled
             };
-            if cancelled && !is_explicit_not_done(&parsed) {
+            if cancelled && !parsed.explicit_not_done {
                 tool_error(
                     Outcome::Unknown,
                     "Request cancelled before result was confirmed; result is uncertain; do not resend automatically.",
                 )
             } else {
-                parsed
+                parsed.value
             }
         }
         Err(lost) => {
@@ -461,6 +461,9 @@ fn is_late(err: &io::Error) -> bool {
 fn write_all_bounded(mut stream: &UnixStream, bytes: &[u8], deadline: Instant) -> (usize, bool) {
     let mut sent = 0;
     while sent < bytes.len() {
+        if Instant::now() >= deadline {
+            return (sent, true);
+        }
         let _ = stream.set_write_timeout(next_timeout(deadline));
         match stream.write(&bytes[sent..]) {
             Ok(more) if more > 0 => sent += more,
@@ -515,23 +518,47 @@ fn read_line_bounded(mut stream: &UnixStream, deadline: Instant) -> Result<Vec<u
     }
 }
 
-fn is_explicit_not_done(result: &Value) -> bool {
-    result["isError"] == true && result["structuredContent"]["outcome"] == "not_done"
+struct ParsedReply {
+    value: Value,
+    /// True ONLY when the window explicitly sent `"outcome": "not_done"` with
+    /// a valid non-blank error/reason string — never for legacy text inference.
+    explicit_not_done: bool,
 }
 
+#[cfg(test)]
 fn parse_rpc_reply(line: &[u8]) -> Value {
+    parse_rpc_reply_ex(line).value
+}
+
+fn parse_explicit_outcome(field: Option<&Value>, fallback_text: &str) -> (Outcome, bool) {
+    match field {
+        None => (Outcome::of_an_older_window(fallback_text), false),
+        Some(Value::String(s)) if s == "not_done" => (Outcome::NotDone, true),
+        Some(_) => (Outcome::Unknown, false),
+    }
+}
+
+fn parse_rpc_reply_ex(line: &[u8]) -> ParsedReply {
     let answer: Value = serde_json::from_slice(line).unwrap_or_default();
     match answer["ok"].as_bool() {
-        Some(true) => classify_delivery_result(&answer["result"]),
+        Some(true) => classify_delivery_result_ex(&answer["result"]),
         Some(false) => {
-            let raw = answer["error"]
-                .as_str()
-                .unwrap_or(concat!("unknown error from ", crate::names::app!()));
-            let outcome = match answer["outcome"].as_str() {
-                Some("not_done") => Outcome::NotDone,
-                Some(_) => Outcome::Unknown,
-                None => Outcome::of_an_older_window(raw),
+            let Some(raw) = answer
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return ParsedReply {
+                    value: tool_error(
+                        Outcome::Unknown,
+                        &format!(
+                            "{APP} returned an invalid error response. Result is uncertain; do not resend automatically."
+                        ),
+                    ),
+                    explicit_not_done: false,
+                };
             };
+            let (outcome, explicit_not_done) = parse_explicit_outcome(answer.get("outcome"), raw);
             let text = match outcome {
                 Outcome::Unknown => {
                     let head = raw.split(". Look at ").next().unwrap_or(raw);
@@ -539,67 +566,94 @@ fn parse_rpc_reply(line: &[u8]) -> Value {
                 }
                 Outcome::NotDone => raw.to_owned(),
             };
-            tool_error(outcome, &text)
+            ParsedReply {
+                value: tool_error(outcome, &text),
+                explicit_not_done,
+            }
         }
-        None => tool_error(
-            Outcome::Unknown,
-            &format!(
-                "{APP} gave an answer that cannot be read. Result is uncertain; do not resend automatically."
+        None => ParsedReply {
+            value: tool_error(
+                Outcome::Unknown,
+                &format!(
+                    "{APP} gave an answer that cannot be read. Result is uncertain; do not resend automatically."
+                ),
             ),
-        ),
+            explicit_not_done: false,
+        },
     }
 }
 
-fn classify_delivery_result(result: &Value) -> Value {
+fn classify_delivery_result_ex(result: &Value) -> ParsedReply {
     let Some([delivery]) = result
         .get("deliveries")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
     else {
-        return tool_error(
-            Outcome::Unknown,
-            "Unexpected msg.send delivery response (expected exactly one delivery). Result is uncertain; do not resend automatically.",
-        );
+        return ParsedReply {
+            value: tool_error(
+                Outcome::Unknown,
+                "Unexpected msg.send delivery response (expected exactly one delivery). Result is uncertain; do not resend automatically.",
+            ),
+            explicit_not_done: false,
+        };
     };
     match delivery.get("status").and_then(Value::as_str) {
         Some("delivered") => {
             let text = serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string());
-            json!({
-                "content": [
-                    {
-                        "type": "text",
-                        "text": text
-                    }
-                ],
-                "isError": false
-            })
+            ParsedReply {
+                value: json!({
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": text
+                        }
+                    ],
+                    "isError": false
+                }),
+                explicit_not_done: false,
+            }
         }
-        Some("starting") => tool_error(
-            Outcome::Unknown,
-            "Delivery status is starting (queued for a not-started tab). Delivery is not confirmed; do not resend automatically.",
-        ),
+        Some("starting") => ParsedReply {
+            value: tool_error(
+                Outcome::Unknown,
+                "Delivery status is starting (queued for a not-started tab). Delivery is not confirmed; do not resend automatically.",
+            ),
+            explicit_not_done: false,
+        },
         Some("failed") => {
-            let reason = delivery
+            let Some(reason) = delivery
                 .get("reason")
                 .and_then(Value::as_str)
-                .unwrap_or("delivery failed");
-            let outcome = match delivery.get("outcome").and_then(Value::as_str) {
-                Some("not_done") => Outcome::NotDone,
-                Some(_) => Outcome::Unknown,
-                None => Outcome::of_an_older_window(reason),
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return ParsedReply {
+                    value: tool_error(
+                        Outcome::Unknown,
+                        "delivery failed without a valid reason. Result is uncertain; do not resend automatically.",
+                    ),
+                    explicit_not_done: false,
+                };
             };
+            let (outcome, explicit_not_done) =
+                parse_explicit_outcome(delivery.get("outcome"), reason);
             let text = match outcome {
                 Outcome::Unknown => {
                     format!("delivery failed: {reason}. Result is uncertain; do not resend automatically.")
                 }
                 Outcome::NotDone => format!("delivery failed: {reason}"),
             };
-            tool_error(outcome, &text)
+            ParsedReply {
+                value: tool_error(outcome, &text),
+                explicit_not_done,
+            }
         }
-        _ => tool_error(
-            Outcome::Unknown,
-            "Unrecognized msg.send delivery status. Result is uncertain; do not resend automatically.",
-        ),
+        _ => ParsedReply {
+            value: tool_error(
+                Outcome::Unknown,
+                "Unrecognized msg.send delivery status. Result is uncertain; do not resend automatically.",
+            ),
+            explicit_not_done: false,
+        },
     }
 }
 
