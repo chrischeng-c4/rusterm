@@ -71,6 +71,7 @@ mod last_keys;
 mod later;
 mod layouts;
 mod msg_queue;
+mod msg_queue_view;
 #[cfg(test)]
 mod thread_cost;
 use later::Reply;
