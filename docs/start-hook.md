@@ -90,7 +90,12 @@ A `claude` in a tab with a shell that is not Rush, with a task on its line, with
 `--add-dir` makes the folder part of the workspace of the agent, so the agent may
 be able to write there, and a changed hook would run at the next start. The added
 folder `agent-start/agy/` holds only `.agents/hooks.json`; the script and the texts
-are beside it.
+are beside it. For `agy` only, `agy.json` appends one short paragraph after
+[agent-context.md](agent-context.md) saying that inside the sandbox of `agy`,
+`git` in a worktree, `gh`, `rusterm` and builds that download fail, and to run
+them outside of the sandbox from the start, in their plain form, without going
+around a refused permission ([#456](https://github.com/chrischeng-c4/rusterm/issues/456),
+[#475](https://github.com/chrischeng-c4/rusterm/issues/475)).
 
 Both this folder and the plugin folder of Claude Code are compared and written
 again **at each tab that opens**, and nothing is written through a link.

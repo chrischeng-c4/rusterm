@@ -271,8 +271,10 @@ refuses to execute the shims from `~/.<channel>/rush` without read rules for
 both the shim folder and the `rush` binary folder behind it.
 
 When Rusterm starts `agy` through `wt exec` (`rusterm wt new --agent agy` or
-`rusterm tab open --agent agy`), it reads `~/.gemini/antigravity-cli/settings.json`
-without writing anything to it:
+`rusterm tab open --agent agy`), it reads only the CLI's
+`~/.gemini/antigravity-cli/settings.json`, without writing anything to it.
+Shared rules and project rules of `agy` are not read, and their effect on the
+sandbox has not been measured.
 
 - If `permissions.allow` allows reading both the shim folder and the real `rush`
   folder behind the symlinks (with no matching `deny` or `ask` `read_file` rule),
@@ -306,6 +308,8 @@ up newly added rules or a new shim folder. An `agy` typed directly by the user
 or resumed in a shell is not covered yet (that belongs to a separate change in
 Rush).
 
+**An `agy` tab that was opened before the update has to be opened again.** Its
+environment names the old folder.
 The folder is chosen by `rustermd`: while the one from before the update runs
 (“Restart Rusterm” replaces only the window), new tabs get the old folder too.
 Quit with “Stop all” once.
