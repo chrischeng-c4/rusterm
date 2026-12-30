@@ -545,6 +545,22 @@ fn store_and_recover_reject_semantically_invalid_json_without_panic_or_auto_run(
             "attempts": []
         }
     ]);
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .expect("open zero");
+        f.write_all(&serde_json::to_vec_pretty(&bad_zero_interval).expect("serialize zero"))
+            .expect("write zero");
+    }
+    #[cfg(not(unix))]
     fs::write(
         &path,
         serde_json::to_vec_pretty(&bad_zero_interval).expect("serialize zero"),
