@@ -22,6 +22,10 @@ impl CancelFlag {
         Self::default()
     }
 
+    pub fn from_shared(flag: Arc<AtomicBool>) -> Self {
+        Self(flag)
+    }
+
     pub fn cancel(&self) {
         self.0.store(true, Ordering::SeqCst);
     }

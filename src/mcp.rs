@@ -5,9 +5,11 @@
 //! Rusterm instance over its local Unix domain control socket.
 
 use crate::names::CLI;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::Scope;
 
 use serde_json::{json, Map, Value};
 
@@ -39,6 +41,232 @@ pub fn run_stdio() -> i32 {
     }
 }
 
+const MAX_MAIL_WORKERS: usize = 8;
+
+struct MailTask {
+    id: Value,
+    key: String,
+    seq: u64,
+    socket: PathBuf,
+    rpc_method: &'static str,
+    args_obj: Map<String, Value>,
+    cancel: crate::ask::client::Cancel,
+}
+
+#[derive(Default)]
+struct MailCallsState {
+    next_seq: u64,
+    in_flight: HashMap<String, (u64, crate::ask::client::Cancel)>,
+    queue: VecDeque<MailTask>,
+    closed: bool,
+    worker_started: bool,
+}
+
+#[derive(Clone, Default)]
+struct MailCalls(Arc<(Mutex<MailCallsState>, Condvar)>);
+
+impl MailCalls {
+    fn lock(&self) -> std::sync::MutexGuard<'_, MailCallsState> {
+        self.0 .0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn cancel(&self, id: &Value) {
+        if let Some((_, cancel)) = self.lock().in_flight.get(&id.to_string()) {
+            cancel.cancel();
+        }
+    }
+
+    /// Clean stdin EOF: stop accepting new jobs and let the sequential FIFO
+    /// worker drain already-accepted mail calls in order.
+    fn finish_gracefully(&self) {
+        self.lock().closed = true;
+        self.0 .1.notify_all();
+    }
+
+    /// Stdin I/O error or broken stdout: cancel all queued/in-flight mail
+    /// calls immediately and wake the worker to exit.
+    fn cancel_all(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        for (_, cancel) in state.in_flight.values() {
+            cancel.cancel();
+        }
+        state.queue.clear();
+        state.in_flight.clear();
+        drop(state);
+        self.0 .1.notify_all();
+    }
+
+    fn take<'scope, W: Write + Send>(
+        &self,
+        message: &Value,
+        socket: &Path,
+        writer: &'scope Mutex<W>,
+        scope: &'scope Scope<'scope, '_>,
+    ) -> bool {
+        let Some(params_obj) = message.get("params").and_then(Value::as_object) else {
+            return false;
+        };
+        if message["method"] != "tools/call" {
+            return false;
+        }
+        let Some(tool_name) = params_obj.get("name").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(rpc_method) = crate::mailbox::rpc::mail_tool_to_rpc_method(tool_name) else {
+            return false;
+        };
+        let id = message["id"].clone();
+        if id.is_null() {
+            return false;
+        }
+        let args_obj = match params_obj.get("arguments") {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(map)) => map.clone(),
+            Some(_) => {
+                let _ = ask::write(
+                    writer,
+                    &jsonrpc_result(
+                        id,
+                        tool_error_result(
+                            &"Invalid tool arguments: 'arguments' must be a JSON object.".into(),
+                        ),
+                    ),
+                );
+                return true;
+            }
+        };
+        let max_body = crate::mailbox::MailboxLimits::default().max_body_bytes;
+        if let Err(err) = crate::mailbox::parse_mail_mcp_call(tool_name, &args_obj, max_body) {
+            let _ = ask::write(writer, &jsonrpc_result(id, tool_error(&err.to_string())));
+            return true;
+        }
+
+        let key = id.to_string();
+        let spawn_worker = {
+            let mut state = self.lock();
+            if state.in_flight.contains_key(&key) {
+                drop(state);
+                let _ = ask::write(
+                    writer,
+                    &jsonrpc_error(
+                        id,
+                        ERR_INVALID_REQUEST,
+                        "Invalid Request: duplicate in-flight request id",
+                    ),
+                );
+                return true;
+            }
+            if state.in_flight.len() >= MAX_MAIL_WORKERS {
+                drop(state);
+                let _ = ask::write(
+                    writer,
+                    &jsonrpc_result(
+                        id,
+                        tool_error_result(
+                            &"too many concurrent mailbox calls; nothing was done".into(),
+                        ),
+                    ),
+                );
+                return true;
+            }
+            let seq = state.next_seq;
+            state.next_seq = state.next_seq.wrapping_add(1);
+            let cancel = crate::ask::client::Cancel::default();
+            state.in_flight.insert(key.clone(), (seq, cancel.clone()));
+            state.queue.push_back(MailTask {
+                id,
+                key,
+                seq,
+                socket: socket.to_owned(),
+                rpc_method,
+                args_obj,
+                cancel,
+            });
+            let start = !state.worker_started;
+            if start {
+                state.worker_started = true;
+            }
+            start
+        };
+        self.0 .1.notify_one();
+
+        if spawn_worker {
+            let calls = self.clone();
+            let _ = std::thread::Builder::new()
+                .name("mail-mcp-worker".into())
+                .spawn_scoped(scope, move || loop {
+                    let task = {
+                        let mut state = calls.lock();
+                        loop {
+                            if let Some(task) = state.queue.pop_front() {
+                                break Some(task);
+                            }
+                            if state.closed {
+                                break None;
+                            }
+                            state = calls
+                                .0
+                                 .1
+                                .wait(state)
+                                .unwrap_or_else(PoisonError::into_inner);
+                        }
+                    };
+                    let Some(task) = task else {
+                        break;
+                    };
+                    let outcome = if task.cancel.is_cancelled() {
+                        Ok(None)
+                    } else {
+                        let mut patience = Patience::of_a_tool();
+                        crate::caller::ask_cancellable(
+                            &task.socket,
+                            task.rpc_method,
+                            Value::Object(task.args_obj),
+                            &mut patience,
+                            &task.cancel,
+                        )
+                    };
+                    {
+                        let mut state = calls.lock();
+                        if state
+                            .in_flight
+                            .get(&task.key)
+                            .is_some_and(|(seq, _)| *seq == task.seq)
+                        {
+                            state.in_flight.remove(&task.key);
+                        }
+                    }
+                    let result = match outcome {
+                        Ok(None) => continue,
+                        Ok(Some(result)) => {
+                            if result.get("ok").and_then(Value::as_bool) == Some(false) {
+                                let text = serde_json::to_string_pretty(&result)
+                                    .unwrap_or_else(|_| result.to_string());
+                                let mut err_val = tool_error(&text);
+                                err_val["structuredContent"] = result;
+                                err_val
+                            } else {
+                                let text = serde_json::to_string_pretty(&result)
+                                    .unwrap_or_else(|_| result.to_string());
+                                json!({
+                                    "content": [{ "type": "text", "text": text }],
+                                    "isError": false
+                                })
+                            }
+                        }
+                        Err(err) => tool_error_result(&err),
+                    };
+                    if ask::write(writer, &jsonrpc_result(task.id, result)).is_err() {
+                        calls.cancel_all();
+                        break;
+                    }
+                });
+        }
+        true
+    }
+}
+
 /// Runs the MCP JSON-RPC 2.0 message loop over arbitrary buffered I/O streams
 /// against `socket`.
 pub fn serve_io<R: BufRead, W: Write + Send>(
@@ -49,6 +277,7 @@ pub fn serve_io<R: BufRead, W: Write + Send>(
     let writer = Mutex::new(writer);
     // The calls of the question tool wait beside the other requests.
     let calls = ask::Calls::default();
+    let mail_calls = MailCalls::default();
     std::thread::scope(|scope| {
         let mut serve = || -> io::Result<()> {
             let mut line = String::new();
@@ -65,10 +294,13 @@ pub fn serve_io<R: BufRead, W: Write + Send>(
 
                 let response = match serde_json::from_str::<Value>(trimmed) {
                     Ok(message) if message["method"] == "notifications/cancelled" => {
-                        calls.cancel(&message["params"]["requestId"]);
+                        let req_id = &message["params"]["requestId"];
+                        calls.cancel(req_id);
+                        mail_calls.cancel(req_id);
                         None
                     }
                     Ok(message) if calls.take(&message, socket.to_owned(), &writer, scope) => None,
+                    Ok(message) if mail_calls.take(&message, socket, &writer, scope) => None,
                     Ok(message) => handle_message(&message, socket),
                     Err(err) => Some(jsonrpc_error(
                         Value::Null,
@@ -83,8 +315,15 @@ pub fn serve_io<R: BufRead, W: Write + Send>(
             }
         };
         let served = serve();
-        // Nobody can hear the answer any more.
+        // Nobody can hear question answers any more.
         calls.cancel_all();
+        if served.is_ok() {
+            // Clean stdin EOF: drain already-accepted mail calls in FIFO order.
+            mail_calls.finish_gracefully();
+        } else {
+            // Stdin I/O error: abort pending/in-flight mail calls immediately.
+            mail_calls.cancel_all();
+        }
         served
     })
 }

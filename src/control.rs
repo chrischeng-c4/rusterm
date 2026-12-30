@@ -166,7 +166,9 @@ impl ControlResponse {
     }
 
     fn unless_known(mut self, outcome: Outcome) -> Self {
-        self.outcome = self.error.is_some().then_some(outcome);
+        if self.error.is_some() && !matches!(self.outcome, Some(Outcome::Unknown)) {
+            self.outcome = Some(outcome);
+        }
         self
     }
 }
@@ -773,7 +775,13 @@ fn handle_client(
         };
 
         let response = match only_reads {
-            true => response.unless_known(Outcome::NotDone),
+            true => {
+                let mut r = response;
+                if r.error.is_some() {
+                    r.outcome = Some(Outcome::NotDone);
+                }
+                r
+            }
             false => response,
         };
         if write_response(&stream, &response).is_err() {
@@ -1152,8 +1160,8 @@ mod tests {
             "unless_known must never downgrade an explicit Unknown outcome to NotDone"
         );
 
-        let not_done = ControlResponse::err(json!(2), "rejected before begin")
-            .unless_known(Outcome::NotDone);
+        let not_done =
+            ControlResponse::err(json!(2), "rejected before begin").unless_known(Outcome::NotDone);
         assert_eq!(not_done.outcome, Some(Outcome::NotDone));
     }
 }

@@ -29,12 +29,12 @@ impl Cancel {
         }
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).0
     }
 
     /// `false` when the call was cancelled before it was sent.
-    fn hold(&self, stream: &UnixStream) -> bool {
+    pub(crate) fn hold(&self, stream: &UnixStream) -> bool {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.1 = stream.try_clone().ok();
         !state.0

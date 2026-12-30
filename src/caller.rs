@@ -273,6 +273,31 @@ pub(crate) fn ask(
     params: Value,
     patience: &mut Patience,
 ) -> Result<Value, Failed> {
+    match ask_inner(socket, method, params, patience, None)? {
+        Some(val) => Ok(val),
+        None => Err("cancelled".into()),
+    }
+}
+
+/// Same as [`ask`], except cancelling `cancel` shuts down the socket to stop
+/// waiting immediately and returns `Ok(None)` without retrying.
+pub(crate) fn ask_cancellable(
+    socket: &Path,
+    method: &str,
+    params: Value,
+    patience: &mut Patience,
+    cancel: &crate::ask::client::Cancel,
+) -> Result<Option<Value>, Failed> {
+    ask_inner(socket, method, params, patience, Some(cancel))
+}
+
+fn ask_inner(
+    socket: &Path,
+    method: &str,
+    params: Value,
+    patience: &mut Patience,
+    cancel: Option<&crate::ask::client::Cancel>,
+) -> Result<Option<Value>, Failed> {
     let asked = Asked {
         only_reads: only_reads(method, &params),
         look: where_to_look(method, &params),
@@ -288,6 +313,11 @@ pub(crate) fn ask(
             socket.display()
         ),
     })?;
+    if let Some(cancel) = cancel {
+        if !cancel.hold(&stream) {
+            return Ok(None);
+        }
+    }
     let limit = patience.limit;
     let ordinary = method != "tty.run";
     if !ordinary {
@@ -302,13 +332,19 @@ pub(crate) fn ask(
     request.push('\n');
     let all = request.len();
     let (sent, late) = write_all(&stream, request.as_bytes(), &mut waits);
+    if cancel.is_some_and(crate::ask::client::Cancel::is_cancelled) {
+        return Ok(None);
+    }
     let answer = match late {
         true => Err(Lost::Late),
         // Also when it was not taken: the window can have said why.
         false => read_line(&stream, ordinary.then_some(waits)),
     };
+    if cancel.is_some_and(crate::ask::client::Cancel::is_cancelled) {
+        return Ok(None);
+    }
     let lost = match answer {
-        Ok(line) => return asked.read(&line),
+        Ok(line) => return asked.read(&line).map(Some),
         Err(lost) => lost,
     };
     if was_not_whole(sent, all) {

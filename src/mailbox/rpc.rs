@@ -1343,10 +1343,7 @@ fn run_mail_job(
         ));
         return;
     }
-    let cancel = CancelFlag::new();
-    if job.call.gone.load(Ordering::Acquire) {
-        cancel.cancel();
-    }
+    let cancel = CancelFlag::from_shared(Arc::clone(&job.call.gone));
     let Some(store_dir) = shared.store_dir.clone() else {
         let _ = job.reply.send(ControlResponse::err(
             job.id,
@@ -1385,6 +1382,9 @@ fn run_mail_job(
     };
     ack_root_deactivations(shared.store_dir.as_deref(), &committed_deact);
     shared.notify_deactivation_ack(committed_deact);
+    if job.call.gone.load(Ordering::Acquire) {
+        return;
+    }
     #[cfg(test)]
     fire_hub_hook(worker_hook, HubTestPoint::AfterReconcileBeforeMailRpc);
     struct HubAuthority<'a> {
@@ -1419,13 +1419,21 @@ fn run_mail_job(
     let response =
         match handle_mail_rpc(&store, &job.method, &job.params, &authority, Some(&cancel)) {
             Ok(val) => ControlResponse::ok(job.id, val),
-            Err((msg, outcome)) => {
+            Err((msg, MailOutcome::Done)) => ControlResponse::ok(
+                job.id,
+                serde_json::json!({
+                    "ok": false,
+                    "outcome": "done",
+                    "code": "post_commit_error",
+                    "message": msg,
+                }),
+            ),
+            Err((msg, MailOutcome::Unknown)) => {
                 let mut resp = ControlResponse::err(job.id, msg);
-                if outcome == MailOutcome::Unknown {
-                    resp.outcome = Some(caller::Outcome::Unknown);
-                }
+                resp.outcome = Some(caller::Outcome::Unknown);
                 resp
             }
+            Err((msg, MailOutcome::NotDone)) => ControlResponse::err(job.id, msg),
         };
     let _ = job.reply.send(response);
 }
