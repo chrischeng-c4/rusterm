@@ -13246,11 +13246,17 @@ mod tests {
                     if !switched && dir.join("switch_to_b").exists() {
                         let a_alive = matches!(children.0[0].try_wait(), Ok(None));
                         let b_alive = matches!(children.0[1].try_wait(), Ok(None));
-                        assert!(a_alive && b_alive, "A and B must be alive before switch (a={a_alive}, b={b_alive})");
+                        assert!(
+                            a_alive && b_alive,
+                            "A and B must be alive before switch (a={a_alive}, b={b_alive})"
+                        );
                         safe_set_fg(pid_b);
                         let a_still = matches!(children.0[0].try_wait(), Ok(None));
                         let b_still = matches!(children.0[1].try_wait(), Ok(None));
-                        assert!(a_still && b_still, "A and B must remain alive after switch (a={a_still}, b={b_still})");
+                        assert!(
+                            a_still && b_still,
+                            "A and B must remain alive after switch (a={a_still}, b={b_still})"
+                        );
                         switched = true;
                         write_0600("ready_b", b"1");
                     }
@@ -13260,7 +13266,11 @@ mod tests {
                 write_0600("done", b"1");
                 let drain_dl = Instant::now() + Duration::from_millis(400);
                 while Instant::now() < drain_dl {
-                    if children.0.iter_mut().all(|c| !matches!(c.try_wait(), Ok(None))) {
+                    if children
+                        .0
+                        .iter_mut()
+                        .all(|c| !matches!(c.try_wait(), Ok(None)))
+                    {
                         break;
                     }
                     thread::sleep(Duration::from_millis(10));
@@ -13357,7 +13367,10 @@ mod tests {
             }
             true
         };
-        assert!(wait_file("ready_a", Duration::from_secs(5)), "ready_a timeout");
+        assert!(
+            wait_file("ready_a", Duration::from_secs(5)),
+            "ready_a timeout"
+        );
         let pgid_a: i32 = fs::read_to_string(dir.join("pgid_a"))
             .expect("read pgid_a")
             .trim()
@@ -13422,7 +13435,10 @@ mod tests {
         let result = match mode {
             "before_paste" => {
                 let _ = fs::write(dir.join("switch_to_b"), b"1");
-                assert!(wait_file("ready_b", Duration::from_secs(3)), "ready_b timeout");
+                assert!(
+                    wait_file("ready_b", Duration::from_secs(3)),
+                    "ready_b timeout"
+                );
                 assert!(
                     wait_file("a_alive_after_switch", Duration::from_secs(3)),
                     "A must send fresh post-switch liveness proof"
@@ -13438,7 +13454,9 @@ mod tests {
                     "precondition: stale OSC snapshot still names A while kernel foreground is B"
                 );
                 assert!(
-                    fs::read(dir.join("b_got.bin")).expect("b_got.bin must exist").is_empty(),
+                    fs::read(dir.join("b_got.bin"))
+                        .expect("b_got.bin must exist")
+                        .is_empty(),
                     "precondition: B must have received 0 bytes before deliver_due_once"
                 );
                 driver.deliver_due_once(&rec.id, AttemptSource::Scheduled, MIN_INTERVAL_MS, &port)
@@ -13664,7 +13682,10 @@ mod tests {
             }
             true
         };
-        assert!(wait_file("ready_a", Duration::from_secs(5)), "ready_a timeout");
+        assert!(
+            wait_file("ready_a", Duration::from_secs(5)),
+            "ready_a timeout"
+        );
         let pgid_a: i32 = fs::read_to_string(dir.join("pgid_a"))
             .expect("read pgid_a")
             .trim()
@@ -13713,9 +13734,7 @@ mod tests {
         // One-shot per-Terminal hook right before `master.write()` in `terminal/io.rs`.
         // Runs with NEITHER `input` lock NOR `screen` lock held.
         term.set_test_before_master_write_hook(Some(Box::new(move |queued| {
-            *saw_queued_cb
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = queued.to_vec();
+            *saw_queued_cb.lock().unwrap_or_else(PoisonError::into_inner) = queued.to_vec();
             hook_fired_cb.store(true, Ordering::Release);
             let _ = fs::write(dir_hook.join("switch_to_b"), b"1");
             let dl = Instant::now() + Duration::from_secs(3);
@@ -13824,6 +13843,291 @@ mod tests {
         assert_eq!(
             b_after_human, b"h",
             "normal human input must still reach B cleanly with zero stale loop bytes (got {b_after_human:?})"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn loop_delivery_queued_enter_not_written_to_b_when_fg_switches_before_io_write() {
+        use crate::loops::{
+            AttemptOutcome, AttemptSource, CallerContext, DaemonLoopDriver, LoopEngine,
+            LoopSnapshot, LoopStore, NewLoopSpec, QuestionState, SnapshotLoadResult,
+            MIN_INTERVAL_MS,
+        };
+        use std::os::unix::fs::DirBuilderExt;
+
+        struct NoopStore;
+        impl LoopStore for NoopStore {
+            fn load(&self) -> Result<SnapshotLoadResult, crate::loops::LoopError> {
+                Ok(SnapshotLoadResult {
+                    snapshot: LoopSnapshot {
+                        version: 2,
+                        ..LoopSnapshot::default()
+                    },
+                    corrupt_backup: None,
+                    warning: None,
+                })
+            }
+            fn save(&self, _snapshot: &LoopSnapshot) -> Result<(), crate::loops::LoopError> {
+                Ok(())
+            }
+        }
+
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = fs::write(self.0.join("done"), b"1");
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static FGE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = (0..64)
+            .find_map(|_| {
+                let n = FGE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let d = PathBuf::from(format!("/tmp/rfge-{}-{n}", std::process::id()));
+                match fs::DirBuilder::new().mode(0o700).create(&d) {
+                    Ok(()) => Some(d),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("create 0700 dir failed: {e}"),
+                }
+            })
+            .expect("alloc private rfge test dir");
+        let dir_guard = DirGuard(dir.clone());
+
+        let state = Arc::new(DaemonState::new());
+        let exe = std::env::current_exe().expect("current test exe");
+        let mut opts = SpawnOptions::new(&exe, &dir)
+            .args([
+                "--exact",
+                "daemon::tests::daemon_fg_switch_helper_entry",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("RUSTERM_TEST_FG_ROLE", "leader")
+            .env("RUSTERM_TEST_FG_DIR", &dir)
+            .env("RUSTERM_TEST_HOME", &dir)
+            .env("HOME", &dir)
+            .env("TMPDIR", &dir)
+            .env("PATH", "/usr/bin:/bin");
+        crate::home::Alone::alone(&mut opts);
+        let info = state
+            .spawn_session(SpawnSessionRequest {
+                binding: crate::profiles::Binding::default(),
+                workspace: "ws".into(),
+                options: WireSpawnOptions::from(&opts),
+                fallback: false,
+                asked: None,
+            })
+            .expect("spawn private fg enter leader");
+
+        let wait_file = |name: &str, timeout: Duration| -> bool {
+            let p = dir.join(name);
+            let dl = Instant::now() + timeout;
+            while !p.exists() {
+                if Instant::now() >= dl {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            true
+        };
+        assert!(
+            wait_file("ready_a", Duration::from_secs(5)),
+            "ready_a timeout"
+        );
+        let pgid_a: i32 = fs::read_to_string(dir.join("pgid_a"))
+            .expect("read pgid_a")
+            .trim()
+            .parse()
+            .expect("parse pgid_a");
+        let pgid_b: i32 = fs::read_to_string(dir.join("pgid_b"))
+            .expect("read pgid_b")
+            .trim()
+            .parse()
+            .expect("parse pgid_b");
+        assert_ne!(pgid_a, pgid_b);
+
+        let managed = state.get_managed(info.id).expect("managed session");
+        let term = managed.transport.terminal();
+        let obs_dl = Instant::now() + Duration::from_secs(3);
+        while term.loop_status_snapshot(None).and_then(|s| s.job_id) != Some(pgid_a as u32)
+            && Instant::now() < obs_dl
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(term.test_kernel_fg_pgid(), Some(pgid_a));
+        assert_eq!(
+            term.loop_status_snapshot(None).and_then(|s| s.job_id),
+            Some(pgid_a as u32)
+        );
+
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-a".to_owned()))),
+        );
+        state.set_loop_question_state(info.id, QuestionState::None);
+
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_fired_cb = Arc::clone(&hook_fired);
+        let echoed_ok = Arc::new(AtomicBool::new(false));
+        let echoed_ok_cb = Arc::clone(&echoed_ok);
+        let saw_queued = Arc::new(Mutex::new(Vec::new()));
+        let saw_queued_cb = Arc::clone(&saw_queued);
+        let saw_alive = Arc::new(AtomicBool::new(false));
+        let saw_alive_cb = Arc::clone(&saw_alive);
+        let saw_fg_b = Arc::new(AtomicBool::new(false));
+        let saw_fg_b_cb = Arc::clone(&saw_fg_b);
+        let saw_stale_a = Arc::new(AtomicBool::new(false));
+        let saw_stale_a_cb = Arc::clone(&saw_stale_a);
+        let dir_after = dir.clone();
+        let term_after = Arc::clone(&term);
+        let state_after = Arc::clone(&state);
+
+        let port = state.loop_tab_port(info.id).expect("loop tab port");
+        let mut engine = LoopEngine::new();
+        let caller = CallerContext {
+            channel: crate::instance_name().into(),
+            profile: "default".into(),
+            verified: true,
+        };
+        let tab_id = info.tab_id.clone().expect("tab_id");
+        let rec = engine
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: crate::loops::LoopBinding {
+                        channel: crate::instance_name().into(),
+                        profile: "default".into(),
+                        tab_id,
+                        conversation_id: "conv-a".into(),
+                    },
+                    label: "fg-enter-q".into(),
+                    prompt: "MSG".into(),
+                    interval_ms: MIN_INTERVAL_MS,
+                },
+                0,
+            )
+            .expect("add loop");
+        let mut driver = DaemonLoopDriver::new(engine, Arc::new(NoopStore));
+
+        let result = driver.deliver_due_once_with_hook(
+            &rec.id,
+            AttemptSource::Scheduled,
+            MIN_INTERVAL_MS,
+            &port,
+            move |_eng, _p| {
+                // Only install the Enter-time hook after A received exact paste,
+                // echoed it verbatim, and STILL owns kernel foreground.
+                let dl = Instant::now() + Duration::from_secs(3);
+                while !dir_after.join("a_echoed").exists() && Instant::now() < dl {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let a_pre = fs::read(dir_after.join("a_got.bin")).expect("a_got.bin must exist");
+                if dir_after.join("a_echoed").exists()
+                    && a_pre == b"\x1b[200~MSG\x1b[201~"
+                    && term_after.test_kernel_fg_pgid() == Some(pgid_a)
+                {
+                    echoed_ok_cb.store(true, Ordering::Release);
+                }
+
+                // Buffer a non-scheduled real human key while delivery lock is held.
+                let resp = dispatch_request(
+                    &state_after,
+                    DaemonRequest::WriteUser {
+                        id: info.id,
+                        bytes_b64: BASE64.encode(b"h"),
+                    },
+                );
+                assert!(
+                    matches!(resp, DaemonResponse::Ok),
+                    "human WriteUser must buffer cleanly while lock is held (got {resp:?})"
+                );
+
+                let dir_io = dir_after.clone();
+                let term_io = Arc::clone(&term_after);
+                term_after.set_test_before_master_write_hook(Some(Box::new(move |queued| {
+                    *saw_queued_cb.lock().unwrap_or_else(PoisonError::into_inner) = queued.to_vec();
+                    hook_fired_cb.store(true, Ordering::Release);
+                    let _ = fs::write(dir_io.join("switch_to_b"), b"1");
+                    let dl2 = Instant::now() + Duration::from_secs(3);
+                    while !(dir_io.join("ready_b").exists()
+                        && dir_io.join("a_alive_after_switch").exists()
+                        && dir_io.join("b_alive_after_switch").exists())
+                        && Instant::now() < dl2
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    if dir_io.join("ready_b").exists()
+                        && dir_io.join("a_alive_after_switch").exists()
+                        && dir_io.join("b_alive_after_switch").exists()
+                    {
+                        saw_alive_cb.store(true, Ordering::Release);
+                    }
+                    if term_io.test_kernel_fg_pgid() == Some(pgid_b) {
+                        saw_fg_b_cb.store(true, Ordering::Release);
+                    }
+                    if term_io.loop_status_snapshot(None).and_then(|s| s.job_id)
+                        == Some(pgid_a as u32)
+                    {
+                        saw_stale_a_cb.store(true, Ordering::Release);
+                    }
+                })));
+            },
+        );
+
+        let drain_dl = Instant::now() + Duration::from_secs(2);
+        let mut b_got = Vec::new();
+        while Instant::now() < drain_dl {
+            b_got = fs::read(dir.join("b_got.bin")).unwrap_or_default();
+            if b_got.contains(&b'h') {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = fs::write(dir.join("done"), b"1");
+        state.shutdown();
+        drop(dir_guard);
+
+        assert!(
+            echoed_ok.load(Ordering::Acquire),
+            "A must receive exact paste and remain foreground before installing Enter hook"
+        );
+        assert!(
+            hook_fired.load(Ordering::Acquire),
+            "before_master_write_hook must fire for queued Enter"
+        );
+        assert_eq!(
+            *saw_queued.lock().unwrap_or_else(PoisonError::into_inner),
+            b"\r",
+            "queued bytes inside Enter hook must be exact CR"
+        );
+        assert!(
+            saw_alive.load(Ordering::Acquire),
+            "A and B must stay alive after switching to B inside Enter hook"
+        );
+        assert!(
+            saw_fg_b.load(Ordering::Acquire),
+            "kernel foreground must be B inside Enter hook"
+        );
+        assert!(
+            saw_stale_a.load(Ordering::Acquire),
+            "stale OSC snapshot must still name A inside Enter hook"
+        );
+        let outcome = result.expect("queued Enter switch must return UnknownAfterCrash");
+        assert_eq!(
+            outcome.outcome.attempt.outcome,
+            AttemptOutcome::UnknownAfterCrash,
+            "queued Enter switched to B before master.write must mark UnknownAfterCrash"
+        );
+        assert!(
+            !b_got.contains(&b'\r'),
+            "ZERO Enter may be written to new foreground B (got {b_got:?})"
+        );
+        assert_eq!(
+            b_got, b"h",
+            "buffered non-scheduled human key b\"h\" must still arrive on B without Enter (got {b_got:?})"
         );
     }
 }
