@@ -21136,4 +21136,497 @@ while time.monotonic() < deadline:
             crate::loops::AgentStatus::Blocked,
         );
     }
+
+    #[test]
+    fn scheduler_wakes_and_delivers_once_when_bracketed_paste_turns_on_without_osc() {
+        use crate::loops::{
+            AgentStatus, BoxState, FileLoopStore, LoopStore, LoopTabPort, QuestionState,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("wake-bp-on");
+        let allow_bp = dir.join("allow-bp");
+        let allow_echo = dir.join("allow-echo");
+        let loop_paste_seen = dir.join("loop-paste-seen");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let state = Arc::new(DaemonState::new());
+
+        let py = r#"
+import os, select, sys, termios, time
+allow_bp_p, paste_p, echo_p = sys.argv[1:4]
+fd = 0
+attrs = termios.tcgetattr(fd)
+attrs[0] &= ~(termios.ICRNL)
+attrs[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
+attrs[6][termios.VMIN] = 0
+attrs[6][termios.VTIME] = 0
+termios.tcsetattr(fd, termios.TCSANOW, attrs)
+edge = "─" * 80
+def emit(s):
+    os.write(1, s.encode("utf-8"))
+# Start Done with empty box and bracketed paste OFF.
+emit(f"\x1b]7501;state=done:app=claude-code\x07\x1b[2J\x1b[H{edge}\r\n❯ \r\n{edge}\r\nready\x1b[2;3H")
+paste_seq = b"\x1b[200~hello loop\x1b[201~"
+buf = bytearray()
+bp_sent = False
+paste_done = False
+echo_done = False
+enter_done = False
+deadline = time.monotonic() + 10.0
+while time.monotonic() < deadline:
+    if not bp_sent and os.path.exists(allow_bp_p):
+        bp_sent = True
+        # Emit ONLY DECSET 2004h (zero new OSC status report).
+        emit("\x1b[?2004h")
+    if paste_done and not echo_done and os.path.exists(echo_p):
+        echo_done = True
+        emit("\x1b[2;1H\x1b[K❯ hello loop\x1b[2;13H")
+    r, _, _ = select.select([fd], [], [], 0.02)
+    if r:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if not paste_done and paste_seq in buf:
+            paste_done = True
+            with open(paste_p, "wb") as f:
+                f.write(b"1")
+            if os.path.exists(echo_p):
+                echo_done = True
+                emit("\x1b[2;1H\x1b[K❯ hello loop\x1b[2;13H")
+        if echo_done and not enter_done:
+            idx = bytes(buf).find(paste_seq)
+            if idx >= 0 and b"\r" in bytes(buf)[idx + len(paste_seq):]:
+                enter_done = True
+                emit("\x1b]7501;state=working:app=claude-code\x07\x1b[2;1H\x1b[K❯ \x1b[2;3H")
+"#;
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
+            OsString::from("-c"),
+            OsString::from(
+                "set -m; /usr/bin/python3 -I -B -u -c \"$1\" \"$2\" \"$3\" \"$4\"; rc=$?; exit $rc",
+            ),
+            OsString::from("rusterm-shell"),
+            OsString::from(py),
+            allow_bp.as_os_str().to_owned(),
+            loop_paste_seen.as_os_str().to_owned(),
+            allow_echo.as_os_str().to_owned(),
+        ]);
+        options.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn bp-off responder");
+        let port = state.loop_tab_port(info.id).expect("port");
+        let ready_dl = Instant::now() + Duration::from_secs(4);
+        let before = loop {
+            let obs = port.observe();
+            if obs.live_job.is_some()
+                && obs.status == Some(AgentStatus::Done)
+                && matches!(obs.box_state, BoxState::Empty)
+                && !obs.bracketed_paste
+            {
+                break obs;
+            }
+            assert!(
+                Instant::now() < ready_dl,
+                "timed out waiting for bp-off responder ready (obs={obs:?})"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        state.set_loop_question_state(info.id, QuestionState::None);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-wake-bp-on".to_owned()))),
+        );
+        let pre_obs = port.observe();
+        assert_eq!(pre_obs.question, QuestionState::None);
+        assert_eq!(pre_obs.conversation_id.as_deref(), Some("conv-wake-bp-on"));
+        assert!(matches!(pre_obs.box_state, BoxState::Empty));
+        assert!(pre_obs.live_job.is_some());
+
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-wake-bp-on",
+            "wake-bp-on",
+            60_000,
+        );
+
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+        assert_parked_wait_snapshot(&store, &loop_id);
+        let parked_snap = store.load().expect("load bp-off wait snapshot").snapshot;
+        let parked_rec = parked_snap
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .expect("seeded loop");
+        assert_eq!(
+            parked_rec.waiting_reason.as_deref(),
+            Some("終端未啟用安全貼上模式")
+        );
+
+        let w_parked = handle.wake_count();
+        thread::sleep(Duration::from_millis(120));
+        let spin_wakes = handle.wake_count().saturating_sub(w_parked);
+
+        // Turn bracketed paste ON with NO new OSC status report, NO manual wake, NO clock advance.
+        // Keep `allow_echo` closed until enabled state and unchanged raw seq/job are verified.
+        fs::write(&allow_bp, b"1").expect("enable bracketed paste");
+        let bp_dl = Instant::now() + Duration::from_secs(2);
+        while !port.observe().bracketed_paste && Instant::now() < bp_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let obs_bp = port.observe();
+        fs::write(&allow_echo, b"1").expect("release echo gate");
+
+        let deliver_dl = Instant::now() + Duration::from_secs(2);
+        while delivered_count_in_store(&store, &loop_id) == 0 && Instant::now() < deliver_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let delivered_final = delivered_count_in_store(&store, &loop_id);
+        let wakes_after = handle.wake_count();
+        let seq_after = port.observe().report_seq;
+        handle.stop_and_join();
+        state.shutdown();
+        let _ = fs::remove_file(&loop_paste_seen);
+        let _ = fs::remove_file(&allow_echo);
+        let _ = fs::remove_file(&allow_bp);
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(
+            spin_wakes, 0,
+            "scheduler must not spin while bracketed paste is off"
+        );
+        assert!(obs_bp.bracketed_paste);
+        assert_eq!(obs_bp.live_job, before.live_job);
+        assert_eq!(obs_bp.status, Some(AgentStatus::Done));
+        assert_eq!(obs_bp.report_seq, before.report_seq);
+        assert_eq!(
+            delivered_final, 1,
+            "turning bracketed paste ON without OSC must wake scheduler and deliver once (w_parked={w_parked}, wakes_after={wakes_after})"
+        );
+        assert!(seq_after > before.report_seq);
+    }
+
+    #[test]
+    fn scheduler_wakes_and_delivers_once_when_raw_idle_replaces_ack_idle() {
+        use crate::loops::{
+            AgentStatus, BoxState, FileLoopStore, LoopStore, LoopTabPort, QuestionState,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("wake-raw-idle");
+        let allow_raw_idle = dir.join("allow-raw-idle");
+        let allow_echo = dir.join("allow-echo");
+        let loop_paste_seen = dir.join("loop-paste-seen");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let state = Arc::new(DaemonState::new());
+
+        let py = r#"
+import os, select, sys, termios, time
+allow_idle_p, paste_p, echo_p = sys.argv[1:4]
+fd = 0
+attrs = termios.tcgetattr(fd)
+attrs[0] &= ~(termios.ICRNL)
+attrs[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
+attrs[6][termios.VMIN] = 0
+attrs[6][termios.VTIME] = 0
+termios.tcsetattr(fd, termios.TCSANOW, attrs)
+edge = "─" * 80
+def emit(s):
+    os.write(1, s.encode("utf-8"))
+emit(f"\x1b[?2004h\x1b]7501;state=done:app=claude-code\x07\x1b[2J\x1b[H{edge}\r\n❯ \r\n{edge}\r\nready\x1b[2;3H")
+paste_seq = b"\x1b[200~hello loop\x1b[201~"
+buf = bytearray()
+idle_sent = False
+paste_done = False
+echo_done = False
+enter_done = False
+deadline = time.monotonic() + 10.0
+while time.monotonic() < deadline:
+    if not idle_sent and os.path.exists(allow_idle_p):
+        idle_sent = True
+        emit("\x1b]7501;state=idle:app=claude-code\x07")
+    if paste_done and not echo_done and os.path.exists(echo_p):
+        echo_done = True
+        emit("\x1b[2;1H\x1b[K❯ hello loop\x1b[2;13H")
+    r, _, _ = select.select([fd], [], [], 0.02)
+    if r:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if not paste_done and paste_seq in buf:
+            paste_done = True
+            with open(paste_p, "wb") as f:
+                f.write(b"1")
+            if os.path.exists(echo_p):
+                echo_done = True
+                emit("\x1b[2;1H\x1b[K❯ hello loop\x1b[2;13H")
+        if echo_done and not enter_done:
+            idx = bytes(buf).find(paste_seq)
+            if idx >= 0 and b"\r" in bytes(buf)[idx + len(paste_seq):]:
+                enter_done = True
+                emit("\x1b]7501;state=working:app=claude-code\x07\x1b[2;1H\x1b[K❯ \x1b[2;3H")
+"#;
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
+            OsString::from("-c"),
+            OsString::from(
+                "set -m; /usr/bin/python3 -I -B -u -c \"$1\" \"$2\" \"$3\" \"$4\"; rc=$?; exit $rc",
+            ),
+            OsString::from("rusterm-shell"),
+            OsString::from(py),
+            allow_raw_idle.as_os_str().to_owned(),
+            loop_paste_seen.as_os_str().to_owned(),
+            allow_echo.as_os_str().to_owned(),
+        ]);
+        options.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn raw-idle responder");
+        let before = wait_for_responder_ready(&state, &info, true);
+        state.set_loop_question_state(info.id, QuestionState::None);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-wake-raw-idle".to_owned()))),
+        );
+        let port = state.loop_tab_port(info.id).expect("port");
+        let ack_resp = dispatch_request(&state, DaemonRequest::AcknowledgeStatus { id: info.id });
+        assert!(matches!(ack_resp, DaemonResponse::Ok));
+        let obs_ack = port.observe();
+        assert_eq!(obs_ack.question, QuestionState::None);
+        assert_eq!(
+            obs_ack.conversation_id.as_deref(),
+            Some("conv-wake-raw-idle")
+        );
+        assert_eq!(obs_ack.live_job, before.live_job);
+        assert_eq!(obs_ack.status, Some(AgentStatus::Idle));
+        assert!(obs_ack.status_from_ack);
+        assert!(matches!(obs_ack.box_state, BoxState::Empty));
+
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-wake-raw-idle",
+            "wake-raw-idle",
+            60_000,
+        );
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+        assert_parked_wait_snapshot(&store, &loop_id);
+        let parked_snap = store.load().expect("load ack-idle wait snapshot").snapshot;
+        let parked_rec = parked_snap
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .expect("seeded loop");
+        assert_eq!(
+            parked_rec.waiting_reason.as_deref(),
+            Some("等待前景代理新的完成回報")
+        );
+
+        // Settle any pending initial Ack/ready notification before measuring no-spin.
+        let settle_dl = Instant::now() + STATUS_INTERVAL.saturating_mul(2);
+        while Instant::now() < settle_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        let w_parked = handle.wake_count();
+        thread::sleep(Duration::from_millis(120));
+        let spin_wakes = handle.wake_count().saturating_sub(w_parked);
+
+        // Same job emits real raw Idle (UI stays Idle -> Idle; no manual wake, no clock move).
+        // Keep `allow_echo` closed until the exact raw Idle snapshot is observed.
+        fs::write(&allow_raw_idle, b"1").expect("emit raw idle");
+        let idle_dl = Instant::now() + Duration::from_secs(2);
+        while (port.observe().status_from_ack || port.observe().report_seq == before.report_seq)
+            && Instant::now() < idle_dl
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let obs_raw_idle = port.observe();
+        fs::write(&allow_echo, b"1").expect("release echo gate");
+
+        let deliver_dl = Instant::now() + Duration::from_secs(2);
+        while delivered_count_in_store(&store, &loop_id) == 0 && Instant::now() < deliver_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let delivered_final = delivered_count_in_store(&store, &loop_id);
+        let wakes_after = handle.wake_count();
+        let seq_after = port.observe().report_seq;
+        handle.stop_and_join();
+        state.shutdown();
+        let _ = fs::remove_file(&loop_paste_seen);
+        let _ = fs::remove_file(&allow_echo);
+        let _ = fs::remove_file(&allow_raw_idle);
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(
+            spin_wakes, 0,
+            "scheduler must not spin on ack-synthesized Idle"
+        );
+        assert_eq!(obs_raw_idle.live_job, before.live_job);
+        assert_eq!(obs_raw_idle.status, Some(AgentStatus::Idle));
+        assert!(!obs_raw_idle.status_from_ack);
+        assert!(obs_raw_idle.report_seq > before.report_seq);
+        assert_eq!(
+            delivered_final, 1,
+            "real raw Idle replacing ack Idle must wake scheduler and deliver once (w_parked={w_parked}, wakes_after={wakes_after})"
+        );
+        assert!(seq_after > obs_raw_idle.report_seq);
+    }
+
+    #[test]
+    fn scheduler_reevaluates_and_delivers_b_when_second_gate_stops_a_on_conv_switch() {
+        use crate::loops::{
+            AttemptOutcome, CallerContext, FileLoopStore, LoopBinding, LoopEngine, LoopStore,
+            NewLoopSpec, QuestionState,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("wake-second-stop-b");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        state.set_loop_question_state(info.id, QuestionState::None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(move |_job| {
+                // First observation returns conv-a (so loop A gets Allow and loop B
+                // waits serially); second observation (A's second gate) switches to conv-b.
+                let n = calls_cb.fetch_add(1, Ordering::AcqRel) + 1;
+                if n == 1 {
+                    Some("conv-a".to_owned())
+                } else {
+                    Some("conv-b".to_owned())
+                }
+            })),
+        );
+
+        let caller = CallerContext {
+            channel: before.channel.clone(),
+            profile: before.profile.clone(),
+            verified: true,
+        };
+        let mut seed = LoopEngine::new();
+        let a = seed
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: before.channel.clone(),
+                        profile: before.profile.clone(),
+                        tab_id: before.tab_id.clone(),
+                        conversation_id: "conv-a".into(),
+                    },
+                    label: "loop-a".into(),
+                    prompt: "hello loop".into(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("add a");
+        let b = seed
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: before.channel.clone(),
+                        profile: before.profile.clone(),
+                        tab_id: before.tab_id.clone(),
+                        conversation_id: "conv-b".into(),
+                    },
+                    label: "loop-b".into(),
+                    prompt: "hello loop".into(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("add b");
+        store.save(&seed.snapshot()).expect("seed a and b");
+
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+        let b_dl = Instant::now() + Duration::from_secs(1);
+        while delivered_count_in_store(&store, &b.id) == 0 && Instant::now() < b_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let calls_seen = calls.load(Ordering::Acquire);
+        let parked_after_b = handle.wait_until_parked(Duration::from_secs(2));
+        let settle_dl = Instant::now() + STATUS_INTERVAL.saturating_mul(2);
+        while Instant::now() < settle_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let w_settled = handle.wake_count();
+        thread::sleep(Duration::from_millis(120));
+        let post_b_spin = handle.wake_count().saturating_sub(w_settled);
+        let b_delivered_settled = delivered_count_in_store(&store, &b.id);
+        handle.stop_and_join();
+
+        let snap = store.load().expect("reload snapshot").snapshot;
+        let rec_a = snap.records.iter().find(|r| r.id == a.id).expect("rec a");
+        let rec_b = snap.records.iter().find(|r| r.id == b.id).expect("rec b");
+        let a_stopped = rec_a.paused_individual
+            && rec_a.waiting_reason.as_deref() == Some("分頁對話已變更")
+            && rec_a.attempts.len() == 1
+            && rec_a.attempts[0].outcome == AttemptOutcome::Stopped;
+        let a_delivered = rec_a
+            .attempts
+            .iter()
+            .filter(|att| att.outcome == AttemptOutcome::Delivered)
+            .count();
+        let b_delivered = rec_b
+            .attempts
+            .iter()
+            .filter(|att| att.outcome == AttemptOutcome::Delivered)
+            .count();
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            calls_seen >= 2,
+            "conversation producer must be called at least twice (first conv-a, then conv-b)"
+        );
+        assert!(
+            a_stopped && a_delivered == 0,
+            "loop A must Stop at second gate without delivering (attempts={:?})",
+            rec_a.attempts
+        );
+        assert_eq!(
+            b_delivered, 1,
+            "loop B must be re-evaluated and delivered once after loop A stops on conv-b"
+        );
+        assert!(
+            parked_after_b,
+            "scheduler must settle back to parked after loop B delivery"
+        );
+        assert_eq!(
+            post_b_spin, 0,
+            "scheduler must not busy-spin after loop B delivery"
+        );
+        assert_eq!(
+            b_delivered_settled, 1,
+            "loop B must not be delivered more than once after settling"
+        );
+    }
 }
