@@ -558,3 +558,426 @@ fn corrupt_or_unavailable_backend_retains_entire_batch() {
     );
     assert!(snap_unavail.eligible.is_empty());
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoreProbe {
+    snapshot_digest: String,
+    store_revision: String,
+    mutation_count: i64,
+    bell_bytes: Option<Vec<u8>>,
+}
+
+fn probe_store(store: &PersistentReceiptStore, db_dir: &Path) -> Result<StoreProbe, String> {
+    use local_store::{LockWait, SqlValue};
+    use std::time::Duration;
+
+    let wait = LockWait::with_timeout(Duration::from_secs(5));
+    let mut snapshot_digest = String::new();
+    let mut store_revision = String::new();
+    let mut mutation_count = -1_i64;
+    store
+        .handle()
+        .with_lock_and_deadline(&wait, |locked| {
+            locked.inspect(
+                |_engine, _marker| Ok(()),
+                |engine| {
+                    let digest_rows = engine.query(
+                        "SELECT meta_value FROM receipt_meta WHERE meta_key = 'snapshot_digest'",
+                        &[],
+                    )?;
+                    snapshot_digest = digest_rows
+                        .first()
+                        .and_then(|r| r.first())
+                        .and_then(SqlValue::as_text)
+                        .unwrap_or("")
+                        .to_owned();
+                    let rev_rows = engine.query(
+                        "SELECT meta_value FROM receipt_meta WHERE meta_key = 'store_revision'",
+                        &[],
+                    )?;
+                    store_revision = rev_rows
+                        .first()
+                        .and_then(|r| r.first())
+                        .and_then(SqlValue::as_text)
+                        .unwrap_or("")
+                        .to_owned();
+                    let count_rows =
+                        engine.query("SELECT COUNT(*) FROM receipt_mutations", &[])?;
+                    mutation_count = count_rows
+                        .first()
+                        .and_then(|r| r.first())
+                        .and_then(SqlValue::as_i64)
+                        .unwrap_or(-1);
+                    Ok(())
+                },
+            )
+        })
+        .map_err(|err| format!("{err:?}"))?;
+    let bell_bytes = fs::read(db_dir.join(persistent::BELL_FILE)).ok();
+    Ok(StoreProbe {
+        snapshot_digest,
+        store_revision,
+        mutation_count,
+        bell_bytes,
+    })
+}
+
+fn run_oversized_delivery_case(label: &str, unit_part: &str, expect_chars_under_1mib: bool) {
+    const ONE_MIB: usize = 1_048_576;
+    const TWO_MIB: usize = 2 * ONE_MIB;
+    // Each part is 480 UTF-8 bytes (<= MAX_TEXT_LEN 512, no control chars).
+    // 2500 parts serialize to ~1.20 MiB (~1.15 MiB payload), strictly between 1 MiB and 2 MiB.
+    assert_eq!(unit_part.len(), 480, "unit part must be 480 UTF-8 bytes");
+    let oversized_parts: Vec<String> = (0..2500).map(|_| unit_part.to_owned()).collect();
+    let payload_json = serde_json::to_string(&oversized_parts).expect("serialize oversized parts");
+    let payload_bytes = payload_json.len();
+    let payload_chars = payload_json.chars().count();
+    drop(payload_json);
+    assert!(
+        payload_bytes > ONE_MIB && payload_bytes < TWO_MIB,
+        "unexpected payload_bytes={payload_bytes} for {label}"
+    );
+    if expect_chars_under_1mib {
+        assert!(
+            payload_chars < ONE_MIB,
+            "CJK test requires payload_chars < 1 MiB, got {payload_chars}"
+        );
+    }
+
+    let dir = TempDir::new(label);
+    let db_dir = dir.path().join("db");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir).expect("work dir");
+    let artifact_bytes = b"capacity synthetic evidence\n";
+    fs::write(work_dir.join("note.md"), artifact_bytes).expect("write note");
+    let artifact_sha = sha256_hex(artifact_bytes);
+
+    let profile = "default";
+    let ws = "ws-cap";
+    let console_id = "tab-console";
+    let tb_small = binding("tab-small", AgentKind::Claude, 11, "conv-small");
+    let tb_over = binding("tab-over", AgentKind::Claude, 12, "conv-over");
+    let owner = Arc::new(FakeTerminalOwner::new(
+        vec![
+            live_tab(profile, ws, console_id, &tb_small, &work_dir),
+            live_tab(profile, ws, console_id, &tb_over, &work_dir),
+        ],
+        Vec::new(),
+    ));
+    let console = console_caller(profile, ws, console_id);
+
+    let rev = CheckedRevision::Artifact {
+        workspace_root: work_dir.clone(),
+        relative_path: PathBuf::from("note.md"),
+        sha256: artifact_sha,
+    };
+
+    // Positive control: small payload of the exact same shape commits and survives reopen.
+    {
+        let svc = TaskReceiptService::new_with_live_resolver(
+            init_backend(&db_dir),
+            Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+        );
+        svc.assign_task(
+            &console,
+            &worker_target(profile, ws, &tb_small, &work_dir),
+            AssignRequest {
+                idempotency_key: "cap-assign-small".to_owned(),
+                task_id: "t-small".to_owned(),
+                assignment_id: "a-small".to_owned(),
+                worker_tab_id: tb_small.tab_id.clone(),
+                work_kind: WorkKind::NonCode,
+                summary: "small positive control".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("assign small");
+        svc.submit_report(
+            &worker_caller(profile, ws, &tb_small, &work_dir),
+            SubmitReportRequest {
+                idempotency_key: "cap-submit-small".to_owned(),
+                task_id: "t-small".to_owned(),
+                assignment_id: "a-small".to_owned(),
+                delivery_id: "d-small".to_owned(),
+                report_kind: ReportKind::Delivery,
+                checked_revision: rev.clone(),
+                pr_hint: None,
+                checks: vec![CheckRecord {
+                    name: "unit".to_owned(),
+                    kind: "test".to_owned(),
+                    outcome: CheckOutcome::Passed,
+                    exit_code: Some(0),
+                }],
+                evidence_refs: vec![EvidenceRef {
+                    kind: "artifact".to_owned(),
+                    value: "note.md".to_owned(),
+                }],
+                unverified_parts: vec![unit_part.to_owned()],
+                summary: "small delivery".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_100,
+            },
+        )
+        .expect("submit small");
+    }
+
+    let reopened = TaskReceiptService::new_with_live_resolver(
+        reopen_backend(&db_dir),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    );
+    assert_eq!(
+        reopened
+            .get_task(profile, "t-small")
+            .expect("small task after reopen")
+            .state,
+        TaskState::Submitted
+    );
+    assert!(reopened
+        .store()
+        .get_delivery(profile, "d-small")
+        .expect("small delivery after reopen")
+        .is_some());
+
+    // Assign a separate task to receive the oversized submit, then capture exact before-state.
+    let assigned_over = reopened
+        .assign_task(
+            &console,
+            &worker_target(profile, ws, &tb_over, &work_dir),
+            AssignRequest {
+                idempotency_key: "cap-assign-over".to_owned(),
+                task_id: "t-over".to_owned(),
+                assignment_id: "a-over".to_owned(),
+                worker_tab_id: tb_over.tab_id.clone(),
+                work_kind: WorkKind::NonCode,
+                summary: "oversized target task".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 2_000,
+            },
+        )
+        .expect("assign over");
+    let before = probe_store(reopened.store(), &db_dir).expect("probe before oversized submit");
+
+    let submit_res = reopened.submit_report(
+        &worker_caller(profile, ws, &tb_over, &work_dir),
+        SubmitReportRequest {
+            idempotency_key: "cap-submit-over".to_owned(),
+            task_id: "t-over".to_owned(),
+            assignment_id: "a-over".to_owned(),
+            delivery_id: "d-over".to_owned(),
+            report_kind: ReportKind::Delivery,
+            checked_revision: rev,
+            pr_hint: None,
+            checks: vec![CheckRecord {
+                name: "unit".to_owned(),
+                kind: "test".to_owned(),
+                outcome: CheckOutcome::Passed,
+                exit_code: Some(0),
+            }],
+            evidence_refs: vec![EvidenceRef {
+                kind: "artifact".to_owned(),
+                value: "note.md".to_owned(),
+            }],
+            unverified_parts: oversized_parts,
+            summary: "oversized delivery".to_owned(),
+            claimed_caller_tab_id: None,
+            now_ms: 2_100,
+        },
+    );
+
+    let after = probe_store(reopened.store(), &db_dir);
+    let over_task_after = reopened.get_task(profile, "t-over");
+    let over_delivery_after = reopened.store().get_delivery(profile, "d-over");
+    drop(reopened);
+
+    // Collect reopen outcomes BEFORE asserting so early panic cannot hide DB damage.
+    let reopen_store = PersistentReceiptStore::open_existing(db_dir.clone());
+    let (reopen_health, reopen_small_ok, reopen_over_task, reopen_over_delivery) =
+        match reopen_store {
+            Ok(store) => {
+                let svc = TaskReceiptService::new_with_live_resolver(
+                    store,
+                    owner as Arc<dyn LiveTargetResolver>,
+                );
+                let health = svc.store().health_check();
+                let small_ok = svc
+                    .get_task(profile, "t-small")
+                    .is_ok_and(|t| t.state == TaskState::Submitted)
+                    && svc
+                        .store()
+                        .get_delivery(profile, "d-small")
+                        .is_ok_and(|d| d.is_some());
+                let over_t = svc.get_task(profile, "t-over");
+                let over_d = svc.store().get_delivery(profile, "d-over");
+                (Ok(health), small_ok, Some(over_t), Some(over_d))
+            }
+            Err(err) => (Err(err), false, None, None),
+        };
+
+    let submit_rejected = submit_res.is_err();
+    let probe_unchanged = after.as_ref() == Ok(&before);
+    let over_task_unchanged = over_task_after.as_ref() == Ok(&assigned_over);
+    let over_delivery_absent = matches!(over_delivery_after, Ok(None));
+    let reopen_ok = matches!(reopen_health, Ok(Ok(())))
+        && reopen_small_ok
+        && matches!(reopen_over_task, Some(Ok(ref t)) if t == &assigned_over)
+        && matches!(reopen_over_delivery, Some(Ok(None)));
+
+    assert!(
+        submit_rejected
+            && probe_unchanged
+            && over_task_unchanged
+            && over_delivery_absent
+            && reopen_ok,
+        "oversized {label} failed: payload_bytes={payload_bytes}, payload_chars={payload_chars}, \
+         submit_rejected={submit_rejected} (err={:?}), probe_unchanged={probe_unchanged} \
+         (before_rev={}, before_mut={}, after={:?}), \
+         over_task_unchanged={over_task_unchanged}, over_delivery_absent={over_delivery_absent}, \
+         reopen_ok={reopen_ok} (reopen_health={reopen_health:?}, reopen_small_ok={reopen_small_ok})",
+        submit_res.err(),
+        before.store_revision,
+        before.mutation_count,
+        after.as_ref().map(|p| (
+            &p.store_revision,
+            p.mutation_count,
+            p.snapshot_digest == before.snapshot_digest,
+            p.bell_bytes == before.bell_bytes,
+        )),
+    );
+}
+
+#[test]
+fn oversized_ascii_delivery_rejected_before_commit_and_db_stays_usable() {
+    let unit = "a".repeat(480);
+    run_oversized_delivery_case("cap-ascii", &unit, false);
+}
+
+#[test]
+fn oversized_cjk_delivery_rejected_before_commit_and_db_stays_usable() {
+    // 160 CJK chars × 3 UTF-8 bytes = 480 bytes (<= 512), total chars < 1 MiB, total bytes > 1 MiB.
+    let unit = "測".repeat(160);
+    run_oversized_delivery_case("cap-cjk", &unit, true);
+}
+
+#[test]
+fn keyed_retries_do_not_write_mutations_or_change_bell() {
+    let dir = TempDir::new("retry-no-write");
+    let db_dir = dir.path().join("db");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir).expect("work dir");
+    let artifact_bytes = b"retry idempotency evidence\n";
+    fs::write(work_dir.join("note.md"), artifact_bytes).expect("write note");
+    let artifact_sha = sha256_hex(artifact_bytes);
+
+    let profile = "default";
+    let ws = "ws-retry";
+    let console_id = "tab-console";
+    let tb = binding("tab-r1", AgentKind::Codex, 13, "conv-r1");
+    let owner = Arc::new(FakeTerminalOwner::new(
+        vec![live_tab(profile, ws, console_id, &tb, &work_dir)],
+        Vec::new(),
+    ));
+    let console = console_caller(profile, ws, console_id);
+    let worker = worker_caller(profile, ws, &tb, &work_dir);
+    let rev = CheckedRevision::Artifact {
+        workspace_root: work_dir.clone(),
+        relative_path: PathBuf::from("note.md"),
+        sha256: artifact_sha,
+    };
+    let rev_key = rev.key();
+    let assign_req = AssignRequest {
+        idempotency_key: "r-assign-1".to_owned(),
+        task_id: "t-r1".to_owned(),
+        assignment_id: "a-r1".to_owned(),
+        worker_tab_id: tb.tab_id.clone(),
+        work_kind: WorkKind::NonCode,
+        summary: "retry no write task".to_owned(),
+        claimed_caller_tab_id: None,
+        now_ms: 1_000,
+    };
+    let submit_req = SubmitReportRequest {
+        idempotency_key: "r-submit-1".to_owned(),
+        task_id: "t-r1".to_owned(),
+        assignment_id: "a-r1".to_owned(),
+        delivery_id: "d-r1".to_owned(),
+        report_kind: ReportKind::Delivery,
+        checked_revision: rev,
+        pr_hint: None,
+        checks: vec![CheckRecord {
+            name: "unit".to_owned(),
+            kind: "test".to_owned(),
+            outcome: CheckOutcome::Passed,
+            exit_code: Some(0),
+        }],
+        evidence_refs: vec![EvidenceRef {
+            kind: "artifact".to_owned(),
+            value: "note.md".to_owned(),
+        }],
+        unverified_parts: vec!["synthetic".to_owned()],
+        summary: "retry delivery".to_owned(),
+        claimed_caller_tab_id: None,
+        now_ms: 2_000,
+    };
+    let review_req = ReviewRequest {
+        idempotency_key: "r-review-1".to_owned(),
+        decision_id: "dec-r1".to_owned(),
+        task_id: "t-r1".to_owned(),
+        assignment_id: "a-r1".to_owned(),
+        delivery_id: "d-r1".to_owned(),
+        reviewed_revision_key: rev_key,
+        verdict: ReviewVerdict::Accept,
+        reason_code: "verified".to_owned(),
+        note: "approved".to_owned(),
+        current_workspace_console_tab_id: Some(console_id.to_owned()),
+        claimed_caller_tab_id: None,
+        now_ms: 3_000,
+    };
+
+    let svc = TaskReceiptService::new_with_live_resolver(
+        init_backend(&db_dir),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    );
+    let assigned = svc
+        .assign_task(
+            &console,
+            &worker_target(profile, ws, &tb, &work_dir),
+            assign_req.clone(),
+        )
+        .expect("initial assign");
+    let delivered = svc
+        .submit_report(&worker, submit_req.clone())
+        .expect("initial submit");
+    let decided = svc
+        .review_delivery(&console, review_req.clone())
+        .expect("initial accept");
+
+    let before = probe_store(svc.store(), &db_dir).expect("probe before retries");
+
+    for _ in 0..5 {
+        assert_eq!(
+            svc.assign_task(
+                &console,
+                &worker_target(profile, ws, &tb, &work_dir),
+                assign_req.clone(),
+            )
+            .expect("assign retry"),
+            assigned
+        );
+        assert_eq!(
+            svc.submit_report(&worker, submit_req.clone())
+                .expect("submit retry"),
+            delivered
+        );
+        assert_eq!(
+            svc.review_delivery(&console, review_req.clone())
+                .expect("review retry"),
+            decided
+        );
+    }
+
+    let after = probe_store(svc.store(), &db_dir).expect("probe after retries");
+    assert_eq!(
+        after, before,
+        "keyed retries must not write new receipt_mutations rows or change bell/digest/revision"
+    );
+}
