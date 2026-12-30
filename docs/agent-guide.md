@@ -40,7 +40,7 @@ For a new isolated worktree and branch from `origin/main`, use `rusterm wt new` 
 rusterm wt new fix-login --model sonnet --effort medium --prompt-file task.md --bg --json
 ```
 
-`--effort` is `low`, `medium`, `high`, `xhigh` or `max` (for `claude` and `agy`; `codex` refuses `--effort`). For example: Haiku 5.5 `medium` for most work, Sonnet 5.6 `medium` for work that needs judgment, Opus 5.6 `low` for the few hard tasks.
+`--effort` is `low`, `medium`, `high`, `xhigh` or `max` for `claude` and `agy`. For `codex`, `--effort <level>` maps to `-c model_reasoning_effort=<level>`, and `persistent` is allowed only when the catalog confirms the model supports it. Inspect available models and efforts with `rusterm agent models [--agent claude|agy|codex] [--refresh] [--json]` (see [agent-catalog.md](agent-catalog.md)). For example: Haiku 5.5 `medium` for most work, Sonnet 5.6 `medium` for work that needs judgment, Opus 5.6 `low` for the few hard tasks.
 
 Write a task that stands on its own: the goal, the files, and what "done" means. Afterwards check the tab with `rusterm tab read <id>`.
 

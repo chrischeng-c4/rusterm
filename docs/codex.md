@@ -175,6 +175,9 @@ From the help and the source of 0.180.0, not measured:
   `.agents/skills` of the project, `~/.agents/skills` and `CODEX_HOME`, and in
   plugins.
 - The interactive command has `--model` and no `--effort`; the setting is
-  `model_reasoning_effort`.
+  `model_reasoning_effort`. Rusterm accepts `--effort <level>` and passes
+  `-c model_reasoning_effort=<level>` after validating against the catalog
+  ([agent-catalog.md](agent-catalog.md)). `persistent` is not yet measured
+  interactively with a real `codex` binary in this branch.
 - `codex queue` can add a message to a conversation from outside. It is not used
   here.

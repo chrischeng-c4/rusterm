@@ -236,8 +236,8 @@ fn live_query_writes_0600_cache_strips_tab_vars_and_reuses_fresh_cache() {
     let count = dir.join("count");
     let body = format!(
         "echo x >> '{count}'\n\
-         env > '{seen_env}'\n\
-         cat <<'EOF'\n\
+         /usr/bin/env > '{seen_env}'\n\
+         /bin/cat <<'EOF'\n\
 {SAMPLE_CODEX}\n\
 EOF",
         count = count.display(),
@@ -246,6 +246,8 @@ EOF",
     script(&dir.join("bin/codex"), &body);
 
     let mut env = dir.env(T_BASE);
+    env.extra_env
+        .push((OsString::from("RUSTERM_SESSION_ID"), OsString::from("42")));
     // Parent process might have RUSTERM_* variables set; make sure test checks stripping.
     let cat = agent_catalog::load(AgentKind::Codex, &env, false);
     assert_eq!(cat.source, CatalogSource::Live);
@@ -287,10 +289,7 @@ EOF",
 fn timeout_error_and_oversize_fall_back_to_stale_cache_with_date_warning() {
     let dir = Dir::new();
     let codex = dir.join("bin/codex");
-    script(
-        &codex,
-        &format!("cat <<'EOF'\n{SAMPLE_CODEX}\nEOF"),
-    );
+    script(&codex, &format!("/bin/cat <<'EOF'\n{SAMPLE_CODEX}\nEOF"));
 
     // Seed cache at T_BASE.
     let mut env = dir.env(T_BASE);
@@ -326,7 +325,10 @@ fn timeout_error_and_oversize_fall_back_to_stale_cache_with_date_warning() {
     );
 
     // 3. Oversized stdout (> 1 MiB) is rejected and falls back to cache.
-    script(&codex, "head -c 1200000 /dev/zero | tr '\\0' 'x'");
+    script(
+        &codex,
+        "/usr/bin/head -c 1200000 /dev/zero | /usr/bin/tr '\\0' 'x'",
+    );
     env.timeout = Duration::from_secs(5);
     let huge = agent_catalog::load(AgentKind::Codex, &env, false);
     assert_eq!(huge.source, CatalogSource::Cache);
@@ -352,10 +354,7 @@ fn corrupt_cache_is_ignored_and_missing_binary_warns() {
     assert!(missing.models.is_empty());
 
     // Live query recovers and overwrites corrupt cache.
-    script(
-        &dir.join("bin/agy"),
-        &format!("printf '%s' '{SAMPLE_AGY}'"),
-    );
+    script(&dir.join("bin/agy"), &format!("printf '%s' '{SAMPLE_AGY}'"));
     let live = agent_catalog::load(AgentKind::Agy, &env, false);
     assert_eq!(live.source, CatalogSource::Live);
     assert_eq!(live.models.len(), 4);
@@ -417,7 +416,10 @@ fn validation_rules_reject_bad_pairs_mark_unverified_and_gate_persistent() {
     assert!(hid_ok.effort_verified);
     let hid_err =
         validate_against(&codex_cat, Some("gpt-5-hidden"), Some("medium")).expect_err("refused");
-    assert!(hid_err.contains("low") && hid_err.contains("high"), "{hid_err}");
+    assert!(
+        hid_err.contains("low") && hid_err.contains("high"),
+        "{hid_err}"
+    );
 
     // `persistent` without `--model` or on unlisted model is rejected.
     let no_model = validate_against(&codex_cat, None, Some("persistent")).expect_err("refused");
@@ -511,4 +513,33 @@ fn lookup_program_respects_claude_auth_override_and_path() {
         lookup_program("codex", Some(&path), Some("oauth"), Some(&custom)),
         None
     );
+}
+
+#[test]
+fn cli_agent_models_parses_and_prints_claude_builtin_json() {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let args: Vec<String> = ["rusterm", "agent", "models", "--agent", "claude", "--json"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let code =
+        rusterm::cli::run_with_io(&args, Path::new("/nonexistent"), None, &mut out, &mut err);
+    assert_eq!(code, Some(0), "{}", String::from_utf8_lossy(&err));
+    assert!(err.is_empty());
+    let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let agents = json["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0]["agent"], "claude");
+    assert_eq!(agents[0]["source"], "builtin");
+    assert_eq!(agents[0]["models"].as_array().unwrap().len(), 4);
+
+    let bad: Vec<String> = ["rusterm", "agent", "models", "--agent", "unknown"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = rusterm::cli::run_with_io(&bad, Path::new("/nonexistent"), None, &mut out, &mut err);
+    assert_eq!(code, Some(2));
 }

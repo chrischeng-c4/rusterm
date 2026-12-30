@@ -166,6 +166,12 @@ pub enum Command {
     /// The line of the new tab: becomes the agent.
     StartAgent(PathBuf),
     Rpc(RpcCall),
+    /// Query or inspect cached agent model and effort lists (#516).
+    AgentModels {
+        agent: Option<crate::agent_catalog::AgentKind>,
+        refresh: bool,
+        json: bool,
+    },
     /// Move again from the old installation (docs/rename.md, 4.10).
     MoveIn {
         yes: bool,
@@ -291,6 +297,32 @@ fn execute_parsed<W: Write, E: Write>(
             stdout,
             stderr,
         ),
+        Ok(Command::AgentModels {
+            agent,
+            refresh,
+            json,
+        }) => {
+            let env = crate::agent_catalog::Env::current();
+            let agents: Vec<_> = match agent {
+                Some(kind) => vec![kind],
+                None => crate::agent_catalog::AgentKind::ALL.to_vec(),
+            };
+            let catalogs: Vec<_> = agents
+                .into_iter()
+                .map(|kind| crate::agent_catalog::load(kind, &env, refresh))
+                .collect();
+            if json {
+                let value = json!({
+                    "agents": catalogs.iter().map(crate::agent_catalog::AgentCatalog::json).collect::<Vec<_>>()
+                });
+                write_pretty_fallback(&value, stdout);
+            } else {
+                for catalog in &catalogs {
+                    let _ = write!(stdout, "{}", catalog.text());
+                }
+            }
+            0
+        }
         Ok(Command::NewWork { request, json }) => new_work(&request, json, socket, stdout, stderr),
         Ok(Command::OpenAgentTab { request, json }) => {
             open_agent_tab(&request, json, socket, stdout, stderr)
@@ -343,10 +375,16 @@ fn new_work<W: Write, E: Write>(
     });
     match done {
         Ok(done) if json => {
+            for warning in &done.warnings {
+                let _ = writeln!(stderr, "warning: {warning}");
+            }
             write_pretty_fallback(&done.json(), stdout);
             0
         }
         Ok(done) => {
+            for warning in &done.warnings {
+                let _ = writeln!(stderr, "warning: {warning}");
+            }
             let _ = write!(stdout, "{}", done.text());
             0
         }
@@ -368,10 +406,16 @@ fn open_agent_tab<W: Write, E: Write>(
     });
     match done {
         Ok(done) if json => {
+            for warning in &done.warnings {
+                let _ = writeln!(stderr, "warning: {warning}");
+            }
             write_pretty_fallback(&done.json(), stdout);
             0
         }
         Ok(done) => {
+            for warning in &done.warnings {
+                let _ = writeln!(stderr, "warning: {warning}");
+            }
             let _ = write!(stdout, "{}", done.text());
             0
         }
@@ -676,6 +720,7 @@ pub fn parse_command(
         "ask" => Some(parse_ask(rest)),
         "ask-hook" => Some(Ok(Command::AskHook(rest.to_vec()))),
         "profile" => Some(parse_profile(rest)),
+        "agent" => Some(parse_agent(rest)),
         "config" => Some(parse_config(rest)),
         "msg" => Some(parse_msg(rest, default_ws)),
         "ws" | "workspace" => Some(parse_ws(rest, default_ws)),
@@ -683,6 +728,63 @@ pub fn parse_command(
         crate::new_work::GROUP => Some(parse_new_work(rest, default_ws)),
         _ => None,
     }
+}
+
+fn parse_agent(args: &[String]) -> Result<Command, String> {
+    let usage =
+        || format!("Usage: {CLI} agent models [--agent claude|agy|codex] [--refresh] [--json]");
+    match args.first().map(String::as_str) {
+        Some("help" | "--help" | "-h") if args.len() == 1 => {
+            return Ok(Command::Help(HelpTopic::Agent));
+        }
+        Some("models") => {}
+        _ => return Err(usage()),
+    }
+    let mut agent = None;
+    let mut refresh = false;
+    let mut json = false;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--help" | "-h" => return Err(usage()),
+            "--refresh" => {
+                refresh = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--agent" => {
+                let raw = take_value(args, &mut i, "--agent")?;
+                let kind = crate::agent_catalog::AgentKind::parse(&raw).ok_or_else(|| {
+                    format!(
+                        "unknown agent {raw:?}. Supported: {}.",
+                        crate::new_work::AGENTS.join(", ")
+                    )
+                })?;
+                agent = Some(kind);
+            }
+            _ if arg.starts_with("--agent=") => {
+                let raw = &arg["--agent=".len()..];
+                let kind = crate::agent_catalog::AgentKind::parse(raw).ok_or_else(|| {
+                    format!(
+                        "unknown agent {raw:?}. Supported: {}.",
+                        crate::new_work::AGENTS.join(", ")
+                    )
+                })?;
+                agent = Some(kind);
+                i += 1;
+            }
+            _ => return Err(usage()),
+        }
+    }
+    Ok(Command::AgentModels {
+        agent,
+        refresh,
+        json,
+    })
 }
 
 fn parse_profile(args: &[String]) -> Result<Command, String> {
@@ -3506,6 +3608,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " inside [--json]          Ends with 0 in a tab, else with 1\n"),
             concat!("  ", crate::names::cli!(), " mcp                      Run MCP JSON-RPC 2.0 server over stdio\n"),
             concat!("  ", crate::names::cli!(), " help agent               Coordinate workspaces, tabs, and agents\n"),
+            concat!("  ", crate::names::cli!(), " agent models [--agent <name>] [--refresh] [--json]\n"),
             concat!("  ", crate::names::cli!(), " help [ws|tab|mcp]        Show help\n\n"),
             concat!("  ", crate::names::cli!(), " profile list | current | select <name-or-id> [--json]\n"),
             "WORKSPACE COMMANDS:\n",
