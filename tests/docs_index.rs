@@ -726,3 +726,35 @@ fn accepts_setext_headings_and_percent_encoded_unicode_anchors() {
         vec!["docs/README.md:4: broken anchor `not-a-heading` in `architecture.md#not-a-heading`"]
     );
 }
+
+#[test]
+fn summary_links_do_not_count_as_index_entries_and_status_must_match_legend() {
+    let repo = TempRepo::new("first-link-status");
+    repo.write(
+        "docs/README.md",
+        "## All documents\n\n- [Alpha](alpha.md) — `active` — See [Beta](beta.md) for details.\n- [Gamma](gamma.md) — `unknown` — Gamma summary.\n",
+    );
+    repo.write("docs/alpha.md", "# Alpha\n");
+    repo.write("docs/beta.md", "# Beta\n");
+    repo.write("docs/gamma.md", "# Gamma\n");
+    let errors = check_index(&repo.0);
+    assert_eq!(
+        errors,
+        vec![
+            "docs/README.md:4: entry for docs/gamma.md must use a status from the legend",
+            "docs/README.md: missing entry for docs/beta.md",
+        ]
+    );
+}
+
+#[test]
+fn detects_broken_inline_link_with_nested_brackets() {
+    let repo = TempRepo::new("nested-brackets");
+    repo.write("docs/README.md", "See [API [v2]](missing.md).\n");
+    repo.write("docs/architecture.md", "# Architecture\n");
+    let errors = check_links(&repo.0, &CHECKED_LINK_DOCS);
+    assert_eq!(
+        errors,
+        vec!["docs/README.md:1: broken relative link `missing.md`"]
+    );
+}
