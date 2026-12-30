@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use home::Alone;
 use rusterm::daemon::{resolve_loop_store_path, resolve_pty_socket_path, DaemonState};
-use rusterm::loops::SystemLoopClock;
+use rusterm::loops::{FileLoopStore, LoopStore, SystemLoopClock};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 const CHILD_CASE: &str = "RUSTERM_TEST_LOOP_CHANNEL_CASE";
@@ -293,9 +293,15 @@ fn existing_0644_lock_file_is_rejected() {
 
         // Verify preconditions before attempting attach.
         assert_eq!(dir_mode(&store_path), 0o600);
-        assert_eq!(fs::read(&store_path).expect("read store before"), VALID_EMPTY_V2);
+        assert_eq!(
+            fs::read(&store_path).expect("read store before"),
+            VALID_EMPTY_V2
+        );
         assert_eq!(dir_mode(&lock_path), 0o644);
-        assert_eq!(fs::read(&lock_path).expect("read lock before"), lock_sentinel);
+        assert_eq!(
+            fs::read(&lock_path).expect("read lock before"),
+            lock_sentinel
+        );
 
         let state = Arc::new(DaemonState::new());
         let handle = state.attach_loop_scheduler_with_lock(&store_path, Arc::new(SystemLoopClock));
@@ -352,9 +358,15 @@ fn existing_0644_store_file_with_0600_lock_is_rejected() {
 
         // Verify preconditions before attempting attach.
         assert_eq!(dir_mode(&store_path), 0o644);
-        assert_eq!(fs::read(&store_path).expect("read store before"), VALID_EMPTY_V2);
+        assert_eq!(
+            fs::read(&store_path).expect("read store before"),
+            VALID_EMPTY_V2
+        );
         assert_eq!(dir_mode(&lock_path), 0o600);
-        assert_eq!(fs::read(&lock_path).expect("read lock before"), lock_sentinel);
+        assert_eq!(
+            fs::read(&lock_path).expect("read lock before"),
+            lock_sentinel
+        );
 
         let state = Arc::new(DaemonState::new());
         let handle = state.attach_loop_scheduler_with_lock(&store_path, Arc::new(SystemLoopClock));
@@ -434,5 +446,193 @@ fn valid_0600_store_and_0600_lock_attach_successfully() {
         "store-lock-0600",
         dir.path(),
         &[],
+    );
+}
+
+#[test]
+fn custom_socket_under_symlinked_ancestor_must_not_resolve_through_alias() {
+    if std::env::var_os(CHILD_CASE).as_deref() == Some("custom-ancestor-alias".as_ref()) {
+        let home_dir = PathBuf::from(std::env::var_os("HOME").expect("home env"));
+        let alias_root = home_dir.join("alias");
+        let sock = alias_root.join("real_child/custom.sock");
+        let expected_canonical = home_dir
+            .join("real_dir/real_child")
+            .canonicalize()
+            .expect("canonical real_child")
+            .join("custom.sock.loops.json");
+        let resolved = resolve_loop_store_path(&sock);
+        if let Some(ref path) = resolved {
+            assert!(
+                !path.starts_with(&alias_root),
+                "store path must NOT retain mutable symlink ancestor alias (got {path:?})"
+            );
+            assert_eq!(
+                path, &expected_canonical,
+                "if accepted, store path must be the fixed canonical path"
+            );
+        }
+        return;
+    }
+    let dir = PrivateDir::new("canc", 0o700);
+    let real_dir = dir.path().join("real_dir");
+    let real_child = real_dir.join("real_child");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&real_dir)
+        .expect("create real_dir");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&real_child)
+        .expect("create real_child");
+    std::os::unix::fs::symlink(&real_dir, dir.path().join("alias"))
+        .expect("symlink alias -> real_dir");
+    run_case_in_child(
+        "custom_socket_under_symlinked_ancestor_must_not_resolve_through_alias",
+        "custom-ancestor-alias",
+        dir.path(),
+        &[],
+    );
+}
+
+fn assert_attach_rejects_preserving_files(
+    label: &str,
+    store_mode: u32,
+    lock_mode: u32,
+    lock_sentinel: &[u8],
+) {
+    let dir = PrivateDir::new(label, 0o700);
+    let store_path = dir.path().join("loops.json");
+    let lock_path = dir.path().join("loops.json.lock");
+    write_file_with_mode(&store_path, store_mode, VALID_EMPTY_V2);
+    write_file_with_mode(&lock_path, lock_mode, lock_sentinel);
+
+    assert_eq!(dir_mode(&store_path), store_mode);
+    assert_eq!(
+        fs::read(&store_path).expect("read store before"),
+        VALID_EMPTY_V2
+    );
+    assert_eq!(dir_mode(&lock_path), lock_mode);
+    assert_eq!(
+        fs::read(&lock_path).expect("read lock before"),
+        lock_sentinel
+    );
+
+    let state = Arc::new(DaemonState::new());
+    let handle = state.attach_loop_scheduler_with_lock(&store_path, Arc::new(SystemLoopClock));
+    assert!(
+        handle.is_none(),
+        "attach must reject store mode {store_mode:#o} / lock mode {lock_mode:#o}"
+    );
+    assert!(
+        !state.hello_info().supports_loop_gate,
+        "gate must stay false when store ({store_mode:#o}) or lock ({lock_mode:#o}) is not 0600"
+    );
+    assert_eq!(
+        dir_mode(&store_path),
+        store_mode,
+        "store mode must stay unchanged after rejection"
+    );
+    assert_eq!(
+        fs::read(&store_path).expect("read store after"),
+        VALID_EMPTY_V2,
+        "store bytes must stay unchanged after rejection"
+    );
+    assert_eq!(
+        dir_mode(&lock_path),
+        lock_mode,
+        "lock mode must stay unchanged after rejection"
+    );
+    assert_eq!(
+        fs::read(&lock_path).expect("read lock after"),
+        lock_sentinel,
+        "lock bytes must stay unchanged after rejection"
+    );
+}
+
+#[test]
+fn existing_0700_lock_file_is_rejected() {
+    assert_attach_rejects_preserving_files("lock700", 0o600, 0o700, b"lock-0700-sentinel");
+}
+
+#[test]
+fn existing_0700_store_file_with_0600_lock_is_rejected() {
+    assert_attach_rejects_preserving_files("store700", 0o700, 0o600, b"lock-0600-sentinel");
+}
+
+#[test]
+fn existing_0400_store_or_lock_file_is_rejected() {
+    assert_attach_rejects_preserving_files("store400", 0o400, 0o600, b"lock-0600-sentinel");
+    assert_attach_rejects_preserving_files("lock400", 0o600, 0o400, b"lock-0400-sentinel");
+}
+
+#[test]
+fn file_loop_store_load_rejects_non_0600_file() {
+    let dir = PrivateDir::new("fls644", 0o700);
+    let store_path = dir.path().join("loops.json");
+    write_file_with_mode(&store_path, 0o644, VALID_EMPTY_V2);
+
+    let store = FileLoopStore::new(&store_path);
+    let res = store.load();
+    assert!(
+        res.is_err(),
+        "FileLoopStore::load must reject non-0600 store file (got {res:?})"
+    );
+    assert_eq!(
+        dir_mode(&store_path),
+        0o644,
+        "rejected 0644 store file must NOT be chmod'd by load"
+    );
+    assert_eq!(
+        fs::read(&store_path).expect("read store after load"),
+        VALID_EMPTY_V2,
+        "rejected 0644 store bytes must stay unchanged"
+    );
+}
+
+#[test]
+fn group_or_other_writable_release_ancestor_is_rejected() {
+    if std::env::var_os(CHILD_CASE).as_deref() == Some("writable-ancestor".as_ref()) {
+        let default_sock = resolve_pty_socket_path(None);
+        let resolved = resolve_loop_store_path(&default_sock);
+        assert_eq!(
+            resolved, None,
+            "formal path with group/other-writable Library or Application Support must be rejected (got {resolved:?})"
+        );
+        return;
+    }
+
+    // Case A: Library is group-writable (0775).
+    let home_lib = PrivateDir::new("wlib", 0o700);
+    let lib_a = home_lib.path().join("Library");
+    let rel_a = lib_a.join("Application Support/rusterm");
+    fs::create_dir_all(&rel_a).expect("create release dir A");
+    fs::set_permissions(&rel_a, fs::Permissions::from_mode(0o700)).expect("chmod rel A");
+    fs::set_permissions(&lib_a, fs::Permissions::from_mode(0o775)).expect("chmod Library 0775");
+    run_case_in_child(
+        "group_or_other_writable_release_ancestor_is_rejected",
+        "writable-ancestor",
+        home_lib.path(),
+        &[],
+    );
+    assert_eq!(dir_mode(&lib_a), 0o775, "Library mode must NOT be chmod'd");
+
+    // Case B: Application Support is other-writable (0757).
+    let home_as = PrivateDir::new("was", 0o700);
+    let as_b = home_as.path().join("Library/Application Support");
+    let rel_b = as_b.join("rusterm");
+    fs::create_dir_all(&rel_b).expect("create release dir B");
+    fs::set_permissions(&rel_b, fs::Permissions::from_mode(0o700)).expect("chmod rel B");
+    fs::set_permissions(&as_b, fs::Permissions::from_mode(0o757))
+        .expect("chmod Application Support 0757");
+    run_case_in_child(
+        "group_or_other_writable_release_ancestor_is_rejected",
+        "writable-ancestor",
+        home_as.path(),
+        &[],
+    );
+    assert_eq!(
+        dir_mode(&as_b),
+        0o757,
+        "Application Support mode must NOT be chmod'd"
     );
 }
