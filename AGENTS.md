@@ -29,7 +29,7 @@ When a pull request changes invisible runtime behavior, update the canonical doc
 Additional canonical docs will be added to this table once written (#523–#527).
 
 **Reviewer checklist**:
-1. Did the diff alter any area above without updating its canonical doc (or stating "no invisible behavior change" in the PR description)?
+1. Did the diff alter any area above without updating its canonical doc? ("No invisible behavior change" excuses `docs/architecture.md`, not `docs/README.md` when a `docs/*.md` file is added, renamed, or superseded.)
 2. Does the PR keep one canonical source (links elsewhere, no copied tables or code)?
 3. Are new or changed docs in present tense, free of local paths, personal data, IDs, keys, and undisclosed security issues?
 4. Does `./scripts/ci-docs.sh` pass?

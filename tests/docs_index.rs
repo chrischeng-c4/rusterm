@@ -76,45 +76,120 @@ fn strip_inline_code(line: &str) -> String {
     out
 }
 
-/// Extracts inline markdown link targets `[text](target)` from `markdown`,
-/// skipping fenced code blocks and inline code spans.
+/// Collects reference-link definitions `[label]: target` outside code fences.
+fn collect_ref_defs(lines: &[(usize, String)]) -> BTreeMap<String, String> {
+    let mut defs = BTreeMap::new();
+    for (_, raw) in lines {
+        let trimmed = raw.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            if let Some((label, after)) = rest.split_once("]:") {
+                let target = clean_link_target(after.trim());
+                if !label.trim().is_empty() && !target.is_empty() {
+                    defs.entry(label.trim().to_lowercase()).or_insert(target);
+                }
+            }
+        }
+    }
+    defs
+}
+
+fn is_ref_def_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((label, after)) = rest.split_once("]:") {
+            return !label.trim().is_empty() && !after.trim().is_empty();
+        }
+    }
+    false
+}
+
+/// Extracts inline markdown link targets `[text](target)` and reference links
+/// `[text][ref]`, `[text][]`, and `[ref]` from `markdown`, skipping fenced
+/// code blocks and inline code spans.
 fn extract_links(markdown: &str) -> Vec<(usize, String)> {
+    let lines = strip_code_fences(markdown);
+    let defs = collect_ref_defs(&lines);
     let mut links = Vec::new();
-    for (line_no, raw_line) in strip_code_fences(markdown) {
-        let line = strip_inline_code(&raw_line);
+    for (line_no, raw_line) in &lines {
+        if is_ref_def_line(raw_line) {
+            continue;
+        }
+        let line = strip_inline_code(raw_line);
         let bytes = line.as_bytes();
         let mut i = 0;
-        while i + 1 < bytes.len() {
-            if bytes[i] == b']' && bytes[i + 1] == b'(' {
-                let start = i + 2;
-                let mut j = start;
-                let mut depth = 1usize;
+        while i < bytes.len() {
+            if bytes[i] == b'[' {
+                // Find matching closing `]`.
+                let mut j = i + 1;
                 while j < bytes.len() {
-                    match bytes[j] {
-                        b'\\' if j + 1 < bytes.len() => j += 2,
-                        b'(' => {
-                            depth += 1;
-                            j += 1;
-                        }
-                        b')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
+                    if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == b']' {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    break;
+                }
+                let text = &line[i + 1..j];
+                let next = bytes.get(j + 1).copied();
+                if next == Some(b'(') {
+                    let start = j + 2;
+                    let mut k = start;
+                    let mut depth = 1usize;
+                    while k < bytes.len() {
+                        match bytes[k] {
+                            b'\\' if k + 1 < bytes.len() => k += 2,
+                            b'(' => {
+                                depth += 1;
+                                k += 1;
                             }
-                            j += 1;
+                            b')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                                k += 1;
+                            }
+                            _ => k += 1,
                         }
-                        _ => j += 1,
+                    }
+                    if depth == 0 {
+                        let target = clean_link_target(line[start..k].trim());
+                        if !target.is_empty() {
+                            links.push((*line_no, target));
+                        }
+                        i = k + 1;
+                        continue;
+                    }
+                } else if next == Some(b'[') {
+                    let start = j + 2;
+                    if let Some(rel_end) = line[start..].find(']') {
+                        let ref_label = &line[start..start + rel_end];
+                        let key = if ref_label.trim().is_empty() {
+                            text.trim().to_lowercase()
+                        } else {
+                            ref_label.trim().to_lowercase()
+                        };
+                        if let Some(target) = defs.get(&key) {
+                            links.push((*line_no, target.clone()));
+                        }
+                        i = start + rel_end + 1;
+                        continue;
+                    }
+                } else {
+                    let key = text.trim().to_lowercase();
+                    if let Some(target) = defs.get(&key) {
+                        links.push((*line_no, target.clone()));
+                        i = j + 1;
+                        continue;
                     }
                 }
-                if depth == 0 {
-                    let raw = line[start..j].trim();
-                    let target = clean_link_target(raw);
-                    if !target.is_empty() {
-                        links.push((line_no, target));
-                    }
-                    i = j + 1;
-                    continue;
-                }
+                i = j + 1;
+                continue;
             }
             i += 1;
         }
@@ -147,6 +222,27 @@ fn split_target(target: &str) -> (&str, Option<&str>) {
         Some((path, anchor)) => (without_query(path), Some(anchor)),
         None => (without_query(target), None),
     }
+}
+
+/// Decodes `%XX` UTF-8 percent-encoding in an anchor fragment.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Replaces inline markdown links `[label](url)` with `label` for slugging.
@@ -186,43 +282,78 @@ fn slugify_heading(heading: &str) -> String {
     slug
 }
 
-/// Collects heading anchors and explicit HTML `id=`/`name=` anchors in a doc.
+fn is_setext_underline(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let ch = trimmed.chars().next().unwrap();
+    (ch == '=' || ch == '-') && trimmed.chars().all(|c| c == ch)
+}
+
+fn can_be_setext_heading(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with(['#', '>', '|'])
+        && !trimmed.starts_with("- ")
+        && !trimmed.starts_with("* ")
+        && !is_setext_underline(trimmed)
+}
+
+fn record_heading(seen: &mut BTreeMap<String, usize>, anchors: &mut BTreeSet<String>, text: &str) {
+    let base = slugify_heading(text);
+    if !base.is_empty() {
+        let count = seen.entry(base.clone()).or_insert(0);
+        let slug = if *count == 0 {
+            base
+        } else {
+            format!("{base}-{count}")
+        };
+        *count += 1;
+        anchors.insert(slug);
+    }
+}
+
+/// Collects ATX/Setext heading anchors and explicit HTML `id=`/`name=` anchors
+/// outside code fences and inline code spans.
 fn collect_anchors(markdown: &str) -> BTreeSet<String> {
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     let mut anchors = BTreeSet::new();
-    for (_, line) in strip_code_fences(markdown) {
+    let lines = strip_code_fences(markdown);
+    let mut prev: Option<(usize, &str)> = None;
+    for (line_no, line) in &lines {
         let trimmed = line.trim_start();
         let leading = line.len() - trimmed.len();
-        if leading <= 3 {
+        let mut consumed_as_setext = false;
+        if let Some((prev_no, prev_text)) = prev {
+            if *line_no == prev_no + 1
+                && is_setext_underline(trimmed)
+                && can_be_setext_heading(prev_text)
+            {
+                record_heading(&mut seen, &mut anchors, prev_text);
+                consumed_as_setext = true;
+            }
+        }
+        if !consumed_as_setext && leading <= 3 {
             let hashes = trimmed.chars().take_while(|&c| c == '#').count();
             if (1..=6).contains(&hashes) {
                 let after = &trimmed[hashes..];
                 if after.starts_with([' ', '\t']) || after.is_empty() {
                     let mut text = after.trim();
-                    // Strip optional closing `###` sequence preceded by whitespace.
                     let stripped = text.trim_end_matches('#');
                     if stripped.len() < text.len()
                         && (stripped.is_empty() || stripped.ends_with([' ', '\t']))
                     {
                         text = stripped.trim_end();
                     }
-                    let base = slugify_heading(text);
-                    if !base.is_empty() {
-                        let count = seen.entry(base.clone()).or_insert(0);
-                        let slug = if *count == 0 {
-                            base
-                        } else {
-                            format!("{base}-{count}")
-                        };
-                        *count += 1;
-                        anchors.insert(slug);
-                    }
+                    record_heading(&mut seen, &mut anchors, text);
                 }
             }
         }
-        // Also accept explicit HTML anchors such as `<a id="foo">` or `<a name="foo">`.
+        // Strip inline code so examples like `` `id="gone"` `` do not count as anchors.
+        let clean = strip_inline_code(line);
         for attr in ["id=\"", "name=\""] {
-            let mut rest = line.as_str();
+            let mut rest = clean.as_str();
             while let Some(pos) = rest.find(attr) {
                 let val_start = &rest[pos + attr.len()..];
                 if let Some((id, tail)) = val_start.split_once('"') {
@@ -235,6 +366,11 @@ fn collect_anchors(markdown: &str) -> BTreeSet<String> {
                 }
             }
         }
+        prev = if consumed_as_setext {
+            None
+        } else {
+            Some((*line_no, line.as_str()))
+        };
     }
     anchors
 }
@@ -272,8 +408,36 @@ fn docs_files(root: &Path) -> BTreeSet<String> {
     files
 }
 
-/// Validates that `docs/README.md` indexes every `docs/*.md` file and lists no
-/// missing files. Returns error messages.
+/// Returns lines inside the `## All documents` section (with original 1-based line numbers).
+fn all_documents_lines(markdown: &str) -> Vec<(usize, String)> {
+    let mut inside = false;
+    let mut out = Vec::new();
+    for (line_no, line) in strip_code_fences(markdown) {
+        let trimmed = line.trim();
+        if trimmed == "## All documents" {
+            inside = true;
+            continue;
+        }
+        if inside && trimmed.starts_with("## ") {
+            break;
+        }
+        if inside {
+            out.push((line_no, line));
+        }
+    }
+    out
+}
+
+fn has_status_and_summary(bullet_line: &str) -> bool {
+    let mut parts = bullet_line.split(" — ");
+    let _link = parts.next();
+    let status = parts.next().map(str::trim).unwrap_or("");
+    let summary: String = parts.collect::<Vec<_>>().join(" — ");
+    !status.is_empty() && !summary.trim().is_empty()
+}
+
+/// Validates that `docs/README.md` indexes every `docs/*.md` file under
+/// `## All documents` with both a status and a summary, and lists no missing file.
 fn check_index(root: &Path) -> Vec<String> {
     let mut errors = Vec::new();
     let readme_path = root.join("docs/README.md");
@@ -284,23 +448,33 @@ fn check_index(root: &Path) -> Vec<String> {
     let actual = docs_files(root);
     let mut listed = BTreeSet::new();
     let docs_dir = normalize_path(&root.join("docs"));
-    for (line_no, target) in extract_links(&readme) {
-        if is_external_link(&target) {
+    for (line_no, line) in all_documents_lines(&readme) {
+        let trimmed = line.trim_start();
+        if !(trimmed.starts_with("- ") || trimmed.starts_with("* ")) {
             continue;
         }
-        let (path_part, _) = split_target(&target);
-        if path_part.is_empty() {
-            continue;
-        }
-        let resolved = normalize_path(&docs_dir.join(path_part));
-        if resolved.parent() == Some(docs_dir.as_path()) {
-            if let Some(name) = resolved.file_name().and_then(|n| n.to_str()) {
-                if name.ends_with(".md") && name != "README.md" {
-                    listed.insert(name.to_owned());
-                    if !resolved.is_file() {
-                        errors.push(format!(
-                            "docs/README.md:{line_no}: lists nonexistent file docs/{name}"
-                        ));
+        for (_, target) in extract_links(&line) {
+            if is_external_link(&target) {
+                continue;
+            }
+            let (path_part, _) = split_target(&target);
+            if path_part.is_empty() {
+                continue;
+            }
+            let resolved = normalize_path(&docs_dir.join(path_part));
+            if resolved.parent() == Some(docs_dir.as_path()) {
+                if let Some(name) = resolved.file_name().and_then(|n| n.to_str()) {
+                    if name.ends_with(".md") && name != "README.md" {
+                        listed.insert(name.to_owned());
+                        if !resolved.is_file() {
+                            errors.push(format!(
+                                "docs/README.md:{line_no}: lists nonexistent file docs/{name}"
+                            ));
+                        } else if !has_status_and_summary(trimmed) {
+                            errors.push(format!(
+                                "docs/README.md:{line_no}: entry for docs/{name} must include status and summary"
+                            ));
+                        }
                     }
                 }
             }
@@ -350,7 +524,8 @@ fn check_links(root: &Path, docs: &[&str]) -> Vec<String> {
                         let body = fs::read_to_string(&resolved).unwrap_or_default();
                         collect_anchors(&body)
                     });
-                    if !anchors.contains(&anchor.to_lowercase()) && !anchors.contains(anchor) {
+                    let decoded = percent_decode(anchor);
+                    if !anchors.contains(&decoded.to_lowercase()) && !anchors.contains(&decoded) {
                         errors.push(format!(
                             "{doc}:{line_no}: broken anchor `{anchor}` in `{target}`"
                         ));
@@ -405,7 +580,10 @@ impl Drop for TempRepo {
 #[test]
 fn detects_missing_doc_in_index() {
     let repo = TempRepo::new("missing");
-    repo.write("docs/README.md", "- [Alpha](alpha.md)\n");
+    repo.write(
+        "docs/README.md",
+        "## All documents\n\n- [Alpha](alpha.md) — `active` — Alpha summary.\n",
+    );
     repo.write("docs/alpha.md", "# Alpha\n");
     repo.write("docs/beta.md", "# Beta\n");
     let errors = check_index(&repo.0);
@@ -420,13 +598,13 @@ fn detects_nonexistent_file_in_index() {
     let repo = TempRepo::new("extra");
     repo.write(
         "docs/README.md",
-        "- [Alpha](alpha.md)\n- [Ghost](ghost.md)\n",
+        "## All documents\n\n- [Alpha](alpha.md) — `active` — Alpha summary.\n- [Ghost](ghost.md) — `active` — Missing doc.\n",
     );
     repo.write("docs/alpha.md", "# Alpha\n");
     let errors = check_index(&repo.0);
     assert_eq!(
         errors,
-        vec!["docs/README.md:2: lists nonexistent file docs/ghost.md"]
+        vec!["docs/README.md:4: lists nonexistent file docs/ghost.md"]
     );
 }
 

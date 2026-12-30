@@ -4,11 +4,15 @@ Technical documentation for Rusterm's runtime architecture, invariants, and oper
 
 ## Start here (10-minute reading path)
 
-1. [architecture.md](architecture.md) — Processes, sockets, spawn ownership, failure modes, and primary code entrypoints.
-2. [control-plane.md](control-plane.md) — Local control socket protocol, CLI, and MCP tool reference *(note: counts lag slightly; see #522)*.
-3. [window-and-rustermd.md](window-and-rustermd.md) — Why the window never blocks on `rustermd` *(some draft sections remain; see #522)*.
-4. [ci.md](ci.md) — CI stages, `gate`, and why doc-only PRs skip macOS runners.
-5. [test-homes.md](test-homes.md) — Mandatory `HOME` isolation rules for tests.
+1. [architecture.md](architecture.md) — Processes, sockets, ownership, failure modes, guarantees, and primary entrypoints.
+2. [test-homes.md](test-homes.md) — Short mandatory `HOME` isolation rules for tests.
+3. [ci.md](ci.md) — Short guide to CI stages, `gate`, and why doc-only PRs skip macOS runners.
+
+## Read next, by task
+
+- Changing control socket RPCs, CLI, or MCP tools: [control-plane.md](control-plane.md) *(counts lag slightly; see #522)*.
+- Changing window/daemon transport or non-blocking reads: [window-and-rustermd.md](window-and-rustermd.md) *(some draft sections remain; see #522)*.
+- Working with Rush runtime layout or bundling: [rush-runtime.md](rush-runtime.md) *(zh-Hant)* and [bundled-rush.md](bundled-rush.md) *(zh-Hant)*.
 
 ## Status legend
 
@@ -39,9 +43,9 @@ Not written yet (listed without links to avoid broken references):
 - [architecture.md](architecture.md) — `active` — Processes, IPC sockets, spawn/death rules, guarantees, and entrypoints.
 - [window-and-rustermd.md](window-and-rustermd.md) — `partial` (#522) — Non-blocking window mirror and `rustermd` transport design.
 - [restart-window.md](restart-window.md) — `partial` (#522) — Window restart, update prompt, and restore-on-show flow.
-- [open-files.md](open-files.md) — `active` — Why `rustermd` raises its open-file soft limit to 1,024.
-- [preview.md](preview.md) — `active` — Short overview of side-by-side Stable and Preview channels.
-- [profiles.md](profiles.md) — `active` — Short overview of profile directories and v2 format.
+- [open-files.md](open-files.md) — `active` (`zh-Hant`) — Why `rustermd` raises its open-file soft limit to 1,024.
+- [preview.md](preview.md) — `active` (`zh-Hant`) — Short overview of side-by-side Stable and Preview channels.
+- [profiles.md](profiles.md) — `active` (`zh-Hant`) — Short overview of profile directories and v2 format.
 - [profile-shortcuts.md](profile-shortcuts.md) — `partial` (#522) — Profile keyboard shortcuts and width thresholds.
 - [app-nap.md](app-nap.md) — `active` — Keeping hidden windows awake against macOS App Nap.
 - [slow-record.md](slow-record.md) — `active` — Formats for `slow.jsonl` and `turns.jsonl` latency diagnostics.
@@ -52,7 +56,7 @@ Not written yet (listed without links to avoid broken references):
 - [control-plane.md](control-plane.md) — `partial` (#522) — Control socket JSON-RPC, CLI commands, and MCP server specification.
 - [agent-context.md](agent-context.md) — `embedded` (`read_by_code`) — Short startup context injected into agents.
 - [agent-guide.md](agent-guide.md) — `embedded` (`read_by_code`) — Full agent CLI/MCP guide and exit codes (`rusterm help agent`).
-- [private-tty.md](private-tty.md) — `active` — Short overview of `rusterm tty -- PROGRAM`.
+- [private-tty.md](private-tty.md) — `active` (`zh-Hant`) — Short overview of `rusterm tty -- PROGRAM`.
 - [worktree-layout.md](worktree-layout.md) — `active` — `<repo>/main` and parallel git worktree conventions.
 - [new-work.md](new-work.md) — `partial` (#522) — `rusterm wt new` and `/rusterm:new-wt` workflow.
 - [agent-launch.md](agent-launch.md) — `active` — Unified interactive agent launch specification.
@@ -85,7 +89,7 @@ Not written yet (listed without links to avoid broken references):
 - [rush-upgrade.md](rush-upgrade.md) — `active` (`zh-Hant`) — Rusterm and Rush pairing and upgrade steps.
 - [bundled-rush.md](bundled-rush.md) — `partial` (#522, `zh-Hant`) — Bundled Rush layout, signing, and licensing.
 - [update.md](update.md) — `active` (`zh-Hant`) — `rusterm update` installation and verification flow.
-- [release-dmg.md](release-dmg.md) — `active` — GitHub Actions DMG packaging workflow.
+- [release-dmg.md](release-dmg.md) — `active` (`zh-Hant`) — GitHub Actions DMG packaging workflow.
 - [hive.md](hive.md) — `active` (`zh-Hant`) — Local Hive workflow preview (disabled by default).
 - [agent-pipeline.md](agent-pipeline.md) — `embedded` (`read_by_code`) — Short Hive pipeline submission summary.
 
