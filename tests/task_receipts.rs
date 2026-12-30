@@ -6040,7 +6040,14 @@ fn submit_rejects_mismatched_work_kind_and_revision_in_both_directions() {
     fs::write(repo.path().join("spec.md"), artifact_bytes).expect("write spec");
     let artifact_sha = sha256_hex(artifact_bytes);
 
-    let tb_code = binding("tab-wk-code", AgentKind::Claude, 701, Some("conv-wk-c"), 1, 5);
+    let tb_code = binding(
+        "tab-wk-code",
+        AgentKind::Claude,
+        701,
+        Some("conv-wk-c"),
+        1,
+        5,
+    );
     let tb_doc = binding("tab-wk-doc", AgentKind::Agy, 702, Some("conv-wk-d"), 1, 5);
     let service = TaskReceiptService::new_with_live_resolver(
         LockQueuedFakeStore::new(),
@@ -6060,7 +6067,12 @@ fn submit_rejects_mismatched_work_kind_and_revision_in_both_directions() {
     service
         .assign_task(
             &console_caller(ws, console_id),
-            &worker_target(ws, &tb_code.tab_id, Some(tb_code.clone()), Some(repo.path())),
+            &worker_target(
+                ws,
+                &tb_code.tab_id,
+                Some(tb_code.clone()),
+                Some(repo.path()),
+            ),
             AssignRequest {
                 idempotency_key: "a-wk-code".to_owned(),
                 task_id: "t-wk-code".to_owned(),
@@ -6209,12 +6221,26 @@ fn evaluator_and_store_reject_stored_work_kind_revision_mismatch() {
     let console_id = "tab-console";
     let repo = TempDir::new("wk-stored-repo");
     let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/wk-stored");
-    let artifact_bytes = b"stored spec\n";
-    fs::write(repo.path().join("spec.md"), artifact_bytes).expect("write spec");
-    let artifact_sha = sha256_hex(artifact_bytes);
+    let artifact_bytes = fs::read(repo.path().join("README.md")).expect("read tracked README.md");
+    assert_eq!(artifact_bytes, b"base\n");
+    let artifact_sha = sha256_hex(&artifact_bytes);
 
-    let tb_code = binding("tab-wks-code", AgentKind::Claude, 703, Some("conv-wks-c"), 1, 5);
-    let tb_doc = binding("tab-wks-doc", AgentKind::Codex, 704, Some("conv-wks-d"), 1, 5);
+    let tb_code = binding(
+        "tab-wks-code",
+        AgentKind::Claude,
+        703,
+        Some("conv-wks-c"),
+        1,
+        5,
+    );
+    let tb_doc = binding(
+        "tab-wks-doc",
+        AgentKind::Codex,
+        704,
+        Some("conv-wks-d"),
+        1,
+        5,
+    );
     let tab_code = live_tab(ws, console_id, &tb_code, repo.path(), "feat/wk-stored");
     let tab_doc = live_tab(ws, console_id, &tb_doc, repo.path(), "feat/wk-stored");
     let verifier = MapPrVerifier::new(vec![(
@@ -6228,7 +6254,7 @@ fn evaluator_and_store_reject_stored_work_kind_revision_mismatch() {
     let code_revision = code_rev(repo.path(), "feat/wk-stored", &sha);
     let artifact_revision = CheckedRevision::Artifact {
         workspace_root: repo.path().to_path_buf(),
-        relative_path: PathBuf::from("spec.md"),
+        relative_path: PathBuf::from("README.md"),
         sha256: artifact_sha,
     };
 
@@ -6289,8 +6315,7 @@ fn evaluator_and_store_reject_stored_work_kind_revision_mismatch() {
     );
     let snap_a = evaluate_candidates(&svc_a, &verifier, &[tab_code.clone(), tab_doc.clone()]);
     assert!(
-        snap_a.store_error.is_some()
-            || !snap_a.eligible.iter().any(|e| e.tab_id == "tab-wks-code"),
+        snap_a.store_error.is_some() || !snap_a.eligible.iter().any(|e| e.tab_id == "tab-wks-code"),
         "stored CodeChange task with Artifact delivery MUST NOT be close-eligible"
     );
 
@@ -6319,8 +6344,7 @@ fn evaluator_and_store_reject_stored_work_kind_revision_mismatch() {
     );
     let snap_b = evaluate_candidates(&svc_b, &verifier, &[tab_code, tab_doc]);
     assert!(
-        snap_b.store_error.is_some()
-            || !snap_b.eligible.iter().any(|e| e.tab_id == "tab-wks-doc"),
+        snap_b.store_error.is_some() || !snap_b.eligible.iter().any(|e| e.tab_id == "tab-wks-doc"),
         "stored NonCode task with Code delivery MUST NOT be close-eligible"
     );
 }
@@ -6330,7 +6354,10 @@ fn review_rejects_after_lock_wait_when_worker_state_changes_with_same_console() 
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
 
-    for (verdict_label, verdict) in [("accept", ReviewVerdict::Accept), ("return", ReviewVerdict::Return)] {
+    for (verdict_label, verdict) in [
+        ("accept", ReviewVerdict::Accept),
+        ("return", ReviewVerdict::Return),
+    ] {
         for mutate_kind in [
             "instance_replaced",
             "conversation_changed",
@@ -6344,7 +6371,14 @@ fn review_rejects_after_lock_wait_when_worker_state_changes_with_same_console() 
             let other_repo = TempDir::new(&format!("qrevw-other-{verdict_label}-{mutate_kind}"));
             let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/qrevw");
             let (_, _) = init_repo_with_feature_branch(other_repo.path(), "feat/qrevw");
-            let tb = binding("tab-qrevw", AgentKind::Claude, 705, Some("conv-qrevw-old"), 1, 5);
+            let tb = binding(
+                "tab-qrevw",
+                AgentKind::Claude,
+                705,
+                Some("conv-qrevw-old"),
+                1,
+                5,
+            );
             let replacement = instance(AgentKind::Claude, 799, Some("conv-qrevw-new"));
             let tab = live_tab(&ws, console_id, &tb, repo.path(), "feat/qrevw");
             let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
