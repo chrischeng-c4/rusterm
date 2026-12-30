@@ -896,10 +896,10 @@ fn review3_1_wait_for_replies_shares_one_deadline_concurrently() {
     let (tx1, rx1) = DirectReplyHandle::channel();
     let (_tx2, rx2) = DirectReplyHandle::channel();
     let (_tx3, rx3) = DirectReplyHandle::channel();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(20));
-        tx1.send_once(serde_json::json!({ "id": 1, "status": "delivered" }));
-    });
+    let (_tx4, rx4) = DirectReplyHandle::channel();
+    let (_tx5, rx5) = DirectReplyHandle::channel();
+    // Send before waiting so delivery order does not depend on thread speed.
+    tx1.send_once(serde_json::json!({ "id": 1, "status": "delivered" }));
     let waiters = vec![
         DirectWaiter {
             id: 1,
@@ -925,17 +925,35 @@ fn review3_1_wait_for_replies_shares_one_deadline_concurrently() {
             workspace: "w".into(),
             rx: rx3,
         },
+        DirectWaiter {
+            id: 4,
+            session_id: Some(4),
+            tab_id: "t4".into(),
+            name: "d".into(),
+            workspace: "w".into(),
+            rx: rx4,
+        },
+        DirectWaiter {
+            id: 5,
+            session_id: Some(5),
+            tab_id: "t5".into(),
+            name: "e".into(),
+            workspace: "w".into(),
+            rx: rx5,
+        },
     ];
     let started = Instant::now();
-    let results = wait_for_replies(waiters, started + Duration::from_millis(120));
+    // 4 unanswered waiters share one 600 ms deadline (sequential would take >= 2400 ms).
+    let results = wait_for_replies(waiters, started + Duration::from_millis(600));
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_millis(300),
+        elapsed < Duration::from_millis(1800),
         "waiters must share one deadline instead of running sequentially: {elapsed:?}"
     );
     assert_eq!(results[0]["status"], "delivered");
-    assert_eq!(results[1]["status"], "queued");
-    assert_eq!(results[2]["status"], "queued");
+    for res in &results[1..] {
+        assert_eq!(res["status"], "queued");
+    }
 }
 
 #[test]
@@ -2559,4 +2577,238 @@ fn review6_1_window_without_saved_file_stays_in_memory() {
             ..
         }
     ));
+}
+
+struct GatedDeliveryTransport {
+    calls: AtomicUsize,
+    entered: Arc<(Mutex<bool>, Condvar)>,
+    release: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl SessionTransport for GatedDeliveryTransport {
+    fn write_user(&self, _: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn send_control_input(&self, _: &str, _: bool) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn resize(&self, _: u16, _: u16, _: u16, _: u16) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn scroll(&self, _: i32) {}
+    fn scroll_to_bottom(&self) {}
+    fn snapshot(&self) -> Arc<Snapshot> {
+        Arc::new(crate::terminal::snapshot_from_vt(80, 24, b""))
+    }
+    fn fresh_snapshot(&self) -> std::io::Result<Arc<Snapshot>> {
+        Ok(self.snapshot())
+    }
+    fn tail_lines(&self, _: usize) -> Vec<String> {
+        Vec::new()
+    }
+    fn text_between(&self, _: crate::terminal::Position, _: crate::terminal::Position) -> String {
+        String::new()
+    }
+    fn copy_between(
+        &self,
+        _: crate::terminal::Position,
+        _: crate::terminal::Position,
+        done: CopyDone,
+    ) {
+        done(Some(String::new()));
+    }
+    fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
+        (None, None)
+    }
+    fn acknowledge_status(&self) {}
+    fn prompt(&self) -> Prompt {
+        Prompt::Busy
+    }
+    fn type_at_prompt(&self, _: &str) -> std::io::Result<Prompt> {
+        Ok(Prompt::Busy)
+    }
+    fn pid(&self) -> Option<u32> {
+        None
+    }
+    fn terminate(&self) {}
+    fn wait(&self) {}
+    fn user_input_seq(&self) -> u64 {
+        0
+    }
+    fn search(&self, _: &str, done: SearchDone) {
+        done(Some(Vec::new()));
+    }
+    fn scroll_to_match(&self, _: &str, _: SearchMatch) -> Option<SearchMatch> {
+        None
+    }
+    fn clear_scrollback(&self) -> bool {
+        false
+    }
+    fn follow_match(&self, _: &str, _: SearchMatch, done: FollowDone) {
+        done(None);
+    }
+    fn clear_later(&self, done: ClearDone) {
+        done(false);
+    }
+    fn write_checked(&self, _: usize, _: MakeSteps, done: SentDone) -> std::io::Result<()> {
+        done(false);
+        Ok(())
+    }
+    fn deliver(&self, _: Message) -> deliver::Answer {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut e) = self.entered.0.lock() {
+            *e = true;
+            self.entered.1.notify_all();
+        }
+        if let Ok(guard) = self.release.0.lock() {
+            drop(self.release.1.wait_while(guard, |released| !*released));
+        }
+        deliver::Answer::Sent(deliver::Draft::None)
+    }
+    fn hold_input(&self, _: Hold) {}
+    fn drop_input(&self) {}
+    fn flush(&self, _: Instant) -> bool {
+        true
+    }
+    fn logical_line(&self, _: usize) -> Option<LogicalLine> {
+        None
+    }
+    fn set_shown(&self, _: bool) {}
+    fn sync_state(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn is_current(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn review8_1_no_lock_file_when_empty_and_two_windows_lazy_lock() {
+    let dir = temp_dir("rusterm-mq-r8-lazy");
+    let now = Instant::now();
+
+    let make_window = |tab_id: &str, live: SessionId, dir: &Path| {
+        let mut session = crate::resume_guard::tests::tab(None, None);
+        session.tab_id = tab_id.to_owned();
+        session.live = Some(live);
+        session.program = Program::Claude;
+        session.reported = true;
+        session.status = Status::Idle;
+        let mut r = crate::resume_guard::tests::rusterm(vec![session]);
+        let loaded = r.start_msg_queue_from_disk(dir, now);
+        assert!(loaded.queued.is_empty());
+        r
+    };
+
+    // Both windows open with no saved queue: the folder must stay untouched.
+    let win1 = make_window("tab-1", 10, &dir);
+    let win2 = make_window("tab-2", 20, &dir);
+    assert!(
+        !dir.join(LOCK_FILE).exists(),
+        "empty window must not create {LOCK_FILE}"
+    );
+    assert!(!dir.join(RESTART_FILE).exists());
+    assert!(win1.msg_queue.store_dir().is_none());
+    assert!(win2.msg_queue.store_dir().is_none());
+
+    let entered1 = Arc::new((Mutex::new(false), Condvar::new()));
+    let release1 = Arc::new((Mutex::new(false), Condvar::new()));
+    let t1 = Arc::new(GatedDeliveryTransport {
+        calls: AtomicUsize::new(0),
+        entered: Arc::clone(&entered1),
+        release: Arc::clone(&release1),
+    });
+    let entered2 = Arc::new((Mutex::new(false), Condvar::new()));
+    let release2 = Arc::new((Mutex::new(true), Condvar::new()));
+    let t2 = Arc::new(GatedDeliveryTransport {
+        calls: AtomicUsize::new(0),
+        entered: Arc::clone(&entered2),
+        release: Arc::clone(&release2),
+    });
+
+    let woke1 = Arc::new(AtomicUsize::new(0));
+    let woke1_tx = Arc::clone(&woke1);
+    let (mut h1, s1, sessions1) =
+        crate::resume_guard::tests::open_with(win1, None, move |cx, state| {
+            let (tx, rx) = cx.channel();
+            cx.receive(rx, move |told| {
+                if matches!(told, Told::TextsAreLate) {
+                    woke1_tx.fetch_add(1, Ordering::AcqRel);
+                }
+            });
+            state.1.update(|r| r.starts.tx = Some(tx));
+        });
+    sessions1.insert_test_transport(10, "tab-1", Arc::clone(&t1) as Arc<dyn SessionTransport>);
+
+    let woke2 = Arc::new(AtomicUsize::new(0));
+    let woke2_tx = Arc::clone(&woke2);
+    let (mut h2, s2, sessions2) =
+        crate::resume_guard::tests::open_with(win2, None, move |cx, state| {
+            let (tx, rx) = cx.channel();
+            cx.receive(rx, move |told| {
+                if matches!(told, Told::TextsAreLate) {
+                    woke2_tx.fetch_add(1, Ordering::AcqRel);
+                }
+            });
+            state.1.update(|r| r.starts.tx = Some(tx));
+        });
+    sessions2.insert_test_transport(20, "tab-2", Arc::clone(&t2) as Arc<dyn SessionTransport>);
+
+    // Window 1 gets message 1: acquires the lock, writes RESTART_FILE, starts delivery.
+    s1.1.update(|r| {
+        r.msg_queue
+            .enqueue(sample(1, "tab-1", Some(1), "from-win1"))
+            .unwrap();
+        r.move_queued_messages(&sessions1);
+    });
+    let limit = Instant::now() + Duration::from_secs(2);
+    while !*entered1.0.lock().unwrap() && Instant::now() < limit {
+        h1.take_wake(Duration::from_millis(10));
+        s1.1.update(|r| r.move_queued_messages(&sessions1));
+    }
+    assert!(*entered1.0.lock().unwrap(), "win1 should enter delivery");
+    assert_eq!(s1.0.with(|r| r.msg_queue.store_dir()), Some(dir.clone()));
+    assert!(dir.join(LOCK_FILE).exists());
+    let disk1: PersistedSnapshot =
+        serde_json::from_slice(&std::fs::read(dir.join(RESTART_FILE)).unwrap()).unwrap();
+    assert_eq!(disk1.in_flight.len(), 1);
+    assert_eq!(disk1.in_flight[0].id, 1);
+
+    // Window 2 gets message 2: lock is taken, so win2 stays in memory without touching disk.
+    let mut msg2 = sample(2, "tab-2", Some(2), "from-win2");
+    msg2.expected_live = Some(20);
+    s2.1.update(|r| {
+        r.msg_queue.enqueue(msg2).unwrap();
+        r.move_queued_messages(&sessions2);
+    });
+    let limit = Instant::now() + Duration::from_secs(2);
+    while !*entered2.0.lock().unwrap() && Instant::now() < limit {
+        h2.take_wake(Duration::from_millis(10));
+        s2.1.update(|r| r.move_queued_messages(&sessions2));
+    }
+    assert!(*entered2.0.lock().unwrap(), "win2 should enter delivery");
+    assert!(s2.0.with(|r| r.msg_queue.store_dir()).is_none());
+    let disk2: PersistedSnapshot =
+        serde_json::from_slice(&std::fs::read(dir.join(RESTART_FILE)).unwrap()).unwrap();
+    assert_eq!(disk2.in_flight.len(), 1);
+    assert_eq!(disk2.in_flight[0].id, 1);
+
+    // Release win1 and confirm each message is delivered exactly once.
+    if let Ok(mut rel) = release1.0.lock() {
+        *rel = true;
+        release1.1.notify_all();
+    }
+    let limit = Instant::now() + Duration::from_secs(2);
+    while (s1.0.with(|r| matches!(r.msg_queue.phase_of("tab-1"), Phase::HandingOver(_)))
+        || s2.0.with(|r| matches!(r.msg_queue.phase_of("tab-2"), Phase::HandingOver(_))))
+        && Instant::now() < limit
+    {
+        h1.take_wake(Duration::from_millis(10));
+        h2.take_wake(Duration::from_millis(10));
+        s1.1.update(|r| r.move_queued_messages(&sessions1));
+        s2.1.update(|r| r.move_queued_messages(&sessions2));
+    }
+    assert_eq!(t1.calls.load(Ordering::Acquire), 1);
+    assert_eq!(t2.calls.load(Ordering::Acquire), 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }
