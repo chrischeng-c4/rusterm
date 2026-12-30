@@ -1,6 +1,6 @@
 # Profile Mailbox Specification
 
-> **Status**: Implementation and targeted verification are in progress on `feat/profile-mailbox-502` for Rusterm **#502** / **#506** (shared `rusterm::local_store`, `rusterm::mailbox`, CLI/MCP 7 operations, `LiveMailHub`, per-window deactivation flushing, and `control` timeout/outcome handling are implemented in code). Full-suite verification is **not** yet complete; see [Section 8](#8-current-verification-status-and-unverified-scope) for what is actually tested versus unverified.
+> **Status**: Implementation and targeted verification live on `feat/profile-mailbox-502` for Rusterm **#502** / **#506** (shared `rusterm::local_store`, `rusterm::mailbox`, CLI/MCP 7 operations, `LiveMailHub`, per-window deactivation flushing, and `control` timeout/outcome handling). Verification is recorded **per commit** in [Section 8](#8-current-verification-status-and-unverified-scope); every candidate commit still requires its own full-suite run and independent review before merge or release.
 
 ## 1. Overview and Scope
 
@@ -143,7 +143,7 @@ Target verification criteria evaluated with isolated temporary stores and synthe
 
 ## 8. Current Verification Status and Unverified Scope
 
-This section distinguishes implemented behavior and observed synthetic test results from scope that has **not** been verified yet.
+This section tracks implemented behavior and observed synthetic test results **by commit**, separated from scope that has not been verified. Each candidate commit still requires a full-suite run and independent review; results from earlier commits do not carry forward as verified results for later commits.
 
 ### Verified in Synthetic Isolated Tests
 
@@ -158,11 +158,17 @@ This section distinguishes implemented behavior and observed synthetic test resu
     - `is_sync_stale` is enforced uniformly across queued `Sync`, timeout retry, and overflow flush so older generations cannot overwrite already-persisted newer state or bump `rev`/`bell`.
     - Retry budget is tracked per generation (`retry_gen` / `retry_attempt`): only retries within the same generation share the bounded budget, while a newer generation receives a fresh bounded budget.
     - `current_lifecycle_snapshot_with_gen` captures `lifecycle_gen`, routes, and `pending_root_deactivations` in one lock acquisition inside `StoreLock` (avoiding stale empty pending lists taken before lock acquisition and avoiding lock-order inversions or I/O under locks).
-    - Lifecycle `PostCommit` failures protect the already-committed generation from regression without misreporting mail delivery as succeeded or prematurely clearing unconfirmed explicit deactivations.
+  - **Latest confirmed-commit lifecycle handling (`src/mailbox/rpc.rs`, shared `valid_explicit_deactivations` / `confirm_committed_lifecycle`)**:
+    - Both `run_sync_job` and `run_mail_job` reset and capture `Option<(u64, Vec<String>)>` at the start of every snapshot callback invocation (retries reset prior state; a `None` snapshot captures nothing).
+    - Deactivation progress (`ack_root_deactivations`, `notify_deactivation_ack`) and `ack_lifecycle_gen(gen)` (gated on `is_current_authority()`) advance **only after a confirmed `COMMIT`**: either `Ok(committed_deact)` (using the store's returned list and captured `gen`) or `Err(MailboxError::PostCommit { .. })` (using the captured `gen` and valid explicit deactivation IDs from that winning snapshot callback, without skipping when pending deactivations were present).
+    - On `PostCommit`, committed routes and valid explicit deactivations remain protected from regression by older queued `Sync` jobs; `run_sync_job` returns `true` so it does not retry a confirmed commit (returning `false` if no snapshot was captured), while `run_mail_job` still replies `ControlResponse::err(...)` and exits without executing `mail.*` or falsely reporting mail delivered.
+    - Pre-commit failures, `Busy`, rollbacks, `OutcomeUnknown`, and `None` snapshots acknowledge nothing.
+    - The two `PostCommit` + explicit deactivation regressions were verified RED on `baacb895`; after the fix, targeted verification (18/18, RPC 56, and Clippy) passed prior to the single-line `rustfmt` cleanup.
   - Ordinary `rename`/`close` sync failures without `pending_deact` or `mail.*` traffic enter bounded retry (`MAX_SYNC_RETRIES = 5`, backoff `20ms..320ms`) and stop after budget exhaustion without busy-looping or creating unused databases.
   - Cold `open_or_init_store_with_cancel` enforces a single monotonic `Instant` deadline from per-root `init_lock` through `ensure_private_dir`, `open_existing_until` / `init_new_until`, and `StoreLock::acquire_until`, rejects mismatched channels on both fast-path and queued-waiter lookups without mutating existing routes/bell, and re-checks cancellation/deadline immediately upon acquiring the lock (including poisoned guards).
   - `control::handle_client` emits the mail-specific envelope (`ok: true`, inner `ok: false`, `outcome: "done"`, `code: "post_commit_error"`) when a timeout hits after a confirmed commit, including commits completing between the first check and `time_out_with_committed`; unstarted cancellations report `NotDone`, and unverifiable outcomes stay `Outcome::Unknown`.
   - Per-window `DeactFlushTracker` owned by `Sessions` isolates queued/in-flight/retry profile deactivation flushes across windows sharing the same UI thread and retries after a first `Saver::writing` failure on the next successful save without reopening.
+- **Full-suite checkpoint on `b47866a8`**: Reported **4173 passed** with one failure: `slow_record_tests::each_receiver_of_the_window_names_its_cause`. Static cause tags (`slow_record::came("profile")`) were subsequently added to the `deact_flush_rx` and `mail_deact_ack_rx` receivers in `src/lib.rs` (HEAD `e9e41e08`).
 - **End-to-end wiring and quiet foreground PTY (`tests/mailbox_wiring_e2e.rs`: 11 tests; `tests/mailbox_lifecycle_e2e.rs`: 7 tests)**:
   - Covers bidirectional CLI/MCP round-trips of all 7 operations, idempotent retries, human-readable formatting, broken stdout pipe (`EPIPE`) post-commit error recovery, cross-window root isolation, reopen durability, and refusal of missing store roots or self-claimed caller fields.
   - `busy_draft_recipient_receives_mail_without_pty_input_focus_or_process_change` passed **3 consecutive single-test rounds** using a real foreground synthetic Python PTY stand-in (`tcgetpgrp == getpgrp`, `OSC 7501 app=claude:state=working`), actual `Event::Text` unsent draft typing (no Enter), focus held on a third tab, nonce-verified live PID/PGID/draft stability, zero new raw PTY input bytes, and both CLI and MCP letters arriving as `waiting` and readable after controlled release. (The initial sandboxed attempt failed opening `/dev/tty` with `EPERM`; the test passed under the same isolated conditions once `/dev/tty` access was permitted.)
@@ -173,4 +179,4 @@ This section distinguishes implemented behavior and observed synthetic test resu
 - WAL journal mode, high-volume throughput, and long-duration soak testing.
 - Non-macOS or multi-platform behavior.
 - Live installed app (`Rusterm.app` / `Rusterm Preview.app`) and release/DMG packaging state.
-- Full repository test suite completion on the final branch head (no all-green release claim is made).
+- Full-suite verification and independent review for each subsequent candidate commit (including `e9e41e08` and any later commits; no result is assumed before it runs).
