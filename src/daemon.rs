@@ -18476,4 +18476,148 @@ mod tests {
         assert!(raw_has_unknown && pending_review && next_wake.is_none());
         assert!(lock_free);
     }
+
+    #[test]
+    fn ordinary_human_keys_replay_once_in_order_while_question_open_here() {
+        use crate::loops::{LoopTabPort, QuestionState};
+
+        let (state, info, capture) = spawn_capture_cat_in_daemon("human-ask-open");
+        let sub = state.register_subscriber();
+        state.set_asking(vec![info.id]);
+        assert_eq!(
+            state
+                .loop_tab_port(info.id)
+                .expect("port")
+                .observe()
+                .question,
+            QuestionState::OpenHere
+        );
+
+        {
+            let _guard = state
+                .try_acquire_loop_delivery_lock(info.id)
+                .expect("acquire direct guard");
+            let r1 = dispatch_request(
+                &state,
+                DaemonRequest::WriteUser {
+                    id: info.id,
+                    bytes_b64: BASE64.encode(b"xy"),
+                },
+            );
+            let r2 = dispatch_request(
+                &state,
+                DaemonRequest::WriteUser {
+                    id: info.id,
+                    bytes_b64: BASE64.encode(b"z"),
+                },
+            );
+            assert!(matches!(r1, DaemonResponse::Ok));
+            assert!(matches!(r2, DaemonResponse::Ok));
+        }
+
+        let r3 = dispatch_request(
+            &state,
+            DaemonRequest::WriteUser {
+                id: info.id,
+                bytes_b64: BASE64.encode(b"w"),
+            },
+        );
+        assert!(matches!(r3, DaemonResponse::Ok));
+
+        let received = capture.wait_for_len(4, Duration::from_secs(2));
+        // Send a trailing sentinel byte to deterministically confirm no extra
+        // late replay, paste, or Enter appeared after `xyzw`.
+        let r4 = dispatch_request(
+            &state,
+            DaemonRequest::WriteUser {
+                id: info.id,
+                bytes_b64: BASE64.encode(b"!"),
+            },
+        );
+        assert!(matches!(r4, DaemonResponse::Ok));
+        let with_sentinel = capture.wait_for_len(5, Duration::from_secs(2));
+
+        state.remove_subscriber(&sub);
+        state.shutdown();
+
+        assert_eq!(
+            received, b"xyzw",
+            "ordinary human keys must replay exact `xyzw` once while QuestionState::OpenHere"
+        );
+        assert_eq!(
+            with_sentinel, b"xyzw!",
+            "no late duplicate, loop paste, or Enter may follow `xyzw`"
+        );
+    }
+
+    #[test]
+    fn ordinary_human_keys_replay_once_in_order_while_question_unverifiable() {
+        use crate::loops::{LoopTabPort, QuestionState};
+
+        let (state, info, capture) = spawn_capture_cat_in_daemon("human-ask-unver");
+        let sub = state.register_subscriber();
+        state.set_asking(vec![]);
+        state.remove_subscriber(&sub);
+        assert_eq!(
+            state
+                .loop_tab_port(info.id)
+                .expect("port")
+                .observe()
+                .question,
+            QuestionState::Unverifiable
+        );
+
+        {
+            let _guard = state
+                .try_acquire_loop_delivery_lock(info.id)
+                .expect("acquire direct guard");
+            let r1 = dispatch_request(
+                &state,
+                DaemonRequest::WriteUser {
+                    id: info.id,
+                    bytes_b64: BASE64.encode(b"xy"),
+                },
+            );
+            let r2 = dispatch_request(
+                &state,
+                DaemonRequest::WriteUser {
+                    id: info.id,
+                    bytes_b64: BASE64.encode(b"z"),
+                },
+            );
+            assert!(matches!(r1, DaemonResponse::Ok));
+            assert!(matches!(r2, DaemonResponse::Ok));
+        }
+
+        let r3 = dispatch_request(
+            &state,
+            DaemonRequest::WriteUser {
+                id: info.id,
+                bytes_b64: BASE64.encode(b"w"),
+            },
+        );
+        assert!(matches!(r3, DaemonResponse::Ok));
+
+        let received = capture.wait_for_len(4, Duration::from_secs(2));
+        let r4 = dispatch_request(
+            &state,
+            DaemonRequest::WriteUser {
+                id: info.id,
+                bytes_b64: BASE64.encode(b"!"),
+            },
+        );
+        assert!(matches!(r4, DaemonResponse::Ok));
+        let with_sentinel = capture.wait_for_len(5, Duration::from_secs(2));
+
+        state.shutdown();
+
+        assert_eq!(
+            received, b"xyzw",
+            "ordinary human keys must replay exact `xyzw` once while QuestionState::Unverifiable"
+        );
+        assert_eq!(
+            with_sentinel, b"xyzw!",
+            "no late duplicate, loop paste, or Enter may follow `xyzw`"
+        );
+    }
 }
