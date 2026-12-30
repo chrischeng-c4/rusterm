@@ -669,3 +669,88 @@ fn inspector_overview_lists_sender_text_order_and_toggles_long_message() {
     assert!(expanded_labels.iter().any(|l| l == "Show less"));
     assert!(expanded_labels.iter().any(|l| l == &long_body));
 }
+
+#[test]
+fn preview_text_clamps_to_three_lines_and_strips_control_and_direction_chars() {
+    let four_lines = "one\ntwo\nthree\nfour";
+    let (collapsed, is_long) = preview_text(four_lines, false);
+    assert!(is_long, "4 short lines must be treated as long");
+    assert_eq!(collapsed, "one\ntwo\nthree…");
+    let (expanded, _) = preview_text(four_lines, true);
+    assert_eq!(expanded, "one\ntwo\nthree\nfour");
+
+    let dirty = "hi\x1b\x07\u{202e}\u{2066}\u{200f}there\r\nnext";
+    let (cleaned, is_long_dirty) = preview_text(dirty, false);
+    assert!(!is_long_dirty);
+    assert_eq!(cleaned, "hithere\nnext");
+}
+
+#[test]
+fn hold_label_reflects_whether_a_check_is_scheduled() {
+    use crate::msg_queue::{BoxCheck, HoldReason, StepEvent, TabState};
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-hold-empty".to_owned();
+    session.program = crate::Program::Claude;
+    session.reported = true;
+    session.status = Status::Idle;
+    session.live = Some(10);
+    let tab_state = TabState {
+        exists: true,
+        program: crate::Program::Claude,
+        reported: true,
+        status: Status::Idle,
+        exited: false,
+        live: Some(10),
+    };
+    let now = Instant::now();
+    for box_check in [BoxCheck::HasDraft, BoxCheck::Unreadable] {
+        let mut app = crate::resume_guard::tests::rusterm(vec![session.clone()]);
+        app.msg_queue
+            .enqueue(QueuedMsg {
+                tab_id: "tab-hold-empty".to_owned(),
+                ..sample_msg(1, "worker-a", "unclear", wall_now_ms())
+            })
+            .unwrap();
+        let _ = app
+            .msg_queue
+            .apply_event("tab-hold-empty", StepEvent::Tick, tab_state, now);
+        let _ = app.msg_queue.apply_event(
+            "tab-hold-empty",
+            StepEvent::Saved {
+                msg_id: 1,
+                result: Ok(()),
+            },
+            tab_state,
+            now,
+        );
+        let _ = app.msg_queue.apply_event(
+            "tab-hold-empty",
+            StepEvent::Delivered {
+                msg_id: 1,
+                delivered: false,
+                retryable: false,
+                unclear: true,
+                reason: Some("result is not known".to_owned()),
+                to_session_id: Some(10),
+                reply_json: serde_json::json!({}),
+            },
+            tab_state,
+            now,
+        );
+        let _ = app.msg_queue.apply_event(
+            "tab-hold-empty",
+            StepEvent::BoxChecked { result: box_check },
+            tab_state,
+            now,
+        );
+        let empty_reason = app
+            .msg_queue
+            .block_reason("tab-hold-empty")
+            .expect("hold reason");
+        assert!(
+            !empty_reason.contains("30 s"),
+            "empty Hold has no 30 s timer: {empty_reason}"
+        );
+        assert!(HoldReason::HasDraft.label().contains("30 s"));
+    }
+}
