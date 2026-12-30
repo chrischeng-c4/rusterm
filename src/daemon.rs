@@ -1181,6 +1181,21 @@ struct LoopInputBox {
     menu: bool,
 }
 
+fn is_loop_input_box_clear(session: &ManagedSession) -> bool {
+    if session.transport.user_half_written() {
+        return false;
+    }
+    matches!(
+        read_loop_input_box(session).as_ref(),
+        Some(b)
+            if !b.menu
+                && !b.shell
+                && !b.cut
+                && !b.stashed
+                && matches!(b.content, crate::input_box::Content::Empty)
+    )
+}
+
 fn read_loop_input_box(session: &ManagedSession) -> Option<LoopInputBox> {
     let screen = session.transport.snapshot();
     let (_, status) = session.transport.program_status();
@@ -1750,12 +1765,30 @@ struct LoopWakeState {
     commands: VecDeque<LoopCommand>,
 }
 
+struct InputClearWatches {
+    entries: BTreeMap<SessionId, u64>,
+    next_gen: u64,
+}
+
+impl Default for InputClearWatches {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            next_gen: 1,
+        }
+    }
+}
+
 struct LoopSchedulerShared {
     wake_state: Mutex<LoopWakeState>,
     cv: Condvar,
     /// Lock-free one-way stop signal propagated to scheduler-owned guarded PTY
     /// writes so queued/partial/retry writes abort immediately on `signal_stop()`.
     stop_flag: Arc<AtomicBool>,
+    /// O(1) gate so the 60 Hz output limiter skips map locking and screen
+    /// parsing whenever no trusted session is waiting on input/draft clear.
+    has_input_watches: AtomicBool,
+    input_watches: Mutex<InputClearWatches>,
     loop_count: AtomicUsize,
     has_active_loops: AtomicBool,
     wake_count: AtomicU64,
@@ -1774,6 +1807,90 @@ impl LoopSchedulerShared {
         self.cv.notify_all();
     }
 
+    fn set_input_watch(&self, id: SessionId) -> u64 {
+        let mut watches = self
+            .input_watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let gen = watches.next_gen;
+        watches.next_gen = watches.next_gen.wrapping_add(1).max(1);
+        watches.entries.insert(id, gen);
+        self.has_input_watches.store(true, Ordering::Release);
+        gen
+    }
+
+    fn input_watch_gen(&self, id: SessionId) -> Option<u64> {
+        self.input_watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .get(&id)
+            .copied()
+    }
+
+    fn remove_input_watch(&self, id: SessionId) {
+        let mut watches = self
+            .input_watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if watches.entries.remove(&id).is_some() {
+            self.has_input_watches
+                .store(!watches.entries.is_empty(), Ordering::Release);
+        }
+    }
+
+    fn remove_input_watch_if_gen(&self, id: SessionId, watch_gen: u64) {
+        let mut watches = self
+            .input_watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if watches.entries.get(&id).copied() == Some(watch_gen) {
+            watches.entries.remove(&id);
+            self.has_input_watches
+                .store(!watches.entries.is_empty(), Ordering::Release);
+        }
+    }
+
+    fn retain_input_watches(&self, keep: &BTreeSet<SessionId>) {
+        let mut watches = self
+            .input_watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        watches.entries.retain(|id, _| keep.contains(id));
+        self.has_input_watches
+            .store(!watches.entries.is_empty(), Ordering::Release);
+    }
+
+    fn clear_input_watches(&self) {
+        let mut watches = self
+            .input_watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        watches.entries.clear();
+        self.has_input_watches.store(false, Ordering::Release);
+    }
+
+    fn fire_input_watch_if_gen(&self, id: SessionId, watch_gen: u64) {
+        let mut ws = self
+            .wake_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if ws.stop || self.stop_requested() {
+            return;
+        }
+        let mut watches = self
+            .input_watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if watches.entries.get(&id).copied() == Some(watch_gen) {
+            watches.entries.remove(&id);
+            self.has_input_watches
+                .store(!watches.entries.is_empty(), Ordering::Release);
+            ws.gen = ws.gen.wrapping_add(1);
+            self.cv.notify_all();
+        }
+    }
+
     fn signal_stop(&self) {
         self.stop_flag.store(true, Ordering::Release);
         self.ready.store(false, Ordering::Release);
@@ -1784,6 +1901,7 @@ impl LoopSchedulerShared {
                 .unwrap_or_else(PoisonError::into_inner);
             ws.stop = true;
             ws.gen = ws.gen.wrapping_add(1);
+            self.clear_input_watches();
             self.cv.notify_all();
             std::mem::take(&mut ws.commands)
         };
@@ -1834,6 +1952,7 @@ impl LoopSchedulerShared {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             ws.finished = true;
+            self.clear_input_watches();
             self.cv.notify_all();
             std::mem::take(&mut ws.commands)
         };
@@ -2277,6 +2396,7 @@ fn run_loop_scheduler(
         let mut delivered_any = false;
         let mut skipped_missing_tab = false;
         let mut seen_tabs = BTreeSet::new();
+        let mut kept_watch_ids = BTreeSet::new();
         'deliver: for (_loop_id, binding) in candidates {
             if shared.stop_requested() || state.is_shutting_down() {
                 break 'deliver;
@@ -2293,6 +2413,8 @@ fn run_loop_scheduler(
                 skipped_missing_tab = true;
                 continue;
             };
+            let session_id = session.id;
+            let session_ref = Arc::clone(&session);
             let port = ManagedLoopTabPort {
                 session,
                 owns_lock: Mutex::new(false),
@@ -2319,6 +2441,9 @@ fn run_loop_scheduler(
             let had_stop = decisions
                 .iter()
                 .any(|(_, d)| matches!(d, GateDecision::Stop { .. }));
+            let had_wait = decisions
+                .iter()
+                .any(|(_, d)| matches!(d, GateDecision::Wait { .. }));
             let mut allow_id: Option<String> = None;
             for (decided_id, decision) in &decisions {
                 if allow_id.is_none() && matches!(decision, GateDecision::Allow { .. }) {
@@ -2341,6 +2466,7 @@ fn run_loop_scheduler(
                         .is_some_and(|(_, m, w)| *m != r.missed_count || w != &r.waiting_reason)
                 });
             if let Some(decided_id) = allow_id {
+                shared.remove_input_watch(session_id);
                 if shared.stop_requested() || state.is_shutting_down() {
                     break 'deliver;
                 }
@@ -2354,11 +2480,26 @@ fn run_loop_scheduler(
                 // At most one delivery per wake cycle, then re-evaluate fresh `now_ms`.
                 break 'deliver;
             }
+            if had_wait && !had_stop && !matches!(obs.box_state, crate::loops::BoxState::Empty) {
+                // Register one-shot watch FIRST, then re-check the cheap box +
+                // half-written predicate without holding `wake_state` or daemon
+                // locks so a clear racing with registration never misses a wake.
+                let watch_gen = shared.set_input_watch(session_id);
+                kept_watch_ids.insert(session_id);
+                if is_loop_input_box_clear(&session_ref) {
+                    shared.fire_input_watch_if_gen(session_id, watch_gen);
+                }
+            } else {
+                shared.remove_input_watch(session_id);
+            }
             if (had_stop || wait_changed) && store_ref.save(&driver.engine().snapshot()).is_err() {
                 // Fail closed on persistence error: stop conservatively, never blind-resend.
                 shared.signal_stop();
                 break 'deliver;
             }
+        }
+        if !delivered_any {
+            shared.retain_input_watches(&kept_watch_ids);
         }
         if store_ref.save_failed.load(Ordering::Acquire)
             || shared.stop_requested()
@@ -2864,6 +3005,8 @@ impl DaemonState {
             }),
             cv: Condvar::new(),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            has_input_watches: AtomicBool::new(false),
+            input_watches: Mutex::new(InputClearWatches::default()),
             loop_count: AtomicUsize::new(0),
             has_active_loops: AtomicBool::new(false),
             wake_count: AtomicU64::new(0),
@@ -2964,6 +3107,30 @@ impl DaemonState {
             shared,
             thread,
             owns_worker: true,
+        }
+    }
+
+    fn maybe_notify_loop_input_clear(&self, id: SessionId) {
+        let sched = self
+            .loop_scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(sched) = sched else {
+            return;
+        };
+        if !sched.has_input_watches.load(Ordering::Acquire) || sched.stop_requested() {
+            return;
+        }
+        let Some(watch_gen) = sched.input_watch_gen(id) else {
+            return;
+        };
+        let Some(session) = self.get_managed(id) else {
+            sched.remove_input_watch_if_gen(id, watch_gen);
+            return;
+        };
+        if is_loop_input_box_clear(&session) {
+            sched.fire_input_watch_if_gen(id, watch_gen);
         }
     }
 
@@ -3171,6 +3338,7 @@ impl DaemonState {
                 let weak = Arc::downgrade(self);
                 move || {
                     if let Some(state) = weak.upgrade() {
+                        state.maybe_notify_loop_input_clear(id);
                         state.wake_subscribers(id);
                         state.emit_event(DaemonEvent::Output { id });
                     }
@@ -3361,6 +3529,14 @@ impl DaemonState {
                 Err(_) => session.transport.wait(),
             }
             drop(closing);
+            if let Some(sched) = self
+                .loop_scheduler
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+            {
+                sched.remove_input_watch(id);
+            }
             self.bump_status_notifier();
             self.emit_event(DaemonEvent::SessionClosed { id });
         }
@@ -4647,7 +4823,11 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
                 }
             }
             match session.transport.write_user(&bytes) {
-                Ok(()) => DaemonResponse::Ok,
+                Ok(()) => {
+                    drop(_held);
+                    state.maybe_notify_loop_input_clear(id);
+                    DaemonResponse::Ok
+                }
                 Err(err) => DaemonResponse::Error {
                     message: err.to_string(),
                 },
