@@ -8774,6 +8774,14 @@ fn verify_code_delivery_rejects_branch_remote_config_error_and_allows_unset() {
         "git",
         &format!(
             r#"case "$*" in
+  *"rev-parse --is-inside-work-tree"*)
+    echo 'true'
+    exit 0
+    ;;
+  *"rev-parse --show-toplevel"*)
+    echo '{repo}'
+    exit 0
+    ;;
   *"symbolic-ref --quiet --short HEAD"*)
     echo 'feat/br-err'
     exit 0
@@ -8796,6 +8804,7 @@ fn verify_code_delivery_rejects_branch_remote_config_error_and_allows_unset() {
     exit 1
     ;;
 esac"#,
+            repo = repo.display(),
         ),
     );
 

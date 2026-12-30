@@ -439,33 +439,38 @@ fn parse_remote_url(raw: &str, hint: Option<&PrHint>) -> Option<ParsedRemote> {
     })
 }
 
-fn resolve_remote(
-    repo_root: &Path,
-    branch: &str,
-    hint: Option<&PrHint>,
-) -> Result<ParsedRemote, PrFailure> {
+fn resolve_branch_remote(repo_root: &Path, branch: &str) -> Result<String, ()> {
     let branch_remote_key = format!("branch.{branch}.remote");
     let remote_name = match run_git(repo_root, &["config", "--get", &branch_remote_key]) {
         Ok(o) if o.success => {
             let name = String::from_utf8_lossy(&o.stdout).trim().to_owned();
             if name.is_empty() {
-                "origin".to_owned()
-            } else {
-                name
+                return Err(());
             }
+            name
         }
         Ok(o) if o.code == Some(1) && o.stdout.is_empty() && o.stderr.is_empty() => {
             "origin".to_owned()
         }
-        _ => return Err(PrFailure::InvalidRemote),
+        _ => return Err(()),
     };
     if remote_name.starts_with('-')
         || remote_name
             .chars()
             .any(|c| c.is_control() || c.is_whitespace())
     {
-        return Err(PrFailure::InvalidRemote);
+        return Err(());
     }
+    Ok(remote_name)
+}
+
+fn resolve_remote(
+    repo_root: &Path,
+    branch: &str,
+    hint: Option<&PrHint>,
+) -> Result<ParsedRemote, PrFailure> {
+    let remote_name =
+        resolve_branch_remote(repo_root, branch).map_err(|_| PrFailure::InvalidRemote)?;
 
     // `git remote get-url -- <name>` returns the first effective fetch URL with `insteadOf`
     // applied, while `--` prevents remote names from being parsed as options.
@@ -868,13 +873,9 @@ fn check_default_branch(repo_root: &Path, branch: &str) -> DefaultBranchCheck {
     if matches!(branch, "main" | "master") {
         return DefaultBranchCheck::IsDefault;
     }
-    let remote_key = format!("branch.{branch}.remote");
-    let remote_name = run_git(repo_root, &["config", "--get", &remote_key])
-        .ok()
-        .filter(|o| o.success)
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "origin".to_owned());
+    let Ok(remote_name) = resolve_branch_remote(repo_root, branch) else {
+        return DefaultBranchCheck::Unknown;
+    };
     let head_ref = format!("refs/remotes/{remote_name}/HEAD");
     let prefix = format!("refs/remotes/{remote_name}/");
 
@@ -941,6 +942,14 @@ pub fn verify_code_delivery(
         return reasons;
     }
 
+    match verify_worktree_toplevel_contains(repo_root) {
+        Ok(Some(_)) => {}
+        Ok(None) | Err(()) => {
+            reasons.push(RetentionReason::WorktreeCheckFailed);
+            return reasons;
+        }
+    }
+
     let branch_out = match run_git(repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
         Ok(out) => out,
         Err(_) => {
@@ -957,7 +966,10 @@ pub fn verify_code_delivery(
         .to_owned();
     match check_default_branch(repo_root, &current_branch) {
         DefaultBranchCheck::IsDefault => reasons.push(RetentionReason::DefaultBranch),
-        DefaultBranchCheck::Unknown => reasons.push(RetentionReason::WorktreeCheckFailed),
+        DefaultBranchCheck::Unknown => {
+            reasons.push(RetentionReason::WorktreeCheckFailed);
+            return reasons;
+        }
         DefaultBranchCheck::NotDefault => {}
     }
     if current_branch != expected_branch {
@@ -1063,8 +1075,9 @@ pub fn verify_non_code_artifact(
     }
 
     // Check git worktree status fail-closed across the artifact's parent directory and every
-    // ancestor up to `canon_root` (inclusive), catching broken/symlinked/dirty nested `.git`
-    // entries at any intermediate depth.
+    // ancestor up to filesystem root (catching symlinked, bare, broken, or unreadable `.git`
+    // entries both inside and above `canon_root`), and enforce component-wise worktree
+    // containment on every detected Git repository.
     let mut checked_root = false;
     let mut check_dir = canon_file.parent();
     while let Some(dir) = check_dir {
@@ -1105,25 +1118,65 @@ fn push_unique_reason(reasons: &mut Vec<RetentionReason>, reason: RetentionReaso
     }
 }
 
+fn check_no_symlinked_or_unreadable_dot_git_ancestors(start: &Path) -> Result<bool, ()> {
+    let mut found_dot_git = false;
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        let dot_git = dir.join(".git");
+        match fs::symlink_metadata(&dot_git) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(()),
+            Ok(_) => found_dot_git = true,
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(()),
+        }
+        cur = dir.parent();
+    }
+    Ok(found_dot_git)
+}
+
+fn verify_worktree_toplevel_contains(dir: &Path) -> Result<Option<PathBuf>, ()> {
+    let canon_dir = fs::canonicalize(dir).map_err(|_| ())?;
+    let found_dot_git = check_no_symlinked_or_unreadable_dot_git_ancestors(&canon_dir)?;
+
+    let inside = run_git(&canon_dir, &["rev-parse", "--is-inside-work-tree"]).map_err(|_| ())?;
+    if !inside.success {
+        let stderr = String::from_utf8_lossy(&inside.stderr).to_ascii_lowercase();
+        if !found_dot_git
+            && inside.code == Some(128)
+            && stderr.starts_with("fatal: not a git repository")
+        {
+            return Ok(None);
+        }
+        return Err(());
+    }
+    if String::from_utf8_lossy(&inside.stdout).trim() != "true" {
+        return Err(());
+    }
+
+    let top_out = run_git(&canon_dir, &["rev-parse", "--show-toplevel"]).map_err(|_| ())?;
+    if !top_out.success {
+        return Err(());
+    }
+    let top_raw = String::from_utf8_lossy(&top_out.stdout).trim().to_owned();
+    if top_raw.is_empty() {
+        return Err(());
+    }
+    let canon_top = fs::canonicalize(top_raw).map_err(|_| ())?;
+    // Component-wise containment rejects `core.worktree` redirecting A -> clean B.
+    if !canon_dir.starts_with(&canon_top) {
+        return Err(());
+    }
+    Ok(Some(canon_top))
+}
+
 fn check_git_worktree_for_dir(dir: &Path, reasons: &mut Vec<RetentionReason>) {
-    let has_dot_git = fs::symlink_metadata(dir.join(".git")).is_ok();
-    match run_git(dir, &["rev-parse", "--is-inside-work-tree"]) {
-        Ok(inside) if inside.success => {
-            if String::from_utf8_lossy(&inside.stdout).trim() == "true" {
-                match is_clean_worktree(dir) {
-                    Ok(true) => {}
-                    Ok(false) => push_unique_reason(reasons, RetentionReason::DirtyWorktree),
-                    Err(()) => push_unique_reason(reasons, RetentionReason::WorktreeCheckFailed),
-                }
-            }
-        }
-        Ok(inside) => {
-            let stderr = String::from_utf8_lossy(&inside.stderr).to_ascii_lowercase();
-            let definitely_no_repo = !has_dot_git && stderr.contains("not a git repository");
-            if !definitely_no_repo {
-                push_unique_reason(reasons, RetentionReason::WorktreeCheckFailed);
-            }
-        }
-        Err(_) => push_unique_reason(reasons, RetentionReason::WorktreeCheckFailed),
+    match verify_worktree_toplevel_contains(dir) {
+        Ok(Some(_)) => match is_clean_worktree(dir) {
+            Ok(true) => {}
+            Ok(false) => push_unique_reason(reasons, RetentionReason::DirtyWorktree),
+            Err(()) => push_unique_reason(reasons, RetentionReason::WorktreeCheckFailed),
+        },
+        Ok(None) => {}
+        Err(()) => push_unique_reason(reasons, RetentionReason::WorktreeCheckFailed),
     }
 }
