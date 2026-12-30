@@ -8585,4 +8585,481 @@ mod tests {
             "daemon dispatch must not bump user_input_seq when require_auth is {label}"
         );
     }
+
+    #[test]
+    fn deliver_message_answer_round_trips_not_reported_program_and_stashed() {
+        use crate::deliver::{Answer, Why};
+        use crate::Program;
+
+        for program in [Program::Claude, Program::Codex, Program::Agy] {
+            for stashed in [false, true] {
+                let why = Why::NotReported(program);
+                let reply = DeliveryReply {
+                    sent: false,
+                    stashed,
+                    busy: false,
+                    draft: None,
+                    reason: Some(format!("{why:?}")),
+                };
+                assert_eq!(
+                    crate::daemon_client::answer_from_delivery_reply(reply),
+                    Answer::Not { why, stashed },
+                    "DeliveryReply must round-trip {why:?} (stashed={stashed}) without collapsing to NoAnswer"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deliver_message_human_key_during_preflight_to_proceed_must_not_send_and_keeps_key() {
+        run_deliver_message_human_key_race_case("msg-key-race", true);
+    }
+
+    #[test]
+    fn deliver_message_same_path_without_human_key_control_delivers_once() {
+        run_deliver_message_human_key_race_case("msg-key-ctrl", false);
+    }
+
+    fn run_deliver_message_human_key_race_case(label: &str, inject_human_key: bool) {
+        let capture = CaptureFile::new(label);
+        let state = Arc::new(DaemonState::new());
+        let info = spawn_empty_msg_capture_box(&state, &capture);
+        let session = state.get_managed(info.id).expect("session");
+        let (sock_guard, stop, server) =
+            spawn_test_daemon_socket(Arc::clone(&state), &format!("{label}-srv"));
+
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_fired_cb = Arc::clone(&hook_fired);
+        let state_cb = Arc::clone(&state);
+        let id = info.id;
+        *session
+            .on_delivery_look_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move || {
+            hook_fired_cb.store(true, Ordering::Release);
+            if inject_human_key {
+                // Real human keystroke arriving after daemon's initial `tab.look()`
+                // snapshot (`before`) and before `DeliveryDecision { proceed: true }`.
+                // Bumps `user_input_seq` and buffers `b"h"` under the delivery lock.
+                let resp = state_cb.test_dispatch_write_user(id, b"h");
+                assert!(
+                    matches!(resp, DaemonResponse::Ok),
+                    "buffered human WriteUser must be accepted (got {resp:?})"
+                );
+            }
+        }));
+
+        let client = Arc::new(
+            crate::daemon_client::DaemonClient::connect_any_version(&sock_guard.sock)
+                .expect("connect key-race client"),
+        );
+        let queue = crate::tab_input::Queue::new(&client, info.id, Arc::new(NoopTabHeard));
+        let seq_before = state.get_transport(info.id).expect("t").user_input_seq();
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let msg = crate::deliver::Message {
+            text: "MSG".into(),
+            paste: false,
+            call: Default::default(),
+            // Real arrival time (NOT faked `now - 1s`).
+            came: Instant::now(),
+            whom: crate::deliver::For::Anyone,
+            met: Default::default(),
+        };
+        queue
+            .put(crate::tab_input::Change::Message {
+                message: msg,
+                reply: reply_tx,
+            })
+            .expect("enqueue key-race Change::Message");
+
+        let ans = reply_rx
+            .recv_timeout(Duration::from_secs(4))
+            .expect("key-race reply");
+        let expected_ctrl = b"\x1b[200~MSG\x1b[201~\r";
+        let received = if inject_human_key {
+            capture.wait_for_len(1, Duration::from_secs(2))
+        } else {
+            capture.wait_for_len(expected_ctrl.len(), Duration::from_secs(2))
+        };
+        let seq_after = state.get_transport(info.id).expect("t").user_input_seq();
+
+        drop(queue);
+        drop(client);
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+        state.shutdown();
+        drop(sock_guard);
+
+        assert!(
+            hook_fired.load(Ordering::Acquire),
+            "on_delivery_look_hook must have fired inside LockedDeliveryTab::look"
+        );
+        if inject_human_key {
+            assert_eq!(
+                seq_after,
+                seq_before + 1,
+                "injected human key must be counted exactly once"
+            );
+            assert!(
+                matches!(ans, crate::deliver::Answer::Not { .. }),
+                "human key arriving during preflight->Proceed must block programmatic delivery (got {ans:?})"
+            );
+            assert_eq!(
+                received, b"h",
+                "PTY must receive ONLY the real human key b\"h\" with 0 programmatic paste/Enter"
+            );
+        } else {
+            assert_eq!(seq_after, seq_before);
+            assert_eq!(
+                ans,
+                crate::deliver::Answer::Sent(crate::deliver::Draft::None)
+            );
+            assert_eq!(received, expected_ctrl);
+        }
+    }
+
+    #[test]
+    fn deliver_message_refuses_when_same_app_switches_job_generation_during_look() {
+        use crate::loops::LoopTabPort;
+
+        let capture = CaptureFile::new("msg-job-gen");
+        let state = Arc::new(DaemonState::new());
+        let info = spawn_empty_msg_capture_box(&state, &capture);
+        let session = state.get_managed(info.id).expect("session");
+        let port = state.loop_tab_port(info.id).expect("port");
+        let before_job = port.observe().live_job.expect("live_job");
+        let (sock_guard, stop, server) =
+            spawn_test_daemon_socket(Arc::clone(&state), "msg-job-gen-srv");
+
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_fired_cb = Arc::clone(&hook_fired);
+        let sess_cb = Arc::clone(&session);
+        *session
+            .on_delivery_look_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move || {
+            // Switch ONLY `leader_born` (same app "claude-code", same PGID,
+            // no OS PID probing) while `on_delivery_look_hook` runs.
+            let term = sess_cb.transport.terminal();
+            term.set_test_suppress_auto_jobs(true);
+            term.test_set_root_leader_born(before_job.generation.wrapping_add(1));
+            hook_fired_cb.store(true, Ordering::Release);
+        }));
+
+        let client = Arc::new(
+            crate::daemon_client::DaemonClient::connect_any_version(&sock_guard.sock)
+                .expect("connect job-gen client"),
+        );
+        let queue = crate::tab_input::Queue::new(&client, info.id, Arc::new(NoopTabHeard));
+        let seq_before = state.get_transport(info.id).expect("t").user_input_seq();
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let msg = crate::deliver::Message {
+            text: "MSG".into(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now(),
+            whom: crate::deliver::For::Anyone,
+            met: Default::default(),
+        };
+        queue
+            .put(crate::tab_input::Change::Message {
+                message: msg,
+                reply: reply_tx,
+            })
+            .expect("enqueue job-gen Change::Message");
+
+        let ans = reply_rx
+            .recv_timeout(Duration::from_secs(4))
+            .expect("job-gen reply");
+        let received = capture.wait_for_len(1, Duration::from_millis(200));
+        let seq_after = state.get_transport(info.id).expect("t").user_input_seq();
+
+        drop(queue);
+        drop(client);
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+        state.shutdown();
+        drop(sock_guard);
+
+        assert!(
+            hook_fired.load(Ordering::Acquire),
+            "on_delivery_look_hook must have switched job generation"
+        );
+        assert_eq!(seq_after, seq_before);
+        assert!(
+            matches!(ans, crate::deliver::Answer::Not { .. }),
+            "same-app job generation switch during look must refuse delivery (got {ans:?})"
+        );
+        assert!(
+            received.is_empty(),
+            "same-app job generation switch must write 0 bytes and 0 Enter (got {} bytes)",
+            received.len()
+        );
+    }
+
+    #[test]
+    fn try_now_half_written_blocks_non_claude_agent_but_allows_plain_shell() {
+        use crate::deliver::{Answer, Direct, For, Message, Why};
+        use crate::loops::LoopTabPort;
+
+        // 1. Non-Claude agent (`app=codex`, not at prompt) with `half_written=true`
+        //    must be blocked with `Why::HalfWritten` and 0 bytes written.
+        {
+            let capture = CaptureFile::new("half-codex");
+            let state = Arc::new(DaemonState::new());
+            let info = spawn_empty_msg_capture_box(&state, &capture);
+            let session = state.get_managed(info.id).expect("session");
+            let port = state.loop_tab_port(info.id).expect("port");
+            let pgid = port.observe().live_job.expect("live_job").job_id as i32;
+            session
+                .transport
+                .terminal()
+                .test_apply_osc_status("state=idle:app=codex", Some(pgid));
+
+            let mut tab = Direct {
+                to: session.transport.as_ref(),
+                half_written: true,
+            };
+            let msg = Message {
+                text: "MSG".into(),
+                paste: false,
+                call: Default::default(),
+                came: Instant::now(),
+                whom: For::Anyone,
+                met: Default::default(),
+            };
+            let ans = crate::deliver::try_now(&mut tab, &msg);
+            let received = capture.wait_for_len(1, Duration::from_millis(200));
+            state.shutdown();
+
+            assert_eq!(
+                ans,
+                Answer::Not {
+                    why: Why::HalfWritten,
+                    stashed: false,
+                },
+                "non-Claude agent with half_written=true must return Why::HalfWritten"
+            );
+            assert!(
+                received.is_empty(),
+                "half-written agent refusal must write 0 bytes"
+            );
+        }
+
+        // 2. Plain shell (no OSC app, `For::Anyone`) with `half_written=true`
+        //    must still follow `as_before` and deliver the message once.
+        {
+            let capture = CaptureFile::new("half-shell");
+            let state = Arc::new(DaemonState::new());
+            let mut opts = SpawnOptions::new("/bin/sh", "/");
+            let cap_path = capture.path.to_string_lossy().into_owned();
+            opts.args = vec![
+                OsString::from("-c"),
+                OsString::from(
+                    "stty -echo -icanon -isig -icrnl min 0 time 20; exec /bin/cat >> \"$1\"",
+                ),
+                OsString::from("sh"),
+                OsString::from(cap_path),
+            ];
+            let shell_info = state
+                .spawn_session(SpawnSessionRequest {
+                    workspace: "w".into(),
+                    binding: Default::default(),
+                    options: WireSpawnOptions::from(&opts),
+                    fallback: false,
+                    asked: None,
+                })
+                .expect("spawn plain shell");
+            let shell_session = state.get_managed(shell_info.id).expect("shell session");
+            let mut tab = Direct {
+                to: shell_session.transport.as_ref(),
+                half_written: true,
+            };
+            let msg = Message {
+                text: "MSG".into(),
+                paste: false,
+                call: Default::default(),
+                came: Instant::now(),
+                whom: For::Anyone,
+                met: Default::default(),
+            };
+            let ans = crate::deliver::try_now(&mut tab, &msg);
+            let received = capture.wait_for_len(4, Duration::from_secs(2));
+            state.shutdown();
+
+            assert_eq!(ans, Answer::Sent(crate::deliver::Draft::None));
+            assert_eq!(
+                received, b"MSG\n",
+                "plain shell with half_written=true must still deliver exact MSG+LF via as_before (got {received:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn window_change_message_half_written_blocks_agent_but_allows_plain_shell() {
+        use crate::deliver::{Answer, Draft, For, Message, Why};
+        use crate::loops::LoopTabPort;
+
+        // 1. Agent (`app=codex`, not at prompt) with real `user_half_written == true`
+        //    must return `Why::HalfWritten` and write 0 programmatic bytes over Queue -> UDS.
+        {
+            let capture = CaptureFile::new("q-half-codex");
+            let state = Arc::new(DaemonState::new());
+            let info = spawn_empty_msg_capture_box(&state, &capture);
+            let session = state.get_managed(info.id).expect("session");
+            let port = state.loop_tab_port(info.id).expect("port");
+            let pgid = port.observe().live_job.expect("live_job").job_id as i32;
+            session
+                .transport
+                .terminal()
+                .test_apply_osc_status("state=idle:app=codex", Some(pgid));
+            let (sock_guard, stop, server) =
+                spawn_test_daemon_socket(Arc::clone(&state), "q-half-codex-srv");
+            let client = Arc::new(
+                crate::daemon_client::DaemonClient::connect_any_version(&sock_guard.sock)
+                    .expect("connect q-half-codex client"),
+            );
+            let queue = crate::tab_input::Queue::new(&client, info.id, Arc::new(NoopTabHeard));
+            // Real non-Enter human key through this exact Queue establishes
+            // both window `Queue::half_written` and server `user_half_written`.
+            queue
+                .put(crate::tab_input::Change::Write(b"x".to_vec()))
+                .expect("enqueue q-half-codex Change::Write");
+            assert!(
+                queue.flush(Instant::now() + Duration::from_secs(2)),
+                "q-half-codex Write must flush within 2s"
+            );
+            assert!(
+                queue.half_written(),
+                "fixture must establish real Queue::half_written=true"
+            );
+            assert!(
+                session.transport.user_half_written(),
+                "fixture must establish real user_half_written=true"
+            );
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            let msg = Message {
+                text: "MSG".into(),
+                paste: false,
+                call: Default::default(),
+                came: Instant::now(),
+                whom: For::Anyone,
+                met: Default::default(),
+            };
+            queue
+                .put(crate::tab_input::Change::Message {
+                    message: msg,
+                    reply: reply_tx,
+                })
+                .expect("enqueue q-half-codex Change::Message");
+            let ans = reply_rx
+                .recv_timeout(Duration::from_secs(4))
+                .expect("q-half-codex reply");
+            let received = capture.wait_for_len(2, Duration::from_millis(200));
+
+            drop(queue);
+            drop(client);
+            stop.store(true, Ordering::Release);
+            let _ = server.join();
+            state.shutdown();
+            drop(sock_guard);
+
+            assert_eq!(
+                ans,
+                Answer::Not {
+                    why: Why::HalfWritten,
+                    stashed: false,
+                },
+                "Queue Change::Message to non-Claude agent with half_written=true must return Why::HalfWritten (got {ans:?})"
+            );
+            assert!(
+                !received.windows(3).any(|w| w == b"MSG") && !received.contains(&b'\r'),
+                "refused half-written agent delivery must write 0 MSG/Enter bytes (got {received:?})"
+            );
+        }
+
+        // 2. Plain shell (`app=None`, fake `/bin/cat` stdin — never executes commands)
+        //    with real `user_half_written == true` and `For::Anyone` must still deliver.
+        {
+            let capture = CaptureFile::new("q-half-shell");
+            let state = Arc::new(DaemonState::new());
+            let mut opts = SpawnOptions::new("/bin/sh", "/");
+            let cap_path = capture.path.to_string_lossy().into_owned();
+            opts.args = vec![
+                OsString::from("-c"),
+                OsString::from(
+                    "stty -echo -icanon -isig -icrnl min 0 time 20; exec /bin/cat >> \"$1\"",
+                ),
+                OsString::from("sh"),
+                OsString::from(cap_path),
+            ];
+            let shell_info = state
+                .spawn_session(SpawnSessionRequest {
+                    workspace: "w".into(),
+                    binding: Default::default(),
+                    options: WireSpawnOptions::from(&opts),
+                    fallback: false,
+                    asked: None,
+                })
+                .expect("spawn plain shell for Queue");
+            let shell_session = state.get_managed(shell_info.id).expect("shell session");
+            let (sock_guard, stop, server) =
+                spawn_test_daemon_socket(Arc::clone(&state), "q-half-shell-srv");
+            let client = Arc::new(
+                crate::daemon_client::DaemonClient::connect_any_version(&sock_guard.sock)
+                    .expect("connect q-half-shell client"),
+            );
+            let queue =
+                crate::tab_input::Queue::new(&client, shell_info.id, Arc::new(NoopTabHeard));
+            // Real non-Enter human key through this exact Queue establishes
+            // both window `Queue::half_written` and server `user_half_written`.
+            queue
+                .put(crate::tab_input::Change::Write(b"x".to_vec()))
+                .expect("enqueue q-half-shell Change::Write");
+            assert!(
+                queue.flush(Instant::now() + Duration::from_secs(2)),
+                "q-half-shell Write must flush within 2s"
+            );
+            assert!(
+                queue.half_written(),
+                "shell fixture must establish real Queue::half_written=true"
+            );
+            assert!(
+                shell_session.transport.user_half_written(),
+                "shell fixture must establish real user_half_written=true"
+            );
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            let msg = Message {
+                text: "MSG".into(),
+                paste: false,
+                call: Default::default(),
+                came: Instant::now(),
+                whom: For::Anyone,
+                met: Default::default(),
+            };
+            queue
+                .put(crate::tab_input::Change::Message {
+                    message: msg,
+                    reply: reply_tx,
+                })
+                .expect("enqueue q-half-shell Change::Message");
+            let ans = reply_rx
+                .recv_timeout(Duration::from_secs(4))
+                .expect("q-half-shell reply");
+            let received = capture.wait_for_len(5, Duration::from_secs(2));
+
+            drop(queue);
+            drop(client);
+            stop.store(true, Ordering::Release);
+            let _ = server.join();
+            state.shutdown();
+            drop(sock_guard);
+
+            assert_eq!(ans, Answer::Sent(Draft::None));
+            assert_eq!(
+                received, b"xMSG\n",
+                "Queue Change::Message to plain shell with half_written=true must still deliver exact xMSG+LF (got {received:?})"
+            );
+        }
+    }
 }
