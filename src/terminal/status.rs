@@ -724,6 +724,13 @@ impl Records {
         !self.kept.is_empty()
     }
 
+    #[cfg(test)]
+    pub(super) fn set_root_leader_born_for_test(&mut self, born: u64) {
+        if let Some(root) = self.list.iter_mut().find(|r| r.id.is_empty()) {
+            root.leader_born = Some(born);
+        }
+    }
+
     /// Returns the raw loop-gate status snapshot for the **root** foreground
     /// record (`id == ""`), failing closed (`None`) when no root report exists
     /// or when `expected_job` does not match the recorded `(PGID, leader born_us)`.

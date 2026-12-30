@@ -969,6 +969,18 @@ impl ManagedLoopTabPort {
         {
             return (crate::loops::EnterConfirm::Unknown, before_seq);
         }
+        #[cfg(test)]
+        {
+            let hook = self
+                .session
+                .after_enter_submit_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
 
         // PTY write Ok(()) only means bytes were queued. Require ALL of:
         // 1. Same foreground (job_id, job_generation).
@@ -978,6 +990,18 @@ impl ManagedLoopTabPort {
         let deadline = Instant::now() + ENTER_CONFIRM_TIMEOUT;
         loop {
             if let Some(snap) = self.session.transport.terminal().loop_status_snapshot(None) {
+                #[cfg(test)]
+                {
+                    let hook = self
+                        .session
+                        .on_confirm_poll_snapshot_hook
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
+                    if let Some(hook) = hook {
+                        hook(&snap);
+                    }
+                }
                 let current_job = snap.job_id.zip(snap.job_generation);
                 if current_job != Some((expected_job.job_id, expected_job.generation)) {
                     return (crate::loops::EnterConfirm::Unknown, before_seq);
@@ -1270,6 +1294,11 @@ struct ManagedSession {
     buffered_human_keys: Mutex<VecDeque<Vec<u8>>>,
     #[cfg(test)]
     before_unheld_write_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    after_enter_submit_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    on_confirm_poll_snapshot_hook:
+        Mutex<Option<Box<dyn FnOnce(&crate::terminal::LoopStatusSnapshot) + Send>>>,
     transport: Arc<InProcessTransport>,
     /// Keeps per-session rate limiters alive until the session is closed.
     _output_limiter: Arc<wake::Limiter>,
@@ -2046,6 +2075,10 @@ impl DaemonState {
             buffered_human_keys: Mutex::new(VecDeque::new()),
             #[cfg(test)]
             before_unheld_write_hook: Mutex::new(None),
+            #[cfg(test)]
+            after_enter_submit_hook: Mutex::new(None),
+            #[cfg(test)]
+            on_confirm_poll_snapshot_hook: Mutex::new(None),
             transport,
             _output_limiter: output_limiter,
             _status_limiter: status_limiter,
@@ -4604,6 +4637,11 @@ mod tests {
         assert!(before.live_job.is_some());
         let before_seq = before.report_seq;
         port.paste_only("hello loop").expect("paste ok");
+        assert!(
+            port.pre_enter_observe("hello loop")
+                .pasted_text_matches_verbatim,
+            "fake TUI must echo pasted text before starting the 250ms Enter-confirm window"
+        );
 
         let (confirm, seq) = port.confirm_and_submit_enter();
         let after_obs = port.observe();
@@ -7457,5 +7495,192 @@ mod tests {
         assert_eq!(ans, Answer::Sent(Draft::None));
         assert_eq!(seq_after, seq_before);
         assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn managed_port_confirm_waits_for_pending_leader_born_backfill_within_window() {
+        use crate::loops::{EnterConfirm, LoopTabPort};
+
+        // On Enter, clear the box cleanly WITHOUT emitting OSC 7501 so the
+        // controlled hook deterministically injects the fresh root Working
+        // report with `leader_born: None`, observes the exact pending snapshot
+        // inside the confirm poll loop, and synchronously backfills `records.jobs()`.
+        let after = format!("'\\033[2;1H\\033[K❯ \\033[4;1H\\033[Kworking\\033[2;3H'");
+        let (state, info) = spawn_responder_claude_box_in_daemon(&after);
+        state.apply_asking_snapshot(Some(&[]));
+        let port = state.loop_tab_port(info.id).expect("port");
+        let before = port.observe();
+        let before_job = before.live_job.expect("live_job");
+        let pgid = before_job.job_id as i32;
+        port.paste_only("hello loop").expect("paste ok");
+        assert!(
+            port.pre_enter_observe("hello loop")
+                .pasted_text_matches_verbatim
+        );
+
+        let session = state.get_managed(info.id).expect("session");
+        let sess_enter = Arc::clone(&session);
+        *session
+            .after_enter_submit_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move || {
+            // Simulate OSC 7501 Working arriving with `leader_born: None`
+            // (exact `status.rs:637` state before next `records.jobs()` run).
+            sess_enter
+                .transport
+                .terminal()
+                .test_apply_osc_status_without_jobs("state=working:app=claude-code", Some(pgid));
+        }));
+
+        let observed_pending = Arc::new(AtomicBool::new(false));
+        let observed_cb = Arc::clone(&observed_pending);
+        let sess_poll = Arc::clone(&session);
+        let before_seq = before.report_seq;
+        *session
+            .on_confirm_poll_snapshot_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move |snap| {
+            // Prove the exact first snapshot inside the confirm loop is:
+            // same PGID, fresh root Working, and temporarily missing leader_born.
+            assert_eq!(snap.job_id, Some(before_job.job_id));
+            assert_eq!(snap.job_generation, None);
+            assert_eq!(snap.state, Some(crate::terminal::State::Working));
+            assert!(snap.report_seq > before_seq);
+            observed_cb.store(true, Ordering::Release);
+            // Synchronously backfill the real leader_born AFTER this snapshot
+            // was captured (no screen lock held here; no sleep race).
+            sess_poll.transport.terminal().test_refresh_jobs();
+        }));
+
+        let (confirm, seq) = port.confirm_and_submit_enter();
+        assert!(
+            observed_pending.load(Ordering::Acquire),
+            "confirm poll hook must have observed the pending leader_born snapshot"
+        );
+        assert_eq!(
+            confirm,
+            EnterConfirm::Confirmed,
+            "same-PGID fresh Working with temporarily missing leader_born must wait for backfill within 250ms"
+        );
+        assert!(seq > before.report_seq);
+        let _keys = port.drain_buffered_human_keys();
+        state.shutdown();
+    }
+
+    #[test]
+    fn managed_port_confirm_rejects_different_pgid_and_permanently_missing_birth() {
+        use crate::loops::{EnterConfirm, LoopTabPort};
+
+        let after = "'\\033[2;1H\\033[K❯ \\033[4;1H\\033[Kworking\\033[2;3H'";
+
+        // Case A: different PGID with missing birth must stay Unknown.
+        {
+            let (state, info) = spawn_responder_claude_box_in_daemon(after);
+            state.apply_asking_snapshot(Some(&[]));
+            let port = state.loop_tab_port(info.id).expect("port");
+            let pgid = port.observe().live_job.expect("live_job").job_id as i32;
+            port.paste_only("hello loop").expect("paste ok");
+            assert!(
+                port.pre_enter_observe("hello loop")
+                    .pasted_text_matches_verbatim
+            );
+            let session = state.get_managed(info.id).expect("session");
+            let sess_hook = Arc::clone(&session);
+            *session
+                .after_enter_submit_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move || {
+                sess_hook
+                    .transport
+                    .terminal()
+                    .test_apply_osc_status_without_jobs(
+                        "state=working:app=claude-code",
+                        Some(pgid + 1000),
+                    );
+            }));
+            let (confirm, _) = port.confirm_and_submit_enter();
+            assert_eq!(
+                confirm,
+                EnterConfirm::Unknown,
+                "different PGID Working must never confirm"
+            );
+            let _keys = port.drain_buffered_human_keys();
+            state.shutdown();
+        }
+
+        // Case B: same PGID with permanently missing leader_born (no backfill) must stay Unknown.
+        {
+            let (state, info) = spawn_responder_claude_box_in_daemon(after);
+            state.apply_asking_snapshot(Some(&[]));
+            let port = state.loop_tab_port(info.id).expect("port");
+            let pgid = port.observe().live_job.expect("live_job").job_id as i32;
+            port.paste_only("hello loop").expect("paste ok");
+            assert!(
+                port.pre_enter_observe("hello loop")
+                    .pasted_text_matches_verbatim
+            );
+            let session = state.get_managed(info.id).expect("session");
+            let sess_hook = Arc::clone(&session);
+            *session
+                .after_enter_submit_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move || {
+                sess_hook
+                    .transport
+                    .terminal()
+                    .test_apply_osc_status_without_jobs(
+                        "state=working:app=claude-code",
+                        Some(pgid),
+                    );
+            }));
+            let (confirm, _) = port.confirm_and_submit_enter();
+            assert_eq!(
+                confirm,
+                EnterConfirm::Unknown,
+                "permanently missing leader_born must never confirm"
+            );
+            let _keys = port.drain_buffered_human_keys();
+            state.shutdown();
+        }
+
+        // Case C: same PGID with a DIFFERENT leader_born generation must stay Unknown.
+        {
+            let (state, info) = spawn_responder_claude_box_in_daemon(after);
+            state.apply_asking_snapshot(Some(&[]));
+            let port = state.loop_tab_port(info.id).expect("port");
+            let before_job = port.observe().live_job.expect("live_job");
+            let pgid = before_job.job_id as i32;
+            port.paste_only("hello loop").expect("paste ok");
+            assert!(
+                port.pre_enter_observe("hello loop")
+                    .pasted_text_matches_verbatim
+            );
+            let session = state.get_managed(info.id).expect("session");
+            let sess_hook = Arc::clone(&session);
+            *session
+                .after_enter_submit_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move || {
+                sess_hook
+                    .transport
+                    .terminal()
+                    .test_apply_osc_status_without_jobs(
+                        "state=working:app=claude-code",
+                        Some(pgid),
+                    );
+                sess_hook
+                    .transport
+                    .terminal()
+                    .test_set_root_leader_born(before_job.generation.wrapping_add(1));
+            }));
+            let (confirm, _) = port.confirm_and_submit_enter();
+            assert_eq!(
+                confirm,
+                EnterConfirm::Unknown,
+                "same PGID with a different leader_born generation must never confirm"
+            );
+            let _keys = port.drain_buffered_human_keys();
+            state.shutdown();
+        }
     }
 }
