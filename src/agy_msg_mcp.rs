@@ -1683,4 +1683,178 @@ mod tests {
         let r21 = r21.expect("new request response");
         assert_eq!(r21["result"]["isError"], false);
     }
+
+    #[test]
+    fn write_all_bounded_does_not_write_when_deadline_already_passed() {
+        let (tx, mut rx) = UnixStream::pair().expect("unix stream pair");
+        rx.set_nonblocking(true).expect("set rx nonblocking");
+
+        let expired = Instant::now() - Duration::from_secs(1);
+        assert_eq!(
+            write_all_bounded(&tx, b"should-not-arrive", expired),
+            (0, true),
+            "expired deadline must not write any byte"
+        );
+        let mut buf = [0u8; 32];
+        assert!(
+            matches!(rx.read(&mut buf), Err(e) if e.kind() == ErrorKind::WouldBlock),
+            "peer must receive zero bytes when deadline already passed"
+        );
+
+        let future = Instant::now() + Duration::from_secs(2);
+        assert_eq!(write_all_bounded(&tx, b"hello", future), (5, false));
+        let n = rx.read(&mut buf).expect("read written bytes");
+        assert_eq!(&buf[..n], b"hello");
+    }
+
+    #[test]
+    fn parse_rpc_reply_treats_missing_blank_or_invalid_error_fields_as_unknown() {
+        let unknown_cases = [
+            ("ok:false missing error", json!({"id": 1, "ok": false})),
+            (
+                "ok:false blank error",
+                json!({"id": 1, "ok": false, "error": "   "}),
+            ),
+            (
+                "ok:false non-string error",
+                json!({"id": 1, "ok": false, "error": 123}),
+            ),
+            (
+                "ok:false wrong-type outcome",
+                json!({"id": 1, "ok": false, "outcome": 42, "error": "refused"}),
+            ),
+            (
+                "failed missing reason",
+                json!({"id": 1, "ok": true, "result": {"deliveries": [{"status": "failed"}]}}),
+            ),
+            (
+                "failed blank reason",
+                json!({"id": 1, "ok": true, "result": {"deliveries": [{"status": "failed", "reason": "  "}]}}),
+            ),
+            (
+                "failed non-string reason",
+                json!({"id": 1, "ok": true, "result": {"deliveries": [{"status": "failed", "reason": 99}]}}),
+            ),
+            (
+                "failed wrong-type outcome",
+                json!({"id": 1, "ok": true, "result": {"deliveries": [{"status": "failed", "outcome": true, "reason": "draft"}]}}),
+            ),
+        ];
+        for (label, body) in unknown_cases {
+            let parsed = parse_rpc_reply(body.to_string().as_bytes());
+            assert_eq!(parsed["isError"], true, "{label}: {parsed:#?}");
+            assert_eq!(
+                parsed["structuredContent"]["outcome"], "unknown",
+                "{label}: {parsed:#?}"
+            );
+        }
+
+        let not_done_cases = [
+            (
+                "explicit ok:false not_done",
+                json!({"id": 1, "ok": false, "outcome": "not_done", "error": "target busy"}),
+            ),
+            (
+                "explicit failed not_done",
+                json!({"id": 1, "ok": true, "result": {"deliveries": [{"status": "failed", "outcome": "not_done", "reason": "draft"}]}}),
+            ),
+            (
+                "legacy ok:false definite reason",
+                json!({"id": 1, "ok": false, "error": "session 9 not found"}),
+            ),
+        ];
+        for (label, body) in not_done_cases {
+            let parsed = parse_rpc_reply(body.to_string().as_bytes());
+            assert_eq!(parsed["isError"], true, "{label}: {parsed:#?}");
+            assert_eq!(
+                parsed["structuredContent"]["outcome"], "not_done",
+                "{label}: {parsed:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_after_legacy_inferred_not_done_reply_must_report_unknown() {
+        if std::env::var_os(SUBPROC_ENV).is_none() {
+            let dir = TempSockDir::new("cleg");
+            let sock_str = dir.sock().to_str().unwrap().to_owned();
+            run_in_clean_subprocess(
+                "agy_msg_mcp::tests::cancel_after_legacy_inferred_not_done_reply_must_report_unknown",
+                &[
+                    ("RUSTERM_SOCKET", &sock_str),
+                    ("RUSTERM_TAB_SOCKET", &sock_str),
+                    ("RUSTERM_PROFILE_ID", "synthetic-profile"),
+                    ("RUSTERM_SESSION_ID", "42"),
+                ],
+            );
+            return;
+        }
+        let sock = PathBuf::from(std::env::var("RUSTERM_SOCKET").expect("RUSTERM_SOCKET"));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_peer = std::sync::Arc::clone(&stop);
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_peer = std::sync::Arc::clone(&count);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let body = json!({"id": 1, "ok": false, "error": "session 9 not found"}).to_string() + "\n";
+        let peer = std::thread::spawn(move || {
+            while !stop_peer.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = io::BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        count_peer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let _ = stream.write_all(body.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let mut state = State::new();
+        state.after_read = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let rx = release_rx.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+        }));
+        let mut srv = TestServer::start(sock, state);
+
+        srv.send(&send_call(10, "tab-a", "legacy cancel"));
+        let entered = entered_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        srv.send(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 10 }
+        }));
+        srv.send(&json!({"jsonrpc": "2.0", "id": 11, "method": "ping"}));
+        let ping = srv.recv_id(11, Duration::from_secs(2));
+        let _ = release_tx.send(());
+        let r10 = srv.recv_id(10, Duration::from_secs(2));
+        let (_, _) = srv.finish();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = peer.join();
+
+        assert!(entered, "after_read hook must fire");
+        assert!(ping.is_some(), "ping barrier must respond");
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let r10 = r10.expect("request 10 response");
+        assert_eq!(r10["result"]["isError"], true, "{r10:#?}");
+        assert_eq!(
+            r10["result"]["structuredContent"]["outcome"], "unknown",
+            "legacy inferred not_done must become unknown when cancelled: {r10:#?}"
+        );
+    }
 }
