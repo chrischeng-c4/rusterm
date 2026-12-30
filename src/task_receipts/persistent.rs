@@ -78,6 +78,7 @@ struct StagedPlan {
     staged_digest: String,
     mutation_marker: String,
     store_revision: u64,
+    is_noop: bool,
     deletes: Vec<RecordKey>,
     upserts: Vec<(RecordKey, RecordVal)>,
 }
@@ -288,6 +289,9 @@ impl ReceiptStore for PersistentReceiptStore {
                                 "receipt base snapshot changed during busy retry".to_owned(),
                             ));
                         }
+                        if plan.is_noop {
+                            return Ok(((), false));
+                        }
                         apply_staged_plan(engine, plan, now_ms)?;
                         return Ok(((), true));
                     }
@@ -311,8 +315,35 @@ impl ReceiptStore for PersistentReceiptStore {
                         ));
                     }
 
-                    let plan = build_staged_plan(&base_snap, &base_digest, &staged_snap)
-                        .map_err(receipt_to_store_error)?;
+                    let plan = match build_staged_plan(&base_snap, &base_digest, &staged_snap) {
+                        Ok(plan) => plan,
+                        Err(err) => {
+                            *domain_err.borrow_mut() = Some(err.clone());
+                            return Err(receipt_to_store_error(err));
+                        }
+                    };
+                    if plan.is_noop {
+                        // Still run final owner recheck under store -> owner lock order and hold
+                        // the lease until the transaction finishes, without any physical writes.
+                        let recheck_fn = recheck_opt.borrow_mut().take().ok_or_else(|| {
+                            *recheck_err.borrow_mut() = Some(ReceiptError::StoreUnavailable);
+                            StoreError::Storage("receipt recheck already consumed".to_owned())
+                        })?;
+                        match recheck_fn(evidence) {
+                            Ok(guard) => {
+                                *lease_slot.borrow_mut() = Some(guard);
+                            }
+                            Err(err) => {
+                                *recheck_err.borrow_mut() = Some(err);
+                                return Err(StoreError::InvalidInput(
+                                    "receipt recheck rejected".to_owned(),
+                                ));
+                            }
+                        }
+                        *result_slot.borrow_mut() = Some(val);
+                        *plan_ref = Some(plan);
+                        return Ok(((), false));
+                    }
                     apply_staged_plan(engine, &plan, now_ms)?;
 
                     *result_slot.borrow_mut() = Some(val);
@@ -325,6 +356,9 @@ impl ReceiptStore for PersistentReceiptStore {
                     let Some(plan) = plan_ref.as_ref() else {
                         return Ok(None);
                     };
+                    if plan.is_noop {
+                        return Ok(None);
+                    }
                     reconcile_mutation(engine, plan)
                 },
             )
@@ -440,6 +474,9 @@ fn map_store_error(err: StoreError) -> ReceiptError {
 
 fn receipt_to_store_error(err: ReceiptError) -> StoreError {
     match err {
+        ReceiptError::InvalidInput(_) => {
+            StoreError::InvalidInput("task receipt payload rejected".to_owned())
+        }
         ReceiptError::StoreCorrupt => {
             StoreError::Corrupt("task receipt store integrity error".to_owned())
         }
@@ -657,11 +694,12 @@ fn load_and_validate_snapshot(
         .map_err(map_store_error)?
         .ok_or(ReceiptError::StoreCorrupt)?;
 
-    // Preflight count and byte bounds before loading rows into memory.
+    // Preflight count and UTF-8 byte bounds before loading rows into memory.
+    // `LENGTH(CAST(... AS BLOB))` measures exact UTF-8 bytes rather than character count.
     let bounds_rows = engine
         .query(
-            "SELECT COUNT(*), COALESCE(MAX(LENGTH(payload_json)), 0), \
-             COALESCE(SUM(LENGTH(payload_json)), 0) FROM receipt_records",
+            "SELECT COUNT(*), COALESCE(MAX(LENGTH(CAST(payload_json AS BLOB))), 0), \
+             COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) FROM receipt_records",
             &[],
         )
         .map_err(map_store_error)?;
@@ -701,7 +739,15 @@ fn load_and_validate_snapshot(
         ..StoreSnapshot::default()
     };
 
+    let mut loaded_rows: i64 = 0;
+    let mut loaded_bytes: i64 = 0;
     for row in rows {
+        loaded_rows = loaded_rows
+            .checked_add(1)
+            .ok_or(ReceiptError::StoreCorrupt)?;
+        if loaded_rows > MAX_RECORD_ROWS {
+            return Err(ReceiptError::StoreCorrupt);
+        }
         let profile = row
             .first()
             .and_then(SqlValue::as_text)
@@ -718,6 +764,16 @@ fn load_and_validate_snapshot(
             .get(3)
             .and_then(SqlValue::as_text)
             .ok_or(ReceiptError::StoreCorrupt)?;
+        let payload_len = i64::try_from(payload.len()).map_err(|_| ReceiptError::StoreCorrupt)?;
+        if payload_len > MAX_SINGLE_ROW_BYTES {
+            return Err(ReceiptError::StoreCorrupt);
+        }
+        loaded_bytes = loaded_bytes
+            .checked_add(payload_len)
+            .ok_or(ReceiptError::StoreCorrupt)?;
+        if loaded_bytes > MAX_TOTAL_PAYLOAD_BYTES {
+            return Err(ReceiptError::StoreCorrupt);
+        }
 
         match kind {
             KIND_TASK => {
@@ -817,6 +873,35 @@ fn load_and_validate_snapshot(
     Ok((snap, computed_digest))
 }
 
+fn check_record_map_bounds(rows: &RecordMap) -> Result<(), ReceiptError> {
+    let row_count = i64::try_from(rows.len())
+        .map_err(|_| ReceiptError::InvalidInput("receipt row count exceeds limit"))?;
+    if row_count > MAX_RECORD_ROWS {
+        return Err(ReceiptError::InvalidInput(
+            "receipt row count exceeds limit",
+        ));
+    }
+    let mut total_bytes: i64 = 0;
+    for (_, payload) in rows.values() {
+        let row_bytes = i64::try_from(payload.len())
+            .map_err(|_| ReceiptError::InvalidInput("receipt row exceeds byte limit"))?;
+        if row_bytes > MAX_SINGLE_ROW_BYTES {
+            return Err(ReceiptError::InvalidInput("receipt row exceeds byte limit"));
+        }
+        total_bytes = total_bytes
+            .checked_add(row_bytes)
+            .ok_or(ReceiptError::InvalidInput(
+                "receipt snapshot exceeds byte limit",
+            ))?;
+        if total_bytes > MAX_TOTAL_PAYLOAD_BYTES {
+            return Err(ReceiptError::InvalidInput(
+                "receipt snapshot exceeds byte limit",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn build_staged_plan(
     base_snap: &StoreSnapshot,
     base_digest: &str,
@@ -824,6 +909,7 @@ fn build_staged_plan(
 ) -> Result<StagedPlan, ReceiptError> {
     let base_rows = snapshot_to_records(base_snap)?;
     let staged_rows = snapshot_to_records(staged_snap)?;
+    check_record_map_bounds(&staged_rows)?;
 
     let mut deletes = Vec::new();
     for key in base_rows.keys() {
@@ -839,11 +925,13 @@ fn build_staged_plan(
     }
 
     let staged_digest = snapshot_digest(staged_snap)?;
+    let is_noop = deletes.is_empty() && upserts.is_empty() && staged_digest == base_digest;
     Ok(StagedPlan {
         base_digest: base_digest.to_owned(),
         staged_digest,
         mutation_marker: random_id("rcpt-mut"),
         store_revision: staged_snap.store_revision,
+        is_noop,
         deletes,
         upserts,
     })

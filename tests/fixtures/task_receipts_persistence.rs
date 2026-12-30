@@ -601,8 +601,7 @@ fn probe_store(store: &PersistentReceiptStore, db_dir: &Path) -> Result<StorePro
                         .and_then(SqlValue::as_text)
                         .unwrap_or("")
                         .to_owned();
-                    let count_rows =
-                        engine.query("SELECT COUNT(*) FROM receipt_mutations", &[])?;
+                    let count_rows = engine.query("SELECT COUNT(*) FROM receipt_mutations", &[])?;
                     mutation_count = count_rows
                         .first()
                         .and_then(|r| r.first())
