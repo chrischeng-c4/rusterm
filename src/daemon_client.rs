@@ -1040,13 +1040,34 @@ impl DaemonClient {
                 crate::daemon::DeliveryFor::ClaudeKeys { enter }
             }
         };
-        match self.request(DaemonRequest::DeliverMessage {
+        let req = DaemonRequest::DeliverMessage {
             id,
             text: message.text.clone(),
             paste: message.paste,
             whom,
-        })? {
+            met: message.met.get().cloned(),
+            require_auth: true,
+        };
+        // Dedicated non-pooled connection so no other request can interleave
+        // or misread the single-use DeliveryReady -> DeliveryDecision exchange.
+        note_request(&req);
+        let mut conn = RpcConn::connect(&self.socket_path)?;
+        conn.set_limit(CLIENT_IO_TIMEOUT)?;
+        self.check(&mut conn, &req, RpcConn::call)?;
+        match conn.call(&req)? {
             DaemonResponse::Delivery(reply) => Ok(reply),
+            DaemonResponse::DeliveryReady => {
+                // Authorize exactly once against the original Call::begin().
+                let proceed = message.call.begin();
+                match conn.call(&DaemonRequest::DeliveryDecision { proceed })? {
+                    DaemonResponse::Delivery(reply) => Ok(reply),
+                    DaemonResponse::Error { message } => Err(io::Error::other(message)),
+                    other => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected delivery final response: {other:?}"),
+                    )),
+                }
+            }
             DaemonResponse::Error { message } => Err(io::Error::other(message)),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,

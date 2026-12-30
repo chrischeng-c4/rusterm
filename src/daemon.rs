@@ -339,6 +339,19 @@ pub(crate) enum DaemonRequest {
         paste: bool,
         #[serde(default)]
         whom: DeliveryFor,
+        /// Original program identity already met by window preflight (`deliver::Met`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        met: Option<String>,
+        /// When `true`, daemon emits [`DaemonResponse::DeliveryReady`] on the
+        /// dedicated connection and waits once for [`DaemonRequest::DeliveryDecision`]
+        /// before the first irreversible write.
+        #[serde(default)]
+        require_auth: bool,
+    },
+    /// Single-use proceed/cancel decision sent by the client on the same
+    /// dedicated connection immediately after [`DaemonResponse::DeliveryReady`].
+    DeliveryDecision {
+        proceed: bool,
     },
     SendControlInput {
         id: SessionId,
@@ -439,6 +452,10 @@ pub(crate) enum DaemonResponse {
     Error {
         message: String,
     },
+    /// Sent by daemon on the dedicated `DeliverMessage` connection after
+    /// acquiring the per-tab lock and verifying `met`/target safety, right
+    /// before the first irreversible write.
+    DeliveryReady,
     Delivery(DeliveryReply),
     Hello(HelloInfo),
     Status(DaemonStatus),
@@ -2584,7 +2601,7 @@ fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
             make_room(&writer);
         }
         let is_shutdown = matches!(req, DaemonRequest::Shutdown);
-        let resp = dispatch_request(&state, req);
+        let resp = dispatch_request_on_conn(&state, req, &mut reader, &mut writer);
         if write_json_line(&mut writer, &resp).is_err() {
             break;
         }
@@ -2661,6 +2678,186 @@ impl crate::deliver::Tab for LockedDeliveryTab<'_> {
     fn front_job(&mut self) -> Option<u32> {
         crate::deliver::agent::front_job(self.to.pid())
     }
+}
+
+/// Bounded wait for the client's single-use [`DaemonRequest::DeliveryDecision`]
+/// on a dedicated `DeliverMessage` connection.
+const AUTH_DECISION_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn verify_delivery_met(session: &ManagedSession, expected_met: Option<&str>) -> bool {
+    let Some(expected) = expected_met else {
+        return true;
+    };
+    let live_app = session.transport.program_status().1.and_then(|s| s.app);
+    live_app.as_deref() == Some(expected)
+}
+
+fn dispatch_request_on_conn(
+    state: &Arc<DaemonState>,
+    req: DaemonRequest,
+    reader: &mut BufReader<UnixStream>,
+    writer: &mut UnixStream,
+) -> DaemonResponse {
+    if let DaemonRequest::DeliverMessage {
+        id,
+        text,
+        paste,
+        whom,
+        met,
+        require_auth: true,
+    } = req
+    {
+        return handle_authorized_delivery(state, id, text, paste, whom, met, reader, writer);
+    }
+    dispatch_request(state, req)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_authorized_delivery(
+    state: &Arc<DaemonState>,
+    id: SessionId,
+    text: String,
+    paste: bool,
+    whom: DeliveryFor,
+    met: Option<String>,
+    reader: &mut BufReader<UnixStream>,
+    writer: &mut UnixStream,
+) -> DaemonResponse {
+    let Some(session) = state.get_managed(id) else {
+        return DaemonResponse::Error {
+            message: format!("unknown session {id}"),
+        };
+    };
+    let Some(_guard) = state.try_acquire_loop_delivery_lock(id) else {
+        return DaemonResponse::Delivery(DeliveryReply {
+            sent: false,
+            stashed: false,
+            busy: true,
+            draft: None,
+            reason: Some("delivery lock is busy".into()),
+        });
+    };
+    if session.transport.terminal().input_closed() {
+        return DaemonResponse::Error {
+            message: "terminal input is closed".into(),
+        };
+    }
+    if !verify_delivery_met(&session, met.as_deref()) {
+        return DaemonResponse::Delivery(DeliveryReply {
+            sent: false,
+            stashed: false,
+            busy: false,
+            draft: None,
+            reason: Some("NoBox".into()),
+        });
+    }
+    // Ask the client for a single-use Proceed/Cancel decision on this exact
+    // dedicated connection after `Call::begin()` before any irreversible write.
+    if write_json_line(writer, &DaemonResponse::DeliveryReady).is_err() {
+        return DaemonResponse::Delivery(DeliveryReply {
+            sent: false,
+            stashed: false,
+            busy: false,
+            draft: None,
+            reason: Some("Gone".into()),
+        });
+    }
+    let prev_timeout = reader.get_ref().read_timeout().ok().flatten();
+    let _ = reader
+        .get_ref()
+        .set_read_timeout(Some(AUTH_DECISION_TIMEOUT));
+    let mut line = String::new();
+    let read_res = reader.read_line(&mut line);
+    let _ = reader.get_ref().set_read_timeout(prev_timeout);
+    let proceed = match read_res {
+        Ok(0) | Err(_) => false,
+        Ok(_) => matches!(
+            serde_json::from_str::<DaemonRequest>(line.trim()),
+            Ok(DaemonRequest::DeliveryDecision { proceed: true })
+        ),
+    };
+    if !proceed {
+        return DaemonResponse::Delivery(DeliveryReply {
+            sent: false,
+            stashed: false,
+            busy: false,
+            draft: None,
+            reason: Some("Gone".into()),
+        });
+    }
+    // Re-verify closed state and `met` program identity after authorization.
+    if session.transport.terminal().input_closed() {
+        return DaemonResponse::Error {
+            message: "terminal input is closed".into(),
+        };
+    }
+    if !verify_delivery_met(&session, met.as_deref()) {
+        return DaemonResponse::Delivery(DeliveryReply {
+            sent: false,
+            stashed: false,
+            busy: false,
+            draft: None,
+            reason: Some("NoBox".into()),
+        });
+    }
+    run_locked_delivery(&session, text, paste, whom, met)
+}
+
+fn run_locked_delivery(
+    session: &ManagedSession,
+    text: String,
+    paste: bool,
+    whom: DeliveryFor,
+    met: Option<String>,
+) -> DaemonResponse {
+    let deliver_for = match whom {
+        DeliveryFor::Anyone => crate::deliver::For::Anyone,
+        DeliveryFor::Claude => crate::deliver::For::Claude,
+        DeliveryFor::ClaudeKeys { enter } => crate::deliver::For::ClaudeKeys { enter },
+    };
+    let message_met = crate::deliver::Met::default();
+    if let Some(app) = met {
+        let _ = message_met.set(app);
+    }
+    let message = crate::deliver::Message {
+        text,
+        paste,
+        call: Default::default(),
+        came: Instant::now() - Duration::from_secs(1),
+        whom: deliver_for,
+        met: message_met,
+    };
+    let mut tab = LockedDeliveryTab {
+        to: session.transport.as_ref(),
+        half_written: session.transport.user_half_written(),
+        delivery_writes: 0,
+    };
+    let answer = crate::deliver::try_now(&mut tab, &message);
+    let reply = match answer {
+        crate::deliver::Answer::Sent(draft) => {
+            let label = match draft {
+                crate::deliver::Draft::None => "none",
+                crate::deliver::Draft::Restored => "restored",
+                crate::deliver::Draft::Stashed => "stashed",
+                crate::deliver::Draft::Unknown => "unknown",
+            };
+            DeliveryReply {
+                sent: true,
+                stashed: false,
+                busy: false,
+                draft: Some(label.into()),
+                reason: None,
+            }
+        }
+        crate::deliver::Answer::Not { why, stashed } => DeliveryReply {
+            sent: false,
+            stashed,
+            busy: false,
+            draft: None,
+            reason: Some(format!("{why:?}")),
+        },
+    };
+    DaemonResponse::Delivery(reply)
 }
 
 fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonResponse {
@@ -2852,6 +3049,8 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
             text,
             paste,
             whom,
+            met,
+            require_auth: _,
         } => {
             let Some(session) = state.get_managed(id) else {
                 return DaemonResponse::Error {
@@ -2872,51 +3071,20 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
                     message: "terminal input is closed".into(),
                 };
             }
-            let deliver_for = match whom {
-                DeliveryFor::Anyone => crate::deliver::For::Anyone,
-                DeliveryFor::Claude => crate::deliver::For::Claude,
-                DeliveryFor::ClaudeKeys { enter } => crate::deliver::For::ClaudeKeys { enter },
-            };
-            let message = crate::deliver::Message {
-                text,
-                paste,
-                call: Default::default(),
-                came: Instant::now() - Duration::from_secs(1),
-                whom: deliver_for,
-                met: Default::default(),
-            };
-            let mut tab = LockedDeliveryTab {
-                to: session.transport.as_ref(),
-                half_written: session.transport.user_half_written(),
-                delivery_writes: 0,
-            };
-            let answer = crate::deliver::try_now(&mut tab, &message);
-            let reply = match answer {
-                crate::deliver::Answer::Sent(draft) => {
-                    let label = match draft {
-                        crate::deliver::Draft::None => "none",
-                        crate::deliver::Draft::Restored => "restored",
-                        crate::deliver::Draft::Stashed => "stashed",
-                        crate::deliver::Draft::Unknown => "unknown",
-                    };
-                    DeliveryReply {
-                        sent: true,
-                        stashed: false,
-                        busy: false,
-                        draft: Some(label.into()),
-                        reason: None,
-                    }
-                }
-                crate::deliver::Answer::Not { why, stashed } => DeliveryReply {
+            if !verify_delivery_met(&session, met.as_deref()) {
+                return DaemonResponse::Delivery(DeliveryReply {
                     sent: false,
-                    stashed,
+                    stashed: false,
                     busy: false,
                     draft: None,
-                    reason: Some(format!("{why:?}")),
-                },
-            };
-            DaemonResponse::Delivery(reply)
+                    reason: Some("NoBox".into()),
+                });
+            }
+            run_locked_delivery(&session, text, paste, whom, met)
         }
+        DaemonRequest::DeliveryDecision { .. } => DaemonResponse::Error {
+            message: "unexpected DeliveryDecision without active DeliverMessage".into(),
+        },
         DaemonRequest::SendControlInput { id, text, submit } => {
             let Some(session) = state.get_managed(id) else {
                 return DaemonResponse::Error {
@@ -6204,7 +6372,12 @@ mod tests {
                                                     Ok(r) => r,
                                                     Err(_) => break,
                                                 };
-                                            let resp = dispatch_request(&st, req);
+                                            let resp = dispatch_request_on_conn(
+                                                &st,
+                                                req,
+                                                &mut reader,
+                                                &mut writer,
+                                            );
                                             if write_json_line(&mut writer, &resp).is_err() {
                                                 break;
                                             }
@@ -6793,7 +6966,12 @@ mod tests {
                                                 }
                                                 DaemonRequest::DeliverMessage { .. } => {
                                                     dmc.fetch_add(1, Ordering::AcqRel);
-                                                    let resp = dispatch_request(&st, req);
+                                                    let resp = dispatch_request_on_conn(
+                                                &st,
+                                                req,
+                                                &mut reader,
+                                                &mut writer,
+                                            );
                                                     if write_json_line(&mut writer, &resp).is_err()
                                                     {
                                                         break;
@@ -6801,14 +6979,24 @@ mod tests {
                                                 }
                                                 DaemonRequest::WriteUser { .. } => {
                                                     wuc.fetch_add(1, Ordering::AcqRel);
-                                                    let resp = dispatch_request(&st, req);
+                                                    let resp = dispatch_request_on_conn(
+                                                &st,
+                                                req,
+                                                &mut reader,
+                                                &mut writer,
+                                            );
                                                     if write_json_line(&mut writer, &resp).is_err()
                                                     {
                                                         break;
                                                     }
                                                 }
                                                 _ => {
-                                                    let resp = dispatch_request(&st, req);
+                                                    let resp = dispatch_request_on_conn(
+                                                &st,
+                                                req,
+                                                &mut reader,
+                                                &mut writer,
+                                            );
                                                     if write_json_line(&mut writer, &resp).is_err()
                                                     {
                                                         break;
@@ -7172,7 +7360,10 @@ mod tests {
                 received.len()
             );
         } else {
-            assert_eq!(ans, crate::deliver::Answer::Sent(crate::deliver::Draft::None));
+            assert_eq!(
+                ans,
+                crate::deliver::Answer::Sent(crate::deliver::Draft::None)
+            );
             assert_eq!(received, expected);
         }
     }
