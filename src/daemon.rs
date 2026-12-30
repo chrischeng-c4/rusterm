@@ -16010,63 +16010,33 @@ mod tests {
 
     #[test]
     fn scheduler_wakes_and_delivers_once_when_half_line_clears_via_human_enter_without_osc() {
-        use crate::loops::{BoxState, FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+        use crate::loops::{AgentStatus, BoxState, FileLoopStore, LoopStore, LoopTabPort};
 
         let (dir, store_path) = alloc_private_loop_store_dir("park-half-line");
         let human_received = dir.join("human-received");
+        let loop_paste_seen = dir.join("loop-paste-seen");
         let allow_echo = dir.join("allow-echo");
-        let human_received_s = human_received.to_string_lossy();
-        let allow_echo_s = allow_echo.to_string_lossy();
+        let allow_working = dir.join("allow-working");
+        let allow_done = dir.join("allow-done");
+        let rx_log = dir.join("pty-rx");
         let store = Arc::new(FileLoopStore::new(&store_path));
         let state = Arc::new(DaemonState::new());
-        let edge = "─".repeat(80);
-        // Consume 2 human bytes (`x` + `\r`) first with NO new OSC report, write
-        // `human-received` only on exact `780d`, then gate echo behind `allow-echo`.
-        let inner = format!(
-            "stty -echo -icanon -isig -icrnl min 0 time 20 || {{ printf '\\033[2;1H\\033[K❯ STTY_FAILED\\033[2;14H'; exit 1; }}; \
-             printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ \\r\\n%s\\r\\nready\\033[2;3H' '{edge}' '{edge}'; \
-             pre=$(dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
-             if [ \"$pre\" = '780d' ]; then \
-               printf '1' > '{human_received_s}'; \
-             else \
-               printf '\\033[2;1H\\033[K❯ PRE_MISMATCH\\033[2;15H'; \
-             fi; \
-             got=$(dd bs=1 count=22 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
-             if [ \"$got\" = '1b5b3230307e68656c6c6f206c6f6f701b5b3230317e' ]; then \
-               j=0; while [ ! -f '{allow_echo_s}' ] && [ $j -lt 500 ]; do sleep 0.01; j=$((j+1)); done; \
-               if [ -f '{allow_echo_s}' ]; then \
-                 printf '\\033[2;1H\\033[K❯ hello loop\\033[2;13H'; \
-               else \
-                 printf '\\033[2;1H\\033[K❯ ECHO_GATE_TIMEOUT\\033[2;20H'; \
-               fi; \
-             else \
-               printf '\\033[2;1H\\033[K❯ PASTE_MISMATCH\\033[2;17H'; \
-             fi; \
-             cr=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
-             if [ \"$cr\" = '0d' ]; then \
-               printf '\\033]7501;state=working:app=claude-code\\007\\033[2;1H\\033[K❯ \\033[2;3H'; \
-             fi; \
-             exec /bin/cat"
+        let (info, before) = spawn_human_turn_responder_with_echo_gate(
+            &state,
+            &human_received,
+            &loop_paste_seen,
+            &allow_working,
+            &allow_done,
+            &rx_log,
+            Some(&allow_echo),
+            "conv-half-line",
         );
-        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
-            "-c",
-            "set -m; /bin/sh -c \"$1\" rusterm-fg",
-            "rusterm-shell",
-            &inner,
-        ]);
-        options.alone();
-        let info = state
-            .spawn_session(SpawnSessionRequest::from_options(
-                "ws".into(),
-                options,
-                false,
-            ))
-            .expect("spawn half-line responder");
-        let before = wait_for_responder_ready(&state, &info, true);
-        state.set_loop_question_state(info.id, QuestionState::None);
-        state.set_loop_conversation_producer(
-            info.id,
-            Some(Arc::new(|_job| Some("conv-half-line".to_owned()))),
+        let term = Arc::clone(
+            state
+                .get_managed(info.id)
+                .expect("managed")
+                .transport
+                .terminal(),
         );
         let port = state.loop_tab_port(info.id).expect("port");
 
@@ -16105,7 +16075,6 @@ mod tests {
         assert_eq!(port.observe().report_seq, before.report_seq);
 
         // Clear half-line with real human Enter (NO new OSC report, NO manual wake).
-        // `allow_echo` stays absent until human-received, Empty, and unchanged `report_seq` are verified.
         assert!(matches!(
             state.test_dispatch_write_user(info.id, b"\r"),
             DaemonResponse::Ok
@@ -16127,25 +16096,75 @@ mod tests {
             before.report_seq,
             "human Enter clearing HalfLine must not emit a new OSC status report"
         );
+
+        // §2 contract: clearing HalfLine via human Enter wakes the scheduler
+        // WITHOUT manual wake, yet does NOT prove the human turn completed —
+        // zero early paste and zero delivery are permitted under stale Done.
+        // Keep `allow_echo` absent until early-paste evidence is captured.
+        let wake_dl = Instant::now() + Duration::from_secs(2);
+        while handle.wake_count() == w_parked && Instant::now() < wake_dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let woke_on_clear = handle.wake_count() > w_parked;
+        let parked_on_clear = handle.wait_until_parked(Duration::from_secs(2));
+        let early_paste = loop_paste_seen.exists() || term.test_guard_span_count() > 0;
+        let rx_on_stale = fs::read(&rx_log).unwrap_or_default();
+        let delivered_on_stale = delivered_count_in_store(&store, &loop_id);
         fs::write(&allow_echo, b"1").expect("release echo gate");
 
+        // Now emit real same-job Working -> Done and verify exactly one delivery.
+        fs::write(&allow_working, b"1").expect("allow working");
+        let work_dl = Instant::now() + Duration::from_secs(2);
+        while port.observe().status != Some(AgentStatus::Working) && Instant::now() < work_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let working_obs = port.observe();
+        let parked_during_work = handle.wait_until_parked(Duration::from_secs(2));
+        let delivered_during_work = delivered_count_in_store(&store, &loop_id);
+
+        fs::write(&allow_done, b"1").expect("allow done");
         let deliver_dl = Instant::now() + Duration::from_secs(2);
-        while port.observe().report_seq == before.report_seq && Instant::now() < deliver_dl {
+        while delivered_count_in_store(&store, &loop_id) == 0 && Instant::now() < deliver_dl {
             thread::sleep(Duration::from_millis(10));
         }
         let seq_after = port.observe().report_seq;
         handle.stop_and_join();
         let delivered = delivered_count_in_store(&store, &loop_id);
         state.shutdown();
+        let _ = fs::remove_file(&rx_log);
+        let _ = fs::remove_file(&allow_done);
+        let _ = fs::remove_file(&allow_working);
         let _ = fs::remove_file(&allow_echo);
+        let _ = fs::remove_file(&loop_paste_seen);
         let _ = fs::remove_file(&human_received);
         let _ = fs::remove_file(&store_path);
         let _ = fs::remove_dir(&dir);
 
+        assert!(
+            woke_on_clear,
+            "human Enter clearing HalfLine must wake scheduler without manual wake or OSC"
+        );
+        assert!(parked_on_clear);
+        assert!(
+            !early_paste
+                && !rx_on_stale
+                    .windows(22)
+                    .any(|w| w == b"\x1b[200~hello loop\x1b[201~"),
+            "human Enter clearing HalfLine under stale Done must NOT paste early (rx={rx_on_stale:?})"
+        );
+        assert_eq!(
+            delivered_on_stale, 0,
+            "human Enter clearing HalfLine under stale Done must NOT deliver before completion"
+        );
+        assert_eq!(working_obs.status, Some(AgentStatus::Working));
+        assert!(working_obs.report_seq > before.report_seq);
+        assert!(parked_during_work);
+        assert_eq!(delivered_during_work, 0);
         assert_eq!(
             delivered, 1,
-            "scheduler must wake and deliver once when HalfLine clears via human Enter without OSC"
+            "scheduler must deliver once after same-job Working -> Done following human Enter"
         );
+        assert!(seq_after > working_obs.report_seq);
         assert!(seq_after > before.report_seq);
     }
 
@@ -19169,11 +19188,34 @@ mod tests {
         rx_log: &Path,
         conv_id: &'static str,
     ) -> (SessionInfo, crate::loops::TabObservation) {
+        spawn_human_turn_responder_with_echo_gate(
+            state,
+            human_received,
+            loop_paste_seen,
+            allow_working,
+            allow_done,
+            rx_log,
+            None,
+            conv_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_human_turn_responder_with_echo_gate(
+        state: &Arc<DaemonState>,
+        human_received: &Path,
+        loop_paste_seen: &Path,
+        allow_working: &Path,
+        allow_done: &Path,
+        rx_log: &Path,
+        allow_echo: Option<&Path>,
+        conv_id: &'static str,
+    ) -> (SessionInfo, crate::loops::TabObservation) {
         use crate::loops::QuestionState;
 
         let py = r#"
 import os, select, sys, termios, time
-human_p, paste_p, work_p, done_p, rx_p = sys.argv[1:6]
+human_p, paste_p, work_p, done_p, rx_p, echo_p = sys.argv[1:7]
 fd = 0
 attrs = termios.tcgetattr(fd)
 attrs[0] &= ~(termios.ICRNL)
@@ -19189,6 +19231,7 @@ paste_seq = b"\x1b[200~hello loop\x1b[201~"
 buf = bytearray()
 human_done = False
 paste_done = False
+echo_done = False
 enter_done = False
 work_sent = False
 done_sent = False
@@ -19200,6 +19243,9 @@ while time.monotonic() < deadline:
     if not done_sent and os.path.exists(done_p):
         done_sent = True
         emit("\x1b]7501;state=done:app=claude-code\x07")
+    if paste_done and not echo_done and (not echo_p or os.path.exists(echo_p)):
+        echo_done = True
+        emit("\x1b[2;1H\x1b[K❯ hello loop\x1b[2;13H")
     r, _, _ = select.select([fd], [], [], 0.02)
     if r:
         chunk = os.read(fd, 4096)
@@ -19216,17 +19262,22 @@ while time.monotonic() < deadline:
             paste_done = True
             with open(paste_p, "wb") as f:
                 f.write(b"1")
-            emit("\x1b[2;1H\x1b[K❯ hello loop\x1b[2;13H")
+            if not echo_p or os.path.exists(echo_p):
+                echo_done = True
+                emit("\x1b[2;1H\x1b[K❯ hello loop\x1b[2;13H")
         if paste_done and not enter_done:
             idx = bytes(buf).find(paste_seq)
             if idx >= 0 and b"\r" in bytes(buf)[idx + len(paste_seq):]:
                 enter_done = True
                 emit("\x1b]7501;state=working:app=claude-code\x07\x1b[2;1H\x1b[K❯ \x1b[2;3H")
 "#;
+        let echo_arg = allow_echo
+            .map(|p| p.as_os_str().to_owned())
+            .unwrap_or_default();
         let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
             OsString::from("-c"),
             OsString::from(
-                "set -m; /usr/bin/python3 -I -B -u -c \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\"; rc=$?; exit $rc",
+                "set -m; /usr/bin/python3 -I -B -u -c \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" \"$7\"; rc=$?; exit $rc",
             ),
             OsString::from("rusterm-shell"),
             OsString::from(py),
@@ -19235,6 +19286,7 @@ while time.monotonic() < deadline:
             allow_working.as_os_str().to_owned(),
             allow_done.as_os_str().to_owned(),
             rx_log.as_os_str().to_owned(),
+            echo_arg,
         ]);
         options.alone();
         let info = state
