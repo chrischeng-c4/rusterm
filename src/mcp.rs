@@ -53,9 +53,14 @@ enum MailPhase {
 type MailPhaseHook = dyn Fn(MailPhase, &Value) + Send + Sync;
 
 #[cfg(test)]
+type EofGracefulHook = dyn Fn() + Send + Sync;
+
+#[cfg(test)]
 std::thread_local! {
     static FAIL_NEXT_MAIL_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MAIL_PHASE_HOOK: std::cell::RefCell<Option<Arc<MailPhaseHook>>> =
+        const { std::cell::RefCell::new(None) };
+    static EOF_GRACEFUL_HOOK: std::cell::RefCell<Option<Arc<EofGracefulHook>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -113,6 +118,12 @@ impl MailCalls {
     fn finish_gracefully(&self) {
         self.lock().closed = true;
         self.0 .1.notify_all();
+        #[cfg(test)]
+        EOF_GRACEFUL_HOOK.with(|slot| {
+            if let Some(ref hook) = *slot.borrow() {
+                hook();
+            }
+        });
     }
 
     /// Stdin I/O error or broken stdout: cancel all queued/in-flight mail
@@ -3608,6 +3619,255 @@ mod tests {
         assert!(
             joined.contains("first") && joined.contains("second"),
             "expected both first and second ask replies: {replies:?}"
+        );
+    }
+
+    struct EofGracefulGuard(Option<Arc<EofGracefulHook>>);
+
+    impl EofGracefulGuard {
+        fn install(hook: Arc<EofGracefulHook>) -> Self {
+            let prev = EOF_GRACEFUL_HOOK.with(|slot| slot.borrow_mut().replace(hook));
+            Self(prev)
+        }
+    }
+
+    impl Drop for EofGracefulGuard {
+        fn drop(&mut self) {
+            EOF_GRACEFUL_HOOK.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+
+    struct AlwaysFailWriter(io::ErrorKind);
+
+    impl Write for AlwaysFailWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(self.0, "synthetic always-fail writer"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(self.0, "synthetic always-fail flush"))
+        }
+    }
+
+    #[test]
+    fn mail_clean_eof_drain_writer_error_returns_io_error() {
+        let dir = ShortTempDir::new("mcp-eof-werr");
+        let sock_path = dir.path().join("c.sock");
+        let (seen_rx, _closed_rx, _accepted, guard) = spawn_multi_peer(sock_path.clone(), None);
+
+        let (eof_tx, eof_rx) = mpsc::sync_channel::<()>(1);
+        let eof_hook: Arc<EofGracefulHook> = Arc::new(move || {
+            let _ = eof_tx.try_send(());
+        });
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<String>(4);
+        let (served_tx, served_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        let sock_for_serve = sock_path.clone();
+
+        std::thread::Builder::new()
+            .name("mcp-serve-eof-werr".into())
+            .spawn(move || {
+                let _eof_guard = EofGracefulGuard::install(eof_hook);
+                let reader = io::BufReader::new(ChannelReader {
+                    rx: stdin_rx,
+                    buf: VecDeque::new(),
+                });
+                let writer = AlwaysFailWriter(io::ErrorKind::BrokenPipe);
+                let _ = served_tx.try_send(serve_io(reader, writer, &sock_for_serve));
+            })
+            .expect("spawn serve_io eof drain writer error case");
+
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 901,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_list", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send mail 901");
+        assert_eq!(
+            seen_rx
+                .recv_timeout(WAIT_LIMIT)
+                .expect("peer must hold mail 901"),
+            "mail.list"
+        );
+
+        // Trigger clean stdin EOF and wait until serve_io actually called finish_gracefully().
+        drop(stdin_tx);
+        eof_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("serve_io must observe clean EOF and call finish_gracefully");
+
+        // Only now allow peer to reply so the BrokenPipe happens strictly during post-EOF drain.
+        let _ = guard.release_tx.try_send(());
+        let served = served_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("serve_io must join and return after drain");
+        drop(guard);
+
+        let err = served.expect_err(
+            "serve_io must return BrokenPipe recorded during post-EOF mail drain, not Ok(())",
+        );
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn mail_malformed_request_with_failing_writer_returns_io_error() {
+        let dir = ShortTempDir::new("mcp-mal-werr");
+        let sock_path = dir.path().join("unused.sock");
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<String>(2);
+        let (served_tx, served_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+
+        std::thread::Builder::new()
+            .name("mcp-serve-mal-werr".into())
+            .spawn(move || {
+                let reader = io::BufReader::new(ChannelReader {
+                    rx: stdin_rx,
+                    buf: VecDeque::new(),
+                });
+                let writer = AlwaysFailWriter(io::ErrorKind::BrokenPipe);
+                let _ = served_tx.try_send(serve_io(reader, writer, &sock_path));
+            })
+            .expect("spawn serve_io malformed writer error case");
+
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 902,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_send", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send malformed mail 902");
+        drop(stdin_tx);
+
+        let served = served_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("serve_io must exit cleanly");
+        let err = served.expect_err(
+            "serve_io must return I/O error when writing immediate malformed mail error fails",
+        );
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn mail_spawn_failure_with_failing_writer_returns_io_error() {
+        let dir = ShortTempDir::new("mcp-spw-werr");
+        let sock_path = dir.path().join("unused.sock");
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<String>(2);
+        let (served_tx, served_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+
+        std::thread::Builder::new()
+            .name("mcp-serve-spw-werr".into())
+            .spawn(move || {
+                let _fail_guard = FailNextSpawnGuard::arm();
+                let reader = io::BufReader::new(ChannelReader {
+                    rx: stdin_rx,
+                    buf: VecDeque::new(),
+                });
+                let writer = AlwaysFailWriter(io::ErrorKind::BrokenPipe);
+                let _ = served_tx.try_send(serve_io(reader, writer, &sock_path));
+            })
+            .expect("spawn serve_io spawn failure writer error case");
+
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 903,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_list", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send mail 903");
+        drop(stdin_tx);
+
+        let served = served_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("serve_io must exit cleanly");
+        let err = served.expect_err(
+            "serve_io must return I/O error when writing mail spawn failure error fails",
+        );
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn mail_stdin_io_error_precedence_over_drain_writer_error() {
+        struct PrimaryStdinErrReader {
+            first: Option<Vec<u8>>,
+            seen_rx: mpsc::Receiver<String>,
+        }
+
+        impl Read for PrimaryStdinErrReader {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if let Some(bytes) = self.first.take() {
+                    let n = out.len().min(bytes.len());
+                    out[..n].copy_from_slice(&bytes[..n]);
+                    if n < bytes.len() {
+                        self.first = Some(bytes[n..].to_vec());
+                    }
+                    return Ok(n);
+                }
+                let _ = self.seen_rx.recv_timeout(WAIT_LIMIT);
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "primary stdin failure",
+                ))
+            }
+        }
+
+        let dir = ShortTempDir::new("mcp-stdin-prio");
+        let sock_path = dir.path().join("c.sock");
+        let (seen_rx, closed_rx, _accepted, guard) = spawn_multi_peer(sock_path.clone(), None);
+        let (served_tx, served_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        let first_line = json!({
+            "jsonrpc": "2.0",
+            "id": 904,
+            "method": "tools/call",
+            "params": { "name": "rusterm_mail_list", "arguments": {} }
+        })
+        .to_string()
+            + "\n";
+        let sock_for_serve = sock_path.clone();
+
+        std::thread::Builder::new()
+            .name("mcp-serve-stdin-prio".into())
+            .spawn(move || {
+                let reader = io::BufReader::new(PrimaryStdinErrReader {
+                    first: Some(first_line.into_bytes()),
+                    seen_rx,
+                });
+                let writer = AlwaysFailWriter(io::ErrorKind::BrokenPipe);
+                let _ = served_tx.try_send(serve_io(reader, writer, &sock_for_serve));
+            })
+            .expect("spawn serve_io stdin precedence case");
+
+        let served = served_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("serve_io must return primary stdin error promptly");
+        let closed = closed_rx.recv_timeout(WAIT_LIMIT);
+        let _ = guard.release_tx.try_send(());
+        drop(guard);
+
+        let err = served.expect_err("expected primary stdin I/O error");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::UnexpectedEof,
+            "primary stdin error must take precedence over drain writer BrokenPipe"
+        );
+        assert!(
+            closed.is_ok(),
+            "primary stdin error must cancel in-flight mail call immediately"
         );
     }
 }
