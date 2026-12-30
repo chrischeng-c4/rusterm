@@ -30,7 +30,7 @@
 - **先認呼叫者身分再查重**；去重鍵按 `(profile_id, workspace_key, caller_tab_id, op_kind, idempotency_key)` 分區，並驗證 `response_json` 綁定與 canonical request SHA-256 指紋。
 - **原子性與一致性**：版本檢查、去重與寫入在同一原子交易內完成，commit 前任一步失敗即完整回滾；每次評估先驗證快照一致性（例如 `Accepted` 狀態必對應實際 `Accept` 決定、主控與版本一致、無懸空參照），資料不可用、損壞或不一致時**整批保留（0 筆可關閉）**。
 - 保留全部任務的 `Accepted` 與人工決定；未核准、失效、損壞或不確定者保守阻擋，禁止跳過歷史驗收。
-- **避免整檔無界複製**：以 SQL 查詢讀取目標分區／任務集合與最小快照，不做整檔複製備份；錯誤訊息明確分類，不揭露終端文字、憑證、URL 或私有內容。
+- **避免整檔無界複製與第一版讀取上限**：現行 `ReceiptStore` 介面仍讀取整個邏輯 `StoreSnapshot`（**尚未支援依任務窄讀**，最小分區讀列為後續工作）。第一版 SQL adapter 須明確限制每個分區各類列數、總快照 bytes 與單列大小（具體上限待實測訂定，不預先寫死）；SQL 讀取必須先以 `LIMIT`／計數與 byte 長度檢查確認未超限後才載入記憶體，超限即保守保留並回傳錯誤；寫入僅寫回**實際異動的列**，不做整檔複製備份。錯誤訊息明確分類，不揭露終端文字、憑證、URL 或私有內容。
 
 ### 2.2 對接 `rusterm::local_store` 之領域交易契約
 採用 `StoreSpec`、`StoreHandle::{init_new, open_existing, with_lock_and_deadline}`、`LockedStoreSession::{inspect, run_tx_reconcile}`、`SqlEngine::{query, execute}` 與 `StoreError::{OutcomeUnknown, PostCommit}`；階段 B 禁用 `with_engine_checked_with_wait`。
@@ -38,7 +38,7 @@
 - **寫入路徑（`with_lock_and_deadline` → `run_tx_reconcile`）**：
   1. 僅於首次成功讀取並驗證 base 快照一致性的 **SQL tx callback 內**執行並消耗一次 domain `FnOnce`（損壞直接回 `StoreCorrupt`，不執行 callback）。
   2. 外層私有 `Option`/`RefCell` 狀態僅持有結果值 `T` 與待重放的 `staged rows`（SQL callback 只回傳 `()`，`T` **不需 `Clone`**）。
-  3. Commit 前獨立重驗 live authority（`daemon_reachable`、當下 `workspace_console_tab_id`、`server_work_root`、`tab_reopen_epoch`、`active_task_generation`、`live_instance` 與 `input_seq`）。
+  3. **Commit 前即時授權守護（規劃 `with_write_tx_checked(stage, recheck)`）**：`#502` 的 `LockedStoreSession::run_tx_reconcile_with_observer` 其 `before_commit` 僅於**第一次 `COMMIT` 前**呼叫；因此規劃於 `with_write_tx_checked(stage, recheck)` 內依嚴格 **`store -> owner`** 順序取得同一個終端擁有端鎖，按當前 live 證據核對（`daemon_reachable`、當下 `workspace_console_tab_id`、`server_work_root`、`tab_reopen_epoch`、`active_task_generation`、`live_instance` 與 `input_seq`），並**持鎖跨越 `COMMIT` 重試直到結束**（`commit`／`rollback`／`OutcomeUnknown`）；禁止 `recheck` 內逆向取得 `store` 鎖。
   4. **Busy 次數與重放語意**：若 Busy 導致從未進入 SQL callback，domain `FnOnce` 執行 **0 次**；重試後首次進入 callback 則執行 **1 次**。進入後若遇 Busy 重試，重讀並比較 `base digest`，僅重放 `staged DB mutation`，**絕不重跑 domain `FnOnce`**。
   5. **Marker 區分與同交易提交**：嚴格區分 `schema format marker`（資料庫與結構版本）與 `mutation marker`（單筆寫入交易唯一識別）。唯一 `mutation marker` 與確定寫入的 **`staged digest`** 置於同一交易提交，不可僅以 `base digest` 作為 commit 證據；domain `Err` 原樣回傳且零寫入（0 rows / 0 key）。
   6. **`OutcomeUnknown` 與 `PostCommit` 分類**：`OutcomeUnknown` 須於鎖內透過 `mutation marker` 與 `staged digest` 重查對帳；`PostCommit` 代表資料確定已提交、僅後步驟失敗，不可降級為 `OutcomeUnknown`。兩者均禁止盲目重試。
