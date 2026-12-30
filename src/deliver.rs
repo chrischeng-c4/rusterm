@@ -1220,7 +1220,7 @@ impl Tab for Direct<'_> {
     }
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.to.write_user(bytes)
+        self.to.write_delivery_bytes(bytes)
     }
 
     fn pause(&mut self, pause: Duration) -> io::Result<()> {

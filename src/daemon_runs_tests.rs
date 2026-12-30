@@ -135,6 +135,8 @@ fn the_client_asks_for_runs() {
                             daemon_pid: 1,
                             uptime_secs: 1,
                             session_count: 1,
+                            supports_atomic_delivery: false,
+                            supports_loop_gate: false,
                         })),
                     };
                     if stream.write_all(format!("{answer}\n").as_bytes()).is_err() {

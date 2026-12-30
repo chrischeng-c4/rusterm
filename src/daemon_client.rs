@@ -1027,6 +1027,33 @@ impl DaemonClient {
         Ok(Turn(&self.patient))
     }
 
+    pub fn deliver_message(
+        &self,
+        id: SessionId,
+        message: &Message,
+    ) -> io::Result<crate::daemon::DeliveryReply> {
+        let whom = match message.whom {
+            crate::deliver::For::Anyone => crate::daemon::DeliveryFor::Anyone,
+            crate::deliver::For::Claude => crate::daemon::DeliveryFor::Claude,
+            crate::deliver::For::ClaudeKeys { enter } => {
+                crate::daemon::DeliveryFor::ClaudeKeys { enter }
+            }
+        };
+        match self.request(DaemonRequest::DeliverMessage {
+            id,
+            text: message.text.clone(),
+            paste: message.paste,
+            whom,
+        })? {
+            DaemonResponse::Delivery(reply) => Ok(reply),
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected delivery response: {other:?}"),
+            )),
+        }
+    }
+
     pub fn send_control_input(&self, id: SessionId, text: &str, submit: bool) -> io::Result<()> {
         expect_ok(self.request(DaemonRequest::SendControlInput {
             id,
@@ -1713,6 +1740,42 @@ impl SessionTransport for DaemonSessionTransport {
     }
 
     fn deliver(&self, message: Message) -> Answer {
+        let info = match self.client.hello(DAEMON_PROTOCOL_VERSION) {
+            Ok(info) => info,
+            // Never treat I/O, disconnect, or protocol errors as an older daemon.
+            Err(_) => {
+                return Answer::Not {
+                    why: crate::deliver::Why::NoAnswer,
+                    stashed: false,
+                };
+            }
+        };
+        if info.supports_atomic_delivery {
+            return match self.client.deliver_message(self.id, &message) {
+                Ok(reply) if reply.sent => {
+                    let draft = match reply.draft.as_deref() {
+                        Some("restored") => crate::deliver::Draft::Restored,
+                        Some("stashed") => crate::deliver::Draft::Stashed,
+                        Some("unknown") => crate::deliver::Draft::Unknown,
+                        _ => crate::deliver::Draft::None,
+                    };
+                    Answer::Sent(draft)
+                }
+                Ok(reply) if reply.busy => Answer::Not {
+                    why: crate::deliver::Why::Slow,
+                    stashed: false,
+                },
+                Ok(reply) => Answer::Not {
+                    why: crate::deliver::Why::NoAnswer,
+                    stashed: reply.stashed,
+                },
+                Err(_) => Answer::Not {
+                    why: crate::deliver::Why::Unknown,
+                    stashed: false,
+                },
+            };
+        }
+        // Legacy daemon without `supports_atomic_delivery`: keep old `msg` path.
         let mut tab = Direct {
             to: self,
             half_written: false,
@@ -1966,6 +2029,8 @@ mod tests {
                             daemon_pid: 7,
                             session_count: 0,
                             uptime_secs: 0,
+                            supports_atomic_delivery: false,
+                            supports_loop_gate: false,
                         });
                         let mut answer = serde_json::to_vec(&hello).expect("json");
                         answer.push(b'\n');
@@ -2057,6 +2122,8 @@ mod tests {
                                         daemon_pid: 42,
                                         uptime_secs: 1,
                                         session_count: 0,
+                                        supports_atomic_delivery: false,
+                                        supports_loop_gate: false,
                                     })
                                 }
                                 // Mode 2: return wrong variant (`Ok` for typed ops, `Hello` for ok ops).

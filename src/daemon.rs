@@ -242,6 +242,39 @@ pub struct HelloInfo {
     pub daemon_pid: u32,
     pub uptime_secs: u64,
     pub session_count: usize,
+    /// True when this daemon supports atomic lock-protected `DeliverMessage`.
+    /// Older daemons omit this field, defaulting to `false` (legacy `msg` fallback).
+    #[serde(default)]
+    pub supports_atomic_delivery: bool,
+    /// True when this daemon enforces the full shared per-tab loop gate.
+    /// Remains `false` until loop scheduling and full gate wiring are complete.
+    #[serde(default)]
+    pub supports_loop_gate: bool,
+}
+
+/// Target program filter carried by [`DaemonRequest::DeliverMessage`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryFor {
+    #[default]
+    Anyone,
+    Claude,
+    ClaudeKeys {
+        enter: bool,
+    },
+}
+
+/// Outcome of one atomic [`DaemonRequest::DeliverMessage`] call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryReply {
+    pub sent: bool,
+    pub stashed: bool,
+    /// `true` when the shared per-tab delivery lock was busy (retryable).
+    pub busy: bool,
+    /// Preserved draft outcome (`"none"`, `"restored"`, `"stashed"`, `"unknown"`).
+    pub draft: Option<String>,
+    /// Safe diagnostic when `sent == false`.
+    pub reason: Option<String>,
 }
 
 /// Full daemon status snapshot.
@@ -294,6 +327,18 @@ pub(crate) enum DaemonRequest {
     WriteUser {
         id: SessionId,
         bytes_b64: String,
+    },
+    /// Atomic programmatic message delivery holding the shared per-tab
+    /// `loop_delivery_held` lock across draft check, paste, echo verification,
+    /// Enter, and buffered human-key replay. Never buffers as human `WriteUser`
+    /// and never bumps `user_input_seq` or `half_written`.
+    DeliverMessage {
+        id: SessionId,
+        text: String,
+        #[serde(default)]
+        paste: bool,
+        #[serde(default)]
+        whom: DeliveryFor,
     },
     SendControlInput {
         id: SessionId,
@@ -394,6 +439,7 @@ pub(crate) enum DaemonResponse {
     Error {
         message: String,
     },
+    Delivery(DeliveryReply),
     Hello(HelloInfo),
     Status(DaemonStatus),
     StartedBy {
@@ -470,6 +516,7 @@ impl DaemonRequest {
             self,
             Self::SpawnSession { .. }
                 | Self::WriteUser { .. }
+                | Self::DeliverMessage { .. }
                 | Self::SendControlInput { .. }
                 | Self::Resize { .. }
                 | Self::Scroll { .. }
@@ -1505,6 +1552,8 @@ impl DaemonState {
             daemon_pid: std::process::id(),
             uptime_secs: self.uptime_secs(),
             session_count,
+            supports_atomic_delivery: true,
+            supports_loop_gate: false,
         }
     }
 
@@ -2546,6 +2595,74 @@ fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
     }
 }
 
+/// Per-call `deliver::Tab` adapter for atomic `DaemonRequest::DeliverMessage`.
+/// Tracks this adapter's own programmatic writes separately from
+/// `user_input_seq` so `deliver::try_now` accurately detects real human keys
+/// (including keys buffered while the delivery lock is held) as `TypedBehind`
+/// without contaminating `user_input_seq` or `half_written`.
+struct LockedDeliveryTab<'a> {
+    to: &'a crate::transport::InProcessTransport,
+    half_written: bool,
+    delivery_writes: u64,
+}
+
+impl crate::deliver::Tab for LockedDeliveryTab<'_> {
+    fn look(&mut self) -> io::Result<crate::transport::Now> {
+        let screen = self.to.snapshot();
+        let (exit, status) = self.to.program_status();
+        Ok(crate::transport::Now {
+            screen,
+            exit,
+            status,
+            typed: self
+                .to
+                .user_input_seq()
+                .saturating_add(self.delivery_writes),
+        })
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.to.write_delivery_bytes(bytes)?;
+        if !bytes.is_empty() {
+            self.delivery_writes = self.delivery_writes.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn pause(&mut self, pause: Duration) -> io::Result<()> {
+        thread::sleep(pause);
+        Ok(())
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn half_written(&self) -> bool {
+        self.half_written
+    }
+
+    fn at_prompt(&mut self) -> bool {
+        self.to.prompt() == Prompt::Ready
+    }
+
+    fn to_bottom(&mut self) {
+        self.to.scroll_to_bottom();
+    }
+
+    fn in_front(&mut self) -> Option<&'static crate::deliver::agent::Agent> {
+        crate::deliver::agent::in_front(self.agents(), self.to.pid())
+    }
+
+    fn wrapped(&mut self) -> bool {
+        crate::deliver::agent::wrapped(self.agents(), self.to.pid())
+    }
+
+    fn front_job(&mut self) -> Option<u32> {
+        crate::deliver::agent::front_job(self.to.pid())
+    }
+}
+
 fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonResponse {
     match req {
         DaemonRequest::Pipeline {
@@ -2729,6 +2846,76 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
                     message: err.to_string(),
                 },
             }
+        }
+        DaemonRequest::DeliverMessage {
+            id,
+            text,
+            paste,
+            whom,
+        } => {
+            let Some(session) = state.get_managed(id) else {
+                return DaemonResponse::Error {
+                    message: format!("unknown session {id}"),
+                };
+            };
+            let Some(_guard) = state.try_acquire_loop_delivery_lock(id) else {
+                return DaemonResponse::Delivery(DeliveryReply {
+                    sent: false,
+                    stashed: false,
+                    busy: true,
+                    draft: None,
+                    reason: Some("delivery lock is busy".into()),
+                });
+            };
+            if session.transport.terminal().input_closed() {
+                return DaemonResponse::Error {
+                    message: "terminal input is closed".into(),
+                };
+            }
+            let deliver_for = match whom {
+                DeliveryFor::Anyone => crate::deliver::For::Anyone,
+                DeliveryFor::Claude => crate::deliver::For::Claude,
+                DeliveryFor::ClaudeKeys { enter } => crate::deliver::For::ClaudeKeys { enter },
+            };
+            let message = crate::deliver::Message {
+                text,
+                paste,
+                call: Default::default(),
+                came: Instant::now() - Duration::from_secs(1),
+                whom: deliver_for,
+                met: Default::default(),
+            };
+            let mut tab = LockedDeliveryTab {
+                to: session.transport.as_ref(),
+                half_written: session.transport.user_half_written(),
+                delivery_writes: 0,
+            };
+            let answer = crate::deliver::try_now(&mut tab, &message);
+            let reply = match answer {
+                crate::deliver::Answer::Sent(draft) => {
+                    let label = match draft {
+                        crate::deliver::Draft::None => "none",
+                        crate::deliver::Draft::Restored => "restored",
+                        crate::deliver::Draft::Stashed => "stashed",
+                        crate::deliver::Draft::Unknown => "unknown",
+                    };
+                    DeliveryReply {
+                        sent: true,
+                        stashed: false,
+                        busy: false,
+                        draft: Some(label.into()),
+                        reason: None,
+                    }
+                }
+                crate::deliver::Answer::Not { why, stashed } => DeliveryReply {
+                    sent: false,
+                    stashed,
+                    busy: false,
+                    draft: None,
+                    reason: Some(format!("{why:?}")),
+                },
+            };
+            DaemonResponse::Delivery(reply)
         }
         DaemonRequest::SendControlInput { id, text, submit } => {
             let Some(session) = state.get_managed(id) else {

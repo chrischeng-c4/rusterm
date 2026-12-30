@@ -249,6 +249,13 @@ pub trait SessionTransport: Send + Sync {
         ))
     }
 
+    /// Sends programmatic delivery bytes (e.g. `msg.send` / `deliver::Direct`)
+    /// under the shared per-tab delivery lock, never buffering as human
+    /// `WriteUser` or bumping `user_input_seq` / `half_written`.
+    fn write_delivery_bytes(&self, bytes: &[u8]) -> io::Result<()> {
+        self.write_user(bytes)
+    }
+
     /// Whether the user's last keystroke left a half-written line (fail-closed `true`).
     fn user_half_written(&self) -> bool {
         true
@@ -620,6 +627,10 @@ impl SessionTransport for InProcessTransport {
 
     fn loop_submit_enter_if_locked(&self) -> io::Result<()> {
         self.terminal.write(b"\r")
+    }
+
+    fn write_delivery_bytes(&self, bytes: &[u8]) -> io::Result<()> {
+        self.terminal.write(bytes)
     }
 
     fn user_half_written(&self) -> bool {
