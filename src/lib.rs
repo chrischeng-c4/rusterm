@@ -70,6 +70,8 @@ mod key_look_tests;
 mod last_keys;
 mod later;
 mod layouts;
+pub mod local_store;
+pub mod mailbox;
 #[cfg(test)]
 mod thread_cost;
 use later::Reply;
