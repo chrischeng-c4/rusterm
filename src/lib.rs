@@ -56,6 +56,7 @@ mod folder;
 mod git_head;
 mod git_run;
 mod held_text;
+mod msg_queue;
 mod hive;
 mod hive_view;
 #[cfg(test)]
