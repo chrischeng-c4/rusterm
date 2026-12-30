@@ -325,6 +325,78 @@ fn capture_part2_screenshots() {
             })
             .unwrap();
     });
+    capture_window("tab-count", (640., 160.), |app, _| {
+        for i in 1..=3 {
+            app.msg_queue
+                .enqueue(QueuedMsg {
+                    tab_id: "tab-shot".to_owned(),
+                    ..sample_msg(
+                        30 + i,
+                        "worker-ui",
+                        &format!("Queued item {i}"),
+                        now - i * 30_000,
+                    )
+                })
+                .unwrap();
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn capture_window(name: &str, size: (f32, f32), setup: impl FnOnce(&mut Rusterm, &mut Session)) {
+    let out_dir = std::path::Path::new("work/part2-screenshots");
+    std::fs::create_dir_all(out_dir).unwrap();
+
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-shot".to_owned();
+    session.program = crate::Program::Claude;
+    session.reported = true;
+    session.status = Status::Running;
+    session.status_since = Some(Instant::now() - Duration::from_secs(240));
+    session.session_name = Some("console".to_owned());
+
+    let mut app = crate::resume_guard::tests::rusterm(vec![session.clone()]);
+    app.window = size;
+    app.inspector_open = false;
+    setup(&mut app, &mut session);
+    app.workspaces[0].sessions[0] = session;
+
+    let state = weave_reactive::signal(app);
+    let weaved = weave_desktop::WeaveApp::new(
+        || {},
+        move |_| move || state.0.with(|a| crate::view::window(a, state, &None)),
+    );
+    let mut runtime = surface_app::Runtime::new(weaved).expect("a window");
+    runtime.set_viewport(size.0, size.1).expect("viewport");
+
+    let instance = wgpu::Instance::default();
+    let adapter =
+        pollster::block_on(surface_wgpu::Renderer::request(&instance, None)).expect("wgpu adapter");
+    let mut gpu = pollster::block_on(surface_wgpu::Renderer::new(
+        &adapter,
+        wgpu::TextureFormat::Rgba8Unorm,
+    ))
+    .expect("wgpu renderer");
+    for font in crate::fonts() {
+        gpu.text.add_font(font);
+    }
+    let mut list = None;
+    for _ in 0..4 {
+        list = Some(
+            runtime
+                .render_extended(size.0, size.1, &mut gpu.text)
+                .expect("frame"),
+        );
+    }
+    let shot = gpu
+        .capture_extended(
+            &list.expect("frame"),
+            size.0 as u32 * 2,
+            size.1 as u32 * 2,
+            2.,
+        )
+        .expect("capture");
+    write_bmp(&out_dir.join(format!("{name}.bmp")), &shot);
 }
 
 fn find_by_id<A: surface_app::Application>(
