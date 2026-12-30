@@ -204,7 +204,11 @@ pub fn open_or_init_store_with_cancel(
             message: "mailbox request cancelled before opening store".into(),
         });
     }
-    let config = MailboxConfig::new(dir.clone(), channel, EngineKind::Rsqlite);
+    let mut config = MailboxConfig::new(dir.clone(), channel, EngineKind::Rsqlite);
+    #[cfg(test)]
+    if let Some(override_timeout) = tests::test_lock_timeout_override() {
+        config.lock_timeout = override_timeout;
+    }
     let deadline = std::time::Instant::now() + config.lock_timeout;
     let init_lock = root_init_lock(&dir);
     let _per_root = acquire_root_init_lock_until(
@@ -233,6 +237,8 @@ pub fn open_or_init_store_with_cancel(
             message: "timed out waiting for store initialization lock".into(),
         });
     }
+    #[cfg(test)]
+    tests::fire_before_store_wait_hook(&dir, deadline);
     ensure_private_dir(&dir)?;
     let mut wait = LockWait::with_timeout(remaining);
     if let Some(flag) = cancel {
@@ -7096,6 +7102,225 @@ pub(crate) mod tests {
         assert!(
             matches!(outcome2, Err(ref msg) if msg.contains("Cancelled")),
             "cancelled waiter before try_lock must return Cancelled even if lock became free: {outcome2:?}"
+        );
+    }
+
+    type BeforeStoreWaitHook = Arc<dyn Fn(&Path, std::time::Instant) + Send + Sync>;
+
+    thread_local! {
+        static TEST_LOCK_TIMEOUT_OVERRIDE: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(None) };
+        static BEFORE_STORE_WAIT_HOOK: std::cell::RefCell<Option<BeforeStoreWaitHook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn test_lock_timeout_override() -> Option<Duration> {
+        TEST_LOCK_TIMEOUT_OVERRIDE.with(std::cell::Cell::get)
+    }
+
+    pub(super) fn fire_before_store_wait_hook(dir: &Path, deadline: std::time::Instant) {
+        let hook = BEFORE_STORE_WAIT_HOOK.with(|slot| slot.borrow().clone());
+        if let Some(hook) = hook {
+            hook(dir, deadline);
+        }
+    }
+
+    struct TestLockTimeoutGuard(Option<Duration>);
+
+    impl TestLockTimeoutGuard {
+        fn install(timeout: Duration) -> Self {
+            let prev = TEST_LOCK_TIMEOUT_OVERRIDE.with(|slot| slot.replace(Some(timeout)));
+            Self(prev)
+        }
+    }
+
+    impl Drop for TestLockTimeoutGuard {
+        fn drop(&mut self) {
+            TEST_LOCK_TIMEOUT_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+
+    struct BeforeStoreWaitHookGuard(Option<BeforeStoreWaitHook>);
+
+    impl BeforeStoreWaitHookGuard {
+        fn install(hook: BeforeStoreWaitHook) -> Self {
+            let prev = BEFORE_STORE_WAIT_HOOK.with(|slot| slot.borrow_mut().replace(hook));
+            Self(prev)
+        }
+    }
+
+    impl Drop for BeforeStoreWaitHookGuard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            BEFORE_STORE_WAIT_HOOK.with(|slot| {
+                *slot.borrow_mut() = prev;
+            });
+        }
+    }
+
+    #[test]
+    fn cold_existing_store_rejects_busy_when_original_deadline_passed_before_store_wait() {
+        let temp = OwnedTempDir::new("budget-expired-existing");
+        let dir = temp.path().join("mailbox");
+        ensure_private_dir(&dir).expect("create mailbox dir");
+        let _reg_cleanup = BeginRegistryGuard(dir.clone());
+
+        let seeded = MailboxStore::init_new(
+            MailboxConfig::new(dir.clone(), TEST_CHANNEL, EngineKind::Rsqlite),
+            Arc::new(SystemClock),
+        )
+        .expect("seed existing store");
+        seeded
+            .register_route(TEST_PROFILE, TAB_A, "ws-tx", "sender", Some(10))
+            .expect("register sender");
+        drop(seeded);
+
+        let db_path = dir.join(super::super::foundation::DB_FILE);
+        let marker_path = dir.join(super::super::foundation::FORMAT_FILE);
+        let db_before = fs::read(&db_path).expect("read db before");
+        let marker_before = fs::read(&marker_path).expect("read marker before");
+
+        let lock_guard = FileLockGuard::lock_exclusive(&dir.join("mail.lock"));
+        let (paused_tx, paused_rx) = mpsc::sync_channel::<std::time::Instant>(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(1);
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
+        let expected = dir.clone();
+        let dir_for_waiter = dir.clone();
+
+        let waiter = thread::spawn(move || {
+            let _timeout_guard = TestLockTimeoutGuard::install(Duration::from_millis(150));
+            let hook: BeforeStoreWaitHook = Arc::new(move |d, deadline| {
+                if d == expected.as_path() {
+                    let _ = paused_tx.try_send(deadline);
+                    let rx = resume_rx.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = rx.recv_timeout(WAIT_LIMIT);
+                }
+            });
+            let _hook_guard = BeforeStoreWaitHookGuard::install(hook);
+            open_or_init_store_with_cancel(dir_for_waiter, TEST_CHANNEL, None).map(|_| ())
+        });
+
+        let orig_deadline = paused_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("waiter must pause after computing remaining and before store lock wait");
+        // Hold until the original single monotonic deadline genuinely expires,
+        // then drop mail.lock and release waiter into open_existing_with_wait.
+        while std::time::Instant::now() < orig_deadline {
+            let left = orig_deadline.saturating_duration_since(std::time::Instant::now());
+            thread::sleep(left.min(Duration::from_millis(10)));
+        }
+        drop(lock_guard);
+        let _ = resume_tx.try_send(());
+        let outcome = waiter.join().expect("waiter join");
+
+        assert!(
+            matches!(outcome, Err(MailboxError::Busy { .. })),
+            "existing cold open whose original deadline passed before store lock wait must reject as Busy: {outcome:?}"
+        );
+        assert_eq!(
+            fs::read(&db_path).expect("read db after"),
+            db_before,
+            "existing DB must not be modified after expired deadline"
+        );
+        assert_eq!(
+            fs::read(&marker_path).expect("read marker after"),
+            marker_before,
+            "existing format marker must not be modified after expired deadline"
+        );
+    }
+
+    #[test]
+    fn cold_new_store_rejects_busy_when_original_deadline_passed_before_store_wait() {
+        let temp = OwnedTempDir::new("budget-expired-new");
+        let dir = temp.path().join("mailbox");
+        ensure_private_dir(&dir).expect("create empty mailbox dir");
+        let _reg_cleanup = BeginRegistryGuard(dir.clone());
+
+        let lock_guard = FileLockGuard::lock_exclusive(&dir.join("mail.lock"));
+        let (paused_tx, paused_rx) = mpsc::sync_channel::<std::time::Instant>(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(1);
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
+        let expected = dir.clone();
+        let dir_for_waiter = dir.clone();
+
+        let waiter = thread::spawn(move || {
+            let _timeout_guard = TestLockTimeoutGuard::install(Duration::from_millis(150));
+            let hook: BeforeStoreWaitHook = Arc::new(move |d, deadline| {
+                if d == expected.as_path() {
+                    let _ = paused_tx.try_send(deadline);
+                    let rx = resume_rx.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = rx.recv_timeout(WAIT_LIMIT);
+                }
+            });
+            let _hook_guard = BeforeStoreWaitHookGuard::install(hook);
+            open_or_init_store_with_cancel(dir_for_waiter, TEST_CHANNEL, None).map(|_| ())
+        });
+
+        let orig_deadline = paused_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("waiter must pause after computing remaining and before store lock wait");
+        while std::time::Instant::now() < orig_deadline {
+            let left = orig_deadline.saturating_duration_since(std::time::Instant::now());
+            thread::sleep(left.min(Duration::from_millis(10)));
+        }
+        drop(lock_guard);
+        let _ = resume_tx.try_send(());
+        let outcome = waiter.join().expect("waiter join");
+
+        assert!(
+            matches!(outcome, Err(MailboxError::Busy { .. })),
+            "new cold init whose original deadline passed before store lock wait must reject as Busy: {outcome:?}"
+        );
+        assert!(
+            !dir.join(super::super::foundation::FORMAT_FILE).exists(),
+            "expired cold init must not create format marker"
+        );
+        assert!(
+            !dir.join(super::super::foundation::DB_FILE).exists(),
+            "expired cold init must not create database file"
+        );
+    }
+
+    #[test]
+    fn cold_store_with_remaining_budget_succeeds_before_original_deadline() {
+        let temp = OwnedTempDir::new("budget-valid-control");
+        let dir = temp.path().join("mailbox");
+        ensure_private_dir(&dir).expect("create empty mailbox dir");
+        let _reg_cleanup = BeginRegistryGuard(dir.clone());
+
+        let lock_guard = FileLockGuard::lock_exclusive(&dir.join("mail.lock"));
+        let (paused_tx, paused_rx) = mpsc::sync_channel::<std::time::Instant>(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(1);
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
+        let expected = dir.clone();
+        let dir_for_waiter = dir.clone();
+
+        let waiter = thread::spawn(move || {
+            let _timeout_guard = TestLockTimeoutGuard::install(WAIT_LIMIT);
+            let hook: BeforeStoreWaitHook = Arc::new(move |d, deadline| {
+                if d == expected.as_path() {
+                    let _ = paused_tx.try_send(deadline);
+                    let rx = resume_rx.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = rx.recv_timeout(WAIT_LIMIT);
+                }
+            });
+            let _hook_guard = BeforeStoreWaitHookGuard::install(hook);
+            open_or_init_store_with_cancel(dir_for_waiter, TEST_CHANNEL, None).map(|_| ())
+        });
+
+        let orig_deadline = paused_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("waiter must pause before store lock wait");
+        drop(lock_guard);
+        let _ = resume_tx.try_send(());
+        assert!(
+            std::time::Instant::now() < orig_deadline,
+            "positive control must release before original deadline"
+        );
+        let outcome = waiter.join().expect("waiter join");
+        assert!(
+            outcome.is_ok(),
+            "cold init with remaining budget before original deadline must succeed: {outcome:?}"
         );
     }
 }
