@@ -10889,4 +10889,352 @@ mod tests {
             "dropping a duplicate LoopSchedulerHandle must NOT stop the first worker from delivering"
         );
     }
+
+    struct CountingLoopStore {
+        inner: Arc<crate::loops::FileLoopStore>,
+        load_count: AtomicU64,
+        save_count: AtomicU64,
+        fail_save: AtomicBool,
+        hold_first_load: Option<Arc<(Mutex<bool>, Condvar)>>,
+    }
+
+    impl crate::loops::LoopStore for CountingLoopStore {
+        fn save(
+            &self,
+            snapshot: &crate::loops::LoopSnapshot,
+        ) -> Result<(), crate::loops::LoopError> {
+            self.save_count.fetch_add(1, Ordering::AcqRel);
+            if self.fail_save.load(Ordering::Acquire) {
+                return Err(crate::loops::LoopError::StoreFailed(
+                    "injected startup save failure".into(),
+                ));
+            }
+            self.inner.save(snapshot)
+        }
+
+        fn load(&self) -> Result<crate::loops::SnapshotLoadResult, crate::loops::LoopError> {
+            let n = self.load_count.fetch_add(1, Ordering::AcqRel);
+            if n == 0 {
+                if let Some(ref gate) = self.hold_first_load {
+                    let dl = Instant::now() + Duration::from_millis(200);
+                    let mut released = gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*released {
+                        let now = Instant::now();
+                        if now >= dl {
+                            break;
+                        }
+                        released = gate
+                            .1
+                            .wait_timeout(released, dl - now)
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0;
+                    }
+                }
+            }
+            self.inner.load()
+        }
+    }
+
+    #[test]
+    fn daemon_scheduler_concurrent_attach_only_first_touches_store() {
+        use crate::loops::LoopStore;
+
+        let (dir, store_path) = alloc_private_loop_store_dir("sched-race");
+        let file_store = Arc::new(crate::loops::FileLoopStore::new(&store_path));
+        file_store
+            .save(&crate::loops::LoopSnapshot::default())
+            .expect("seed empty snapshot");
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let counting = Arc::new(CountingLoopStore {
+            inner: file_store,
+            load_count: AtomicU64::new(0),
+            save_count: AtomicU64::new(0),
+            fail_save: AtomicBool::new(false),
+            hold_first_load: Some(Arc::clone(&gate)),
+        });
+        let store_trait: Arc<dyn LoopStore> = counting.clone();
+        let state = Arc::new(DaemonState::new());
+        let clock = Arc::new(FakeLoopClock::new(0));
+
+        // First caller claims slot and pauses briefly inside `store.load()`.
+        let s1 = Arc::clone(&state);
+        let st1 = Arc::clone(&store_trait);
+        let c1 = clock.clone();
+        let t1 = thread::spawn(move || s1.attach_loop_scheduler(st1, c1));
+
+        let wait_first = Instant::now() + Duration::from_secs(1);
+        while counting.load_count.load(Ordering::Acquire) == 0 && Instant::now() < wait_first {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(counting.load_count.load(Ordering::Acquire) >= 1);
+
+        // Second caller enters concurrently while first is still inside `store.load()`.
+        let s2 = Arc::clone(&state);
+        let st2 = Arc::clone(&store_trait);
+        let c2 = clock.clone();
+        let h2 = s2.attach_loop_scheduler(st2, c2);
+
+        // Release first caller immediately and join it.
+        *gate.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        gate.1.notify_all();
+        let h1 = t1.join().expect("attach 1");
+        let loads = counting.load_count.load(Ordering::Acquire);
+        drop(h2);
+        drop(h1);
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(
+            loads, 1,
+            "scheduler slot must be claimed BEFORE load/save so concurrent attach only loads once (got {loads})"
+        );
+    }
+
+    #[test]
+    fn daemon_scheduler_startup_save_failure_stays_not_ready_and_sends_zero_bytes() {
+        use crate::loops::{
+            AttemptSource, CallerContext, FileLoopStore, LoopBinding, LoopEngine, LoopStore,
+            LoopTabPort, NewLoopSpec,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("sched-savefail");
+        let file_store = Arc::new(FileLoopStore::new(&store_path));
+
+        // Seed a real persisted `InFlight` attempt so startup recovery must save.
+        let conv_id = "conv-sched-savefail".to_owned();
+        {
+            let (state, info, _init_obs) = spawn_empty_claude_tui_in_daemon();
+            state.apply_asking_snapshot(Some(&[]));
+            let conv_cb = conv_id.clone();
+            state.set_loop_conversation_producer(
+                info.id,
+                Some(Arc::new(move |_job| Some(conv_cb.clone()))),
+            );
+            let port = state.loop_tab_port(info.id).expect("port");
+            let obs = port.observe();
+            let caller = CallerContext {
+                channel: obs.channel.clone(),
+                profile: obs.profile.clone(),
+                verified: true,
+            };
+            let mut seed = LoopEngine::new();
+            let rec = seed
+                .add(
+                    &caller,
+                    NewLoopSpec {
+                        binding: LoopBinding {
+                            channel: obs.channel.clone(),
+                            profile: obs.profile.clone(),
+                            tab_id: obs.tab_id.clone(),
+                            conversation_id: conv_id.clone(),
+                        },
+                        label: "save-fail".to_owned(),
+                        prompt: "hello loop".to_owned(),
+                        interval_ms: 60_000,
+                    },
+                    0,
+                )
+                .expect("seed loop");
+            let _ticket = seed
+                .begin_delivery(
+                    &rec.id,
+                    AttemptSource::Scheduled,
+                    &obs,
+                    60_000,
+                    file_store.as_ref(),
+                )
+                .expect("persist InFlight");
+            state.shutdown();
+        }
+
+        let counting = Arc::new(CountingLoopStore {
+            inner: file_store,
+            load_count: AtomicU64::new(0),
+            save_count: AtomicU64::new(0),
+            fail_save: AtomicBool::new(true),
+            hold_first_load: None,
+        });
+        let (state2, info2, before2) = spawn_empty_claude_tui_in_daemon();
+        state2.apply_asking_snapshot(Some(&[]));
+        let conv_cb2 = conv_id;
+        state2.set_loop_conversation_producer(
+            info2.id,
+            Some(Arc::new(move |_job| Some(conv_cb2.clone()))),
+        );
+        let port2 = state2.loop_tab_port(info2.id).expect("port2");
+        let clock = Arc::new(FakeLoopClock::new(300_000));
+        let sched_store: Arc<dyn LoopStore> = counting.clone();
+        let handle = state2.attach_loop_scheduler(sched_store, clock);
+
+        assert!(
+            !state2.hello_info().supports_loop_gate,
+            "failed startup recovery save must NOT mark supports_loop_gate ready"
+        );
+        assert!(
+            counting.save_count.load(Ordering::Acquire) >= 1,
+            "startup recovery must have attempted to save recovered InFlight state"
+        );
+        assert!(
+            !port2
+                .pre_enter_observe("hello loop")
+                .pasted_text_matches_verbatim,
+            "failed startup save must send 0 paste"
+        );
+        assert_eq!(
+            port2.observe().report_seq,
+            before2.report_seq,
+            "failed startup save must send 0 Enter"
+        );
+
+        handle.stop_and_join();
+        state2.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn daemon_scheduler_due_loop_with_missing_tab_does_not_spin_at_1ms() {
+        use crate::loops::{
+            CallerContext, FileLoopStore, LoopBinding, LoopEngine, LoopStore, NewLoopSpec,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("sched-missing");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let channel = crate::instance_name().to_owned();
+        let caller = CallerContext {
+            channel: channel.clone(),
+            profile: "default".to_owned(),
+            verified: true,
+        };
+        let mut seed = LoopEngine::new();
+        let _rec = seed
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel,
+                        profile: "default".to_owned(),
+                        tab_id: "tab-not-present-yet".to_owned(),
+                        conversation_id: "conv-missing-tab".to_owned(),
+                    },
+                    label: "missing-tab".to_owned(),
+                    prompt: "hello loop".to_owned(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("seed missing-tab loop");
+        store.save(&seed.snapshot()).expect("persist missing-tab");
+
+        let state = Arc::new(DaemonState::new());
+        let clock = Arc::new(FakeLoopClock::new(120_000));
+        let sched_store: Arc<dyn LoopStore> = store;
+        let handle = state.attach_loop_scheduler(sched_store, clock);
+        assert_eq!(handle.loop_count(), 1);
+        let w0 = handle.wake_count();
+        thread::sleep(Duration::from_millis(100));
+        let delta = handle.wake_count().saturating_sub(w0);
+
+        handle.stop_and_join();
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            delta < 10,
+            "due loop whose tab is temporarily missing must NOT spin at 1ms (woke {delta} times in 100ms)"
+        );
+    }
+
+    #[test]
+    fn daemon_scheduler_on_tick_stop_without_delivery_persists_to_store() {
+        use crate::loops::{
+            AttemptOutcome, CallerContext, FileLoopStore, LoopBinding, LoopEngine, LoopStore,
+            LoopTabPort, NewLoopSpec,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("sched-stop-persist");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        state.apply_asking_snapshot(Some(&[]));
+        // Live conversation intentionally differs from binding -> on_tick returns Stop.
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-different".to_owned()))),
+        );
+        let port = state.loop_tab_port(info.id).expect("port");
+        let caller = CallerContext {
+            channel: before.channel.clone(),
+            profile: before.profile.clone(),
+            verified: true,
+        };
+        let mut seed = LoopEngine::new();
+        let rec = seed
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: before.channel.clone(),
+                        profile: before.profile.clone(),
+                        tab_id: before.tab_id.clone(),
+                        conversation_id: "conv-expected".to_owned(),
+                    },
+                    label: "stop-persist".to_owned(),
+                    prompt: "hello loop".to_owned(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("seed mismatch loop");
+        let loop_id = rec.id;
+        store.save(&seed.snapshot()).expect("persist mismatch loop");
+
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        clock.set_ms(120_000);
+        handle.wake();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let persisted_stopped = loop {
+            let loaded = store.load().expect("reload stop-persist store");
+            let found = loaded
+                .snapshot
+                .records
+                .iter()
+                .find(|r| r.id == loop_id)
+                .is_some_and(|r| {
+                    r.paused_individual
+                        && r.attempts
+                            .iter()
+                            .any(|a| a.outcome == AttemptOutcome::Stopped)
+                });
+            if found || Instant::now() >= deadline {
+                break found;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        handle.stop_and_join();
+        assert!(
+            !port
+                .pre_enter_observe("hello loop")
+                .pasted_text_matches_verbatim,
+            "stopped loop must send 0 paste"
+        );
+        assert_eq!(
+            port.observe().report_seq,
+            before.report_seq,
+            "stopped loop must send 0 Enter"
+        );
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            persisted_stopped,
+            "on_tick Stop without delivery must persist paused_individual + Stopped to FileLoopStore"
+        );
+    }
 }
