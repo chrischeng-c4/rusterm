@@ -6689,3 +6689,344 @@ fn review_retry_rejects_when_worker_state_changes_with_same_console() {
         decision
     );
 }
+
+#[test]
+fn non_code_artifact_inside_nested_dirty_git_repo_is_retained() {
+    // Case A: outer root is NOT a git repo; artifact lives inside a nested git repo.
+    let outer_non_repo = TempDir::new("nested-non-repo");
+    fs::set_permissions(outer_non_repo.path(), fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700");
+    let nested_a = outer_non_repo.path().join("nested");
+    let (_, _) = init_repo_with_feature_branch(&nested_a, "feat/nested-a");
+    let bytes_a = b"nested spec A\n";
+    let sha_a = sha256_hex(bytes_a);
+    fs::write(nested_a.join("spec.md"), bytes_a).expect("write spec A");
+    git(&nested_a, &["add", "spec.md"]);
+    git(&nested_a, &["commit", "-m", "track spec A"]);
+
+    // Positive control: clean nested git repo with matching SHA passes.
+    assert!(verify_non_code_artifact(
+        outer_non_repo.path(),
+        Path::new("nested/spec.md"),
+        &sha_a
+    )
+    .is_empty());
+
+    // Untracked file inside nested repo MUST retain despite matching artifact SHA.
+    fs::write(nested_a.join("wip.tmp"), "dirty\n").expect("write untracked");
+    let dirty_a = verify_non_code_artifact(
+        outer_non_repo.path(),
+        Path::new("nested/spec.md"),
+        &sha_a,
+    );
+    assert!(
+        dirty_a.contains(&RetentionReason::DirtyWorktree),
+        "expected DirtyWorktree for untracked file in nested repo, got {dirty_a:?}"
+    );
+    fs::remove_file(nested_a.join("wip.tmp")).expect("rm untracked");
+
+    // Case B: outer root IS a clean git repo; artifact lives inside a separate nested git repo.
+    let outer_repo = TempDir::new("nested-outer-repo");
+    fs::set_permissions(outer_repo.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let (_, _) = init_repo_with_feature_branch(outer_repo.path(), "feat/outer-clean");
+    fs::write(outer_repo.path().join(".gitignore"), "nested/\n").expect("gitignore nested");
+    git(outer_repo.path(), &["add", ".gitignore"]);
+    git(outer_repo.path(), &["commit", "-m", "ignore nested"]);
+
+    let nested_b = outer_repo.path().join("nested");
+    let (_, _) = init_repo_with_feature_branch(&nested_b, "feat/nested-b");
+    let bytes_b = b"nested spec B\n";
+    let sha_b = sha256_hex(bytes_b);
+    fs::write(nested_b.join("spec.md"), bytes_b).expect("write spec B");
+    fs::write(nested_b.join("other.md"), "clean\n").expect("write other B");
+    git(&nested_b, &["add", "spec.md", "other.md"]);
+    git(&nested_b, &["commit", "-m", "track spec B and other B"]);
+
+    // Positive control: both outer and nested repos clean.
+    assert!(
+        verify_non_code_artifact(outer_repo.path(), Path::new("nested/spec.md"), &sha_b)
+            .is_empty()
+    );
+
+    // Uncommitted modification to another tracked file inside nested repo MUST retain.
+    fs::write(nested_b.join("other.md"), "modified\n").expect("modify other B");
+    let dirty_b =
+        verify_non_code_artifact(outer_repo.path(), Path::new("nested/spec.md"), &sha_b);
+    assert!(
+        dirty_b.contains(&RetentionReason::DirtyWorktree),
+        "expected DirtyWorktree for modified file in nested repo, got {dirty_b:?}"
+    );
+}
+
+#[test]
+fn cli_pr_verifier_preserves_remote_host_and_rejects_wrong_or_unsupported_host() {
+    let dir = TempDir::new("remote-host");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    let repo_a = dir.path().join("repo-a");
+    let (_, sha_a) = init_repo_with_feature_branch(&repo_a, "feat/host");
+    git(
+        &repo_a,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://gitlab-a.example.invalid/example-group/demo-repo.git",
+        ],
+    );
+
+    let repo_b = dir.path().join("repo-b");
+    let (_, sha_b) = init_repo_with_feature_branch(&repo_b, "feat/host");
+    git(
+        &repo_b,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://gitlab-b.example.invalid/example-group/demo-repo.git",
+        ],
+    );
+
+    let repo_unsupported = dir.path().join("repo-unsupported");
+    let (_, _) = init_repo_with_feature_branch(&repo_unsupported, "feat/host");
+    git(
+        &repo_unsupported,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://ghe.example.invalid/example-org/demo-repo.git",
+        ],
+    );
+
+    let argv_log = dir.path().join("glab-argv.log");
+    let glab_stub = write_stub_script(
+        dir.path(),
+        "glab-host-stub",
+        &format!(
+            r#"echo "$*" >> "{log}"
+case "$*" in
+  *gitlab-a.example.invalid*projects/example-group%2Fdemo-repo*)
+    echo '{{"id":101,"path_with_namespace":"example-group/demo-repo"}}'
+    ;;
+  *gitlab-a.example.invalid*merge_requests*)
+    echo '[{{"iid":11,"state":"merged","draft":false,"source_branch":"feat/host","source_project_id":101,"target_project_id":101,"sha":"{sha_a}"}}]'
+    ;;
+  *gitlab-b.example.invalid*projects/example-group%2Fdemo-repo*)
+    echo '{{"id":202,"path_with_namespace":"example-group/demo-repo"}}'
+    ;;
+  *gitlab-b.example.invalid*merge_requests*)
+    echo '[{{"iid":22,"state":"merged","draft":false,"source_branch":"feat/host","source_project_id":202,"target_project_id":202,"sha":"{sha_b}"}}]'
+    ;;
+  *projects/example-group%2Fdemo-repo*)
+    echo '{{"id":999,"path_with_namespace":"example-group/demo-repo"}}'
+    ;;
+  *merge_requests*)
+    echo '[{{"iid":99,"state":"merged","draft":false,"source_branch":"feat/host","source_project_id":999,"target_project_id":999,"sha":"{sha_a}"}}]'
+    ;;
+  *)
+    echo '[]'
+    ;;
+esac"#,
+            log = argv_log.display(),
+            sha_a = sha_a,
+            sha_b = sha_b,
+        ),
+    );
+    let verifier = CliPrVerifier {
+        gh_path: dir.path().join("no-gh"),
+        glab_path: glab_stub,
+        search_path: vec![dir.path().to_path_buf()],
+        page_size: 20,
+        max_pages: 3,
+        timeout: std::time::Duration::from_secs(2),
+    };
+
+    assert_eq!(
+        verifier.check_branch(
+            &repo_a,
+            "feat/host",
+            Some(&PrHint {
+                provider: PrProvider::GitLab,
+                number: 11,
+            }),
+        ),
+        PrLookupOutcome::Merged {
+            pr_number: 11,
+            head_oid: sha_a,
+        },
+        "repo_a must be checked explicitly against gitlab-a.example.invalid"
+    );
+    assert_eq!(
+        verifier.check_branch(
+            &repo_b,
+            "feat/host",
+            Some(&PrHint {
+                provider: PrProvider::GitLab,
+                number: 22,
+            }),
+        ),
+        PrLookupOutcome::Merged {
+            pr_number: 22,
+            head_oid: sha_b,
+        },
+        "repo_b must be checked explicitly against gitlab-b.example.invalid"
+    );
+
+    let logged = fs::read_to_string(&argv_log).expect("read argv log");
+    assert!(
+        logged.contains("gitlab-a.example.invalid") && logged.contains("gitlab-b.example.invalid"),
+        "glab stub argv MUST carry each parsed remote host explicitly, got:\n{logged}"
+    );
+
+    assert_eq!(
+        verifier.check_branch(
+            &repo_unsupported,
+            "feat/host",
+            Some(&PrHint {
+                provider: PrProvider::GitHub,
+                number: 10,
+            }),
+        ),
+        PrLookupOutcome::Failed(PrFailure::InvalidRemote),
+        "unsupported or mismatched host MUST fail conservatively with InvalidRemote"
+    );
+}
+
+#[test]
+fn cli_pr_verifier_times_out_when_grandchild_holds_pipe_after_parent_exits() {
+    let dir = TempDir::new("grandchild-pipe");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let repo = dir.path().join("repo");
+    let (_, _) = init_repo_with_feature_branch(&repo, "feat/pipe");
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example-org/demo-repo.git",
+        ],
+    );
+
+    let preflight_file = dir.path().join("preflight.done");
+    let parent_started_file = dir.path().join("parent.started");
+    let parent_exiting_file = dir.path().join("parent.exiting");
+    let ready_file = dir.path().join("grandchild.ready");
+    let release_file = dir.path().join("grandchild.release");
+    let done_file = dir.path().join("grandchild.done");
+    let gh_grandchild = write_stub_script(
+        dir.path(),
+        "gh-grandchild",
+        &format!(
+            r#"if [ ! -f "{preflight}" ]; then
+  echo preflight > "{preflight}"
+  echo '[]'
+  exit 0
+fi
+echo started > "{started}"
+(
+  trap '' HUP
+  echo ready > "{ready}"
+  i=0
+  while [ "$i" -lt 50 ]; do
+    if [ -f "{release}" ]; then
+      break
+    fi
+    /bin/sleep 0.02
+    i=$((i + 1))
+  done
+  echo done > "{done}"
+) &
+w=0
+while [ ! -f "{ready}" ] && [ "$w" -lt 10 ]; do
+  /bin/sleep 0.005
+  w=$((w + 1))
+done
+if [ ! -f "{ready}" ]; then
+  exit 2
+fi
+echo exiting > "{exiting}"
+exit 0"#,
+            preflight = preflight_file.display(),
+            started = parent_started_file.display(),
+            ready = ready_file.display(),
+            release = release_file.display(),
+            done = done_file.display(),
+            exiting = parent_exiting_file.display(),
+        ),
+    );
+    let preflight_verifier = CliPrVerifier {
+        gh_path: gh_grandchild.clone(),
+        glab_path: dir.path().join("no-glab"),
+        search_path: vec![dir.path().to_path_buf()],
+        page_size: 20,
+        max_pages: 2,
+        timeout: std::time::Duration::from_secs(2),
+    };
+    let preflight_outcome = preflight_verifier.check_branch(
+        &repo,
+        "feat/pipe",
+        Some(&PrHint {
+            provider: PrProvider::GitHub,
+            number: 1,
+        }),
+    );
+    assert_eq!(
+        preflight_outcome,
+        PrLookupOutcome::NotFound,
+        "preflight must prove the fake gh executable launches and returns []"
+    );
+    assert!(
+        preflight_file.exists() && !parent_started_file.exists() && !ready_file.exists(),
+        "preflight must only write preflight marker without starting grandchild"
+    );
+
+    let verifier = CliPrVerifier {
+        gh_path: gh_grandchild,
+        glab_path: dir.path().join("no-glab"),
+        search_path: vec![dir.path().to_path_buf()],
+        page_size: 20,
+        max_pages: 2,
+        timeout: std::time::Duration::from_millis(150),
+    };
+
+    let start = std::time::Instant::now();
+    let outcome = verifier.check_branch(
+        &repo,
+        "feat/pipe",
+        Some(&PrHint {
+            provider: PrProvider::GitHub,
+            number: 1,
+        }),
+    );
+    let elapsed = start.elapsed();
+
+    // Release the pipe-holder grandchild and wait boundedly for its own done marker.
+    let _ = fs::write(&release_file, b"release\n");
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    while !done_file.exists() && std::time::Instant::now() < wait_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let state = format!(
+        "started={}, ready={}, exiting={}, done={}, elapsed={elapsed:?}, outcome={outcome:?}",
+        parent_started_file.exists(),
+        ready_file.exists(),
+        parent_exiting_file.exists(),
+        done_file.exists(),
+    );
+    assert!(parent_started_file.exists(), "missing parent.started: {state}");
+    assert!(ready_file.exists(), "missing grandchild.ready: {state}");
+    assert!(parent_exiting_file.exists(), "missing parent.exiting: {state}");
+    assert!(done_file.exists(), "missing grandchild.done: {state}");
+    assert_eq!(
+        outcome,
+        PrLookupOutcome::Failed(PrFailure::Timeout),
+        "grandchild holding stdout/stderr after parent exit MUST time out conservatively ({state})"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(700),
+        "timeout MUST return within budget without waiting for grandchild sleep ({state})"
+    );
+}
