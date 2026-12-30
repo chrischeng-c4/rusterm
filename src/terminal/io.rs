@@ -201,6 +201,23 @@ impl Io {
                 input.bytes.extend(input.deferred_replay.drain(..take));
             }
         }
+        #[cfg(test)]
+        {
+            if !input.bytes.is_empty() {
+                let take_hook = self
+                    .shared
+                    .before_master_write_hook
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(hook) = take_hook {
+                    let snapshot: Vec<u8> = input.bytes.iter().copied().collect();
+                    drop(input);
+                    hook(&snapshot);
+                    input = self.shared.input();
+                }
+            }
+        }
         let mut master = &self.shared.master;
         while !input.bytes.is_empty() {
             let (front, _) = input.bytes.as_slices();

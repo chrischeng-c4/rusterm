@@ -248,6 +248,8 @@ struct Shared {
     force_would_block: AtomicBool,
     #[cfg(test)]
     suppress_auto_jobs: AtomicBool,
+    #[cfg(test)]
+    before_master_write_hook: Mutex<Option<Box<dyn FnOnce(&[u8]) + Send>>>,
 }
 
 impl Shared {
@@ -417,6 +419,8 @@ impl Terminal {
             force_would_block: AtomicBool::new(false),
             #[cfg(test)]
             suppress_auto_jobs: AtomicBool::new(false),
+            #[cfg(test)]
+            before_master_write_hook: Mutex::new(None),
         });
         let hangup_grace = options.hangup_grace;
         let thread = std::thread::Builder::new()
@@ -566,6 +570,18 @@ impl Terminal {
         self.shared
             .suppress_auto_jobs
             .store(suppress, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_before_master_write_hook(
+        &self,
+        hook: Option<Box<dyn FnOnce(&[u8]) + Send>>,
+    ) {
+        *self
+            .shared
+            .before_master_write_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
     }
 
     #[cfg(test)]
