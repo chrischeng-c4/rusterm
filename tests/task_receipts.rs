@@ -9035,3 +9035,478 @@ fn non_code_artifact_rejects_broken_dot_git_above_canon_root_and_preserves_valid
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn assign_rejects_after_lock_wait_when_active_task_generation_advanced() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let ws = "ws-qgen";
+    let console_id = "tab-console";
+    let repo = TempDir::new("qgen-repo");
+    let (_, _) = init_repo_with_feature_branch(repo.path(), "feat/qgen");
+    let tb1 = binding("tab-qgen", AgentKind::Claude, 901, Some("conv-qgen"), 1, 5);
+    let tb2 = binding("tab-qgen", AgentKind::Claude, 901, Some("conv-qgen"), 2, 5);
+    let tab = live_tab(ws, console_id, &tb1, repo.path(), "feat/qgen");
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let service = Arc::new(TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    ));
+
+    // Seed initial task at gen 1 while owner is genuinely at gen 1.
+    service
+        .assign_task(
+            &console_caller(ws, console_id),
+            &worker_target(ws, &tb1.tab_id, Some(tb1.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: "a-qgen-1".to_owned(),
+                task_id: "t-qgen-1".to_owned(),
+                assignment_id: "a-qgen-1".to_owned(),
+                worker_tab_id: "tab-qgen".to_owned(),
+                work_kind: WorkKind::CodeChange,
+                summary: "initial gen 1".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("seed gen 1");
+
+    // Advance owner to gen 2 before queuing the gen 2 assignment.
+    owner.mutate_tab("tab-qgen", |t| {
+        t.active_task_generation = 2;
+    });
+
+    let (start_tx, start_rx) = mpsc::channel::<()>();
+    let (queued_tx, queued_rx) = mpsc::channel::<()>();
+    service.store().set_on_write_enter(move || {
+        queued_tx
+            .send(())
+            .expect("signal assign queued on task lock");
+    });
+
+    let svc_assign = Arc::clone(&service);
+    let assign_root = repo.path().to_path_buf();
+    let assign_result = std::thread::scope(|s| {
+        let handle = s.spawn(move || {
+            start_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wait for lock holder");
+            svc_assign.assign_task(
+                &console_caller(ws, console_id),
+                &worker_target(ws, "tab-qgen", Some(tb2), Some(&assign_root)),
+                AssignRequest {
+                    idempotency_key: "a-qgen-2".to_owned(),
+                    task_id: "t-qgen-2".to_owned(),
+                    assignment_id: "a-qgen-2".to_owned(),
+                    worker_tab_id: "tab-qgen".to_owned(),
+                    work_kind: WorkKind::CodeChange,
+                    summary: "stale gen 2".to_owned(),
+                    claimed_caller_tab_id: None,
+                    now_ms: 2_000,
+                },
+            )
+        });
+        service
+            .store()
+            .with_serialized_read(|_| {
+                start_tx.send(()).expect("start queued assign");
+                queued_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("assign reached task lock");
+                owner.mutate_tab("tab-qgen", |t| {
+                    t.active_task_generation = 3;
+                });
+                Ok(())
+            })
+            .expect("hold task lock");
+        handle.join().expect("join assign thread")
+    });
+
+    assert!(
+        assign_result.is_err(),
+        "assign_task for gen 2 MUST reject when owner active_task_generation advanced to 3"
+    );
+    assert_eq!(
+        service.get_task("default", "t-qgen-2"),
+        Err(ReceiptError::NotFound)
+    );
+    assert!(!service.store().has_idempotency_key("a-qgen-2"));
+    assert_eq!(
+        service
+            .store()
+            .latest_task_for_tab("default", "tab-qgen")
+            .expect("latest task")
+            .map(|t| t.task_id),
+        Some("t-qgen-1".to_owned()),
+        "rejected assign MUST NOT advance latest_task_for_tab"
+    );
+}
+
+#[test]
+fn submit_rejects_after_lock_wait_when_input_seq_advanced_and_retry_rejects() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let ws = "ws-qseq";
+    let console_id = "tab-console";
+    let repo = TempDir::new("qseq-repo");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/qseq");
+    let tb = binding("tab-qseq", AgentKind::Agy, 902, Some("conv-qseq"), 1, 5);
+    let tab = live_tab(ws, console_id, &tb, repo.path(), "feat/qseq");
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let service = Arc::new(TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    ));
+
+    service
+        .assign_task(
+            &console_caller(ws, console_id),
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: "a-qseq-1".to_owned(),
+                task_id: "t-qseq-1".to_owned(),
+                assignment_id: "a-qseq-1".to_owned(),
+                worker_tab_id: "tab-qseq".to_owned(),
+                work_kind: WorkKind::CodeChange,
+                summary: "seed for input_seq race".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("assign");
+
+    let rev = code_rev(repo.path(), "feat/qseq", &sha);
+    let req = SubmitReportRequest {
+        idempotency_key: "s-qseq-1".to_owned(),
+        task_id: "t-qseq-1".to_owned(),
+        assignment_id: "a-qseq-1".to_owned(),
+        delivery_id: "d-qseq-1".to_owned(),
+        report_kind: ReportKind::Delivery,
+        checked_revision: rev,
+        pr_hint: None,
+        checks: vec![],
+        evidence_refs: vec![],
+        unverified_parts: vec![],
+        summary: "stale input_seq 5".to_owned(),
+        claimed_caller_tab_id: None,
+        now_ms: 2_000,
+    };
+
+    let (start_tx, start_rx) = mpsc::channel::<()>();
+    let (queued_tx, queued_rx) = mpsc::channel::<()>();
+    service.store().set_on_write_enter(move || {
+        queued_tx
+            .send(())
+            .expect("signal submit queued on task lock");
+    });
+
+    let svc_sub = Arc::clone(&service);
+    let tb_sub = tb.clone();
+    let root_sub = repo.path().to_path_buf();
+    let req_thread = req.clone();
+    let submit_result = std::thread::scope(|s| {
+        let handle = s.spawn(move || {
+            start_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wait for lock holder");
+            svc_sub.submit_report(&worker_caller(ws, tb_sub, Some(&root_sub)), req_thread)
+        });
+        service
+            .store()
+            .with_serialized_read(|_| {
+                start_tx.send(()).expect("start queued submit");
+                queued_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("submit reached task lock");
+                owner.mutate_tab("tab-qseq", |t| {
+                    t.input_seq = 6;
+                });
+                Ok(())
+            })
+            .expect("hold task lock");
+        handle.join().expect("join submit thread")
+    });
+
+    let mut failures = Vec::new();
+    if submit_result.is_ok() {
+        failures.push(
+            "submit_report with input_seq=5 MUST reject when owner input_seq advanced to 6"
+                .to_owned(),
+        );
+    }
+    if service
+        .store()
+        .get_delivery("default", "d-qseq-1")
+        .expect("get delivery")
+        .is_some()
+    {
+        failures.push("stale submit MUST NOT record delivery with input_seq=5".to_owned());
+    }
+    if service.store().has_idempotency_key("s-qseq-1") {
+        failures.push("stale submit MUST NOT leave idempotency key s-qseq-1".to_owned());
+    }
+
+    // Retry check: restore matching input_seq=5, submit cleanly, then advance to 6.
+    owner.mutate_tab("tab-qseq", |t| {
+        t.input_seq = 5;
+    });
+    if service
+        .store()
+        .get_delivery("default", "d-qseq-1")
+        .expect("get delivery")
+        .is_none()
+    {
+        let _ = service
+            .submit_report(
+                &worker_caller(ws, tb.clone(), Some(repo.path())),
+                req.clone(),
+            )
+            .expect("valid submit at input_seq=5");
+    }
+    owner.mutate_tab("tab-qseq", |t| {
+        t.input_seq = 6;
+    });
+    if service
+        .submit_report(&worker_caller(ws, tb, Some(repo.path())), req)
+        .is_ok()
+    {
+        failures.push(
+            "same-key submit retry MUST NOT replay old success after input_seq advanced 5->6"
+                .to_owned(),
+        );
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn submit_allows_older_task_generation_on_same_live_instance_when_now_at_gen2() {
+    let ws = "ws-qmg";
+    let console_id = "tab-console";
+    let repo = TempDir::new("qmg-repo");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/qmg");
+    let tb1 = binding("tab-qmg", AgentKind::Claude, 903, Some("conv-qmg"), 1, 5);
+    let tb2 = binding("tab-qmg", AgentKind::Claude, 903, Some("conv-qmg"), 2, 5);
+    let tab = live_tab(ws, console_id, &tb1, repo.path(), "feat/qmg");
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let service = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    );
+    let console = console_caller(ws, console_id);
+
+    service
+        .assign_task(
+            &console,
+            &worker_target(ws, &tb1.tab_id, Some(tb1.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: "a-qmg-1".to_owned(),
+                task_id: "t-qmg-1".to_owned(),
+                assignment_id: "a-qmg-1".to_owned(),
+                worker_tab_id: "tab-qmg".to_owned(),
+                work_kind: WorkKind::CodeChange,
+                summary: "gen 1 task".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("assign gen 1");
+    owner.mutate_tab("tab-qmg", |t| {
+        t.active_task_generation = 2;
+    });
+    service
+        .assign_task(
+            &console,
+            &worker_target(ws, &tb2.tab_id, Some(tb2.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: "a-qmg-2".to_owned(),
+                task_id: "t-qmg-2".to_owned(),
+                assignment_id: "a-qmg-2".to_owned(),
+                worker_tab_id: "tab-qmg".to_owned(),
+                work_kind: WorkKind::CodeChange,
+                summary: "gen 2 task".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_100,
+            },
+        )
+        .expect("assign gen 2");
+
+    let rev = code_rev(repo.path(), "feat/qmg", &sha);
+    service
+        .submit_report(
+            &worker_caller(ws, tb1, Some(repo.path())),
+            SubmitReportRequest {
+                idempotency_key: "s-qmg-1".to_owned(),
+                task_id: "t-qmg-1".to_owned(),
+                assignment_id: "a-qmg-1".to_owned(),
+                delivery_id: "d-qmg-1".to_owned(),
+                report_kind: ReportKind::Delivery,
+                checked_revision: rev.clone(),
+                pr_hint: None,
+                checks: vec![],
+                evidence_refs: vec![],
+                unverified_parts: vec![],
+                summary: "gen 1 delivery while owner at gen 2".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 2_000,
+            },
+        )
+        .expect("older gen 1 task must still submit cleanly while owner is at gen 2");
+    service
+        .submit_report(
+            &worker_caller(ws, tb2, Some(repo.path())),
+            SubmitReportRequest {
+                idempotency_key: "s-qmg-2".to_owned(),
+                task_id: "t-qmg-2".to_owned(),
+                assignment_id: "a-qmg-2".to_owned(),
+                delivery_id: "d-qmg-2".to_owned(),
+                report_kind: ReportKind::Delivery,
+                checked_revision: rev,
+                pr_hint: None,
+                checks: vec![],
+                evidence_refs: vec![],
+                unverified_parts: vec![],
+                summary: "gen 2 delivery".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 2_100,
+            },
+        )
+        .expect("gen 2 task must submit cleanly");
+}
+
+#[test]
+fn submit_rejects_when_console_changed_before_or_during_lock_wait_and_retry_rejects() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let ws = "ws-qsubc";
+    let old_console = "tab-console-old";
+    let new_console = "tab-console-new";
+    let repo = TempDir::new("qsubc-repo");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/qsubc");
+    let tb = binding("tab-qsubc", AgentKind::Codex, 904, Some("conv-qsubc"), 1, 5);
+    let tab = live_tab(ws, old_console, &tb, repo.path(), "feat/qsubc");
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let service = Arc::new(TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    ));
+
+    service
+        .assign_task(
+            &console_caller(ws, old_console),
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: "a-qsubc-1".to_owned(),
+                task_id: "t-qsubc-1".to_owned(),
+                assignment_id: "a-qsubc-1".to_owned(),
+                worker_tab_id: "tab-qsubc".to_owned(),
+                work_kind: WorkKind::CodeChange,
+                summary: "seed for submit console switch".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("assign");
+
+    let rev = code_rev(repo.path(), "feat/qsubc", &sha);
+    let req = SubmitReportRequest {
+        idempotency_key: "s-qsubc-1".to_owned(),
+        task_id: "t-qsubc-1".to_owned(),
+        assignment_id: "a-qsubc-1".to_owned(),
+        delivery_id: "d-qsubc-1".to_owned(),
+        report_kind: ReportKind::Delivery,
+        checked_revision: rev,
+        pr_hint: None,
+        checks: vec![],
+        evidence_refs: vec![],
+        unverified_parts: vec![],
+        summary: "submit while console switches".to_owned(),
+        claimed_caller_tab_id: None,
+        now_ms: 2_000,
+    };
+
+    // Case A: console changes WHILE waiting for the store lock.
+    let (start_tx, start_rx) = mpsc::channel::<()>();
+    let (queued_tx, queued_rx) = mpsc::channel::<()>();
+    service.store().set_on_write_enter(move || {
+        queued_tx
+            .send(())
+            .expect("signal submit queued on task lock");
+    });
+    let svc_sub = Arc::clone(&service);
+    let tb_sub = tb.clone();
+    let root_sub = repo.path().to_path_buf();
+    let req_thread = req.clone();
+    let lock_res = std::thread::scope(|s| {
+        let handle = s.spawn(move || {
+            start_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wait for lock holder");
+            svc_sub.submit_report(&worker_caller(ws, tb_sub, Some(&root_sub)), req_thread)
+        });
+        service
+            .store()
+            .with_serialized_read(|_| {
+                start_tx.send(()).expect("start queued submit");
+                queued_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("submit reached task lock");
+                owner.mutate_tab("tab-qsubc", |t| {
+                    t.workspace_console_tab_id = Some(new_console.to_owned());
+                });
+                Ok(())
+            })
+            .expect("hold task lock");
+        handle.join().expect("join submit thread")
+    });
+
+    let mut failures = Vec::new();
+    if lock_res.is_ok() {
+        failures.push(
+            "submit_report MUST reject after lock wait when workspace console changed".to_owned(),
+        );
+    }
+    if service
+        .store()
+        .get_delivery("default", "d-qsubc-1")
+        .expect("get delivery")
+        .is_some()
+    {
+        failures.push("rejected submit MUST NOT persist d-qsubc-1".to_owned());
+    }
+    if service.store().has_idempotency_key("s-qsubc-1") {
+        failures.push("rejected submit MUST NOT leave idempotency key s-qsubc-1".to_owned());
+    }
+
+    // Case B: restore original console, submit succeeds; switch console -> same-key retry rejected.
+    owner.mutate_tab("tab-qsubc", |t| {
+        t.workspace_console_tab_id = Some(old_console.to_owned());
+    });
+    if service
+        .store()
+        .get_delivery("default", "d-qsubc-1")
+        .expect("get delivery")
+        .is_none()
+    {
+        let _ = service
+            .submit_report(
+                &worker_caller(ws, tb.clone(), Some(repo.path())),
+                req.clone(),
+            )
+            .expect("valid submit under original console");
+    }
+    owner.mutate_tab("tab-qsubc", |t| {
+        t.workspace_console_tab_id = Some(new_console.to_owned());
+    });
+    if service
+        .submit_report(&worker_caller(ws, tb, Some(repo.path())), req)
+        .is_ok()
+    {
+        failures.push(
+            "same-key submit retry MUST reject after workspace console changed".to_owned(),
+        );
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
