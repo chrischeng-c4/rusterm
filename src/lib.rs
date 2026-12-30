@@ -4142,15 +4142,29 @@ fn window(
                 layout_sessions.save_daemon_layout(state.with(Rusterm::daemon_layout));
             });
         }
+        let (deact_flush_tx, deact_flush_rx) = cx.channel::<profile_view::DeactFlushReply>();
         if let Some(saver) = saver {
             // Runs after every change, but only forwards to the background
             // Saver when the persisted workspace/tab state actually changed.
             let last = std::cell::RefCell::new(kept_for_dedupe);
+            let deact_tx = deact_flush_tx.clone();
             effect(move || {
                 let _part = part("save");
                 let next = state.with(|rusterm| next_if_changed(&mut last.borrow_mut(), rusterm));
                 if let Some(next) = next {
-                    saver.save(next);
+                    let queued_deact = profile_view::take_queued_deactivations();
+                    if queued_deact.is_empty() {
+                        saver.save(next);
+                    } else {
+                        for pid in queued_deact {
+                            profile_view::flush_deactivation(
+                                &saver,
+                                pid,
+                                next.clone(),
+                                deact_tx.clone(),
+                            );
+                        }
+                    }
                 }
             });
         }
@@ -4171,6 +4185,21 @@ fn window(
             mail_hub.seed_pending_deactivations(&startup_pending_deactivations);
         }
         sessions.set_mail_hub(Arc::clone(&mail_hub));
+        {
+            let deact_sessions = Rc::clone(&sessions);
+            cx.receive(deact_flush_rx, move |(seq, profile_id, result)| {
+                if profile_view::take_deactivation_flush(seq, &profile_id) && result.is_ok() {
+                    let still_pending = state.with(|h| {
+                        h.pending_mail_deactivations
+                            .iter()
+                            .any(|id| id == &profile_id)
+                    });
+                    if still_pending {
+                        deact_sessions.deactivate_mail_profile(&profile_id);
+                    }
+                }
+            });
+        }
         cx.receive(mail_deact_ack_rx, move |committed| {
             set_state.update(|h| {
                 h.pending_mail_deactivations

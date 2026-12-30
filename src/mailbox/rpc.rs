@@ -1291,12 +1291,22 @@ fn run_sync_job(
     };
     let pending_deact = pending_root_deactivations(shared.store_dir.as_deref());
     // Never create a mailbox database for windows/users who have not initialized it.
-    // Only `ErrorKind::NotFound` proves absence; permission/IO errors or unexpected
-    // file types keep pending state conservatively.
+    // Missing `format` alone does NOT prove absence: reuse the store-layer check
+    // covering DB, SQLite sidefiles (`-journal`, `-wal`, `-shm`), symlinks, and
+    // permission/IO errors.
     match std::fs::symlink_metadata(store_dir.join(super::foundation::FORMAT_FILE)) {
         Ok(meta) if meta.file_type().is_file() => {}
         Ok(_) => return pending_deact.is_empty(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if crate::local_store::refuse_existing_store_files(
+                &store_dir,
+                super::foundation::FORMAT_FILE,
+                super::foundation::DB_FILE,
+            )
+            .is_err()
+            {
+                return pending_deact.is_empty();
+            }
             shared.ack_lifecycle_gen(gen);
             if !pending_deact.is_empty() {
                 ack_root_deactivations(shared.store_dir.as_deref(), &pending_deact);

@@ -1097,11 +1097,73 @@ fn remove_when_idle(state: Shared, ui: &Ui, idle: bool) -> Action {
                 h.pending_mail_deactivations
                     .push(removed.profile.id.clone());
             }
-            if let Some(s) = &ui {
-                s.deactivate_mail_profile(&removed.profile.id);
-            }
+            enqueue_deactivation_flush(removed.profile.id);
             go(h, Page::Closed)
         })
+    })
+}
+
+pub(crate) type DeactFlushReply = (u64, String, Result<(), String>);
+
+const DEACT_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+thread_local! {
+    static QUEUED_DEACT_FLUSHES: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static PENDING_DEACT_FLUSHES: std::cell::RefCell<std::collections::HashMap<String, u64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn enqueue_deactivation_flush(profile_id: String) {
+    QUEUED_DEACT_FLUSHES.with(|q| {
+        let mut list = q.borrow_mut();
+        if !list.contains(&profile_id) {
+            list.push(profile_id);
+        }
+    });
+}
+
+pub(crate) fn take_queued_deactivations() -> Vec<String> {
+    QUEUED_DEACT_FLUSHES.with(|q| std::mem::take(&mut *q.borrow_mut()))
+}
+
+pub(crate) fn flush_deactivation(
+    saver: &crate::store::Saver,
+    profile_id: String,
+    saved: crate::store::Saved,
+    answer: Sender<DeactFlushReply>,
+) {
+    static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+    PENDING_DEACT_FLUSHES.with(|map| {
+        map.borrow_mut().insert(profile_id.clone(), seq);
+    });
+    let (done, result) = std::sync::mpsc::channel();
+    saver.flush(saved, done);
+    let _ = std::thread::Builder::new()
+        .name("mail-deact-flush-wait".into())
+        .spawn(move || {
+            use std::sync::mpsc::RecvTimeoutError;
+            let outcome = result.recv_timeout(DEACT_FLUSH_WAIT).unwrap_or_else(|err| {
+                Err(match err {
+                    RecvTimeoutError::Timeout => "writing workspaces took too long",
+                    RecvTimeoutError::Disconnected => "the workspace saver has ended",
+                }
+                .to_owned())
+            });
+            answer.send((seq, profile_id, outcome));
+        });
+}
+
+pub(crate) fn take_deactivation_flush(seq: u64, profile_id: &str) -> bool {
+    PENDING_DEACT_FLUSHES.with(|map| {
+        let mut map = map.borrow_mut();
+        if map.get(profile_id) == Some(&seq) {
+            map.remove(profile_id);
+            true
+        } else {
+            false
+        }
     })
 }
 
