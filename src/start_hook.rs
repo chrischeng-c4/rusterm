@@ -381,7 +381,17 @@ mod tests {
         for (folder, agent) in [(&claude, "claude"), (&others, "agy"), (&others, "codex")] {
             let got: Value = serde_json::from_str(&run(folder, agent, &TAB)).unwrap();
             let text = match agent {
-                "agy" => &got["injectSteps"][0]["systemMessage"]["systemMessage"],
+                "agy" => {
+                    let text = got["injectSteps"][0]["systemMessage"]["systemMessage"]
+                        .as_str()
+                        .unwrap();
+                    assert!(text.starts_with(crate::cli::AGENT_BRIEF));
+                    assert!(
+                        text.contains("outside of the sandbox"),
+                        "agy start text must explain sandbox failures: {text}"
+                    );
+                    continue;
+                }
                 _ => {
                     assert_eq!(got["hookSpecificOutput"]["hookEventName"], "SessionStart");
                     &got["hookSpecificOutput"]["additionalContext"]
@@ -733,9 +743,16 @@ mod tests {
             .as_str()
             .unwrap();
         let agy_out: Value = serde_json::from_str(&run_sh(agy_cmd, &TAB)).unwrap();
-        assert_eq!(
-            agy_out["injectSteps"][0]["systemMessage"]["systemMessage"],
-            crate::cli::AGENT_BRIEF
+        let agy_text = agy_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(agy_text.starts_with(crate::cli::AGENT_BRIEF));
+        assert!(
+            agy_text.contains("git")
+                && agy_text.contains("gh")
+                && agy_text.contains("rusterm")
+                && agy_text.contains("outside of the sandbox"),
+            "{agy_text}"
         );
         fs::remove_dir_all(root).unwrap();
     }

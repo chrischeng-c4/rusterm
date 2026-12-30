@@ -17,6 +17,7 @@ extern crate self as rusterm;
 
 mod agy_resume;
 mod agy_scan;
+mod agy_shell;
 #[cfg(test)]
 mod agy_tab_tests;
 mod app_rush;

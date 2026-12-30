@@ -3158,3 +3158,102 @@ fn tab_open_agent_timeout_does_not_retry_and_cleans_launch_dir() {
     assert!(!late.status.success());
     assert!(!world.dir.join("out/args").exists());
 }
+
+/// (#456) Stand-in `agy` run through `wt exec`: leaves Rush's shim folder out
+/// of `PATH` (including a symlinked second spelling) and resets `SHELL` only
+/// when it points into the shim folder, unless settings allow both folders or
+/// `RUSH_SHIM_DIR` is unset. `claude` and `codex` are never changed.
+#[test]
+fn wt_exec_leaves_rush_out_of_agy_path_without_read_rules() {
+    let dir = Dir::new();
+    let home = dir.join("home");
+    let agy_settings_dir = home.join(".gemini/antigravity-cli");
+    fs::create_dir_all(&agy_settings_dir).unwrap();
+    let shims = home.join(".rusterm/rush/shims");
+    let shims_alias = dir.join("shims-alias");
+    let real_bin = home.join(".rusterm/rush/bin/0.9.4");
+    let bin = dir.join("bin");
+    let tail = dir.join("tail");
+    fs::create_dir_all(&shims).unwrap();
+    fs::create_dir_all(&real_bin).unwrap();
+    fs::create_dir_all(&tail).unwrap();
+    symlink(&shims, &shims_alias).unwrap();
+    let rush = real_bin.join("rush");
+    script(&rush, "exit 0");
+    symlink(&rush, shims.join("zsh")).unwrap();
+
+    let print_env = r#"printf '%s' "$PATH" > "$OUT/path"
+printf '%s' "${SHELL-unset}" > "$OUT/shell""#;
+    script(&bin.join("agy"), print_env);
+    script(&bin.join("claude"), print_env);
+    script(&bin.join("codex"), print_env);
+
+    let full_path = std::env::join_paths([&shims, &bin, &shims_alias, &tail]).unwrap();
+    let expected_stripped = std::env::join_paths([&bin, &tail]).unwrap();
+
+    let run_exec = |agent: &str, shim_dir: Option<&Path>, shell: &str| {
+        let out = dir.join("out");
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir_all(&out).unwrap();
+        let launch = dir.join(&format!("launch-{agent}"));
+        let _ = fs::remove_dir_all(&launch);
+        fs::create_dir_all(&launch).unwrap();
+        fs::write(launch.join("agent"), agent).unwrap();
+        fs::write(launch.join("launch.json"), "[]").unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rusterm"));
+        cmd.args(["wt", "exec"])
+            .arg(&launch)
+            .alone()
+            .env("HOME", &home)
+            .env("OUT", &out)
+            .env("PATH", &full_path)
+            .env("SHELL", shell)
+            .env("RUSH_LOGIN_SHELL", "/bin/bash");
+        if let Some(sd) = shim_dir {
+            cmd.env("RUSH_SHIM_DIR", sd);
+        }
+        let status = cmd.status().unwrap();
+        assert!(status.success(), "{agent} exited with {status}");
+        (
+            fs::read_to_string(out.join("path")).unwrap(),
+            fs::read_to_string(out.join("shell")).unwrap(),
+        )
+    };
+
+    // 1. agy with RUSH_SHIM_DIR, no settings -> strips both spellings, resets SHELL.
+    let (got_path, got_shell) = run_exec("agy", Some(&shims), shims.join("rush").to_str().unwrap());
+    assert_eq!(got_path, expected_stripped.to_string_lossy());
+    assert_eq!(got_shell, "/bin/bash");
+
+    // 2. agy with SHELL outside shims -> strips PATH, keeps SHELL.
+    let (got_path, got_shell) = run_exec("agy", Some(&shims), "/bin/sh");
+    assert_eq!(got_path, expected_stripped.to_string_lossy());
+    assert_eq!(got_shell, "/bin/sh");
+
+    // 3. agy without RUSH_SHIM_DIR -> unchanged.
+    let (got_path, got_shell) = run_exec("agy", None, shims.join("rush").to_str().unwrap());
+    assert_eq!(got_path, full_path.to_string_lossy());
+    assert_eq!(got_shell, shims.join("rush").to_string_lossy());
+
+    // 4. claude and codex with no settings -> unchanged.
+    for other in ["claude", "codex"] {
+        let (got_path, got_shell) =
+            run_exec(other, Some(&shims), shims.join("rush").to_str().unwrap());
+        assert_eq!(got_path, full_path.to_string_lossy(), "{other}");
+        assert_eq!(got_shell, shims.join("rush").to_string_lossy(), "{other}");
+    }
+
+    // 5. agy with allow rules for both folders -> unchanged.
+    let allow = json!({
+        "permissions": {
+            "allow": [
+                format!("read_file({})", shims.display()),
+                format!("read_file({})", real_bin.display()),
+            ]
+        }
+    });
+    fs::write(agy_settings_dir.join("settings.json"), allow.to_string()).unwrap();
+    let (got_path, got_shell) = run_exec("agy", Some(&shims), shims.join("rush").to_str().unwrap());
+    assert_eq!(got_path, full_path.to_string_lossy());
+    assert_eq!(got_shell, shims.join("rush").to_string_lossy());
+}
