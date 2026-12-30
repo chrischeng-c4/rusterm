@@ -12700,4 +12700,185 @@ mod tests {
             "save #{fail_on_call} failure inside deliver_due_once must revoke supports_loop_gate"
         );
     }
+
+    #[test]
+    fn loop_list_queued_command_rejected_immediately_on_shutdown_while_worker_blocked() {
+        use crate::loops::{
+            CallerContext, LoopClock, LoopError, LoopSnapshot, LoopStore, SnapshotLoadResult,
+        };
+
+        struct EmptyMemoryStore;
+        impl LoopStore for EmptyMemoryStore {
+            fn load(&self) -> Result<SnapshotLoadResult, LoopError> {
+                Ok(SnapshotLoadResult {
+                    snapshot: LoopSnapshot {
+                        version: 2,
+                        ..LoopSnapshot::default()
+                    },
+                    corrupt_backup: None,
+                    warning: None,
+                })
+            }
+            fn save(&self, _snapshot: &LoopSnapshot) -> Result<(), LoopError> {
+                Ok(())
+            }
+        }
+
+        struct BlockingClock {
+            block_armed: AtomicBool,
+            entered: Mutex<bool>,
+            entered_cv: Condvar,
+            released: Mutex<bool>,
+            released_cv: Condvar,
+        }
+        impl BlockingClock {
+            fn new() -> Self {
+                Self {
+                    block_armed: AtomicBool::new(false),
+                    entered: Mutex::new(false),
+                    entered_cv: Condvar::new(),
+                    released: Mutex::new(false),
+                    released_cv: Condvar::new(),
+                }
+            }
+            fn arm_block(&self) {
+                self.block_armed.store(true, Ordering::Release);
+            }
+            fn wait_entered(&self, timeout: Duration) -> bool {
+                let deadline = Instant::now() + timeout;
+                let mut g = self.entered.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*g {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return false;
+                    }
+                    g = self
+                        .entered_cv
+                        .wait_timeout(g, deadline - now)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+                true
+            }
+            fn release(&self) {
+                let mut g = self.released.lock().unwrap_or_else(PoisonError::into_inner);
+                *g = true;
+                self.released_cv.notify_all();
+            }
+        }
+        impl LoopClock for BlockingClock {
+            fn now_ms(&self) -> u64 {
+                if self.block_armed.swap(false, Ordering::AcqRel) {
+                    {
+                        let mut g = self.entered.lock().unwrap_or_else(PoisonError::into_inner);
+                        *g = true;
+                        self.entered_cv.notify_all();
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut g = self.released.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*g {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        g = self
+                            .released_cv
+                            .wait_timeout(g, deadline - now)
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0;
+                    }
+                }
+                100_000
+            }
+        }
+
+        struct ReleaseOnDrop(Arc<BlockingClock>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        let state = Arc::new(DaemonState::new());
+        let clock = Arc::new(BlockingClock::new());
+        let store: Arc<dyn LoopStore> = Arc::new(EmptyMemoryStore);
+        let handle = state.attach_loop_scheduler(store, Arc::clone(&clock) as Arc<dyn LoopClock>);
+        let _release_guard = ReleaseOnDrop(Arc::clone(&clock));
+
+        // Wait until scheduler is ready and parked.
+        let ready_deadline = Instant::now() + Duration::from_secs(3);
+        while !state.is_loop_scheduler_ready() {
+            assert!(
+                Instant::now() < ready_deadline,
+                "scheduler did not become ready"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            handle.wait_until_parked(Duration::from_secs(3)),
+            "scheduler did not park before arming BlockingClock"
+        );
+
+        // Arm the one-shot block inside now_ms(), then wake the worker.
+        clock.arm_block();
+        handle.wake();
+        let worker_entered = clock.wait_entered(Duration::from_secs(3));
+
+        // While worker is strictly blocked inside now_ms():
+        let sched = state
+            .loop_scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .expect("scheduler slot must exist");
+        let caller = CallerContext {
+            channel: crate::instance_name().into(),
+            profile: "default".into(),
+            verified: true,
+        };
+        let reply: LoopReplySlot<Vec<crate::loops::LoopRecord>> =
+            Arc::new((Mutex::new(None), Condvar::new()));
+        let queued_res = sched.enqueue_command(LoopCommand::List {
+            caller: caller.clone(),
+            tab_id: None,
+            reply: Arc::clone(&reply),
+        });
+
+        state.shutdown();
+
+        // Check replies/rejection WHILE worker is still blocked in now_ms().
+        let wait_res = wait_loop_reply(&reply, Duration::from_millis(500));
+        let gate_after_shutdown = state.is_loop_scheduler_ready();
+        let late_reply: LoopReplySlot<Vec<crate::loops::LoopRecord>> =
+            Arc::new((Mutex::new(None), Condvar::new()));
+        let late_enqueue = sched.enqueue_command(LoopCommand::List {
+            caller,
+            tab_id: None,
+            reply: late_reply,
+        });
+
+        // Always release barrier and stop/join worker before asserting.
+        clock.release();
+        handle.stop_and_join();
+
+        assert!(worker_entered, "worker must enter BlockingClock::now_ms()");
+        assert!(
+            queued_res.is_ok(),
+            "first LoopCommand::List must enqueue cleanly before shutdown (got {queued_res:?})"
+        );
+        assert!(
+            !gate_after_shutdown,
+            "supports_loop_gate must be false immediately after shutdown"
+        );
+        assert!(
+            late_enqueue.is_err(),
+            "new enqueue after shutdown must be rejected immediately"
+        );
+        match wait_res {
+            Err(ref msg) if msg.contains("stopping") => {}
+            other => panic!(
+                "queued LoopCommand::List must be rejected immediately with scheduler stopping while worker is blocked (got {other:?})"
+            ),
+        }
+    }
 }
