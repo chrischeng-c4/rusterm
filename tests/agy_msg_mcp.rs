@@ -744,3 +744,170 @@ fn general_mcp_keeps_existing_surface_and_rejects_unknown_flags() {
     assert!(bad.stdout.is_empty(), "stdout={:?}", bad.stdout);
     assert!(bad.stderr.contains("error:"), "stderr={:?}", bad.stderr);
 }
+
+#[test]
+fn send_only_derives_verified_from_session_id_and_workspace_scope() {
+    let dir = PrivateDir::new("sid");
+    let fake_home = dir.home();
+    let sock = RecordingSocket::start(dir.socket(), |req| {
+        Reply::Json(json!({
+            "id": req["id"],
+            "ok": true,
+            "result": {
+                "deliveries": [
+                    {
+                        "id": 7,
+                        "session_id": 7,
+                        "workspace": "demo",
+                        "status": "delivered"
+                    }
+                ]
+            }
+        }))
+    });
+    let sock_str = sock.path.to_str().unwrap().to_owned();
+
+    let out = run_mcp(
+        &["mcp", "--send-only"],
+        &fake_home,
+        &bound_env(&sock_str),
+        &[
+            init_request(1),
+            tool_call(
+                2,
+                "rusterm_send_message",
+                json!({ "to": "unique-tab", "message": "reply" }),
+            ),
+        ],
+    );
+    let recorded = sock.finish();
+
+    assert!(
+        out.status.success(),
+        "expected exit 0, got {:?}; stderr={:?}",
+        out.status,
+        out.stderr
+    );
+    assert_eq!(recorded.len(), 1, "expected exactly 1 RPC: {recorded:#?}");
+    let params = &recorded[0]["params"];
+    assert_eq!(
+        params["_caller"],
+        json!({"session_id": 42, "profile_id": "synthetic-profile"})
+    );
+    // `rpc_msg_send` derives `[Message from <tab> (#id)]` from `from_session_id`,
+    // never from `_caller` alone. `from_label` must stay unset so tab renames
+    // remain accurate.
+    assert_eq!(
+        params["from_session_id"], 42,
+        "missing derived from_session_id: {params:#?}"
+    );
+    assert_eq!(
+        params["caller_workspace"], "demo",
+        "missing derived caller_workspace: {params:#?}"
+    );
+    assert!(
+        params.get("from_label").is_none(),
+        "must not hardcode from_label: {params:#?}"
+    );
+}
+
+#[test]
+fn send_only_rejects_broadcast_blank_and_multiline_targets_without_socket_writes() {
+    let dir = PrivateDir::new("bcast");
+    let fake_home = dir.home();
+    let sock = RecordingSocket::start(dir.socket(), |req| {
+        Reply::Json(json!({"id": req["id"], "ok": true, "result": {}}))
+    });
+    let sock_str = sock.path.to_str().unwrap().to_owned();
+
+    let bad_targets = ["@all", " @all ", "@ALL", "", "   ", "\t\n", "tab-a\ntab-b"];
+    let mut requests = vec![init_request(1)];
+    for (idx, target) in bad_targets.iter().enumerate() {
+        requests.push(tool_call(
+            (idx + 2) as u64,
+            "rusterm_send_message",
+            json!({ "to": target, "message": "hello" }),
+        ));
+    }
+
+    let out = run_mcp(
+        &["mcp", "--send-only"],
+        &fake_home,
+        &bound_env(&sock_str),
+        &requests,
+    );
+    let recorded = sock.finish();
+
+    assert!(
+        out.status.success(),
+        "expected exit 0, got {:?}; stderr={:?}",
+        out.status,
+        out.stderr
+    );
+    assert!(
+        recorded.is_empty(),
+        "broadcast/blank targets must never write to socket: {recorded:#?}"
+    );
+
+    for (idx, target) in bad_targets.iter().enumerate() {
+        let resp = response_by_id(&out.responses, (idx + 2) as u64);
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "target {target:?} must be refused: {resp:#?}"
+        );
+        assert_eq!(
+            resp["result"]["structuredContent"]["outcome"], "not_done",
+            "target {target:?} must report not_done: {resp:#?}"
+        );
+        if let Some(text) = resp["result"]["content"][0]["text"].as_str() {
+            assert_no_fallback_command(text);
+        }
+    }
+}
+
+#[test]
+fn send_only_ignores_tools_call_notification_without_id() {
+    let dir = PrivateDir::new("notif");
+    let fake_home = dir.home();
+    let sock = RecordingSocket::start(dir.socket(), |req| {
+        Reply::Json(json!({"id": req["id"], "ok": true, "result": {}}))
+    });
+    let sock_str = sock.path.to_str().unwrap().to_owned();
+
+    let out = run_mcp(
+        &["mcp", "--send-only"],
+        &fake_home,
+        &bound_env(&sock_str),
+        &[
+            init_request(1),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {
+                    "name": "rusterm_send_message",
+                    "arguments": { "to": "unique-tab", "message": "should not send" }
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+        ],
+    );
+    let recorded = sock.finish();
+
+    assert!(
+        out.status.success(),
+        "expected exit 0, got {:?}; stderr={:?}",
+        out.status,
+        out.stderr
+    );
+    assert!(
+        recorded.is_empty(),
+        "tools/call notification without id must never write to socket: {recorded:#?}"
+    );
+    assert_eq!(
+        out.responses.len(),
+        2,
+        "only initialize and ping should receive responses: {:#?}",
+        out.responses
+    );
+    assert!(response_by_id(&out.responses, 2)["result"].is_object());
+}
