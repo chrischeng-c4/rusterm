@@ -23007,4 +23007,339 @@ while time.monotonic() < deadline:
         );
         assert_eq!(got_pb, expected_pb);
     }
+
+    #[test]
+    fn direct_daemon_transport_hcs_busy_rejects_without_buffering_or_replay() {
+        use crate::daemon_client::{DaemonClient, DaemonSessionTransport};
+        use crate::transport::SessionTransport;
+
+        let (dir, _unused) = alloc_private_loop_store_dir("direct-hcs-busy");
+        let sock = dir.join("pty.sock");
+        let rx_log = dir.join("rx.bin");
+        let server = DaemonServer::start(&sock).expect("start private daemon");
+        let banner = "\x1b]7501;app=claude-code:state=done\x07\x1b[?2004hREADY\r\n";
+        let info = spawn_wire_capture_session(server.state(), &rx_log, banner);
+        wait_wire_capture_ready(server.state(), info.id, true);
+        let client = Arc::new(DaemonClient::connect(&sock).expect("connect daemon"));
+        let transport = DaemonSessionTransport::new(client, info.id);
+        let seq_before = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+
+        let guard = server
+            .state()
+            .try_acquire_loop_delivery_lock(info.id)
+            .expect("acquire loop delivery lock");
+        let done_calls = Arc::new(Mutex::new(Vec::new()));
+        let done_cb = Arc::clone(&done_calls);
+        let paste = crate::input::paste("echo busy", true);
+        let res = transport.write_human_command_checked(
+            paste.len(),
+            Box::new(move |_| {
+                vec![
+                    (Duration::ZERO, b"!".to_vec()),
+                    (Duration::from_millis(35), paste),
+                    (Duration::from_millis(20), b"\r".to_vec()),
+                ]
+            }),
+            Box::new(move |ok| done_cb.lock().unwrap().push(ok)),
+        );
+        transport
+            .write_user(b"k")
+            .expect("ordinary write_user must buffer while busy");
+        let rx_while_locked = fs::read(&rx_log).unwrap_or_default();
+        drop(guard);
+
+        let dl = Instant::now() + Duration::from_secs(2);
+        while !fs::read(&rx_log).unwrap_or_default().contains(&b'k') && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let seq_after = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+        server.shutdown();
+        let rx_bytes = fs::read(&rx_log).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+
+        let done = done_calls.lock().unwrap().clone();
+        assert!(
+            res.is_err(),
+            "direct write_human_command_checked must reject when delivery lock is busy (res={res:?}, done={done:?}, rx_while_locked={rx_while_locked:?}, rx_bytes={rx_bytes:?}, seq_before={seq_before}, seq_after={seq_after})"
+        );
+        assert_eq!(done, vec![false]);
+        assert!(
+            rx_while_locked.is_empty(),
+            "zero bytes may reach PTY while locked (got {rx_while_locked:?})"
+        );
+        assert_eq!(
+            rx_bytes, b"k",
+            "command bytes must not be buffered or replayed; only ordinary key 'k' may replay"
+        );
+        assert_eq!(seq_after, seq_before + 1);
+    }
+
+    #[test]
+    fn direct_daemon_transport_hcs_unheld_sends_exact_steps_and_empty_noop() {
+        use crate::daemon_client::{DaemonClient, DaemonSessionTransport};
+        use crate::loops::LoopTabPort;
+        use crate::transport::SessionTransport;
+
+        let (dir, _unused) = alloc_private_loop_store_dir("direct-hcs-ok");
+        let sock = dir.join("pty.sock");
+        let rx_log = dir.join("rx.bin");
+        let server = DaemonServer::start(&sock).expect("start private daemon");
+        let banner = "\x1b]7501;app=claude-code:state=done\x07\x1b[?2004hREADY\r\n";
+        let info = spawn_wire_capture_session(server.state(), &rx_log, banner);
+        let obs_before = wait_wire_capture_ready(server.state(), info.id, true);
+        let port = server.state().loop_tab_port(info.id).expect("port");
+        let client = Arc::new(DaemonClient::connect(&sock).expect("connect daemon"));
+        let transport = DaemonSessionTransport::new(client, info.id);
+        let seq_before = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+
+        let empty_done = Arc::new(Mutex::new(Vec::new()));
+        let empty_cb = Arc::clone(&empty_done);
+        let empty_res = transport.write_human_command_checked(
+            0,
+            Box::new(|_| Vec::new()),
+            Box::new(move |ok| empty_cb.lock().unwrap().push(ok)),
+        );
+        let seq_after_empty = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+        let obs_after_empty = port.observe();
+
+        let paste = crate::input::paste("echo ok", true);
+        let mut expected = vec![b'!'];
+        expected.extend_from_slice(&paste);
+        expected.push(b'\r');
+        let ok_done = Arc::new(Mutex::new(Vec::new()));
+        let ok_cb = Arc::clone(&ok_done);
+        let ok_res = transport.write_human_command_checked(
+            paste.len(),
+            Box::new(move |_| {
+                vec![
+                    (Duration::ZERO, b"!".to_vec()),
+                    (Duration::from_millis(35), paste),
+                    (Duration::from_millis(20), b"\r".to_vec()),
+                ]
+            }),
+            Box::new(move |ok| ok_cb.lock().unwrap().push(ok)),
+        );
+        let dl = Instant::now() + Duration::from_secs(2);
+        while fs::read(&rx_log).unwrap_or_default().len() < expected.len() && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let seq_after = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+        let obs_after = port.observe();
+        server.shutdown();
+        let rx_bytes = fs::read(&rx_log).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(obs_before.previous_turn_completed);
+        assert!(empty_res.is_ok());
+        assert_eq!(*empty_done.lock().unwrap(), vec![false]);
+        assert_eq!(seq_after_empty, seq_before);
+        assert!(obs_after_empty.previous_turn_completed);
+
+        assert!(ok_res.is_ok());
+        assert_eq!(*ok_done.lock().unwrap(), vec![true]);
+        assert_eq!(rx_bytes, expected);
+        assert_eq!(seq_after, seq_before + 3);
+        assert!(!obs_after.previous_turn_completed);
+    }
+
+    #[test]
+    fn direct_daemon_transport_hcs_legacy_hello_false_refuses_without_writes() {
+        use crate::daemon_client::{DaemonClient, DaemonSessionTransport};
+        use crate::transport::SessionTransport;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let (dir, _unused) = alloc_private_loop_store_dir("direct-hcs-legacy");
+        let real = dir.join("real.sock");
+        let proxy_sock = dir.join("proxy.sock");
+        let rx_log = dir.join("rx.bin");
+        let server = DaemonServer::start(&real).expect("start private daemon");
+        let banner = "\x1b]7501;app=claude-code:state=done\x07\x1b[?2004hREADY\r\n";
+        let info = spawn_wire_capture_session(server.state(), &rx_log, banner);
+        wait_wire_capture_ready(server.state(), info.id, true);
+        let seq_before = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let wu_count = Arc::new(AtomicUsize::new(0));
+        let hcs_count = Arc::new(AtomicUsize::new(0));
+        let listener = UnixListener::bind(&proxy_sock).expect("bind private proxy");
+        listener.set_nonblocking(true).expect("nonblocking proxy");
+        let real_bg = real.clone();
+        let stop_bg = Arc::clone(&stop);
+        let wu_bg = Arc::clone(&wu_count);
+        let hcs_bg = Arc::clone(&hcs_count);
+        let proxy = thread::spawn(move || {
+            let mut workers = Vec::new();
+            let dl = Instant::now() + Duration::from_secs(10);
+            while !stop_bg.load(Ordering::Acquire) && Instant::now() < dl {
+                match listener.accept() {
+                    Ok((c, _)) => {
+                        let Ok(s) = UnixStream::connect(&real_bg) else {
+                            break;
+                        };
+                        let _ = c.set_nonblocking(false);
+                        let _ = s.set_nonblocking(false);
+                        let _ = c.set_read_timeout(Some(Duration::from_millis(250)));
+                        let _ = c.set_write_timeout(Some(Duration::from_secs(2)));
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
+                        let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+                        let stop_w = Arc::clone(&stop_bg);
+                        let wu_w = Arc::clone(&wu_bg);
+                        let hcs_w = Arc::clone(&hcs_bg);
+                        workers.push(thread::spawn(move || {
+                            let (Ok(cr), Ok(sr)) = (c.try_clone(), s.try_clone()) else {
+                                return;
+                            };
+                            let (mut cr, mut sr) = (BufReader::new(cr), BufReader::new(sr));
+                            let (mut cw, mut sw) = (c, s);
+                            let (mut req, mut ans) = (String::new(), String::new());
+                            while !stop_w.load(Ordering::Acquire) && Instant::now() < dl {
+                                req.clear();
+                                ans.clear();
+                                match cr.read_line(&mut req) {
+                                    Ok(0) => return,
+                                    Ok(_) => {}
+                                    Err(e)
+                                        if matches!(
+                                            e.kind(),
+                                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => return,
+                                }
+                                if req.contains(r#""op":"write_user""#) {
+                                    wu_w.fetch_add(1, Ordering::SeqCst);
+                                } else if req.contains(r#""op":"write_human_command_steps""#) {
+                                    hcs_w.fetch_add(1, Ordering::SeqCst);
+                                }
+                                if sw.write_all(req.as_bytes()).is_err() {
+                                    return;
+                                }
+                                loop {
+                                    if stop_w.load(Ordering::Acquire) || Instant::now() >= dl {
+                                        return;
+                                    }
+                                    match sr.read_line(&mut ans) {
+                                        Ok(0) => return,
+                                        Ok(_) => break,
+                                        Err(e)
+                                            if matches!(
+                                                e.kind(),
+                                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                            ) =>
+                                        {
+                                            continue;
+                                        }
+                                        Err(_) => return,
+                                    }
+                                }
+                                if req.contains(r#""op":"hello""#) {
+                                    ans = ans.replace(
+                                        r#""supports_human_command_steps":true"#,
+                                        r#""supports_human_command_steps":false"#,
+                                    );
+                                }
+                                if cw.write_all(ans.as_bytes()).is_err() {
+                                    return;
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            stop_bg.store(true, Ordering::Release);
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+        struct ProxyGuard {
+            stop: Arc<AtomicBool>,
+            handle: Option<thread::JoinHandle<()>>,
+        }
+        impl Drop for ProxyGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        let mut _pg = ProxyGuard {
+            stop: Arc::clone(&stop),
+            handle: Some(proxy),
+        };
+
+        let client = Arc::new(DaemonClient::connect(&proxy_sock).expect("connect proxy"));
+        let transport = DaemonSessionTransport::new(client, info.id);
+        let done_calls = Arc::new(Mutex::new(Vec::new()));
+        let done_cb = Arc::clone(&done_calls);
+        let paste = crate::input::paste("echo legacy", true);
+        let res = transport.write_human_command_checked(
+            paste.len(),
+            Box::new(move |_| {
+                vec![
+                    (Duration::ZERO, b"!".to_vec()),
+                    (Duration::from_millis(35), paste),
+                    (Duration::from_millis(20), b"\r".to_vec()),
+                ]
+            }),
+            Box::new(move |ok| done_cb.lock().unwrap().push(ok)),
+        );
+        let seq_after = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+        drop(transport);
+        _pg.stop.store(true, Ordering::Release);
+        if let Some(h) = _pg.handle.take() {
+            let _ = h.join();
+        }
+        server.shutdown();
+        let rx_bytes = fs::read(&rx_log).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+
+        let done = done_calls.lock().unwrap().clone();
+        let wu = wu_count.load(Ordering::SeqCst);
+        let hcs = hcs_count.load(Ordering::SeqCst);
+        assert!(
+            res.is_err(),
+            "direct write_human_command_checked must refuse when supports_human_command_steps=false (res={res:?}, done={done:?}, wu={wu}, hcs={hcs}, rx_bytes={rx_bytes:?}, seq_before={seq_before}, seq_after={seq_after})"
+        );
+        assert_eq!(done, vec![false]);
+        assert_eq!(wu, 0);
+        assert_eq!(hcs, 0);
+        assert!(rx_bytes.is_empty());
+        assert_eq!(seq_after, seq_before);
+    }
 }
