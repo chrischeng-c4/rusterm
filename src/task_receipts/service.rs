@@ -3,16 +3,19 @@
 use super::model::{
     bindings_match_lifecycle, canonical_work_root, strict_ids_equal, validate_binding,
     validate_hex_digest, validate_id, validate_text, AssignRequest, CallerContext, CallerRole,
-    CheckedRevision, DecisionRecord, DeliveryRecord, ReceiptError, ReportKind, ReviewRequest,
-    ReviewVerdict, SubmitReportRequest, TaskRecord, TaskState, WorkerTargetContext,
+    CheckedRevision, DecisionRecord, DeliveryRecord, LiveTargetResolver, LiveTargetState,
+    ReceiptError, ReportKind, ReviewRequest, ReviewVerdict, SubmitReportRequest, TabBinding,
+    TaskRecord, TaskState, WorkerTargetContext,
 };
 use super::store::{IdempotencyEntry, IdempotencyRecord, ReceiptStore};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::sync::Arc;
 
 pub struct TaskReceiptService<S> {
     store: S,
+    live_target_resolver: Option<Arc<dyn LiveTargetResolver>>,
 }
 
 fn canonical_fingerprint<T: Serialize>(value: &T) -> Result<String, ReceiptError> {
@@ -77,9 +80,80 @@ fn verify_revision_work_root(
     Ok(())
 }
 
+fn verify_live_target_scope_and_root(
+    live: &LiveTargetState,
+    expected_profile: &str,
+    expected_workspace: &str,
+    expected_tab_id: &str,
+    expected_work_root: &Path,
+) -> Result<(), ReceiptError> {
+    if !strict_ids_equal(Some(&live.profile_id), Some(expected_profile))
+        || !strict_ids_equal(Some(&live.workspace_key), Some(expected_workspace))
+        || !strict_ids_equal(Some(&live.tab_id), Some(expected_tab_id))
+    {
+        return Err(ReceiptError::CallerIdentityMismatch);
+    }
+    let live_root = canonical_work_root(&live.work_root)?;
+    if live_root != expected_work_root {
+        return Err(ReceiptError::UntrustedWorkRoot);
+    }
+    Ok(())
+}
+
+fn verify_live_target_instance(
+    live: &LiveTargetState,
+    expected_binding: &TabBinding,
+) -> Result<(), ReceiptError> {
+    if live.tab_reopen_epoch == 0 || live.tab_reopen_epoch != expected_binding.tab_reopen_epoch {
+        return Err(ReceiptError::UnknownIdentity);
+    }
+    let live_instance = live
+        .live_instance
+        .as_ref()
+        .ok_or(ReceiptError::UnknownIdentity)?;
+    if live_instance.shell_pid == 0
+        || live_instance.shell_started_us == 0
+        || live_instance.agent_pid == 0
+        || live_instance.agent_started_us == 0
+        || live_instance.agent_kind != expected_binding.instance.agent_kind
+        || live_instance.shell_pid != expected_binding.instance.shell_pid
+        || live_instance.shell_started_us != expected_binding.instance.shell_started_us
+        || live_instance.agent_pid != expected_binding.instance.agent_pid
+        || live_instance.agent_started_us != expected_binding.instance.agent_started_us
+    {
+        return Err(ReceiptError::UnknownIdentity);
+    }
+    let Some(live_conv) = live_instance.conversation_id.as_deref() else {
+        return Err(ReceiptError::UnknownIdentity);
+    };
+    validate_id(live_conv)?;
+    if !strict_ids_equal(
+        Some(live_conv),
+        expected_binding.instance.conversation_id.as_deref(),
+    ) {
+        return Err(ReceiptError::UnknownIdentity);
+    }
+    Ok(())
+}
+
 impl<S: ReceiptStore> TaskReceiptService<S> {
     pub fn new(store: S) -> Self {
-        Self { store }
+        Self {
+            store,
+            live_target_resolver: None,
+        }
+    }
+
+    pub fn new_with_live_resolver(store: S, resolver: Arc<dyn LiveTargetResolver>) -> Self {
+        Self {
+            store,
+            live_target_resolver: Some(resolver),
+        }
+    }
+
+    pub fn with_live_target_resolver(mut self, resolver: Arc<dyn LiveTargetResolver>) -> Self {
+        self.live_target_resolver = Some(resolver);
+        self
     }
 
     pub fn store(&self) -> &S {
@@ -134,17 +208,46 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
             .ok_or(ReceiptError::UntrustedWorkRoot)
             .and_then(canonical_work_root)?;
 
+        // Fail closed when no server-owned live target resolver is configured.
+        let resolver = self
+            .live_target_resolver
+            .as_ref()
+            .ok_or(ReceiptError::UnknownIdentity)?;
+
         let fp = canonical_fingerprint(&(&req, &server_work_root, target_binding))?;
 
         self.store.with_write_tx(|snap| {
-            if let Some(cached) = snap.check_idempotency(
+            // Re-verify live worker state AFTER acquiring the store lock (store -> owner order).
+            // Resolver MUST NOT call back into the store.
+            let live = resolver
+                .lookup_live_target(
+                    &caller.profile_id,
+                    &caller.workspace_key,
+                    &target_worker.tab_id,
+                )
+                .ok_or(ReceiptError::UnknownIdentity)?;
+            verify_live_target_scope_and_root(
+                &live,
+                &caller.profile_id,
+                &caller.workspace_key,
+                &target_worker.tab_id,
+                &server_work_root,
+            )?;
+
+            let cached = snap.check_idempotency(
                 &caller.profile_id,
                 &caller.workspace_key,
                 &caller.tab_id,
                 "assign",
                 &req.idempotency_key,
                 &fp,
-            )? {
+            )?;
+
+            // Confirm the tab is still the exact same open instance before BOTH retry replay
+            // and inserting a new assignment (task_generation may advance on the same instance).
+            verify_live_target_instance(&live, target_binding)?;
+
+            if let Some(cached) = cached {
                 return serde_json::from_str(&cached).map_err(|_| ReceiptError::StoreCorrupt);
             }
 

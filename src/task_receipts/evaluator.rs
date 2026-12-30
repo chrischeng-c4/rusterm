@@ -3,8 +3,9 @@
 use super::git_verify::{verify_code_delivery, verify_non_code_artifact, PrVerifier};
 use super::model::{
     bindings_match_lifecycle, canonical_work_root, strict_ids_equal, validate_id, work_roots_match,
-    AgentKind, CheckedRevision, CloseEligibilityToken, LiveAgentInstance, ReceiptError, ReportKind,
-    ResumeSupport, RetentionReason, ReviewVerdict, TaskState, UNDO_POOL_LIMIT,
+    AgentKind, CheckedRevision, CloseEligibilityToken, LiveAgentInstance, LiveTargetResolver,
+    LiveTargetState, ReceiptError, ReportKind, ResumeSupport, RetentionReason, ReviewVerdict,
+    TaskState, UNDO_POOL_LIMIT,
 };
 use super::service::TaskReceiptService;
 use super::store::ReceiptStore;
@@ -388,6 +389,31 @@ fn check_instance_matches(
     }
     if tab.input_seq != expected_input_seq {
         push_unique(reasons, RetentionReason::InputSeqChanged);
+    }
+}
+
+impl LiveTargetResolver for FakeTerminalOwner {
+    fn lookup_live_target(
+        &self,
+        profile_id: &str,
+        workspace_key: &str,
+        tab_id: &str,
+    ) -> Option<LiveTargetState> {
+        let guard = self.inner.lock().expect("fake owner lock");
+        let tab = guard.tabs.get(tab_id)?;
+        if !strict_ids_equal(Some(&tab.profile_id), Some(profile_id))
+            || !strict_ids_equal(Some(&tab.workspace_key), Some(workspace_key))
+        {
+            return None;
+        }
+        Some(LiveTargetState {
+            profile_id: tab.profile_id.clone(),
+            workspace_key: tab.workspace_key.clone(),
+            tab_id: tab.tab_id.clone(),
+            work_root: tab.work_root.clone(),
+            tab_reopen_epoch: tab.tab_reopen_epoch,
+            live_instance: tab.live_instance.clone(),
+        })
     }
 }
 

@@ -14,7 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
@@ -33,10 +33,10 @@ use task_receipts::git_verify::{
 use task_receipts::model::{
     strict_ids_equal, validate_hex_digest, validate_id, validate_text, work_roots_match, AgentKind,
     AssignRequest, CallerContext, CallerRole, CheckOutcome, CheckRecord, CheckedRevision,
-    DecisionRecord, DeliveryRecord, EvidenceRef, LiveAgentInstance, PrHint, PrProvider,
-    ReceiptError, ReportKind, ResumeSupport, RetentionReason, ReviewRequest, ReviewVerdict,
-    SubmitReportRequest, TabBinding, TaskRecord, TaskState, WorkKind, WorkerTargetContext,
-    UNDO_POOL_LIMIT,
+    DecisionRecord, DeliveryRecord, EvidenceRef, LiveAgentInstance, LiveTargetResolver,
+    LiveTargetState, PrHint, PrProvider, ReceiptError, ReportKind, ResumeSupport, RetentionReason,
+    ReviewRequest, ReviewVerdict, SubmitReportRequest, TabBinding, TaskRecord, TaskState, WorkKind,
+    WorkerTargetContext, UNDO_POOL_LIMIT,
 };
 use task_receipts::service::TaskReceiptService;
 use task_receipts::store::{MemoryStore, ReceiptStore, StoreSnapshot};
@@ -270,6 +270,10 @@ fn live_tab(
     }
 }
 
+fn live_owner(tabs: Vec<LiveTabSnapshot>) -> Arc<FakeTerminalOwner> {
+    Arc::new(FakeTerminalOwner::new(tabs, Vec::new()))
+}
+
 fn code_rev(repo: &Path, branch: &str, sha: &str) -> CheckedRevision {
     CheckedRevision::Code {
         repo_root: repo.to_path_buf(),
@@ -401,11 +405,10 @@ fn strict_identity_and_validation_helpers_reject_unknown_and_bad_input() {
 fn all_three_agents_share_full_flow_and_never_infer_codex_resume() {
     let ws = "ws-demo";
     let console_id = "tab-console-001";
-    let store = MemoryStore::new();
-    let service = TaskReceiptService::new(store);
     let mut tabs = Vec::new();
     let mut pr_entries = Vec::new();
     let mut repos = Vec::new();
+    let mut fixtures = Vec::new();
 
     for (idx, (kind, branch, expected_resume)) in [
         (
@@ -433,6 +436,23 @@ fn all_three_agents_share_full_flow_and_never_infer_codex_resume() {
             1,
             10 + idx as u64,
         );
+        let tab = live_tab(ws, console_id, &tab_binding, dir.path(), branch);
+        assert_eq!(kind.resume_support(), expected_resume);
+        tabs.push(tab);
+        pr_entries.push((
+            branch,
+            PrLookupOutcome::Merged {
+                pr_number: 100 + idx as u64,
+                head_oid: sha.clone(),
+            },
+        ));
+        fixtures.push((idx, tab_binding, branch, sha));
+        repos.push(dir);
+    }
+
+    let service =
+        TaskReceiptService::new_with_live_resolver(MemoryStore::new(), live_owner(tabs.clone()));
+    for (idx, tab_binding, branch, sha) in fixtures {
         assign_submit_accept(
             &service,
             console_id,
@@ -441,19 +461,8 @@ fn all_three_agents_share_full_flow_and_never_infer_codex_resume() {
             &format!("asgn-{idx}"),
             &format!("deliv-{idx}"),
             &tab_binding,
-            code_rev(dir.path(), branch, &sha),
+            code_rev(repos[idx].path(), branch, &sha),
         );
-        pr_entries.push((
-            branch,
-            PrLookupOutcome::Merged {
-                pr_number: 100 + idx as u64,
-                head_oid: sha,
-            },
-        ));
-        let tab = live_tab(ws, console_id, &tab_binding, dir.path(), branch);
-        assert_eq!(kind.resume_support(), expected_resume);
-        tabs.push(tab);
-        repos.push(dir);
     }
 
     let verifier = MapPrVerifier::new(pr_entries);
@@ -492,10 +501,13 @@ fn server_derives_identity_and_rejects_spoofed_ids_or_wrong_console() {
     let ws = "ws-auth";
     let console_a = "tab-console-a";
     let console_b = "tab-console-b";
-    let service = TaskReceiptService::new(MemoryStore::new());
     let repo = TempDir::new("auth-repo");
     let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/auth");
     let tb = binding("tab-w1", AgentKind::Claude, 10, Some("conv-a"), 1, 5);
+    let service = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        live_owner(vec![live_tab(ws, console_a, &tb, repo.path(), "feat/auth")]),
+    );
 
     // Worker cannot assign tasks.
     let err = service
@@ -656,10 +668,19 @@ fn server_derives_identity_and_rejects_spoofed_ids_or_wrong_console() {
 fn blocked_and_returned_deliveries_cannot_be_accepted_or_reused() {
     let ws = "ws-flow";
     let console_id = "tab-console";
-    let service = TaskReceiptService::new(MemoryStore::new());
     let repo = TempDir::new("flow-repo");
     let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/flow");
     let tb = binding("tab-w", AgentKind::Agy, 20, Some("conv-flow"), 1, 8);
+    let service = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        live_owner(vec![live_tab(
+            ws,
+            console_id,
+            &tb,
+            repo.path(),
+            "feat/flow",
+        )]),
+    );
     let console = console_caller(ws, console_id);
     let worker = worker_caller(ws, tb.clone(), Some(repo.path()));
     let rev = code_rev(repo.path(), "feat/flow", &sha);
@@ -864,10 +885,19 @@ fn blocked_and_returned_deliveries_cannot_be_accepted_or_reused() {
 
 #[test]
 fn idempotency_deduplicates_retries_and_rejects_conflicting_payloads() {
-    let service = TaskReceiptService::new(MemoryStore::new());
     let console = console_caller("ws-idem", "tab-console");
     let worker_dir = TempDir::new("idem-worker");
     let tb = binding("tab-w", AgentKind::Claude, 3, Some("conv-idem"), 1, 1);
+    let service = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        live_owner(vec![live_tab(
+            "ws-idem",
+            "tab-console",
+            &tb,
+            worker_dir.path(),
+            "idem",
+        )]),
+    );
     let target = worker_target(
         "ws-idem",
         &tb.tab_id,
@@ -914,10 +944,19 @@ fn restart_snapshot_preserves_decisions_and_store_errors_fail_closed() {
     let ws = "ws-restart";
     let console_id = "tab-console";
     let store = MemoryStore::new();
-    let service = TaskReceiptService::new(store);
     let repo = TempDir::new("restart-repo");
     let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/restart");
     let tb = binding("tab-r", AgentKind::Claude, 9, Some("conv-r"), 1, 2);
+    let service = TaskReceiptService::new_with_live_resolver(
+        store,
+        live_owner(vec![live_tab(
+            ws,
+            console_id,
+            &tb,
+            repo.path(),
+            "feat/restart",
+        )]),
+    );
 
     assign_submit_accept(
         &service,
@@ -1236,10 +1275,19 @@ fn non_code_artifact_requires_saved_file_matching_sha256_and_blocks_escape() {
 fn anti_stale_non_signals_and_live_safety_protections_retain_tabs() {
     let ws = "ws-safety";
     let console_id = "tab-console";
-    let service = TaskReceiptService::new(MemoryStore::new());
     let repo = TempDir::new("safety-repo");
     let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/safe");
     let tb = binding("tab-safe", AgentKind::Claude, 40, Some("conv-safe"), 1, 12);
+    let service = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        live_owner(vec![live_tab(
+            ws,
+            console_id,
+            &tb,
+            repo.path(),
+            "feat/safe",
+        )]),
+    );
 
     assign_submit_accept(
         &service,
@@ -1445,10 +1493,10 @@ fn anti_stale_non_signals_and_live_safety_protections_retain_tabs() {
 fn tab_switch_return_recomputes_and_phase_b_rejects_race_and_pool_overflow() {
     let ws = "ws-gate";
     let console_id = "tab-console";
-    let service = TaskReceiptService::new(MemoryStore::new());
     let mut tabs = Vec::new();
     let mut pr_entries = Vec::new();
     let mut repos = Vec::new();
+    let mut fixtures = Vec::new();
 
     for (idx, (kind, branch)) in [
         (AgentKind::Claude, "feat/g1"),
@@ -1468,6 +1516,21 @@ fn tab_switch_return_recomputes_and_phase_b_rejects_race_and_pool_overflow() {
             1,
             20,
         );
+        tabs.push(live_tab(ws, console_id, &tb, dir.path(), branch));
+        pr_entries.push((
+            branch,
+            PrLookupOutcome::Merged {
+                pr_number: 400 + idx as u64,
+                head_oid: sha.clone(),
+            },
+        ));
+        fixtures.push((idx, tb, branch, sha));
+        repos.push(dir);
+    }
+
+    let service =
+        TaskReceiptService::new_with_live_resolver(MemoryStore::new(), live_owner(tabs.clone()));
+    for (idx, tb, branch, sha) in fixtures {
         assign_submit_accept(
             &service,
             console_id,
@@ -1476,17 +1539,8 @@ fn tab_switch_return_recomputes_and_phase_b_rejects_race_and_pool_overflow() {
             &format!("ag-{idx}"),
             &format!("dg-{idx}"),
             &tb,
-            code_rev(dir.path(), branch, &sha),
+            code_rev(repos[idx].path(), branch, &sha),
         );
-        pr_entries.push((
-            branch,
-            PrLookupOutcome::Merged {
-                pr_number: 400 + idx as u64,
-                head_oid: sha,
-            },
-        ));
-        tabs.push(live_tab(ws, console_id, &tb, dir.path(), branch));
-        repos.push(dir);
     }
 
     let verifier = MapPrVerifier::new(pr_entries);
@@ -1637,8 +1691,17 @@ fn gap1_selection_token_drops_on_new_or_switched_accepted_task_without_keystroke
     let repo = TempDir::new("bind-repo");
     let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/bind");
     let store = MemoryStore::new();
-    let service = TaskReceiptService::new(store);
     let tb1 = binding("tab-b1", AgentKind::Claude, 100, Some("conv-b1"), 1, 10);
+    let service = TaskReceiptService::new_with_live_resolver(
+        store,
+        live_owner(vec![live_tab(
+            ws,
+            console_id,
+            &tb1,
+            repo.path(),
+            "feat/bind",
+        )]),
+    );
     let mut console = console_caller(ws, console_id);
     console.work_root = Some(repo.path().to_path_buf());
 
@@ -1720,8 +1783,17 @@ fn gap1_untrusted_work_root_and_phase_b_context_mismatch_block_close() {
     let (_, trusted_sha) = init_repo_with_feature_branch(trusted_repo.path(), "feat/root");
     let (_, spoofed_sha) = init_repo_with_feature_branch(spoofed_repo.path(), "feat/root");
 
-    let service = TaskReceiptService::new(MemoryStore::new());
     let tb = binding("tab-r1", AgentKind::Codex, 101, Some("conv-r1"), 1, 5);
+    let service = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        live_owner(vec![live_tab(
+            ws,
+            console_id,
+            &tb,
+            trusted_repo.path(),
+            "feat/root",
+        )]),
+    );
     let mut console = console_caller(ws, console_id);
     console.work_root = Some(trusted_repo.path().to_path_buf());
     service
@@ -1851,10 +1923,49 @@ fn gap2_auth_before_idempotency_profile_partition_duplicate_ids_and_atomic_concu
     let ws = "ws-p";
     let console_a = "tab-console-a";
     let console_b = "tab-console-b";
-    let service = Arc::new(TaskReceiptService::new(MemoryStore::new()));
     let repo = TempDir::new("conc-repo");
     let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/conc");
     let tb = binding("tab-p1", AgentKind::Claude, 110, Some("conv-p1"), 1, 3);
+    struct ProfileScopedLiveResolver(Vec<LiveTargetState>);
+    impl LiveTargetResolver for ProfileScopedLiveResolver {
+        fn lookup_live_target(
+            &self,
+            profile_id: &str,
+            workspace_key: &str,
+            tab_id: &str,
+        ) -> Option<LiveTargetState> {
+            self.0
+                .iter()
+                .find(|t| {
+                    t.profile_id == profile_id
+                        && t.workspace_key == workspace_key
+                        && t.tab_id == tab_id
+                })
+                .cloned()
+        }
+    }
+    let resolver = Arc::new(ProfileScopedLiveResolver(vec![
+        LiveTargetState {
+            profile_id: "default".to_owned(),
+            workspace_key: ws.to_owned(),
+            tab_id: tb.tab_id.clone(),
+            work_root: repo.path().to_path_buf(),
+            tab_reopen_epoch: tb.tab_reopen_epoch,
+            live_instance: Some(tb.instance.clone()),
+        },
+        LiveTargetState {
+            profile_id: "work".to_owned(),
+            workspace_key: ws.to_owned(),
+            tab_id: tb.tab_id.clone(),
+            work_root: repo.path().to_path_buf(),
+            tab_reopen_epoch: tb.tab_reopen_epoch,
+            live_instance: Some(tb.instance.clone()),
+        },
+    ]));
+    let service = Arc::new(TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        resolver,
+    ));
     let target = worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path()));
 
     let req = AssignRequest {
@@ -2010,9 +2121,15 @@ fn gap2_inconsistent_snapshot_retains_entire_batch() {
     let repo2 = TempDir::new("cons-repo2");
     let (_, sha1) = init_repo_with_feature_branch(repo1.path(), "feat/c1");
     let (_, sha2) = init_repo_with_feature_branch(repo2.path(), "feat/c2");
-    let service = TaskReceiptService::new(MemoryStore::new());
     let tb1 = binding("tab-c1", AgentKind::Claude, 120, Some("conv-c1"), 1, 1);
     let tb2 = binding("tab-c2", AgentKind::Agy, 121, Some("conv-c2"), 1, 1);
+    let service = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        live_owner(vec![
+            live_tab(ws, console_id, &tb1, repo1.path(), "feat/c1"),
+            live_tab(ws, console_id, &tb2, repo2.path(), "feat/c2"),
+        ]),
+    );
     assign_submit_accept(
         &service,
         console_id,
@@ -2081,10 +2198,19 @@ fn gap3_multi_task_independent_deliveries_and_strict_state_transitions() {
     let console_id = "tab-console";
     let repo = TempDir::new("multi-repo");
     let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/multi");
-    let service = TaskReceiptService::new(MemoryStore::new());
     let console = console_caller(ws, console_id);
     let tb1 = binding("tab-m", AgentKind::Claude, 130, Some("conv-m"), 1, 7);
     let tb2 = binding("tab-m", AgentKind::Claude, 130, Some("conv-m"), 2, 7);
+    let service = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        live_owner(vec![live_tab(
+            ws,
+            console_id,
+            &tb1,
+            repo.path(),
+            "feat/multi",
+        )]),
+    );
     let rev = code_rev(repo.path(), "feat/multi", &sha);
     let rev_key = rev.key();
 
@@ -2400,8 +2526,17 @@ fn recheck1_empty_work_root_rejected_and_worker_target_used_not_console() {
     assert!(!work_roots_match(Path::new(""), worker_repo.path()));
     assert!(!work_roots_match(worker_repo.path(), Path::new("")));
 
-    let service = TaskReceiptService::new(MemoryStore::new());
     let tb = binding("tab-rc1", AgentKind::Claude, 201, Some("conv-rc1"), 1, 5);
+    let service = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        live_owner(vec![live_tab(
+            ws,
+            console_id,
+            &tb,
+            worker_repo.path(),
+            "feat/rc1",
+        )]),
+    );
     let mut console = console_caller(ws, console_id);
     console.work_root = Some(console_dir.path().to_path_buf());
 
@@ -2702,7 +2837,13 @@ fn recheck2_list_phase_checks_workspace_and_generation_and_single_snapshot_stops
     let tb2 = binding("tab-rc2-b", AgentKind::Agy, 211, Some("conv-rc2-b"), 1, 2);
 
     // Seed tasks via a temporary service wrapper over inner MemoryStore.
-    let seed = TaskReceiptService::new(MemoryStore::new());
+    let seed = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        live_owner(vec![
+            live_tab(ws, console_id, &tb1, repo1.path(), "feat/rc2-a"),
+            live_tab(ws, console_id, &tb2, repo2.path(), "feat/rc2-b"),
+        ]),
+    );
     assign_submit_accept(
         &seed,
         console_id,
@@ -2817,7 +2958,16 @@ fn recheck3_review_binding_bidirectional_index_and_midflight_store_revision_gate
         1,
         3,
     );
-    let bind_svc = TaskReceiptService::new(MemoryStore::new());
+    let bind_svc = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        live_owner(vec![live_tab(
+            ws,
+            console_id,
+            &tb_b,
+            repo_b.path(),
+            "feat/rc3-bind",
+        )]),
+    );
     bind_svc
         .assign_task(
             &console,
@@ -2897,7 +3047,16 @@ fn recheck3_review_binding_bidirectional_index_and_midflight_store_revision_gate
         1,
         4,
     );
-    let base_svc = TaskReceiptService::new(MemoryStore::new());
+    let base_svc = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        live_owner(vec![live_tab(
+            ws,
+            console_id,
+            &tb_idx,
+            repo_idx.path(),
+            "feat/rc3-idx",
+        )]),
+    );
     assign_submit_accept(
         &base_svc,
         console_id,
@@ -2994,7 +3153,11 @@ fn recheck3_review_binding_bidirectional_index_and_midflight_store_revision_gate
         1,
         5,
     );
-    let mid_svc = Arc::new(TaskReceiptService::new(MemoryStore::new()));
+    let mid_tab = live_tab(ws, console_id, &tb_mid, repo_mid.path(), "feat/rc3-mid");
+    let mid_svc = Arc::new(TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        live_owner(vec![mid_tab.clone()]),
+    ));
     assign_submit_accept(
         &mid_svc,
         console_id,
@@ -3005,7 +3168,6 @@ fn recheck3_review_binding_bidirectional_index_and_midflight_store_revision_gate
         &tb_mid,
         code_rev(repo_mid.path(), "feat/rc3-mid", &sha_mid),
     );
-    let mid_tab = live_tab(ws, console_id, &tb_mid, repo_mid.path(), "feat/rc3-mid");
     let plain_verifier = MapPrVerifier::new(vec![(
         "feat/rc3-mid",
         PrLookupOutcome::Merged {
@@ -3088,7 +3250,10 @@ fn recheck3_review_binding_bidirectional_index_and_midflight_store_revision_gate
         .contains(&RetentionReason::SelectionStale));
 
     // Case B: store becomes unavailable right before Phase B commit gate.
-    let unavail_svc = Arc::new(TaskReceiptService::new(MemoryStore::new()));
+    let unavail_svc = Arc::new(TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        live_owner(vec![mid_tab.clone()]),
+    ));
     assign_submit_accept(
         &unavail_svc,
         console_id,
@@ -3422,11 +3587,27 @@ fn next1_serialized_close_critical_section_blocks_concurrent_assign() {
     let repo = TempDir::new("ser-repo");
     let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/ser");
     let tb1 = binding("tab-ser", AgentKind::Claude, 301, Some("conv-ser"), 1, 5);
-    let tb2 = binding("tab-ser", AgentKind::Claude, 301, Some("conv-ser"), 2, 5);
+    let tb_other = binding(
+        "tab-ser-other",
+        AgentKind::Claude,
+        302,
+        Some("conv-ser-other"),
+        1,
+        5,
+    );
 
-    // Scenario A: Closer enters Phase B critical section first -> concurrent assign MUST block
-    // until soft-close commits and releases the shared critical section.
-    let service = Arc::new(TaskReceiptService::new(MemoryStore::new()));
+    // Scenario A: Closer enters Phase B critical section first -> concurrent assign to a
+    // genuinely live worker MUST block until soft-close commits and releases the shared CS.
+    let tab = live_tab(ws, console_id, &tb1, repo.path(), "feat/ser");
+    let tab_other = live_tab(ws, console_id, &tb_other, repo.path(), "feat/ser-other");
+    let owner = Arc::new(FakeTerminalOwner::new(
+        vec![tab.clone(), tab_other],
+        Vec::new(),
+    ));
+    let service = Arc::new(TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    ));
     assign_submit_accept(
         &service,
         console_id,
@@ -3444,7 +3625,6 @@ fn next1_serialized_close_critical_section_blocks_concurrent_assign() {
             head_oid: sha.clone(),
         },
     )]);
-    let tab = live_tab(ws, console_id, &tb1, repo.path(), "feat/ser");
     let snap = evaluate_candidates(&service, &verifier, std::slice::from_ref(&tab));
     assert_eq!(snap.eligible.len(), 1);
     let mut sel = SelectionState::empty();
@@ -3455,7 +3635,6 @@ fn next1_serialized_close_critical_section_blocks_concurrent_assign() {
     let (assign_start_tx, assign_start_rx) = mpsc::channel::<()>();
     let (assign_done_tx, assign_done_rx) = mpsc::channel::<()>();
 
-    let owner = FakeTerminalOwner::new(std::slice::from_ref(&tab).to_vec(), Vec::new());
     let events_close = Arc::clone(&events);
     let assign_start_rx = Mutex::new(assign_start_rx);
     let assign_done_rx = Arc::new(Mutex::new(assign_done_rx));
@@ -3489,12 +3668,12 @@ fn next1_serialized_close_critical_section_blocks_concurrent_assign() {
             svc_assign
                 .assign_task(
                     &console_caller(ws, console_id),
-                    &worker_target(ws, "tab-ser", Some(tb2), Some(&assign_root)),
+                    &worker_target(ws, "tab-ser-other", Some(tb_other), Some(&assign_root)),
                     AssignRequest {
                         idempotency_key: "a-ser-2".to_owned(),
                         task_id: "t-ser-2".to_owned(),
                         assignment_id: "a-ser-2".to_owned(),
-                        worker_tab_id: "tab-ser".to_owned(),
+                        worker_tab_id: "tab-ser-other".to_owned(),
                         work_kind: WorkKind::CodeChange,
                         summary: "concurrent assign".to_owned(),
                         claimed_caller_tab_id: None,
@@ -3510,7 +3689,7 @@ fn next1_serialized_close_critical_section_blocks_concurrent_assign() {
             &verifier,
             std::slice::from_ref(&tab),
             &sel,
-            &owner,
+            owner.as_ref(),
         );
         assign_handle.join().expect("join assign");
         report
@@ -3524,7 +3703,14 @@ fn next1_serialized_close_critical_section_blocks_concurrent_assign() {
     );
 
     // Scenario B: Assigner commits before Phase B enters critical section -> close MUST reject.
-    let service_b = Arc::new(TaskReceiptService::new(MemoryStore::new()));
+    let owner_b = Arc::new(FakeTerminalOwner::new(
+        std::slice::from_ref(&tab).to_vec(),
+        Vec::new(),
+    ));
+    let service_b = Arc::new(TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        Arc::clone(&owner_b) as Arc<dyn LiveTargetResolver>,
+    ));
     assign_submit_accept(
         &service_b,
         console_id,
@@ -3585,13 +3771,12 @@ fn next1_serialized_close_critical_section_blocks_concurrent_assign() {
                 .expect("assign before Phase B");
         }))),
     };
-    let owner_b = FakeTerminalOwner::new(std::slice::from_ref(&tab).to_vec(), Vec::new());
     let rep_b = execute_close_plan(
         &service_b,
         &pre_verifier,
         std::slice::from_ref(&tab),
         &sel_b,
-        &owner_b,
+        owner_b.as_ref(),
     );
     assert!(rep_b.closed.is_empty());
     assert!(owner_b.closed_tabs().is_empty());
@@ -3608,7 +3793,16 @@ fn next2_retry_validates_live_worker_root_and_identity_before_idempotency() {
     let other_repo = TempDir::new("retry-other-repo");
     let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/retry");
     let tb = binding("tab-retry", AgentKind::Agy, 310, Some("conv-retry"), 1, 7);
-    let service = TaskReceiptService::new(MemoryStore::new());
+    let service = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        live_owner(vec![live_tab(
+            ws,
+            console_id,
+            &tb,
+            repo.path(),
+            "feat/retry",
+        )]),
+    );
     let console = console_caller(ws, console_id);
 
     let assign_req = AssignRequest {
@@ -3756,7 +3950,6 @@ fn next3_assign_takes_instance_and_work_root_strictly_from_trusted_target() {
     let console_dir = TempDir::new("target-console-dir");
     let worker_repo = TempDir::new("target-worker-repo");
     let (_, _) = init_repo_with_feature_branch(worker_repo.path(), "feat/target");
-    let service = TaskReceiptService::new(MemoryStore::new());
 
     let console_tb = binding(
         console_id,
@@ -3773,6 +3966,16 @@ fn next3_assign_takes_instance_and_work_root_strictly_from_trusted_target() {
         Some("conv-worker"),
         3,
         9,
+    );
+    let service = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        live_owner(vec![live_tab(
+            ws,
+            console_id,
+            &worker_tb,
+            worker_repo.path(),
+            "feat/target",
+        )]),
     );
 
     let mut console = console_caller(ws, console_id);
@@ -3886,7 +4089,10 @@ fn next4_shared_cli_mcp_commands_flow_display_and_forbid_close() {
     let console = console_caller(ws, console_id);
     let worker = worker_caller(ws, tb.clone(), Some(repo.path()));
     let target = worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path()));
-    let service = TaskReceiptService::new(MemoryStore::new());
+    let service = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        live_owner(vec![live_tab(ws, console_id, &tb, repo.path(), "feat/cmd")]),
+    );
 
     // 1. Forbidden close-like verbs rejected via BOTH CLI verb parser and JSON parser.
     for verb in [
@@ -4113,20 +4319,34 @@ impl ReceiptStore for LockQueuedFakeStore {
         profile_id: &str,
         workspace_key: &str,
     ) -> Result<Vec<TaskRecord>, ReceiptError> {
-        self.inner.list_tasks_for_workspace(profile_id, workspace_key)
+        self.inner
+            .list_tasks_for_workspace(profile_id, workspace_key)
     }
+}
+
+struct SeedTaskParams<'a> {
+    console_id: &'a str,
+    ws: &'a str,
+    task_id: &'a str,
+    assignment_id: &'a str,
+    delivery_id: &'a str,
+    tab_binding: &'a TabBinding,
+    rev: CheckedRevision,
 }
 
 fn seed_accepted_task_in_queued_store(
     service: &TaskReceiptService<LockQueuedFakeStore>,
-    console_id: &str,
-    ws: &str,
-    task_id: &str,
-    assignment_id: &str,
-    delivery_id: &str,
-    tab_binding: &TabBinding,
-    rev: CheckedRevision,
+    params: SeedTaskParams<'_>,
 ) {
+    let SeedTaskParams {
+        console_id,
+        ws,
+        task_id,
+        assignment_id,
+        delivery_id,
+        tab_binding,
+        rev,
+    } = params;
     let console = console_caller(ws, console_id);
     let rev_root = match &rev {
         CheckedRevision::Code { repo_root, .. } => repo_root.as_path(),
@@ -4216,19 +4436,43 @@ fn assign_rejects_after_lock_wait_when_tab_closed() {
     let console_id = "tab-console";
     let repo = TempDir::new("qclose-repo");
     let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/qclose");
-    let tb1 = binding("tab-qclose", AgentKind::Claude, 401, Some("conv-qclose"), 1, 5);
-    let tb2 = binding("tab-qclose", AgentKind::Claude, 401, Some("conv-qclose"), 2, 5);
+    let tb1 = binding(
+        "tab-qclose",
+        AgentKind::Claude,
+        401,
+        Some("conv-qclose"),
+        1,
+        5,
+    );
+    let tb2 = binding(
+        "tab-qclose",
+        AgentKind::Claude,
+        401,
+        Some("conv-qclose"),
+        2,
+        5,
+    );
 
-    let service = Arc::new(TaskReceiptService::new(LockQueuedFakeStore::new()));
+    let tab = live_tab(ws, console_id, &tb1, repo.path(), "feat/qclose");
+    let owner = Arc::new(FakeTerminalOwner::new(
+        std::slice::from_ref(&tab).to_vec(),
+        Vec::new(),
+    ));
+    let service = Arc::new(TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    ));
     seed_accepted_task_in_queued_store(
         &service,
-        console_id,
-        ws,
-        "t-qclose-1",
-        "a-qclose-1",
-        "d-qclose-1",
-        &tb1,
-        code_rev(repo.path(), "feat/qclose", &sha),
+        SeedTaskParams {
+            console_id,
+            ws,
+            task_id: "t-qclose-1",
+            assignment_id: "a-qclose-1",
+            delivery_id: "d-qclose-1",
+            tab_binding: &tb1,
+            rev: code_rev(repo.path(), "feat/qclose", &sha),
+        },
     );
     let verifier = MapPrVerifier::new(vec![(
         "feat/qclose",
@@ -4237,7 +4481,6 @@ fn assign_rejects_after_lock_wait_when_tab_closed() {
             head_oid: sha,
         },
     )]);
-    let tab = live_tab(ws, console_id, &tb1, repo.path(), "feat/qclose");
     let snap = evaluate_candidates(&service, &verifier, std::slice::from_ref(&tab));
     assert_eq!(snap.eligible.len(), 1);
     let mut sel = SelectionState::empty();
@@ -4246,10 +4489,11 @@ fn assign_rejects_after_lock_wait_when_tab_closed() {
     let (start_assign_tx, start_assign_rx) = mpsc::channel::<()>();
     let (queued_tx, queued_rx) = mpsc::channel::<()>();
     service.store().set_on_write_enter(move || {
-        queued_tx.send(()).expect("signal assign queued on task lock");
+        queued_tx
+            .send(())
+            .expect("signal assign queued on task lock");
     });
 
-    let owner = FakeTerminalOwner::new(std::slice::from_ref(&tab).to_vec(), Vec::new());
     let queued_rx = Mutex::new(queued_rx);
     owner.set_inside_close_hook(move |_| {
         start_assign_tx.send(()).expect("start queued assign");
@@ -4287,7 +4531,7 @@ fn assign_rejects_after_lock_wait_when_tab_closed() {
             &verifier,
             std::slice::from_ref(&tab),
             &sel,
-            &owner,
+            owner.as_ref(),
         );
         let assign_res = assign_handle.join().expect("join assign thread");
         (report, assign_res)
@@ -4295,9 +4539,10 @@ fn assign_rejects_after_lock_wait_when_tab_closed() {
 
     assert_eq!(close_report.closed, vec!["tab-qclose".to_owned()]);
     assert_eq!(owner.closed_tabs(), vec!["tab-qclose".to_owned()]);
-    assert!(
-        assign_result.is_err(),
-        "assign_task MUST reject after lock wait when target tab was closed"
+    assert_eq!(
+        assign_result.unwrap_err(),
+        ReceiptError::UnknownIdentity,
+        "assign_task MUST reject with UnknownIdentity after lock wait when target tab was closed"
     );
     assert_eq!(
         service.get_task("default", "t-qclose-new"),
@@ -4318,15 +4563,27 @@ fn assign_rejects_after_lock_wait_when_tab_reopened() {
     let console_id = "tab-console";
     let repo = TempDir::new("qreopen-repo");
     let (_, _) = init_repo_with_feature_branch(repo.path(), "feat/qreopen");
-    let tb = binding("tab-qreopen", AgentKind::Agy, 402, Some("conv-qreopen"), 1, 5);
+    let tb = binding(
+        "tab-qreopen",
+        AgentKind::Agy,
+        402,
+        Some("conv-qreopen"),
+        1,
+        5,
+    );
     let tab = live_tab(ws, console_id, &tb, repo.path(), "feat/qreopen");
-    let owner = FakeTerminalOwner::new(vec![tab], Vec::new());
-    let service = Arc::new(TaskReceiptService::new(LockQueuedFakeStore::new()));
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let service = Arc::new(TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    ));
 
     let (start_assign_tx, start_assign_rx) = mpsc::channel::<()>();
     let (queued_tx, queued_rx) = mpsc::channel::<()>();
     service.store().set_on_write_enter(move || {
-        queued_tx.send(()).expect("signal assign queued on task lock");
+        queued_tx
+            .send(())
+            .expect("signal assign queued on task lock");
     });
 
     let svc_assign = Arc::clone(&service);
@@ -4390,16 +4647,28 @@ fn assign_rejects_after_lock_wait_when_instance_replaced() {
     let console_id = "tab-console";
     let repo = TempDir::new("qinst-repo");
     let (_, _) = init_repo_with_feature_branch(repo.path(), "feat/qinst");
-    let tb = binding("tab-qinst", AgentKind::Codex, 403, Some("conv-qinst-old"), 1, 5);
+    let tb = binding(
+        "tab-qinst",
+        AgentKind::Codex,
+        403,
+        Some("conv-qinst-old"),
+        1,
+        5,
+    );
     let replacement = instance(AgentKind::Codex, 499, Some("conv-qinst-new"));
     let tab = live_tab(ws, console_id, &tb, repo.path(), "feat/qinst");
-    let owner = FakeTerminalOwner::new(vec![tab], Vec::new());
-    let service = Arc::new(TaskReceiptService::new(LockQueuedFakeStore::new()));
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let service = Arc::new(TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    ));
 
     let (start_assign_tx, start_assign_rx) = mpsc::channel::<()>();
     let (queued_tx, queued_rx) = mpsc::channel::<()>();
     service.store().set_on_write_enter(move || {
-        queued_tx.send(()).expect("signal assign queued on task lock");
+        queued_tx
+            .send(())
+            .expect("signal assign queued on task lock");
     });
 
     let svc_assign = Arc::clone(&service);
@@ -4465,13 +4734,18 @@ fn assign_succeeds_after_lock_wait_when_same_live_instance_remains_valid() {
     let (_, _) = init_repo_with_feature_branch(repo.path(), "feat/qok");
     let tb = binding("tab-qok", AgentKind::Claude, 404, Some("conv-qok"), 1, 5);
     let tab = live_tab(ws, console_id, &tb, repo.path(), "feat/qok");
-    let owner = FakeTerminalOwner::new(vec![tab], Vec::new());
-    let service = Arc::new(TaskReceiptService::new(LockQueuedFakeStore::new()));
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let service = Arc::new(TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    ));
 
     let (start_assign_tx, start_assign_rx) = mpsc::channel::<()>();
     let (queued_tx, queued_rx) = mpsc::channel::<()>();
     service.store().set_on_write_enter(move || {
-        queued_tx.send(()).expect("signal assign queued on task lock");
+        queued_tx
+            .send(())
+            .expect("signal assign queued on task lock");
     });
 
     let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
@@ -4498,7 +4772,10 @@ fn assign_succeeds_after_lock_wait_when_same_live_instance_remains_valid() {
                     now_ms: 9_300,
                 },
             );
-            events_assign.lock().expect("events lock").push("assign_done");
+            events_assign
+                .lock()
+                .expect("events lock")
+                .push("assign_done");
             res
         });
         service
@@ -4536,27 +4813,48 @@ fn assign_succeeds_after_accepted_task_on_same_live_instance_and_retry_rejects_c
     let console_id = "tab-console";
     let repo = TempDir::new("qnext-repo");
     let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/qnext");
-    let tb1 = binding("tab-qnext", AgentKind::Claude, 405, Some("conv-qnext"), 1, 5);
-    let tb2 = binding("tab-qnext", AgentKind::Claude, 405, Some("conv-qnext"), 2, 5);
+    let tb1 = binding(
+        "tab-qnext",
+        AgentKind::Claude,
+        405,
+        Some("conv-qnext"),
+        1,
+        5,
+    );
+    let tb2 = binding(
+        "tab-qnext",
+        AgentKind::Claude,
+        405,
+        Some("conv-qnext"),
+        2,
+        5,
+    );
 
-    let service = Arc::new(TaskReceiptService::new(LockQueuedFakeStore::new()));
+    let tab = live_tab(ws, console_id, &tb1, repo.path(), "feat/qnext");
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let service = Arc::new(TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    ));
     seed_accepted_task_in_queued_store(
         &service,
-        console_id,
-        ws,
-        "t-qnext-1",
-        "a-qnext-1",
-        "d-qnext-1",
-        &tb1,
-        code_rev(repo.path(), "feat/qnext", &sha),
+        SeedTaskParams {
+            console_id,
+            ws,
+            task_id: "t-qnext-1",
+            assignment_id: "a-qnext-1",
+            delivery_id: "d-qnext-1",
+            tab_binding: &tb1,
+            rev: code_rev(repo.path(), "feat/qnext", &sha),
+        },
     );
-    let tab = live_tab(ws, console_id, &tb1, repo.path(), "feat/qnext");
-    let owner = FakeTerminalOwner::new(vec![tab], Vec::new());
 
     let (start_assign_tx, start_assign_rx) = mpsc::channel::<()>();
     let (queued_tx, queued_rx) = mpsc::channel::<()>();
     service.store().set_on_write_enter(move || {
-        queued_tx.send(()).expect("signal assign queued on task lock");
+        queued_tx
+            .send(())
+            .expect("signal assign queued on task lock");
     });
 
     let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
@@ -4586,7 +4884,10 @@ fn assign_succeeds_after_accepted_task_on_same_live_instance_and_retry_rejects_c
                 &worker_target(ws, "tab-qnext", Some(assign_tb), Some(&assign_root)),
                 thread_req,
             );
-            events_assign.lock().expect("events lock").push("assign_done");
+            events_assign
+                .lock()
+                .expect("events lock")
+                .push("assign_done");
             res
         });
         service
@@ -4612,11 +4913,17 @@ fn assign_succeeds_after_accepted_task_on_same_live_instance_and_retry_rejects_c
         vec!["holder_releasing", "assign_done"]
     );
     assert_eq!(
-        service.get_task("default", "t-qnext-1").expect("prior task").state,
+        service
+            .get_task("default", "t-qnext-1")
+            .expect("prior task")
+            .state,
         TaskState::Accepted
     );
     assert_eq!(
-        service.get_task("default", "t-qnext-2").expect("next task").state,
+        service
+            .get_task("default", "t-qnext-2")
+            .expect("next task")
+            .state,
         TaskState::Assigned
     );
     assert!(service.store().has_idempotency_key("a-qnext-2"));
@@ -4683,6 +4990,8 @@ fn assign_succeeds_after_accepted_task_on_same_live_instance_and_retry_rejects_c
     );
 
     // Original stored task remains unchanged after all rejected retries.
-    let stored = service.get_task("default", "t-qnext-2").expect("stored task");
+    let stored = service
+        .get_task("default", "t-qnext-2")
+        .expect("stored task");
     assert_eq!(stored.binding, tb2);
 }

@@ -124,6 +124,31 @@ pub struct WorkerTargetContext {
     pub work_root: Option<PathBuf>,
 }
 
+/// Read-only server-owned snapshot of a target worker tab used to re-verify
+/// liveness and identity while holding the receipt store lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveTargetState {
+    pub profile_id: String,
+    pub workspace_key: String,
+    pub tab_id: String,
+    pub work_root: PathBuf,
+    pub tab_reopen_epoch: u64,
+    pub live_instance: Option<LiveAgentInstance>,
+}
+
+/// Read-only server-owned live target resolver queried inside `with_write_tx`
+/// following the `store -> owner` lock order. Implementations MUST NOT call back
+/// into the receipt store.
+pub trait LiveTargetResolver: Send + Sync {
+    /// Returns `Some(state)` if the worker tab is currently open, or `None` if closed/absent.
+    fn lookup_live_target(
+        &self,
+        profile_id: &str,
+        workspace_key: &str,
+        tab_id: &str,
+    ) -> Option<LiveTargetState>;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrProvider {
