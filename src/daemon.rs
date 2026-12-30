@@ -16579,4 +16579,452 @@ mod tests {
         );
         assert!(seq_after > before.report_seq);
     }
+
+    struct FailOnTargetedStopSaveStore {
+        inner: Arc<crate::loops::FileLoopStore>,
+        id_a: String,
+        id_b: String,
+        save_calls: AtomicUsize,
+        fault_hit: AtomicBool,
+    }
+
+    impl FailOnTargetedStopSaveStore {
+        fn new(inner: Arc<crate::loops::FileLoopStore>, id_a: String, id_b: String) -> Self {
+            Self {
+                inner,
+                id_a,
+                id_b,
+                save_calls: AtomicUsize::new(0),
+                fault_hit: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl crate::loops::LoopStore for FailOnTargetedStopSaveStore {
+        fn load(&self) -> Result<crate::loops::SnapshotLoadResult, crate::loops::LoopError> {
+            self.inner.load()
+        }
+
+        fn save(
+            &self,
+            snapshot: &crate::loops::LoopSnapshot,
+        ) -> Result<(), crate::loops::LoopError> {
+            use crate::loops::AttemptOutcome;
+
+            self.save_calls.fetch_add(1, Ordering::AcqRel);
+            let a_matches = snapshot
+                .records
+                .iter()
+                .find(|r| r.id == self.id_a)
+                .is_some_and(|r| {
+                    r.paused_individual
+                        && r.waiting_reason.as_deref() == Some("分頁對話已變更")
+                        && r.attempts.len() == 1
+                        && r.attempts[0].outcome == AttemptOutcome::Stopped
+                });
+            let b_untouched = snapshot
+                .records
+                .iter()
+                .find(|r| r.id == self.id_b)
+                .is_some_and(|r| !r.paused_individual && r.attempts.is_empty());
+            if a_matches && b_untouched && !self.fault_hit.swap(true, Ordering::AcqRel) {
+                return Err(crate::loops::LoopError::StoreFailed(
+                    "injected targeted stop save failure".into(),
+                ));
+            }
+            self.inner.save(snapshot)
+        }
+    }
+
+    #[test]
+    fn scheduler_persists_stop_when_begin_delivery_reobserve_sees_conversation_change() {
+        use crate::loops::{
+            AttemptOutcome, FileLoopStore, LoopEngine, LoopStore, LoopTabPort, QuestionState,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("gate-save-stop");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        state.set_loop_question_state(info.id, QuestionState::None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        // First observe (inside `on_tick`) sees the matching conversation -> Allow.
+        // Second observe (inside `deliver_due_once`) sees a changed conversation -> Stop.
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(move |_job| {
+                let n = calls_cb.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    Some("conv-gate-save".to_owned())
+                } else {
+                    Some("conv-changed".to_owned())
+                }
+            })),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-gate-save",
+            "gate-save-stop",
+            60_000,
+        );
+
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        let typed_before = managed.transport.terminal().test_input_typed();
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+
+        let conv_calls_after_cycle = calls.load(Ordering::Acquire);
+        let typed_after = managed.transport.terminal().test_input_typed();
+        let seq_after = port.observe().report_seq;
+        handle.stop_and_join();
+        let loaded = store.load().expect("reload after begin_delivery Stop");
+        let mut recovered = LoopEngine::new();
+        recovered
+            .recover_after_restart(loaded.snapshot)
+            .expect("recover snapshot");
+        let rec = recovered.get(&loop_id).expect("persisted loop");
+        let paused = rec.paused_individual;
+        let reason = rec.waiting_reason.clone();
+        let has_stopped = rec
+            .attempts
+            .iter()
+            .any(|a| a.outcome == AttemptOutcome::Stopped);
+        let delivered = rec
+            .attempts
+            .iter()
+            .filter(|a| a.outcome == AttemptOutcome::Delivered)
+            .count();
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            conv_calls_after_cycle >= 2,
+            "scheduler must call observe in both on_tick and begin_delivery (got {conv_calls_after_cycle})"
+        );
+        assert_eq!(
+            typed_after, typed_before,
+            "Stop on re-observe must send zero bytes"
+        );
+        assert_eq!(seq_after, before.report_seq);
+        assert_eq!(delivered, 0);
+        assert!(
+            paused && has_stopped && reason.as_deref() == Some("分頁對話已變更"),
+            "Stop returned by begin_delivery must be persisted to disk (paused={paused}, stopped={has_stopped}, reason={reason:?})"
+        );
+    }
+
+    #[test]
+    fn scheduler_persists_wait_when_begin_delivery_reobserve_sees_question_open() {
+        use crate::loops::{FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("gate-save-wait");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        state.set_loop_question_state(info.id, QuestionState::None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let weak_state = Arc::downgrade(&state);
+        let target_id = info.id;
+        // `ManagedLoopTabPort::observe()` reads `question_state` before calling
+        // `conversation_producer`. Flipping `question_state` on call #0 lets
+        // `on_tick` return Allow while `deliver_due_once`'s re-observe sees OpenHere -> Wait.
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(move |_job| {
+                let n = calls_cb.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    if let Some(st) = weak_state.upgrade() {
+                        if let Some(s) = st.get_managed(target_id) {
+                            *s.question_state
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) = QuestionState::OpenHere;
+                        }
+                    }
+                }
+                Some("conv-gate-wait".to_owned())
+            })),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-gate-wait",
+            "gate-save-wait",
+            60_000,
+        );
+
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        let typed_before = managed.transport.terminal().test_input_typed();
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+
+        let conv_calls_after_cycle = calls.load(Ordering::Acquire);
+        let typed_after = managed.transport.terminal().test_input_typed();
+        let seq_after = port.observe().report_seq;
+        handle.stop_and_join();
+        let loaded = store.load().expect("reload after begin_delivery Wait");
+        let rec = loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .expect("persisted loop");
+        let reason = rec.waiting_reason.clone();
+        let orig_due = rec.orig_due_ms;
+        let missed = rec.missed_count;
+        let attempts_empty = rec.attempts.is_empty();
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            conv_calls_after_cycle >= 2,
+            "scheduler must call observe in both on_tick and begin_delivery (got {conv_calls_after_cycle})"
+        );
+        assert_eq!(
+            typed_after, typed_before,
+            "Wait on re-observe must send zero bytes"
+        );
+        assert_eq!(seq_after, before.report_seq);
+        assert_eq!(
+            reason.as_deref(),
+            Some("等待你回覆問題"),
+            "Wait returned by begin_delivery must persist exact question reason"
+        );
+        assert_eq!(orig_due, Some(60_000));
+        assert_eq!(missed, 1);
+        assert!(attempts_empty);
+    }
+
+    fn spawn_working_sibling_b(state: &Arc<DaemonState>) -> (SessionInfo, crate::loops::TabObservation) {
+        use crate::loops::QuestionState;
+
+        let edge = "─".repeat(80);
+        let inner = format!(
+            "stty -echo -icanon -isig -icrnl min 0 time 20 || {{ printf '\\033[2;1H\\033[K❯ STTY_FAILED\\033[2;14H'; exit 1; }}; \
+             printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ \\r\\n%s\\r\\nready\\033[2;3H' '{edge}' '{edge}'; \
+             got=$(dd bs=1 count=22 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
+             if [ \"$got\" = '1b5b3230307e68656c6c6f206c6f6f701b5b3230317e' ]; then \
+               printf '\\033[2;1H\\033[K❯ hello loop\\033[2;13H'; \
+             else \
+               printf '\\033[2;1H\\033[K❯ PASTE_MISMATCH\\033[2;17H'; \
+             fi; \
+             cr=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
+             if [ \"$cr\" = '0d' ]; then \
+               printf '\\033]7501;state=working:app=claude-code\\007\\033[2;1H\\033[K❯ \\033[2;3H'; \
+             fi; \
+             exec /bin/cat"
+        );
+        let mut opts_b = SpawnOptions::new("/bin/sh", "/tmp").args([
+            "-c",
+            "set -m; /bin/sh -c \"$1\" rusterm-fg",
+            "rusterm-shell",
+            &inner,
+        ]);
+        opts_b.alone();
+        let info_b = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                opts_b,
+                false,
+            ))
+            .expect("spawn sibling b");
+        let before_b = wait_for_responder_ready(state, &info_b, true);
+        state.set_loop_question_state(info_b.id, QuestionState::None);
+        state.set_loop_conversation_producer(
+            info_b.id,
+            Some(Arc::new(|_job| Some("conv-save-fail-b".to_owned()))),
+        );
+        (info_b, before_b)
+    }
+
+    fn run_begin_delivery_stop_with_sibling_case(label: &str, inject_stop_save_fault: bool) {
+        use crate::loops::{
+            AttemptOutcome, CallerContext, FileLoopStore, LoopBinding, LoopEngine, LoopStore,
+            LoopTabPort, NewLoopSpec, QuestionState,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir(label);
+        let file_store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info_a, before_a) = spawn_empty_claude_tui_in_daemon();
+        state.set_loop_question_state(info_a.id, QuestionState::None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        state.set_loop_conversation_producer(
+            info_a.id,
+            Some(Arc::new(move |_job| {
+                let n = calls_cb.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    Some("conv-save-fail-a".to_owned())
+                } else {
+                    Some("conv-save-fail-a-changed".to_owned())
+                }
+            })),
+        );
+        let managed_a = state.get_managed(info_a.id).expect("managed a");
+        let port_a = state.loop_tab_port(info_a.id).expect("port a");
+
+        let (info_b, before_b) = spawn_working_sibling_b(&state);
+        let managed_b = state.get_managed(info_b.id).expect("managed b");
+        let port_b = state.loop_tab_port(info_b.id).expect("port b");
+
+        let caller = CallerContext {
+            channel: before_a.channel.clone(),
+            profile: before_a.profile.clone(),
+            verified: true,
+        };
+        let mut seed = LoopEngine::new();
+        let rec_a = seed
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: before_a.channel.clone(),
+                        profile: before_a.profile.clone(),
+                        tab_id: before_a.tab_id.clone(),
+                        conversation_id: "conv-save-fail-a".to_owned(),
+                    },
+                    label: "fail-a".to_owned(),
+                    prompt: "hello loop".to_owned(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("seed a");
+        let rec_b = seed
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: before_b.channel.clone(),
+                        profile: before_b.profile.clone(),
+                        tab_id: before_b.tab_id.clone(),
+                        conversation_id: "conv-save-fail-b".to_owned(),
+                    },
+                    label: "fail-b".to_owned(),
+                    prompt: "hello loop".to_owned(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("seed b");
+        let id_a = rec_a.id;
+        let id_b = rec_b.id;
+        file_store
+            .save(&seed.snapshot())
+            .expect("persist seeded a and b");
+
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let targeted_store = inject_stop_save_fault
+            .then(|| Arc::new(FailOnTargetedStopSaveStore::new(file_store.clone(), id_a.clone(), id_b.clone())));
+        let sched_store: Arc<dyn LoopStore> = match &targeted_store {
+            Some(ts) => Arc::clone(ts) as Arc<dyn LoopStore>,
+            None => file_store.clone() as Arc<dyn LoopStore>,
+        };
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        let typed_a_before = managed_a.transport.terminal().test_input_typed();
+        let typed_b_before = managed_b.transport.terminal().test_input_typed();
+        clock.set_ms(60_000);
+        handle.wake();
+
+        if inject_stop_save_fault {
+            let dl = Instant::now() + Duration::from_secs(2);
+            while state.hello_info().supports_loop_gate && Instant::now() < dl {
+                thread::sleep(Duration::from_millis(10));
+            }
+        } else {
+            let dl = Instant::now() + Duration::from_secs(2);
+            while port_b.observe().report_seq == before_b.report_seq && Instant::now() < dl {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let gate_after = state.hello_info().supports_loop_gate;
+        let fault_hit = targeted_store
+            .as_ref()
+            .is_some_and(|ts| ts.fault_hit.load(Ordering::Acquire));
+        let typed_a_after = managed_a.transport.terminal().test_input_typed();
+        let typed_b_after = managed_b.transport.terminal().test_input_typed();
+        let seq_a_after = port_a.observe().report_seq;
+        let seq_b_after = port_b.observe().report_seq;
+        handle.stop_and_join();
+
+        let snap = file_store.load().expect("reload after sibling run").snapshot;
+        let delivered_a = snap
+            .records
+            .iter()
+            .find(|r| r.id == id_a)
+            .map_or(0, |r| {
+                r.attempts
+                    .iter()
+                    .filter(|a| a.outcome == AttemptOutcome::Delivered)
+                    .count()
+            });
+        let delivered_b = snap
+            .records
+            .iter()
+            .find(|r| r.id == id_b)
+            .map_or(0, |r| {
+                r.attempts
+                    .iter()
+                    .filter(|a| a.outcome == AttemptOutcome::Delivered)
+                    .count()
+            });
+        let a_stopped = snap.records.iter().find(|r| r.id == id_a).is_some_and(|r| {
+            r.paused_individual
+                && r.waiting_reason.as_deref() == Some("分頁對話已變更")
+                && r.attempts.len() == 1
+                && r.attempts[0].outcome == AttemptOutcome::Stopped
+        });
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(delivered_a, 0);
+        assert_eq!(typed_a_after, typed_a_before);
+        assert_eq!(seq_a_after, before_a.report_seq);
+        if inject_stop_save_fault {
+            assert!(
+                fault_hit,
+                "targeted stop save fault on A (with B untouched) must actually fire"
+            );
+            assert!(
+                !gate_after,
+                "save failure on begin_delivery Stop must immediately disable supports_loop_gate"
+            );
+            assert_eq!(delivered_b, 0);
+            assert_eq!(typed_b_after, typed_b_before);
+            assert_eq!(seq_b_after, before_b.report_seq);
+        } else {
+            assert!(a_stopped, "A must persist Stopped when save succeeds");
+            assert_eq!(
+                delivered_b, 1,
+                "control without save fault must deliver sibling B once"
+            );
+            assert!(seq_b_after > before_b.report_seq);
+        }
+    }
+
+    #[test]
+    fn scheduler_save_failure_on_begin_delivery_stop_disables_gate_and_blocks_sibling() {
+        run_begin_delivery_stop_with_sibling_case("gate-save-fail", true);
+    }
+
+    #[test]
+    fn scheduler_begin_delivery_stop_without_save_fault_still_delivers_sibling_b() {
+        run_begin_delivery_stop_with_sibling_case("gate-save-ctrl", false);
+    }
 }
