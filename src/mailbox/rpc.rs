@@ -109,6 +109,8 @@ pub fn open_or_init_store_with_cancel(
         });
     }
     let init_lock = root_init_lock(&dir);
+    #[cfg(test)]
+    tests::fire_same_root_init_wait_hook(&dir);
     let _per_root = init_lock.lock().unwrap_or_else(PoisonError::into_inner);
     {
         let reg = store_registry()
@@ -6244,6 +6246,163 @@ pub(crate) mod tests {
         assert!(
             list_sent_ids(&store).is_empty(),
             "cancelled mail.send queued behind Sync must not commit any letter"
+        );
+    }
+
+    type SameRootInitWaitHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
+    thread_local! {
+        static SAME_ROOT_INIT_WAIT_HOOK: std::cell::RefCell<Option<SameRootInitWaitHook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn fire_same_root_init_wait_hook(dir: &Path) {
+        let hook = SAME_ROOT_INIT_WAIT_HOOK.with(|slot| slot.borrow().clone());
+        if let Some(hook) = hook {
+            hook(dir);
+        }
+    }
+
+    struct SameRootInitWaitHookGuard(Option<SameRootInitWaitHook>);
+
+    impl SameRootInitWaitHookGuard {
+        fn install(hook: SameRootInitWaitHook) -> Self {
+            let prev = SAME_ROOT_INIT_WAIT_HOOK.with(|slot| slot.borrow_mut().replace(hook));
+            Self(prev)
+        }
+    }
+
+    impl Drop for SameRootInitWaitHookGuard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            SAME_ROOT_INIT_WAIT_HOOK.with(|slot| {
+                *slot.borrow_mut() = prev;
+            });
+        }
+    }
+
+    #[test]
+    fn second_same_root_cold_open_cancels_promptly_while_first_holds_init_lock() {
+        let cold_temp = OwnedTempDir::new("same-root-cancel");
+        let cold_dir = cold_temp.path().join("mailbox");
+        ensure_private_dir(&cold_dir).expect("create cold mailbox dir");
+        let _reg_cleanup = BeginRegistryGuard(cold_dir.clone());
+
+        let init_lock = root_init_lock(&cold_dir);
+        let first_guard = init_lock.lock().unwrap_or_else(PoisonError::into_inner);
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_for_thread = CancelFlag::from_shared(Arc::clone(&cancel_flag));
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let dir_for_waiter = cold_dir.clone();
+        let expected_dir = cold_dir.clone();
+
+        let waiter = thread::spawn(move || {
+            let hook: SameRootInitWaitHook = Arc::new(move |dir| {
+                if dir == expected_dir.as_path() {
+                    let _ = entered_tx.try_send(());
+                }
+            });
+            let _hook_guard = SameRootInitWaitHookGuard::install(hook);
+            let outcome = match open_or_init_store_with_cancel(
+                dir_for_waiter,
+                TEST_CHANNEL,
+                Some(cancel_for_thread),
+            ) {
+                Ok(_) => Ok(()),
+                Err(MailboxError::Cancelled { message }) => Err(format!("cancelled:{message}")),
+                Err(other) => Err(format!("other:{other}")),
+            };
+            let _ = done_tx.send(outcome);
+        });
+
+        entered_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("second cold open must reach same-root init_lock wait");
+
+        cancel_flag.store(true, Ordering::Release);
+        let early = done_rx.recv_timeout(Duration::from_secs(2));
+        let cancelled_while_held =
+            matches!(&early, Ok(Err(msg)) if msg.starts_with("cancelled:"));
+
+        // Always release lock and join worker before asserting so RED never hangs.
+        drop(first_guard);
+        let _ = waiter.join();
+        let format_exists = cold_dir
+            .join(super::super::foundation::FORMAT_FILE)
+            .exists();
+
+        assert!(
+            cancelled_while_held,
+            "second same-root cold open must return Cancelled promptly (<2s) while first holds init_lock; early={early:?}"
+        );
+        assert!(
+            !format_exists,
+            "cancelled second cold open must not create format marker or open store"
+        );
+    }
+
+    #[test]
+    fn two_concurrent_same_root_cold_opens_reuse_single_store_instance() {
+        let shared_temp = OwnedTempDir::new("same-root-reuse");
+        let shared_dir = shared_temp.path().join("mailbox");
+        ensure_private_dir(&shared_dir).expect("create shared mailbox dir");
+        let _shared_reg = BeginRegistryGuard(shared_dir.clone());
+
+        let other_temp = OwnedTempDir::new("same-root-other");
+        let other_dir = other_temp.path().join("mailbox");
+        ensure_private_dir(&other_dir).expect("create other mailbox dir");
+        let _other_reg = BeginRegistryGuard(other_dir.clone());
+
+        let init_lock = root_init_lock(&shared_dir);
+        let hold_guard = init_lock.lock().unwrap_or_else(PoisonError::into_inner);
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(2);
+        let spawn_opener = |dir: PathBuf, tx: mpsc::SyncSender<()>| {
+            let expected = dir.clone();
+            thread::spawn(move || {
+                let hook: SameRootInitWaitHook = Arc::new(move |d| {
+                    if d == expected.as_path() {
+                        let _ = tx.try_send(());
+                    }
+                });
+                let _hook_guard = SameRootInitWaitHookGuard::install(hook);
+                open_or_init_store_with_cancel(dir, TEST_CHANNEL, None)
+            })
+        };
+
+        let t1 = spawn_opener(shared_dir.clone(), entered_tx.clone());
+        let t2 = spawn_opener(shared_dir.clone(), entered_tx);
+
+        entered_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("first opener must reach init_lock");
+        entered_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("second opener must reach init_lock");
+
+        // Unrelated root must still open while shared_dir's init_lock is held.
+        let other_store = open_or_init_store(other_dir, TEST_CHANNEL)
+            .expect("unrelated root must open while shared_dir holds init_lock");
+
+        drop(hold_guard);
+        let s1 = t1
+            .join()
+            .expect("opener 1 join")
+            .expect("opener 1 must succeed");
+        let s2 = t2
+            .join()
+            .expect("opener 2 join")
+            .expect("opener 2 must succeed");
+
+        assert!(
+            Arc::ptr_eq(&s1, &s2),
+            "concurrent cold opens of the same root must reuse the single store instance"
+        );
+        assert!(
+            !Arc::ptr_eq(&s1, &other_store),
+            "distinct roots must stay isolated store instances"
         );
     }
 }
