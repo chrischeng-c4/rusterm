@@ -10144,3 +10144,400 @@ fn review_rechecks_live_authority_before_commit_after_initial_lookup() {
     );
     assert!(!service.store().has_idempotency_key("txr-r-race"));
 }
+
+#[test]
+fn assign_submit_review_reject_mid_tx_input_seq_or_generation_drift_and_preserve_stable() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn arm_tab_mutation(
+        resolver: &SnapshotThenMutateResolver,
+        owner: &Arc<FakeTerminalOwner>,
+        tab_id: &'static str,
+        mutate: impl FnOnce(&mut LiveTabSnapshot) + Send + 'static,
+    ) {
+        let owner_mut = Arc::clone(owner);
+        resolver.arm(move || {
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    owner_mut.mutate_tab(tab_id, mutate);
+                    done_tx.send(()).expect("signal mutated");
+                });
+                done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("wait for mutation");
+            });
+        });
+    }
+
+    let ws = "ws-drift";
+    let console_id = "tab-console";
+    let repo = TempDir::new("drift-repo");
+    fs::set_permissions(repo.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/drift");
+    let rev = code_rev(repo.path(), "feat/drift", &sha);
+    let rev_key = rev.key();
+    let console = console_caller(ws, console_id);
+    let mut failures = Vec::new();
+
+    // 1. assign: mid-tx input_seq drift 5 -> 6.
+    {
+        let tb = binding("tab-dr-a", AgentKind::Claude, 981, Some("conv-dr-a"), 1, 5);
+        let tab = live_tab(ws, console_id, &tb, repo.path(), "feat/drift");
+        let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+        let resolver = Arc::new(SnapshotThenMutateResolver::new(Arc::clone(&owner)));
+        let svc = TaskReceiptService::new_with_live_resolver(
+            MemoryStore::new(),
+            Arc::clone(&resolver) as Arc<dyn LiveTargetResolver>,
+        );
+        arm_tab_mutation(&resolver, &owner, "tab-dr-a", |t| t.input_seq = 6);
+        let res = svc.assign_task(
+            &console,
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: "dr-a".to_owned(),
+                task_id: "t-dr-a".to_owned(),
+                assignment_id: "a-dr-a".to_owned(),
+                worker_tab_id: "tab-dr-a".to_owned(),
+                work_kind: WorkKind::CodeChange,
+                summary: "assign mid-tx input_seq drift".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        );
+        if res.is_ok() || svc.get_task("default", "t-dr-a").is_ok() {
+            failures.push("assign MUST reject mid-tx input_seq drift 5->6".to_owned());
+        }
+    }
+
+    // 2. submit: mid-tx active_task_generation drift 1 -> 2.
+    {
+        let tb = binding("tab-dr-s", AgentKind::Agy, 982, Some("conv-dr-s"), 1, 5);
+        let tab = live_tab(ws, console_id, &tb, repo.path(), "feat/drift");
+        let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+        let resolver = Arc::new(SnapshotThenMutateResolver::new(Arc::clone(&owner)));
+        let svc = TaskReceiptService::new_with_live_resolver(
+            MemoryStore::new(),
+            Arc::clone(&resolver) as Arc<dyn LiveTargetResolver>,
+        );
+        svc.assign_task(
+            &console,
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: "dr-sa".to_owned(),
+                task_id: "t-dr-s".to_owned(),
+                assignment_id: "a-dr-s".to_owned(),
+                worker_tab_id: "tab-dr-s".to_owned(),
+                work_kind: WorkKind::CodeChange,
+                summary: "seed submit drift".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("assign");
+        arm_tab_mutation(&resolver, &owner, "tab-dr-s", |t| {
+            t.active_task_generation = 2;
+        });
+        let res = svc.submit_report(
+            &worker_caller(ws, tb, Some(repo.path())),
+            SubmitReportRequest {
+                idempotency_key: "dr-s".to_owned(),
+                task_id: "t-dr-s".to_owned(),
+                assignment_id: "a-dr-s".to_owned(),
+                delivery_id: "d-dr-s".to_owned(),
+                report_kind: ReportKind::Delivery,
+                checked_revision: rev.clone(),
+                pr_hint: None,
+                checks: vec![],
+                evidence_refs: vec![],
+                unverified_parts: vec![],
+                summary: "submit mid-tx gen drift".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 2_000,
+            },
+        );
+        if res.is_ok()
+            || svc
+                .store()
+                .get_delivery("default", "d-dr-s")
+                .expect("get delivery")
+                .is_some()
+        {
+            failures.push("submit MUST reject mid-tx active_task_generation drift 1->2".to_owned());
+        }
+    }
+
+    // 3. review & review same-key retry: mid-tx input_seq drift or active_task_generation drift.
+    for (label, mutate_kind) in [
+        ("review-input-seq-drift", "input_seq"),
+        ("review-generation-drift", "generation"),
+    ] {
+        let tab_id: &'static str = match mutate_kind {
+            "input_seq" => "tab-dr-r-seq",
+            _ => "tab-dr-r-gen",
+        };
+        let tb = binding(tab_id, AgentKind::Codex, 983, Some("conv-dr-r"), 1, 5);
+        let tab = live_tab(ws, console_id, &tb, repo.path(), "feat/drift");
+        let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+        let resolver = Arc::new(SnapshotThenMutateResolver::new(Arc::clone(&owner)));
+        let svc = TaskReceiptService::new_with_live_resolver(
+            MemoryStore::new(),
+            Arc::clone(&resolver) as Arc<dyn LiveTargetResolver>,
+        );
+        svc.assign_task(
+            &console,
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: format!("dr-ra-{mutate_kind}"),
+                task_id: format!("t-dr-r-{mutate_kind}"),
+                assignment_id: format!("a-dr-r-{mutate_kind}"),
+                worker_tab_id: tab_id.to_owned(),
+                work_kind: WorkKind::CodeChange,
+                summary: "seed review drift".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("assign");
+        svc.submit_report(
+            &worker_caller(ws, tb, Some(repo.path())),
+            SubmitReportRequest {
+                idempotency_key: format!("dr-rs-{mutate_kind}"),
+                task_id: format!("t-dr-r-{mutate_kind}"),
+                assignment_id: format!("a-dr-r-{mutate_kind}"),
+                delivery_id: format!("d-dr-r-{mutate_kind}"),
+                report_kind: ReportKind::Delivery,
+                checked_revision: rev.clone(),
+                pr_hint: None,
+                checks: vec![],
+                evidence_refs: vec![],
+                unverified_parts: vec![],
+                summary: "submitted".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 2_000,
+            },
+        )
+        .expect("submit");
+        let r_req = ReviewRequest {
+            idempotency_key: format!("dr-r-{mutate_kind}"),
+            decision_id: format!("dec-dr-r-{mutate_kind}"),
+            task_id: format!("t-dr-r-{mutate_kind}"),
+            assignment_id: format!("a-dr-r-{mutate_kind}"),
+            delivery_id: format!("d-dr-r-{mutate_kind}"),
+            reviewed_revision_key: rev_key.clone(),
+            verdict: ReviewVerdict::Accept,
+            reason_code: "ok".to_owned(),
+            note: "review drift".to_owned(),
+            current_workspace_console_tab_id: Some(console_id.to_owned()),
+            claimed_caller_tab_id: None,
+            now_ms: 3_000,
+        };
+        arm_tab_mutation(&resolver, &owner, tab_id, move |t| match mutate_kind {
+            "input_seq" => t.input_seq = 6,
+            _ => t.active_task_generation = 2,
+        });
+        let res = svc.review_delivery(&console, r_req.clone());
+        if res.is_ok()
+            || svc
+                .store()
+                .get_decision("default", &r_req.decision_id)
+                .expect("get decision")
+                .is_some()
+        {
+            failures.push(format!("{label}: review MUST reject mid-tx drift"));
+        }
+
+        // Reset owner to original state, perform stable review (positive control), then drift on retry.
+        owner.mutate_tab(tab_id, |t| {
+            t.input_seq = 5;
+            t.active_task_generation = 1;
+        });
+        if svc
+            .store()
+            .get_decision("default", &r_req.decision_id)
+            .expect("get decision")
+            .is_none()
+        {
+            svc.review_delivery(&console, r_req.clone())
+                .expect("stable review control must succeed");
+        }
+        arm_tab_mutation(&resolver, &owner, tab_id, move |t| match mutate_kind {
+            "input_seq" => t.input_seq = 6,
+            _ => t.active_task_generation = 2,
+        });
+        if svc.review_delivery(&console, r_req).is_ok() {
+            failures.push(format!(
+                "{label}: same-key review retry MUST reject mid-tx drift"
+            ));
+        }
+    }
+
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn with_write_tx_checked_holds_owner_guard_through_commit_and_skips_recheck_on_err() {
+    use std::sync::atomic::AtomicBool;
+
+    struct NonCloneResult(u64);
+
+    struct CommitHookStore {
+        inner: MemoryStore,
+        on_before_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl CommitHookStore {
+        fn new() -> Self {
+            Self {
+                inner: MemoryStore::new(),
+                on_before_commit: Mutex::new(None),
+            }
+        }
+
+        fn set_on_before_commit(&self, hook: impl FnOnce() + Send + 'static) {
+            *self.on_before_commit.lock().expect("hook lock") = Some(Box::new(hook));
+        }
+    }
+
+    impl ReceiptStore for CommitHookStore {
+        fn health_check(&self) -> Result<(), ReceiptError> {
+            self.inner.health_check()
+        }
+        fn validate_consistency(&self) -> Result<(), ReceiptError> {
+            self.inner.validate_consistency()
+        }
+        fn read_consistent_snapshot(&self) -> Result<StoreSnapshot, ReceiptError> {
+            self.inner.read_consistent_snapshot()
+        }
+        fn with_serialized_read<T, F>(&self, f: F) -> Result<T, ReceiptError>
+        where
+            F: FnOnce(&StoreSnapshot) -> Result<T, ReceiptError>,
+        {
+            self.inner.with_serialized_read(f)
+        }
+        fn with_write_tx<T, F>(&self, f: F) -> Result<T, ReceiptError>
+        where
+            F: FnOnce(&mut StoreSnapshot) -> Result<T, ReceiptError>,
+        {
+            let hook = self.on_before_commit.lock().expect("hook lock").take();
+            self.inner.with_write_tx(|snap| {
+                let value = f(snap)?;
+                // Invoked strictly AFTER stage + recheck have returned, right BEFORE commit.
+                if let Some(cb) = hook {
+                    cb();
+                }
+                Ok(value)
+            })
+        }
+        fn get_task(
+            &self,
+            profile_id: &str,
+            task_id: &str,
+        ) -> Result<Option<TaskRecord>, ReceiptError> {
+            self.inner.get_task(profile_id, task_id)
+        }
+        fn get_delivery(
+            &self,
+            profile_id: &str,
+            delivery_id: &str,
+        ) -> Result<Option<DeliveryRecord>, ReceiptError> {
+            self.inner.get_delivery(profile_id, delivery_id)
+        }
+        fn get_decision(
+            &self,
+            profile_id: &str,
+            decision_id: &str,
+        ) -> Result<Option<DecisionRecord>, ReceiptError> {
+            self.inner.get_decision(profile_id, decision_id)
+        }
+        fn latest_task_for_tab(
+            &self,
+            profile_id: &str,
+            tab_id: &str,
+        ) -> Result<Option<TaskRecord>, ReceiptError> {
+            self.inner.latest_task_for_tab(profile_id, tab_id)
+        }
+        fn tasks_for_tab(
+            &self,
+            profile_id: &str,
+            tab_id: &str,
+        ) -> Result<Vec<TaskRecord>, ReceiptError> {
+            self.inner.tasks_for_tab(profile_id, tab_id)
+        }
+        fn list_tasks_for_workspace(
+            &self,
+            profile_id: &str,
+            workspace_key: &str,
+        ) -> Result<Vec<TaskRecord>, ReceiptError> {
+            self.inner
+                .list_tasks_for_workspace(profile_id, workspace_key)
+        }
+    }
+
+    let store = CommitHookStore::new();
+    let owner_mutex = Arc::new(Mutex::new(0u64));
+    let held_during_commit = Arc::new(AtomicBool::new(false));
+    let owner_check = Arc::clone(&owner_mutex);
+    let held_flag = Arc::clone(&held_during_commit);
+    store.set_on_before_commit(move || {
+        // Real non-blocking check: guard MUST still be held right before commit finishes.
+        held_flag.store(
+            matches!(
+                owner_check.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ),
+            Ordering::SeqCst,
+        );
+    });
+
+    let stage_calls = AtomicUsize::new(0);
+    let result: NonCloneResult = store
+        .with_write_tx_checked(
+            |_snap| {
+                stage_calls.fetch_add(1, Ordering::SeqCst);
+                Ok((NonCloneResult(42), 7u64))
+            },
+            |ev| {
+                assert_eq!(ev, 7u64);
+                Ok(owner_mutex.lock().expect("owner lock"))
+            },
+        )
+        .expect("checked tx succeeds");
+
+    assert_eq!(result.0, 42);
+    assert_eq!(stage_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        held_during_commit.load(Ordering::SeqCst),
+        "owner guard MUST remain held across commit inside with_write_tx_checked"
+    );
+    assert!(
+        owner_mutex.try_lock().is_ok(),
+        "owner guard MUST be released after with_write_tx_checked returns"
+    );
+
+    // Domain Err path: recheck MUST NOT be called, and store stays untouched.
+    let err_stage_calls = AtomicUsize::new(0);
+    let recheck_called = AtomicBool::new(false);
+    let err_res: Result<NonCloneResult, ReceiptError> = store.with_write_tx_checked(
+        |_snap| {
+            err_stage_calls.fetch_add(1, Ordering::SeqCst);
+            Err(ReceiptError::InvalidStateTransition)
+        },
+        |()| {
+            recheck_called.store(true, Ordering::SeqCst);
+            Ok(owner_mutex.lock().expect("owner lock"))
+        },
+    );
+    assert_eq!(err_res.err(), Some(ReceiptError::InvalidStateTransition));
+    assert_eq!(err_stage_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        !recheck_called.load(Ordering::SeqCst),
+        "recheck MUST NOT run when stage returns domain Err"
+    );
+    assert!(store
+        .read_consistent_snapshot()
+        .expect("snapshot")
+        .tasks
+        .is_empty());
+}
