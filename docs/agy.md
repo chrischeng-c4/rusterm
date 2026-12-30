@@ -100,10 +100,24 @@ it automatically. Older Rush versions do not add arguments from
 `rusterm msg send` still asks for permission, so the user must allow it once or
 configure it in `agy`.
 
-Not measured: a window narrower than 40 columns, the box with more rows than it shows, a `\r` in a
+Not measured: a window narrower than 40 columns, a `\r` in a
 typed text, Enter on a text that starts with `/`, `!` or `@`, or ends with a
 backslash, a paste onto a question, a question that comes up while a message is
 queued, the text below the box with a status line of the user or in other modes.
+
+## Seen with `agy` 1.6.5 on macOS (2026-12-30, #512)
+
+Two layouts from issue #512 were not covered by the 1.6.4 measurement above:
+
+- **Background task list below the box.** While one or more commands run in the
+  background, `agy` draws the task list (`● [HH:MM:SS] … running`) and a second
+  full-width `─` edge below the input box, and appends `N task(s) · /tasks` to
+  the footer line (for example
+  `? for shortcuts                      auto · … · medium · 1 task(s) · /tasks`).
+- **Box taller than its visible height.** At 80 columns, when a pasted message
+  needs more lines than the box shows (seen with about 14 lines), `agy` keeps
+  the `>` sign on the first content row and replaces the first line with
+  `↑ N more lines` (seen as `↑ 1 more lines` for one hidden line).
 
 More on what reaches the agent, and on hooks:
 
