@@ -4175,6 +4175,7 @@ fn window(
         {
             let deact_sessions = Rc::clone(&sessions);
             cx.receive(deact_flush_rx, move |reply| {
+                slow_record::came("profile");
                 profile_view::handle_deactivation_flush_reply(
                     reply,
                     |profile_id| {
@@ -4189,6 +4190,7 @@ fn window(
             });
         }
         cx.receive(mail_deact_ack_rx, move |committed| {
+            slow_record::came("profile");
             set_state.update(|h| {
                 h.pending_mail_deactivations
                     .retain(|pid| !committed.contains(pid));
