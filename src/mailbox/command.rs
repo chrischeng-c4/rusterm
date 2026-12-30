@@ -1121,7 +1121,7 @@ fn escape_human_text(raw: &str, preserve_newlines: bool) -> String {
     out
 }
 
-fn format_human_output(output: &MailOutput) -> String {
+pub(crate) fn format_human_output(output: &MailOutput) -> String {
     match output {
         MailOutput::Send(r) => format!(
             "sent {} (thread {}, to {}, state {}, deduplicated={})\n",
@@ -1214,7 +1214,7 @@ fn format_human_output(output: &MailOutput) -> String {
     }
 }
 
-fn output_bell_warning(output: &MailOutput) -> Option<&str> {
+pub(crate) fn output_bell_warning(output: &MailOutput) -> Option<&str> {
     match output {
         MailOutput::Send(r) => r.bell_warning.as_deref(),
         MailOutput::Reply(r) => r.bell_warning.as_deref(),

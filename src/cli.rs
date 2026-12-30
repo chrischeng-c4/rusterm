@@ -940,15 +940,30 @@ fn execute_mail_cli<W: Write, E: Write>(
                 }
                 return MailOutcome::NotDone.exit_code();
             }
-            let out_text = if json_out {
-                serde_json::to_string(&value)
+            let (out_text, human_bell_warning) = if json_out {
+                let text = serde_json::to_string(&value)
                     .map(|mut s| {
                         s.push('\n');
                         s
                     })
-                    .map_err(|e| io::Error::other(format!("serialize output: {e}")))
+                    .map_err(|e| io::Error::other(format!("serialize output: {e}")));
+                (text, None)
             } else {
-                Ok(format!("{value}\n"))
+                match serde_json::from_value::<crate::mailbox::command::MailOutput>(value) {
+                    Ok(output) => {
+                        let text = crate::mailbox::command::format_human_output(&output);
+                        let warning = crate::mailbox::command::output_bell_warning(&output)
+                            .map(str::to_owned);
+                        (Ok(text), warning)
+                    }
+                    Err(err) => {
+                        let _ = writeln!(
+                            stderr,
+                            "{CLI} mail: committed, but unexpected response format: {err}"
+                        );
+                        return 1;
+                    }
+                }
             };
             let write_res = out_text.and_then(|text| {
                 stdout.write_all(text.as_bytes())?;
@@ -959,7 +974,7 @@ fn execute_mail_cli<W: Write, E: Write>(
                 return 1;
             }
             if !json_out {
-                if let Some(warning) = value.get("bell_warning").and_then(Value::as_str) {
+                if let Some(warning) = human_bell_warning {
                     let _ = writeln!(
                         stderr,
                         "{CLI} mail: warning: bell notification failed: {warning}"
