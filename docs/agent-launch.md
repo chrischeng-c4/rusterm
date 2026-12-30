@@ -103,4 +103,4 @@ Verified **10/10 passed** with Rusterm `5ab173f3` (actual `start_hook::agent_arg
 - **Older Rush and open tabs**: Rush 0.9.3 and older do not add arguments from `RUSTERM_AGENT_ARGS`, and already-open tabs keep their original environment. See [Typed shell commands and Rush](#typed-shell-commands-and-rush-422-441-444-rush366) above.
 - **Non-Rush shells and full paths**: starting `agy` or `codex` by full path or from a non-Rush shell bypasses Rush and receives no `RUSTERM_AGENT_ARGS`.
 - **Trailing-whitespace directory paths in `tab open --agent`**: rejected before opening a tab so `tab.open`'s `raw.trim()` cannot silently open a sibling directory.
-- **Separate work**: Codex conversation resume (`#443`), Codex cross-tab messaging (`#442`), and the Inspector Start panel (`#75`) are tracked separately.
+- **Separate work**: Codex conversation resume (`#443`), Codex cross-tab messaging (`#442`), planned `agy` reply messaging via send-only MCP (`#508`, design only, [agy-messaging.md](agy-messaging.md)), and the Inspector Start panel (`#75`) are tracked separately.

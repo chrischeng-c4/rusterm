@@ -98,7 +98,11 @@ With Rusterm 0.9.4 and Rush 0.9.4, typing `agy` in a new integrated tab applies
 it automatically. Older Rush versions do not add arguments from
 `RUSTERM_AGENT_ARGS`, and already-open tabs keep their original environment. Its
 `rusterm msg send` still asks for permission, so the user must allow it once or
-configure it in `agy`.
+configure it in `agy`. For the planned (not yet implemented) send-only MCP integration
+(`rusterm mcp --send-only` via `<data>/agent-start/agy/.agents/mcp_config.json`)
+designed to let an `agy` tab reply with `rusterm_send_message`, see
+[agy-messaging.md](agy-messaging.md)
+([#508](https://github.com/chrischeng-c4/rusterm/issues/508)).
 
 Not measured: a window narrower than 40 columns, the box with more rows than it shows, a `\r` in a
 typed text, Enter on a text that starts with `/`, `!` or `@`, or ends with a
