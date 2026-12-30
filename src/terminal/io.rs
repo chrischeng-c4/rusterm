@@ -245,15 +245,18 @@ impl Io {
                         span.expected_job,
                         span.deadline,
                         span.stop_flag.clone(),
+                        span.auth_guard.clone(),
                     )
                 });
-            if let Some((span_id, expected_job, deadline, stop_flag)) = front_guard {
+            if let Some((span_id, expected_job, deadline, stop_flag, auth_guard)) = front_guard {
                 let stop_set = stop_flag
                     .as_ref()
                     .is_some_and(|flag| flag.load(Ordering::Acquire));
+                let auth_revoked = auth_guard.as_ref().is_some_and(|guard| !guard.is_valid());
                 if input.closed
                     || self.shared.shutdown.load(Ordering::Acquire)
                     || stop_set
+                    || auth_revoked
                     || Instant::now() >= deadline
                 {
                     if let Some(span) = input.remove_span_bytes(0) {
@@ -286,6 +289,7 @@ impl Io {
                     || stop_flag
                         .as_ref()
                         .is_some_and(|flag| flag.load(Ordering::Acquire))
+                    || auth_guard.as_ref().is_some_and(|guard| !guard.is_valid())
                 {
                     if let Some(span) = input.remove_span_bytes(0) {
                         let outcome = if span.written > 0 {

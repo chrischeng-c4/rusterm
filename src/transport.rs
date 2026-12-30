@@ -325,6 +325,17 @@ impl InProcessTransport {
         timeout: Duration,
         stop_flag: Option<Arc<AtomicBool>>,
     ) -> io::Result<GuardWriteOutcome> {
+        self.loop_paste_guarded_with_auth(text, expected_job, timeout, stop_flag, None)
+    }
+
+    pub fn loop_paste_guarded_with_auth(
+        &self,
+        text: &str,
+        expected_job: (i32, u64),
+        timeout: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
+        auth_guard: Option<crate::terminal::AuthEpochGuard>,
+    ) -> io::Result<GuardWriteOutcome> {
         if text.is_empty() {
             return Ok(GuardWriteOutcome::Complete);
         }
@@ -335,8 +346,13 @@ impl InProcessTransport {
             ));
         }
         let bytes = input::paste(text, true);
-        self.terminal
-            .write_guarded_with_stop(&bytes, expected_job, timeout, stop_flag)
+        self.terminal.write_guarded_with_guards(
+            &bytes,
+            expected_job,
+            timeout,
+            stop_flag,
+            auth_guard,
+        )
     }
 
     /// Submits one `\r` guarded at the actual `master.write()` boundary against
@@ -348,8 +364,18 @@ impl InProcessTransport {
         timeout: Duration,
         stop_flag: Option<Arc<AtomicBool>>,
     ) -> io::Result<GuardWriteOutcome> {
+        self.loop_submit_enter_guarded_with_auth(expected_job, timeout, stop_flag, None)
+    }
+
+    pub fn loop_submit_enter_guarded_with_auth(
+        &self,
+        expected_job: (i32, u64),
+        timeout: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
+        auth_guard: Option<crate::terminal::AuthEpochGuard>,
+    ) -> io::Result<GuardWriteOutcome> {
         self.terminal
-            .write_guarded_with_stop(b"\r", expected_job, timeout, stop_flag)
+            .write_guarded_with_guards(b"\r", expected_job, timeout, stop_flag, auth_guard)
     }
 }
 

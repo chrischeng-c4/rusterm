@@ -718,6 +718,10 @@ pub(crate) struct ManagedLoopTabPort {
     session: Arc<ManagedSession>,
     owns_lock: Mutex<bool>,
     stop_flag: Option<Arc<AtomicBool>>,
+    /// Per-attempt question-clear authorization captured right before paste
+    /// and reused unchanged through Enter submission (never re-minted after
+    /// paste, preventing `OpenHere -> None` ABA across the two phases).
+    delivery_auth_guard: Mutex<Option<crate::terminal::AuthEpochGuard>>,
 }
 
 impl ManagedLoopTabPort {
@@ -760,6 +764,10 @@ impl ManagedLoopTabPort {
             return Vec::new();
         }
         *owns = false;
+        *self
+            .delivery_auth_guard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         *self
             .session
             .loop_delivery_active
@@ -845,7 +853,7 @@ impl ManagedLoopTabPort {
                 "loop scheduler is stopping".into(),
             ));
         }
-        let expected_kernel_job: (i32, u64) = {
+        let (expected_kernel_job, auth_guard) = {
             let mut held = self
                 .session
                 .loop_delivery_held
@@ -857,12 +865,8 @@ impl ManagedLoopTabPort {
             // Re-check all safety gates while holding the delivery lock so a
             // question, draft, or identity change arriving between observe()
             // and paste_only() can never be overwritten or ignored.
-            let question = *self
-                .session
-                .question_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if question != QuestionState::None {
+            let (question, auth_guard) = self.session.question_state_and_auth();
+            if question != QuestionState::None || auth_guard.is_none() {
                 return Err(crate::loops::LoopError::StoreFailed(
                     "source question state is not clear".into(),
                 ));
@@ -939,7 +943,11 @@ impl ManagedLoopTabPort {
                 .owns_lock
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = true;
-            kernel_job
+            *self
+                .delivery_auth_guard
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = auth_guard.clone();
+            (kernel_job, auth_guard)
         };
         if self.is_stopped() {
             let _ = self.release_owned_lock();
@@ -947,11 +955,12 @@ impl ManagedLoopTabPort {
                 "loop scheduler is stopping".into(),
             ));
         }
-        match self.session.transport.loop_paste_guarded_with_stop(
+        match self.session.transport.loop_paste_guarded_with_auth(
             text,
             expected_kernel_job,
             LOOP_GUARDED_WRITE_TIMEOUT,
             self.stop_flag.clone(),
+            auth_guard,
         ) {
             Ok(crate::terminal::GuardWriteOutcome::Complete) => {}
             Ok(crate::terminal::GuardWriteOutcome::RejectedZero) => {
@@ -984,7 +993,6 @@ impl ManagedLoopTabPort {
         expected: Option<(&crate::loops::LoopBinding, crate::loops::JobIdentity, &str)>,
     ) -> (crate::loops::EnterConfirm, u64) {
         use crate::input_box::Content;
-        use crate::loops::QuestionState;
         use crate::terminal::State;
 
         {
@@ -1020,15 +1028,21 @@ impl ManagedLoopTabPort {
             (None, Some(_)) => before.as_ref().map_or(0, |s| s.report_seq),
             _ => 0,
         };
+        let original_auth_guard = self
+            .delivery_auth_guard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(auth_guard) = original_auth_guard else {
+            return (crate::loops::EnterConfirm::NotSent, before_seq);
+        };
+        if !auth_guard.is_valid() {
+            return (crate::loops::EnterConfirm::NotSent, before_seq);
+        }
         let expected_job = if let Some((expected_binding, exp_job, expected_text)) = expected {
             // Re-verify ALL gates immediately before writing `\r`. If anything
             // changed during the pre-Enter intent save, send 0 Enter.
-            let question = *self
-                .session
-                .question_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if question != QuestionState::None || self.session.transport.user_half_written() {
+            if self.session.transport.user_half_written() {
                 return (crate::loops::EnterConfirm::NotSent, before_seq);
             }
             let box_matches = matches!(
@@ -1046,12 +1060,12 @@ impl ManagedLoopTabPort {
             let Ok(snap) = self.verify_target_matches(expected_binding, exp_job) else {
                 return (crate::loops::EnterConfirm::NotSent, before_seq);
             };
+            // Retain the verified same-job snapshot's report_seq even if
+            // check_deliverable_status rejects below.
+            before_seq = before_seq.max(snap.report_seq);
             if Self::check_deliverable_status(&snap).is_err() {
                 return (crate::loops::EnterConfirm::NotSent, before_seq);
             }
-            // Use the verified binding/job/status snapshot's report_seq as the
-            // final trusted baseline immediately before submitting Enter.
-            before_seq = snap.report_seq;
             exp_job
         } else {
             let Some((job_id, generation)) =
@@ -1077,13 +1091,14 @@ impl ManagedLoopTabPort {
             return (crate::loops::EnterConfirm::Unknown, before_seq);
         }
 
-        if self.is_stopped() {
+        if self.is_stopped() || !auth_guard.is_valid() {
             return (crate::loops::EnterConfirm::Unknown, before_seq);
         }
-        match self.session.transport.loop_submit_enter_guarded_with_stop(
+        match self.session.transport.loop_submit_enter_guarded_with_auth(
             expected_kernel_job,
             LOOP_GUARDED_WRITE_TIMEOUT,
             self.stop_flag.clone(),
+            Some(auth_guard),
         ) {
             Ok(crate::terminal::GuardWriteOutcome::Complete) => {}
             Ok(crate::terminal::GuardWriteOutcome::RejectedZero)
@@ -1111,6 +1126,7 @@ impl ManagedLoopTabPort {
         // 3. Recognized input box cleared to Empty (no menu/shell/cut/stashed).
         // Otherwise return Unknown without retrying Enter.
         let deadline = Instant::now() + ENTER_CONFIRM_TIMEOUT;
+        let mut latest_trusted_seq = before_seq;
         loop {
             if let Some(snap) = self.session.transport.terminal().loop_status_snapshot(None) {
                 #[cfg(test)]
@@ -1132,8 +1148,9 @@ impl ManagedLoopTabPort {
                     // the original `deadline` for the real birth to backfill;
                     // never guess or reuse the old generation.
                 } else if current_job != Some((expected_job.job_id, expected_job.generation)) {
-                    return (crate::loops::EnterConfirm::Unknown, before_seq);
+                    return (crate::loops::EnterConfirm::Unknown, latest_trusted_seq);
                 } else {
+                    latest_trusted_seq = latest_trusted_seq.max(snap.report_seq);
                     let fresh_root_working = snap.report_seq > before_seq
                         && !snap.from_ack
                         && snap.state == Some(State::Working);
@@ -1154,13 +1171,16 @@ impl ManagedLoopTabPort {
                                 .terminal()
                                 .verify_live_foreground_job(expected_kernel_job)
                             {
-                                return (crate::loops::EnterConfirm::Unknown, before_seq);
+                                return (crate::loops::EnterConfirm::Unknown, latest_trusted_seq);
                             }
                             if let Some((expected_binding, _, _)) = expected {
                                 if self.live_conversation_id(Some(expected_job)).as_deref()
                                     != Some(expected_binding.conversation_id.as_str())
                                 {
-                                    return (crate::loops::EnterConfirm::Unknown, before_seq);
+                                    return (
+                                        crate::loops::EnterConfirm::Unknown,
+                                        latest_trusted_seq,
+                                    );
                                 }
                             }
                             return (crate::loops::EnterConfirm::Confirmed, snap.report_seq);
@@ -1170,7 +1190,7 @@ impl ManagedLoopTabPort {
             }
             let now = Instant::now();
             if now >= deadline {
-                return (crate::loops::EnterConfirm::Unknown, before_seq);
+                return (crate::loops::EnterConfirm::Unknown, latest_trusted_seq);
             }
             thread::sleep((deadline - now).min(ENTER_CONFIRM_POLL));
         }
@@ -1462,6 +1482,10 @@ struct ManagedSession {
     last_resize: Mutex<Option<(u16, u16, u16, u16)>>,
     /// Source-tab question state for loop safety gates (defaults to `Unverifiable`).
     question_state: Mutex<crate::loops::QuestionState>,
+    /// Monotonic per-session authorization epoch for trusted question clearance
+    /// (odd = verified `QuestionState::None`; even = revoked/unverifiable).
+    /// Checked lock-free immediately before every guarded `master.write()`.
+    question_clear_epoch: Arc<AtomicU64>,
     /// Trusted active conversation ID for this session (`None` fails closed).
     conversation_id: Mutex<Option<String>>,
     /// Private producer hook for live conversation resolution (never exposed over RPC).
@@ -1496,6 +1520,56 @@ struct ManagedSession {
 }
 
 impl ManagedSession {
+    /// Single authoritative updater for `question_state` and its monotonic
+    /// `question_clear_epoch` (odd = verified `None`; even = revoked/unknown).
+    /// Repeated verified `None -> None` updates preserve the epoch so benign
+    /// duplicate snapshots never interrupt an in-flight delivery.
+    fn set_question_state(&self, next: crate::loops::QuestionState) {
+        let mut cur = self
+            .question_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let prev = *cur;
+        *cur = next;
+        if prev == crate::loops::QuestionState::None && next == crate::loops::QuestionState::None {
+            return;
+        }
+        let cur_epoch = self.question_clear_epoch.load(Ordering::Acquire);
+        let next_epoch = if next == crate::loops::QuestionState::None {
+            cur_epoch.saturating_add(1) | 1
+        } else {
+            cur_epoch.saturating_add(2) & !1
+        };
+        self.question_clear_epoch
+            .store(next_epoch, Ordering::Release);
+    }
+
+    /// Atomically reads `question_state` and captures its lock-free
+    /// [`crate::terminal::AuthEpochGuard`] when verified `QuestionState::None`.
+    fn question_state_and_auth(
+        &self,
+    ) -> (
+        crate::loops::QuestionState,
+        Option<crate::terminal::AuthEpochGuard>,
+    ) {
+        let state_guard = self
+            .question_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let state = *state_guard;
+        let guard = if state == crate::loops::QuestionState::None {
+            let expected = self.question_clear_epoch.load(Ordering::Acquire);
+            (expected & 1 == 1).then(|| crate::terminal::AuthEpochGuard {
+                epoch: Arc::clone(&self.question_clear_epoch),
+                expected,
+            })
+        } else {
+            None
+        };
+        drop(state_guard);
+        (state, guard)
+    }
+
     /// Rejects new delivery locks while buffered human batches or `Terminal`'s
     /// bounded `deferred_replay` reserve have not yet drained into the PTY FIFO.
     fn can_acquire_delivery_lock(&self) -> bool {
@@ -2441,6 +2515,7 @@ fn run_loop_scheduler(
                 session,
                 owns_lock: Mutex::new(false),
                 stop_flag: Some(Arc::clone(&shared.stop_flag)),
+                delivery_auth_guard: Mutex::new(None),
             };
             let obs = port.observe();
             if shared.stop_requested() || state.is_shutting_down() {
@@ -2770,10 +2845,7 @@ impl DaemonState {
         state: crate::loops::QuestionState,
     ) {
         if let Some(session) = self.get_managed(id) {
-            *session
-                .question_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = state;
+            session.set_question_state(state);
             self.bump_status_notifier();
         }
     }
@@ -2806,6 +2878,7 @@ impl DaemonState {
             session,
             owns_lock: Mutex::new(false),
             stop_flag: None,
+            delivery_auth_guard: Mutex::new(None),
         })
     }
 
@@ -2827,10 +2900,7 @@ impl DaemonState {
                 }
                 Some(_) => crate::loops::QuestionState::None,
             };
-            *session
-                .question_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = next;
+            session.set_question_state(next);
         }
         self.bump_status_notifier();
     }
@@ -3510,6 +3580,7 @@ impl DaemonState {
             branch,
             last_resize: Mutex::new(None),
             question_state: Mutex::new(crate::loops::QuestionState::Unverifiable),
+            question_clear_epoch: Arc::new(AtomicU64::new(0)),
             conversation_id: Mutex::new(None),
             conversation_producer: Mutex::new(Some(default_producer)),
             loop_delivery_active: Mutex::new(false),
@@ -18860,7 +18931,13 @@ mod tests {
         let saw_verbatim = Arc::new(AtomicBool::new(false));
         let saw_verbatim_cb = Arc::clone(&saw_verbatim);
         let state_cb = Arc::clone(&state);
-        let term_cb = Arc::clone(state.get_managed(info.id).expect("session").transport.terminal());
+        let term_cb = Arc::clone(
+            state
+                .get_managed(info.id)
+                .expect("session")
+                .transport
+                .terminal(),
+        );
         let before_seq = before.report_seq;
         let id = info.id;
 

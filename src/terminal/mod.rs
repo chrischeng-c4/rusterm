@@ -38,7 +38,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -205,10 +205,28 @@ struct GuardSpan {
     /// Optional one-way scheduler stop token checked lock-free before every
     /// `master.write()` covering this span (never blocks ordinary/human writes).
     stop_flag: Option<Arc<AtomicBool>>,
+    /// Optional lock-free authorization epoch (e.g. trusted question-clear
+    /// epoch) checked before every `master.write()` covering this span.
+    auth_guard: Option<AuthEpochGuard>,
     /// Bytes already handed to `master.write`.
     written: usize,
     /// Result channel waited on without holding `input`/`screen`/`session` locks.
     result: mpsc::SyncSender<GuardWriteOutcome>,
+}
+
+/// Lock-free monotonic authorization epoch checked immediately before each
+/// guarded `master.write()`. Any mismatch means the authorization was revoked
+/// (including `OpenHere -> None` ABA) since the span was authorized.
+#[derive(Clone)]
+pub struct AuthEpochGuard {
+    pub(crate) epoch: Arc<AtomicU64>,
+    pub(crate) expected: u64,
+}
+
+impl AuthEpochGuard {
+    pub fn is_valid(&self) -> bool {
+        self.epoch.load(Ordering::Acquire) == self.expected
+    }
 }
 
 struct Input {
@@ -428,6 +446,17 @@ impl Shared {
         timeout: Duration,
         stop_flag: Option<Arc<AtomicBool>>,
     ) -> std::io::Result<GuardWriteOutcome> {
+        self.write_guarded_with_guards(bytes, expected_job, timeout, stop_flag, None)
+    }
+
+    fn write_guarded_with_guards(
+        &self,
+        bytes: &[u8],
+        expected_job: (i32, u64),
+        timeout: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
+        auth_guard: Option<AuthEpochGuard>,
+    ) -> std::io::Result<GuardWriteOutcome> {
         if bytes.is_empty() {
             return Ok(GuardWriteOutcome::Complete);
         }
@@ -437,6 +466,7 @@ impl Shared {
         if stop_flag
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire))
+            || auth_guard.as_ref().is_some_and(|guard| !guard.is_valid())
         {
             return Ok(GuardWriteOutcome::RejectedZero);
         }
@@ -450,6 +480,7 @@ impl Shared {
             if stop_flag
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
+                || auth_guard.as_ref().is_some_and(|guard| !guard.is_valid())
             {
                 return Ok(GuardWriteOutcome::RejectedZero);
             }
@@ -479,6 +510,7 @@ impl Shared {
                 expected_job,
                 deadline,
                 stop_flag,
+                auth_guard,
                 written: 0,
                 result: tx,
             });
@@ -1026,6 +1058,20 @@ impl Terminal {
     ) -> std::io::Result<GuardWriteOutcome> {
         self.shared
             .write_guarded_with_stop(bytes, expected_job, timeout, stop_flag)
+    }
+
+    /// Same as [`Self::write_guarded_with_stop`], additionally verifying a
+    /// lock-free [`AuthEpochGuard`] immediately before every `master.write()`.
+    pub fn write_guarded_with_guards(
+        &self,
+        bytes: &[u8],
+        expected_job: (i32, u64),
+        timeout: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
+        auth_guard: Option<AuthEpochGuard>,
+    ) -> std::io::Result<GuardWriteOutcome> {
+        self.shared
+            .write_guarded_with_guards(bytes, expected_job, timeout, stop_flag, auth_guard)
     }
 
     /// `None` while the program runs.

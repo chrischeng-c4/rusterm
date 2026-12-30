@@ -1244,15 +1244,12 @@ impl LoopEngine {
             .invalidated_reason
             .or_else(|| check_pre_enter(&active, pre_enter, paste_ok));
         if let Some(reason) = fail_reason {
+            let fail_seq = pre_enter_report_seq
+                .map_or(active.begin_report_seq, |s| active.begin_report_seq.max(s));
             self.last_unknown_report_seq
-                .insert(ticket.loop_id.clone(), active.begin_report_seq);
-            let attempt = self.mark_attempt_unknown(
-                idx,
-                ticket.attempt_id,
-                now_ms,
-                reason,
-                Some(active.begin_report_seq),
-            );
+                .insert(ticket.loop_id.clone(), fail_seq);
+            let attempt =
+                self.mark_attempt_unknown(idx, ticket.attempt_id, now_ms, reason, Some(fail_seq));
             let _ = store.save(&self.snapshot());
             return Ok(DeliveryOutcome {
                 attempt,
