@@ -58,6 +58,7 @@ struct SendJob {
     seq: u64,
     id: Value,
     rpc_params: Value,
+    deadline: Instant,
 }
 
 struct ActiveJob {
@@ -241,20 +242,23 @@ fn worker_loop<W: Write>(
     socket: &Path,
 ) {
     loop {
-        let job = {
+        let (job, expired) = {
             let mut shared = state.shared.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if shared.abort {
                     return;
                 }
                 if let Some(job) = shared.queue.pop_front() {
+                    if Instant::now() >= job.deadline {
+                        break (job, true);
+                    }
                     shared.active = Some(ActiveJob {
                         seq: job.seq,
                         id: job.id.clone(),
                         cancelled: false,
                         stream: None,
                     });
-                    break job;
+                    break (job, false);
                 }
                 if shared.eof {
                     return;
@@ -263,7 +267,14 @@ fn worker_loop<W: Write>(
             }
         };
 
-        let result = run_send_job(state, socket, &job);
+        let result = if expired {
+            tool_error(
+                Outcome::NotDone,
+                "Request timed out while queued before sending.",
+            )
+        } else {
+            run_send_job(state, socket, &job)
+        };
 
         // Clear active only if the sequence still matches this job.
         {
@@ -296,6 +307,12 @@ fn is_job_cancelled(state: &State, seq: u64) -> bool {
 fn run_send_job(state: &State, socket: &Path, job: &SendJob) -> Value {
     if is_job_cancelled(state, job.seq) {
         return tool_error(Outcome::NotDone, "Request cancelled before sending.");
+    }
+    if Instant::now() >= job.deadline {
+        return tool_error(
+            Outcome::NotDone,
+            "Request timed out before connecting to control socket.",
+        );
     }
 
     let stream = match crate::peer::connect(socket) {
@@ -340,7 +357,7 @@ fn run_send_job(state: &State, socket: &Path, job: &SendJob) -> Value {
     request.push('\n');
     let total = request.len();
     let limit = state.effective_timeout();
-    let deadline = Instant::now() + limit;
+    let deadline = job.deadline;
 
     let (sent, late) = write_all_bounded(&stream, request.as_bytes(), deadline);
     if is_job_cancelled(state, job.seq) {
@@ -366,7 +383,29 @@ fn run_send_job(state: &State, socket: &Path, job: &SendJob) -> Value {
             if let Some(hook) = &state.after_read {
                 hook();
             }
-            parse_rpc_reply(&bytes)
+            let parsed = parse_rpc_reply(&bytes);
+            // Serialize cancellation vs. result confirmation under the same
+            // `Shared` lock that `handle_cancel` updates.
+            let cancelled = {
+                let mut shared = state.shared.lock().unwrap_or_else(|e| e.into_inner());
+                let cancelled = shared.abort
+                    || shared
+                        .active
+                        .as_ref()
+                        .is_some_and(|a| a.seq == job.seq && a.cancelled);
+                if shared.active.as_ref().is_some_and(|a| a.seq == job.seq) {
+                    shared.active = None;
+                }
+                cancelled
+            };
+            if cancelled && !is_explicit_not_done(&parsed) {
+                tool_error(
+                    Outcome::Unknown,
+                    "Request cancelled before result was confirmed; result is uncertain; do not resend automatically.",
+                )
+            } else {
+                parsed
+            }
         }
         Err(lost) => {
             if is_job_cancelled(state, job.seq) {
@@ -474,6 +513,10 @@ fn read_line_bounded(mut stream: &UnixStream, deadline: Instant) -> Result<Vec<u
             Err(_) => return Err(Lost::Ended),
         }
     }
+}
+
+fn is_explicit_not_done(result: &Value) -> bool {
+    result["isError"] == true && result["structuredContent"]["outcome"] == "not_done"
 }
 
 fn parse_rpc_reply(line: &[u8]) -> Value {
@@ -785,10 +828,12 @@ fn handle_tools_call(
             ),
         ));
     }
+    let deadline = Instant::now() + state.effective_timeout();
     shared.queue.push_back(SendJob {
         seq,
         id,
         rpc_params: Value::Object(rpc_params),
+        deadline,
     });
     state.cv.notify_one();
     None
@@ -1145,10 +1190,8 @@ mod tests {
     impl TempSockDir {
         fn new(label: &str) -> Self {
             use std::os::unix::fs::DirBuilderExt;
-            let path = std::path::PathBuf::from(format!(
-                "/tmp/rt508-u-{label}-{}",
-                std::process::id()
-            ));
+            let path =
+                std::path::PathBuf::from(format!("/tmp/rt508-u-{label}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::DirBuilder::new()
                 .mode(0o700)
