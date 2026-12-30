@@ -204,11 +204,16 @@ pub fn open_or_init_store_with_cancel(
             message: "mailbox request cancelled before opening store".into(),
         });
     }
-    let mut config = MailboxConfig::new(dir.clone(), channel, EngineKind::Rsqlite);
+    let config = MailboxConfig::new(dir.clone(), channel, EngineKind::Rsqlite);
     #[cfg(test)]
-    if let Some(override_timeout) = tests::test_lock_timeout_override() {
-        config.lock_timeout = override_timeout;
-    }
+    let config = match tests::test_lock_timeout_override() {
+        Some(override_timeout) => {
+            let mut c = config;
+            c.lock_timeout = override_timeout;
+            c
+        }
+        None => config,
+    };
     let deadline = std::time::Instant::now() + config.lock_timeout;
     let init_lock = root_init_lock(&dir);
     let _per_root = acquire_root_init_lock_until(
@@ -239,6 +244,17 @@ pub fn open_or_init_store_with_cancel(
     }
     #[cfg(test)]
     tests::fire_before_store_wait_hook(&dir, deadline);
+    if cancel.as_ref().is_some_and(CancelFlag::is_cancelled) {
+        return Err(MailboxError::Cancelled {
+            message: "mailbox request cancelled before opening store".into(),
+        });
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(MailboxError::Busy {
+            message: "timed out waiting for store initialization lock".into(),
+        });
+    }
     ensure_private_dir(&dir)?;
     let mut wait = LockWait::with_timeout(remaining);
     if let Some(flag) = cancel {
@@ -247,9 +263,9 @@ pub fn open_or_init_store_with_cancel(
     let clock = Arc::new(SystemClock);
     let marker_path = dir.join(super::foundation::FORMAT_FILE);
     let store = if marker_path.exists() {
-        MailboxStore::open_existing_with_wait(config, clock, &wait)?
+        MailboxStore::open_existing_until(config, clock, &wait, deadline)?
     } else {
-        MailboxStore::init_new_with_wait(config, clock, &wait)?
+        MailboxStore::init_new_until(config, clock, &wait, deadline)?
     };
     let arc = Arc::new(store);
     let mut reg = store_registry()

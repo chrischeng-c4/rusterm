@@ -270,13 +270,38 @@ impl StoreHandle {
         init_meta: impl FnOnce(&mut dyn SqlEngine, &FormatMarker, i64) -> Result<(), StoreError>,
         fault: Option<FaultHook>,
     ) -> Result<Self, StoreError> {
+        let deadline = Instant::now() + wait.timeout;
+        Self::init_new_until(
+            spec,
+            clock,
+            wait,
+            deadline,
+            schema_statements,
+            init_meta,
+            fault,
+        )
+    }
+
+    pub fn init_new_until(
+        spec: StoreSpec,
+        clock: Arc<dyn Clock>,
+        wait: &LockWait,
+        deadline: Instant,
+        schema_statements: &[&str],
+        init_meta: impl FnOnce(&mut dyn SqlEngine, &FormatMarker, i64) -> Result<(), StoreError>,
+        fault: Option<FaultHook>,
+    ) -> Result<Self, StoreError> {
         if spec.channel.trim().is_empty() || spec.channel.contains('\0') {
             return Err(StoreError::InvalidInput(
                 "channel must be non-empty and contain no NUL".into(),
             ));
         }
+        wait.check_cancelled()?;
+        if Instant::now() >= deadline {
+            return Err(StoreError::Busy("store lock wait timed out".into()));
+        }
         ensure_private_dir(&spec.dir)?;
-        let _lock = StoreLock::acquire(&spec.dir, &spec.lock_file, wait)?;
+        let _lock = StoreLock::acquire_until(&spec.dir, &spec.lock_file, wait, deadline)?;
         refuse_existing_store_files(&spec.dir, &spec.marker_file, &spec.db_file)?;
 
         let db_path = spec.dir.join(&spec.db_file);
@@ -337,12 +362,26 @@ impl StoreHandle {
         wait: &LockWait,
         verify_meta: impl Fn(&mut dyn SqlEngine, &FormatMarker) -> Result<(), StoreError>,
     ) -> Result<Self, StoreError> {
+        let deadline = Instant::now() + wait.timeout;
+        Self::open_existing_until(spec, clock, wait, deadline, verify_meta)
+    }
+
+    pub fn open_existing_until(
+        spec: StoreSpec,
+        clock: Arc<dyn Clock>,
+        wait: &LockWait,
+        deadline: Instant,
+        verify_meta: impl Fn(&mut dyn SqlEngine, &FormatMarker) -> Result<(), StoreError>,
+    ) -> Result<Self, StoreError> {
         if spec.channel.trim().is_empty() || spec.channel.contains('\0') {
             return Err(StoreError::InvalidInput(
                 "channel must be non-empty and contain no NUL".into(),
             ));
         }
-        let deadline = Instant::now() + wait.timeout;
+        wait.check_cancelled()?;
+        if Instant::now() >= deadline {
+            return Err(StoreError::Busy("store lock wait timed out".into()));
+        }
         let handle = Self {
             spec,
             clock,

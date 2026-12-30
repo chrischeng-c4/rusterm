@@ -429,7 +429,8 @@ pub struct MailboxStore {
 impl MailboxStore {
     pub fn init_new(config: MailboxConfig, clock: Arc<dyn Clock>) -> Result<Self, MailboxError> {
         let wait = LockWait::with_timeout(config.lock_timeout);
-        Self::init_new_inner(config, clock, &wait, None)
+        let deadline = std::time::Instant::now() + wait.timeout;
+        Self::init_new_inner(config, clock, &wait, deadline, None)
     }
 
     pub fn init_new_with_wait(
@@ -437,7 +438,17 @@ impl MailboxStore {
         clock: Arc<dyn Clock>,
         wait: &LockWait,
     ) -> Result<Self, MailboxError> {
-        Self::init_new_inner(config, clock, wait, None)
+        let deadline = std::time::Instant::now() + wait.timeout;
+        Self::init_new_until(config, clock, wait, deadline)
+    }
+
+    pub fn init_new_until(
+        config: MailboxConfig,
+        clock: Arc<dyn Clock>,
+        wait: &LockWait,
+        deadline: std::time::Instant,
+    ) -> Result<Self, MailboxError> {
+        Self::init_new_inner(config, clock, wait, deadline, None)
     }
 
     pub fn init_new_with_fault(
@@ -446,20 +457,29 @@ impl MailboxStore {
         fault: FaultHook,
     ) -> Result<Self, MailboxError> {
         let wait = LockWait::with_timeout(config.lock_timeout);
-        Self::init_new_inner(config, clock, &wait, Some(adapt_fault_hook(fault)))
+        let deadline = std::time::Instant::now() + wait.timeout;
+        Self::init_new_inner(
+            config,
+            clock,
+            &wait,
+            deadline,
+            Some(adapt_fault_hook(fault)),
+        )
     }
 
     fn init_new_inner(
         config: MailboxConfig,
         clock: Arc<dyn Clock>,
         wait: &LockWait,
+        deadline: std::time::Instant,
         fault: Option<local_store::FaultHook>,
     ) -> Result<Self, MailboxError> {
         let spec = store_spec(&config);
-        let handle = StoreHandle::init_new_with_wait(
+        let handle = StoreHandle::init_new_until(
             spec,
             clock,
             wait,
+            deadline,
             SCHEMA_STATEMENTS,
             init_mail_meta,
             fault,
@@ -489,8 +509,19 @@ impl MailboxStore {
         clock: Arc<dyn Clock>,
         wait: &LockWait,
     ) -> Result<Self, MailboxError> {
+        let deadline = std::time::Instant::now() + wait.timeout;
+        Self::open_existing_until(config, clock, wait, deadline)
+    }
+
+    pub fn open_existing_until(
+        config: MailboxConfig,
+        clock: Arc<dyn Clock>,
+        wait: &LockWait,
+        deadline: std::time::Instant,
+    ) -> Result<Self, MailboxError> {
         let spec = store_spec(&config);
-        let handle = StoreHandle::open_existing_with_wait(spec, clock, wait, verify_mail_meta)?;
+        let handle =
+            StoreHandle::open_existing_until(spec, clock, wait, deadline, verify_mail_meta)?;
         Ok(Self {
             config,
             handle,
