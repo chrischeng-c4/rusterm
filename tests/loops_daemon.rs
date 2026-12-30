@@ -91,6 +91,10 @@ impl FakeTabPort {
         s.obs.report_seq = seq;
     }
 
+    fn set_enter_confirm_seq_only(&self, seq: u64) {
+        self.state.lock().expect("lock").enter_report_seq = seq;
+    }
+
     fn set_enter_confirm(&self, confirm: EnterConfirm) {
         self.state.lock().expect("lock").enter_confirm = confirm;
     }
@@ -1799,4 +1803,797 @@ fn barrier_mark_not_sent_after_completed_a_barrier_allows_new_job_bare_done_and_
             live_job: job(5, 2)
         })
     );
+}
+
+#[test]
+fn barrier_legacy_orphan_hold_mark_sent_preserves_existing_100_barrier() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = TempDir::new("barrier-orphan-hold-100");
+    let path = dir.path().join("loops.json");
+
+    // Legacy v2 snapshot: orphaned TabHold without expected_job/report_seq,
+    // plus an existing same-scope tab_barrier at seq=100 (no delivered_job).
+    let legacy = serde_json::json!({
+        "version": 2,
+        "records": [{
+            "id": "loop-1",
+            "binding": {
+                "channel": "rusterm-test",
+                "profile": "default",
+                "tab_id": "tab-1",
+                "conversation_id": "conv-1"
+            },
+            "label": "survivor",
+            "prompt": "hello",
+            "interval_ms": 60000,
+            "next_due_ms": 60000,
+            "orig_due_ms": null,
+            "missed_count": 0,
+            "waiting_reason": null,
+            "paused_individual": false,
+            "paused_by_global": false,
+            "pending_review": false,
+            "last_delivered_report_seq": 100,
+            "attempts": []
+        }],
+        "tab_holds": [{
+            "channel": "rusterm-test",
+            "profile": "default",
+            "tab_id": "tab-1",
+            "loop_id": "loop-99",
+            "attempt_id": 99,
+            "at_ms": 50000,
+            "reason": "legacy orphaned hold"
+        }],
+        "tab_barriers": [{
+            "channel": "rusterm-test",
+            "profile": "default",
+            "tab_id": "tab-1",
+            "delivered_report_seq": 100
+        }]
+    });
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .expect("create 0600 legacy v2 store");
+    std::io::Write::write_all(
+        &mut file,
+        serde_json::to_string(&legacy).unwrap().as_bytes(),
+    )
+    .expect("write legacy v2");
+    drop(file);
+
+    let store = FileLoopStore::new(&path);
+    let loaded = store.load().expect("load legacy v2");
+    let mut engine = LoopEngine::new();
+    engine
+        .recover_after_restart(loaded.snapshot)
+        .expect("recover");
+
+    engine
+        .resolve_tab_hold(&caller(), "tab-1", UnknownResolution::MarkSent, 121_000)
+        .expect("resolve orphan hold MarkSent");
+    store.save(&engine.snapshot()).expect("save after resolve");
+
+    let reloaded = store.load().expect("reload after resolve");
+    let mut eng2 = LoopEngine::new();
+    eng2.recover_after_restart(reloaded.snapshot)
+        .expect("recover after resolve");
+
+    // Unknown job stays conservative across job switches.
+    let mut work_other = ready_obs("tab-1", "conv-1", job(9, 2), 2);
+    work_other.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        eng2.evaluate_gate("loop-1", &work_other),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert!(matches!(
+        eng2.evaluate_gate("loop-1", &ready_obs("tab-1", "conv-1", job(9, 2), 3)),
+        Ok(GateDecision::Wait { .. })
+    ));
+
+    // Old Working(99) -> Done(100) must stay Wait (barrier 100 must NOT drop to 0).
+    let mut work_99 = ready_obs("tab-1", "conv-1", job(5, 1), 99);
+    work_99.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        eng2.evaluate_gate("loop-1", &work_99),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert!(
+        matches!(
+            eng2.evaluate_gate("loop-1", &ready_obs("tab-1", "conv-1", job(5, 1), 100)),
+            Ok(GateDecision::Wait { .. })
+        ),
+        "MarkSent on orphaned legacy TabHold must not overwrite existing barrier 100 with 0"
+    );
+
+    // Fresh same-generation Working(101) -> Done(102) MUST Allow.
+    let mut work_101 = ready_obs("tab-1", "conv-1", job(5, 1), 101);
+    work_101.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        eng2.evaluate_gate("loop-1", &work_101),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert_eq!(
+        eng2.evaluate_gate("loop-1", &ready_obs("tab-1", "conv-1", job(5, 1), 102)),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        })
+    );
+}
+
+#[test]
+fn barrier_mark_sent_protects_unknown_confirm_seq_104_retained_record() {
+    let dir = TempDir::new("barrier-mark-sent-104-retained");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+    let b = engine
+        .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
+        .expect("add b");
+
+    let port = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 100), path.clone());
+    port.set_enter_confirm(EnterConfirm::Unknown);
+    port.set_enter_confirm_seq_only(104);
+
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let res = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port)
+        .expect("deliver unknown at confirm seq 104");
+    assert_eq!(
+        res.outcome.attempt.outcome,
+        AttemptOutcome::UnknownAfterCrash
+    );
+
+    driver
+        .resolve_unknown_and_save(&a.id, UnknownResolution::MarkSent, 61_000)
+        .expect("resolve MarkSent");
+
+    let reloaded = store.load().expect("reload after MarkSent");
+    let mut eng2 = LoopEngine::new();
+    eng2.recover_after_restart(reloaded.snapshot)
+        .expect("recover after MarkSent");
+
+    // Replayed Working(101) -> Done(102) MUST stay Wait (104 must be protected).
+    let mut work_101 = ready_obs("tab-1", "conv-1", job(5, 1), 101);
+    work_101.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        eng2.evaluate_gate(&b.id, &work_101),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert!(
+        matches!(
+            eng2.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 102)),
+            Ok(GateDecision::Wait { .. })
+        ),
+        "MarkSent must protect unknown confirm seq 104 instead of reverting to intent 100"
+    );
+
+    // Fresh Working(105) -> Done(106) on job(5, 1) MUST Allow.
+    let mut work_105 = ready_obs("tab-1", "conv-1", job(5, 1), 105);
+    work_105.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        eng2.evaluate_gate(&b.id, &work_105),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert_eq!(
+        eng2.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 106)),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        })
+    );
+}
+
+#[test]
+fn barrier_mark_sent_protects_unknown_confirm_seq_104_removed_record() {
+    let dir = TempDir::new("barrier-mark-sent-104-removed");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+    let b = engine
+        .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
+        .expect("add b");
+
+    let port = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 100), path.clone());
+    port.set_enter_confirm(EnterConfirm::Unknown);
+    port.set_enter_confirm_seq_only(104);
+
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let res = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port)
+        .expect("deliver unknown at confirm seq 104");
+    assert_eq!(
+        res.outcome.attempt.outcome,
+        AttemptOutcome::UnknownAfterCrash
+    );
+
+    let _ = driver.engine_mut().remove(&a.id).expect("remove a");
+    store
+        .save(&driver.engine().snapshot())
+        .expect("save without a");
+
+    let loaded = store.load().expect("reload without a");
+    let mut eng2 = LoopEngine::new();
+    eng2.recover_after_restart(loaded.snapshot)
+        .expect("recover without a");
+    eng2.resolve_tab_hold(&caller(), "tab-1", UnknownResolution::MarkSent, 61_000)
+        .expect("resolve_tab_hold MarkSent");
+    store.save(&eng2.snapshot()).expect("save after hold");
+
+    let reloaded = store.load().expect("reload after hold");
+    let mut eng3 = LoopEngine::new();
+    eng3.recover_after_restart(reloaded.snapshot)
+        .expect("recover after hold");
+
+    let mut work_101 = ready_obs("tab-1", "conv-1", job(5, 1), 101);
+    work_101.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        eng3.evaluate_gate(&b.id, &work_101),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert!(
+        matches!(
+            eng3.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 102)),
+            Ok(GateDecision::Wait { .. })
+        ),
+        "resolve_tab_hold(MarkSent) after removal must protect confirm seq 104"
+    );
+
+    // Fresh Working(105) -> Done(106) on job(5, 1) MUST Allow.
+    let mut work_105 = ready_obs("tab-1", "conv-1", job(5, 1), 105);
+    work_105.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        eng3.evaluate_gate(&b.id, &work_105),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert_eq!(
+        eng3.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 106)),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        })
+    );
+}
+
+#[test]
+fn barrier_mark_sent_unknown_confirm_seq_104_final_save_fail_keeps_intent_100() {
+    use rusterm::loops::{LoopSnapshot, SnapshotLoadResult};
+
+    struct FailNthSaveStore {
+        inner: FileLoopStore,
+        calls: AtomicU64,
+        fail_on: u64,
+    }
+
+    impl LoopStore for FailNthSaveStore {
+        fn load(&self) -> Result<SnapshotLoadResult, LoopError> {
+            LoopStore::load(&self.inner)
+        }
+
+        fn save(&self, records: &LoopSnapshot) -> Result<(), LoopError> {
+            let n = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+            if n == self.fail_on {
+                return Err(LoopError::StoreFailed(format!("injected failure #{n}")));
+            }
+            self.inner.save(records)
+        }
+    }
+
+    let dir = TempDir::new("barrier-mark-sent-104-save-fail");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FailNthSaveStore {
+        inner: FileLoopStore::new(&path),
+        calls: AtomicU64::new(0),
+        fail_on: 3,
+    });
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+
+    let port = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 100), path.clone());
+    port.set_enter_confirm(EnterConfirm::Unknown);
+    port.set_enter_confirm_seq_only(104);
+
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let res = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port)
+        .expect("deliver returns UnknownAfterCrash even when final save fails");
+    assert_eq!(
+        res.outcome.attempt.outcome,
+        AttemptOutcome::UnknownAfterCrash
+    );
+    assert_eq!(store.calls.load(Ordering::Acquire), 3);
+
+    // On disk, only the durable pre-Enter intent (seq=100) exists.
+    let on_disk = FileLoopStore::new(&path).load().expect("reload on disk");
+    let att = on_disk.snapshot.records[0]
+        .attempts
+        .last()
+        .expect("persisted attempt");
+    assert_eq!(att.outcome, AttemptOutcome::InFlight);
+    assert_eq!(att.report_seq, Some(100));
+}
+
+#[test]
+fn barrier_legacy_no_job_10_with_record_15_takes_conservative_15() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = TempDir::new("barrier-legacy-10-vs-rec-15");
+    let path = dir.path().join("loops.json");
+
+    let legacy = serde_json::json!({
+        "version": 2,
+        "records": [{
+            "id": "loop-legacy",
+            "binding": {
+                "channel": "rusterm-test",
+                "profile": "default",
+                "tab_id": "tab-1",
+                "conversation_id": "conv-1"
+            },
+            "label": "legacy",
+            "prompt": "hello",
+            "interval_ms": 60000,
+            "next_due_ms": 60000,
+            "orig_due_ms": null,
+            "missed_count": 0,
+            "waiting_reason": null,
+            "paused_individual": false,
+            "paused_by_global": false,
+            "pending_review": false,
+            "last_delivered_report_seq": 15,
+            "attempts": []
+        }],
+        "tab_holds": [],
+        "tab_barriers": [{
+            "channel": "rusterm-test",
+            "profile": "default",
+            "tab_id": "tab-1",
+            "delivered_report_seq": 10
+        }]
+    });
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .expect("create 0600 store");
+    std::io::Write::write_all(
+        &mut file,
+        serde_json::to_string(&legacy).unwrap().as_bytes(),
+    )
+    .expect("write legacy v2");
+    drop(file);
+
+    let loaded = FileLoopStore::new(&path).load().expect("load store");
+    let mut engine = LoopEngine::new();
+    engine
+        .recover_after_restart(loaded.snapshot)
+        .expect("recover");
+
+    // tab-1: legacy barrier without delivered_job (10) + record seq (15)
+    // must conservatively take 15, so Working(11) -> Done(12) stays Wait.
+    let mut work_11 = ready_obs("tab-1", "conv-1", job(5, 1), 11);
+    work_11.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        engine.evaluate_gate("loop-legacy", &work_11),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert!(
+        matches!(
+            engine.evaluate_gate("loop-legacy", &ready_obs("tab-1", "conv-1", job(5, 1), 12)),
+            Ok(GateDecision::Wait { .. })
+        ),
+        "legacy tab_barrier without delivered_job (10) must conservatively take record seq 15"
+    );
+    let mut work_16 = ready_obs("tab-1", "conv-1", job(5, 1), 16);
+    work_16.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        engine.evaluate_gate("loop-legacy", &work_16),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert_eq!(
+        engine.evaluate_gate("loop-legacy", &ready_obs("tab-1", "conv-1", job(5, 1), 17)),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        })
+    );
+}
+
+#[test]
+fn barrier_modern_known_job_b3_unaffected_by_old_record_a100() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = TempDir::new("barrier-modern-b3-vs-a100");
+    let path = dir.path().join("loops.json");
+
+    let modern = serde_json::json!({
+        "version": 2,
+        "records": [
+            {
+                "id": "loop-old-a",
+                "binding": {
+                    "channel": "rusterm-test",
+                    "profile": "default",
+                    "tab_id": "tab-2",
+                    "conversation_id": "conv-2"
+                },
+                "label": "old-a",
+                "prompt": "old",
+                "interval_ms": 60000,
+                "next_due_ms": 60000,
+                "orig_due_ms": null,
+                "missed_count": 0,
+                "waiting_reason": null,
+                "paused_individual": true,
+                "paused_by_global": false,
+                "pending_review": false,
+                "last_delivered_report_seq": 100,
+                "attempts": []
+            },
+            {
+                "id": "loop-modern-b",
+                "binding": {
+                    "channel": "rusterm-test",
+                    "profile": "default",
+                    "tab_id": "tab-2",
+                    "conversation_id": "conv-2"
+                },
+                "label": "modern-b",
+                "prompt": "new",
+                "interval_ms": 60000,
+                "next_due_ms": 60000,
+                "orig_due_ms": null,
+                "missed_count": 0,
+                "waiting_reason": null,
+                "paused_individual": false,
+                "paused_by_global": false,
+                "pending_review": false,
+                "last_delivered_report_seq": 3,
+                "attempts": []
+            }
+        ],
+        "tab_holds": [],
+        "tab_barriers": [{
+            "channel": "rusterm-test",
+            "profile": "default",
+            "tab_id": "tab-2",
+            "delivered_report_seq": 3,
+            "delivered_job": { "job_id": 9, "generation": 2 }
+        }]
+    });
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .expect("create 0600 store");
+    std::io::Write::write_all(
+        &mut file,
+        serde_json::to_string(&modern).unwrap().as_bytes(),
+    )
+    .expect("write modern v2");
+    drop(file);
+
+    let loaded = FileLoopStore::new(&path).load().expect("load store");
+    let mut engine = LoopEngine::new();
+    engine
+        .recover_after_restart(loaded.snapshot)
+        .expect("recover");
+
+    // tab-2: modern known-job barrier B=3 must NOT be polluted by old record A=100.
+    let mut work_b4 = ready_obs("tab-2", "conv-2", job(9, 2), 4);
+    work_b4.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        engine.evaluate_gate("loop-modern-b", &work_b4),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert_eq!(
+        engine.evaluate_gate("loop-modern-b", &ready_obs("tab-2", "conv-2", job(9, 2), 5)),
+        Ok(GateDecision::Allow {
+            live_job: job(9, 2)
+        })
+    );
+}
+
+#[test]
+fn barrier_modern_known_job_enter_seq_15_retains_floor_after_snapshot_restart() {
+    let dir = TempDir::new("barrier-modern-enter-15");
+    let path = dir.path().join("loops.json");
+    let store = Arc::new(FileLoopStore::new(&path));
+    let mut engine = LoopEngine::new();
+    let a = engine
+        .add(&caller(), spec("tab-1", "conv-1", "a", "one", 60_000), 0)
+        .expect("add a");
+    let b = engine
+        .add(&caller(), spec("tab-1", "conv-1", "b", "two", 60_000), 0)
+        .expect("add b");
+
+    let port = FakeTabPort::new(ready_obs("tab-1", "conv-1", job(5, 1), 10), path.clone());
+    port.set_enter_confirm_seq_only(15);
+    let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+    let res = driver
+        .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port)
+        .expect("deliver a with enter confirm seq 15");
+    assert_eq!(res.outcome.attempt.outcome, AttemptOutcome::Delivered);
+    assert_eq!(res.enter_report_seq, Some(15));
+
+    // In memory, Enter confirmation at 15 acts as fresh Working(15) so Done(16) allows.
+    assert_eq!(
+        driver
+            .engine()
+            .evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 16)),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        })
+    );
+
+    // Save `engine.snapshot()` (not just driver's staged save) and remove `a` so
+    // only the authoritative tab_barrier carries the floor across restart.
+    let _ = driver.engine_mut().remove(&a.id).expect("remove a");
+    store
+        .save(&driver.engine().snapshot())
+        .expect("save engine.snapshot()");
+
+    let loaded = store.load().expect("reload snapshot");
+    let mut restarted = LoopEngine::new();
+    restarted
+        .recover_after_restart(loaded.snapshot)
+        .expect("recover snapshot");
+
+    // Old Working(11) -> Done(14) MUST stay Wait because floor 15 must survive restart.
+    let mut work_11 = ready_obs("tab-1", "conv-1", job(5, 1), 11);
+    work_11.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        restarted.evaluate_gate(&b.id, &work_11),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert!(
+        matches!(
+            restarted.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 14)),
+            Ok(GateDecision::Wait { .. })
+        ),
+        "saving engine.snapshot() after enter confirm seq 15 must retain 15 as floor after restart"
+    );
+
+    // New Working(16) -> Done(17) MUST Allow.
+    let mut work_16 = ready_obs("tab-1", "conv-1", job(5, 1), 16);
+    work_16.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        restarted.evaluate_gate(&b.id, &work_16),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert_eq!(
+        restarted.evaluate_gate(&b.id, &ready_obs("tab-1", "conv-1", job(5, 1), 17)),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        })
+    );
+}
+
+#[test]
+fn barrier_legacy_incomplete_hold_same_attempt_id_does_not_mask_unknown_attempt_evidence() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Matching attempt_id=7: incomplete legacy TabHold must not mask
+    // real (job(5, 1), 105) evidence on the UnknownAfterCrash attempt.
+    let dir = TempDir::new("barrier-incomplete-hold-same-id");
+    let path = dir.path().join("loops.json");
+    let legacy = serde_json::json!({
+        "version": 2,
+        "records": [
+            {
+                "id": "loop-1",
+                "binding": {
+                    "channel": "rusterm-test",
+                    "profile": "default",
+                    "tab_id": "tab-1",
+                    "conversation_id": "conv-1"
+                },
+                "label": "held",
+                "prompt": "hello",
+                "interval_ms": 60000,
+                "next_due_ms": 60000,
+                "orig_due_ms": null,
+                "missed_count": 0,
+                "waiting_reason": "待查（不重送）",
+                "paused_individual": false,
+                "paused_by_global": false,
+                "pending_review": true,
+                "last_delivered_report_seq": 100,
+                "attempts": [{
+                    "attempt_id": 7,
+                    "at_ms": 60000,
+                    "source": "scheduled",
+                    "outcome": "unknown_after_crash",
+                    "reason": "重啟後結果不明",
+                    "expected_job": { "job_id": 5, "generation": 1 },
+                    "report_seq": 105
+                }]
+            },
+            {
+                "id": "loop-2",
+                "binding": {
+                    "channel": "rusterm-test",
+                    "profile": "default",
+                    "tab_id": "tab-1",
+                    "conversation_id": "conv-1"
+                },
+                "label": "next",
+                "prompt": "next",
+                "interval_ms": 60000,
+                "next_due_ms": 60000,
+                "orig_due_ms": null,
+                "missed_count": 0,
+                "waiting_reason": null,
+                "paused_individual": false,
+                "paused_by_global": false,
+                "pending_review": false,
+                "last_delivered_report_seq": null,
+                "attempts": []
+            }
+        ],
+        "tab_holds": [{
+            "channel": "rusterm-test",
+            "profile": "default",
+            "tab_id": "tab-1",
+            "loop_id": "loop-1",
+            "attempt_id": 7,
+            "at_ms": 60000,
+            "reason": "legacy incomplete hold"
+        }],
+        "tab_barriers": [{
+            "channel": "rusterm-test",
+            "profile": "default",
+            "tab_id": "tab-1",
+            "delivered_report_seq": 100,
+            "delivered_job": { "job_id": 5, "generation": 1 }
+        }]
+    });
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .expect("create 0600 store");
+    std::io::Write::write_all(
+        &mut file,
+        serde_json::to_string(&legacy).unwrap().as_bytes(),
+    )
+    .expect("write legacy v2");
+    drop(file);
+
+    let store = FileLoopStore::new(&path);
+    let loaded = store.load().expect("load store");
+    let mut eng1 = LoopEngine::new();
+    eng1.recover_after_restart(loaded.snapshot)
+        .expect("recover #1");
+    let _ = eng1.remove("loop-1").expect("remove loop-1");
+    store.save(&eng1.snapshot()).expect("save without loop-1");
+
+    let loaded2 = store.load().expect("reload #2");
+    let mut eng2 = LoopEngine::new();
+    eng2.recover_after_restart(loaded2.snapshot)
+        .expect("recover #2");
+    eng2.resolve_tab_hold(&caller(), "tab-1", UnknownResolution::MarkSent, 121_000)
+        .expect("resolve_tab_hold MarkSent");
+    store.save(&eng2.snapshot()).expect("save after MarkSent");
+
+    let loaded3 = store.load().expect("reload #3");
+    let mut eng3 = LoopEngine::new();
+    eng3.recover_after_restart(loaded3.snapshot)
+        .expect("recover #3");
+
+    let mut work_101 = ready_obs("tab-1", "conv-1", job(5, 1), 101);
+    work_101.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        eng3.evaluate_gate("loop-2", &work_101),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert!(
+        matches!(
+            eng3.evaluate_gate("loop-2", &ready_obs("tab-1", "conv-1", job(5, 1), 102)),
+            Ok(GateDecision::Wait { .. })
+        ),
+        "incomplete legacy hold with matching attempt_id=7 must not mask real (job(5,1), 105) evidence"
+    );
+
+    let mut work_106 = ready_obs("tab-1", "conv-1", job(5, 1), 106);
+    work_106.status = Some(AgentStatus::Working);
+    assert!(matches!(
+        eng3.evaluate_gate("loop-2", &work_106),
+        Ok(GateDecision::Wait { .. })
+    ));
+    assert_eq!(
+        eng3.evaluate_gate("loop-2", &ready_obs("tab-1", "conv-1", job(5, 1), 107)),
+        Ok(GateDecision::Allow {
+            live_job: job(5, 1)
+        })
+    );
+}
+
+#[test]
+fn barrier_legacy_incomplete_hold_diff_attempt_id_does_not_borrow_unknown_evidence() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Different attempt_id=99 on existing TabHold must NOT borrow evidence
+    // from UnknownAfterCrash attempt_id=7.
+    let dir = TempDir::new("barrier-incomplete-hold-diff-id");
+    let path = dir.path().join("loops.json");
+    let legacy = serde_json::json!({
+        "version": 2,
+        "records": [{
+            "id": "loop-1",
+            "binding": {
+                "channel": "rusterm-test",
+                "profile": "default",
+                "tab_id": "tab-1",
+                "conversation_id": "conv-1"
+            },
+            "label": "held",
+            "prompt": "hello",
+            "interval_ms": 60000,
+            "next_due_ms": 60000,
+            "orig_due_ms": null,
+            "missed_count": 0,
+            "waiting_reason": "待查（不重送）",
+            "paused_individual": false,
+            "paused_by_global": false,
+            "pending_review": true,
+            "last_delivered_report_seq": 100,
+            "attempts": [{
+                "attempt_id": 7,
+                "at_ms": 60000,
+                "source": "scheduled",
+                "outcome": "unknown_after_crash",
+                "reason": "重啟後結果不明",
+                "expected_job": { "job_id": 5, "generation": 1 },
+                "report_seq": 105
+            }]
+        }],
+        "tab_holds": [{
+            "channel": "rusterm-test",
+            "profile": "default",
+            "tab_id": "tab-1",
+            "loop_id": "loop-other",
+            "attempt_id": 99,
+            "at_ms": 60000,
+            "reason": "unrelated hold"
+        }],
+        "tab_barriers": []
+    });
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .expect("create 0600 store");
+    std::io::Write::write_all(
+        &mut file,
+        serde_json::to_string(&legacy).unwrap().as_bytes(),
+    )
+    .expect("write legacy v2");
+    drop(file);
+
+    let loaded = FileLoopStore::new(&path).load().expect("load store");
+    let mut eng = LoopEngine::new();
+    eng.recover_after_restart(loaded.snapshot).expect("recover");
+    let snap = eng.snapshot();
+    let hold = snap
+        .tab_holds
+        .iter()
+        .find(|h| h.attempt_id == 99)
+        .expect("existing hold 99 retained");
+    let hold_json = serde_json::to_value(hold).expect("serialize hold");
+    assert!(hold_json.get("report_seq").is_none_or(|v| v.is_null()));
+    assert!(hold_json.get("expected_job").is_none_or(|v| v.is_null()));
 }
