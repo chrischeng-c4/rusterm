@@ -45,6 +45,12 @@ pub trait CallerAuthority {
     fn is_recipient_closed(&self, _profile_id: &str, _tab_id: &str) -> Option<bool> {
         None
     }
+
+    /// Optional foreground commit observer invoked only on the user operation
+    /// transaction immediately before `COMMIT` and after confirmed commit.
+    fn commit_observer(&self) -> Option<&crate::local_store::handle::CommitObserver<'_>> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1038,11 +1044,14 @@ pub fn execute_mail_command(
     let target_check = || authority.verify_send_target();
     let recipient_closed =
         |profile_id: &str, tab_id: &str| authority.is_recipient_closed(profile_id, tab_id);
-    let scoped = store
+    let mut scoped = store
         .with_request_wait(wait)
         .with_caller_check(&caller_check)
         .with_target_check(&target_check)
         .with_recipient_closed(&recipient_closed);
+    if let Some(observer) = authority.commit_observer() {
+        scoped = scoped.with_commit_observer(observer);
+    }
     let result = match command {
         MailCommand::Send {
             to,

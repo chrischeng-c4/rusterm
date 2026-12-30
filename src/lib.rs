@@ -6947,9 +6947,10 @@ fn handle_control_request(
         return;
     }
     let call = &envelope.call;
-    // A text begins when it is typed, which can be later.
+    // A text begins when it is typed, and mail begins at its transaction commit.
     let goes_on = match &*envelope.request.method {
         "tab.send" | "msg.send" => !call.is_gone(),
+        m if m.starts_with("mail.") => !call.is_gone(),
         _ => call.begin(),
     };
     if !goes_on {

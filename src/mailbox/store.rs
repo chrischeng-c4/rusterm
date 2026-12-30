@@ -272,6 +272,7 @@ pub(crate) struct RequestCtx<'a> {
     reverify: Option<&'a CallerCheck<'a>>,
     target_check: Option<&'a RecipientCheck<'a>>,
     recipient_closed: Option<&'a RecipientClosedFn<'a>>,
+    commit_observer: Option<&'a local_store::handle::CommitObserver<'a>>,
 }
 
 pub struct ScopedMailboxStore<'a> {
@@ -280,6 +281,7 @@ pub struct ScopedMailboxStore<'a> {
     reverify: Option<&'a CallerCheck<'a>>,
     target_check: Option<&'a RecipientCheck<'a>>,
     recipient_closed: Option<&'a RecipientClosedFn<'a>>,
+    commit_observer: Option<&'a local_store::handle::CommitObserver<'a>>,
 }
 
 impl<'a> ScopedMailboxStore<'a> {
@@ -298,6 +300,14 @@ impl<'a> ScopedMailboxStore<'a> {
         self
     }
 
+    pub fn with_commit_observer(
+        mut self,
+        observer: &'a local_store::handle::CommitObserver<'a>,
+    ) -> Self {
+        self.commit_observer = Some(observer);
+        self
+    }
+
     pub fn send(
         &self,
         caller: &CallerIdentity,
@@ -311,6 +321,7 @@ impl<'a> ScopedMailboxStore<'a> {
             reverify: self.reverify,
             target_check: self.target_check,
             recipient_closed: self.recipient_closed,
+            commit_observer: self.commit_observer,
         };
         self.store
             .send_with_wait(ctx, caller, to, body_utf8, wants_answer, key)
@@ -329,6 +340,7 @@ impl<'a> ScopedMailboxStore<'a> {
             reverify: self.reverify,
             target_check: self.target_check,
             recipient_closed: self.recipient_closed,
+            commit_observer: self.commit_observer,
         };
         self.store
             .reply_with_wait(ctx, caller, reply_to_id, body_utf8, wants_answer, key)
@@ -348,8 +360,13 @@ impl<'a> ScopedMailboxStore<'a> {
         caller: &CallerIdentity,
         message_id: &str,
     ) -> Result<WithdrawResult, MailboxError> {
-        self.store
-            .withdraw_with_wait(&self.wait, self.reverify, caller, message_id)
+        self.store.withdraw_with_wait(
+            &self.wait,
+            self.reverify,
+            self.commit_observer,
+            caller,
+            message_id,
+        )
     }
 
     pub fn list(
@@ -378,8 +395,14 @@ impl<'a> ScopedMailboxStore<'a> {
         limit: Option<usize>,
         key: Option<&str>,
     ) -> Result<ReadBatchResult, MailboxError> {
-        self.store
-            .read_with_wait(&self.wait, self.reverify, caller, limit, key)
+        self.store.read_with_wait(
+            &self.wait,
+            self.reverify,
+            self.commit_observer,
+            caller,
+            limit,
+            key,
+        )
     }
 
     pub fn reopen(
@@ -455,6 +478,7 @@ impl MailboxStore {
             reverify: None,
             target_check: None,
             recipient_closed: None,
+            commit_observer: None,
         }
     }
 
@@ -465,6 +489,7 @@ impl MailboxStore {
             reverify: None,
             target_check: None,
             recipient_closed: None,
+            commit_observer: None,
         }
     }
 
@@ -522,6 +547,32 @@ impl MailboxStore {
         wait: &LockWait,
         reverify: Option<&CallerCheck<'_>>,
         retention_caller: Option<&CallerIdentity>,
+        op_notify: impl Fn(&T) -> bool + Sync,
+        op: F,
+        reconcile: R,
+    ) -> Result<(T, Option<String>), MailboxError>
+    where
+        F: Fn(&mut dyn SqlEngine, i64) -> Result<T, MailboxError>,
+        R: FnOnce(&mut dyn SqlEngine) -> Result<Option<T>, MailboxError>,
+    {
+        self.run_tx_reconcile_observed(
+            wait,
+            reverify,
+            retention_caller,
+            None,
+            op_notify,
+            op,
+            reconcile,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_tx_reconcile_observed<T, F, R>(
+        &self,
+        wait: &LockWait,
+        reverify: Option<&CallerCheck<'_>>,
+        retention_caller: Option<&CallerIdentity>,
+        commit_observer: Option<&local_store::handle::CommitObserver<'_>>,
         op_notify: impl Fn(&T) -> bool + Sync,
         op: F,
         reconcile: R,
@@ -609,8 +660,9 @@ impl MailboxStore {
             }
 
             let profile_scope = retention_caller.map(|c| c.profile_id.as_str());
-            let op_res = session.run_tx_reconcile(
+            let op_res = session.run_tx_reconcile_with_observer(
                 verify_mail_meta,
+                commit_observer,
                 |engine, now_ms| {
                     *mail_err.lock().unwrap_or_else(|p| p.into_inner()) = None;
                     if let (Some(check), Some(caller)) = (reverify, retention_caller) {
@@ -1390,6 +1442,7 @@ impl MailboxStore {
             reverify: None,
             target_check: None,
             recipient_closed: None,
+            commit_observer: None,
         };
         self.send_with_wait(ctx, caller, to, body_utf8, wants_answer, key)
     }
@@ -1424,10 +1477,11 @@ impl MailboxStore {
             wants_answer,
             body_utf8.as_bytes(),
         );
-        let (mut res, bell_warning) = self.run_tx_reconcile_with_wait(
+        let (mut res, bell_warning) = self.run_tx_reconcile_observed(
             ctx.wait,
             ctx.reverify,
             Some(caller),
+            ctx.commit_observer,
             |res: &SendResult| !res.deduplicated,
             |engine, now_ms| {
                 let from_route = self.verify_caller(engine, caller, true)?;
@@ -1587,6 +1641,7 @@ impl MailboxStore {
             reverify: None,
             target_check: None,
             recipient_closed: None,
+            commit_observer: None,
         };
         self.reply_with_wait(ctx, caller, reply_to_id, body_utf8, wants_answer, key)
     }
@@ -1620,10 +1675,11 @@ impl MailboxStore {
             wants_answer,
             body_utf8.as_bytes(),
         );
-        let (mut res, bell_warning) = self.run_tx_reconcile_with_wait(
+        let (mut res, bell_warning) = self.run_tx_reconcile_observed(
             ctx.wait,
             ctx.reverify,
             Some(caller),
+            ctx.commit_observer,
             |res: &ReplyResult| !res.deduplicated,
             |engine, now_ms| {
                 let from_route = self.verify_caller(engine, caller, true)?;
@@ -1858,22 +1914,24 @@ impl MailboxStore {
         caller: &CallerIdentity,
         message_id: &str,
     ) -> Result<WithdrawResult, MailboxError> {
-        self.withdraw_with_wait(&self.default_wait(), None, caller, message_id)
+        self.withdraw_with_wait(&self.default_wait(), None, None, caller, message_id)
     }
 
     pub(crate) fn withdraw_with_wait(
         &self,
         wait: &LockWait,
         reverify: Option<&CallerCheck<'_>>,
+        commit_observer: Option<&local_store::handle::CommitObserver<'_>>,
         caller: &CallerIdentity,
         message_id: &str,
     ) -> Result<WithdrawResult, MailboxError> {
         validate_non_empty("message_id", message_id)?;
         let norm_caller = normalize_tab_id(&caller.tab_id);
-        let (mut res, bell_warning) = self.run_tx_with_wait(
+        let (mut res, bell_warning) = self.run_tx_reconcile_observed(
             wait,
             reverify,
-            caller,
+            Some(caller),
+            commit_observer,
             |res: &WithdrawResult| !res.already_withdrawn,
             |engine, now_ms| {
                 self.verify_caller(engine, caller, true)?;
@@ -1926,6 +1984,7 @@ impl MailboxStore {
                     bell_warning: None,
                 })
             },
+            |_| Ok(None),
         )?;
         res.bell_warning = bell_warning;
         Ok(res)
@@ -1998,13 +2057,14 @@ impl MailboxStore {
         limit: Option<usize>,
         key: Option<&str>,
     ) -> Result<ReadBatchResult, MailboxError> {
-        self.read_with_wait(&self.default_wait(), None, caller, limit, key)
+        self.read_with_wait(&self.default_wait(), None, None, caller, limit, key)
     }
 
     pub(crate) fn read_with_wait(
         &self,
         wait: &LockWait,
         reverify: Option<&CallerCheck<'_>>,
+        commit_observer: Option<&local_store::handle::CommitObserver<'_>>,
         caller: &CallerIdentity,
         limit: Option<usize>,
         key: Option<&str>,
@@ -2027,10 +2087,11 @@ impl MailboxStore {
             limit,
         );
 
-        let (mut res, bell_warning) = self.run_tx_reconcile_with_wait(
+        let (mut res, bell_warning) = self.run_tx_reconcile_observed(
             wait,
             reverify,
             Some(caller),
+            commit_observer,
             |res: &ReadBatchResult| !res.replayed && !res.letters.is_empty(),
             |engine, now_ms| {
                 self.verify_caller(engine, caller, true)?;

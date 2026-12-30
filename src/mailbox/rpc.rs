@@ -1395,6 +1395,7 @@ fn run_mail_job(
     struct HubAuthority<'a> {
         shared: &'a HubShared,
         job: &'a MailJob,
+        observer: &'a crate::local_store::handle::CommitObserver<'a>,
     }
 
     impl CallerAuthority for HubAuthority<'_> {
@@ -1418,9 +1419,23 @@ fn run_mail_job(
                     .unwrap_or(true),
             )
         }
+
+        fn commit_observer(&self) -> Option<&crate::local_store::handle::CommitObserver<'_>> {
+            Some(self.observer)
+        }
     }
 
-    let authority = HubAuthority { shared, job: &job };
+    let before_commit = || job.call.begin();
+    let on_committed = || job.call.exists("the mailbox command was carried out");
+    let observer = crate::local_store::handle::CommitObserver {
+        before_commit: &before_commit,
+        on_committed: &on_committed,
+    };
+    let authority = HubAuthority {
+        shared,
+        job: &job,
+        observer: &observer,
+    };
     let response =
         match handle_mail_rpc(&store, &job.method, &job.params, &authority, Some(&cancel)) {
             Ok(val) => ControlResponse::ok(job.id, val),

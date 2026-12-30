@@ -80,6 +80,18 @@ pub enum FaultPoint {
 
 pub type FaultHook = Arc<dyn Fn(FaultPoint) -> Result<(), StoreError> + Send + Sync>;
 
+/// Optional foreground commit observer invoked ONLY on the user operation
+/// transaction (never on maintenance/retention pre-steps).
+pub struct CommitObserver<'a> {
+    /// Called atomically right after the final pre-`COMMIT` cancel check and
+    /// immediately before `COMMIT` executes. Returning `false` rolls back.
+    pub before_commit: &'a dyn Fn() -> bool,
+    /// Called once `COMMIT` (or uncertain-commit reconciliation) confirms the
+    /// transaction is durably committed, before post-commit permission checks
+    /// and bell notification.
+    pub on_committed: &'a dyn Fn(),
+}
+
 #[cfg(test)]
 pub(crate) type CommitBarrierHook = dyn Fn() + Send + Sync;
 
@@ -209,12 +221,28 @@ impl<'a> LockedStoreSession<'a> {
         F: Fn(&mut dyn SqlEngine, i64) -> Result<(T, bool), StoreError>,
         R: FnOnce(&mut dyn SqlEngine) -> Result<Option<(T, bool)>, StoreError>,
     {
+        self.run_tx_reconcile_with_observer(verify_meta, None, op, reconcile)
+    }
+
+    pub fn run_tx_reconcile_with_observer<T, V, F, R>(
+        &self,
+        verify_meta: V,
+        observer: Option<&CommitObserver<'_>>,
+        op: F,
+        reconcile: R,
+    ) -> Result<TxOutcome<T>, StoreError>
+    where
+        V: Fn(&mut dyn SqlEngine, &FormatMarker) -> Result<(), StoreError>,
+        F: Fn(&mut dyn SqlEngine, i64) -> Result<(T, bool), StoreError>,
+        R: FnOnce(&mut dyn SqlEngine) -> Result<Option<(T, bool)>, StoreError>,
+    {
         self.handle.run_tx_reconcile_locked(
             self.wait,
             self.deadline,
             Some(self.now_ms),
             &self.marker,
             &self.db_path,
+            observer,
             verify_meta,
             op,
             reconcile,
@@ -519,6 +547,7 @@ impl StoreHandle {
             None,
             &marker,
             &db_path,
+            None,
             verify_meta,
             op,
             reconcile,
@@ -533,6 +562,7 @@ impl StoreHandle {
         fixed_now_ms: Option<i64>,
         marker: &FormatMarker,
         db_path: &Path,
+        observer: Option<&CommitObserver<'_>>,
         verify_meta: V,
         op: F,
         reconcile: R,
@@ -621,10 +651,21 @@ impl StoreHandle {
             let mut commit_ok = false;
             let mut commit_busy = None;
             let mut commit_cancelled = None;
+            let mut begun_notified = false;
             for c_attempt in 0..max_attempts {
                 if let Err(err) = wait.check_cancelled() {
                     commit_cancelled = Some(err);
                     break;
+                }
+                if !begun_notified {
+                    if let Some(obs) = observer {
+                        if !(obs.before_commit)() {
+                            commit_cancelled =
+                                Some(StoreError::Cancelled("caller gave up before commit".into()));
+                            break;
+                        }
+                        begun_notified = true;
+                    }
                 }
                 #[cfg(test)]
                 fire_commit_barrier_hook();
@@ -734,6 +775,10 @@ impl StoreHandle {
                 last_busy.unwrap_or_else(|| "pre-commit busy retries exhausted".into()),
             ));
         };
+
+        if let Some(obs) = observer {
+            (obs.on_committed)();
+        }
 
         let post_commit_res = (|| -> Result<(), StoreError> {
             if let Some(ref f) = self.fault {
