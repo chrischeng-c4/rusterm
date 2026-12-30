@@ -44,7 +44,7 @@ heavy="move_in rush_pair bundle_rush bundle_names bundle_folders beside_old_app"
 # These and the unit tests run after the others, with nothing beside them: they
 # fail when what they wait for comes a second or two late. The unit tests have
 # many tests of that kind.
-alone="ask_user control_waits daemon_find_clear late_answer link_open_failed links live new_tabs quick_tabs rename_standin run_button seen small_waits start_disk window_redraws window_waits workspace"
+alone="agy_msg_mcp ask_user control_waits daemon_find_clear late_answer link_open_failed links live new_tabs quick_tabs rename_standin run_button seen small_waits start_disk window_redraws window_waits workspace"
 
 list=""
 if [[ "${1:-}" == "--list" ]]; then
