@@ -135,6 +135,8 @@ pub struct LiveTargetState {
     pub daemon_reachable: bool,
     pub workspace_console_tab_id: Option<String>,
     pub tab_reopen_epoch: u64,
+    pub active_task_generation: u64,
+    pub input_seq: u64,
     pub live_instance: Option<LiveAgentInstance>,
 }
 

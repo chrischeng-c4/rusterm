@@ -252,6 +252,12 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                 &server_work_root,
             )?;
             verify_live_target_authority(&live, &caller.tab_id)?;
+            if live.active_task_generation == 0 {
+                return Err(ReceiptError::UnknownIdentity);
+            }
+            if target_binding.task_generation < live.active_task_generation {
+                return Err(ReceiptError::NotLatestAssignment);
+            }
 
             let cached = snap.check_idempotency(
                 &caller.profile_id,
@@ -393,7 +399,8 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                 &task.worker_tab_id,
                 &task_root,
             )?;
-            if !live.daemon_reachable {
+            verify_live_target_authority(&live, &task.intended_console_tab_id)?;
+            if live.active_task_generation == 0 || live.input_seq != caller_binding.input_seq {
                 return Err(ReceiptError::UnknownIdentity);
             }
             verify_live_target_instance(&live, caller_binding)?;

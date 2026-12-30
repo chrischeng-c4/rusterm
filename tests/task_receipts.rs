@@ -1953,6 +1953,8 @@ fn gap2_auth_before_idempotency_profile_partition_duplicate_ids_and_atomic_concu
             daemon_reachable: true,
             workspace_console_tab_id: Some(console_a.to_owned()),
             tab_reopen_epoch: tb.tab_reopen_epoch,
+            active_task_generation: tb.task_generation,
+            input_seq: tb.input_seq,
             live_instance: Some(tb.instance.clone()),
         },
         LiveTargetState {
@@ -1963,6 +1965,8 @@ fn gap2_auth_before_idempotency_profile_partition_duplicate_ids_and_atomic_concu
             daemon_reachable: true,
             workspace_console_tab_id: Some(console_b.to_owned()),
             tab_reopen_epoch: tb.tab_reopen_epoch,
+            active_task_generation: tb.task_generation,
+            input_seq: tb.input_seq,
             live_instance: Some(tb.instance.clone()),
         },
     ]));
@@ -9504,9 +9508,8 @@ fn submit_rejects_when_console_changed_before_or_during_lock_wait_and_retry_reje
         .submit_report(&worker_caller(ws, tb, Some(repo.path())), req)
         .is_ok()
     {
-        failures.push(
-            "same-key submit retry MUST reject after workspace console changed".to_owned(),
-        );
+        failures
+            .push("same-key submit retry MUST reject after workspace console changed".to_owned());
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
