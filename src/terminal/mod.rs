@@ -189,6 +189,9 @@ struct GuardSpan {
     /// Enqueue sequence shared with ordinary writes so late guarded bytes
     /// never overwrite `ends_line` of a newer recorded write.
     order: u64,
+    /// Whether the complete original guarded payload ends a line (`prompt::ends_line`).
+    /// Applied only once the entire span is written; partial writes always set `false`.
+    ends_line: bool,
     /// Whether `Input::seq` has already been incremented once for accepted bytes.
     recorded_write: bool,
     /// Byte offset from the front of `Input::bytes` where this span starts.
@@ -244,18 +247,18 @@ impl Input {
         self.ends_line = prompt::ends_line(bytes);
     }
 
-    fn record_guarded_write_ends_line(&mut self, span_index: usize, ends_line: bool) {
-        let (order, first) = {
+    fn record_guarded_write(&mut self, span_index: usize, finished: bool) {
+        let (order, first, span_ends_line) = {
             let span = &mut self.guard_spans[span_index];
             let first = !span.recorded_write;
             span.recorded_write = true;
-            (span.order, first)
+            (span.order, first, span.ends_line)
         };
         if first {
             self.seq += 1;
         }
         if order >= self.ends_line_order {
-            self.ends_line = ends_line;
+            self.ends_line = if finished { span_ends_line } else { false };
             self.ends_line_order = order;
         }
     }
@@ -443,6 +446,7 @@ impl Shared {
             input.guard_spans.push_back(GuardSpan {
                 id,
                 order,
+                ends_line: prompt::ends_line(bytes),
                 recorded_write: false,
                 offset,
                 remaining: bytes.len(),

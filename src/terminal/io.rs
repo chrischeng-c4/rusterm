@@ -302,8 +302,6 @@ impl Io {
                 match master.write(&front[..limit]) {
                     Ok(0) => break,
                     Ok(count) => {
-                        let ends_line = super::prompt::ends_line(&front[..count]);
-                        input.record_guarded_write_ends_line(0, ends_line);
                         drop(input.bytes.drain(..count));
                         let finished = {
                             let span = &mut input.guard_spans[0];
@@ -311,6 +309,7 @@ impl Io {
                             span.written = span.written.saturating_add(count);
                             span.remaining == 0
                         };
+                        input.record_guarded_write(0, finished);
                         for later in input.guard_spans.iter_mut().skip(1) {
                             later.offset = later.offset.saturating_sub(count);
                         }
