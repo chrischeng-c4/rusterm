@@ -8620,3 +8620,409 @@ fn corrupt_store_blocks_review_and_skips_with_write_tx_callback() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn git_verify_rejects_core_worktree_redirecting_to_clean_other_repo() {
+    let dir = TempDir::new("core-worktree-redir");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    let repo_a = dir.path().join("repo-a-dirty");
+    let (base_sha, sha_a) = init_repo_with_feature_branch(&repo_a, "feat/cwt");
+    let readme_bytes = fs::read(repo_a.join("README.md")).expect("read README.md");
+    let readme_sha = sha256_hex(&readme_bytes);
+
+    let repo_b = dir.path().join("repo-b-clean");
+    let clone_out = Command::new("git")
+        .args(["clone", "--branch", "feat/cwt"])
+        .arg(&repo_a)
+        .arg(&repo_b)
+        .output()
+        .expect("clone repo B");
+    assert!(clone_out.status.success(), "clone repo B failed");
+    git(
+        &repo_b,
+        &["update-ref", "refs/remotes/origin/main", &base_sha],
+    );
+    git(
+        &repo_b,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    let sha_b = git(&repo_b, &["rev-parse", "HEAD"]);
+    assert_eq!(sha_a, sha_b);
+
+    let merged = MapPrVerifier::new(vec![(
+        "feat/cwt",
+        PrLookupOutcome::Merged {
+            pr_number: 94,
+            head_oid: sha_a.clone(),
+        },
+    )]);
+
+    // Positive control: clean repo B passes both checks.
+    assert!(verify_code_delivery(&repo_b, "feat/cwt", &sha_b, None, &merged).is_empty());
+    assert!(verify_non_code_artifact(&repo_b, Path::new("README.md"), &readme_sha).is_empty());
+
+    // Dirty repo A and redirect its local core.worktree to clean repo B.
+    fs::write(repo_a.join("wip.tmp"), "dirty A\n").expect("dirty repo A");
+    let canon_b = fs::canonicalize(&repo_b).expect("canon repo B");
+    git(
+        &repo_a,
+        &["config", "core.worktree", &canon_b.to_string_lossy()],
+    );
+    let toplevel = git(&repo_a, &["rev-parse", "--show-toplevel"]);
+    assert_eq!(
+        fs::canonicalize(toplevel).expect("canon toplevel"),
+        canon_b,
+        "core.worktree should redirect git -C repo_a to repo_b"
+    );
+    assert!(
+        git(
+            &repo_a,
+            &["status", "--porcelain=v1", "--untracked-files=all", "-z"],
+        )
+        .is_empty(),
+        "redirected git status looks clean against repo_b"
+    );
+
+    let code_reasons = verify_code_delivery(&repo_a, "feat/cwt", &sha_a, None, &merged);
+    let art_reasons = verify_non_code_artifact(&repo_a, Path::new("README.md"), &readme_sha);
+    let mut failures = Vec::new();
+    if code_reasons.is_empty() {
+        failures.push(
+            "verify_code_delivery MUST reject repo_a when core.worktree points to clean repo_b"
+                .to_owned(),
+        );
+    }
+    if art_reasons.is_empty() {
+        failures.push(
+            "verify_non_code_artifact MUST reject repo_a when core.worktree points to clean repo_b"
+                .to_owned(),
+        );
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn code_delivery_under_symlinked_dot_git_to_external_clean_repo_is_retained() {
+    let dir = TempDir::new("symlink-dot-git-code");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    let external_clean = dir.path().join("external-clean");
+    let (_, sha) = init_repo_with_feature_branch(&external_clean, "feat/ext-code");
+    let nested = dir.path().join("workspace/nested");
+    let tracked = git(&external_clean, &["ls-files", "-z"]);
+    for rel in tracked.split('\0').filter(|s| !s.is_empty()) {
+        let src = external_clean.join(rel);
+        let dst = nested.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).expect("create nested parent");
+        }
+        fs::copy(&src, &dst).expect("copy tracked file");
+        let mode = fs::metadata(&src).expect("stat src").permissions().mode();
+        fs::set_permissions(&dst, fs::Permissions::from_mode(mode)).expect("preserve mode");
+    }
+    std::os::unix::fs::symlink(external_clean.join(".git"), nested.join(".git"))
+        .expect("symlink nested/.git");
+    assert!(
+        git(
+            &nested,
+            &["status", "--porcelain=v1", "--untracked-files=all", "-z"],
+        )
+        .is_empty(),
+        "nested symlink view must appear clean to git status"
+    );
+
+    let merged = MapPrVerifier::new(vec![(
+        "feat/ext-code",
+        PrLookupOutcome::Merged {
+            pr_number: 95,
+            head_oid: sha.clone(),
+        },
+    )]);
+    let reasons = verify_code_delivery(&nested, "feat/ext-code", &sha, None, &merged);
+    assert!(
+        reasons.contains(&RetentionReason::WorktreeCheckFailed),
+        "verify_code_delivery MUST reject symlinked .git with WorktreeCheckFailed, got {reasons:?}"
+    );
+}
+
+#[test]
+fn verify_code_delivery_rejects_branch_remote_config_error_and_allows_unset() {
+    use home::Alone;
+
+    let dir = TempDir::new("br-remote-err");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let child_home = dir.path().join("child-home");
+    let child_tmp = dir.path().join("child-tmp");
+    let fake_bin = dir.path().join("fake-bin");
+    fs::create_dir_all(&child_home).expect("child home");
+    fs::create_dir_all(&child_tmp).expect("child tmp");
+    fs::create_dir_all(&fake_bin).expect("fake bin");
+    fs::set_permissions(&child_home, fs::Permissions::from_mode(0o700)).expect("chmod home");
+    fs::set_permissions(&child_tmp, fs::Permissions::from_mode(0o700)).expect("chmod tmp");
+    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o700)).expect("chmod fake bin");
+
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).expect("repo dir");
+    let sha = "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3";
+    let _ = write_stub_script(
+        &fake_bin,
+        "git",
+        &format!(
+            r#"case "$*" in
+  *"symbolic-ref --quiet --short HEAD"*)
+    echo 'feat/br-err'
+    exit 0
+    ;;
+  *"config --get branch.feat/br-err.remote"*)
+    exit "$RUSTERM_TEST_BR_EXIT"
+    ;;
+  *"symbolic-ref --quiet refs/remotes/origin/HEAD"*)
+    echo 'refs/remotes/origin/main'
+    exit 0
+    ;;
+  *"status --porcelain=v1 --untracked-files=all -z"*)
+    exit 0
+    ;;
+  *"rev-parse HEAD"*)
+    echo '{sha}'
+    exit 0
+    ;;
+  *)
+    exit 1
+    ;;
+esac"#,
+        ),
+    );
+
+    let exe = std::env::current_exe().expect("current test exe");
+    let mut failures = Vec::new();
+    for code in ["1", "2", "128"] {
+        let mut cmd = Command::new(&exe);
+        cmd.alone()
+            .env("HOME", &child_home)
+            .env("TMPDIR", &child_tmp)
+            .env("PATH", &fake_bin)
+            .env("RUSTERM_TEST_BR_EXIT", code)
+            .env("RUSTERM_TEST_BR_REPO", &repo)
+            .env("RUSTERM_TEST_BR_SHA", sha)
+            .args([
+                "--exact",
+                "verify_code_delivery_branch_remote_exit_child",
+                "--nocapture",
+            ]);
+        let (status, stdout, stderr) =
+            run_isolated_child_bounded(dir.path(), &format!("br-exit-{code}"), cmd);
+        if !status.success() {
+            failures.push(format!(
+                "branch remote exit '{code}' failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
+#[test]
+fn verify_code_delivery_branch_remote_exit_child() {
+    use std::sync::atomic::AtomicBool;
+
+    let Ok(code) = std::env::var("RUSTERM_TEST_BR_EXIT") else {
+        return;
+    };
+    let repo = PathBuf::from(std::env::var_os("RUSTERM_TEST_BR_REPO").expect("repo"));
+    let sha = std::env::var("RUSTERM_TEST_BR_SHA").expect("sha");
+
+    struct CountingPrVerifier {
+        sha: String,
+        called: AtomicBool,
+    }
+    impl PrVerifier for CountingPrVerifier {
+        fn check_branch(
+            &self,
+            _repo_root: &Path,
+            _branch: &str,
+            _hint: Option<&PrHint>,
+        ) -> PrLookupOutcome {
+            self.called.store(true, Ordering::SeqCst);
+            PrLookupOutcome::Merged {
+                pr_number: 96,
+                head_oid: self.sha.clone(),
+            }
+        }
+    }
+
+    let verifier = CountingPrVerifier {
+        sha: sha.clone(),
+        called: AtomicBool::new(false),
+    };
+    let reasons = verify_code_delivery(&repo, "feat/br-err", &sha, None, &verifier);
+    let was_called = verifier.called.load(Ordering::SeqCst);
+    match code.as_str() {
+        "1" => {
+            assert!(
+                reasons.is_empty() && was_called,
+                "exit 1 (unset) must fall back to origin: reasons={reasons:?}, called={was_called}"
+            );
+        }
+        "2" | "128" => {
+            assert!(
+                reasons.contains(&RetentionReason::WorktreeCheckFailed) && !was_called,
+                "exit {code} MUST fail closed with WorktreeCheckFailed and NOT invoke provider: reasons={reasons:?}, called={was_called}"
+            );
+        }
+        other => panic!("unexpected code: {other}"),
+    }
+}
+
+#[test]
+fn non_code_artifact_rejects_bare_repo_or_unexpected_inside_work_tree_stdout() {
+    use home::Alone;
+
+    let dir = TempDir::new("bare-and-unexpected");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    // Case A: bare git repository with a file inside MUST NOT pass as non-git.
+    let bare = dir.path().join("bare.git");
+    let init_out = Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&bare)
+        .output()
+        .expect("init bare");
+    assert!(init_out.status.success(), "git init --bare failed");
+    let bytes = b"bare repo report\n";
+    let sha = sha256_hex(bytes);
+    fs::write(bare.join("report.md"), bytes).expect("write report");
+    let bare_reasons = verify_non_code_artifact(&bare, Path::new("report.md"), &sha);
+
+    // Case B: fake git returning `false` or abnormal stdout with exit 0 while `.git` exists.
+    let child_home = dir.path().join("child-home");
+    let child_tmp = dir.path().join("child-tmp");
+    let fake_bin = dir.path().join("fake-bin");
+    let marker_repo = dir.path().join("marker-repo");
+    fs::create_dir_all(&child_home).expect("child home");
+    fs::create_dir_all(&child_tmp).expect("child tmp");
+    fs::create_dir_all(&fake_bin).expect("fake bin");
+    fs::create_dir_all(marker_repo.join(".git")).expect("marker .git");
+    fs::write(marker_repo.join("report.md"), bytes).expect("write marker report");
+    fs::set_permissions(&child_home, fs::Permissions::from_mode(0o700)).expect("chmod home");
+    fs::set_permissions(&child_tmp, fs::Permissions::from_mode(0o700)).expect("chmod tmp");
+    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o700)).expect("chmod fake bin");
+
+    let _ = write_stub_script(
+        &fake_bin,
+        "git",
+        r#"case "$*" in
+  *"rev-parse --is-inside-work-tree"*)
+    echo "$RUSTERM_TEST_INSIDE_STDOUT"
+    exit 0
+    ;;
+  *)
+    exit 1
+    ;;
+esac"#,
+    );
+
+    let exe = std::env::current_exe().expect("current test exe");
+    let mut failures = Vec::new();
+    if !bare_reasons.contains(&RetentionReason::WorktreeCheckFailed) {
+        failures.push(format!(
+            "bare repo MUST fail closed with WorktreeCheckFailed, got {bare_reasons:?}"
+        ));
+    }
+    for out_val in ["false", "unexpected"] {
+        let mut cmd = Command::new(&exe);
+        cmd.alone()
+            .env("HOME", &child_home)
+            .env("TMPDIR", &child_tmp)
+            .env("PATH", &fake_bin)
+            .env("RUSTERM_TEST_INSIDE_STDOUT", out_val)
+            .env("RUSTERM_TEST_MARKER_REPO", &marker_repo)
+            .env("RUSTERM_TEST_MARKER_SHA", &sha)
+            .args([
+                "--exact",
+                "non_code_artifact_inside_work_tree_stdout_child",
+                "--nocapture",
+            ]);
+        let (status, stdout, stderr) =
+            run_isolated_child_bounded(dir.path(), &format!("inside-{out_val}"), cmd);
+        if !status.success() {
+            failures.push(format!(
+                "inside-work-tree stdout '{out_val}' failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
+#[test]
+fn non_code_artifact_inside_work_tree_stdout_child() {
+    let Ok(out_val) = std::env::var("RUSTERM_TEST_INSIDE_STDOUT") else {
+        return;
+    };
+    let repo = PathBuf::from(std::env::var_os("RUSTERM_TEST_MARKER_REPO").expect("repo"));
+    let sha = std::env::var("RUSTERM_TEST_MARKER_SHA").expect("sha");
+    let reasons = verify_non_code_artifact(&repo, Path::new("report.md"), &sha);
+    assert!(
+        reasons.contains(&RetentionReason::WorktreeCheckFailed),
+        "unexpected --is-inside-work-tree stdout '{out_val}' with .git marker MUST fail closed, got {reasons:?}"
+    );
+}
+
+#[test]
+fn non_code_artifact_rejects_broken_dot_git_above_canon_root_and_preserves_valid_subdir() {
+    let dir = TempDir::new("broken-above-root");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    let bytes = b"subdir report\n";
+    let sha = sha256_hex(bytes);
+
+    // Positive control A: legitimate subdir inside a clean real git repo.
+    let clean_repo = dir.path().join("clean-repo");
+    let (_, _) = init_repo_with_feature_branch(&clean_repo, "feat/clean-sub");
+    let clean_sub = clean_repo.join("sub");
+    fs::create_dir_all(&clean_sub).expect("clean sub");
+    fs::write(clean_sub.join("report.md"), bytes).expect("write clean sub report");
+    git(&clean_repo, &["add", "sub/report.md"]);
+    git(&clean_repo, &["commit", "-m", "track sub report"]);
+    let clean_sub_reasons = verify_non_code_artifact(&clean_sub, Path::new("report.md"), &sha);
+
+    // Positive control B: legitimate plain non-git directory.
+    let plain_sub = dir.path().join("plain/sub");
+    fs::create_dir_all(&plain_sub).expect("plain sub");
+    fs::write(plain_sub.join("report.md"), bytes).expect("write plain sub report");
+    let plain_reasons = verify_non_code_artifact(&plain_sub, Path::new("report.md"), &sha);
+
+    // Negative: broken `.git` one level ABOVE `canon_root`.
+    let broken_outer = dir.path().join("broken-outer");
+    let broken_sub = broken_outer.join("sub");
+    fs::create_dir_all(&broken_sub).expect("broken sub");
+    fs::write(
+        broken_outer.join(".git"),
+        format!("gitdir: {}\n", dir.path().join("nonexistent-dir").display()),
+    )
+    .expect("write broken outer .git");
+    fs::write(broken_sub.join("report.md"), bytes).expect("write broken sub report");
+    let broken_reasons = verify_non_code_artifact(&broken_sub, Path::new("report.md"), &sha);
+
+    let mut failures = Vec::new();
+    if !clean_sub_reasons.is_empty() {
+        failures.push(format!(
+            "valid clean repo subdir must pass, got {clean_sub_reasons:?}"
+        ));
+    }
+    if !plain_reasons.is_empty() {
+        failures.push(format!(
+            "plain non-git subdir must pass, got {plain_reasons:?}"
+        ));
+    }
+    if !broken_reasons.contains(&RetentionReason::WorktreeCheckFailed) {
+        failures.push(format!(
+            "broken .git above canon_root MUST fail closed with WorktreeCheckFailed, got {broken_reasons:?}"
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
