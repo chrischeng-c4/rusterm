@@ -37,6 +37,8 @@ mod claude_scan;
 pub mod claude_session;
 mod claude_tab;
 pub mod cli;
+#[cfg(test)]
+mod codex_split_receive_tests;
 mod closed_tabs;
 mod composed;
 pub(crate) mod context_usage;
