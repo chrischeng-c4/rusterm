@@ -10021,4 +10021,379 @@ mod tests {
         let _ = fs::remove_file(&store_path);
         let _ = fs::remove_dir(&dir);
     }
+
+    struct FakeLoopClock {
+        now_ms: AtomicU64,
+    }
+
+    impl FakeLoopClock {
+        fn new(initial_ms: u64) -> Self {
+            Self {
+                now_ms: AtomicU64::new(initial_ms),
+            }
+        }
+
+        fn set_ms(&self, ms: u64) {
+            self.now_ms.store(ms, Ordering::Release);
+        }
+    }
+
+    impl crate::loops::LoopClock for FakeLoopClock {
+        fn now_ms(&self) -> u64 {
+            self.now_ms.load(Ordering::Acquire)
+        }
+    }
+
+    #[test]
+    fn daemon_scheduler_waits_until_due_then_delivers_once_across_skipped_intervals_and_persists() {
+        use crate::loops::{
+            AttemptOutcome, CallerContext, FileLoopStore, LoopBinding, LoopEngine, LoopStore,
+            LoopTabPort, NewLoopSpec,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("sched-clk");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, _init_obs) = spawn_empty_claude_tui_in_daemon();
+        state.apply_asking_snapshot(Some(&[]));
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-sched-clk-1".to_owned()))),
+        );
+        let port = state.loop_tab_port(info.id).expect("port");
+        let before = port.observe();
+        let caller = CallerContext {
+            channel: before.channel.clone(),
+            profile: before.profile.clone(),
+            verified: true,
+        };
+        let mut seed_engine = LoopEngine::new();
+        let rec = seed_engine
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: before.channel.clone(),
+                        profile: before.profile.clone(),
+                        tab_id: before.tab_id.clone(),
+                        conversation_id: "conv-sched-clk-1".to_owned(),
+                    },
+                    label: "clk-1m".to_owned(),
+                    prompt: "hello loop".to_owned(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("seed 1m loop");
+        let loop_id = rec.id;
+        store
+            .save(&seed_engine.snapshot())
+            .expect("persist seeded 1m loop");
+
+        assert!(
+            !state.hello_info().supports_loop_gate,
+            "supports_loop_gate must be false before scheduler attaches"
+        );
+
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert_eq!(
+            handle.loop_count(),
+            1,
+            "scheduler must complete initial load/registration of seeded loop"
+        );
+        assert!(
+            state.hello_info().supports_loop_gate,
+            "supports_loop_gate must flip true once scheduler is attached"
+        );
+
+        // Before due time: zero paste, zero Enter.
+        clock.set_ms(59_999);
+        handle.wake();
+        let not_due_deadline = Instant::now() + Duration::from_millis(120);
+        while Instant::now() < not_due_deadline {
+            if port.observe().report_seq > before.report_seq {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !port
+                .pre_enter_observe("hello loop")
+                .pasted_text_matches_verbatim,
+            "not-due loop must send 0 paste"
+        );
+        assert_eq!(
+            port.observe().report_seq,
+            before.report_seq,
+            "not-due loop must send 0 Enter"
+        );
+
+        // Jump fake clock past multiple 1-minute intervals (5m = 300_000ms).
+        clock.set_ms(300_000);
+        handle.wake();
+        let due_deadline = Instant::now() + Duration::from_secs(2);
+        let delivered_count = loop {
+            let loaded = store.load().expect("reload loops.json");
+            let count = loaded
+                .snapshot
+                .records
+                .iter()
+                .find(|r| r.id == loop_id)
+                .map_or(0, |r| {
+                    r.attempts
+                        .iter()
+                        .filter(|a| a.outcome == AttemptOutcome::Delivered)
+                        .count()
+                });
+            if count > 0 || Instant::now() >= due_deadline {
+                break count;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            delivered_count, 1,
+            "skipping multiple intervals must deliver exactly once and persist Delivered"
+        );
+        assert!(
+            port.observe().report_seq > before.report_seq,
+            "delivered loop must advance report_seq with one Enter"
+        );
+
+        // Advance further with old Done report_seq still unchanged: must NOT redeliver.
+        clock.set_ms(600_000);
+        handle.wake();
+        let old_done_deadline = Instant::now() + Duration::from_millis(120);
+        while Instant::now() < old_done_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let reloaded = store.load().expect("reload after old Done");
+        let after_count = reloaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .map_or(0, |r| {
+                r.attempts
+                    .iter()
+                    .filter(|a| a.outcome == AttemptOutcome::Delivered)
+                    .count()
+            });
+        assert_eq!(
+            after_count, 1,
+            "old Done report_seq must never trigger a second Delivered attempt"
+        );
+
+        handle.stop_and_join();
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn daemon_scheduler_empty_or_all_paused_has_zero_extra_wakes_and_joins_cleanly() {
+        use crate::loops::{
+            CallerContext, FileLoopStore, LoopBinding, LoopEngine, LoopStore, LoopTabPort,
+            NewLoopSpec,
+        };
+
+        // Part A: empty store -> zero spurious wake-ups.
+        {
+            let (dir, store_path) = alloc_private_loop_store_dir("sched-empty");
+            let store = Arc::new(FileLoopStore::new(&store_path));
+            let state = Arc::new(DaemonState::new());
+            let clock = Arc::new(FakeLoopClock::new(0));
+            let sched_store: Arc<dyn LoopStore> = store;
+            let handle = state.attach_loop_scheduler(sched_store, clock);
+            assert_eq!(handle.loop_count(), 0);
+            let w0 = handle.wake_count();
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(
+                handle.wake_count(),
+                w0,
+                "empty store must produce zero extra scheduler wake-ups"
+            );
+            handle.stop_and_join();
+            state.shutdown();
+            let _ = fs::remove_file(&store_path);
+            let _ = fs::remove_dir(&dir);
+        }
+
+        // Part B: all loops paused -> zero spurious wake-ups and 0 writes even past due.
+        {
+            let (dir, store_path) = alloc_private_loop_store_dir("sched-paused");
+            let store = Arc::new(FileLoopStore::new(&store_path));
+            let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+            state.apply_asking_snapshot(Some(&[]));
+            state.set_loop_conversation_producer(
+                info.id,
+                Some(Arc::new(|_job| Some("conv-sched-paused".to_owned()))),
+            );
+            let port = state.loop_tab_port(info.id).expect("port");
+            let caller = CallerContext {
+                channel: before.channel.clone(),
+                profile: before.profile.clone(),
+                verified: true,
+            };
+            let mut seed = LoopEngine::new();
+            let rec = seed
+                .add(
+                    &caller,
+                    NewLoopSpec {
+                        binding: LoopBinding {
+                            channel: before.channel.clone(),
+                            profile: before.profile.clone(),
+                            tab_id: before.tab_id.clone(),
+                            conversation_id: "conv-sched-paused".to_owned(),
+                        },
+                        label: "paused-1m".to_owned(),
+                        prompt: "hello loop".to_owned(),
+                        interval_ms: 60_000,
+                    },
+                    0,
+                )
+                .expect("seed paused loop");
+            seed.pause_one(&caller, &rec.id).expect("pause seeded loop");
+            store.save(&seed.snapshot()).expect("persist paused loop");
+
+            let clock = Arc::new(FakeLoopClock::new(120_000));
+            let sched_store: Arc<dyn LoopStore> = store;
+            let handle = state.attach_loop_scheduler(sched_store, clock);
+            assert_eq!(handle.loop_count(), 1);
+            let w1 = handle.wake_count();
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(
+                handle.wake_count(),
+                w1,
+                "all-paused store must produce zero extra scheduler wake-ups"
+            );
+            assert!(
+                !port
+                    .pre_enter_observe("hello loop")
+                    .pasted_text_matches_verbatim,
+                "paused loop must send 0 paste"
+            );
+            assert_eq!(
+                port.observe().report_seq,
+                before.report_seq,
+                "paused loop must send 0 Enter"
+            );
+            handle.stop_and_join();
+            state.shutdown();
+            let _ = fs::remove_file(&store_path);
+            let _ = fs::remove_dir(&dir);
+        }
+    }
+
+    #[test]
+    fn daemon_scheduler_never_resends_persisted_in_flight_loop_on_startup() {
+        use crate::loops::{
+            AttemptOutcome, AttemptSource, CallerContext, FileLoopStore, LoopBinding, LoopEngine,
+            LoopStore, LoopTabPort, NewLoopSpec,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("sched-inflight");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+
+        // Seed a real `InFlight` attempt on disk from a prior daemon run.
+        let (loop_id, conv_id) = {
+            let (state, info, _init_obs) = spawn_empty_claude_tui_in_daemon();
+            state.apply_asking_snapshot(Some(&[]));
+            let conv = "conv-sched-inflight".to_owned();
+            let conv_cb = conv.clone();
+            state.set_loop_conversation_producer(
+                info.id,
+                Some(Arc::new(move |_job| Some(conv_cb.clone()))),
+            );
+            let port = state.loop_tab_port(info.id).expect("port");
+            let obs = port.observe();
+            let caller = CallerContext {
+                channel: obs.channel.clone(),
+                profile: obs.profile.clone(),
+                verified: true,
+            };
+            let mut seed = LoopEngine::new();
+            let rec = seed
+                .add(
+                    &caller,
+                    NewLoopSpec {
+                        binding: LoopBinding {
+                            channel: obs.channel.clone(),
+                            profile: obs.profile.clone(),
+                            tab_id: obs.tab_id.clone(),
+                            conversation_id: conv.clone(),
+                        },
+                        label: "inflight-sched".to_owned(),
+                        prompt: "hello loop".to_owned(),
+                        interval_ms: 60_000,
+                    },
+                    0,
+                )
+                .expect("seed inflight loop");
+            let _ticket = seed
+                .begin_delivery(
+                    &rec.id,
+                    AttemptSource::Scheduled,
+                    &obs,
+                    60_000,
+                    store.as_ref(),
+                )
+                .expect("persist InFlight");
+            state.shutdown();
+            (rec.id, conv)
+        };
+
+        // Restart into a new daemon and attach the real scheduler past due time.
+        let (state2, info2, before2) = spawn_empty_claude_tui_in_daemon();
+        state2.apply_asking_snapshot(Some(&[]));
+        let conv_cb2 = conv_id;
+        state2.set_loop_conversation_producer(
+            info2.id,
+            Some(Arc::new(move |_job| Some(conv_cb2.clone()))),
+        );
+        let port2 = state2.loop_tab_port(info2.id).expect("port2");
+        let clock = Arc::new(FakeLoopClock::new(300_000));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state2.attach_loop_scheduler(sched_store, clock);
+        assert_eq!(handle.loop_count(), 1);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let recovered_unknown = loop {
+            let loaded = store.load().expect("reload inflight store");
+            let found = loaded
+                .snapshot
+                .records
+                .iter()
+                .find(|r| r.id == loop_id)
+                .is_some_and(|r| {
+                    r.pending_review
+                        && r.attempts
+                            .iter()
+                            .any(|a| a.outcome == AttemptOutcome::UnknownAfterCrash)
+                });
+            if found || Instant::now() >= deadline {
+                break found;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            recovered_unknown,
+            "scheduler startup must recover persisted InFlight as pending_review + UnknownAfterCrash"
+        );
+        assert!(
+            !port2
+                .pre_enter_observe("hello loop")
+                .pasted_text_matches_verbatim,
+            "recovered InFlight loop must send 0 paste"
+        );
+        assert_eq!(
+            port2.observe().report_seq,
+            before2.report_seq,
+            "recovered InFlight loop must send 0 Enter"
+        );
+        handle.stop_and_join();
+        state2.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+    }
 }
