@@ -4995,3 +4995,342 @@ fn assign_succeeds_after_accepted_task_on_same_live_instance_and_retry_rejects_c
         .expect("stored task");
     assert_eq!(stored.binding, tb2);
 }
+
+#[test]
+fn assign_rejects_after_lock_wait_when_daemon_unreachable() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let ws = "ws-qdaemon";
+    let console_id = "tab-console";
+    let repo = TempDir::new("qdaemon-repo");
+    let (_, _) = init_repo_with_feature_branch(repo.path(), "feat/qdaemon");
+    let tb = binding(
+        "tab-qdaemon",
+        AgentKind::Claude,
+        501,
+        Some("conv-qdaemon"),
+        1,
+        5,
+    );
+    let tab = live_tab(ws, console_id, &tb, repo.path(), "feat/qdaemon");
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let service = Arc::new(TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    ));
+
+    let (start_assign_tx, start_assign_rx) = mpsc::channel::<()>();
+    let (queued_tx, queued_rx) = mpsc::channel::<()>();
+    service.store().set_on_write_enter(move || {
+        queued_tx
+            .send(())
+            .expect("signal assign queued on task lock");
+    });
+
+    let svc_assign = Arc::clone(&service);
+    let assign_root = repo.path().to_path_buf();
+    let assign_result = std::thread::scope(|s| {
+        let assign_handle = s.spawn(move || {
+            start_assign_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wait for lock holder");
+            svc_assign.assign_task(
+                &console_caller(ws, console_id),
+                &worker_target(ws, "tab-qdaemon", Some(tb), Some(&assign_root)),
+                AssignRequest {
+                    idempotency_key: "a-qdaemon-new".to_owned(),
+                    task_id: "t-qdaemon-new".to_owned(),
+                    assignment_id: "a-qdaemon-new".to_owned(),
+                    worker_tab_id: "tab-qdaemon".to_owned(),
+                    work_kind: WorkKind::CodeChange,
+                    summary: "assign racing daemon unreachable".to_owned(),
+                    claimed_caller_tab_id: None,
+                    now_ms: 9_500,
+                },
+            )
+        });
+        service
+            .store()
+            .with_serialized_read(|_| {
+                start_assign_tx.send(()).expect("start queued assign");
+                queued_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("assign reached task lock");
+                // Leave stale worker epoch/instance/work_root intact, mark daemon unreachable.
+                owner.mutate_tab("tab-qdaemon", |t| {
+                    t.daemon_reachable = false;
+                });
+                Ok(())
+            })
+            .expect("hold task lock");
+        assign_handle.join().expect("join assign thread")
+    });
+
+    assert!(
+        assign_result.is_err(),
+        "assign_task MUST reject after lock wait when daemon is unreachable"
+    );
+    assert_eq!(
+        service.get_task("default", "t-qdaemon-new"),
+        Err(ReceiptError::NotFound)
+    );
+    assert!(
+        !service.store().has_idempotency_key("a-qdaemon-new"),
+        "rejected assign MUST NOT leave an idempotency record"
+    );
+}
+
+#[test]
+fn assign_rejects_after_lock_wait_when_workspace_console_changed() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let ws = "ws-qconsole";
+    let old_console = "tab-console-old";
+    let new_console = "tab-console-new";
+    let repo = TempDir::new("qconsole-repo");
+    let (_, _) = init_repo_with_feature_branch(repo.path(), "feat/qconsole");
+    let tb = binding(
+        "tab-qconsole",
+        AgentKind::Agy,
+        502,
+        Some("conv-qconsole"),
+        1,
+        5,
+    );
+    let tab = live_tab(ws, old_console, &tb, repo.path(), "feat/qconsole");
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let service = Arc::new(TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    ));
+
+    let (start_assign_tx, start_assign_rx) = mpsc::channel::<()>();
+    let (queued_tx, queued_rx) = mpsc::channel::<()>();
+    service.store().set_on_write_enter(move || {
+        queued_tx
+            .send(())
+            .expect("signal assign queued on task lock");
+    });
+
+    let svc_assign = Arc::clone(&service);
+    let assign_root = repo.path().to_path_buf();
+    let assign_result = std::thread::scope(|s| {
+        let assign_handle = s.spawn(move || {
+            start_assign_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wait for lock holder");
+            svc_assign.assign_task(
+                &console_caller(ws, old_console),
+                &worker_target(ws, "tab-qconsole", Some(tb), Some(&assign_root)),
+                AssignRequest {
+                    idempotency_key: "a-qconsole-old".to_owned(),
+                    task_id: "t-qconsole-old".to_owned(),
+                    assignment_id: "a-qconsole-old".to_owned(),
+                    worker_tab_id: "tab-qconsole".to_owned(),
+                    work_kind: WorkKind::CodeChange,
+                    summary: "assign from stale console after switch".to_owned(),
+                    claimed_caller_tab_id: None,
+                    now_ms: 9_600,
+                },
+            )
+        });
+        service
+            .store()
+            .with_serialized_read(|_| {
+                start_assign_tx.send(()).expect("start queued assign");
+                queued_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("assign reached task lock");
+                owner.mutate_tab("tab-qconsole", |t| {
+                    t.workspace_console_tab_id = Some(new_console.to_owned());
+                });
+                Ok(())
+            })
+            .expect("hold task lock");
+        assign_handle.join().expect("join assign thread")
+    });
+
+    assert!(
+        assign_result.is_err(),
+        "assign_task MUST reject old console after lock wait when workspace console switched"
+    );
+    assert_eq!(
+        service.get_task("default", "t-qconsole-old"),
+        Err(ReceiptError::NotFound)
+    );
+    assert!(
+        !service.store().has_idempotency_key("a-qconsole-old"),
+        "rejected assign MUST NOT leave an idempotency record"
+    );
+}
+
+#[test]
+fn assign_retry_rejects_when_daemon_unreachable_or_console_changed() {
+    let ws = "ws-qretry-auth";
+    let old_console = "tab-console-old";
+    let new_console = "tab-console-new";
+    let repo = TempDir::new("qretry-auth-repo");
+    let (_, _) = init_repo_with_feature_branch(repo.path(), "feat/qretry-auth");
+    let tb = binding(
+        "tab-qretry-auth",
+        AgentKind::Codex,
+        503,
+        Some("conv-qretry-auth"),
+        1,
+        5,
+    );
+    let tab = live_tab(ws, old_console, &tb, repo.path(), "feat/qretry-auth");
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let service = TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    );
+
+    let req = AssignRequest {
+        idempotency_key: "a-qretry-auth".to_owned(),
+        task_id: "t-qretry-auth".to_owned(),
+        assignment_id: "a-qretry-auth".to_owned(),
+        worker_tab_id: "tab-qretry-auth".to_owned(),
+        work_kind: WorkKind::CodeChange,
+        summary: "authorized assign before loss of authority".to_owned(),
+        claimed_caller_tab_id: None,
+        now_ms: 9_700,
+    };
+
+    let assigned = service
+        .assign_task(
+            &console_caller(ws, old_console),
+            &worker_target(ws, "tab-qretry-auth", Some(tb.clone()), Some(repo.path())),
+            req.clone(),
+        )
+        .expect("initial authorized assign");
+    assert_eq!(assigned.task_id, "t-qretry-auth");
+
+    // Daemon becomes unreachable: same-key retry MUST NOT replay cached task.
+    owner.mutate_tab("tab-qretry-auth", |t| {
+        t.daemon_reachable = false;
+    });
+    assert!(
+        service
+            .assign_task(
+                &console_caller(ws, old_console),
+                &worker_target(ws, "tab-qretry-auth", Some(tb.clone()), Some(repo.path())),
+                req.clone(),
+            )
+            .is_err(),
+        "same-key retry MUST NOT replay cached task when daemon is unreachable"
+    );
+
+    // Daemon returns, workspace console switches: old console same-key retry MUST NOT replay.
+    owner.mutate_tab("tab-qretry-auth", |t| {
+        t.daemon_reachable = true;
+        t.workspace_console_tab_id = Some(new_console.to_owned());
+    });
+    assert!(
+        service
+            .assign_task(
+                &console_caller(ws, old_console),
+                &worker_target(ws, "tab-qretry-auth", Some(tb), Some(repo.path())),
+                req,
+            )
+            .is_err(),
+        "same-key retry from old console MUST NOT replay cached task after console switch"
+    );
+}
+
+#[test]
+fn assign_succeeds_after_lock_wait_for_new_designated_console_and_reachable_daemon() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let ws = "ws-qconsole-ok";
+    let old_console = "tab-console-old";
+    let new_console = "tab-console-new";
+    let repo = TempDir::new("qconsole-ok-repo");
+    let (_, _) = init_repo_with_feature_branch(repo.path(), "feat/qconsole-ok");
+    let tb = binding(
+        "tab-qconsole-ok",
+        AgentKind::Claude,
+        504,
+        Some("conv-qconsole-ok"),
+        1,
+        5,
+    );
+    let tab = live_tab(ws, old_console, &tb, repo.path(), "feat/qconsole-ok");
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let service = Arc::new(TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    ));
+
+    let (start_assign_tx, start_assign_rx) = mpsc::channel::<()>();
+    let (queued_tx, queued_rx) = mpsc::channel::<()>();
+    service.store().set_on_write_enter(move || {
+        queued_tx
+            .send(())
+            .expect("signal assign queued on task lock");
+    });
+
+    let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let svc_assign = Arc::clone(&service);
+    let events_assign = Arc::clone(&events);
+    let assign_root = repo.path().to_path_buf();
+    let assign_tb = tb.clone();
+    let assign_result = std::thread::scope(|s| {
+        let assign_handle = s.spawn(move || {
+            start_assign_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wait for lock holder");
+            let res = svc_assign.assign_task(
+                &console_caller(ws, new_console),
+                &worker_target(ws, "tab-qconsole-ok", Some(assign_tb), Some(&assign_root)),
+                AssignRequest {
+                    idempotency_key: "a-qconsole-ok".to_owned(),
+                    task_id: "t-qconsole-ok".to_owned(),
+                    assignment_id: "a-qconsole-ok".to_owned(),
+                    worker_tab_id: "tab-qconsole-ok".to_owned(),
+                    work_kind: WorkKind::CodeChange,
+                    summary: "assign from newly designated console".to_owned(),
+                    claimed_caller_tab_id: None,
+                    now_ms: 9_800,
+                },
+            );
+            events_assign
+                .lock()
+                .expect("events lock")
+                .push("assign_done");
+            res
+        });
+        service
+            .store()
+            .with_serialized_read(|_| {
+                start_assign_tx.send(()).expect("start queued assign");
+                queued_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("assign reached task lock");
+                owner.mutate_tab("tab-qconsole-ok", |t| {
+                    t.daemon_reachable = true;
+                    t.workspace_console_tab_id = Some(new_console.to_owned());
+                });
+                events.lock().expect("events lock").push("holder_releasing");
+                Ok(())
+            })
+            .expect("hold task lock");
+        assign_handle.join().expect("join assign thread")
+    });
+
+    let assigned =
+        assign_result.expect("new designated console with reachable daemon must assign cleanly");
+    assert_eq!(assigned.task_id, "t-qconsole-ok");
+    assert_eq!(assigned.intended_console_tab_id, new_console);
+    assert_eq!(assigned.binding, tb);
+    assert_eq!(
+        *events.lock().expect("events lock"),
+        vec!["holder_releasing", "assign_done"]
+    );
+    assert!(service.get_task("default", "t-qconsole-ok").is_ok());
+    assert!(service.store().has_idempotency_key("a-qconsole-ok"));
+    assert!(owner.closed_tabs().is_empty());
+}
