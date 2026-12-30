@@ -58,21 +58,33 @@ verified on real `agy` 1.6.4 is recorded in [agy.md](agy.md):
 | `--add-dir <folder>` loads `.agents/hooks.json` for that session only | Measured (`agy` 1.6.4) | Recorded in [agy.md](agy.md) |
 | Hook inherits the tab environment (`RUSTERM_SESSION_ID`, `RUSTERM_SOCKET`) | Measured (`agy` 1.6.4) | Recorded in [agy.md](agy.md) |
 | `--no-server --add-dir --print --output-format stream-json` with `<add-dir>/.agents/mcp_config.json` and a synthetic stdio server | Measured once (`agy` 1.6.5, 2026-12-30) | Received `initialize` and `tools/list`; the 3 inherited synthetic values (tab, Profile, socket) matched; `tools/call` count was 0; no permission prompt was seen; no real message was sent |
-| Interactive `agy` discovers and loads `<data>/agent-start/agy/.agents/mcp_config.json` | **Unverified** | Interactive CLI was not tested |
-| Real message delivery through `rusterm_send_message` | **Unverified** | Not tested (`tools/call` was 0, no real message sent) |
+| Private-`HOME` interactive PTY launch (`--no-server --add-dir --prompt-interactive`, commit `57275afa`, 2026-12-30) | Stopped at sign-in prompt | Initial PTY did not become ready; after adding terminal query replies, `agy` stopped immediately at sign-in text. Nobody answered prompts on the user's behalf; `initialize`, `tools/list`, `tools/call`, and `msg.send` were all 0; no conversation was created and resume could not be tested |
+| Direct preflight with the same compiled Rusterm binary against a synthetic peer | Measured (preflight only) | Sent 1 request directly from the Rusterm binary; this was **not** delivery through `agy` |
+| Synthetic E2E: compiled `rusterm mcp --send-only` → real `msg.send` → isolated synthetic receiver tabs | Measured (synthetic) | Verified live tab rename, single multiline Chinese delivery, and split-pane Codex draft/question protection; real Codex Command Center layout remains unverified |
+| Interactive `agy` discovers and loads `<data>/agent-start/agy/.agents/mcp_config.json` | **Unverified** | Interactive run stopped at sign-in before MCP loading |
+| Real message delivery through `rusterm_send_message` from `agy` | **Unverified** | `tools/call` was 0 in both real-CLI runs |
 | Coexistence with existing user-managed MCP servers | **Unverified** | Not tested |
 | Actual workspace trust and per-tool approval prompts for `rusterm_send_message` | **Unverified** | Not tested |
-| Fresh vs. resumed (`--conversation <id>`) launches and `/clear` | **Unverified** | Not tested |
+| Fresh vs. resumed (`--conversation <id>`) launches and `/clear` | **Unverified** | No conversation was created |
 | Multiple `--add-dir` folders (user folder + Rusterm folder) | **Unverified** | Also noted in [start-hook.md](start-hook.md) |
 | Shared server (`--server`) | Out of scope / unverified | Rusterm passes `--no-server` ([agy.md](agy.md)) |
 
-On 2026-12-30, a single run of `agy` 1.6.5 with
-`--no-server --add-dir --print --output-format stream-json`, a temporary
-directory, and a synthetic stdio server successfully received `initialize` and
-`tools/list`. The 3 inherited synthetic values (tab, Profile, and socket)
-matched. `tools/call` was invoked 0 times, no permission prompt was seen, and
-no real message was sent. Interactive CLI behavior, real delivery, coexistence
-with existing servers, and actual approval were not verified.
+Keep real-CLI checks separate from synthetic tests:
+
+- On 2026-12-30, a single `agy` 1.6.5 run with
+  `--no-server --add-dir --print --output-format stream-json`, a temporary
+  directory, and a synthetic stdio server received `initialize` and
+  `tools/list`. The 3 inherited synthetic values (tab, Profile, and socket)
+  matched. `tools/call` was 0, no permission prompt was seen, and no real
+  message was sent.
+- On 2026-12-30, a private-`HOME` interactive PTY check (at commit `57275afa`)
+  did not become ready on the first attempt; after adding terminal query
+  replies, `--no-server --add-dir --prompt-interactive` stopped immediately at
+  the sign-in text. Nobody answered prompts on the user's behalf;
+  `initialize`, `tools/list`, `tools/call`, and `msg.send` were all 0, no
+  conversation was created, and resume could not be tested. A separate direct
+  preflight using the same compiled Rusterm binary against a synthetic peer
+  sent 1 request, which is **not** `agy` delivery.
 
 Before claiming real end-to-end support, a separately authorized interactive
 check must record the exact `agy` version, launch mode, approval prompt
@@ -145,16 +157,12 @@ by the server process — never from tool arguments provided by the model:
   - `_caller` (`session_id`, `profile_id` from `RUSTERM_SESSION_ID` and `RUSTERM_PROFILE_ID`)
   - `caller_workspace` (from `RUSTERM_WORKSPACE` when non-empty, only after socket ownership passes)
   - Never sets `from_label` (the window derives the live sender label from `from_session_id`, so tab renames stay accurate).
-- **Current implementation (socket binding)**: `src/agy_msg_mcp.rs` requires
-  `RUSTERM_TAB_SOCKET` to be present, non-empty, and match the resolved socket,
-  requires `RUSTERM_PROFILE_ID` to be non-blank, and requires
-  `RUSTERM_SESSION_ID` to parse as `u64`. Missing or mismatched values fail
-  closed with `not_done`. However, `run_stdio()` currently resolves the socket
-  via `cli::socket_path()`, which still falls back to the default socket when
-  `RUSTERM_SOCKET` is unset or blank.
-- **Required but not yet implemented (review acceptance)**: refuse the call
-  with `not_done` whenever `RUSTERM_SOCKET` itself is missing or blank, never
-  falling back to the default socket.
+- **Strict socket binding and fail closed**: `verified_caller` in
+  `src/agy_msg_mcp.rs` requires `RUSTERM_SOCKET` to be present and non-blank,
+  `RUSTERM_TAB_SOCKET` to be present, non-blank, and match the resolved socket,
+  `RUSTERM_PROFILE_ID` to be non-blank, and `RUSTERM_SESSION_ID` to parse as
+  `u64`. Any missing, blank, or mismatched value fails closed with `not_done`
+  and zero socket writes, never falling back to the default socket.
 
 ### Existing `msg.send` operation and delivery semantics
 
@@ -162,50 +170,50 @@ The send-only server reuses the existing `msg.send` control-plane method
 ([control-plane.md](control-plane.md)) and its delivery/draft protection rules
 ([message-and-draft.md](message-and-draft.md)):
 
-- **Current implementation**:
-  - **Single recipient only (`@all` rejected)**: accepts a single destination
-    tab selector (numeric `session_id`, tab UUID `tab_id`, `<tab-name>`, or
-    `<workspace>:<tab-name>`). Rejects `@all` (case/whitespace variants),
-    blank/empty targets, and control/multiline targets with `not_done` and zero
-    socket writes.
-  - **Single delivery and sender label**: forwards `msg.send` at most once per
-    call with derived `from_session_id`, `_caller`, and optional
-    `caller_workspace` (no `from_label`).
-  - **Refusal (`not_done`) and uncertain result (`unknown`)**: explicit
-    `outcome: "not_done"` returns `not_done`; explicit `outcome: "unknown"`,
-    legacy uncertain errors matched by `caller::Outcome::of_an_older_window`,
-    unreadable replies, dropped connections, timeouts, and response lines
-    exceeding the 1 MiB limit (`control::MAX_LINE_BYTES`) return `unknown`.
-    Never resends automatically and never outputs a fallback terminal command.
-  - **Cancellation (partial)**: a single bounded FIFO worker (`MAX_QUEUE = 16`)
-    lets the stdin loop handle `ping` and `notifications/cancelled`
-    immediately, shutting down the cloned UDS stream outside the lock for
-    matching active calls and removing matching queued calls.
-  - **Timeout (socket I/O only)**: applies the 45 s tool timeout
-    (`control::limits().tool`) to socket write/read once a job starts running.
-  - **Synthetic test coverage**: local unit and stdio tests verify tool
-    surface, caller derivation, rejection of `@all`/blank/multiline/spoofed
-    fields, legacy error mapping, 1 MiB line cap, basic cancellation shutdown,
-    and `start_hook` verification/preservation. Real interactive `agy` checks
-    remain unverified (`tools/call` was 0 in the 2026-12-30 headless `agy` 1.6.5
-    run).
-
-- **Required but not yet implemented (review acceptance items)**:
-  1. **Strict `RUSTERM_SOCKET` requirement**: reject missing or blank
-     `RUSTERM_SOCKET` with `not_done` instead of falling back to the default
-     socket.
-  2. **Nested `deliveries` status classification**:
-     - Only a single `deliveries[0].status == "delivered"` counts as success (`isError: false`).
-     - `failed` preserves the reported failure reason (`not_done` unless explicitly uncertain).
-     - `starting` means queued for a not-started tab: not yet confirmed delivered, and **must not be resent**.
-     - Missing, malformed, or multi-entry `deliveries` reports `unknown`.
-  3. **Queue-inclusive 45 s deadline**: the 45 s tool timeout must include
-     queue wait time; a job that times out while still queued before sending
-     must not be sent later.
-  4. **Cancellation vs. reply race**: a cancellation that takes effect after
-     bytes were written and before the result is confirmed must not claim
-     delivery succeeded (`isError: false`); report `unknown` unless the window
-     explicitly confirms `not_done`.
+- **Single recipient only (`@all` rejected)**: accepts a single destination
+  tab selector (numeric `session_id`, tab UUID `tab_id`, `<tab-name>`, or
+  `<workspace>:<tab-name>`). Rejects `@all` (case/whitespace variants),
+  blank/empty targets, and control/multiline targets with `not_done` and zero
+  socket writes.
+- **Single delivery and sender label**: forwards `msg.send` at most once per
+  call with derived `from_session_id`, `_caller`, and optional
+  `caller_workspace` (never `from_label`).
+- **Strict outcome and `deliveries` classification**:
+  - Only a single `deliveries[0].status == "delivered"` counts as success (`isError: false`).
+  - `failed` returns `isError: true`, requires a non-blank string `reason`
+    (else `unknown`), preserves the reason, and distinguishes `not_done` from
+    explicit `unknown` or legacy uncertain errors
+    (`caller::Outcome::of_an_older_window`).
+  - `starting` returns `isError: true` with `outcome: "unknown"` (queued for a
+    not-started tab; delivery is unconfirmed and must not be resent).
+  - Missing, non-array, empty, or multi-entry `deliveries`, unrecognized
+    `status`, malformed JSON, `ok: false` without a non-blank string `error`,
+    wrong-typed `outcome` values, dropped connections, timeouts, and response
+    lines exceeding 1 MiB (`control::MAX_LINE_BYTES`) all conservatively return
+    `unknown`.
+  - Never resends automatically and never outputs a fallback terminal command.
+- **Queue-inclusive 45 s deadline**: computes a single monotonic `deadline` at
+  request acceptance (`Instant::now() + control::limits().tool`). Jobs that
+  expire while queued or before the first write do not connect or write and
+  return `not_done`. `write_all_bounded` checks `deadline` before the first
+  write and before every partial or `Interrupted` retry; `read_line_bounded`
+  checks `deadline` before and after every read and caps lines at 1 MiB.
+- **Cancellation serialized with result confirmation**: a single bounded FIFO
+  worker (`MAX_QUEUE = 16`) keeps the stdin loop responsive to `ping` and
+  `notifications/cancelled`. Matching active calls shut down the cloned UDS
+  stream outside the lock; matching queued calls are removed and return
+  `not_done`. After reading a reply, cancellation state and `active` cleanup
+  are checked under the same `Shared` lock: if cancelled before confirmation,
+  only a genuine explicit `"outcome": "not_done"` with valid error/reason text
+  stays `not_done`; delivered replies and legacy text-inferred `not_done`
+  conservatively return `unknown`.
+- **Synthetic verification**: isolated unit, stdio, and E2E tests (using
+  `cmd.alone()`, private `0o700` dirs, synthetic sockets, and `slow_app::App`)
+  verify the surface, caller binding, strict `deliveries` and legacy/invalid
+  classification, 1 MiB cap, queue-inclusive deadline, cancel-vs-reply race,
+  live tab rename, single multiline Chinese delivery, and split-pane Codex
+  draft/question protection. Real interactive `agy` checks and real Codex
+  Command Center layouts remain unverified.
 
 ## Compatibility with existing start hook, settings, and trust
 
@@ -262,7 +270,7 @@ same guarantees already enforced by `claude_tab::write_folder`
 | Resumed launch (`agy --no-server --conversation <id>` or Rusterm tab resume) | Same `--add-dir` rules when launched through Rush 0.9.4+ or Rusterm resume (real CLI loading behavior still to be measured) |
 | Integration off (`RUSTERM_AGENT_CONTEXT=0`) | Keeps `--no-server`; no `--add-dir`, no start hook, no send-only MCP server |
 | Older Rush (0.9.3 and earlier) | Does not read `RUSTERM_AGENT_ARGS`; `agy` starts as typed without hook or MCP config |
-| Already-open tabs | Keep their original environment; open a new tab after updating to receive the integration |
+| Already-open tabs | Keep their original environment; however, an already-open shell that restarts `agy` may re-read the shared `<data>/agent-start/agy/` integration folder, so Rusterm cannot guarantee old tabs will never read updated files there |
 | Launched outside Rusterm | No `--add-dir`, no hook, and no caller identity; send-only MCP tool refuses to act as any tab |
 | Older `agy` without MCP discovery or when tool is unavailable | Tool is absent or returns an error; Rusterm never retries automatically or types a fallback command into a terminal |
 
