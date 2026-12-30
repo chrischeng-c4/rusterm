@@ -2823,7 +2823,12 @@ fn format_human_result<W: Write>(method: &str, result: &Value, out: &mut W) {
         }
         "msg.next" => {
             if let Some(body) = result["message"]["message"].as_str() {
-                let _ = writeln!(out, "{body}");
+                let from = result["message"]["from_label"].as_str().unwrap_or("?");
+                if let Some(sid) = result["message"]["from_session_id"].as_u64() {
+                    let _ = writeln!(out, "[{from} (#{sid})] {body}");
+                } else {
+                    let _ = writeln!(out, "[{from}] {body}");
+                }
             }
         }
         "msg.queue" => {
@@ -3185,6 +3190,10 @@ fn format_started<W: Write>(then: &str, tab: &Value, out: &mut W) {
     let _ = writeln!(out, "Started tab '{name}'. {then}");
 }
 
+fn is_queued(delivery: &Value) -> bool {
+    delivery["status"] == "queued"
+}
+
 /// The answer to `msg send @all` when it left tabs out.
 fn format_msg_all<W: Write>(result: &Value, out: &mut W) {
     let all = result["deliveries"]
@@ -3192,16 +3201,28 @@ fn format_msg_all<W: Write>(result: &Value, out: &mut W) {
         .map_or(&[][..], Vec::as_slice);
     let failed = |answer: &&Value| answer["status"] == "failed";
     let held = |answer: &&Value| is_held(answer);
-    let sent = all.len() - all.iter().filter(|a| failed(a) || held(a)).count();
+    let queued = |answer: &&Value| is_queued(answer);
+    let sent = all.len()
+        - all
+            .iter()
+            .filter(|a| failed(a) || held(a) || queued(a))
+            .count();
+    let queued_count = all.iter().filter(queued).count();
     let tabs = |count: u64| if count == 1 { "tab" } else { "tabs" };
     let left = result["not_started"].as_u64().unwrap_or(0);
     let have = if left == 1 { "has" } else { "have" };
     let _ = writeln!(
         out,
-        "Delivered to {sent} {}. Not sent to {left} {} that {have} not started.",
+        "Delivered to {sent} {}. Queued for {queued_count} {}. Not sent to {left} {} that {have} not started.",
         tabs(sent as u64),
+        tabs(queued_count as u64),
         tabs(left)
     );
+    for answer in all.iter().filter(queued) {
+        let id = answer["id"].as_u64().unwrap_or(0);
+        let name = answer["name"].as_str().unwrap_or("?");
+        let _ = writeln!(out, "Queued for '{name}' (id={id}).");
+    }
     for answer in all.iter().filter(held) {
         format_started(MESSAGE_WAITS, answer, out);
     }
@@ -3469,8 +3490,11 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " tab read <id> [--lines <n>] [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab send <id> <text> [--no-enter] [--paste] [--json]\n\n"),
             "MESSAGES (immediate terminal input):\n",
-            concat!("  ", crate::names::cli!(), " msg send <to> <message> [--json]\n"),
-            concat!("  ", crate::names::cli!(), " msg history [--ws <ws>] [--session <id>] [--limit <n>] [--json]\n\n"),
+            concat!("  ", crate::names::cli!(), " msg send <to> <message> [--when-idle] [--json]\n"),
+            concat!("  ", crate::names::cli!(), " msg history [--ws <ws>] [--session <id>] [--limit <n>] [--json]\n"),
+            concat!("  ", crate::names::cli!(), " msg queue [--json]\n"),
+            concat!("  ", crate::names::cli!(), " msg next [--json]\n"),
+            concat!("  ", crate::names::cli!(), " msg withdraw <id> [--json]\n\n"),
             "EXIT CODES:\n",
             "  0  Carried out\n",
             "  1  Not carried out. 2: the command line is wrong\n",

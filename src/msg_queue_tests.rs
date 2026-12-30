@@ -33,14 +33,15 @@ fn idle_claude() -> TabState {
 #[test]
 fn idle_and_shell_send_now_while_busy_and_waiting_queue() {
     let mut q = MsgQueue::default();
-    assert!(!q.should_queue("t1", Program::Claude, true, Status::Idle));
-    assert!(!q.should_queue("t1", Program::Claude, true, Status::Done));
+    // All reporting agent tabs use the single queue path (even Idle/Done).
+    assert!(q.should_queue("t1", Program::Claude, true, Status::Idle));
+    assert!(q.should_queue("t1", Program::Claude, true, Status::Done));
     assert!(q.should_queue("t1", Program::Claude, true, Status::Running));
     assert!(q.should_queue("t1", Program::Claude, true, Status::Waiting));
     // Shell and non-reporting programs keep immediate behavior.
     assert!(!q.should_queue("t1", Program::Shell, false, Status::Idle));
     assert!(!q.should_queue("t1", Program::Claude, false, Status::Running));
-    // Once a message is already queued, later arrivals queue behind it to preserve FIFO.
+    // Queuing preserves FIFO.
     q.enqueue(sample(1, "t1", Some(1), "first")).unwrap();
     assert!(q.should_queue("t1", Program::Claude, true, Status::Idle));
 }
@@ -254,4 +255,247 @@ fn limits_reject_too_many_and_too_large_and_empty_queue_has_no_wake() {
         q.enqueue(sample(999, "t1", Some(1), "overflow")),
         Err(EnqueueError::TooMany)
     );
+}
+
+#[test]
+fn review1_all_reporting_agent_messages_use_single_queue_path() {
+    // Even Idle and Done agent tabs go through the queue so in_flight and
+    // awaiting_start gap are ALWAYS set (review item #3).
+    let q = MsgQueue::default();
+    assert!(q.should_queue("t1", Program::Claude, true, Status::Idle));
+    assert!(q.should_queue("t1", Program::Claude, true, Status::Done));
+    assert!(q.should_queue("t1", Program::Claude, true, Status::Running));
+    assert!(q.should_queue("t1", Program::Claude, true, Status::Waiting));
+    assert!(q.should_queue("t1", Program::Codex, true, Status::Idle));
+    assert!(q.should_queue("t1", Program::Agy, true, Status::Done));
+    // Shell and non-reporting tabs bypass the queue.
+    assert!(!q.should_queue("t1", Program::Shell, false, Status::Idle));
+    assert!(!q.should_queue("t1", Program::Claude, false, Status::Running));
+}
+
+#[test]
+fn review2_restart_preserves_in_flight_as_unknown_failed_and_keeps_start_gap() {
+    let dir = std::env::temp_dir().join(format!("rusterm-mq-r2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = Instant::now();
+
+    let mut q = MsgQueue::default();
+    q.enqueue(sample(1, "tab-a", Some(1), "first")).unwrap();
+    q.enqueue(sample(2, "tab-a", Some(2), "second")).unwrap();
+    assert!(matches!(
+        q.next_action("tab-a", idle_claude(), now),
+        QueueAction::Deliver(m) if m.id == 1
+    ));
+    // Save while message 1 is in_flight.
+    q.save_for_restart(&dir).unwrap();
+
+    let mut restored = MsgQueue::default();
+    let outcome = restored.load_snapshot_after_restart(&dir, now);
+    // Message 1 must be reported as failed (unknown outcome), NEVER re-queued.
+    assert_eq!(outcome.failed_unknown.len(), 1);
+    assert_eq!(outcome.failed_unknown[0].id, 1);
+    assert_eq!(outcome.queued.len(), 1);
+    assert_eq!(outcome.queued[0].id, 2);
+    // Start gap is active, so message 2 does NOT go out immediately after restart.
+    assert_eq!(
+        restored.next_action("tab-a", idle_claude(), now),
+        QueueAction::None
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn review5_unknown_sender_cannot_be_withdrawn_by_anyone() {
+    let mut q = MsgQueue::default();
+    q.enqueue(sample(20, "t1", None, "mystery")).unwrap();
+    assert_eq!(q.withdraw(20, None), Err(WithdrawError::NotSender));
+    assert_eq!(q.withdraw(20, Some(1)), Err(WithdrawError::NotSender));
+    assert_eq!(q.list_for_tab("t1").len(), 1);
+}
+
+#[test]
+fn review6_unclear_delivery_holds_queue_until_idle_again() {
+    let now = Instant::now();
+    let mut q = MsgQueue::default();
+    q.enqueue(sample(1, "t1", Some(1), "first")).unwrap();
+    q.enqueue(sample(2, "t1", Some(2), "second")).unwrap();
+
+    assert!(matches!(
+        q.next_action("t1", idle_claude(), now),
+        QueueAction::Deliver(m) if m.id == 1
+    ));
+    // Unclear failure (not retryable, unknown outcome): hold queue!
+    q.finish_delivery_unclear("t1", now);
+    // Same Idle pass must NOT immediately deliver message 2.
+    assert_eq!(
+        q.next_action("t1", idle_claude(), now + Duration::from_millis(50)),
+        QueueAction::None
+    );
+    // After seeing agent Running then Idle/Done again, hold clears.
+    q.observe_status("t1", Status::Running, now + Duration::from_secs(1));
+    assert!(matches!(
+        q.next_action("t1", idle_claude(), now + Duration::from_secs(2)),
+        QueueAction::Deliver(m) if m.id == 2
+    ));
+}
+
+#[test]
+fn review_small_refuses_symlink_and_oversized_handoff_file() {
+    let dir = std::env::temp_dir().join(format!("rusterm-mq-sym-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let secret = dir.join("other.json");
+    std::fs::write(&secret, b"[]").unwrap();
+    std::os::unix::fs::symlink(&secret, dir.join(RESTART_FILE)).unwrap();
+
+    let mut q = MsgQueue::default();
+    let loaded = q.load_snapshot_after_restart(&dir, Instant::now());
+    assert!(loaded.queued.is_empty());
+    assert!(loaded.failed_unknown.is_empty());
+
+    // Oversized file refused cleanly.
+    let _ = std::fs::remove_file(dir.join(RESTART_FILE));
+    std::fs::write(
+        dir.join(RESTART_FILE),
+        vec![b'a'; MAX_RESTART_FILE_BYTES + 1],
+    )
+    .unwrap();
+    let loaded2 = q.load_snapshot_after_restart(&dir, Instant::now());
+    assert!(loaded2.queued.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn review_small_failed_status_does_not_wedge_queue() {
+    let now = Instant::now();
+    let mut q = MsgQueue::default();
+    q.enqueue(sample(1, "t1", Some(1), "after-error")).unwrap();
+    let failed_state = TabState {
+        status: Status::Failed,
+        ..idle_claude()
+    };
+    assert!(matches!(
+        q.next_action("t1", failed_state, now),
+        QueueAction::Deliver(m) if m.id == 1
+    ));
+}
+
+#[test]
+fn review7_question_first_and_other_first_are_retryable() {
+    let a = deliver::Answer::Not {
+        why: deliver::Why::QuestionFirst,
+        stashed: false,
+    };
+    let b = deliver::Answer::Not {
+        why: deliver::Why::OtherFirst,
+        stashed: false,
+    };
+    assert!(is_retryable_delivery(a));
+    assert!(is_retryable_delivery(b));
+}
+
+#[test]
+fn review6_is_unclear_delivery_detects_unknown_outcomes() {
+    assert!(is_unclear_delivery(deliver::Answer::Not {
+        why: deliver::Why::NotRead,
+        stashed: false,
+    }));
+    assert!(is_unclear_delivery(deliver::Answer::Not {
+        why: deliver::Why::StillThere,
+        stashed: false,
+    }));
+    assert!(is_unclear_delivery(deliver::Answer::Not {
+        why: deliver::Why::NoStash,
+        stashed: true,
+    }));
+    assert!(!is_unclear_delivery(deliver::Answer::Not {
+        why: deliver::Why::QuestionFirst,
+        stashed: false,
+    }));
+}
+
+#[test]
+fn review5_verified_caller_rejects_spoofed_session_id() {
+    let spoofed = serde_json::json!({ "session_id": 12 });
+    assert!(crate::verified_caller_sid(&spoofed).is_err());
+
+    let verified = serde_json::json!({ "_caller": { "session_id": 12 } });
+    assert_eq!(crate::verified_caller_sid(&verified).unwrap(), 12);
+}
+
+#[test]
+fn review12_rpc_queue_next_withdraw_and_history_states() {
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-rpc".to_owned();
+    session.live = Some(42);
+    session.program = Program::Claude;
+    session.reported = true;
+    session.status = Status::Running;
+    let mut rusterm = crate::resume_guard::tests::rusterm(vec![session]);
+    let id1 = crate::keep_message(crate::MsgRecord {
+        profile_id: rusterm.profile.id.clone(),
+        id: 0,
+        from_session_id: Some(9),
+        from_label: "worker-a".to_owned(),
+        tab_id: "tab-rpc".to_owned(),
+        to_session_id: Some(42),
+        workspace: "demo".to_owned(),
+        message: "msg-one".to_owned(),
+        status: "queued".to_owned(),
+        reason: None,
+    });
+    let id2 = crate::keep_message(crate::MsgRecord {
+        profile_id: rusterm.profile.id.clone(),
+        id: 0,
+        from_session_id: Some(9),
+        from_label: "worker-a".to_owned(),
+        tab_id: "tab-rpc".to_owned(),
+        to_session_id: Some(42),
+        workspace: "demo".to_owned(),
+        message: "msg-two".to_owned(),
+        status: "queued".to_owned(),
+        reason: None,
+    });
+    rusterm
+        .msg_queue
+        .enqueue(sample(id1, "tab-rpc", Some(9), "msg-one"))
+        .unwrap();
+    rusterm
+        .msg_queue
+        .enqueue(sample(id2, "tab-rpc", Some(9), "msg-two"))
+        .unwrap();
+
+    let state = weave_reactive::signal(rusterm);
+    let own_caller = serde_json::json!({ "_caller": { "session_id": 42 } });
+    // `msg queue` is read-only.
+    let listed = state
+        .0
+        .with(|h| crate::rpc_msg_queue(&own_caller, h))
+        .unwrap();
+    assert_eq!(listed["messages"].as_array().unwrap().len(), 2);
+
+    // `msg next` removes id1 and marks history `taken`.
+    let taken = crate::rpc_msg_next(state, &own_caller).unwrap();
+    assert_eq!(taken["message"]["id"], id1);
+    assert_eq!(taken["message"]["from_label"], "sender-9");
+    assert_eq!(
+        state
+            .0
+            .with(|h| crate::rpc_msg_queue(&own_caller, h))
+            .unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Another tab cannot withdraw id2.
+    let wrong_sender = serde_json::json!({ "id": id2, "_caller": { "session_id": 77 } });
+    assert!(crate::rpc_msg_withdraw(state, &wrong_sender).is_err());
+
+    // Real sender can withdraw id2 and mark history `withdrawn`.
+    let right_sender = serde_json::json!({ "id": id2, "_caller": { "session_id": 9 } });
+    let withdrawn = crate::rpc_msg_withdraw(state, &right_sender).unwrap();
+    assert_eq!(withdrawn["status"], "withdrawn");
 }

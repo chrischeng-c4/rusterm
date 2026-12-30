@@ -3952,9 +3952,11 @@ fn window(
             restart_window::tab_ids(&rusterm.saved()),
         );
         if let Some(dir) = restart_window::data_dir() {
-            let restored = rusterm.msg_queue.load_after_restart(&dir);
-            if !restored.is_empty() {
-                restore_msg_history_queued(restored);
+            let loaded = rusterm
+                .msg_queue
+                .load_snapshot_after_restart(&dir, Instant::now());
+            if !loaded.queued.is_empty() || !loaded.failed_unknown.is_empty() {
+                restore_msg_history_snapshot(loaded);
             }
         }
         let (state, set_state) = signal(rusterm);
@@ -8571,9 +8573,6 @@ fn rpc_msg_send(
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| "missing required parameter 'message'".to_owned())?
         .to_owned();
-    if message.len() > msg_queue::MAX_MESSAGE_BYTES {
-        return Err(msg_queue::EnqueueError::TooLarge.message().to_owned());
-    }
     let from_session_id = params
         .get("from_session_id")
         .and_then(serde_json::Value::as_u64);
@@ -8685,6 +8684,22 @@ fn rpc_msg_send(
             None
         };
         if let Some((program, live_id)) = queue_meta {
+            // Review item #4: a gone/timed-out sender must not enqueue and retry.
+            if !call.begin() {
+                return Err("the sender did not wait; nothing was typed".to_owned());
+            }
+            if message.len() > msg_queue::MAX_MESSAGE_BYTES {
+                let err = msg_queue::EnqueueError::TooLarge.message();
+                let mut answer = serde_json::json!({ "status": "failed", "reason": err });
+                let id = keep_message(record(&to, &answer));
+                answer["id"] = id.into();
+                answer["session_id"] = to.id.into();
+                answer["tab_id"] = to.tab_id.into();
+                answer["name"] = to.name.into();
+                answer["workspace"] = to.workspace.into();
+                held_for.push(answer);
+                continue;
+            }
             let queued_profile = state.with(|h| h.profile.id.clone());
             let mut answer = serde_json::json!({ "status": "queued" });
             let id = keep_message(record(&to, &answer));
@@ -8710,7 +8725,12 @@ fn rpc_msg_send(
                 answer["status"] = "failed".into();
                 answer["reason"] = err.message().into();
             } else {
-                set_state.update(|h| h.move_queued_messages(sessions));
+                set_state.update(|h| {
+                    if let Some(dir) = restart_window::data_dir() {
+                        h.msg_queue.persist_async(dir);
+                    }
+                    h.move_queued_messages(sessions);
+                });
             }
             answer["id"] = id.into();
             answer["session_id"] = to.id.into();
@@ -8910,13 +8930,18 @@ fn settle_message_status(id: u64, to: Option<SessionId>, status: &str, why: Opti
     }
 }
 
-fn caller_tab_id(params: &serde_json::Value, rusterm: &Rusterm) -> Result<String, String> {
-    let sid = params
+fn verified_caller_sid(params: &serde_json::Value) -> Result<SessionId, String> {
+    // Review item #5: never trust bare session_id/from_session_id params;
+    // require the socket-verified `_caller` identity.
+    params
         .get("_caller")
         .and_then(|c| c.get("session_id"))
-        .or_else(|| params.get("session_id"))
         .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| "this command must be run from inside a tab".to_owned())?;
+        .ok_or_else(|| "this command must be run from inside a verified tab".to_owned())
+}
+
+fn caller_tab_id(params: &serde_json::Value, rusterm: &Rusterm) -> Result<String, String> {
+    let sid = verified_caller_sid(params)?;
     let (ws_idx, tab_idx) = find_session_location(rusterm, sid)
         .ok_or_else(|| format!("no open tab for session {sid}"))?;
     Ok(rusterm.workspaces[ws_idx].sessions[tab_idx].tab_id.clone())
@@ -8952,6 +8977,11 @@ fn rpc_msg_next(
     let mut taken = None;
     set_state.update(|h| {
         taken = h.msg_queue.take_next_for_tab(&tab_id);
+        if taken.is_some() {
+            if let Some(dir) = restart_window::data_dir() {
+                h.msg_queue.persist_async(dir);
+            }
+        }
     });
     let Some(msg) = taken else {
         return Ok(serde_json::json!({ "message": serde_json::Value::Null }));
@@ -8977,25 +9007,26 @@ fn rpc_msg_withdraw(
         .get("id")
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| "missing required parameter 'id'".to_owned())?;
-    let caller_sid = params
-        .get("_caller")
-        .and_then(|c| c.get("session_id"))
-        .or_else(|| params.get("from_session_id"))
-        .and_then(serde_json::Value::as_u64);
+    let caller_sid = verified_caller_sid(params)?;
     let mut outcome = Err(msg_queue::WithdrawError::NotFound);
     set_state.update(|h| {
-        outcome = h.msg_queue.withdraw(id, caller_sid);
+        outcome = h.msg_queue.withdraw(id, Some(caller_sid));
+        if outcome.is_ok() {
+            if let Some(dir) = restart_window::data_dir() {
+                h.msg_queue.persist_async(dir);
+            }
+        }
     });
     let removed = outcome.map_err(|err| err.message().to_owned())?;
     settle_message_status(removed.id, None, "withdrawn", None);
     Ok(serde_json::json!({ "id": removed.id, "status": "withdrawn" }))
 }
 
-fn restore_msg_history_queued(messages: Vec<msg_queue::QueuedMsg>) {
+fn restore_msg_history_snapshot(loaded: msg_queue::RestartLoad) {
     let Ok(mut hub) = msg_hub().lock() else {
         return;
     };
-    for msg in messages {
+    let mut push = |msg: msg_queue::QueuedMsg, status: &str, reason: Option<&str>| {
         if msg.id > hub.next_id {
             hub.next_id = msg.id;
         }
@@ -9011,9 +9042,15 @@ fn restore_msg_history_queued(messages: Vec<msg_queue::QueuedMsg>) {
             to_session_id: msg.expected_live,
             workspace: msg.workspace,
             message: msg.raw_message,
-            status: "queued".to_owned(),
-            reason: None,
+            status: status.to_owned(),
+            reason: reason.map(str::to_owned),
         });
+    };
+    for msg in loaded.failed_unknown {
+        push(msg, "failed", Some(msg_queue::UNKNOWN_AFTER_RESTART));
+    }
+    for msg in loaded.queued {
+        push(msg, "queued", None);
     }
 }
 
