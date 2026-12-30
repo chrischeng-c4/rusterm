@@ -6,7 +6,7 @@
 <title>Rusterm #510 — 待送訊息佇列（Tab Inspector 設計稿 v1）</title>
 <style>
   :root {
-    /* Hangar Material Dark tokens from src/look.rs */
+    /* Rusterm Material Dark tokens from src/look.rs */
     --surface-lowest: #091115;
     --surface: #0f1d23;
     --dialog: #14252c;
@@ -1314,7 +1314,7 @@
   <section class="scene" id="scene-blocked">
     <div class="scene-head">
       <h2>目前無法插話的三種情況</h2>
-      <p>任何會打擾使用者的狀態（權限確認、提問、草稿）都不會被插話繞過；不支援插話的代理（例如 agy，尚未實測）則直接隱藏或停用按鈕並說明。</p>
+      <p>任何會打擾使用者的狀態（權限確認、提問、草稿）都不會被插話繞過；不支援插話的代理則直接隱藏按鈕並說明（註：agy 是否支援插話尚未實測）。</p>
     </div>
     <div class="gallery-3">
       <div>
@@ -1374,7 +1374,7 @@
                 <span class="q-wait">等待 1 分</span>
               </div>
               <div class="q-text">預覽圖已更新完成。</div>
-              <div class="reason-line blocked">輸入框有尚未送出的草稿，目前無法插話。你的草稿會保持原樣。</div>
+              <div class="reason-line">輸入框有尚未送出的草稿，目前無法插話。你的草稿會保持原樣。</div>
               <div class="q-actions"><button class="btn-steer" type="button" disabled>插話送出</button></div>
             </div>
           </div>
@@ -1406,7 +1406,7 @@
                 <span class="q-wait">等待 2 分</span>
               </div>
               <div class="q-text">請補充 README 的安裝說明。</div>
-              <div class="reason-line">此代理不支援插話（agy 尚未實測），訊息會在這一輪結束後依序送出。</div>
+              <div class="reason-line">這個代理不支援插話，會在這一輪結束後依序送出。</div>
             </div>
           </div>
         </aside>
@@ -1592,7 +1592,7 @@
   <!-- Scene 9: Open questions for the owner (max 3) -->
   <section class="scene" id="scene-questions">
     <div class="scene-head">
-      <h2>留給負責人決定的問題（共 3 題，附建議）</h2>
+      <h2>留給負責人決定的問題（共 4 題，附建議）</h2>
       <p>以下問題在 #510 尚未定案，實作前需要確認；其餘「預設等回合結束、Tab Inspector 顯示、使用者可逐則插話」已依負責人 2026-12-30 的決定固定。</p>
     </div>
     <div style="display:flex;flex-direction:column;gap:12px;">
@@ -1611,6 +1611,11 @@
         <div class="open-q-rec"><strong>建議：</strong>先只保留在 rustermd 存活期間的記憶體中，不跨重開寫入硬碟。</div>
         <div class="open-q-why">理由：目前已有 #502 規劃統一信箱儲存；先不自建第二份檔案儲存，避免日後重複與狀態不一致。</div>
       </div>
+      <div class="open-q">
+        <div class="open-q-title">4. 主控分頁一輪可能跑好幾個小時，訊息會一直等；要讓代理自己查看嗎？</div>
+        <div class="open-q-rec"><strong>建議：</strong>讓代理可以在兩件工作之間用一個唯讀命令自己查看並取走等待的訊息，與 #502 共用同一份儲存；使用者仍可隨時插話。</div>
+        <div class="open-q-why">理由：長回合主控分頁不會頻繁結束回合，只等自動交接會讓回報延後太久；共用 #502 的儲存也不會產生兩份佇列。</div>
+      </div>
 
       <div class="info-card" style="margin-top:4px;">
         <h3>已遵守的介面不變量</h3>
@@ -1620,7 +1625,7 @@
           <span class="invariant-pill">不改變終端機尺寸</span>
           <span class="invariant-pill">不使用琥珀色標示訊息數量</span>
           <span class="invariant-pill">不加入優先級 / 回覆 / 搜尋</span>
-          <span class="invariant-pill">agy 插話標記為尚未實測</span>
+          <span class="invariant-pill">agy 是否支援插話尚未實測</span>
         </div>
       </div>
     </div>

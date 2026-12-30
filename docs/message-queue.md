@@ -39,7 +39,7 @@ Two locations were compared for the 320 px panel (content width 288 px, existing
 
 ## 4. Visual and interaction design
 
-Uses the Hangar Material Dark tokens from `src/look.rs` (`DIALOG` `#14252c`, `SURFACE_HIGH` `#1a2f38`, `SECONDARY_CONTAINER` `#1e3a4a`, `ON_SECONDARY_CONTAINER` `#cde7f5`, `PRIMARY` `#38bdf8`, `DONE` `#4ee6aa`, `ERROR` `#ffb4ab`, `ERROR_CONTAINER` `#4a181c`, `WAITING` `#ffb95f` reserved for questions/permissions).
+Uses the Rusterm Material Dark tokens from `src/look.rs` (`DIALOG` `#14252c`, `SURFACE_HIGH` `#1a2f38`, `SECONDARY_CONTAINER` `#1e3a4a`, `ON_SECONDARY_CONTAINER` `#cde7f5`, `PRIMARY` `#38bdf8`, `DONE` `#4ee6aa`, `ERROR` `#ffb4ab`, `ERROR_CONTAINER` `#4a181c`, `WAITING` `#ffb95f` reserved for questions/permissions).
 
 ### 4.1 States covered in `work/design-510/`
 
@@ -49,7 +49,7 @@ Uses the Hangar Material Dark tokens from `src/look.rs` (`DIALOG` `#14252c`, `SU
 - **Many messages (`04-many-scroll.png`)**: 8+ messages scroll inside the queue container without pushing away the header, status line, page bar, or task summary, and without resizing the terminal.
 - **Steer confirmation (`05-steer-flow.png`)**: asks once **inline inside the card** (no modal dialog) with `取消` and `確定插話`. Because steering interrupts a running turn and cannot be undone, a lightweight inline confirm prevents accidental clicks without covering the terminal or changing layout height.
 - **Steer outcomes (`05-steer-flow.png`)**: `正在送出…` (button disabled to avoid duplicate submits), `已交給代理` (brief confirmation before leaving the list), and `送出失敗` with the plain-language reason while keeping the message in the queue.
-- **Steer unavailable (`06-steer-blocked.png`)**: disabled button with reason when waiting for permission/question or when a user draft is present; no button with explanation when the agent does not support steering (`agy`, marked not measured yet).
+- **Steer unavailable (`06-steer-blocked.png`)**: disabled button with amber reason text only when waiting for permission/question, plain gray reason text when a user draft is present (amber is reserved for prompts waiting on the user), and no button with plain text (`這個代理不支援插話，會在這一輪結束後依序送出。`) when the agent does not support steering. *(Design note: whether `agy` can be steered is not measured yet; that note stays in docs, not in the UI copy.)*
 - **Turn-end handover (`07-turn-end-handover.png`)**: `#1` hands over and leaves the list, `#2` promotes to `#1`.
 
 ### 4.2 Quiet outside indicators (non-amber)
@@ -77,3 +77,5 @@ No priorities, no replies, and no search are added in this design.
    - **Recommendation:** Skip reordering in this version; if extra control is wanted, evaluate single-message remove/withdraw only to keep 320 px cards uncluttered.
 3. **Persistence across restarts:** Should the queue survive a window or `rustermd` restart?
    - **Recommendation:** Keep the queue in memory during `rustermd`'s lifetime for now and align durable storage later with #502 so there is one store, not two.
+4. **Long-running console turns:** A console tab can run a single turn for hours, leaving waiting messages stalled. Should the agent be able to inspect its own queue between pieces of work?
+   - **Recommendation:** Allow the agent to inspect and claim waiting messages between tasks via a read-only command sharing the same store as #502; the user can still steer at any time.
