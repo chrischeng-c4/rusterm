@@ -427,7 +427,10 @@ fn daemon_serve_locked_custom_store_keeps_loop_gate_disabled_and_serves_status()
     assert_eq!(locked, 0, "test must acquire exclusive flock on store lock");
 
     let mut daemon = TestDaemon::spawn_in(dir, "pty.sock", &[]);
-    daemon.assert_stays_not_ready(Duration::from_millis(250), "locked <socket>.loops.json.lock");
+    daemon.assert_stays_not_ready(
+        Duration::from_millis(250),
+        "locked <socket>.loops.json.lock",
+    );
     assert!(
         daemon.stop_via_cli(),
         "daemon must stop cleanly and remove socket"

@@ -80,18 +80,19 @@ impl FileLoopStore {
             .path
             .file_name()
             .ok_or_else(|| LoopError::StoreFailed("store path missing file name".into()))?;
-        let base = file_name.to_string_lossy();
-
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut backup_path =
-            parent.join(format!("{base}.corrupt-{}-{seq}.bak", std::process::id()));
+        let mut backup_name = std::ffi::OsString::from(file_name);
+        backup_name.push(format!(".corrupt-{}-{seq}.bak", std::process::id()));
+        let mut backup_path = parent.join(&backup_name);
         let mut attempt = 0u64;
         while backup_path.exists() {
             attempt = attempt.saturating_add(1);
-            backup_path = parent.join(format!(
-                "{base}.corrupt-{}-{seq}-{attempt}.bak",
+            let mut retry_name = std::ffi::OsString::from(file_name);
+            retry_name.push(format!(
+                ".corrupt-{}-{seq}-{attempt}.bak",
                 std::process::id()
             ));
+            backup_path = parent.join(&retry_name);
         }
 
         let mut file = open_new_0600(&backup_path)?;
@@ -100,6 +101,8 @@ impl FileLoopStore {
         file.sync_all()
             .map_err(|e| LoopError::StoreFailed(format!("sync corrupt backup failed: {e}")))?;
         set_mode_0600(&file, &backup_path)?;
+        drop(file);
+        sync_parent_dir(parent)?;
         Ok(backup_path)
     }
 }
@@ -150,17 +153,65 @@ impl LoopStore for FileLoopStore {
     }
 
     fn load(&self) -> Result<SnapshotLoadResult, LoopError> {
-        if !self.path.exists() {
-            return Ok(SnapshotLoadResult {
-                snapshot: LoopSnapshot {
-                    version: 2,
-                    ..LoopSnapshot::default()
-                },
-                corrupt_backup: None,
-                warning: None,
-            });
+        match fs::symlink_metadata(&self.path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SnapshotLoadResult {
+                    snapshot: LoopSnapshot {
+                        version: 2,
+                        ..LoopSnapshot::default()
+                    },
+                    corrupt_backup: None,
+                    warning: None,
+                });
+            }
+            Err(e) => {
+                return Err(LoopError::StoreFailed(format!(
+                    "stat store file failed: {e}"
+                )));
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(LoopError::StoreFailed(
+                    "store path must not be a symlink".into(),
+                ));
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(LoopError::StoreFailed(
+                    "store path must be a regular file".into(),
+                ));
+            }
+            Ok(_) => {}
         }
 
+        #[cfg(unix)]
+        let raw = {
+            use std::io::Read;
+            use std::os::unix::fs::MetadataExt;
+
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&self.path)
+                .map_err(|e| LoopError::StoreFailed(format!("open store file failed: {e}")))?;
+            let meta = file
+                .metadata()
+                .map_err(|e| LoopError::StoreFailed(format!("fstat store file failed: {e}")))?;
+            // SAFETY: `geteuid` is always safe.
+            let uid = unsafe { libc::geteuid() };
+            if !meta.file_type().is_file()
+                || meta.uid() != uid
+                || meta.nlink() != 1
+                || (meta.mode() & 0o7777) != 0o600
+            {
+                return Err(LoopError::StoreFailed(
+                    "store file failed ownership/type/hardlink/mode safety check".into(),
+                ));
+            }
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)
+                .map_err(|e| LoopError::StoreFailed(format!("read store file failed: {e}")))?;
+            buf
+        };
+        #[cfg(not(unix))]
         let raw = fs::read(&self.path)
             .map_err(|e| LoopError::StoreFailed(format!("read store file failed: {e}")))?;
 
@@ -178,6 +229,10 @@ impl LoopStore for FileLoopStore {
                     .map_err(|e| e.to_string())
             };
 
+        let empty_v2 = LoopSnapshot {
+            version: 2,
+            ..LoopSnapshot::default()
+        };
         match parsed {
             Ok(snapshot) => {
                 let validation = validate_loaded_records(&snapshot.records)
@@ -185,12 +240,9 @@ impl LoopStore for FileLoopStore {
                     .and_then(|()| validate_loaded_barriers(&snapshot.tab_barriers));
                 if let Err(reason) = validation {
                     let backup_path = self.backup_corrupt_bytes(&raw)?;
-                    self.write_atomic_0600(b"[]")?;
+                    self.save(&empty_v2)?;
                     return Ok(SnapshotLoadResult {
-                        snapshot: LoopSnapshot {
-                            version: 2,
-                            ..LoopSnapshot::default()
-                        },
+                        snapshot: empty_v2,
                         corrupt_backup: Some(backup_path),
                         warning: Some(format!(
                             "loop store file failed validation and was backed up: {reason}"
@@ -205,12 +257,9 @@ impl LoopStore for FileLoopStore {
             }
             Err(err) => {
                 let backup_path = self.backup_corrupt_bytes(&raw)?;
-                self.write_atomic_0600(b"[]")?;
+                self.save(&empty_v2)?;
                 Ok(SnapshotLoadResult {
-                    snapshot: LoopSnapshot {
-                        version: 2,
-                        ..LoopSnapshot::default()
-                    },
+                    snapshot: empty_v2,
                     corrupt_backup: Some(backup_path),
                     warning: Some(format!("loop store file was corrupt and backed up: {err}")),
                 })

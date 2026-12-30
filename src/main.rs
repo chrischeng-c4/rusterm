@@ -167,6 +167,13 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
                 eprintln!("{DAEMON}: the stop has no time limit: {err}");
             }
             let _auto_nudge = attach_auto_nudge(server.state().clone(), AutoNudgeConfig::default());
+            let _loop_scheduler =
+                rusterm::daemon::resolve_loop_store_path(&socket).and_then(|store_path| {
+                    server.state().clone().attach_loop_scheduler_with_lock(
+                        &store_path,
+                        std::sync::Arc::new(rusterm::loops::SystemLoopClock),
+                    )
+                });
             let state = server.state().clone();
             let _watcher = std::thread::Builder::new()
                 .name("rustermd-signal".into())

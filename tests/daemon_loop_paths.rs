@@ -174,7 +174,9 @@ fn custom_socket_inside_release_or_preview_dir_must_be_rejected() {
     }
     let dir = PrivateDir::new("in-chan", 0o700);
     let release_dir = dir.path().join("Library/Application Support/rusterm");
-    let preview_dir = dir.path().join("Library/Application Support/rusterm-preview");
+    let preview_dir = dir
+        .path()
+        .join("Library/Application Support/rusterm-preview");
     fs::create_dir_all(&release_dir).expect("create synthetic release dir");
     fs::create_dir_all(&preview_dir).expect("create synthetic preview dir");
     fs::set_permissions(&release_dir, fs::Permissions::from_mode(0o700))

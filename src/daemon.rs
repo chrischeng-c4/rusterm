@@ -1629,14 +1629,14 @@ impl LoopSchedulerShared {
 /// Owned handle to the single background loop scheduler attached to a
 /// [`DaemonState`]. Only the true owner handle (`owns_worker == true`) stops
 /// and bounded-joins the worker thread; duplicate handles never stop it.
-pub(crate) struct LoopSchedulerHandle {
+pub struct LoopSchedulerHandle {
     shared: Arc<LoopSchedulerShared>,
     thread: Option<JoinHandle<()>>,
     owns_worker: bool,
 }
 
 impl LoopSchedulerHandle {
-    pub(crate) fn wake(&self) {
+    pub fn wake(&self) {
         self.shared.notify();
     }
 
@@ -1685,8 +1685,224 @@ impl LoopSchedulerHandle {
         }
     }
 
-    pub(crate) fn stop_and_join(mut self) {
+    pub fn stop_and_join(mut self) {
         self.stop_bounded();
+    }
+}
+
+fn append_os_suffix(name: &OsStr, suffix: &str) -> OsString {
+    let mut out = OsString::from(name);
+    out.push(suffix);
+    out
+}
+
+#[cfg(unix)]
+fn is_private_dir(meta: &fs::Metadata) -> bool {
+    // SAFETY: `geteuid` is an always-safe POSIX syscall with no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    meta.file_type().is_dir() && meta.uid() == uid && (meta.mode() & 0o077) == 0
+}
+
+#[cfg(unix)]
+fn is_channel_dir(meta: &fs::Metadata) -> bool {
+    // SAFETY: `geteuid` is an always-safe POSIX syscall with no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    meta.file_type().is_dir() && meta.uid() == uid && (meta.mode() & 0o022) == 0
+}
+
+#[cfg(unix)]
+fn is_safe_owned_regular_file(meta: &fs::Metadata) -> bool {
+    // SAFETY: `geteuid` is an always-safe POSIX syscall with no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    meta.file_type().is_file()
+        && meta.uid() == uid
+        && meta.nlink() == 1
+        && (meta.mode() & 0o7777) == 0o600
+}
+
+#[cfg(unix)]
+fn ensure_channel_dir(home: &Path, dir: &Path) -> bool {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let Ok(rel) = dir.strip_prefix(home) else {
+        return false;
+    };
+    let components: Vec<_> = rel.components().collect();
+    if components.is_empty() {
+        return false;
+    }
+
+    let mut cur = home.to_path_buf();
+    for (idx, comp) in components.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        let is_leaf = idx + 1 == components.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !is_channel_dir(&meta) {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                if is_leaf {
+                    builder.mode(0o700);
+                }
+                match builder.create(&cur) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        let Ok(meta) = fs::symlink_metadata(&cur) else {
+                            return false;
+                        };
+                        if meta.file_type().is_symlink() || !is_channel_dir(&meta) {
+                            return false;
+                        }
+                    }
+                    Err(_) => return false,
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Resolves the isolated `loops.json` path for `rusterm daemon serve`.
+/// Returns `None` for unknown/special channels (including `RUSTERM_HIVE_PREVIEW`),
+/// empty/relative `HOME`, non-private directories, symlinked/hardlinked/non-regular
+/// targets, or any custom socket whose store or directory overlaps the Release or
+/// Preview data directories.
+pub fn resolve_loop_store_path(socket: &Path) -> Option<PathBuf> {
+    if std::env::var_os("RUSTERM_HIVE_PREVIEW").is_some() {
+        return None;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    if home.as_os_str().is_empty() || !home.is_absolute() {
+        return None;
+    }
+    let release_dir = home.join("Library/Application Support/rusterm");
+    let preview_dir = home.join("Library/Application Support/rusterm-preview");
+    let release_store = release_dir.join("loops.json");
+    let preview_store = preview_dir.join("loops.json");
+
+    // Compare against the true built-in default socket WITHOUT honoring
+    // `RUSTERM_PTY_SOCKET`, so an env-overridden custom socket never maps to
+    // the Release or Preview formal store.
+    let true_default_sock = resolve_pty_socket_path(None);
+    let candidate = if socket == true_default_sock {
+        let dir = match crate::instance_name() {
+            "rusterm" => &release_dir,
+            "rusterm-preview" | "preview" => &preview_dir,
+            _ => return None,
+        };
+        if !ensure_channel_dir(&home, dir) {
+            return None;
+        }
+        dir.join("loops.json")
+    } else {
+        let name = socket.file_name()?;
+        let parent = socket.parent().filter(|p| !p.as_os_str().is_empty())?;
+        let parent_meta = fs::symlink_metadata(parent).ok()?;
+        if parent_meta.file_type().is_symlink() {
+            return None;
+        }
+        let canon_parent = parent.canonicalize().ok()?;
+        let canon_parent_meta = fs::metadata(&canon_parent).ok()?;
+        if !is_private_dir(&canon_parent_meta) {
+            return None;
+        }
+        // Reject custom socket directories directly inside or aliased to either
+        // formal channel data directory.
+        for forbidden_dir in [&release_dir, &preview_dir] {
+            if parent.starts_with(forbidden_dir) || canon_parent.starts_with(forbidden_dir) {
+                return None;
+            }
+            if let Ok(cf) = forbidden_dir.canonicalize() {
+                if canon_parent.starts_with(&cf) {
+                    return None;
+                }
+            }
+        }
+        let store_name = append_os_suffix(name, ".loops.json");
+        let norm_parent = parent
+            .strip_prefix("/tmp")
+            .map(|r| Path::new("/private/tmp").join(r))
+            .unwrap_or_else(|_| parent.to_path_buf());
+        let store_parent = if norm_parent == canon_parent {
+            parent
+        } else {
+            &canon_parent
+        };
+        let candidate = store_parent.join(&store_name);
+        let canon_candidate = canon_parent.join(&store_name);
+        for forbidden in [&release_store, &preview_store] {
+            if candidate == *forbidden || canon_candidate == *forbidden {
+                return None;
+            }
+            if let Ok(cf) = forbidden.canonicalize() {
+                if canon_candidate == cf {
+                    return None;
+                }
+            }
+        }
+        candidate
+    };
+
+    match fs::symlink_metadata(&candidate) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !is_safe_owned_regular_file(&meta) {
+                return None;
+            }
+            for forbidden in [&release_store, &preview_store] {
+                if candidate != *forbidden {
+                    if let Ok(fm) = fs::symlink_metadata(forbidden) {
+                        if (meta.dev(), meta.ino()) == (fm.dev(), fm.ino()) {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(candidate)
+}
+
+#[cfg(unix)]
+fn acquire_store_lock(store_path: &Path) -> Option<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let name = store_path.file_name()?;
+    let lock_path = store_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())?
+        .join(append_os_suffix(name, ".lock"));
+    match fs::symlink_metadata(&lock_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+        Ok(meta) if meta.file_type().is_symlink() || !is_safe_owned_regular_file(&meta) => {
+            return None
+        }
+        Ok(_) => {}
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .ok()?;
+    if !is_safe_owned_regular_file(&file.metadata().ok()?) {
+        return None;
+    }
+    // SAFETY: `file` is a valid open file descriptor owned by this process.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Some(file)
+    } else {
+        None
     }
 }
 
@@ -2026,6 +2242,7 @@ impl DaemonState {
     }
 
     /// Records the source tab's question panel state for loop safety gates.
+    #[cfg(test)]
     pub(crate) fn set_loop_question_state(
         &self,
         id: SessionId,
@@ -2062,6 +2279,7 @@ impl DaemonState {
 
     /// Returns a [`crate::loops::LoopTabPort`] backed by the real
     /// [`ManagedSession`] and its per-tab delivery guard.
+    #[cfg(test)]
     pub(crate) fn loop_tab_port(&self, id: SessionId) -> Option<ManagedLoopTabPort> {
         self.get_managed(id).map(|session| ManagedLoopTabPort {
             session,
@@ -2153,6 +2371,7 @@ impl DaemonState {
     }
 
     /// Records the trusted active conversation ID for a session (`None` fails closed).
+    #[cfg(test)]
     pub(crate) fn set_loop_conversation_id(&self, id: SessionId, conversation_id: Option<String>) {
         if let Some(session) = self.get_managed(id) {
             *session
@@ -2245,14 +2464,71 @@ impl DaemonState {
         }
     }
 
+    /// Attaches the single-writer loop scheduler backed by `store_path`,
+    /// holding an exclusive cross-process `flock` on `<store_path>.lock` for
+    /// the entire lifetime of the worker thread. Fails closed (keeps
+    /// `supports_loop_gate = false`) if the path is unsafe, symlinked, or
+    /// locked by another daemon process.
+    pub fn attach_loop_scheduler_with_lock(
+        self: &Arc<Self>,
+        store_path: &Path,
+        clock: Arc<dyn crate::loops::LoopClock>,
+    ) -> Option<LoopSchedulerHandle> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            match fs::symlink_metadata(store_path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+                Ok(meta) if meta.file_type().is_symlink() || !is_safe_owned_regular_file(&meta) => {
+                    return None
+                }
+                Ok(_) => {
+                    let f = fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(store_path)
+                        .ok()?;
+                    if !is_safe_owned_regular_file(&f.metadata().ok()?) {
+                        return None;
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        match fs::symlink_metadata(store_path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                return None
+            }
+            Ok(_) => {}
+        }
+        let store_lock = acquire_store_lock(store_path)?;
+        let store: Arc<dyn crate::loops::LoopStore> =
+            Arc::new(crate::loops::FileLoopStore::new(store_path));
+        Some(self.attach_loop_scheduler_inner(store, clock, Some(store_lock)))
+    }
+
     /// Attaches at most one single-writer, `Condvar`-driven loop scheduler to
     /// this daemon. Recovers any persisted `InFlight` attempt immediately as
     /// `UnknownAfterCrash` (`pending_review = true`) and persists the recovered
     /// snapshot before marking `supports_loop_gate` ready.
+    #[cfg(test)]
     pub(crate) fn attach_loop_scheduler(
         self: &Arc<Self>,
         store: Arc<dyn crate::loops::LoopStore>,
         clock: Arc<dyn crate::loops::LoopClock>,
+    ) -> LoopSchedulerHandle {
+        self.attach_loop_scheduler_inner(store, clock, None)
+    }
+
+    fn attach_loop_scheduler_inner(
+        self: &Arc<Self>,
+        store: Arc<dyn crate::loops::LoopStore>,
+        clock: Arc<dyn crate::loops::LoopClock>,
+        store_lock: Option<fs::File>,
     ) -> LoopSchedulerHandle {
         // Claim the single scheduler slot BEFORE any store load/save or worker
         // spawn so concurrent callers never touch `store` or stop the winner.
@@ -2290,6 +2566,9 @@ impl DaemonState {
         let mut engine = crate::loops::LoopEngine::new();
         let mut recovered_ok = false;
         if let Ok(loaded) = store.load() {
+            if let Some(warning) = loaded.warning.as_deref() {
+                eprintln!("{DAEMON}: {warning}");
+            }
             let had_in_flight = loaded.snapshot.records.iter().any(|r| {
                 r.attempts
                     .iter()
@@ -2337,6 +2616,8 @@ impl DaemonState {
         let thread = thread::Builder::new()
             .name("rustermd-loop-scheduler".into())
             .spawn(move || {
+                // Keep exclusive cross-process store lock alive until worker exits.
+                let _store_lock = store_lock;
                 run_loop_scheduler(weak_state, shared_bg, &mut driver, store_ref, clock);
             })
             .ok();
