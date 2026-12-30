@@ -17701,4 +17701,779 @@ mod tests {
             "new loop Wait metadata must remain unchanged"
         );
     }
+
+    #[test]
+    fn queued_paste_refused_when_question_becomes_open_here() {
+        use crate::loops::{FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("ask-queued-paste-open");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        let sub = state.register_subscriber();
+        state.set_asking(vec![]);
+        assert_eq!(
+            state
+                .loop_tab_port(info.id)
+                .expect("port")
+                .observe()
+                .question,
+            QuestionState::None
+        );
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-ask-paste-open".to_owned()))),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let term = Arc::clone(managed.transport.terminal());
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-ask-paste-open",
+            "ask-paste-open",
+            60_000,
+        );
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let saw_span = Arc::new(AtomicBool::new(false));
+        let saw_span_cb = Arc::clone(&saw_span);
+        let saw_queued = Arc::new(Mutex::new(Vec::new()));
+        let saw_queued_cb = Arc::clone(&saw_queued);
+        let term_cb = Arc::clone(&term);
+        term.set_test_before_master_write_hook(Some(Box::new(move |queued| {
+            *saw_queued_cb.lock().unwrap_or_else(PoisonError::into_inner) = queued.to_vec();
+            if term_cb.test_guard_span_count() > 0 {
+                saw_span_cb.store(true, Ordering::Release);
+            }
+            let _ = entered_tx.try_send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+        })));
+
+        let typed_before = term.test_input_typed();
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        clock.set_ms(60_000);
+        handle.wake();
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("guarded paste must reach before_master_write_hook");
+
+        // Same PID/PGID/generation, no stop: real trusted question becomes OpenHere.
+        state.set_asking(vec![info.id]);
+        let obs_q = port.observe().question;
+        assert_eq!(obs_q, QuestionState::OpenHere);
+        let _ = release_tx.try_send(());
+        let parked_after = handle.wait_until_parked(Duration::from_secs(2));
+        handle.stop_and_join();
+
+        let delivered = delivered_count_in_store(&store, &loop_id);
+        let typed_after = term.test_input_typed();
+        let seq_after = port.observe().report_seq;
+        let lock_free = state.try_acquire_loop_delivery_lock(info.id).is_some();
+        let queued_bytes = saw_queued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        state.remove_subscriber(&sub);
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            parked_after,
+            "scheduler must return to parked state after queued paste OpenHere refusal"
+        );
+        assert!(saw_span.load(Ordering::Acquire));
+        assert_eq!(queued_bytes, b"\x1b[200~hello loop\x1b[201~");
+        assert_eq!(
+            delivered, 0,
+            "queued paste must not deliver after question becomes OpenHere"
+        );
+        assert_eq!(
+            typed_after, typed_before,
+            "queued guarded paste must write ZERO bytes after question becomes OpenHere"
+        );
+        assert_eq!(seq_after, before.report_seq);
+        assert!(lock_free);
+    }
+
+    #[test]
+    fn queued_paste_refused_when_last_trusted_subscriber_disconnects() {
+        use crate::loops::{FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("ask-queued-paste-unver");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        let sub = state.register_subscriber();
+        state.set_asking(vec![]);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-ask-paste-unver".to_owned()))),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let term = Arc::clone(managed.transport.terminal());
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-ask-paste-unver",
+            "ask-paste-unver",
+            60_000,
+        );
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let saw_span = Arc::new(AtomicBool::new(false));
+        let saw_span_cb = Arc::clone(&saw_span);
+        let saw_queued = Arc::new(Mutex::new(Vec::new()));
+        let saw_queued_cb = Arc::clone(&saw_queued);
+        let term_cb = Arc::clone(&term);
+        term.set_test_before_master_write_hook(Some(Box::new(move |queued| {
+            *saw_queued_cb.lock().unwrap_or_else(PoisonError::into_inner) = queued.to_vec();
+            if term_cb.test_guard_span_count() > 0 {
+                saw_span_cb.store(true, Ordering::Release);
+            }
+            let _ = entered_tx.try_send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+        })));
+
+        let typed_before = term.test_input_typed();
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        clock.set_ms(60_000);
+        handle.wake();
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("guarded paste must reach before_master_write_hook");
+
+        // Disconnect the last trusted window subscriber -> Unverifiable.
+        state.remove_subscriber(&sub);
+        assert_eq!(port.observe().question, QuestionState::Unverifiable);
+        let _ = release_tx.try_send(());
+        let parked_after = handle.wait_until_parked(Duration::from_secs(2));
+        handle.stop_and_join();
+
+        let delivered = delivered_count_in_store(&store, &loop_id);
+        let typed_after = term.test_input_typed();
+        let seq_after = port.observe().report_seq;
+        let lock_free = state.try_acquire_loop_delivery_lock(info.id).is_some();
+        let queued_bytes = saw_queued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            parked_after,
+            "scheduler must return to parked state after queued paste Unverifiable refusal"
+        );
+        assert!(saw_span.load(Ordering::Acquire));
+        assert_eq!(queued_bytes, b"\x1b[200~hello loop\x1b[201~");
+        assert_eq!(
+            delivered, 0,
+            "queued paste must not deliver after question becomes Unverifiable"
+        );
+        assert_eq!(
+            typed_after, typed_before,
+            "queued guarded paste must write ZERO bytes after trusted subscriber disconnects"
+        );
+        assert_eq!(seq_after, before.report_seq);
+        assert!(lock_free);
+    }
+
+    #[test]
+    fn queued_enter_held_unknown_when_question_becomes_open_here() {
+        use crate::loops::{
+            AttemptOutcome, FileLoopStore, LoopEngine, LoopStore, LoopTabPort, QuestionState,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("ask-queued-cr-open");
+        let file_store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        let sub = state.register_subscriber();
+        state.set_asking(vec![]);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-ask-cr-open".to_owned()))),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let term = Arc::clone(managed.transport.terminal());
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &file_store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-ask-cr-open",
+            "ask-cr-open",
+            60_000,
+        );
+
+        let (save2_tx, save2_rx) = std::sync::mpsc::sync_channel(1);
+        let (save2_rel_tx, save2_rel_rx) = std::sync::mpsc::sync_channel(1);
+        let paused_store = Arc::new(PauseNthSaveStore::new(
+            file_store.clone(),
+            2,
+            save2_tx,
+            save2_rel_rx,
+        ));
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = Arc::clone(&paused_store) as Arc<dyn LoopStore>;
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        clock.set_ms(60_000);
+        handle.wake();
+        save2_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker must pause at pre-Enter save #2 after paste succeeded");
+
+        let (cr_entered_tx, cr_entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (cr_rel_tx, cr_rel_rx) = std::sync::mpsc::sync_channel(1);
+        let saw_cr_span = Arc::new(AtomicBool::new(false));
+        let saw_cr_span_cb = Arc::clone(&saw_cr_span);
+        let saw_cr = Arc::new(Mutex::new(Vec::new()));
+        let saw_cr_cb = Arc::clone(&saw_cr);
+        let term_cb = Arc::clone(&term);
+        term.set_test_before_master_write_hook(Some(Box::new(move |queued| {
+            *saw_cr_cb.lock().unwrap_or_else(PoisonError::into_inner) = queued.to_vec();
+            if term_cb.test_guard_span_count() > 0 {
+                saw_cr_span_cb.store(true, Ordering::Release);
+            }
+            let _ = cr_entered_tx.try_send(());
+            let _ = cr_rel_rx.recv_timeout(Duration::from_secs(3));
+        })));
+
+        let typed_before_cr = term.test_input_typed();
+        let _ = save2_rel_tx.try_send(());
+        cr_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("queued CR must reach before_master_write_hook");
+
+        state.set_asking(vec![info.id]);
+        assert_eq!(port.observe().question, QuestionState::OpenHere);
+        let _ = cr_rel_tx.try_send(());
+        let parked_after = handle.wait_until_parked(Duration::from_secs(2));
+        handle.stop_and_join();
+
+        let typed_after = term.test_input_typed();
+        let seq_after = port.observe().report_seq;
+        let lock_free = state.try_acquire_loop_delivery_lock(info.id).is_some();
+        let queued_cr = saw_cr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let raw_loaded = file_store
+            .load()
+            .expect("reload snapshot after queued CR OpenHere");
+        let raw_delivered = raw_loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .map_or(0, |r| {
+                r.attempts
+                    .iter()
+                    .filter(|a| a.outcome == AttemptOutcome::Delivered)
+                    .count()
+            });
+        let raw_has_unknown = raw_loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .is_some_and(|r| {
+                r.attempts
+                    .iter()
+                    .any(|a| a.outcome == AttemptOutcome::UnknownAfterCrash)
+            });
+        let mut recovered = LoopEngine::new();
+        recovered
+            .recover_after_restart(raw_loaded.snapshot)
+            .expect("recover snapshot after queued CR OpenHere");
+        let pending_review = recovered.get(&loop_id).expect("loop").pending_review;
+        let next_wake = recovered.next_wake_ms(120_000);
+        state.remove_subscriber(&sub);
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            parked_after,
+            "scheduler must return to parked state after queued CR OpenHere refusal"
+        );
+        assert!(saw_cr_span.load(Ordering::Acquire));
+        assert_eq!(queued_cr, b"\r");
+        assert_eq!(
+            typed_after, typed_before_cr,
+            "queued CR must never be written to terminal after question becomes OpenHere"
+        );
+        assert_eq!(seq_after, before.report_seq);
+        assert_eq!(raw_delivered, 0);
+        assert!(raw_has_unknown && pending_review && next_wake.is_none());
+        assert!(lock_free);
+    }
+
+    #[test]
+    fn queued_enter_held_unknown_when_last_trusted_subscriber_disconnects() {
+        use crate::loops::{
+            AttemptOutcome, FileLoopStore, LoopEngine, LoopStore, LoopTabPort, QuestionState,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("ask-queued-cr-unver");
+        let file_store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        let sub = state.register_subscriber();
+        state.set_asking(vec![]);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-ask-cr-unver".to_owned()))),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let term = Arc::clone(managed.transport.terminal());
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &file_store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-ask-cr-unver",
+            "ask-cr-unver",
+            60_000,
+        );
+
+        let (save2_tx, save2_rx) = std::sync::mpsc::sync_channel(1);
+        let (save2_rel_tx, save2_rel_rx) = std::sync::mpsc::sync_channel(1);
+        let paused_store = Arc::new(PauseNthSaveStore::new(
+            file_store.clone(),
+            2,
+            save2_tx,
+            save2_rel_rx,
+        ));
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = Arc::clone(&paused_store) as Arc<dyn LoopStore>;
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        clock.set_ms(60_000);
+        handle.wake();
+        save2_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker must pause at pre-Enter save #2 after paste succeeded");
+
+        let (cr_entered_tx, cr_entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (cr_rel_tx, cr_rel_rx) = std::sync::mpsc::sync_channel(1);
+        let saw_cr_span = Arc::new(AtomicBool::new(false));
+        let saw_cr_span_cb = Arc::clone(&saw_cr_span);
+        let saw_cr = Arc::new(Mutex::new(Vec::new()));
+        let saw_cr_cb = Arc::clone(&saw_cr);
+        let term_cb = Arc::clone(&term);
+        term.set_test_before_master_write_hook(Some(Box::new(move |queued| {
+            *saw_cr_cb.lock().unwrap_or_else(PoisonError::into_inner) = queued.to_vec();
+            if term_cb.test_guard_span_count() > 0 {
+                saw_cr_span_cb.store(true, Ordering::Release);
+            }
+            let _ = cr_entered_tx.try_send(());
+            let _ = cr_rel_rx.recv_timeout(Duration::from_secs(3));
+        })));
+
+        let typed_before_cr = term.test_input_typed();
+        let _ = save2_rel_tx.try_send(());
+        cr_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("queued CR must reach before_master_write_hook");
+
+        state.remove_subscriber(&sub);
+        assert_eq!(port.observe().question, QuestionState::Unverifiable);
+        let _ = cr_rel_tx.try_send(());
+        let parked_after = handle.wait_until_parked(Duration::from_secs(2));
+        handle.stop_and_join();
+
+        let typed_after = term.test_input_typed();
+        let seq_after = port.observe().report_seq;
+        let lock_free = state.try_acquire_loop_delivery_lock(info.id).is_some();
+        let queued_cr = saw_cr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let raw_loaded = file_store
+            .load()
+            .expect("reload snapshot after queued CR Unverifiable");
+        let raw_delivered = raw_loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .map_or(0, |r| {
+                r.attempts
+                    .iter()
+                    .filter(|a| a.outcome == AttemptOutcome::Delivered)
+                    .count()
+            });
+        let raw_has_unknown = raw_loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .is_some_and(|r| {
+                r.attempts
+                    .iter()
+                    .any(|a| a.outcome == AttemptOutcome::UnknownAfterCrash)
+            });
+        let mut recovered = LoopEngine::new();
+        recovered
+            .recover_after_restart(raw_loaded.snapshot)
+            .expect("recover snapshot after queued CR Unverifiable");
+        let pending_review = recovered.get(&loop_id).expect("loop").pending_review;
+        let next_wake = recovered.next_wake_ms(120_000);
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            parked_after,
+            "scheduler must return to parked state after queued CR Unverifiable refusal"
+        );
+        assert!(saw_cr_span.load(Ordering::Acquire));
+        assert_eq!(queued_cr, b"\r");
+        assert_eq!(
+            typed_after, typed_before_cr,
+            "queued CR must never be written to terminal after trusted subscriber disconnects"
+        );
+        assert_eq!(seq_after, before.report_seq);
+        assert_eq!(raw_delivered, 0);
+        assert!(raw_has_unknown && pending_review && next_wake.is_none());
+        assert!(lock_free);
+    }
+
+    #[test]
+    fn queued_paste_and_enter_deliver_once_when_trusted_ask_unchanged() {
+        use crate::loops::{FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("ask-queued-ctrl");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        let sub = state.register_subscriber();
+        state.set_asking(vec![]);
+        assert_eq!(
+            state
+                .loop_tab_port(info.id)
+                .expect("port")
+                .observe()
+                .question,
+            QuestionState::None
+        );
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-ask-ctrl".to_owned()))),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let term = Arc::clone(managed.transport.terminal());
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-ask-ctrl",
+            "ask-ctrl",
+            60_000,
+        );
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let saw_span = Arc::new(AtomicBool::new(false));
+        let saw_span_cb = Arc::clone(&saw_span);
+        let saw_queued = Arc::new(Mutex::new(Vec::new()));
+        let saw_queued_cb = Arc::clone(&saw_queued);
+        let term_cb = Arc::clone(&term);
+        term.set_test_before_master_write_hook(Some(Box::new(move |queued| {
+            *saw_queued_cb.lock().unwrap_or_else(PoisonError::into_inner) = queued.to_vec();
+            if term_cb.test_guard_span_count() > 0 {
+                saw_span_cb.store(true, Ordering::Release);
+            }
+            let _ = entered_tx.try_send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+        })));
+
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        clock.set_ms(60_000);
+        handle.wake();
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("guarded paste must reach before_master_write_hook");
+
+        // Leave trusted ask unchanged (`QuestionState::None`) and release.
+        let _ = release_tx.try_send(());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+        handle.stop_and_join();
+
+        let delivered = delivered_count_in_store(&store, &loop_id);
+        let seq_after = port.observe().report_seq;
+        let queued_bytes = saw_queued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        state.remove_subscriber(&sub);
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(saw_span.load(Ordering::Acquire));
+        assert_eq!(queued_bytes, b"\x1b[200~hello loop\x1b[201~");
+        assert_eq!(
+            delivered, 1,
+            "control with unchanged trusted ask must deliver once"
+        );
+        assert!(seq_after > before.report_seq);
+    }
+
+    #[test]
+    fn queued_paste_stays_revoked_after_open_here_then_clear_aba() {
+        use crate::loops::{FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("ask-queued-paste-aba");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        let sub = state.register_subscriber();
+        state.set_asking(vec![]);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-ask-paste-aba".to_owned()))),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let term = Arc::clone(managed.transport.terminal());
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-ask-paste-aba",
+            "ask-paste-aba",
+            60_000,
+        );
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let saw_span = Arc::new(AtomicBool::new(false));
+        let saw_span_cb = Arc::clone(&saw_span);
+        let saw_queued = Arc::new(Mutex::new(Vec::new()));
+        let saw_queued_cb = Arc::clone(&saw_queued);
+        let term_cb = Arc::clone(&term);
+        term.set_test_before_master_write_hook(Some(Box::new(move |queued| {
+            *saw_queued_cb.lock().unwrap_or_else(PoisonError::into_inner) = queued.to_vec();
+            if term_cb.test_guard_span_count() > 0 {
+                saw_span_cb.store(true, Ordering::Release);
+            }
+            let _ = entered_tx.try_send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+        })));
+
+        let typed_before = term.test_input_typed();
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        clock.set_ms(60_000);
+        handle.wake();
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("guarded paste must reach before_master_write_hook");
+
+        // ABA: OpenHere -> clear back to None before releasing the queued paste span.
+        state.set_asking(vec![info.id]);
+        assert_eq!(port.observe().question, QuestionState::OpenHere);
+        state.set_asking(vec![]);
+        assert_eq!(port.observe().question, QuestionState::None);
+
+        let _ = release_tx.try_send(());
+        let parked_after = handle.wait_until_parked(Duration::from_secs(2));
+        handle.stop_and_join();
+
+        let delivered = delivered_count_in_store(&store, &loop_id);
+        let typed_after = term.test_input_typed();
+        let seq_after = port.observe().report_seq;
+        let lock_free = state.try_acquire_loop_delivery_lock(info.id).is_some();
+        let queued_bytes = saw_queued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        state.remove_subscriber(&sub);
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            parked_after,
+            "scheduler must return to parked state after paste ABA revocation"
+        );
+        assert!(saw_span.load(Ordering::Acquire));
+        assert_eq!(queued_bytes, b"\x1b[200~hello loop\x1b[201~");
+        assert_eq!(
+            delivered, 0,
+            "queued paste must remain revoked after OpenHere -> None ABA"
+        );
+        assert_eq!(
+            typed_after, typed_before,
+            "queued guarded paste must write ZERO bytes after OpenHere -> None ABA"
+        );
+        assert_eq!(seq_after, before.report_seq);
+        assert!(lock_free);
+    }
+
+    #[test]
+    fn queued_enter_stays_revoked_after_open_here_then_clear_aba() {
+        use crate::loops::{
+            AttemptOutcome, FileLoopStore, LoopEngine, LoopStore, LoopTabPort, QuestionState,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("ask-queued-cr-aba");
+        let file_store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        let sub = state.register_subscriber();
+        state.set_asking(vec![]);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-ask-cr-aba".to_owned()))),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let term = Arc::clone(managed.transport.terminal());
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &file_store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-ask-cr-aba",
+            "ask-cr-aba",
+            60_000,
+        );
+
+        let (save2_tx, save2_rx) = std::sync::mpsc::sync_channel(1);
+        let (save2_rel_tx, save2_rel_rx) = std::sync::mpsc::sync_channel(1);
+        let paused_store = Arc::new(PauseNthSaveStore::new(
+            file_store.clone(),
+            2,
+            save2_tx,
+            save2_rel_rx,
+        ));
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = Arc::clone(&paused_store) as Arc<dyn LoopStore>;
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        clock.set_ms(60_000);
+        handle.wake();
+        save2_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker must pause at pre-Enter save #2 after paste succeeded");
+
+        let (cr_entered_tx, cr_entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (cr_rel_tx, cr_rel_rx) = std::sync::mpsc::sync_channel(1);
+        let saw_cr_span = Arc::new(AtomicBool::new(false));
+        let saw_cr_span_cb = Arc::clone(&saw_cr_span);
+        let saw_cr = Arc::new(Mutex::new(Vec::new()));
+        let saw_cr_cb = Arc::clone(&saw_cr);
+        let term_cb = Arc::clone(&term);
+        term.set_test_before_master_write_hook(Some(Box::new(move |queued| {
+            *saw_cr_cb.lock().unwrap_or_else(PoisonError::into_inner) = queued.to_vec();
+            if term_cb.test_guard_span_count() > 0 {
+                saw_cr_span_cb.store(true, Ordering::Release);
+            }
+            let _ = cr_entered_tx.try_send(());
+            let _ = cr_rel_rx.recv_timeout(Duration::from_secs(3));
+        })));
+
+        let typed_before_cr = term.test_input_typed();
+        let _ = save2_rel_tx.try_send(());
+        cr_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("queued CR must reach before_master_write_hook");
+
+        // ABA: OpenHere -> clear back to None before releasing the queued CR span.
+        state.set_asking(vec![info.id]);
+        assert_eq!(port.observe().question, QuestionState::OpenHere);
+        state.set_asking(vec![]);
+        assert_eq!(port.observe().question, QuestionState::None);
+
+        let _ = cr_rel_tx.try_send(());
+        let parked_after = handle.wait_until_parked(Duration::from_secs(2));
+        handle.stop_and_join();
+
+        let typed_after = term.test_input_typed();
+        let seq_after = port.observe().report_seq;
+        let lock_free = state.try_acquire_loop_delivery_lock(info.id).is_some();
+        let queued_cr = saw_cr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let raw_loaded = file_store
+            .load()
+            .expect("reload snapshot after queued CR ABA");
+        let raw_delivered = raw_loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .map_or(0, |r| {
+                r.attempts
+                    .iter()
+                    .filter(|a| a.outcome == AttemptOutcome::Delivered)
+                    .count()
+            });
+        let raw_has_unknown = raw_loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .is_some_and(|r| {
+                r.attempts
+                    .iter()
+                    .any(|a| a.outcome == AttemptOutcome::UnknownAfterCrash)
+            });
+        let mut recovered = LoopEngine::new();
+        recovered
+            .recover_after_restart(raw_loaded.snapshot)
+            .expect("recover snapshot after queued CR ABA");
+        let pending_review = recovered.get(&loop_id).expect("loop").pending_review;
+        let next_wake = recovered.next_wake_ms(120_000);
+        state.remove_subscriber(&sub);
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            parked_after,
+            "scheduler must return to parked state after CR ABA revocation"
+        );
+        assert!(saw_cr_span.load(Ordering::Acquire));
+        assert_eq!(queued_cr, b"\r");
+        assert_eq!(
+            typed_after, typed_before_cr,
+            "queued CR must remain revoked and write ZERO bytes after OpenHere -> None ABA"
+        );
+        assert_eq!(seq_after, before.report_seq);
+        assert_eq!(raw_delivered, 0);
+        assert!(raw_has_unknown && pending_review && next_wake.is_none());
+        assert!(lock_free);
+    }
 }
