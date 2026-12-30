@@ -6347,21 +6347,18 @@ pub(crate) mod tests {
                 deadline,
             )
             .expect("acquire mail.lock for read_durable_routes");
-            let mut engine = match crate::local_store::open_engine(
-                EngineKind::Rsqlite,
-                &db_path,
-                true,
-            ) {
-                Ok(e) => e,
-                Err(crate::local_store::StoreError::Busy(_))
-                    if std::time::Instant::now() < deadline =>
-                {
-                    drop(_guard);
-                    thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                Err(err) => panic!("open mail db for read_durable_routes failed: {err}"),
-            };
+            let mut engine =
+                match crate::local_store::open_engine(EngineKind::Rsqlite, &db_path, true) {
+                    Ok(e) => e,
+                    Err(crate::local_store::StoreError::Busy(_))
+                        if std::time::Instant::now() < deadline =>
+                    {
+                        drop(_guard);
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(err) => panic!("open mail db for read_durable_routes failed: {err}"),
+                };
             let rows = match engine.query(
                 "SELECT tab_id, name, state, rev FROM mail_routes WHERE profile_id = ?1",
                 &[crate::local_store::SqlValue::Text(profile_id.to_owned())],
@@ -6694,6 +6691,142 @@ pub(crate) mod tests {
         assert!(
             !routes.iter().any(|(_, name, _, _)| name == "orig-name"),
             "old route name must not remain after rename"
+        );
+    }
+
+    #[test]
+    fn persistent_ordinary_sync_failure_stops_after_bounded_retries() {
+        let temp = OwnedTempDir::new("ordinary-sync-bounded");
+        let dir = temp.path().join("mailbox");
+        ensure_private_dir(&dir).expect("create private mailbox dir");
+        let _reg_cleanup = BeginRegistryGuard(dir.clone());
+
+        let worker_tid: Arc<Mutex<Option<thread::ThreadId>>> = Arc::new(Mutex::new(None));
+        let worker_tid_for_hook = Arc::clone(&worker_tid);
+        let worker_tid_for_fault = Arc::clone(&worker_tid);
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_for_fault = Arc::clone(&armed);
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_for_fault = Arc::clone(&attempts);
+        let (attempt_tx, attempt_rx) = mpsc::sync_channel::<usize>(16);
+
+        let fault: crate::mailbox::FaultHook = Arc::new(move |pt| {
+            if pt == crate::local_store::FaultPoint::MidTransactionBeforeCommit
+                && armed_for_fault.load(Ordering::SeqCst)
+            {
+                let is_worker = {
+                    let slot = worker_tid_for_fault
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    *slot == Some(thread::current().id())
+                };
+                if is_worker {
+                    let n = attempts_for_fault.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = attempt_tx.try_send(n);
+                    return Err(MailboxError::Io {
+                        message: "permanent ordinary sync failure".into(),
+                    });
+                }
+            }
+            Ok(())
+        });
+
+        let store = Arc::new(
+            MailboxStore::init_new(
+                MailboxConfig::new(dir.clone(), TEST_CHANNEL, EngineKind::Rsqlite),
+                Arc::new(SystemClock),
+            )
+            .expect("init store")
+            .with_fault_hook(fault),
+        );
+        store
+            .register_route(TEST_PROFILE, TAB_A, "ws-tx", "sender", Some(10))
+            .expect("register sender");
+        store_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dir.clone(), Arc::clone(&store));
+
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(16);
+        let hook: Arc<HubTestHook> = Arc::new(move |pt| match pt {
+            HubTestPoint::WorkerJobDequeued => {
+                *worker_tid_for_hook
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(thread::current().id());
+            }
+            HubTestPoint::AfterDirtyCheckEmptyBeforeRecv => {
+                let _ = done_tx.try_send(());
+            }
+            _ => {}
+        });
+        let hub = {
+            let _guard = HubTestHookGuard::install(hook);
+            LiveMailHub::new(TEST_CHANNEL.into(), Some(dir))
+        };
+
+        hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![RouteSnapshot {
+                profile_id: TEST_PROFILE.to_owned(),
+                tab_id: TAB_A.to_owned(),
+                workspace: "ws-tx".to_owned(),
+                name: "sender".to_owned(),
+                numeric_session_id: Some(10),
+                open: true,
+            }],
+            live_tabs: vec![],
+        });
+        done_rx.recv_timeout(WAIT_LIMIT).expect("initial sync");
+
+        armed.store(true, Ordering::SeqCst);
+        hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![TEST_PROFILE.to_owned()],
+            routes: vec![RouteSnapshot {
+                profile_id: TEST_PROFILE.to_owned(),
+                tab_id: TAB_A.to_owned(),
+                workspace: "ws-tx".to_owned(),
+                name: "sender-renamed".to_owned(),
+                numeric_session_id: Some(10),
+                open: true,
+            }],
+            live_tabs: vec![],
+        });
+
+        // Wait for deterministic attempt events until retries stop (exceeding SYNC_RETRY_MAX=320ms)
+        // or a bounded runaway cap is hit so an infinite loop never hangs the test.
+        let max_expected = (MAX_SYNC_RETRIES as usize) + 1;
+        let idle_quiet = SYNC_RETRY_MAX + Duration::from_millis(130);
+        let first_attempt = attempt_rx.recv_timeout(WAIT_LIMIT);
+        let mut observed = usize::from(first_attempt.is_ok());
+        while observed < max_expected + 3 {
+            match attempt_rx.recv_timeout(idle_quiet) {
+                Ok(_) => observed += 1,
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let count_after_window = attempts.load(Ordering::SeqCst);
+        let quiet_extra = attempt_rx.recv_timeout(idle_quiet);
+        let count_later = attempts.load(Ordering::SeqCst);
+        armed.store(false, Ordering::SeqCst);
+        drop(hub);
+
+        assert!(
+            count_after_window >= 3,
+            "persistent ordinary sync failure must actually enter bounded retry (>2 attempts); got {count_after_window}"
+        );
+        assert!(
+            count_after_window <= max_expected,
+            "persistent sync failure must stop within MAX_SYNC_RETRIES: got {count_after_window}"
+        );
+        assert!(
+            matches!(quiet_extra, Err(mpsc::RecvTimeoutError::Timeout)),
+            "no further retry attempt may fire after budget exhausted: {quiet_extra:?}"
+        );
+        assert_eq!(
+            count_later, count_after_window,
+            "persistent sync failure must not spin or retry forever after budget exhausted"
         );
     }
 
