@@ -487,6 +487,14 @@ pub struct DaemonClient {
     search_failure_noted: AtomicBool,
 }
 
+/// Structured outcome of a single `WriteHumanCommandSteps` RPC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HumanCommandWriteOutcome {
+    Sent,
+    /// Explicitly rejected before any step was written.
+    RefusedZero(String),
+}
+
 impl DaemonClient {
     /// Connects to an existing `rustermd` at `socket_path` and validates the
     /// protocol version handshake.
@@ -650,6 +658,7 @@ impl DaemonClient {
                 | DaemonRequest::TypeAtPrompt { .. }
                 | DaemonRequest::Pipeline { .. }
                 | DaemonRequest::WriteCheckedSteps { .. }
+                | DaemonRequest::WriteHumanCommandSteps { .. }
                 | DaemonRequest::DeliverMessage { .. }
         ) {
             return Err(first_err);
@@ -1044,6 +1053,31 @@ impl DaemonClient {
             })
             .collect();
         expect_ok(self.request(DaemonRequest::WriteCheckedSteps { id, steps: encoded })?)
+    }
+
+    pub fn write_human_command_steps(
+        &self,
+        id: SessionId,
+        steps: &[(Duration, Vec<u8>)],
+    ) -> io::Result<HumanCommandWriteOutcome> {
+        let encoded = steps
+            .iter()
+            .map(|(pause, bytes)| {
+                (
+                    pause.as_millis().min(u64::MAX as u128) as u64,
+                    BASE64.encode(bytes),
+                )
+            })
+            .collect();
+        match self.request(DaemonRequest::WriteHumanCommandSteps { id, steps: encoded })? {
+            DaemonResponse::Ok => Ok(HumanCommandWriteOutcome::Sent),
+            DaemonResponse::Error { message } => Ok(HumanCommandWriteOutcome::RefusedZero(message)),
+            DaemonResponse::HumanCommandPartialError { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected write_human_command_steps response: {other:?}"),
+            )),
+        }
     }
 
     pub fn deliver_message(
@@ -2151,6 +2185,7 @@ mod tests {
                             supports_atomic_delivery: false,
                             supports_delivery_auth: false,
                             supports_loop_gate: false,
+                            supports_human_command_steps: false,
                         });
                         let mut answer = serde_json::to_vec(&hello).expect("json");
                         answer.push(b'\n');
@@ -2245,6 +2280,7 @@ mod tests {
                                         supports_atomic_delivery: false,
                                         supports_delivery_auth: false,
                                         supports_loop_gate: false,
+                                        supports_human_command_steps: false,
                                     })
                                 }
                                 // Mode 2: return wrong variant (`Ok` for typed ops, `Hello` for ok ops).

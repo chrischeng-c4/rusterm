@@ -202,6 +202,19 @@ pub trait SessionTransport: Send + Sync {
         self.write_checked(size, make, done)
     }
 
+    /// Explicit human-clicked command execution (`Live::run_shown`) sent as one
+    /// atomic guard-protected batch on daemon transports (`WriteHumanCommandSteps`).
+    /// Never buffers behind a busy loop delivery lock and never falls back to
+    /// step-by-step `WriteUser` after dispatch.
+    fn write_human_command_checked(
+        &self,
+        size: usize,
+        make: MakeSteps,
+        done: SentDone,
+    ) -> io::Result<()> {
+        self.write_user_checked(size, make, done)
+    }
+
     /// Types a message next to a draft of the user, never into it. Tries once,
     /// and waits for the end, so the thread that draws does not call it.
     fn deliver(&self, message: Message) -> Answer;

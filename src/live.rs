@@ -1547,6 +1547,19 @@ impl Live {
         sent.is_ok()
     }
 
+    /// Explicit human-clicked command execution sent as one atomic
+    /// guard-protected batch on daemon transports (`WriteHumanCommandSteps`).
+    fn send_human_command(&self, size: usize, make: MakeSteps) -> bool {
+        self.transport.acknowledge_status();
+        let sent = self
+            .transport
+            .write_human_command_checked(size, make, Box::new(|_| {}));
+        if sent.is_ok() {
+            self.typed();
+        }
+        sent.is_ok()
+    }
+
     /// Types `line` when the user has typed nothing since `seq`. `done` hears
     /// whether it was typed.
     pub(crate) fn type_untouched(&self, line: String, seq: u64, done: SentDone) {
@@ -1603,7 +1616,7 @@ impl Live {
             return;
         }
         let (cmd, seen) = (cmd.to_owned(), seen.cloned());
-        self.send_checked(
+        self.send_human_command(
             cmd.len(),
             Box::new(move |now| {
                 let gone = |seen: &SeenCommand| {
@@ -4842,10 +4855,7 @@ mod tests {
             let dir = (0..64)
                 .find_map(|_| {
                     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-                    let d = PathBuf::from(format!(
-                        "/tmp/rt-rs-{}-{label}-{n}",
-                        std::process::id()
-                    ));
+                    let d = PathBuf::from(format!("/tmp/rt-rs-{}-{label}-{n}", std::process::id()));
                     match std::fs::DirBuilder::new().mode(0o700).create(&d) {
                         Ok(()) => Some(d),
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
@@ -4883,10 +4893,7 @@ mod tests {
             while i + 1 < bytes.len() {
                 if let (Ok(s), Ok(b)) = (
                     std::str::from_utf8(&bytes[i..i + 2]),
-                    u8::from_str_radix(
-                        std::str::from_utf8(&bytes[i..i + 2]).unwrap_or("00"),
-                        16,
-                    ),
+                    u8::from_str_radix(std::str::from_utf8(&bytes[i..i + 2]).unwrap_or("00"), 16),
                 ) {
                     let _ = s;
                     out.push(b);
@@ -4960,11 +4967,8 @@ while time.monotonic() < deadline:
             let st = client
                 .program_status(info.id)
                 .expect("poll daemon program_status");
-            let is_claude = st
-                .status
-                .as_ref()
-                .and_then(|s| s.app.as_deref())
-                == Some("claude-code");
+            let is_claude =
+                st.status.as_ref().and_then(|s| s.app.as_deref()) == Some("claude-code");
             if is_claude && snap.bracketed_paste && snap.text().contains("READY") {
                 break;
             }
@@ -4977,8 +4981,7 @@ while time.monotonic() < deadline:
             std::thread::sleep(Duration::from_millis(10));
         }
         let readers = Readers::start(&client, || {}, |_| {}).expect("start readers");
-        let tab =
-            WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
+        let tab = WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
         // Mark the tab visible before type erasure so readers keep polling past
         // the initial blank frame until the responder prints READY.
         tab.set_shown(true);
@@ -5049,7 +5052,9 @@ while time.monotonic() < deadline:
 
         // Explicit command execution while the loop delivery lock is held.
         live.run_shown("echo run_ok", Some(&seen));
-        let flushed_cmd = live.transport.flush(Instant::now() + Duration::from_secs(5));
+        let flushed_cmd = live
+            .transport
+            .flush(Instant::now() + Duration::from_secs(5));
 
         // Ordinary human input (arrow key + bracketed paste) while still locked
         // must remain buffered and replay intact after unlock.
@@ -5061,7 +5066,9 @@ while time.monotonic() < deadline:
         live.transport
             .write_user(human_paste)
             .expect("queue ordinary human paste");
-        let flushed_human = live.transport.flush(Instant::now() + Duration::from_secs(5));
+        let flushed_human = live
+            .transport
+            .flush(Instant::now() + Duration::from_secs(5));
         let rx_while_locked = read_logged_rx_bytes(&priv_dir.rx_log);
 
         drop(guard);
@@ -5072,7 +5079,9 @@ while time.monotonic() < deadline:
         let replay_dl = Instant::now() + Duration::from_secs(3);
         let rx_after = loop {
             let got = read_logged_rx_bytes(&priv_dir.rx_log);
-            if got.windows(expected_human.len()).any(|w| w == expected_human)
+            if got
+                .windows(expected_human.len())
+                .any(|w| w == expected_human)
                 || Instant::now() >= replay_dl
             {
                 break got;
@@ -5119,7 +5128,9 @@ while time.monotonic() < deadline:
             .user_input_seq;
         let expected = b"!\x1b[200~echo run_ok\x1b[201~\r";
         live.run_shown("echo run_ok", Some(&seen));
-        let flushed = live.transport.flush(Instant::now() + Duration::from_secs(5));
+        let flushed = live
+            .transport
+            .flush(Instant::now() + Duration::from_secs(5));
         let rx_dl = Instant::now() + Duration::from_secs(3);
         let rx_after = loop {
             let got = read_logged_rx_bytes(&priv_dir.rx_log);
@@ -5262,7 +5273,8 @@ while time.monotonic() < deadline:
             let st = direct_client
                 .program_status(info.id)
                 .expect("poll daemon status");
-            let is_claude = st.status.as_ref().and_then(|s| s.app.as_deref()) == Some("claude-code");
+            let is_claude =
+                st.status.as_ref().and_then(|s| s.app.as_deref()) == Some("claude-code");
             if is_claude && snap.bracketed_paste && snap.text().contains("READY") {
                 break;
             }
@@ -5437,8 +5449,7 @@ while time.monotonic() < deadline:
 
         let client = Arc::new(DaemonClient::connect(&proxy_sock).expect("connect proxy"));
         let readers = Readers::start(&client, || {}, |_| {}).expect("start readers");
-        let tab =
-            WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
+        let tab = WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
         tab.set_shown(true);
         let transport: Arc<dyn SessionTransport> = Arc::new(tab);
         let live = Live::from_transport(
@@ -5496,7 +5507,9 @@ while time.monotonic() < deadline:
 
         counting.store(true, Ordering::Release);
         live.run_shown("echo run_ok", Some(&seen));
-        let flushed_cmd = live.transport.flush(Instant::now() + Duration::from_secs(5));
+        let flushed_cmd = live
+            .transport
+            .flush(Instant::now() + Duration::from_secs(5));
         let hcs_after_cmd = write_hcs_count.load(Ordering::SeqCst);
         let wu_after_cmd = write_user_count.load(Ordering::SeqCst);
         let wc_after_cmd = write_checked_count.load(Ordering::SeqCst);
@@ -5511,7 +5524,9 @@ while time.monotonic() < deadline:
                 live.transport
                     .write_user(b"k")
                     .expect("ordinary key must still work after refused legacy run_shown");
-                let fk = live.transport.flush(Instant::now() + Duration::from_secs(5));
+                let fk = live
+                    .transport
+                    .flush(Instant::now() + Duration::from_secs(5));
                 let dl = Instant::now() + Duration::from_secs(2);
                 let got = loop {
                     let bytes = read_logged_rx_bytes(&priv_dir.rx_log);
@@ -5544,10 +5559,7 @@ while time.monotonic() < deadline:
         assert!(flushed_cmd, "queue flush after run_shown must finish");
         assert!(flushed_key, "queue flush after ordinary key must finish");
         assert_eq!(wu_after_cmd, 0, "must never fall back to WriteUser");
-        assert_eq!(
-            wc_after_cmd, 0,
-            "must never fall back to WriteCheckedSteps"
-        );
+        assert_eq!(wc_after_cmd, 0, "must never fall back to WriteCheckedSteps");
         assert!(
             rx_after_cmd.is_empty(),
             "no command bytes may reach PTY (got {rx_after_cmd:?})"

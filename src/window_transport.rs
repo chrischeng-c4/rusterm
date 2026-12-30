@@ -922,6 +922,16 @@ impl SessionTransport for WindowTransport {
         self.take_input(size, Change::UserChecked { bytes, make, done })
     }
 
+    fn write_human_command_checked(
+        &self,
+        size: usize,
+        make: MakeSteps,
+        done: SentDone,
+    ) -> io::Result<()> {
+        let bytes = size;
+        self.take_input(size, Change::HumanCommand { bytes, make, done })
+    }
+
     fn deliver(&self, message: Message) -> Answer {
         let (reply, answer) = sync_channel(1);
         let size = message.text.len();

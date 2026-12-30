@@ -255,6 +255,11 @@ pub struct HelloInfo {
     /// Remains `false` until loop scheduling and full gate wiring are complete.
     #[serde(default)]
     pub supports_loop_gate: bool,
+    /// True when this daemon supports atomic guard-protected human command
+    /// execution (`WriteHumanCommandSteps`). Older daemons omit this field,
+    /// defaulting to `false`.
+    #[serde(default)]
+    pub supports_human_command_steps: bool,
 }
 
 /// Target program filter carried by [`DaemonRequest::DeliverMessage`].
@@ -338,6 +343,15 @@ pub(crate) enum DaemonRequest {
     /// Fails immediately when the lock is busy; never buffers as human
     /// `WriteUser`, never bumps `user_input_seq`, and never retries on disconnect.
     WriteCheckedSteps {
+        id: SessionId,
+        steps: Vec<(u64, String)>,
+    },
+    /// Atomic human-originated command execution (`Live::run_shown`) holding
+    /// the shared per-tab `loop_delivery_held` lock across all validated steps
+    /// and inter-step delays. Fails immediately when busy (never buffered or
+    /// replayed); when accepted, writes each step via `write_user` so
+    /// `user_input_seq`, `half_written`, and human-Enter barriers apply.
+    WriteHumanCommandSteps {
         id: SessionId,
         steps: Vec<(u64, String)>,
     },
@@ -520,6 +534,12 @@ pub(crate) enum DaemonResponse {
     LoopList {
         records: Vec<crate::loops::LoopRecord>,
     },
+    /// Returned when `WriteHumanCommandSteps` fails after at least one step
+    /// already wrote, distinguishing partial/uncertain sends from clean
+    /// zero-step refusals (`DaemonResponse::Error`).
+    HumanCommandPartialError {
+        message: String,
+    },
     ShutdownAck,
 }
 
@@ -562,6 +582,7 @@ impl DaemonRequest {
             Self::SpawnSession { .. }
                 | Self::WriteUser { .. }
                 | Self::WriteCheckedSteps { .. }
+                | Self::WriteHumanCommandSteps { .. }
                 | Self::DeliverMessage { .. }
                 | Self::SendControlInput { .. }
                 | Self::Resize { .. }
@@ -2875,6 +2896,7 @@ impl DaemonState {
             supports_atomic_delivery: true,
             supports_delivery_auth: true,
             supports_loop_gate: self.is_loop_scheduler_ready(),
+            supports_human_command_steps: true,
         }
     }
 
@@ -4854,6 +4876,93 @@ fn run_locked_delivery(
     DaemonResponse::Delivery(reply)
 }
 
+/// Validates that a `WriteHumanCommandSteps` batch matches one of the two
+/// allowed `Live::run_shown` shapes, fixed delays, `INPUT_LIMIT` bounds, and
+/// canonical `input::paste` payload encoding before acquiring the delivery lock
+/// or writing any bytes.
+fn validate_human_command_steps(steps: &[(u64, String)]) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    if steps.len() != 1 && steps.len() != 3 {
+        return Err("invalid human command step shape or delay".into());
+    }
+    let mut decoded = Vec::with_capacity(steps.len());
+    let mut total = 0usize;
+    let mut total_est = 0usize;
+    for (pause_ms, bytes_b64) in steps {
+        let raw = bytes_b64.as_bytes();
+        // Fast pre-decode bound so oversized payloads fail immediately without
+        // allocating a huge decode buffer.
+        let max_encoded = crate::terminal::INPUT_LIMIT.div_ceil(3).saturating_mul(4);
+        if raw.len() > max_encoded {
+            return Err("human command exceeds input limit".into());
+        }
+        if !raw.is_empty() && raw.len().is_multiple_of(4) {
+            let pad = raw.iter().rev().take(2).take_while(|&&b| b == b'=').count();
+            let est = (raw.len() / 4).saturating_mul(3).saturating_sub(pad);
+            total_est = total_est.saturating_add(est);
+            if est > crate::terminal::INPUT_LIMIT || total_est > crate::terminal::INPUT_LIMIT {
+                return Err("human command exceeds input limit".into());
+            }
+        }
+        let bytes = BASE64
+            .decode(raw)
+            .map_err(|err| format!("invalid base64 payload: {err}"))?;
+        if bytes.is_empty() {
+            return Err("human command step must not be empty".into());
+        }
+        total = total.saturating_add(bytes.len());
+        if bytes.len() > crate::terminal::INPUT_LIMIT || total > crate::terminal::INPUT_LIMIT {
+            return Err("human command exceeds input limit".into());
+        }
+        decoded.push((*pause_ms, bytes));
+    }
+    match decoded.as_slice() {
+        // Claude Code: '!' (0ms) -> paste (35ms) -> CR (20ms).
+        [(0, bang), (35, paste), (20, cr)]
+            if bang == b"!" && cr == b"\r" && is_valid_command_paste(paste) =>
+        {
+            Ok(decoded)
+        }
+        // Other programs: single batch ending with CR (0ms).
+        [(0, bytes)]
+            if bytes
+                .strip_suffix(b"\r")
+                .is_some_and(is_valid_command_paste) =>
+        {
+            Ok(decoded)
+        }
+        _ => Err("invalid human command step shape or delay".into()),
+    }
+}
+
+/// Checks that a command paste payload matches the canonical output shape of
+/// `crate::input::paste` (non-empty valid UTF-8, `\n` normalized to `\r`, and
+/// when bracketed: matched `\x1b[200~...\x1b[201~` wrapper with `\x1b`/`\x03`
+/// stripped and no orphaned close marker).
+fn is_valid_command_paste(bytes: &[u8]) -> bool {
+    const OPEN: &[u8] = b"\x1b[200~";
+    const CLOSE: &[u8] = b"\x1b[201~";
+
+    if let Some(inner) = bytes.strip_prefix(OPEN) {
+        let Some(inner) = inner.strip_suffix(CLOSE) else {
+            return false;
+        };
+        let Ok(text) = std::str::from_utf8(inner) else {
+            return false;
+        };
+        return !text.trim().is_empty()
+            && !text.contains('\n')
+            && !text.contains('\x1b')
+            && !text.contains('\x03');
+    }
+    if bytes.windows(CLOSE.len()).any(|w| w == CLOSE) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    !text.trim().is_empty() && !text.contains('\n')
+}
+
 fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonResponse {
     match req {
         DaemonRequest::Pipeline {
@@ -5079,6 +5188,43 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
                 }
                 if !bytes.is_empty() {
                     session.delivered_input_seq.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+            DaemonResponse::Ok
+        }
+        DaemonRequest::WriteHumanCommandSteps { id, steps } => {
+            let Some(session) = state.get_managed(id) else {
+                return DaemonResponse::Error {
+                    message: format!("unknown session {id}"),
+                };
+            };
+            let decoded = match validate_human_command_steps(&steps) {
+                Ok(decoded) => decoded,
+                Err(message) => {
+                    return DaemonResponse::Error { message };
+                }
+            };
+            let Some(_guard) = state.try_acquire_loop_delivery_lock(id) else {
+                return DaemonResponse::Error {
+                    message: format!("session {id} delivery lock is busy"),
+                };
+            };
+            if session.transport.terminal().input_closed() {
+                return DaemonResponse::Error {
+                    message: "terminal input is closed".into(),
+                };
+            }
+            for (attempted, (pause_ms, bytes)) in decoded.into_iter().enumerate() {
+                if pause_ms > 0 {
+                    thread::sleep(Duration::from_millis(pause_ms));
+                }
+                if let Err(err) = session.transport.write_user(&bytes) {
+                    let message = err.to_string();
+                    return if attempted == 0 {
+                        DaemonResponse::Error { message }
+                    } else {
+                        DaemonResponse::HumanCommandPartialError { message }
+                    };
                 }
             }
             DaemonResponse::Ok
@@ -8827,6 +8973,7 @@ mod tests {
                                                         supports_atomic_delivery: true,
                                                         supports_delivery_auth: true,
                                                         supports_loop_gate: false,
+                                                        supports_human_command_steps: false,
                                                     });
                                                     if write_json_line(&mut writer, &hello).is_err()
                                                     {
@@ -22162,8 +22309,7 @@ while time.monotonic() < deadline:
             }),
         );
         let rx_dl = Instant::now() + Duration::from_secs(2);
-        while fs::read(&rx_log).unwrap_or_default().len() < expected.len()
-            && Instant::now() < rx_dl
+        while fs::read(&rx_log).unwrap_or_default().len() < expected.len() && Instant::now() < rx_dl
         {
             thread::sleep(Duration::from_millis(10));
         }
@@ -22225,8 +22371,7 @@ while time.monotonic() < deadline:
             }),
         );
         let rx_dl = Instant::now() + Duration::from_secs(2);
-        while fs::read(&rx_log).unwrap_or_default().len() < expected.len()
-            && Instant::now() < rx_dl
+        while fs::read(&rx_log).unwrap_or_default().len() < expected.len() && Instant::now() < rx_dl
         {
             thread::sleep(Duration::from_millis(10));
         }
@@ -22508,7 +22653,10 @@ while time.monotonic() < deadline:
                 "extra-close",
                 b"\x1b[200~echo a\x1b[201~b\x1b[201~".to_vec(),
             ),
-            ("embedded-raw-lf", b"\x1b[200~echo a\necho b\x1b[201~".to_vec()),
+            (
+                "embedded-raw-lf",
+                b"\x1b[200~echo a\necho b\x1b[201~".to_vec(),
+            ),
             ("embedded-esc", b"\x1b[200~echo a\x1bX\x1b[201~".to_vec()),
             ("embedded-etx", b"\x1b[200~echo a\x03\x1b[201~".to_vec()),
         ];

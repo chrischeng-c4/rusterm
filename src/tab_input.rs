@@ -66,6 +66,15 @@ pub(crate) enum Change {
         make: MakeSteps,
         done: SentDone,
     },
+    /// Explicit human-clicked command execution (`Live::run_shown`) sent as one
+    /// atomic guard-protected `WriteHumanCommandSteps` RPC when supported.
+    /// Never buffers behind a busy delivery lock and never falls back to
+    /// `WriteUser` / `UserChecked` / `WriteCheckedSteps`.
+    HumanCommand {
+        bytes: usize,
+        make: MakeSteps,
+        done: SentDone,
+    },
     /// A message of another tab, for a program with an input box.
     Message {
         message: Message,
@@ -87,7 +96,9 @@ impl Change {
         match self {
             Self::Write(bytes) | Self::Unmarked(bytes) => bytes.len(),
             Self::Control { text, .. } => text.len(),
-            Self::Checked { bytes, .. } | Self::UserChecked { bytes, .. } => *bytes,
+            Self::Checked { bytes, .. }
+            | Self::UserChecked { bytes, .. }
+            | Self::HumanCommand { bytes, .. } => *bytes,
             Self::Message { message, .. } => message.text.len(),
             _ => 0,
         }
@@ -103,6 +114,7 @@ impl Change {
                 | Self::AtPrompt(_)
                 | Self::Checked { .. }
                 | Self::UserChecked { .. }
+                | Self::HumanCommand { .. }
                 | Self::Message { .. }
                 | Self::Hold(_)
         )
@@ -126,7 +138,10 @@ impl Change {
         match self {
             Self::Write(bytes) | Self::Unmarked(bytes) => u64::from(!bytes.is_empty()),
             // Not known yet, and the tab may not count as untouched.
-            Self::Checked { .. } | Self::UserChecked { .. } | Self::Message { .. } => 1,
+            Self::Checked { .. }
+            | Self::UserChecked { .. }
+            | Self::HumanCommand { .. }
+            | Self::Message { .. } => 1,
             _ => 0,
         }
     }
@@ -331,6 +346,12 @@ impl Drop for Queue {
     }
 }
 
+enum HumanCommandOutcome {
+    Sent,
+    Skipped,
+    RefusedZero(String),
+}
+
 /// How far the worker is with a change.
 #[derive(Default)]
 struct Course {
@@ -465,6 +486,27 @@ impl Shared {
                 let typed = self.write_user_checked(make, course);
                 done(matches!(typed, Ok(true)));
                 typed.map(|_| ())
+            }
+            Change::HumanCommand { make, done, .. } => {
+                match self.write_human_command(make, course) {
+                    Ok(HumanCommandOutcome::Sent) => {
+                        done(true);
+                        return (Ok(()), false);
+                    }
+                    Ok(HumanCommandOutcome::Skipped) => {
+                        done(false);
+                        return (Ok(()), false);
+                    }
+                    Ok(HumanCommandOutcome::RefusedZero(msg)) => {
+                        done(false);
+                        self.tell_lost(course.left, &[], &msg);
+                        return (Ok(()), false);
+                    }
+                    Err(err) => {
+                        done(false);
+                        return (Err(err), false);
+                    }
+                }
             }
             Change::Message { message, reply } => {
                 // Honor original Call cancellation before any RPC.
@@ -720,6 +762,80 @@ impl Shared {
             let _ = self.ask_again(&DaemonRequest::ScrollToBottom { id: self.id });
         }
         Ok(true)
+    }
+
+    /// Explicit human-clicked command (`Live::run_shown`): checks
+    /// `HelloInfo.supports_human_command_steps` before dispatch, re-checks
+    /// cancellation (`given_up`) right before sending, and sends one atomic
+    /// `WriteHumanCommandSteps` RPC. Clean zero-step refusals (legacy daemon
+    /// or busy/validation error) return `RefusedZero` so already-queued
+    /// ordinary human keys stay intact; partial/disconnect failures return
+    /// `Err` for conservative handling without retry or fallback.
+    fn write_human_command(
+        &self,
+        make: MakeSteps,
+        course: &mut Course,
+    ) -> io::Result<HumanCommandOutcome> {
+        let now = self.look(course)?;
+        // Closed meanwhile: `make` does not hear of a text that is not typed.
+        self.pause(Duration::ZERO, course)?;
+        let steps = make(&now);
+        if steps.is_empty() {
+            return Ok(HumanCommandOutcome::Skipped);
+        }
+        let info = self.client.hello(crate::daemon::DAEMON_PROTOCOL_VERSION)?;
+        // Re-check queue cancellation/close right after capability Hello so a
+        // command dropped while Hello was in flight dispatches nothing.
+        self.pause(Duration::ZERO, course)?;
+        if !info.supports_human_command_steps {
+            return Ok(HumanCommandOutcome::RefusedZero(
+                "daemon does not support WriteHumanCommandSteps".into(),
+            ));
+        }
+        // Invalidate cached `counted` BEFORE dispatch so any lost reply,
+        // partial write, or disconnect forces the next ordinary write to
+        // re-query live daemon `user_input_seq` instead of mistaking this
+        // command's seq increment for its own acknowledgement.
+        course.counted = None;
+        match self.client.write_human_command_steps(self.id, &steps)? {
+            crate::daemon_client::HumanCommandWriteOutcome::RefusedZero(msg) => {
+                Ok(HumanCommandOutcome::RefusedZero(msg))
+            }
+            crate::daemon_client::HumanCommandWriteOutcome::Sent => {
+                course.left = 0;
+                let now_at = Instant::now();
+                let blocked = now
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.state == crate::terminal::State::Blocked);
+                if blocked {
+                    let prev_half = self.half_written.load(Ordering::Acquire);
+                    let mut keys = lock(&self.last_keys);
+                    for (_, bytes) in &steps {
+                        keys.note(bytes, now_at);
+                        keys.no_text(bytes);
+                    }
+                    drop(keys);
+                    self.half_written.store(prev_half, Ordering::Release);
+                } else {
+                    let mut half = self.half_written.load(Ordering::Acquire);
+                    let mut keys = lock(&self.last_keys);
+                    for (_, bytes) in &steps {
+                        half = half_written_after(half, bytes);
+                        keys.note(bytes, now_at);
+                    }
+                    if let Some((_, last)) = steps.last().filter(|_| asks(&now)) {
+                        keys.no_text(last);
+                    }
+                    drop(keys);
+                    self.half_written.store(half, Ordering::Release);
+                }
+                if now.screen.scroll_offset > 0 {
+                    let _ = self.ask_again(&DaemonRequest::ScrollToBottom { id: self.id });
+                }
+                Ok(HumanCommandOutcome::Sent)
+            }
+        }
     }
 
     fn look(&self, course: &mut Course) -> io::Result<Now> {
