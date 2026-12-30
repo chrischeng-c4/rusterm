@@ -3257,3 +3257,58 @@ printf '%s' "${SHELL-unset}" > "$OUT/shell""#;
     assert_eq!(got_path, full_path.to_string_lossy());
     assert_eq!(got_shell, shims.join("rush").to_string_lossy());
 }
+
+/// (#456) When `RUSH_SHIM_DIR` contains no resolvable shim, `wt exec` leaves
+/// that folder out of `agy`'s `PATH` even if settings allow `read_file(*)`.
+#[test]
+fn wt_exec_leaves_rush_out_when_shim_dir_has_no_resolvable_shim() {
+    let dir = Dir::new();
+    let home = dir.join("home");
+    let agy_settings_dir = home.join(".gemini/antigravity-cli");
+    fs::create_dir_all(&agy_settings_dir).unwrap();
+    fs::write(
+        agy_settings_dir.join("settings.json"),
+        r#"{"permissions":{"allow":["read_file(*)"]}}"#,
+    )
+    .unwrap();
+    let empty_shims = home.join(".rusterm/rush/shims");
+    let bin = dir.join("bin");
+    let tail = dir.join("tail");
+    let out = dir.join("out");
+    fs::create_dir_all(&empty_shims).unwrap();
+    fs::create_dir_all(&tail).unwrap();
+    fs::create_dir_all(&out).unwrap();
+    script(
+        &bin.join("agy"),
+        r#"printf '%s' "$PATH" > "$OUT/path"
+printf '%s' "${SHELL-unset}" > "$OUT/shell""#,
+    );
+    let full_path = std::env::join_paths([&empty_shims, &bin, &tail]).unwrap();
+    let expected_stripped = std::env::join_paths([&bin, &tail]).unwrap();
+    let launch = dir.join("launch-agy");
+    fs::create_dir_all(&launch).unwrap();
+    fs::write(launch.join("agent"), "agy").unwrap();
+    fs::write(launch.join("launch.json"), "[]").unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .args(["wt", "exec"])
+        .arg(&launch)
+        .alone()
+        .env("HOME", &home)
+        .env("OUT", &out)
+        .env("PATH", &full_path)
+        .env("RUSH_SHIM_DIR", &empty_shims)
+        .env("SHELL", empty_shims.join("zsh"))
+        .env("RUSH_LOGIN_SHELL", "/bin/bash")
+        .status()
+        .unwrap();
+    assert!(status.success(), "agy exited with {status}");
+    assert_eq!(
+        fs::read_to_string(out.join("path")).unwrap(),
+        expected_stripped.to_string_lossy()
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("shell")).unwrap(),
+        "/bin/bash"
+    );
+}

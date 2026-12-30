@@ -385,6 +385,62 @@ mod tests {
                 Decision::LeaveOutRush,
             ),
             (
+                "deny read_file with tilde blocks conservatively",
+                Some(
+                    r#"{"permissions":{"allow":["read_file(/Users/alice/.rusterm/rush)"],"deny":["read_file(~/.rusterm)"]}}"#,
+                ),
+                &[],
+                Decision::LeaveOutRush,
+            ),
+            (
+                "ask read_file with tilde blocks conservatively",
+                Some(
+                    r#"{"permissions":{"allow":["read_file(/Users/alice/.rusterm/rush)"],"ask":["read_file(~/other)"]}}"#,
+                ),
+                &[],
+                Decision::LeaveOutRush,
+            ),
+            (
+                "deny read_file with relative path blocks conservatively",
+                Some(
+                    r#"{"permissions":{"allow":["read_file(/Users/alice/.rusterm/rush)"],"deny":["read_file(.rusterm/rush)"]}}"#,
+                ),
+                &[],
+                Decision::LeaveOutRush,
+            ),
+            (
+                "ask read_file with relative path blocks conservatively",
+                Some(
+                    r#"{"permissions":{"allow":["read_file(/Users/alice/.rusterm/rush)"],"ask":["read_file(foo/bar)"]}}"#,
+                ),
+                &[],
+                Decision::LeaveOutRush,
+            ),
+            (
+                "deny read_file with star glob blocks conservatively",
+                Some(
+                    r#"{"permissions":{"allow":["read_file(/Users/alice/.rusterm/rush)"],"deny":["read_file(/Users/*/rush)"]}}"#,
+                ),
+                &[],
+                Decision::LeaveOutRush,
+            ),
+            (
+                "ask read_file with question glob blocks conservatively",
+                Some(
+                    r#"{"permissions":{"allow":["read_file(/Users/alice/.rusterm/rush)"],"ask":["read_file(/Users/alic?/rush)"]}}"#,
+                ),
+                &[],
+                Decision::LeaveOutRush,
+            ),
+            (
+                "deny read_file with bracket glob blocks conservatively",
+                Some(
+                    r#"{"permissions":{"allow":["read_file(/Users/alice/.rusterm/rush)"],"deny":["read_file(/Users/alice/[a-z]*)"]}}"#,
+                ),
+                &[],
+                Decision::LeaveOutRush,
+            ),
+            (
                 "deny read_file on unrelated sibling keeps rush",
                 Some(
                     r#"{"permissions":{"allow":["read_file(/Users/alice/.rusterm/rush)"],"deny":["read_file(/Users/alice/.rusterm/rush-other)"]}}"#,
@@ -447,6 +503,18 @@ mod tests {
                 "sandbox off overridden by --sandbox",
                 Some(r#"{"enableTerminalSandbox":false,"agentMode":"plan"}"#),
                 &["--sandbox"],
+                Decision::LeaveOutRush,
+            ),
+            (
+                "sandbox off overridden by --sandbox=true",
+                Some(r#"{"enableTerminalSandbox":false,"agentMode":"plan"}"#),
+                &["--sandbox=true"],
+                Decision::LeaveOutRush,
+            ),
+            (
+                "sandbox off overridden by --sandbox=false",
+                Some(r#"{"enableTerminalSandbox":false,"agentMode":"plan"}"#),
+                &["--sandbox=false"],
                 Decision::LeaveOutRush,
             ),
             (
