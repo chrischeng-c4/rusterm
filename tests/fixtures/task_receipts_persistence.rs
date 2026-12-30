@@ -980,3 +980,615 @@ fn keyed_retries_do_not_write_mutations_or_change_bell() {
         "keyed retries must not write new receipt_mutations rows or change bell/digest/revision"
     );
 }
+
+struct NonClone(u64);
+
+fn make_sample_task(
+    profile: &str,
+    ws: &str,
+    task_id: &str,
+    asgn_id: &str,
+    tb: &TabBinding,
+    work_root: &Path,
+) -> task_receipts::model::TaskRecord {
+    task_receipts::model::TaskRecord {
+        profile_id: profile.to_owned(),
+        workspace_key: ws.to_owned(),
+        task_id: task_id.to_owned(),
+        assignment_id: asgn_id.to_owned(),
+        worker_tab_id: tb.tab_id.clone(),
+        intended_console_tab_id: "tab-console".to_owned(),
+        server_work_root: fs::canonicalize(work_root).expect("canon work root"),
+        binding: tb.clone(),
+        work_kind: WorkKind::NonCode,
+        summary: format!("fault test task {task_id}"),
+        state: TaskState::Assigned,
+        version: 1,
+        latest_delivery_id: None,
+        latest_decision_id: None,
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+    }
+}
+
+fn new_fault_store(db_dir: &Path, fault: Option<local_store::FaultHook>) -> PersistentReceiptStore {
+    ensure_private_db_dir(db_dir);
+    PersistentReceiptStore::init_new_with_options(
+        db_dir.to_path_buf(),
+        Arc::new(local_store::SystemClock),
+        local_store::LockWait::with_timeout(std::time::Duration::from_secs(5)),
+        fault,
+    )
+    .expect("init persistent store with fault hook")
+}
+
+#[test]
+fn fault_pre_commit_busy_exhausted_runs_stage_zero_times() {
+    use local_store::{FaultPoint, StoreError};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let dir = TempDir::new("fault-pre-busy");
+    let db_dir = dir.path().join("db");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir).expect("work dir");
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let armed_c = Arc::clone(&armed);
+    let hits_c = Arc::clone(&hits);
+    let hook: local_store::FaultHook = Arc::new(move |point| {
+        if armed_c.load(Ordering::SeqCst) && matches!(point, FaultPoint::PreCommitBusy) {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            return Err(StoreError::Busy("injected pre-commit busy".to_owned()));
+        }
+        Ok(())
+    });
+
+    let store = new_fault_store(&db_dir, Some(hook));
+    let before = probe_store(&store, &db_dir).expect("probe before");
+    let tb = binding("tab-fb1", AgentKind::Claude, 21, "conv-fb1");
+    let task = make_sample_task("default", "ws-fb", "t-fb1", "a-fb1", &tb, &work_dir);
+
+    let stage_calls = AtomicUsize::new(0);
+    let recheck_calls = AtomicUsize::new(0);
+    armed.store(true, Ordering::SeqCst);
+    let res = store.with_write_tx_checked(
+        |snap| {
+            stage_calls.fetch_add(1, Ordering::SeqCst);
+            snap.insert_assignment(task.clone())?;
+            Ok((NonClone(1), ()))
+        },
+        |()| {
+            recheck_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    );
+    armed.store(false, Ordering::SeqCst);
+
+    assert!(hits.load(Ordering::SeqCst) > 0, "PreCommitBusy must fire");
+    assert_eq!(stage_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(recheck_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(res.err(), Some(ReceiptError::StoreUnavailable));
+    assert_eq!(probe_store(&store, &db_dir).expect("probe after"), before);
+    drop(store);
+    let reopened = reopen_backend(&db_dir);
+    assert_eq!(reopened.get_task("default", "t-fb1").expect("get"), None);
+}
+
+#[test]
+fn fault_mid_tx_before_commit_busy_once_runs_stage_and_recheck_once() {
+    use local_store::{FaultPoint, StoreError};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let dir = TempDir::new("fault-mid-busy");
+    let db_dir = dir.path().join("db");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir).expect("work dir");
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let injected_faults = Arc::new(AtomicUsize::new(0));
+    let armed_c = Arc::clone(&armed);
+    let hook_c = Arc::clone(&hook_calls);
+    let injected_c = Arc::clone(&injected_faults);
+    let hook: local_store::FaultHook = Arc::new(move |point| {
+        if armed_c.load(Ordering::SeqCst)
+            && matches!(point, FaultPoint::MidTransactionBeforeCommit)
+            && hook_c.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            injected_c.fetch_add(1, Ordering::SeqCst);
+            return Err(StoreError::Busy("injected mid-tx busy".to_owned()));
+        }
+        Ok(())
+    });
+
+    let store = new_fault_store(&db_dir, Some(hook));
+    let tb = binding("tab-fb2", AgentKind::Claude, 22, "conv-fb2");
+    let task = make_sample_task("default", "ws-fb", "t-fb2", "a-fb2", &tb, &work_dir);
+
+    let stage_calls = AtomicUsize::new(0);
+    let recheck_calls = AtomicUsize::new(0);
+    armed.store(true, Ordering::SeqCst);
+    let val = store
+        .with_write_tx_checked(
+            |snap| {
+                stage_calls.fetch_add(1, Ordering::SeqCst);
+                snap.insert_assignment(task.clone())?;
+                Ok((NonClone(7), ()))
+            },
+            |()| {
+                recheck_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .expect("busy once retry must succeed");
+    armed.store(false, Ordering::SeqCst);
+
+    assert_eq!(val.0, 7);
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(injected_faults.load(Ordering::SeqCst), 1);
+    assert_eq!(stage_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(recheck_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        store.get_task("default", "t-fb2").expect("get"),
+        Some(task.clone())
+    );
+    drop(store);
+    let reopened = reopen_backend(&db_dir);
+    assert_eq!(
+        reopened.get_task("default", "t-fb2").expect("reopen get"),
+        Some(task)
+    );
+}
+
+#[test]
+fn fault_domain_err_and_recheck_err_write_zero_rows_and_preserve_error() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = TempDir::new("fault-domain-recheck");
+    let db_dir = dir.path().join("db");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir).expect("work dir");
+
+    let store = new_fault_store(&db_dir, None);
+    let before = probe_store(&store, &db_dir).expect("probe before");
+    let tb = binding("tab-fb3", AgentKind::Codex, 23, "conv-fb3");
+    let task = make_sample_task("default", "ws-fb", "t-fb3", "a-fb3", &tb, &work_dir);
+
+    let stage_calls = AtomicUsize::new(0);
+    let recheck_calls = AtomicUsize::new(0);
+    let domain_res: Result<NonClone, ReceiptError> = store.with_write_tx_checked(
+        |snap| {
+            stage_calls.fetch_add(1, Ordering::SeqCst);
+            snap.insert_assignment(task.clone())?;
+            Err(ReceiptError::InvalidInput("domain rejected"))
+        },
+        |()| {
+            recheck_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    );
+    assert_eq!(
+        domain_res.err(),
+        Some(ReceiptError::InvalidInput("domain rejected"))
+    );
+    assert_eq!(stage_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(recheck_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        probe_store(&store, &db_dir).expect("probe after domain err"),
+        before
+    );
+
+    let stage_calls_2 = AtomicUsize::new(0);
+    let recheck_calls_2 = AtomicUsize::new(0);
+    let recheck_res = store.with_write_tx_checked(
+        |snap| {
+            stage_calls_2.fetch_add(1, Ordering::SeqCst);
+            snap.insert_assignment(task.clone())?;
+            Ok((NonClone(9), ()))
+        },
+        |()| -> Result<(), ReceiptError> {
+            recheck_calls_2.fetch_add(1, Ordering::SeqCst);
+            Err(ReceiptError::ConsoleChanged)
+        },
+    );
+    assert_eq!(recheck_res.err(), Some(ReceiptError::ConsoleChanged));
+    assert_eq!(stage_calls_2.load(Ordering::SeqCst), 1);
+    assert_eq!(recheck_calls_2.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        probe_store(&store, &db_dir).expect("probe after recheck err"),
+        before
+    );
+    assert_eq!(store.get_task("default", "t-fb3").expect("get"), None);
+}
+
+#[test]
+fn fault_during_commit_unknown_outcome_without_marker_returns_unknown() {
+    use local_store::{FaultPoint, StoreError};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let dir = TempDir::new("fault-during-commit");
+    let db_dir = dir.path().join("db");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir).expect("work dir");
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let armed_c = Arc::clone(&armed);
+    let hits_c = Arc::clone(&hits);
+    let hook: local_store::FaultHook = Arc::new(move |point| {
+        if armed_c.load(Ordering::SeqCst)
+            && matches!(point, FaultPoint::DuringCommitUnknownOutcome)
+            && hits_c.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            return Err(StoreError::Storage("injected commit unknown".to_owned()));
+        }
+        Ok(())
+    });
+
+    let store = new_fault_store(&db_dir, Some(hook));
+    let before = probe_store(&store, &db_dir).expect("probe before");
+    let tb = binding("tab-fb4", AgentKind::Agy, 24, "conv-fb4");
+    let task = make_sample_task("default", "ws-fb", "t-fb4", "a-fb4", &tb, &work_dir);
+
+    armed.store(true, Ordering::SeqCst);
+    let res = store.with_write_tx_checked(
+        |snap| {
+            snap.insert_assignment(task.clone())?;
+            Ok((NonClone(11), ()))
+        },
+        |()| Ok(()),
+    );
+    armed.store(false, Ordering::SeqCst);
+
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(res.err(), Some(ReceiptError::StoreOutcomeUnknown));
+    assert_eq!(probe_store(&store, &db_dir).expect("probe after"), before);
+    drop(store);
+    let reopened = reopen_backend(&db_dir);
+    assert_eq!(reopened.get_task("default", "t-fb4").expect("get"), None);
+}
+
+#[test]
+fn fault_after_commit_before_reply_reconciles_with_marker_once() {
+    use local_store::{FaultPoint, StoreError};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let dir = TempDir::new("fault-after-commit");
+    let db_dir = dir.path().join("db");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir).expect("work dir");
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let armed_c = Arc::clone(&armed);
+    let hits_c = Arc::clone(&hits);
+    let hook: local_store::FaultHook = Arc::new(move |point| {
+        if armed_c.load(Ordering::SeqCst)
+            && matches!(point, FaultPoint::AfterCommitBeforeReplyUnknownOutcome)
+            && hits_c.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            return Err(StoreError::Storage("injected after commit".to_owned()));
+        }
+        Ok(())
+    });
+
+    let store = new_fault_store(&db_dir, Some(hook));
+    let tb = binding("tab-fb5", AgentKind::Claude, 25, "conv-fb5");
+    let task = make_sample_task("default", "ws-fb", "t-fb5", "a-fb5", &tb, &work_dir);
+
+    let stage_calls = AtomicUsize::new(0);
+    let recheck_calls = AtomicUsize::new(0);
+    armed.store(true, Ordering::SeqCst);
+    let val = store
+        .with_write_tx_checked(
+            |snap| {
+                stage_calls.fetch_add(1, Ordering::SeqCst);
+                snap.insert_assignment(task.clone())?;
+                Ok((NonClone(19), ()))
+            },
+            |()| {
+                recheck_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .expect("reconcile via marker must succeed");
+    armed.store(false, Ordering::SeqCst);
+
+    assert_eq!(val.0, 19);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(stage_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(recheck_calls.load(Ordering::SeqCst), 1);
+    let probe = probe_store(&store, &db_dir).expect("probe after");
+    assert_eq!(probe.mutation_count, 1);
+    drop(store);
+    let reopened = reopen_backend(&db_dir);
+    assert_eq!(
+        reopened.get_task("default", "t-fb5").expect("reopen get"),
+        Some(task)
+    );
+}
+
+#[test]
+fn fault_after_commit_plus_reconcile_reopen_error_returns_unknown_but_data_persisted() {
+    use local_store::{FaultPoint, StoreError};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let dir = TempDir::new("fault-reconcile-reopen");
+    let db_dir = dir.path().join("db");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir).expect("work dir");
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let after_hits = Arc::new(AtomicUsize::new(0));
+    let reopen_hits = Arc::new(AtomicUsize::new(0));
+    let armed_c = Arc::clone(&armed);
+    let after_c = Arc::clone(&after_hits);
+    let reopen_c = Arc::clone(&reopen_hits);
+    let hook: local_store::FaultHook = Arc::new(move |point| {
+        if !armed_c.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        match point {
+            FaultPoint::AfterCommitBeforeReplyUnknownOutcome
+                if after_c.fetch_add(1, Ordering::SeqCst) == 0 =>
+            {
+                Err(StoreError::Storage("injected after commit".to_owned()))
+            }
+            FaultPoint::DuringReconcileReopen if reopen_c.fetch_add(1, Ordering::SeqCst) == 0 => {
+                Err(StoreError::Storage("injected reconcile reopen".to_owned()))
+            }
+            _ => Ok(()),
+        }
+    });
+
+    let store = new_fault_store(&db_dir, Some(hook));
+    let tb = binding("tab-fb6", AgentKind::Codex, 26, "conv-fb6");
+    let task = make_sample_task("default", "ws-fb", "t-fb6", "a-fb6", &tb, &work_dir);
+
+    armed.store(true, Ordering::SeqCst);
+    let res = store.with_write_tx_checked(
+        |snap| {
+            snap.insert_assignment(task.clone())?;
+            Ok((NonClone(23), ()))
+        },
+        |()| Ok(()),
+    );
+    armed.store(false, Ordering::SeqCst);
+
+    assert_eq!(after_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(reopen_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(res.err(), Some(ReceiptError::StoreOutcomeUnknown));
+    drop(store);
+    let reopened = reopen_backend(&db_dir);
+    assert_eq!(
+        reopened.get_task("default", "t-fb6").expect("reopen get"),
+        Some(task)
+    );
+    assert_eq!(
+        probe_store(&reopened, &db_dir)
+            .expect("probe reopened")
+            .mutation_count,
+        1
+    );
+}
+
+#[test]
+fn fault_post_commit_permission_and_before_bell_return_post_commit_failure() {
+    use local_store::{FaultPoint, StoreError};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    for (label, target_point) in [
+        ("perm", FaultPoint::PostCommitPermissionCheck),
+        ("bell", FaultPoint::PostCommitBeforeBell),
+    ] {
+        let dir = TempDir::new(&format!("fault-post-{label}"));
+        let db_dir = dir.path().join("db");
+        let work_dir = dir.path().join("work");
+        fs::create_dir_all(&work_dir).expect("work dir");
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let armed_c = Arc::clone(&armed);
+        let hits_c = Arc::clone(&hits);
+        let hook: local_store::FaultHook = Arc::new(move |point| {
+            if armed_c.load(Ordering::SeqCst)
+                && point == target_point
+                && hits_c.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                return Err(StoreError::Storage(format!(
+                    "injected post-commit fault {label}"
+                )));
+            }
+            Ok(())
+        });
+
+        let store = new_fault_store(&db_dir, Some(hook));
+        let tb = binding("tab-fb7", AgentKind::Agy, 27, "conv-fb7");
+        let task = make_sample_task("default", "ws-fb", "t-fb7", "a-fb7", &tb, &work_dir);
+
+        armed.store(true, Ordering::SeqCst);
+        let res = store.with_write_tx_checked(
+            |snap| {
+                snap.insert_assignment(task.clone())?;
+                Ok((NonClone(29), ()))
+            },
+            |()| Ok(()),
+        );
+        armed.store(false, Ordering::SeqCst);
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "{label} fault must hit");
+        assert_eq!(
+            res.err(),
+            Some(ReceiptError::StorePostCommitFailure),
+            "{label} must report StorePostCommitFailure"
+        );
+        assert_eq!(
+            store.get_task("default", "t-fb7").expect("get"),
+            Some(task.clone())
+        );
+        drop(store);
+        let reopened = reopen_backend(&db_dir);
+        assert_eq!(
+            reopened.get_task("default", "t-fb7").expect("reopen get"),
+            Some(task)
+        );
+    }
+}
+
+#[test]
+fn cancelled_lock_wait_rejects_before_stage_and_recheck_callbacks() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = TempDir::new("fault-cancel");
+    let db_dir = dir.path().join("db");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir).expect("work dir");
+
+    let init = init_backend(&db_dir);
+    drop(init);
+
+    // First verify opening with an already-cancelled flag is rejected.
+    let pre_cancelled = local_store::CancelFlag::new();
+    pre_cancelled.cancel();
+    let pre_wait = local_store::LockWait::with_timeout(std::time::Duration::from_secs(5))
+        .with_cancel(pre_cancelled);
+    assert!(
+        PersistentReceiptStore::open_existing_with_options(
+            db_dir.clone(),
+            Arc::new(local_store::SystemClock),
+            pre_wait,
+        )
+        .is_err(),
+        "opening with pre-cancelled wait must be rejected"
+    );
+
+    // Open with an uncancelled shared flag, confirm open succeeded, then cancel before callbacks.
+    let flag = local_store::CancelFlag::new();
+    let wait = local_store::LockWait::with_timeout(std::time::Duration::from_secs(5))
+        .with_cancel(flag.clone());
+    let store = PersistentReceiptStore::open_existing_with_options(
+        db_dir.clone(),
+        Arc::new(local_store::SystemClock),
+        wait,
+    )
+    .expect("open existing with uncancelled wait");
+    flag.cancel();
+
+    let stage_calls = AtomicUsize::new(0);
+    let recheck_calls = AtomicUsize::new(0);
+    let write_res = store.with_write_tx_checked(
+        |_snap| {
+            stage_calls.fetch_add(1, Ordering::SeqCst);
+            Ok((NonClone(31), ()))
+        },
+        |()| {
+            recheck_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    );
+    let read_calls = AtomicUsize::new(0);
+    let read_res = store.with_serialized_read(|_snap| {
+        read_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+
+    assert!(write_res.is_err());
+    assert!(read_res.is_err());
+    assert_eq!(stage_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(recheck_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(read_calls.load(Ordering::SeqCst), 0);
+    drop(store);
+    let reopened = reopen_backend(&db_dir);
+    assert_eq!(reopened.health_check(), Ok(()));
+}
+
+#[test]
+fn fault_after_commit_tampered_record_does_not_reconcile_as_success() {
+    use local_store::{EngineKind, FaultPoint, SqlValue, StoreError};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let dir = TempDir::new("fault-tamper-reconcile");
+    let db_dir = dir.path().join("db");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir).expect("work dir");
+    let db_file = db_dir.join(persistent::DB_FILE);
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let after_hits = Arc::new(AtomicUsize::new(0));
+    let tamper_verified = Arc::new(AtomicBool::new(false));
+    let armed_c = Arc::clone(&armed);
+    let hits_c = Arc::clone(&after_hits);
+    let tamper_c = Arc::clone(&tamper_verified);
+    let db_file_c = db_file.clone();
+
+    let hook: local_store::FaultHook = Arc::new(move |point| {
+        if armed_c.load(Ordering::SeqCst)
+            && matches!(point, FaultPoint::AfterCommitBeforeReplyUnknownOutcome)
+            && hits_c.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            // Modify only the synthetic task row in this test's DB after COMMIT;
+            // leave receipt_mutations marker and receipt_meta digest untouched.
+            let mut raw = local_store::open_engine(EngineKind::Rsqlite, &db_file_c, true)?;
+            raw.execute(
+                "UPDATE receipt_records SET payload_json = '{}' \
+                 WHERE profile_id = 'default' AND record_kind = 'task' AND record_id = 't-tamper'",
+                &[],
+            )?;
+            let check = raw.query(
+                "SELECT payload_json FROM receipt_records \
+                 WHERE profile_id = 'default' AND record_kind = 'task' AND record_id = 't-tamper'",
+                &[],
+            )?;
+            let actual = check
+                .first()
+                .and_then(|r| r.first())
+                .and_then(SqlValue::as_text);
+            if actual == Some("{}") {
+                tamper_c.store(true, Ordering::SeqCst);
+            }
+            drop(raw);
+            return Err(StoreError::Storage("tampered after commit".to_owned()));
+        }
+        Ok(())
+    });
+
+    let store = new_fault_store(&db_dir, Some(hook));
+    let tb = binding("tab-tamper", AgentKind::Claude, 28, "conv-tamper");
+    let task = make_sample_task(
+        "default",
+        "ws-tamper",
+        "t-tamper",
+        "a-tamper",
+        &tb,
+        &work_dir,
+    );
+
+    armed.store(true, Ordering::SeqCst);
+    let tx_res = store.with_write_tx_checked(
+        |snap| {
+            snap.insert_assignment(task.clone())?;
+            Ok((NonClone(37), ()))
+        },
+        |()| Ok(()),
+    );
+    armed.store(false, Ordering::SeqCst);
+
+    let read_res = store.read_consistent_snapshot();
+    let health_res = store.health_check();
+    drop(store);
+
+    let hit_once = after_hits.load(Ordering::SeqCst) == 1;
+    let tampered = tamper_verified.load(Ordering::SeqCst);
+    let tx_unknown = matches!(tx_res, Err(ReceiptError::StoreOutcomeUnknown));
+    let read_corrupt = matches!(read_res, Err(ReceiptError::StoreCorrupt));
+    let health_corrupt = matches!(health_res, Err(ReceiptError::StoreCorrupt));
+
+    assert!(
+        hit_once && tampered && tx_unknown && read_corrupt && health_corrupt,
+        "tampered reconcile failed: hit_once={hit_once}, tampered={tampered}, \
+         tx_res={:?}, read_res={:?}, health_res={health_res:?}",
+        tx_res.err(),
+        read_res.err(),
+    );
+}
