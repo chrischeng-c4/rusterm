@@ -1104,6 +1104,122 @@ fn remove_when_idle(state: Shared, ui: &Ui, idle: bool) -> Action {
         })
     })
 }
+
+#[cfg(test)]
+mod saver_ack_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn remove_profile_must_not_deactivate_mail_before_saver_confirms() {
+        const WORK_PROFILE_ID: &str = "prof-work-unflushed";
+        const WORK_TAB_ID: &str = "00000000-0000-4000-8000-0000000000f1";
+
+        let (_temp, store, hub, _peer_a, sync_done_rx, _guard) =
+            crate::mailbox::rpc::tests::setup_begin_hub_fixture("saver-before-deact", None, None);
+        store
+            .register_route(
+                WORK_PROFILE_ID,
+                WORK_TAB_ID,
+                "ws-work",
+                "work-tab",
+                Some(71),
+            )
+            .expect("register Work route");
+
+        let work_profile = crate::profiles::Profile {
+            id: WORK_PROFILE_ID.into(),
+            name: "Work".into(),
+            ..Default::default()
+        };
+        let default_profile = crate::profiles::Profile::default();
+        let mut rusterm = Rusterm::new(vec![]);
+        rusterm.profiles = vec![
+            crate::profiles::ProfileState {
+                profile: default_profile,
+                ..Default::default()
+            },
+            crate::profiles::ProfileState {
+                profile: work_profile,
+                ..Default::default()
+            },
+        ];
+        rusterm.select_profile(1);
+
+        let work_still_active = std::rc::Rc::new(std::cell::Cell::new(None));
+        let observed = std::rc::Rc::clone(&work_still_active);
+        let removed_count = std::rc::Rc::new(std::cell::Cell::new(None));
+        let observed_count = std::rc::Rc::clone(&removed_count);
+        let has_pending = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed_pending = std::rc::Rc::clone(&has_pending);
+        let hub_for_app = Arc::clone(&hub);
+        let store_for_check = Arc::clone(&store);
+        let sync_rx = std::rc::Rc::new(std::cell::RefCell::new(Some(sync_done_rx)));
+        let rusterm_slot = std::cell::RefCell::new(Some(rusterm));
+
+        let app = crate::WeaveApp::new(
+            || {},
+            move |cx| {
+                let (woken, _inbox) = cx.channel();
+                let (answered, _answers) = cx.channel();
+                let (telemetry_tx, _telemetry_rx) = cx.channel();
+                let (sys_tx, _sys_rx) = cx.channel();
+                let sessions = Rc::new(Sessions::new_with_daemon(
+                    || Err("no shell".to_owned()),
+                    crate::Clipboard::memory(),
+                    woken,
+                    answered,
+                    telemetry_tx,
+                    sys_tx,
+                    Arc::new(|_, _| {}),
+                    None,
+                ));
+                sessions.set_mail_hub(Arc::clone(&hub_for_app));
+                let rusterm = rusterm_slot.borrow_mut().take().expect("setup runs once");
+                let state = crate::signal(rusterm);
+                let remove_action = remove_when_idle(state, &Some(Rc::clone(&sessions)), true);
+                remove_action();
+                let (len, pending) = state.0.with(|h| {
+                    (
+                        h.profiles.len(),
+                        h.pending_mail_deactivations
+                            .iter()
+                            .any(|id| id == WORK_PROFILE_ID),
+                    )
+                });
+                observed_count.set(Some(len));
+                observed_pending.set(pending);
+                // Drain at most one sync cycle if removal prematurely deactivated mail.
+                if let Some(rx) = sync_rx.borrow_mut().take() {
+                    let _ = rx.recv_timeout(Duration::from_millis(500));
+                }
+                let caller_work = crate::mailbox::CallerIdentity {
+                    channel: store_for_check.config().channel.clone(),
+                    profile_id: WORK_PROFILE_ID.to_owned(),
+                    tab_id: WORK_TAB_ID.to_owned(),
+                    kind: crate::mailbox::CallerKind::Tab,
+                };
+                observed.set(Some(store_for_check.addresses(&caller_work).is_ok()));
+                crate::view_of(cx, state, Some(sessions), None)
+            },
+        );
+        let _rt = surface_app::Runtime::new(app).expect("build headless runtime");
+        assert_eq!(
+            removed_count.get(),
+            Some(1),
+            "remove_when_idle must actually remove Work (avoid early-reject false green)"
+        );
+        assert!(
+            has_pending.get(),
+            "Work must be recorded in pending_mail_deactivations after removal"
+        );
+        assert_eq!(
+            work_still_active.get(),
+            Some(true),
+            "Work profile must NOT be deactivated in mailbox store before workspace Saver confirms persistence"
+        );
+    }
+}
 pub(crate) fn dialog_view(h: &Rusterm, s: Shared, ui: &Ui) -> Option<V> {
     let page = h.panel.page;
     let dismiss = || close(s, ui);

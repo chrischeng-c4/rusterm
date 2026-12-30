@@ -5016,4 +5016,158 @@ pub(crate) mod tests {
         );
         assert_eq!(list_sent_ids(&store).len(), 1);
     }
+
+    #[test]
+    fn missing_format_with_existing_db_must_not_clear_pending_deactivation() {
+        const PROF_MISSING_FMT: &str = "prof-missing-fmt";
+        let temp = OwnedTempDir::new("missing-fmt-db");
+        let dir = temp.path().join("mailbox");
+        ensure_private_dir(&dir).expect("create private mailbox dir");
+        let config = MailboxConfig::new(dir.clone(), TEST_CHANNEL, EngineKind::Rsqlite);
+        let store = MailboxStore::init_new(config, Arc::new(SystemClock)).expect("init store");
+        let fmt_path = dir.join(super::super::foundation::FORMAT_FILE);
+        assert!(fmt_path.is_file(), "format marker must exist after init");
+        assert!(
+            dir.join(super::super::foundation::DB_FILE).is_file(),
+            "sqlite DB file must exist after init"
+        );
+        drop(store);
+
+        // Remove ONLY the format marker while leaving the real DB file intact.
+        fs::remove_file(&fmt_path).expect("remove format marker only");
+        assert!(!fmt_path.exists());
+        assert!(dir.join(super::super::foundation::DB_FILE).is_file());
+
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(4);
+        let worker_hook: Arc<HubTestHook> = Arc::new(move |pt| {
+            if pt == HubTestPoint::AfterDirtyCheckEmptyBeforeRecv {
+                let _ = done_tx.try_send(());
+            }
+        });
+        let acked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let acked_hook = Arc::clone(&acked);
+        let hub = {
+            let _worker_guard = HubTestHookGuard::install(worker_hook);
+            LiveMailHub::new(TEST_CHANNEL.into(), Some(dir.clone()))
+        };
+        hub.set_deactivation_ack_sink(Arc::new(move |ids| {
+            acked_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(ids);
+        }));
+
+        hub.deactivate_profile(PROF_MISSING_FMT);
+        done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must finish sync attempt for missing-format store");
+
+        let still_pending = pending_root_deactivations(Some(&dir));
+        let acked_ids = acked.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        // Clean up any leftover test pending entry before asserting.
+        ack_root_deactivations(Some(&dir), &[PROF_MISSING_FMT.to_owned()]);
+
+        assert!(
+            acked_ids.is_empty(),
+            "missing format marker with existing DB must NOT ack/clear pending deactivation, got acked={acked_ids:?}"
+        );
+        assert!(
+            still_pending.iter().any(|p| p == PROF_MISSING_FMT),
+            "pending deactivation must remain recorded when DB exists without format marker, got pending={still_pending:?}"
+        );
+    }
+
+    #[test]
+    fn truly_empty_root_clears_pending_deactivation_without_creating_files() {
+        const PROF_EMPTY_ROOT: &str = "prof-empty-root";
+        let temp = OwnedTempDir::new("empty-root-deact");
+        let dir = temp.path().join("mailbox");
+        ensure_private_dir(&dir).expect("create empty private mailbox dir");
+
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(4);
+        let worker_hook: Arc<HubTestHook> = Arc::new(move |pt| {
+            if pt == HubTestPoint::AfterDirtyCheckEmptyBeforeRecv {
+                let _ = done_tx.try_send(());
+            }
+        });
+        let acked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let acked_hook = Arc::clone(&acked);
+        let hub = {
+            let _worker_guard = HubTestHookGuard::install(worker_hook);
+            LiveMailHub::new(TEST_CHANNEL.into(), Some(dir.clone()))
+        };
+        hub.set_deactivation_ack_sink(Arc::new(move |ids| {
+            acked_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(ids);
+        }));
+
+        hub.deactivate_profile(PROF_EMPTY_ROOT);
+        done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must finish empty-root sync");
+
+        let acked_ids = acked.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert!(
+            acked_ids.iter().any(|p| p == PROF_EMPTY_ROOT),
+            "truly empty root must ack pending deactivation, got acked={acked_ids:?}"
+        );
+        assert!(
+            pending_root_deactivations(Some(&dir)).is_empty(),
+            "truly empty root must clear pending deactivation"
+        );
+        assert_eq!(
+            fs::read_dir(&dir).expect("read empty dir").count(),
+            0,
+            "truly empty root must not create any mailbox files"
+        );
+    }
+
+    #[test]
+    fn missing_format_with_existing_sidefile_must_not_clear_pending_deactivation() {
+        const PROF_SIDEFILE: &str = "prof-missing-fmt-wal";
+        let temp = OwnedTempDir::new("missing-fmt-wal");
+        let dir = temp.path().join("mailbox");
+        ensure_private_dir(&dir).expect("create private mailbox dir");
+        let wal_path = dir.join(format!("{}-wal", super::super::foundation::DB_FILE));
+        fs::write(&wal_path, b"synthetic-wal-marker").expect("write synthetic wal sidefile");
+
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(4);
+        let worker_hook: Arc<HubTestHook> = Arc::new(move |pt| {
+            if pt == HubTestPoint::AfterDirtyCheckEmptyBeforeRecv {
+                let _ = done_tx.try_send(());
+            }
+        });
+        let acked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let acked_hook = Arc::clone(&acked);
+        let hub = {
+            let _worker_guard = HubTestHookGuard::install(worker_hook);
+            LiveMailHub::new(TEST_CHANNEL.into(), Some(dir.clone()))
+        };
+        hub.set_deactivation_ack_sink(Arc::new(move |ids| {
+            acked_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(ids);
+        }));
+
+        hub.deactivate_profile(PROF_SIDEFILE);
+        done_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("worker must finish sync attempt for sidefile-only dir");
+
+        let still_pending = pending_root_deactivations(Some(&dir));
+        let acked_ids = acked.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        ack_root_deactivations(Some(&dir), &[PROF_SIDEFILE.to_owned()]);
+
+        assert!(
+            acked_ids.is_empty(),
+            "missing format marker with existing DB sidefile must NOT ack pending deactivation, got acked={acked_ids:?}"
+        );
+        assert!(
+            still_pending.iter().any(|p| p == PROF_SIDEFILE),
+            "pending deactivation must remain recorded when DB sidefile exists without format marker, got pending={still_pending:?}"
+        );
+    }
 }
