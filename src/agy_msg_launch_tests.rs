@@ -102,7 +102,11 @@ fn assert_valid_mcp_config(mcp_path: &Path) -> Value {
         .expect("mcpServers must be an object");
     assert_eq!(servers.len(), 1, "must expose exactly 1 server: {cfg:#?}");
 
-    let (_name, entry) = servers.iter().next().unwrap();
+    let (name, entry) = servers.iter().next().unwrap();
+    assert_eq!(
+        name, "rusterm-agy-send",
+        "must use dedicated server key 'rusterm-agy-send' instead of generic 'rusterm': {cfg:#?}"
+    );
     let command = entry["command"]
         .as_str()
         .expect("server command must be string");
@@ -120,6 +124,11 @@ fn assert_valid_mcp_config(mcp_path: &Path) -> Value {
         entry["enabledTools"],
         serde_json::json!(["rusterm_send_message"]),
         "must restrict enabledTools to rusterm_send_message: {entry:#?}"
+    );
+    assert_eq!(
+        entry["eager"],
+        serde_json::json!(true),
+        "must set eager: true: {entry:#?}"
     );
 
     // Must not persist caller identity, trust hashes, or approval bypasses.
@@ -324,19 +333,20 @@ fn agy_launch_integration_off_clears_inherited_args_and_leaves_user_config_untou
     fs::create_dir_all(&user_gemini).unwrap();
     let user_hooks = user_gemini.join("hooks.json");
     let user_mcp = user_gemini.join("mcp_config.json");
+    let user_mcp_text =
+        r#"{"mcpServers":{"rusterm":{"command":"/user/rusterm","args":["mcp"]},"user":{"command":"/x"}}}"#;
     fs::write(&user_hooks, r#"{"user":"hooks"}"#).unwrap();
-    fs::write(&user_mcp, r#"{"mcpServers":{"user":{"command":"/x"}}}"#).unwrap();
+    fs::write(&user_mcp, user_mcp_text).unwrap();
 
-    // Prepare integration dir and verify user config stays untouched.
+    // Prepare integration dir and verify user config (including a user-owned
+    // `rusterm` MCP server canary) stays untouched. Does not claim real `agy`
+    // merge semantics are verified here.
     let _ = start_hook::agent_args(&data);
     assert_eq!(
         fs::read_to_string(&user_hooks).unwrap(),
         r#"{"user":"hooks"}"#
     );
-    assert_eq!(
-        fs::read_to_string(&user_mcp).unwrap(),
-        r#"{"mcpServers":{"user":{"command":"/x"}}}"#
-    );
+    assert_eq!(fs::read_to_string(&user_mcp).unwrap(), user_mcp_text);
 
     // Integration off on clean SpawnOptions must schedule env_remove for any
     // inherited RUSTERM_AGENT_ARGS without adding it to `env`.
@@ -349,5 +359,38 @@ fn agy_launch_integration_off_clears_inherited_args_and_leaves_user_config_untou
     assert!(
         options.env.iter().all(|(name, _)| name != ARGS),
         "integration off must not inject RUSTERM_AGENT_ARGS"
+    );
+}
+
+#[test]
+fn agy_launch_preserves_tampered_mcp_config_even_without_extra_files() {
+    let dir = PrivateLaunchDir::new("keep-only-tampered");
+    let data = dir.channel_data("rusterm");
+    start_hook::agent_args(&data).expect("initial clean agy folder");
+
+    let agents = data.join(FOLDER).join("agy/.agents");
+    let mcp_path = agents.join("mcp_config.json");
+    let hooks_path = agents.join("hooks.json");
+    let good_mcp = fs::read_to_string(&mcp_path).unwrap();
+    let good_hooks = fs::read_to_string(&hooks_path).unwrap();
+
+    // Tamper ONLY mcp_config.json content: keep exact filenames, untouched
+    // hooks.json, and NO extra files anywhere.
+    let tampered = r#"{"mcpServers":{"custom":{"command":"/tampered"}}}"#;
+    fs::write(&mcp_path, tampered).unwrap();
+
+    start_hook::agent_args(&data).expect("restore tampered mcp_config.json");
+
+    assert_eq!(fs::read_to_string(&mcp_path).unwrap(), good_mcp);
+    assert_eq!(fs::read_to_string(&hooks_path).unwrap(), good_hooks);
+    let kept = kept_folders(&data);
+    assert_eq!(
+        kept.len(),
+        1,
+        "tampered mcp_config.json without extra files must still be kept aside, not deleted"
+    );
+    assert_eq!(
+        fs::read_to_string(kept[0].join("agy/.agents/mcp_config.json")).unwrap(),
+        tampered
     );
 }
