@@ -22,14 +22,40 @@
 
 ## 2. 儲存方向（與 `#502` 共用底層，分開資料表與生命週期）
 
-- 業主決定與 `#502` 信箱**共用 RSQLite 底層儲存**，由 `#502` 負責底層儲存評估與實作細節；本文件不預先寫死未實測的日誌模式、PRAGMA 或鎖定參數。
-- **第一批邊界**：`src/task_receipts/store.rs` 定義儲存抽象介面 `ReceiptStore` 與隔離測試用 `MemoryStore`；待 `#502` 定案後再實作 RSQLite adapter。
-- **分區、交易與一致性**：
-  - 任務、交件、決定皆按 `profile_id` 分區儲存，**拒絕重複 ID 覆蓋**（`DuplicateId`）。
-  - **先認呼叫者身分再查重**；去重鍵按 `(profile_id, workspace_key, caller_tab_id, op_kind, idempotency_key)` 分區。
-  - **版本檢查、去重與寫入在同一原子交易內完成**，任一步失敗即完整回滾。
-  - 每次評估先驗證快照一致性（例如 `Accepted` 狀態必對應實際 `Accept` 決定、主控與版本一致、無懸空參照）；資料不可用、損壞或不一致時**整批保留（0 筆可關閉）**。
-- `#503` 與 `#502` **嚴格分開資料表與生命週期**：信箱送達／已讀／清除均不影響任務交件與驗收。
+> **現狀與規劃界線**：`#502` 已提供 `rusterm::local_store` 底層模組；**`#503` 目前仍為獨立 `MemoryStore`（尚未接線至資料庫）**。本節記載下一階段整合契約，不代表已完成接線。
+
+### 2.1 分區、隔離與基本不變量
+- `#503` 與 `#502` **共用底層框架但嚴格分開資源與生命週期**：獨立 DB 檔案、獨立鎖檔、獨立 schema format marker、獨立 schema 與通知 bell；信箱送達／已讀／清除均不影響任務交件與驗收。
+- **ID 唯一性與路由邊界**：任務、交件、決定 ID 皆於 `profile_id` 內嚴格唯一，**拒絕重複 ID 覆蓋**（`DuplicateId`）；`workspace_key` 用於路由與授權驗證，絕不因不同 `workspace_key` 而允許覆蓋同 `profile_id` 下的既有 ID。
+- **先認呼叫者身分再查重**；去重鍵按 `(profile_id, workspace_key, caller_tab_id, op_kind, idempotency_key)` 分區，並驗證 `response_json` 綁定與 canonical request SHA-256 指紋。
+- **原子性與一致性**：版本檢查、去重與寫入在同一原子交易內完成，commit 前任一步失敗即完整回滾；每次評估先驗證快照一致性（例如 `Accepted` 狀態必對應實際 `Accept` 決定、主控與版本一致、無懸空參照），資料不可用、損壞或不一致時**整批保留（0 筆可關閉）**。
+- 保留全部任務的 `Accepted` 與人工決定；未核准、失效、損壞或不確定者保守阻擋，禁止跳過歷史驗收。
+- **避免整檔無界複製**：以 SQL 查詢讀取目標分區／任務集合與最小快照，不做整檔複製備份；錯誤訊息明確分類，不揭露終端文字、憑證、URL 或私有內容。
+
+### 2.2 對接 `rusterm::local_store` 之領域交易契約
+採用 `StoreSpec`、`StoreHandle::{init_new, open_existing, with_lock_and_deadline}`、`LockedStoreSession::{inspect, run_tx_reconcile}`、`SqlEngine::{query, execute}` 與 `StoreError::{OutcomeUnknown, PostCommit}`；階段 B 禁用 `with_engine_checked_with_wait`。
+
+- **寫入路徑（`with_lock_and_deadline` → `run_tx_reconcile`）**：
+  1. 僅於首次成功讀取並驗證 base 快照一致性的 **SQL tx callback 內**執行並消耗一次 domain `FnOnce`（損壞直接回 `StoreCorrupt`，不執行 callback）。
+  2. 外層私有 `Option`/`RefCell` 狀態僅持有結果值 `T` 與待重放的 `staged rows`（SQL callback 只回傳 `()`，`T` **不需 `Clone`**）。
+  3. Commit 前獨立重驗 live authority（`daemon_reachable`、當下 `workspace_console_tab_id`、`server_work_root`、`tab_reopen_epoch`、`active_task_generation`、`live_instance` 與 `input_seq`）。
+  4. **Busy 次數與重放語意**：若 Busy 導致從未進入 SQL callback，domain `FnOnce` 執行 **0 次**；重試後首次進入 callback 則執行 **1 次**。進入後若遇 Busy 重試，重讀並比較 `base digest`，僅重放 `staged DB mutation`，**絕不重跑 domain `FnOnce`**。
+  5. **Marker 區分與同交易提交**：嚴格區分 `schema format marker`（資料庫與結構版本）與 `mutation marker`（單筆寫入交易唯一識別）。唯一 `mutation marker` 與確定寫入的 **`staged digest`** 置於同一交易提交，不可僅以 `base digest` 作為 commit 證據；domain `Err` 原樣回傳且零寫入（0 rows / 0 key）。
+  6. **`OutcomeUnknown` 與 `PostCommit` 分類**：`OutcomeUnknown` 須於鎖內透過 `mutation marker` 與 `staged digest` 重查對帳；`PostCommit` 代表資料確定已提交、僅後步驟失敗，不可降級為 `OutcomeUnknown`。兩者均禁止盲目重試。
+- **階段 B 唯讀互斥路徑（`with_lock_and_deadline` → `inspect`）**：
+  - 階段 B 僅做唯讀互斥，於 `inspect` 讀取並驗證快照一致性、全任務集、`tab_receipt_digest` 與完整 `CloseEligibilityToken` 後，**僅執行 terminal gate 一次**，其後不可再有任何可能失敗的儲存操作。
+
+### 2.3 最小可重用 Backend 合約與 TDD 驗證矩陣
+- **最小 backend 合約**：`init_new` / `open_existing`（獨立資源）、`with_lock_and_deadline`（跨 handle／跨程序互斥）、唯讀 `inspect`、`run_tx_reconcile`（以 `mutation marker`＋`staged digest` 對帳）。
+- **隔離實證順序**：先完成 `#503` 獨立 domain fixture 契約測試，再對固定 `#502` 來源的真 RSQLite 驗證：
+  1. Busy 發生於進入 callback 前（0 次）與進入 staging 後（1 次）的 `FnOnce` 執行次數。
+  2. Domain `Err`：0 rows / 0 idempotency key，commit 前失敗完整回滾。
+  3. `mutation marker`＋`staged digest` 對帳：明確區分 `OutcomeUnknown`（鎖內重查對帳）與 `PostCommit`（已提交但後步驟失敗），皆不盲目重試。
+  4. 雙 handle／雙程序競爭：`close` 本身取鎖／讀驗／判斷失敗時不關閉；新 `assign` 先成功時讓舊選取失效；若 `close` 先入臨界區，並行 `assign` 不可插入且須於取鎖後重新驗證即時狀態。
+  5. 既有不變量：`profile_id` ID 唯一、伺服器身分、stale `input_seq` 與歷史 `Accepted` 任務不可被跳過。
+
+### 2.4 第一批邊界（現狀）
+- `src/task_receipts/store.rs` 定義儲存抽象介面 `ReceiptStore` 與隔離測試用 `MemoryStore`；RSQLite adapter 待下一批依本契約實作。
 
 ---
 
