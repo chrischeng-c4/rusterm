@@ -462,11 +462,16 @@ struct Shared {
     #[cfg(test)]
     after_human_submit_recorded_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
+    after_read_advance_hook: Mutex<Option<ReadAdvanceAuditHook>>,
+    #[cfg(test)]
     guarded_write_cap: Mutex<Option<GuardedWriteCap>>,
 }
 
 #[cfg(test)]
 pub(crate) type BeforeMasterWriteHook = Box<dyn FnOnce(&[u8]) + Send>;
+
+#[cfg(test)]
+pub(crate) type ReadAdvanceAuditHook = Box<dyn Fn(u64, u64, bool, bool) + Send>;
 
 #[cfg(test)]
 pub(crate) type AfterPartialGuardedWriteHook = Box<dyn FnOnce(usize) + Send>;
@@ -797,6 +802,8 @@ impl Terminal {
             #[cfg(test)]
             after_human_submit_recorded_hook: Mutex::new(None),
             #[cfg(test)]
+            after_read_advance_hook: Mutex::new(None),
+            #[cfg(test)]
             guarded_write_cap: Mutex::new(None),
         });
         let hangup_grace = options.hangup_grace;
@@ -971,6 +978,15 @@ impl Terminal {
         *self
             .shared
             .after_human_submit_recorded_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_after_read_advance_hook(&self, hook: Option<ReadAdvanceAuditHook>) {
+        *self
+            .shared
+            .after_read_advance_hook
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = hook;
     }

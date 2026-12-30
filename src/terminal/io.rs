@@ -95,6 +95,46 @@ impl Io {
         let count = self.buffer.len();
         if count > 0 {
             let sender = || self.process.foreground_job(&self.shared.master);
+            #[cfg(test)]
+            let audit_hook = self
+                .shared
+                .after_read_advance_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            #[cfg(test)]
+            let (replies, audit_vals) = {
+                let mut screen = self.shared.screen.lock();
+                let seq_before = screen
+                    .records
+                    .loop_status_snapshot(None)
+                    .map_or(0, |s| s.report_seq);
+                let blocking_before = screen.records.human_turn_blocking();
+                let replies = screen.advance(&mut self.parser, &self.buffer, sender, || {
+                    self.shared.typed()
+                });
+                let seq_after = screen
+                    .records
+                    .loop_status_snapshot(None)
+                    .map_or(0, |s| s.report_seq);
+                let blocking_after = screen.records.human_turn_blocking();
+                (
+                    replies,
+                    (seq_before, seq_after, blocking_before, blocking_after),
+                )
+            };
+            #[cfg(test)]
+            if let Some(hook) = audit_hook {
+                hook(audit_vals.0, audit_vals.1, audit_vals.2, audit_vals.3);
+                if audit_vals.1 < audit_vals.0.saturating_add(2) {
+                    *self
+                        .shared
+                        .after_read_advance_hook
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+                }
+            }
+            #[cfg(not(test))]
             let replies =
                 self.shared
                     .screen

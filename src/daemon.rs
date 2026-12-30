@@ -20278,4 +20278,200 @@ while time.monotonic() < deadline:
             "job B Working->Done must NOT clear A's human turn after foreground switch during snapshot"
         );
     }
+
+    #[test]
+    fn human_turn_same_read_batch_working_and_done_wakes_and_delivers_once() {
+        use crate::loops::{AgentStatus, FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("human-turn-wd-batch");
+        let human_received = dir.join("human-received");
+        let loop_paste_seen = dir.join("loop-paste-seen");
+        let allow_wd_batch = dir.join("allow-wd-batch");
+        let wd_batch_sent = dir.join("wd-batch-sent");
+        let rx_log = dir.join("pty-rx");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let state = Arc::new(DaemonState::new());
+
+        let py = r#"
+import os, select, sys, termios, time
+human_p, paste_p, wd_p, wd_done_p, rx_p = sys.argv[1:6]
+fd = 0
+attrs = termios.tcgetattr(fd)
+attrs[0] &= ~(termios.ICRNL)
+attrs[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
+attrs[6][termios.VMIN] = 0
+attrs[6][termios.VTIME] = 0
+termios.tcsetattr(fd, termios.TCSANOW, attrs)
+edge = "─" * 80
+def emit_bytes(b):
+    os.write(1, b)
+emit_bytes(f"\x1b[?2004h\x1b]7501;state=done:app=claude-code\x07\x1b[2J\x1b[H{edge}\r\n❯ \r\n{edge}\r\nready\x1b[2;3H".encode("utf-8"))
+paste_seq = b"\x1b[200~hello loop\x1b[201~"
+buf = bytearray()
+human_done = False
+paste_done = False
+enter_done = False
+wd_sent = False
+deadline = time.monotonic() + 10.0
+while time.monotonic() < deadline:
+    if not wd_sent and os.path.exists(wd_p):
+        wd_sent = True
+        # Emit BOTH Working and Done in a SINGLE os.write so they land in one PTY read.
+        emit_bytes(b"\x1b]7501;state=working:app=claude-code\x07\x1b]7501;state=done:app=claude-code\x07")
+        with open(wd_done_p, "wb") as f:
+            f.write(b"1")
+    r, _, _ = select.select([fd], [], [], 0.02)
+    if r:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        with open(rx_p, "ab") as f:
+            f.write(chunk)
+        if not human_done and bytes(buf).startswith(b"x\r"):
+            human_done = True
+            with open(human_p, "wb") as f:
+                f.write(b"1")
+        if not paste_done and paste_seq in buf:
+            paste_done = True
+            with open(paste_p, "wb") as f:
+                f.write(b"1")
+            emit_bytes("\x1b[2;1H\x1b[K❯ hello loop\x1b[2;13H".encode("utf-8"))
+        if paste_done and not enter_done:
+            idx = bytes(buf).find(paste_seq)
+            if idx >= 0 and b"\r" in bytes(buf)[idx + len(paste_seq):]:
+                enter_done = True
+                emit_bytes("\x1b]7501;state=working:app=claude-code\x07\x1b[2;1H\x1b[K❯ \x1b[2;3H".encode("utf-8"))
+"#;
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
+            OsString::from("-c"),
+            OsString::from(
+                "set -m; /usr/bin/python3 -I -B -u -c \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\"; rc=$?; exit $rc",
+            ),
+            OsString::from("rusterm-shell"),
+            OsString::from(py),
+            human_received.as_os_str().to_owned(),
+            loop_paste_seen.as_os_str().to_owned(),
+            allow_wd_batch.as_os_str().to_owned(),
+            wd_batch_sent.as_os_str().to_owned(),
+            rx_log.as_os_str().to_owned(),
+        ]);
+        options.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn wd-batch responder");
+        let before = wait_for_responder_ready(&state, &info, true);
+        state.set_loop_question_state(info.id, QuestionState::None);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-human-wd-batch".to_owned()))),
+        );
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-human-wd-batch",
+            "human-wd-batch",
+            60_000,
+        );
+
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"x\r"),
+            DaemonResponse::Ok
+        ));
+        let hr_dl = Instant::now() + Duration::from_secs(2);
+        while !human_received.exists() && Instant::now() < hr_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let saw_human = human_received.exists();
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+        let delivered_on_stale = delivered_count_in_store(&store, &loop_id);
+        let paste_on_stale = loop_paste_seen.exists();
+        let obs_before_wd = port.observe();
+        let w_before_wd = handle.wake_count();
+        let term = Arc::clone(
+            state
+                .get_managed(info.id)
+                .expect("managed")
+                .transport
+                .terminal(),
+        );
+        let audit = Arc::new(Mutex::new(None::<(u64, u64, bool, bool)>));
+        let audit_cb = Arc::clone(&audit);
+        term.set_test_after_read_advance_hook(Some(Box::new(
+            move |seq_before, seq_after, blocking_before, blocking_after| {
+                if seq_after >= seq_before.saturating_add(2) {
+                    *audit_cb.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some((seq_before, seq_after, blocking_before, blocking_after));
+                }
+            },
+        )));
+
+        // Emit Working + Done together in a single os.write (no manual wake!).
+        fs::write(&allow_wd_batch, b"1").expect("allow wd batch");
+        let wd_dl = Instant::now() + Duration::from_secs(2);
+        while !wd_batch_sent.exists() && Instant::now() < wd_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // `after_read_advance_hook` runs before `io::run`'s `drop_gone_jobs()`,
+        // which backfills `leader_born` and clears `PendingVerifyClear -> Clear`.
+        // Wait boundedly for `previous_turn_completed` (never manually waking).
+        let clear_dl = Instant::now() + Duration::from_secs(2);
+        while !port.observe().previous_turn_completed && Instant::now() < clear_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let cleared_after_jobs = port.observe().previous_turn_completed;
+        let done_dl = Instant::now() + Duration::from_secs(3);
+        while delivered_count_in_store(&store, &loop_id) == 0 && Instant::now() < done_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let obs_after = port.observe();
+        let wakes_after_wd = handle.wake_count();
+        let delivered_final = delivered_count_in_store(&store, &loop_id);
+        let same_read_audit = *audit.lock().unwrap_or_else(PoisonError::into_inner);
+        handle.stop_and_join();
+        state.shutdown();
+        let _ = fs::remove_file(&rx_log);
+        let _ = fs::remove_file(&wd_batch_sent);
+        let _ = fs::remove_file(&allow_wd_batch);
+        let _ = fs::remove_file(&loop_paste_seen);
+        let _ = fs::remove_file(&human_received);
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(saw_human);
+        assert!(!paste_on_stale && delivered_on_stale == 0);
+        assert!(!obs_before_wd.previous_turn_completed);
+        assert_eq!(obs_before_wd.status, Some(AgentStatus::Done));
+        let (seq_b, seq_a, blk_b, blk_a) =
+            same_read_audit.expect("Working and Done must advance in a SINGLE PTY read/advance");
+        assert!(
+            seq_a >= seq_b.saturating_add(2),
+            "single screen.advance must cover both Working and Done (before={seq_b}, after={seq_a})"
+        );
+        assert!(
+            blk_b,
+            "human_turn phase must still be waiting before the single Working->Done advance (before={blk_b}, after_advance={blk_a})"
+        );
+        assert!(
+            cleared_after_jobs,
+            "human_turn phase must clear after drop_gone_jobs/leader_born backfill (before={blk_b}, after_advance={blk_a}, wakes_before={w_before_wd}, wakes_after={wakes_after_wd})"
+        );
+        assert!(obs_after.report_seq >= before.report_seq + 2);
+        assert_eq!(
+            delivered_final, 1,
+            "same-read Working->Done batch must wake scheduler and deliver once without manual wake (wakes_before={w_before_wd}, wakes_after={wakes_after_wd}, after_advance_blocking={blk_a}, cleared_after_jobs={cleared_after_jobs}, delivered={delivered_final})"
+        );
+    }
 }
