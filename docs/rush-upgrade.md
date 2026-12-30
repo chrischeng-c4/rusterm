@@ -5,7 +5,7 @@
 Rusterm 與 Rush 的配對記錄在根目錄的 `rush.pair`，只有兩行：
 
     tag=v0.9.5
-    commit=aba32d7cb8bc9ece6a256b253914de065d1e711e
+    commit=4fd18c28280a3f126e282be28c9363116a54c9ba
 
 - `tag` 是 Rush 的發行標籤，`commit` 是該標籤指向的完整 commit id。比對的是標籤指向的 commit，不是標籤物件，所以輕量標籤與附註標籤都能用（`git rev-parse <tag>^{commit}` 的結果）。
 - 改配對是一般的 pull request。升版的 PR 必須同時更新 `rush.pair`，而且 Rush 自己的 Cargo 版本也要是同一個號碼。
