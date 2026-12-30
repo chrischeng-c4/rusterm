@@ -206,9 +206,21 @@ impl Io {
         if !blocked {
             let input = &mut *input;
             while !input.deferred_replay.is_empty() && input.bytes.len() < super::INPUT_LIMIT {
-                let space = super::INPUT_LIMIT - input.bytes.len();
+                let base = input.bytes.len();
+                let space = super::INPUT_LIMIT - base;
                 let take = space.min(input.deferred_replay.len());
                 input.bytes.extend(input.deferred_replay.drain(..take));
+                while let Some(&off) = input.deferred_submit_offsets.front() {
+                    if off <= take {
+                        input.deferred_submit_offsets.pop_front();
+                        input.human_submit_offsets.push_back(base + off);
+                    } else {
+                        break;
+                    }
+                }
+                for off in &mut input.deferred_submit_offsets {
+                    *off = off.saturating_sub(take);
+                }
             }
         }
         #[cfg(test)]
@@ -331,6 +343,9 @@ impl Io {
                         for later in input.guard_spans.iter_mut().skip(1) {
                             later.offset = later.offset.saturating_sub(count);
                         }
+                        for off in &mut input.human_submit_offsets {
+                            *off = off.saturating_sub(count);
+                        }
                         if finished {
                             if let Some(span) = input.guard_spans.pop_front() {
                                 notify.push((span.result, super::GuardWriteOutcome::Complete));
@@ -347,6 +362,15 @@ impl Io {
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                     // The program side is closing. The next read sees it.
                     Err(_) => {
+                        let cleared = input.human_submit_offsets.len() as u64
+                            + input.deferred_submit_offsets.len() as u64;
+                        input.human_submit_offsets.clear();
+                        input.deferred_submit_offsets.clear();
+                        if cleared > 0 {
+                            self.shared
+                                .human_submit_pending
+                                .fetch_sub(cleared, Ordering::Release);
+                        }
                         notify.extend(input.fail_all_spans());
                         input.bytes.clear();
                         input.deferred_replay.clear();
@@ -366,11 +390,51 @@ impl Io {
                         for later in input.guard_spans.iter_mut() {
                             later.offset = later.offset.saturating_sub(count);
                         }
+                        let mut finished_submits = 0u64;
+                        while let Some(&off) = input.human_submit_offsets.front() {
+                            if off <= count {
+                                input.human_submit_offsets.pop_front();
+                                finished_submits = finished_submits.saturating_add(1);
+                            } else {
+                                break;
+                            }
+                        }
+                        for off in &mut input.human_submit_offsets {
+                            *off = off.saturating_sub(count);
+                        }
+                        if finished_submits > 0 {
+                            // Never lock `screen` while holding `input`. Record
+                            // `begin_human_turn` before decrementing `pending`
+                            // so no gap ever appears as Clear mid-transition.
+                            drop(input);
+                            let live_job = jobs.live_foreground_job();
+                            {
+                                let mut screen = self.shared.screen.lock();
+                                let base_seq = screen
+                                    .records
+                                    .loop_status_snapshot(None)
+                                    .map_or(0, |s| s.report_seq);
+                                screen.records.begin_human_turn(live_job, base_seq);
+                            }
+                            self.shared
+                                .human_submit_pending
+                                .fetch_sub(finished_submits, Ordering::Release);
+                            input = self.shared.input();
+                        }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                     // The program side is closing. The next read sees it.
                     Err(_) => {
+                        let cleared = input.human_submit_offsets.len() as u64
+                            + input.deferred_submit_offsets.len() as u64;
+                        input.human_submit_offsets.clear();
+                        input.deferred_submit_offsets.clear();
+                        if cleared > 0 {
+                            self.shared
+                                .human_submit_pending
+                                .fetch_sub(cleared, Ordering::Release);
+                        }
                         notify.extend(input.fail_all_spans());
                         input.bytes.clear();
                         input.deferred_replay.clear();

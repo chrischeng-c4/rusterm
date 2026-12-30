@@ -410,11 +410,24 @@ impl InProcessTransport {
     /// replay reserve on temporary `WouldBlock`) while preserving per-batch
     /// `half_written` tracking and avoiding duplicate sequence increments.
     pub(crate) fn write_buffered_user_replay(&self, bytes: &[u8]) -> io::Result<()> {
-        self.terminal.write_reserved_replay(bytes)?;
+        self.terminal.write_reserved_replay_user(bytes)?;
         let status = self.terminal.program_status();
         if status.is_none_or(|status| status.state != State::Blocked) {
             let half = half_written_after(self.half_written.load(Ordering::Acquire), bytes);
             self.half_written.store(half, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn write_user_now(&self, bytes: &[u8]) -> io::Result<()> {
+        self.terminal.write_user(bytes)?;
+        let status = self.terminal.program_status();
+        if status.is_none_or(|status| status.state != State::Blocked) {
+            let half = half_written_after(self.half_written.load(Ordering::Acquire), bytes);
+            self.half_written.store(half, Ordering::Release);
+        }
+        if !bytes.is_empty() {
+            self.user_input_seq.fetch_add(1, Ordering::AcqRel);
         }
         Ok(())
     }
@@ -481,7 +494,7 @@ impl InProcessTransport {
 impl SessionTransport for InProcessTransport {
     fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
         let bytes = bytes.to_vec();
-        self.in_turn(Box::new(move |to| to.write_now(&bytes)))
+        self.in_turn(Box::new(move |to| to.write_user_now(&bytes)))
     }
 
     fn write_wheel(&self, bytes: &[u8]) -> io::Result<()> {

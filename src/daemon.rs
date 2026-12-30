@@ -876,6 +876,11 @@ impl ManagedLoopTabPort {
                     "user has half-written input".into(),
                 ));
             }
+            if self.session.transport.terminal().is_human_turn_blocking() {
+                return Err(crate::loops::LoopError::StoreFailed(
+                    "waiting for human command turn to complete".into(),
+                ));
+            }
             let box_ok = matches!(
                 read_loop_input_box(&self.session).as_ref(),
                 Some(b)
@@ -1333,7 +1338,7 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
             bracketed_paste,
             box_state,
             question,
-            previous_turn_completed: true,
+            previous_turn_completed: !self.session.transport.terminal().is_human_turn_blocking(),
             report_seq,
             last_human_key_age_ms: None,
             daemon_supports_gate: true,

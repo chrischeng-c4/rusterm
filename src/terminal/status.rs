@@ -576,6 +576,29 @@ impl Record {
     }
 }
 
+/// Fixed-size state machine tracking a true human command submission across
+/// raw root OSC 7501 reports (never unlocked by subtasks, ACK-synthesized
+/// `Idle`, stale `Done`, or another job/generation).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum HumanTurnPhase {
+    #[default]
+    Clear,
+    AwaitingWorking {
+        job: Option<(i32, u64)>,
+        base_seq: u64,
+    },
+    SawWorking {
+        job: (i32, u64),
+        working_seq: u64,
+    },
+    /// Completion report observed after `Working`; awaits `jobs()` verifying
+    /// the root record's real `leader_born` matches `job.1` before clearing.
+    PendingVerifyClear {
+        job: (i32, u64),
+        base_seq: u64,
+    },
+}
+
 /// The records of one terminal.
 #[derive(Default)]
 pub(super) struct Records {
@@ -584,6 +607,7 @@ pub(super) struct Records {
     /// shown again when a job that was only stopped has it again (#375).
     kept: Vec<Record>,
     reports: u64,
+    human_turn: HumanTurnPhase,
 }
 
 impl Records {
@@ -623,6 +647,7 @@ impl Records {
             return;
         };
         self.reports += 1;
+        let is_root = id.is_empty();
         let record = Record {
             id,
             state,
@@ -639,6 +664,9 @@ impl Records {
             stopped: false,
             left: false,
         };
+        if is_root {
+            self.advance_human_turn(sender, record.updated, state);
+        }
         if let Some(old) = self.list.iter_mut().find(|old| old.id == record.id) {
             *old = record;
             return;
@@ -764,6 +792,65 @@ impl Records {
         })
     }
 
+    /// Records that a true human command submit boundary was written to the PTY.
+    /// Resets any prior `Working` evidence.
+    pub(crate) fn begin_human_turn(&mut self, job: Option<(i32, u64)>, base_seq: u64) {
+        self.human_turn = HumanTurnPhase::AwaitingWorking { job, base_seq };
+    }
+
+    pub(crate) fn human_turn_blocking(&self) -> bool {
+        !matches!(self.human_turn, HumanTurnPhase::Clear)
+    }
+
+    fn advance_human_turn(&mut self, sender: Option<i32>, report_seq: u64, state: State) {
+        let Some(pgid) = sender else {
+            return;
+        };
+        match self.human_turn {
+            HumanTurnPhase::Clear | HumanTurnPhase::PendingVerifyClear { .. } => {}
+            HumanTurnPhase::AwaitingWorking {
+                job: Some(job),
+                base_seq,
+            } => {
+                if pgid == job.0 && report_seq > base_seq && state == State::Working {
+                    self.human_turn = HumanTurnPhase::SawWorking {
+                        job,
+                        working_seq: report_seq,
+                    };
+                }
+            }
+            HumanTurnPhase::AwaitingWorking { job: None, .. } => {}
+            HumanTurnPhase::SawWorking { job, working_seq } => {
+                if pgid == job.0
+                    && report_seq > working_seq
+                    && matches!(state, State::Done | State::Idle)
+                {
+                    self.human_turn = HumanTurnPhase::PendingVerifyClear {
+                        job,
+                        base_seq: working_seq,
+                    };
+                }
+            }
+        }
+    }
+
+    fn resolve_pending_human_turn_clear(&mut self) {
+        let HumanTurnPhase::PendingVerifyClear { job, base_seq } = self.human_turn else {
+            return;
+        };
+        let Some(root) = self.list.iter().find(|r| r.id.is_empty()) else {
+            return;
+        };
+        if root.sender == Some(job.0) && root.leader_born == Some(job.1) {
+            self.human_turn = HumanTurnPhase::Clear;
+        } else if root.sender == Some(job.0) && root.leader_born.is_some() {
+            self.human_turn = HumanTurnPhase::AwaitingWorking {
+                job: Some(job),
+                base_seq,
+            };
+        }
+    }
+
     /// Whether something of the job `job` is kept.
     pub fn keeps(&self, job: i32) -> bool {
         self.kept.iter().any(|record| record.sender == Some(job))
@@ -800,7 +887,11 @@ impl Records {
         };
         let settled = self.kept.is_empty() && self.list.iter().all(settled);
         // It can have ended with the terminal still its own.
-        if group != shell && settled && look.there(group) {
+        if group != shell
+            && settled
+            && look.there(group)
+            && !matches!(self.human_turn, HumanTurnPhase::PendingVerifyClear { .. })
+        {
             return Some(group);
         }
         let seen = RefCell::new(Vec::<(i32, Vec<Member>)>::new());
@@ -871,6 +962,7 @@ impl Records {
                 None => {}
             }
         }
+        self.resolve_pending_human_turn_clear();
         front
     }
 

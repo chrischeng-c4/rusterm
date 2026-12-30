@@ -229,9 +229,58 @@ impl AuthEpochGuard {
     }
 }
 
+/// Detects a true human command submit boundary in `bytes`, following
+/// `deliver.rs:half_written_after` Enter / Kitty-13u rules while ignoring
+/// `Ctrl+C`, `Alt+Enter`, and any `\r` inside bracketed paste (across chunks).
+/// Returns the 1-based end byte offset within `bytes` when a submit is found.
+fn human_submit_end_offset(in_paste: &mut bool, bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    const PASTE_START: &[u8] = b"\x1b[200~";
+    const PASTE_END: &[u8] = b"\x1b[201~";
+
+    let mut pos = 0;
+    let mut last_outside: Option<&[u8]> = None;
+    while pos < bytes.len() {
+        if *in_paste {
+            let rel = bytes[pos..]
+                .windows(PASTE_END.len())
+                .position(|w| w == PASTE_END)?;
+            pos += rel + PASTE_END.len();
+            *in_paste = false;
+        } else if let Some(rel) = bytes[pos..]
+            .windows(PASTE_START.len())
+            .position(|w| w == PASTE_START)
+        {
+            if rel > 0 {
+                last_outside = Some(&bytes[pos..pos + rel]);
+            }
+            pos += rel + PASTE_START.len();
+            *in_paste = true;
+        } else {
+            last_outside = Some(&bytes[pos..]);
+            break;
+        }
+    }
+
+    let tail = last_outside?;
+    if matches!(tail, b"\x03" | b"\x1b[99;5u") {
+        return None;
+    }
+    if tail == b"\x1b[13u" || (tail.ends_with(b"\r") && !tail.ends_with(b"\x1b\r")) {
+        Some(bytes.len())
+    } else {
+        None
+    }
+}
+
 struct Input {
     bytes: VecDeque<u8>,
     deferred_replay: VecDeque<u8>,
+    human_in_bracketed_paste: bool,
+    human_submit_offsets: VecDeque<usize>,
+    deferred_submit_offsets: VecDeque<usize>,
     guard_spans: VecDeque<GuardSpan>,
     next_span_id: u64,
     order: u64,
@@ -248,6 +297,9 @@ impl Default for Input {
         Self {
             bytes: VecDeque::new(),
             deferred_replay: VecDeque::new(),
+            human_in_bracketed_paste: false,
+            human_submit_offsets: VecDeque::new(),
+            deferred_submit_offsets: VecDeque::new(),
             guard_spans: VecDeque::new(),
             next_span_id: 1,
             order: 0,
@@ -305,6 +357,34 @@ impl Input {
         self.record_write(bytes);
     }
 
+    fn take_human(&mut self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let base = self.bytes.len();
+        self.take(bytes);
+        if let Some(end) = human_submit_end_offset(&mut self.human_in_bracketed_paste, bytes) {
+            self.human_submit_offsets.push_back(base + end);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_deferred_replay_human(&mut self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let base = self.deferred_replay.len();
+        self.take_deferred_replay(bytes);
+        if let Some(end) = human_submit_end_offset(&mut self.human_in_bracketed_paste, bytes) {
+            self.deferred_submit_offsets.push_back(base + end);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Removes only the bytes belonging to `guard_spans[index]`, preserving
     /// every byte before and after it and shifting later span offsets down.
     fn remove_span_bytes(&mut self, index: usize) -> Option<GuardSpan> {
@@ -318,6 +398,11 @@ impl Input {
         self.bytes.drain(start..end);
         for later in self.guard_spans.iter_mut().skip(index) {
             later.offset = later.offset.saturating_sub(removed);
+        }
+        for off in &mut self.human_submit_offsets {
+            if *off >= end {
+                *off = off.saturating_sub(removed);
+            }
         }
         Some(span)
     }
@@ -362,6 +447,10 @@ struct Shared {
     /// Another thread changed the status. The I/O thread calls `status` for
     /// it.
     untold: AtomicBool,
+    /// Number of queued/unwritten human command submit boundaries (Enter /
+    /// Kitty-13u outside bracketed paste). Decremented only after
+    /// `Records::begin_human_turn` is recorded under the `screen` lock.
+    human_submit_pending: AtomicU64,
     #[cfg(test)]
     force_would_block: AtomicBool,
     #[cfg(test)]
@@ -563,7 +652,27 @@ impl Shared {
         Ok(())
     }
 
-    fn write_reserved_replay(&self, bytes: &[u8]) -> std::io::Result<()> {
+    fn write_human(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut input = self.input();
+        if input.closed {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        #[cfg(test)]
+        if self.force_would_block.load(Ordering::Acquire) {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        if !input.deferred_replay.is_empty() || input.bytes.len() + bytes.len() > INPUT_LIMIT {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        if input.take_human(bytes) {
+            self.human_submit_pending.fetch_add(1, Ordering::Release);
+        }
+        drop(input);
+        self.queue.wake();
+        Ok(())
+    }
+
+    fn write_reserved_replay_human(&self, bytes: &[u8]) -> std::io::Result<()> {
         let mut input = self.input();
         if input.closed {
             return Err(std::io::ErrorKind::BrokenPipe.into());
@@ -576,7 +685,9 @@ impl Shared {
             && input.deferred_replay.is_empty()
             && input.bytes.len() + bytes.len() <= INPUT_LIMIT
         {
-            input.take(bytes);
+            if input.take_human(bytes) {
+                self.human_submit_pending.fetch_add(1, Ordering::Release);
+            }
             drop(input);
             self.queue.wake();
             return Ok(());
@@ -584,7 +695,9 @@ impl Shared {
         if input.deferred_replay.len().saturating_add(bytes.len()) > REPLAY_RESERVE_LIMIT {
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
-        input.take_deferred_replay(bytes);
+        if input.take_deferred_replay_human(bytes) {
+            self.human_submit_pending.fetch_add(1, Ordering::Release);
+        }
         drop(input);
         self.queue.wake();
         Ok(())
@@ -667,6 +780,7 @@ impl Terminal {
             output: Box::new(output),
             exited: Box::new(exited),
             untold: AtomicBool::new(false),
+            human_submit_pending: AtomicU64::new(0),
             status: Box::new(status),
             #[cfg(test)]
             force_would_block: AtomicBool::new(false),
@@ -735,13 +849,6 @@ impl Terminal {
     /// has left 16 MiB unread.
     pub fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
         self.shared.write(bytes)
-    }
-
-    /// Queues an already-accepted human replay batch into the PTY FIFO, falling
-    /// back to the bounded [`REPLAY_RESERVE_LIMIT`] buffer on temporary
-    /// `WouldBlock` so `Io::write` flushes it automatically on `EVFILT_WRITE`.
-    pub(crate) fn write_reserved_replay(&self, bytes: &[u8]) -> std::io::Result<()> {
-        self.shared.write_reserved_replay(bytes)
     }
 
     /// Whether the program side of the PTY input stream is permanently closed.
@@ -1058,6 +1165,25 @@ impl Terminal {
     ) -> std::io::Result<GuardWriteOutcome> {
         self.shared
             .write_guarded_with_stop(bytes, expected_job, timeout, stop_flag)
+    }
+
+    /// Queues ordinary human input bytes and tracks true human command submit
+    /// boundaries (Enter / Kitty-13u outside bracketed paste).
+    pub fn write_user(&self, bytes: &[u8]) -> std::io::Result<()> {
+        self.shared.write_human(bytes)
+    }
+
+    /// Replays buffered human input bytes through the bounded reserve while
+    /// preserving human command submit boundary tracking.
+    pub fn write_reserved_replay_user(&self, bytes: &[u8]) -> std::io::Result<()> {
+        self.shared.write_reserved_replay_human(bytes)
+    }
+
+    /// Returns true while a human command submission is queued, partially
+    /// written, or awaiting fresh same-job `Working -> Done/Idle` completion.
+    pub fn is_human_turn_blocking(&self) -> bool {
+        self.shared.human_submit_pending.load(Ordering::Acquire) > 0
+            || self.shared.screen.lock().records.human_turn_blocking()
     }
 
     /// Same as [`Self::write_guarded_with_stop`], additionally verifying a
