@@ -333,8 +333,7 @@ fn agy_launch_integration_off_clears_inherited_args_and_leaves_user_config_untou
     fs::create_dir_all(&user_gemini).unwrap();
     let user_hooks = user_gemini.join("hooks.json");
     let user_mcp = user_gemini.join("mcp_config.json");
-    let user_mcp_text =
-        r#"{"mcpServers":{"rusterm":{"command":"/user/rusterm","args":["mcp"]},"user":{"command":"/x"}}}"#;
+    let user_mcp_text = r#"{"mcpServers":{"rusterm":{"command":"/user/rusterm","args":["mcp"]},"user":{"command":"/x"}}}"#;
     fs::write(&user_hooks, r#"{"user":"hooks"}"#).unwrap();
     fs::write(&user_mcp, user_mcp_text).unwrap();
 

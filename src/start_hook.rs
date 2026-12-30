@@ -139,11 +139,29 @@ pub(crate) fn output(agent: &str) -> String {
     .to_string()
 }
 
-/// Writes the folder of the hook below `data` and returns the value of [`ARGS`].
+/// Resolves the trusted absolute path of the current Rusterm executable for
+/// the send-only `agy` MCP configuration (`docs/agy-messaging.md`).
+fn trusted_exe_path() -> io::Result<String> {
+    let exe = std::env::current_exe()?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    if !exe.is_absolute() {
+        return Err(io::Error::other("the executable path is not absolute"));
+    }
+    let path = exe
+        .to_str()
+        .ok_or_else(|| io::Error::other("the executable path is not UTF-8"))?;
+    if path.is_empty() || path.contains('\0') {
+        return Err(io::Error::other("the executable path is not valid"));
+    }
+    Ok(path.to_owned())
+}
+
+/// Writes the folder of the hook and send-only MCP config below `data` and
+/// returns the value of [`ARGS`].
 ///
 /// `agy` gets `agy/` as a folder of its workspace, so the agent may be able to
-/// write there. It holds nothing but the hook, which is written again at each
-/// tab that opens.
+/// write there. It holds nothing but the hook and send-only MCP config, which
+/// are verified and written again at each tab that opens.
 pub(crate) fn agent_args(data: &Path) -> io::Result<String> {
     let utf8 = |path: &Path| {
         path.to_str()
@@ -152,13 +170,25 @@ pub(crate) fn agent_args(data: &Path) -> io::Result<String> {
     };
     let folder = data.join(FOLDER);
     let script_path = utf8(&folder.join("start"))?;
+    let exe_path = trusted_exe_path()?;
     let agy_command = format!("sh {} agy", shell_single_quote(&script_path));
     let hooks = json!({ (CLI): {"SessionStart": [
         {"type": "command", "command": agy_command},
     ]}});
+    let mcp_config = json!({
+        "mcpServers": {
+            "rusterm-agy-send": {
+                "command": exe_path,
+                "args": ["mcp", "--send-only"],
+                "enabledTools": ["rusterm_send_message"],
+                "eager": true,
+            }
+        }
+    });
     let codex_hook = codex_hook_config(&script_path)?;
-    // An agent may have added to it, and that must not keep a changed hook.
-    claude_tab::write_folder(
+    // An agent may have added to or modified it; keep any previous folder
+    // aside atomically without deleting unknown or modified content.
+    claude_tab::write_folder_keeping_changed(
         data,
         FOLDER,
         |_, _| false,
@@ -167,6 +197,7 @@ pub(crate) fn agent_args(data: &Path) -> io::Result<String> {
             ("agy.json", output("agy")),
             ("codex.json", output("codex")),
             ("agy/.agents/hooks.json", hooks.to_string()),
+            ("agy/.agents/mcp_config.json", mcp_config.to_string()),
         ],
     )?;
     let added = utf8(&folder.join("agy"))?;
@@ -808,15 +839,21 @@ mod tests {
     }
 
     #[test]
-    fn the_folder_that_agy_gets_holds_only_its_hook() {
+    fn the_folder_that_agy_gets_holds_hooks_and_send_only_mcp() {
         let data = data("agy");
         agent_args(&data).unwrap();
         let added = data.join("agent-start/agy");
-        let inside: Vec<_> = fs::read_dir(added.join(".agents"))
+        let inside: std::collections::BTreeSet<String> = fs::read_dir(added.join(".agents"))
             .unwrap()
-            .map(|e| e.unwrap().file_name())
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(inside, ["hooks.json"]);
+        assert_eq!(
+            inside,
+            std::collections::BTreeSet::from([
+                "hooks.json".to_owned(),
+                "mcp_config.json".to_owned(),
+            ])
+        );
         assert_eq!(fs::read_dir(&added).unwrap().count(), 1);
         let hooks: Value =
             serde_json::from_slice(&fs::read(added.join(".agents/hooks.json")).unwrap()).unwrap();
@@ -834,6 +871,19 @@ mod tests {
             .unwrap();
         let got: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert!(got["injectSteps"].is_array(), "{command}");
+        let mcp: Value =
+            serde_json::from_slice(&fs::read(added.join(".agents/mcp_config.json")).unwrap())
+                .unwrap();
+        let servers = mcp["mcpServers"].as_object().unwrap();
+        assert_eq!(servers.len(), 1);
+        let entry = servers.get("rusterm-agy-send").expect("dedicated key");
+        assert!(Path::new(entry["command"].as_str().unwrap()).is_absolute());
+        assert_eq!(entry["args"], serde_json::json!(["mcp", "--send-only"]));
+        assert_eq!(
+            entry["enabledTools"],
+            serde_json::json!(["rusterm_send_message"])
+        );
+        assert_eq!(entry["eager"], serde_json::json!(true));
         fs::remove_dir_all(data).unwrap();
     }
 

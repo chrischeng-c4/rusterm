@@ -119,6 +119,28 @@ pub(crate) fn write_folder(
     may_stay: fn(&Path, &Path) -> bool,
     files: &[(&str, String)],
 ) -> io::Result<PathBuf> {
+    write_folder_inner(data, name, may_stay, files, false)
+}
+
+/// Same as [`write_folder`], except that when any managed file differs (even
+/// with no unexpected filenames), the previous folder is kept aside under
+/// `.<name>-kept-<id>` rather than deleted.
+pub(crate) fn write_folder_keeping_changed(
+    data: &Path,
+    name: &str,
+    may_stay: fn(&Path, &Path) -> bool,
+    files: &[(&str, String)],
+) -> io::Result<PathBuf> {
+    write_folder_inner(data, name, may_stay, files, true)
+}
+
+fn write_folder_inner(
+    data: &Path,
+    name: &str,
+    may_stay: fn(&Path, &Path) -> bool,
+    files: &[(&str, String)],
+    keep_changed: bool,
+) -> io::Result<PathBuf> {
     let folder = data.join(name);
     let there = match fs::symlink_metadata(&folder) {
         Ok(meta) if !meta.is_dir() => {
@@ -160,7 +182,7 @@ pub(crate) fn write_folder(
         }
     });
     // Holds the old folder now, or a new one that was not placed.
-    if added && placed.is_ok() {
+    if (added || (keep_changed && there)) && placed.is_ok() {
         let kept = data.join(format!(".{name}-kept-{}", crate::tab_id::new()));
         eprintln!(
             "{CLI}: {} held files that are not of {CLI}. They are kept in {}.",
