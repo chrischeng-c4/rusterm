@@ -18620,4 +18620,355 @@ mod tests {
             "no late duplicate, loop paste, or Enter may follow `xyzw`"
         );
     }
+
+    #[test]
+    fn confirm_timeout_unknown_preserves_latest_same_job_working_seq() {
+        use crate::loops::{
+            AgentStatus, AttemptOutcome, AttemptSource, CallerContext, DaemonLoopDriver,
+            FileLoopStore, GateDecision, LoopBinding, LoopEngine, LoopStore, LoopTabPort,
+            NewLoopSpec, QuestionState, UnknownResolution,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("ask-seq-timeout");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info) = spawn_responder_claude_box_in_daemon("''");
+        let sub = state.register_subscriber();
+        state.set_asking(vec![]);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-ask-seq-to".to_owned()))),
+        );
+        let port = state.loop_tab_port(info.id).expect("port");
+        let before = port.observe();
+        let before_job = before.live_job.expect("live_job");
+        let pgid = before_job.job_id as i32;
+        assert_eq!(before.question, QuestionState::None);
+
+        let caller = CallerContext {
+            channel: before.channel.clone(),
+            profile: before.profile.clone(),
+            verified: true,
+        };
+        let mut engine = LoopEngine::new();
+        let a = engine
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: before.channel.clone(),
+                        profile: before.profile.clone(),
+                        tab_id: before.tab_id.clone(),
+                        conversation_id: "conv-ask-seq-to".into(),
+                    },
+                    label: "a".into(),
+                    prompt: "hello loop".into(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("add a");
+        let b = engine
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: before.channel.clone(),
+                        profile: before.profile.clone(),
+                        tab_id: before.tab_id.clone(),
+                        conversation_id: "conv-ask-seq-to".into(),
+                    },
+                    label: "b".into(),
+                    prompt: "second loop".into(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("add b");
+
+        let session = state.get_managed(info.id).expect("session");
+        let sess_enter = Arc::clone(&session);
+        *session
+            .after_enter_submit_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move || {
+            let term = sess_enter.transport.terminal();
+            term.test_apply_osc_status_without_jobs("state=working:app=claude-code", Some(pgid));
+            term.test_refresh_jobs();
+        }));
+
+        let seen_seq = Arc::new(AtomicU64::new(0));
+        let seen_seq_cb = Arc::clone(&seen_seq);
+        let before_seq = before.report_seq;
+        *session
+            .on_confirm_poll_snapshot_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move |snap| {
+            assert_eq!(snap.job_id, Some(before_job.job_id));
+            assert_eq!(snap.job_generation, Some(before_job.generation));
+            assert_eq!(snap.state, Some(crate::terminal::State::Working));
+            assert!(snap.report_seq > before_seq);
+            seen_seq_cb.store(snap.report_seq, Ordering::Release);
+        }));
+
+        let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+        let res = driver
+            .deliver_due_once(&a.id, AttemptSource::Scheduled, 60_000, &port)
+            .expect("deliver times out as UnknownAfterCrash");
+        let working_seq = seen_seq.load(Ordering::Acquire);
+
+        let on_disk = store.load().expect("reload after timeout unknown");
+        let disk_att_seq = on_disk
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == a.id)
+            .and_then(|r| r.attempts.last())
+            .and_then(|att| att.report_seq);
+        let disk_hold_seq = on_disk
+            .snapshot
+            .tab_holds
+            .iter()
+            .find(|h| h.loop_id == a.id)
+            .and_then(|h| h.report_seq);
+
+        driver
+            .resolve_unknown_and_save(&a.id, UnknownResolution::MarkSent, 61_000)
+            .expect("resolve MarkSent");
+        let reloaded = store.load().expect("reload after MarkSent");
+        let mut eng2 = LoopEngine::new();
+        eng2.recover_after_restart(reloaded.snapshot)
+            .expect("recover after MarkSent");
+
+        let mut replay_w = before.clone();
+        replay_w.status = Some(AgentStatus::Working);
+        replay_w.report_seq = working_seq;
+        let mut replay_d = before.clone();
+        replay_d.status = Some(AgentStatus::Done);
+        replay_d.report_seq = working_seq.saturating_add(1);
+        let replay_w_dec = eng2.evaluate_gate(&b.id, &replay_w);
+        let replay_d_dec = eng2.evaluate_gate(&b.id, &replay_d);
+
+        let mut fresh_w = before.clone();
+        fresh_w.status = Some(AgentStatus::Working);
+        fresh_w.report_seq = working_seq.saturating_add(1);
+        let mut fresh_d = before;
+        fresh_d.status = Some(AgentStatus::Done);
+        fresh_d.report_seq = working_seq.saturating_add(2);
+        let fresh_w_dec = eng2.evaluate_gate(&b.id, &fresh_w);
+        let fresh_d_dec = eng2.evaluate_gate(&b.id, &fresh_d);
+
+        state.remove_subscriber(&sub);
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(
+            res.outcome.attempt.outcome,
+            AttemptOutcome::UnknownAfterCrash
+        );
+        assert!(working_seq > before_seq);
+        assert_eq!(
+            disk_att_seq,
+            Some(working_seq),
+            "persisted unknown attempt must retain latest same-job Working seq"
+        );
+        assert_eq!(
+            disk_hold_seq,
+            Some(working_seq),
+            "persisted TabHold must retain latest same-job Working seq"
+        );
+        assert!(matches!(replay_w_dec, Ok(GateDecision::Wait { .. })));
+        assert!(
+            matches!(replay_d_dec, Ok(GateDecision::Wait { .. })),
+            "replayed same-job W(working_seq)->D(working_seq+1) must stay Wait after MarkSent"
+        );
+        assert!(matches!(fresh_w_dec, Ok(GateDecision::Wait { .. })));
+        assert_eq!(
+            fresh_d_dec,
+            Ok(GateDecision::Allow {
+                live_job: before_job
+            })
+        );
+    }
+
+    #[test]
+    fn pre_enter_question_refusal_preserves_latest_same_job_working_seq() {
+        use crate::loops::{
+            AgentStatus, AttemptOutcome, AttemptSource, CallerContext, DaemonLoopDriver,
+            FileLoopStore, GateDecision, LoopBinding, LoopEngine, LoopStore, LoopTabPort,
+            NewLoopSpec, QuestionState, UnknownResolution,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("ask-seq-pre-enter");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info) = spawn_responder_claude_box_in_daemon("''");
+        let sub = state.register_subscriber();
+        state.set_asking(vec![]);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-ask-seq-pre".to_owned()))),
+        );
+        let port = state.loop_tab_port(info.id).expect("port");
+        let before = port.observe();
+        let before_job = before.live_job.expect("live_job");
+        let pgid = before_job.job_id as i32;
+        assert_eq!(before.question, QuestionState::None);
+
+        let caller = CallerContext {
+            channel: before.channel.clone(),
+            profile: before.profile.clone(),
+            verified: true,
+        };
+        let mut engine = LoopEngine::new();
+        let a = engine
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: before.channel.clone(),
+                        profile: before.profile.clone(),
+                        tab_id: before.tab_id.clone(),
+                        conversation_id: "conv-ask-seq-pre".into(),
+                    },
+                    label: "a".into(),
+                    prompt: "hello loop".into(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("add a");
+        let b = engine
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: before.channel.clone(),
+                        profile: before.profile.clone(),
+                        tab_id: before.tab_id.clone(),
+                        conversation_id: "conv-ask-seq-pre".into(),
+                    },
+                    label: "b".into(),
+                    prompt: "second loop".into(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("add b");
+
+        let seen_seq = Arc::new(AtomicU64::new(0));
+        let seen_seq_cb = Arc::clone(&seen_seq);
+        let saw_verbatim = Arc::new(AtomicBool::new(false));
+        let saw_verbatim_cb = Arc::clone(&saw_verbatim);
+        let state_cb = Arc::clone(&state);
+        let term_cb = Arc::clone(state.get_managed(info.id).expect("session").transport.terminal());
+        let before_seq = before.report_seq;
+        let id = info.id;
+
+        let mut driver = DaemonLoopDriver::new(engine, Arc::clone(&store) as Arc<dyn LoopStore>);
+        let res = driver
+            .deliver_due_once_with_hook(
+                &a.id,
+                AttemptSource::Scheduled,
+                60_000,
+                &port,
+                move |_eng, p| {
+                    let verbatim = p
+                        .pre_enter_observe("hello loop")
+                        .pasted_text_matches_verbatim;
+                    saw_verbatim_cb.store(verbatim, Ordering::Release);
+                    term_cb.test_apply_osc_status_without_jobs(
+                        "state=working:app=claude-code",
+                        Some(pgid),
+                    );
+                    term_cb.test_refresh_jobs();
+                    state_cb.set_asking(vec![id]);
+                    let obs_after = p.observe();
+                    assert_eq!(obs_after.live_job, Some(before_job));
+                    assert!(obs_after.report_seq > before_seq);
+                    assert_eq!(obs_after.question, QuestionState::OpenHere);
+                    seen_seq_cb.store(obs_after.report_seq, Ordering::Release);
+                },
+            )
+            .expect("deliver pre-Enter question refusal returns UnknownAfterCrash");
+        let working_seq = seen_seq.load(Ordering::Acquire);
+
+        let on_disk = store.load().expect("reload after pre-Enter unknown");
+        let disk_att_seq = on_disk
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == a.id)
+            .and_then(|r| r.attempts.last())
+            .and_then(|att| att.report_seq);
+        let disk_hold_seq = on_disk
+            .snapshot
+            .tab_holds
+            .iter()
+            .find(|h| h.loop_id == a.id)
+            .and_then(|h| h.report_seq);
+
+        driver
+            .resolve_unknown_and_save(&a.id, UnknownResolution::MarkSent, 61_000)
+            .expect("resolve MarkSent");
+        let reloaded = store.load().expect("reload after MarkSent");
+        let mut eng2 = LoopEngine::new();
+        eng2.recover_after_restart(reloaded.snapshot)
+            .expect("recover after MarkSent");
+
+        let mut replay_w = before.clone();
+        replay_w.status = Some(AgentStatus::Working);
+        replay_w.report_seq = working_seq;
+        let mut replay_d = before.clone();
+        replay_d.status = Some(AgentStatus::Done);
+        replay_d.report_seq = working_seq.saturating_add(1);
+        let replay_w_dec = eng2.evaluate_gate(&b.id, &replay_w);
+        let replay_d_dec = eng2.evaluate_gate(&b.id, &replay_d);
+
+        let mut fresh_w = before.clone();
+        fresh_w.status = Some(AgentStatus::Working);
+        fresh_w.report_seq = working_seq.saturating_add(1);
+        let mut fresh_d = before;
+        fresh_d.status = Some(AgentStatus::Done);
+        fresh_d.report_seq = working_seq.saturating_add(2);
+        let fresh_w_dec = eng2.evaluate_gate(&b.id, &fresh_w);
+        let fresh_d_dec = eng2.evaluate_gate(&b.id, &fresh_d);
+
+        state.remove_subscriber(&sub);
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(saw_verbatim.load(Ordering::Acquire));
+        assert_eq!(
+            res.outcome.attempt.outcome,
+            AttemptOutcome::UnknownAfterCrash
+        );
+        assert_eq!(
+            res.enter_report_seq, None,
+            "pre-Enter question refusal must submit ZERO Enter/CR"
+        );
+        assert!(working_seq > before_seq);
+        assert_eq!(
+            disk_att_seq,
+            Some(working_seq),
+            "persisted unknown attempt must retain latest same-job Working seq"
+        );
+        assert_eq!(
+            disk_hold_seq,
+            Some(working_seq),
+            "persisted TabHold must retain latest same-job Working seq"
+        );
+        assert!(matches!(replay_w_dec, Ok(GateDecision::Wait { .. })));
+        assert!(
+            matches!(replay_d_dec, Ok(GateDecision::Wait { .. })),
+            "replayed same-job W(working_seq)->D(working_seq+1) must stay Wait after MarkSent"
+        );
+        assert!(matches!(fresh_w_dec, Ok(GateDecision::Wait { .. })));
+        assert_eq!(
+            fresh_d_dec,
+            Ok(GateDecision::Allow {
+                live_job: before_job
+            })
+        );
+    }
 }
