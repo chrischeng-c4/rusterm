@@ -1440,6 +1440,9 @@ struct ManagedSession {
     id: SessionId,
     tab_id: String,
     origin: SessionOrigin,
+    /// Weak back-pointer used only to notify an active one-shot loop input-clear
+    /// watch after buffered human keys replay and the delivery lock is released.
+    daemon_state: std::sync::Weak<DaemonState>,
     child_born_us: Option<u64>,
     asked: Option<String>,
     workspace: String,
@@ -1552,6 +1555,12 @@ impl ManagedSession {
             }
         }
         *held = false;
+        drop(held);
+        if !replayed.is_empty() {
+            if let Some(state) = self.daemon_state.upgrade() {
+                state.maybe_notify_loop_input_clear(self.id);
+            }
+        }
         replayed
     }
 
@@ -2480,10 +2489,12 @@ fn run_loop_scheduler(
                 // At most one delivery per wake cycle, then re-evaluate fresh `now_ms`.
                 break 'deliver;
             }
-            if had_wait && !had_stop && !matches!(obs.box_state, crate::loops::BoxState::Empty) {
+            if had_wait && !matches!(obs.box_state, crate::loops::BoxState::Empty) {
                 // Register one-shot watch FIRST, then re-check the cheap box +
                 // half-written predicate without holding `wake_state` or daemon
                 // locks so a clear racing with registration never misses a wake.
+                // A sibling `GateDecision::Stop` on the same tab must NOT
+                // suppress watching a remaining valid `Wait` loop.
                 let watch_gen = shared.set_input_watch(session_id);
                 kept_watch_ids.insert(session_id);
                 if is_loop_input_box_clear(&session_ref) {
@@ -3437,6 +3448,7 @@ impl DaemonState {
             id,
             tab_id,
             origin,
+            daemon_state: Arc::downgrade(self),
             child_born_us,
             asked: req.asked,
             workspace: req.workspace.clone(),
