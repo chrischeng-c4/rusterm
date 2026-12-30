@@ -13730,6 +13730,7 @@ mod tests {
 
                 let dl = Instant::now() + Duration::from_secs(8);
                 let mut switched = false;
+                let mut switched_back = false;
                 while Instant::now() < dl && !dir.join("done").exists() {
                     if !switched && dir.join("switch_to_b").exists() {
                         let a_alive = matches!(children.0[0].try_wait(), Ok(None));
@@ -13747,6 +13748,23 @@ mod tests {
                         );
                         switched = true;
                         write_0600("ready_b", b"1");
+                    }
+                    if switched && !switched_back && dir.join("switch_to_a").exists() {
+                        let a_alive = matches!(children.0[0].try_wait(), Ok(None));
+                        let b_alive = matches!(children.0[1].try_wait(), Ok(None));
+                        assert!(
+                            a_alive && b_alive,
+                            "A and B must be alive before switch back to A (a={a_alive}, b={b_alive})"
+                        );
+                        safe_set_fg(pid_a);
+                        let a_still = matches!(children.0[0].try_wait(), Ok(None));
+                        let b_still = matches!(children.0[1].try_wait(), Ok(None));
+                        assert!(
+                            a_still && b_still,
+                            "A and B must remain alive after switch back to A (a={a_still}, b={b_still})"
+                        );
+                        switched_back = true;
+                        write_0600("ready_a_back", b"1");
                     }
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -20691,6 +20709,160 @@ while time.monotonic() < deadline:
         assert_eq!(
             added_events, 1,
             "human turn completion must emit exactly ONE StatusChanged event across 3 STATUS_INTERVALs (got {added_events})"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn human_submit_fg_aba_a_to_b_to_a_stays_unknown_even_after_a_working_done() {
+        use crate::loops::{LoopTabPort, QuestionState};
+        use std::os::unix::fs::DirBuilderExt;
+
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = fs::write(self.0.join("done"), b"1");
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static HFG_ABA_SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = (0..64)
+            .find_map(|_| {
+                let n = HFG_ABA_SEQ.fetch_add(1, Ordering::Relaxed);
+                let d = PathBuf::from(format!("/tmp/rhfg-aba-{}-{n}", std::process::id()));
+                match fs::DirBuilder::new().mode(0o700).create(&d) {
+                    Ok(()) => Some(d),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("create 0700 dir failed: {e}"),
+                }
+            })
+            .expect("alloc private hfg aba dir");
+        let _dir_guard = DirGuard(dir.clone());
+
+        let state = Arc::new(DaemonState::new());
+        let exe = std::env::current_exe().expect("current test exe");
+        let mut opts = SpawnOptions::new(&exe, &dir)
+            .args([
+                "--exact",
+                "daemon::tests::daemon_fg_switch_helper_entry",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("RUSTERM_TEST_FG_ROLE", "leader")
+            .env("RUSTERM_TEST_FG_DIR", &dir)
+            .env("RUSTERM_TEST_HOME", &dir)
+            .env("HOME", &dir)
+            .env("TMPDIR", &dir)
+            .env("PATH", "/usr/bin:/bin");
+        crate::home::Alone::alone(&mut opts);
+        let info = state
+            .spawn_session(SpawnSessionRequest {
+                binding: crate::profiles::Binding::default(),
+                workspace: "ws".into(),
+                options: WireSpawnOptions::from(&opts),
+                fallback: false,
+                asked: None,
+            })
+            .expect("spawn private fg leader");
+        state.set_loop_question_state(info.id, QuestionState::None);
+        let managed = state.get_managed(info.id).expect("managed");
+        let term = Arc::clone(managed.transport.terminal());
+        let port = state.loop_tab_port(info.id).expect("port");
+
+        let ready_dl = Instant::now() + Duration::from_secs(6);
+        while !dir.join("ready_a").exists() && Instant::now() < ready_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(dir.join("ready_a").exists(), "private job A must be ready");
+        let fg_a = term
+            .live_foreground_job()
+            .expect("kernel foreground job A must be live");
+
+        let (hook_hit_tx, hook_hit_rx) = std::sync::mpsc::sync_channel(1);
+        let (recorded_tx, recorded_rx) = std::sync::mpsc::sync_channel(1);
+        let dir_hook = dir.clone();
+        let term_hook = Arc::clone(&term);
+        term.set_test_before_human_submit_snapshot_hook(Some(Box::new(move || {
+            let a_dl = Instant::now() + Duration::from_secs(2);
+            while fs::read(dir_hook.join("a_got.bin")).unwrap_or_default() != b"x\r"
+                && Instant::now() < a_dl
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let a_bytes = fs::read(dir_hook.join("a_got.bin")).unwrap_or_default();
+            let _ = fs::write(dir_hook.join("switch_to_b"), b"1");
+            let b_dl = Instant::now() + Duration::from_secs(4);
+            while !dir_hook.join("ready_b").exists() && Instant::now() < b_dl {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let ready_b = dir_hook.join("ready_b").exists();
+            let fg_b = term_hook.live_foreground_job();
+            let _ = hook_hit_tx.try_send((a_bytes, ready_b, fg_b));
+        })));
+        term.set_test_after_human_submit_recorded_hook(Some(Box::new(move || {
+            let _ = recorded_tx.try_send(());
+        })));
+
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"x\r"),
+            DaemonResponse::Ok
+        ));
+        let (a_bytes, ready_b, fg_b_opt) = hook_hit_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("before_human_submit_snapshot_hook must fire");
+        assert!(ready_b, "helper must confirm ready_b after switch A -> B");
+        let fg_b = fg_b_opt.expect("kernel foreground job B must be live");
+        recorded_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("after_human_submit_recorded_hook must confirm phase committed");
+
+        // B emits Working -> Done; must NOT clear A's human turn.
+        state.test_apply_osc_status(info.id, "state=working:app=claude-code", Some(fg_b.0));
+        state.test_apply_osc_status(info.id, "state=done:app=claude-code", Some(fg_b.0));
+        let completed_after_b = port.observe().previous_turn_completed;
+        let b_bytes = fs::read(dir.join("b_got.bin")).unwrap_or_default();
+
+        // Switch foreground BACK to still-alive job A (`B -> A`).
+        fs::write(dir.join("switch_to_a"), b"1").expect("request switch back to A");
+        let back_dl = Instant::now() + Duration::from_secs(4);
+        while !dir.join("ready_a_back").exists() && Instant::now() < back_dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let ready_a_back = dir.join("ready_a_back").exists();
+        let fg_a_back = term.live_foreground_job();
+
+        // A emits fresh Working -> Done. Because pre_job (A) != post_job (B)
+        // across the human submit write, the turn is UNKNOWN and even A's fresh
+        // Working -> Done MUST NOT clear it.
+        state.test_apply_osc_status(info.id, "state=working:app=claude-code", Some(fg_a.0));
+        state.test_apply_osc_status(info.id, "state=done:app=claude-code", Some(fg_a.0));
+        let completed_after_a_return = port.observe().previous_turn_completed;
+        state.shutdown();
+
+        assert_eq!(a_bytes, b"x\r", "job A must have received exact `x\\r`");
+        assert_ne!(
+            fg_b, fg_a,
+            "job B must have a distinct (pgid, birth) from job A"
+        );
+        assert!(b_bytes.is_empty(), "job B must receive ZERO bytes");
+        assert!(
+            !completed_after_b,
+            "job B Working->Done must NOT clear A's human turn"
+        );
+        assert!(
+            ready_a_back,
+            "helper must confirm ready_a_back after switching B -> A"
+        );
+        assert_eq!(
+            fg_a_back,
+            Some(fg_a),
+            "switched-back foreground job must be the exact same still-alive job A"
+        );
+        assert!(
+            !completed_after_a_return,
+            "pre_job (A) != post_job (B) makes this human turn UNKNOWN; even A's fresh Working->Done must NOT clear it"
         );
     }
 }
