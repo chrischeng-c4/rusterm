@@ -379,6 +379,8 @@ pub enum ReceiptError {
     IdempotencyConflict,
     StoreUnavailable,
     StoreCorrupt,
+    StorePostCommitFailure,
+    StoreOutcomeUnknown,
     NotFound,
 }
 

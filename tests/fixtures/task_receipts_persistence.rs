@@ -1,15 +1,22 @@
 //! Standalone persistence acceptance fixture for #503 task receipts.
 //!
 //! Designed to be placed at `tests/task_receipts_persistence.rs` inside a
-//! temporary combined checkout without altering `Cargo.toml` or existing tests.
-//! On the current `MemoryStore` backend, the reopen and multi-handle tests are
-//! expected to fail (RED), proving persistence is not yet wired.
+//! temporary combined checkout with #502's `rusterm::local_store` without
+//! altering `Cargo.toml` or existing tests.
+//! The three persistence/reopen/isolation tests exercise `PersistentReceiptStore`
+//! directly; the fourth test retains explicit `MemoryStore::new()` fault controls
+//! (`set_corrupt` / `set_unavailable`).
 
 #[path = "support/home.rs"]
 mod home;
 
+use rusterm::local_store;
+
 #[path = "../src/task_receipts/mod.rs"]
 mod task_receipts;
+
+#[path = "../src/task_receipts/persistent.rs"]
+mod persistent;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -19,6 +26,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
+use persistent::PersistentReceiptStore;
 use task_receipts::evaluator::{
     evaluate_candidates, AgentLiveState, FakeTerminalOwner, InputBoxState, LiveTabSnapshot,
 };
@@ -56,19 +64,33 @@ impl Drop for TempDir {
     }
 }
 
-/// Real backend factory under test.
-/// Currently backed solely by `MemoryStore::new()`; the persistence green phase
-/// swaps only these factory functions to the RSQLite adapter without changing assertions.
-fn init_backend(_db_dir: &Path) -> MemoryStore {
-    MemoryStore::new()
+fn ensure_private_db_dir(db_dir: &Path) {
+    fs::create_dir_all(db_dir).expect("create db dir");
+    fs::set_permissions(db_dir, fs::Permissions::from_mode(0o700)).expect("chmod db dir 0700");
 }
 
-fn reopen_backend(_db_dir: &Path) -> MemoryStore {
-    MemoryStore::new()
+/// Real persistent backend factory under test (#502 `local_store` + #503 adapter).
+fn init_backend(db_dir: &Path) -> PersistentReceiptStore {
+    ensure_private_db_dir(db_dir);
+    let store = PersistentReceiptStore::init_new(db_dir.to_path_buf())
+        .expect("init persistent receipt store");
+    assert_eq!(
+        store.handle().spec().engine,
+        local_store::EngineKind::Rsqlite
+    );
+    assert_eq!(store.handle().spec().dir, db_dir);
+    assert_eq!(store.handle().spec().db_file, persistent::DB_FILE);
+    store
 }
 
-fn open_second_handle(_db_dir: &Path) -> MemoryStore {
-    MemoryStore::new()
+fn reopen_backend(db_dir: &Path) -> PersistentReceiptStore {
+    PersistentReceiptStore::open_existing(db_dir.to_path_buf())
+        .expect("reopen persistent receipt store")
+}
+
+fn open_second_handle(db_dir: &Path) -> PersistentReceiptStore {
+    PersistentReceiptStore::open_existing(db_dir.to_path_buf())
+        .expect("open second persistent receipt store handle")
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -512,7 +534,7 @@ fn corrupt_or_unavailable_backend_retains_entire_batch() {
     let tb = binding("tab-f1", AgentKind::Claude, 5, "conv-f1");
     let tab = live_tab("default", "ws-f", "tab-console", &tb, &work_dir);
     let owner = Arc::new(FakeTerminalOwner::new(vec![tab.clone()], Vec::new()));
-    let store = init_backend(&db_dir);
+    let store = MemoryStore::new();
     store.set_corrupt(true);
     let svc_corrupt = TaskReceiptService::new_with_live_resolver(
         store,
@@ -523,7 +545,7 @@ fn corrupt_or_unavailable_backend_retains_entire_batch() {
     assert_eq!(snap_corrupt.store_error, Some(ReceiptError::StoreCorrupt));
     assert!(snap_corrupt.eligible.is_empty());
 
-    let unavail_store = init_backend(&db_dir);
+    let unavail_store = MemoryStore::new();
     unavail_store.set_unavailable(true);
     let svc_unavail = TaskReceiptService::new_with_live_resolver(
         unavail_store,
