@@ -11,10 +11,15 @@ mod home;
 
 use rusterm::loops::{
     AgentStatus, AttemptOutcome, AttemptSource, BoxState, CallerContext, EnterConfirm,
-    GateDecision, JobIdentity, LoopBinding, LoopEngine, LoopError, LoopSnapshot, LoopStore,
-    NewLoopSpec, PreEnterObservation, QuestionState, SnapshotLoadResult, TabObservation,
-    MAX_LOOPS_PER_TAB, MIN_INTERVAL_MS,
+    FileLoopStore, GateDecision, JobIdentity, LoopBinding, LoopEngine, LoopError, LoopRecord,
+    LoopSnapshot, LoopStore, NewLoopSpec, PreEnterObservation, QuestionState, SnapshotLoadResult,
+    TabObservation, MAX_LOOPS_PER_TAB, MIN_INTERVAL_MS,
 };
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const CHANNEL: &str = "rusterm";
@@ -35,12 +40,15 @@ impl LoopStore for MemoryStore {
 
     fn load(&self) -> Result<SnapshotLoadResult, LoopError> {
         Ok(SnapshotLoadResult {
-            snapshot: self.last.lock().expect("lock").clone().unwrap_or_else(|| {
-                LoopSnapshot {
+            snapshot: self
+                .last
+                .lock()
+                .expect("lock")
+                .clone()
+                .unwrap_or_else(|| LoopSnapshot {
                     version: 2,
                     ..LoopSnapshot::default()
-                }
-            }),
+                }),
             corrupt_backup: None,
             warning: None,
         })
@@ -209,13 +217,23 @@ fn active_delivery_ticket_and_barrier_are_isolated_per_profile_on_same_tab_uuid(
     let obs_b = obs(PROFILE_B, 2, "conv-b", 5);
 
     let ticket_a = engine
-        .begin_delivery(&rec_a.id, AttemptSource::Scheduled, &obs_a, MIN_INTERVAL_MS, &store)
+        .begin_delivery(
+            &rec_a.id,
+            AttemptSource::Scheduled,
+            &obs_a,
+            MIN_INTERVAL_MS,
+            &store,
+        )
         .expect("begin delivery A");
     let ticket_b = engine
-        .begin_delivery(&rec_b.id, AttemptSource::Scheduled, &obs_b, MIN_INTERVAL_MS, &store)
-        .expect(
-            "active ticket for Profile A must NOT reject Profile B sharing the same tab UUID",
-        );
+        .begin_delivery(
+            &rec_b.id,
+            AttemptSource::Scheduled,
+            &obs_b,
+            MIN_INTERVAL_MS,
+            &store,
+        )
+        .expect("active ticket for Profile A must NOT reject Profile B sharing the same tab UUID");
 
     let job_a = obs_a.live_job.expect("job_a");
     let job_b = obs_b.live_job.expect("job_b");
@@ -273,7 +291,13 @@ fn pause_and_remove_affect_only_target_profile_loop_on_same_tab_uuid() {
 
     let obs_b = obs(PROFILE_B, 2, "conv-b", 7);
     let ticket_b = engine
-        .begin_delivery(&rec_b.id, AttemptSource::Scheduled, &obs_b, MIN_INTERVAL_MS, &store)
+        .begin_delivery(
+            &rec_b.id,
+            AttemptSource::Scheduled,
+            &obs_b,
+            MIN_INTERVAL_MS,
+            &store,
+        )
         .expect("begin delivery B");
 
     engine.pause(&rec_a.id).expect("pause A");
@@ -295,4 +319,213 @@ fn pause_and_remove_affect_only_target_profile_loop_on_same_tab_uuid() {
         )
         .expect("finish B must not be invalidated by pause/remove of Profile A");
     assert_eq!(out_b.attempt.outcome, AttemptOutcome::Delivered);
+}
+
+static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct PrivateDir(PathBuf);
+
+impl PrivateDir {
+    fn new(label: &str) -> Self {
+        let dir = (0..64)
+            .find_map(|_| {
+                let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+                let d = PathBuf::from(format!("/tmp/lpi-{}-{label}-{n}", std::process::id()));
+                match fs::DirBuilder::new().mode(0o700).create(&d) {
+                    Ok(()) => Some(d),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("create 0700 dir failed: {e}"),
+                }
+            })
+            .expect("allocate unique /tmp dir within 64 attempts");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_0600_new(path: &Path, bytes: &[u8]) {
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .expect("create_new 0600 file");
+    f.write_all(bytes).expect("write 0600 file");
+}
+
+#[test]
+fn restore_b_succeeds_after_a_fills_same_tab_uuid_to_cap() {
+    let mut engine = LoopEngine::new();
+    let rec_b = engine
+        .add(&caller(PROFILE_B), spec(PROFILE_B, "conv-b", "b-0"), 0)
+        .expect("add B on empty engine");
+    let removed_b = engine.remove(&rec_b.id).expect("remove B");
+
+    for i in 0..MAX_LOOPS_PER_TAB {
+        engine
+            .add(
+                &caller(PROFILE_A),
+                spec(PROFILE_A, "conv-a", &format!("a-{i}")),
+                0,
+            )
+            .expect("add A within cap");
+    }
+
+    engine
+        .restore(removed_b, 1_000)
+        .expect("restore(B) must succeed even when Profile A already has 20 loops on SHARED_TAB");
+}
+
+fn build_21_unique_records() -> Vec<LoopRecord> {
+    let mut engine_a = LoopEngine::new();
+    let mut records: Vec<LoopRecord> = Vec::with_capacity(MAX_LOOPS_PER_TAB + 1);
+    for i in 0..MAX_LOOPS_PER_TAB {
+        let mut r = engine_a
+            .add(
+                &caller(PROFILE_A),
+                spec(PROFILE_A, "conv-a", &format!("a-{i}")),
+                0,
+            )
+            .expect("add A record");
+        r.id = format!("loop-a-{i}");
+        assert!(r.attempts.is_empty());
+        records.push(r);
+    }
+
+    let mut engine_b = LoopEngine::new();
+    let mut rec_b = engine_b
+        .add(&caller(PROFILE_B), spec(PROFILE_B, "conv-b", "b-0"), 0)
+        .expect("add B record");
+    rec_b.id = "loop-b-0".into();
+    assert!(rec_b.attempts.is_empty());
+    records.push(rec_b);
+    records
+}
+
+#[test]
+fn load_and_recover_21_records_across_two_profiles_sharing_tab_uuid() {
+    let records = build_21_unique_records();
+    assert_eq!(records.len(), MAX_LOOPS_PER_TAB + 1);
+
+    // 1. v1 bare Vec<LoopRecord>
+    let dir_v1 = PrivateDir::new("v1");
+    let path_v1 = dir_v1.path().join("loops.json");
+    let bytes_v1 = serde_json::to_vec(&records).expect("serialize v1 bare Vec");
+    write_0600_new(&path_v1, &bytes_v1);
+    let loaded_v1 = FileLoopStore::new(&path_v1)
+        .load()
+        .expect("v1 bare Vec with 20(A)+1(B) on same UUID must load cleanly");
+    assert_eq!(loaded_v1.snapshot.version, 1, "must preserve v1 version");
+    assert_eq!(loaded_v1.snapshot.records.len(), MAX_LOOPS_PER_TAB + 1);
+    assert!(
+        loaded_v1.corrupt_backup.is_none(),
+        "valid 21-record v1 file must NOT be backed up as corrupt"
+    );
+    assert_eq!(
+        fs::read(&path_v1).expect("read v1 after"),
+        bytes_v1,
+        "valid v1 file bytes must stay untouched"
+    );
+    let mut engine_v1 = LoopEngine::new();
+    engine_v1
+        .recover_after_restart(loaded_v1.snapshot)
+        .expect("recover_after_restart must accept 20(A)+1(B) v1 snapshot");
+    assert_eq!(engine_v1.list().len(), MAX_LOOPS_PER_TAB + 1);
+
+    // 2. v2 LoopSnapshot
+    let dir_v2 = PrivateDir::new("v2");
+    let path_v2 = dir_v2.path().join("loops.json");
+    let snap_v2 = LoopSnapshot {
+        version: 2,
+        records,
+        tab_holds: Vec::new(),
+        tab_barriers: Vec::new(),
+    };
+    let bytes_v2 = serde_json::to_vec(&snap_v2).expect("serialize v2 snapshot");
+    write_0600_new(&path_v2, &bytes_v2);
+    let loaded_v2 = FileLoopStore::new(&path_v2)
+        .load()
+        .expect("v2 snapshot with 20(A)+1(B) on same UUID must load cleanly");
+    assert_eq!(loaded_v2.snapshot.version, 2, "must preserve v2 version");
+    assert_eq!(loaded_v2.snapshot.records.len(), MAX_LOOPS_PER_TAB + 1);
+    assert!(
+        loaded_v2.corrupt_backup.is_none(),
+        "valid 21-record v2 file must NOT be backed up as corrupt"
+    );
+    assert_eq!(
+        fs::read(&path_v2).expect("read v2 after"),
+        bytes_v2,
+        "valid v2 file bytes must stay untouched"
+    );
+    let mut engine_v2 = LoopEngine::new();
+    engine_v2
+        .recover_after_restart(loaded_v2.snapshot)
+        .expect("recover_after_restart must accept 20(A)+1(B) v2 snapshot");
+    assert_eq!(engine_v2.list().len(), MAX_LOOPS_PER_TAB + 1);
+}
+
+#[test]
+fn ambiguous_on_tab_closed_leaves_both_profiles_and_b_in_flight_intact() {
+    let mut engine = LoopEngine::new();
+    let store = MemoryStore::default();
+    let rec_a = engine
+        .add(&caller(PROFILE_A), spec(PROFILE_A, "conv-a", "a"), 0)
+        .expect("add A");
+    let rec_b = engine
+        .add(&caller(PROFILE_B), spec(PROFILE_B, "conv-b", "b"), 0)
+        .expect("add B");
+
+    let obs_b = obs(PROFILE_B, 2, "conv-b", 9);
+    let ticket_b = engine
+        .begin_delivery(
+            &rec_b.id,
+            AttemptSource::Scheduled,
+            &obs_b,
+            MIN_INTERVAL_MS,
+            &store,
+        )
+        .expect("begin delivery B");
+
+    // Ambiguous close (no profile parameter) sharing SHARED_TAB must NOT drop either record.
+    let closed = engine.on_tab_closed(SHARED_TAB);
+    assert!(
+        closed.is_empty(),
+        "ambiguous on_tab_closed without profile must NOT remove records sharing UUID across profiles (got {closed:?})"
+    );
+    assert!(engine.get(&rec_a.id).is_some(), "Profile A must remain");
+    assert!(engine.get(&rec_b.id).is_some(), "Profile B must remain");
+
+    let out_b = engine
+        .finish_delivery_with_confirm(
+            ticket_b,
+            &pre_enter(PROFILE_B, "conv-b", obs_b.live_job.expect("job_b")),
+            true,
+            Vec::new(),
+            MIN_INTERVAL_MS,
+            &store,
+            || EnterConfirm::Confirmed,
+        )
+        .expect("B in-flight ticket must still complete after ambiguous close");
+    assert_eq!(out_b.attempt.outcome, AttemptOutcome::Delivered);
+
+    // Single-scope control: closing a UUID owned by only one profile still closes it.
+    let single_tab = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let mut single_spec = spec(PROFILE_A, "conv-single", "single");
+    single_spec.binding.tab_id = single_tab.into();
+    let rec_single = engine
+        .add(&caller(PROFILE_A), single_spec, 0)
+        .expect("add single-scope record");
+    let closed_single = engine.on_tab_closed(single_tab);
+    assert_eq!(closed_single.len(), 1);
+    assert_eq!(closed_single[0].id, rec_single.id);
+    assert!(engine.get(&rec_single.id).is_none());
 }
