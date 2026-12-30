@@ -41,6 +41,11 @@ pub fn run_stdio() -> i32 {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_NEXT_MAIL_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 const MAX_MAIL_WORKERS: usize = 8;
 
 struct MailTask {
@@ -193,75 +198,86 @@ impl MailCalls {
 
         if spawn_worker {
             let calls = self.clone();
-            let _ = std::thread::Builder::new()
-                .name("mail-mcp-worker".into())
-                .spawn_scoped(scope, move || loop {
-                    let task = {
-                        let mut state = calls.lock();
-                        loop {
-                            if let Some(task) = state.queue.pop_front() {
-                                break Some(task);
+            #[cfg(test)]
+            let inject_spawn_fail = FAIL_NEXT_MAIL_SPAWN.with(|slot| slot.replace(false));
+            #[cfg(not(test))]
+            let inject_spawn_fail = false;
+            let _ = if inject_spawn_fail {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "injected mail worker spawn failure",
+                ))
+            } else {
+                std::thread::Builder::new()
+                    .name("mail-mcp-worker".into())
+                    .spawn_scoped(scope, move || loop {
+                        let task = {
+                            let mut state = calls.lock();
+                            loop {
+                                if let Some(task) = state.queue.pop_front() {
+                                    break Some(task);
+                                }
+                                if state.closed {
+                                    break None;
+                                }
+                                state = calls
+                                    .0
+                                     .1
+                                    .wait(state)
+                                    .unwrap_or_else(PoisonError::into_inner);
                             }
-                            if state.closed {
-                                break None;
-                            }
-                            state = calls
-                                .0
-                                 .1
-                                .wait(state)
-                                .unwrap_or_else(PoisonError::into_inner);
-                        }
-                    };
-                    let Some(task) = task else {
-                        break;
-                    };
-                    let outcome = if task.cancel.is_cancelled() {
-                        Ok(None)
-                    } else {
-                        let mut patience = Patience::of_a_tool();
-                        crate::caller::ask_cancellable(
-                            &task.socket,
-                            task.rpc_method,
-                            Value::Object(task.args_obj),
-                            &mut patience,
-                            &task.cancel,
-                        )
-                    };
-                    {
-                        let mut state = calls.lock();
-                        if state
-                            .in_flight
-                            .get(&task.key)
-                            .is_some_and(|(seq, _)| *seq == task.seq)
+                        };
+                        let Some(task) = task else {
+                            break;
+                        };
+                        let outcome = if task.cancel.is_cancelled() {
+                            Ok(None)
+                        } else {
+                            let mut patience = Patience::of_a_tool();
+                            crate::caller::ask_cancellable(
+                                &task.socket,
+                                task.rpc_method,
+                                Value::Object(task.args_obj),
+                                &mut patience,
+                                &task.cancel,
+                            )
+                        };
                         {
-                            state.in_flight.remove(&task.key);
-                        }
-                    }
-                    let result = match outcome {
-                        Ok(None) => continue,
-                        Ok(Some(result)) => {
-                            if result.get("ok").and_then(Value::as_bool) == Some(false) {
-                                let text = serde_json::to_string_pretty(&result)
-                                    .unwrap_or_else(|_| result.to_string());
-                                let mut err_val = tool_error(&text);
-                                err_val["structuredContent"] = result;
-                                err_val
-                            } else {
-                                let text = serde_json::to_string_pretty(&result)
-                                    .unwrap_or_else(|_| result.to_string());
-                                json!({
-                                    "content": [{ "type": "text", "text": text }],
-                                    "isError": false
-                                })
+                            let mut state = calls.lock();
+                            if state
+                                .in_flight
+                                .get(&task.key)
+                                .is_some_and(|(seq, _)| *seq == task.seq)
+                            {
+                                state.in_flight.remove(&task.key);
                             }
                         }
-                        Err(err) => tool_error_result(&err),
-                    };
-                    if ask::write(writer, &jsonrpc_result(task.id, result)).is_err() {
-                        calls.cancel_all();
-                        break;
-                    }
-                });
+                        let result = match outcome {
+                            Ok(None) => continue,
+                            Ok(Some(result)) => {
+                                if result.get("ok").and_then(Value::as_bool) == Some(false) {
+                                    let text = serde_json::to_string_pretty(&result)
+                                        .unwrap_or_else(|_| result.to_string());
+                                    let mut err_val = tool_error(&text);
+                                    err_val["structuredContent"] = result;
+                                    err_val
+                                } else {
+                                    let text = serde_json::to_string_pretty(&result)
+                                        .unwrap_or_else(|_| result.to_string());
+                                    json!({
+                                        "content": [{ "type": "text", "text": text }],
+                                        "isError": false
+                                    })
+                                }
+                            }
+                            Err(err) => tool_error_result(&err),
+                        };
+                        if ask::write(writer, &jsonrpc_result(task.id, result)).is_err() {
+                            calls.cancel_all();
+                            break;
+                        }
+                    })
+            };
         }
         true
     }
@@ -1670,6 +1686,895 @@ mod tests {
         assert!(
             closed.is_ok(),
             "matching notifications/cancelled for requestId 10 must stop waiting on control socket"
+        );
+    }
+
+    struct FailNextSpawnGuard;
+
+    impl FailNextSpawnGuard {
+        fn arm() -> Self {
+            FAIL_NEXT_MAIL_SPAWN.with(|slot| slot.set(true));
+            Self
+        }
+    }
+
+    impl Drop for FailNextSpawnGuard {
+        fn drop(&mut self) {
+            FAIL_NEXT_MAIL_SPAWN.with(|slot| slot.set(false));
+        }
+    }
+
+    fn spawn_multi_peer(
+        sock_path: PathBuf,
+        reply_with: Option<Arc<dyn Fn(usize, &Value) -> Option<Value> + Send + Sync>>,
+    ) -> (
+        mpsc::Receiver<String>,
+        mpsc::Receiver<()>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        ServerGuard,
+    ) {
+        let listener = UnixListener::bind(&sock_path).expect("bind synthetic control socket");
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_bg = Arc::clone(&accepted);
+        let (seen_tx, seen_rx) = mpsc::sync_channel::<String>(16);
+        let (closed_tx, closed_rx) = mpsc::sync_channel::<()>(16);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+
+        let server_thread = std::thread::Builder::new()
+            .name("mcp-mail-multi-peer".into())
+            .spawn(move || {
+                let deadline = Instant::now() + WAIT_LIMIT;
+                let mut idx = 0usize;
+                let mut released = false;
+                loop {
+                    if stop_bg.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                        return;
+                    }
+                    let stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => return,
+                    };
+                    idx += 1;
+                    accepted_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                    let mut reader = io::BufReader::new(stream.try_clone().expect("clone stream"));
+                    let mut req_line = String::new();
+                    let read_ok = loop {
+                        if stop_bg.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                            return;
+                        }
+                        match reader.read_line(&mut req_line) {
+                            Ok(0) => break false,
+                            Ok(_) => break true,
+                            Err(err)
+                                if err.kind() == io::ErrorKind::WouldBlock
+                                    || err.kind() == io::ErrorKind::TimedOut =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break false,
+                        }
+                    };
+                    if !read_ok {
+                        let _ = closed_tx.try_send(());
+                        continue;
+                    }
+                    let req: Value =
+                        serde_json::from_str(req_line.trim()).expect("parse control req");
+                    let method = req["method"].as_str().unwrap_or_default().to_owned();
+                    let _ = seen_tx.try_send(method);
+
+                    if let Some(ref responder) = reply_with {
+                        if let Some(resp) = responder(idx, &req) {
+                            let mut line = resp.to_string();
+                            line.push('\n');
+                            let _ = (&stream).write_all(line.as_bytes());
+                            continue;
+                        }
+                    }
+
+                    // Hold open until released or peer closes.
+                    let mut probe = [0u8; 1];
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+                    loop {
+                        if stop_bg.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                            return;
+                        }
+                        if released || release_rx.try_recv().is_ok() {
+                            released = true;
+                            let resp = json!({
+                                "id": req["id"],
+                                "ok": true,
+                                "result": { "messages": [], "held_seq": idx }
+                            });
+                            let mut line = resp.to_string();
+                            line.push('\n');
+                            let _ = (&stream).write_all(line.as_bytes());
+                            break;
+                        }
+                        match (&stream).read(&mut probe) {
+                            Ok(0) => {
+                                let _ = closed_tx.try_send(());
+                                break;
+                            }
+                            Err(err)
+                                if err.kind() == io::ErrorKind::WouldBlock
+                                    || err.kind() == io::ErrorKind::TimedOut =>
+                            {
+                                continue;
+                            }
+                            Err(_) => {
+                                let _ = closed_tx.try_send(());
+                                break;
+                            }
+                            Ok(_) => continue,
+                        }
+                    }
+                }
+            })
+            .expect("spawn synthetic multi peer");
+        let guard = ServerGuard {
+            stop,
+            release_tx,
+            thread: Some(server_thread),
+        };
+        (seen_rx, closed_rx, accepted, guard)
+    }
+
+    fn spawn_serve(
+        sock_path: PathBuf,
+    ) -> (
+        mpsc::SyncSender<String>,
+        mpsc::Receiver<Value>,
+        mpsc::Receiver<io::Result<()>>,
+    ) {
+        spawn_serve_inner(sock_path, false)
+    }
+
+    fn spawn_serve_inner(
+        sock_path: PathBuf,
+        fail_first_mail_spawn: bool,
+    ) -> (
+        mpsc::SyncSender<String>,
+        mpsc::Receiver<Value>,
+        mpsc::Receiver<io::Result<()>>,
+    ) {
+        spawn_serve_with_ask(sock_path, fail_first_mail_spawn, None)
+    }
+
+    fn spawn_serve_with_ask(
+        sock_path: PathBuf,
+        fail_first_mail_spawn: bool,
+        ask_runner: Option<Arc<ask::AskRunnerHook>>,
+    ) -> (
+        mpsc::SyncSender<String>,
+        mpsc::Receiver<Value>,
+        mpsc::Receiver<io::Result<()>>,
+    ) {
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<String>(32);
+        let (stdout_tx, stdout_rx) = mpsc::sync_channel::<Value>(32);
+        let (served_tx, served_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        std::thread::Builder::new()
+            .name("mcp-serve-io-case".into())
+            .spawn(move || {
+                let _fail_guard = fail_first_mail_spawn.then(FailNextSpawnGuard::arm);
+                let _ask_guard = ask_runner.map(ask::AskRunnerGuard::install);
+                let reader = io::BufReader::new(ChannelReader {
+                    rx: stdin_rx,
+                    buf: VecDeque::new(),
+                });
+                let writer = ChannelWriter {
+                    tx: stdout_tx,
+                    partial: Vec::new(),
+                };
+                let _ = served_tx.try_send(serve_io(reader, writer, &sock_path));
+            })
+            .expect("spawn serve_io");
+        (stdin_tx, stdout_rx, served_rx)
+    }
+
+    #[test]
+    fn mail_worker_spawn_failure_returns_not_done_and_allows_retry() {
+        let dir = ShortTempDir::new("mcp-mail-spw");
+        let sock_path = dir.path().join("c.sock");
+        let responder = Arc::new(|_idx: usize, req: &Value| {
+            Some(json!({
+                "id": req["id"],
+                "ok": true,
+                "result": { "messages": [] }
+            }))
+        });
+        let (_seen_rx, _closed_rx, accepted, guard) =
+            spawn_multi_peer(sock_path.clone(), Some(responder));
+        let (stdin_tx, stdout_rx, served_rx) = spawn_serve_inner(sock_path, true);
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_list", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send first mail call");
+
+        let first = stdout_rx.recv_timeout(WAIT_LIMIT);
+        let Ok(first) = first else {
+            drop(stdin_tx);
+            let _ = served_rx.recv_timeout(WAIT_LIMIT);
+            drop(guard);
+            panic!(
+                "spawn_scoped failure must immediately return explicit NotDone instead of hanging"
+            );
+        };
+        assert_eq!(first["id"], json!(1));
+        assert_eq!(first["result"]["isError"], json!(true));
+        assert_eq!(
+            first["result"]["structuredContent"]["outcome"],
+            json!("not_done")
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "failed worker spawn must perform no external socket action"
+        );
+
+        // Second request must be able to spawn the worker and succeed cleanly.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_list", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send second mail call");
+        let second = stdout_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("second mail call must succeed after spawn failure recovery");
+        assert_eq!(second["id"], json!(2));
+        assert_eq!(second["result"]["isError"], json!(false));
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        drop(stdin_tx);
+        let _ = served_rx.recv_timeout(WAIT_LIMIT);
+        drop(guard);
+    }
+
+    #[test]
+    fn mail_and_ask_sharing_inflight_id_rejects_second_without_rpc() {
+        let dir = ShortTempDir::new("mcp-mail-id");
+        let sock_path = dir.path().join("c.sock");
+        let responder = Arc::new(|idx: usize, req: &Value| {
+            // Hold the very first mail.list unanswered; answer subsequent ones immediately.
+            if idx == 1 {
+                None
+            } else {
+                Some(json!({
+                    "id": req["id"],
+                    "ok": true,
+                    "result": { "messages": [], "seq": idx }
+                }))
+            }
+        });
+        let (seen_rx, closed_rx, accepted, guard) =
+            spawn_multi_peer(sock_path.clone(), Some(responder));
+        let ask_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ask_calls_hook = Arc::clone(&ask_calls);
+        let ask_runner: Arc<ask::AskRunnerHook> = Arc::new(move |_input, cancel| {
+            ask_calls_hook.fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + WAIT_LIMIT;
+            while Instant::now() < deadline {
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err("fake ask runner timed out".into())
+        });
+        let (stdin_tx, stdout_rx, served_rx) =
+            spawn_serve_with_ask(sock_path, false, Some(ask_runner));
+
+        // 1. Start mail.list with id 43 (held open on peer).
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 43,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_list", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send mail call 43");
+        assert_eq!(
+            seen_rx
+                .recv_timeout(WAIT_LIMIT)
+                .expect("peer must receive mail.list 43"),
+            "mail.list"
+        );
+
+        // 2. Send rusterm_ask_user sharing the same in-flight id 43.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 43,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "rusterm_ask_user",
+                        "arguments": {
+                            "questions": [{
+                                "name": "q1",
+                                "question": "pick one",
+                                "options": [{"label": "a"}, {"label": "b"}]
+                            }]
+                        }
+                    }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send colliding ask call 43");
+
+        let colliding = stdout_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("colliding ask call must get immediate rejection");
+        let is_duplicate_err = colliding["id"] == json!(43)
+            && colliding["error"]["code"] == json!(ERR_INVALID_REQUEST);
+        if !is_duplicate_err {
+            let _ = guard.release_tx.try_send(());
+            drop(stdin_tx);
+            let _ = served_rx.recv_timeout(WAIT_LIMIT);
+            drop(guard);
+            panic!(
+                "expected ERR_INVALID_REQUEST when ask shares in-flight id 43 with mail (ask_calls={}), got: {colliding}",
+                ask_calls.load(Ordering::SeqCst)
+            );
+        }
+        assert_eq!(
+            ask_calls.load(Ordering::SeqCst),
+            0,
+            "colliding ask call must never invoke ask runner / RPC"
+        );
+
+        // 3. Wrong-id cancel must not disturb mail 43.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "requestId": 999 }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send wrong-id cancel");
+        assert!(closed_rx.try_recv().is_err());
+
+        // 4. Matching cancel stops mail 43 once.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "requestId": 43 }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send matching cancel");
+        closed_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("matching cancel must close mail 43 socket");
+
+        // 5. Reusing id 43 after completion/cancellation succeeds cleanly.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 43,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_list", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("reuse id 43");
+        let reused = stdout_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("reused id 43 must succeed");
+        assert_eq!(reused["id"], json!(43));
+        assert_eq!(reused["result"]["isError"], json!(false));
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+
+        drop(stdin_tx);
+        let _ = served_rx.recv_timeout(WAIT_LIMIT);
+        drop(guard);
+    }
+
+    #[test]
+    fn ask_and_mail_sharing_inflight_id_rejects_second_without_rpc() {
+        let dir = ShortTempDir::new("mcp-ask-id");
+        let sock_path = dir.path().join("c.sock");
+        let responder = Arc::new(|_idx: usize, req: &Value| {
+            Some(json!({
+                "id": req["id"],
+                "ok": true,
+                "result": { "messages": [] }
+            }))
+        });
+        let (_seen_rx, _closed_rx, accepted, guard) =
+            spawn_multi_peer(sock_path.clone(), Some(responder));
+
+        let (ask_seen_tx, ask_seen_rx) = mpsc::sync_channel::<()>(1);
+        let (ask_cancelled_tx, ask_cancelled_rx) = mpsc::sync_channel::<()>(1);
+        let ask_runner: Arc<ask::AskRunnerHook> = Arc::new(move |_input, cancel| {
+            let _ = ask_seen_tx.try_send(());
+            let deadline = Instant::now() + WAIT_LIMIT;
+            while Instant::now() < deadline {
+                if cancel.is_cancelled() {
+                    let _ = ask_cancelled_tx.try_send(());
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err("fake ask runner timed out".into())
+        });
+        let (stdin_tx, stdout_rx, served_rx) =
+            spawn_serve_with_ask(sock_path, false, Some(ask_runner));
+
+        // 1. Start rusterm_ask_user with id 44 (held by injected fake runner).
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 44,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "rusterm_ask_user",
+                        "arguments": {
+                            "questions": [{
+                                "name": "q1",
+                                "question": "pick one",
+                                "options": [{"label": "a"}, {"label": "b"}]
+                            }]
+                        }
+                    }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send ask call 44");
+        ask_seen_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("fake ask runner must hold id 44");
+
+        // 2. Send mail.list sharing the same in-flight id 44.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 44,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_list", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send colliding mail call 44");
+
+        let colliding = stdout_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("colliding mail call must get immediate rejection");
+        let is_duplicate_err = colliding["id"] == json!(44)
+            && colliding["error"]["code"] == json!(ERR_INVALID_REQUEST);
+        if !is_duplicate_err {
+            drop(stdin_tx);
+            let _ = served_rx.recv_timeout(WAIT_LIMIT);
+            drop(guard);
+            panic!(
+                "expected ERR_INVALID_REQUEST when mail shares in-flight id 44 with ask (accepted={}), got: {colliding}",
+                accepted.load(Ordering::SeqCst)
+            );
+        }
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "colliding mail call must perform zero socket RPCs"
+        );
+
+        // 3. Wrong-id cancel must not cancel ask 44.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "requestId": 999 }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send wrong-id cancel");
+        assert!(ask_cancelled_rx.try_recv().is_err());
+
+        // 4. Matching cancel stops ask 44 once.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "requestId": 44 }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send matching cancel for ask 44");
+        ask_cancelled_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("matching cancel must stop ask 44");
+
+        // 5. Reusing id 44 after cancellation succeeds cleanly.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 44,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_list", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("reuse id 44");
+        let reused = stdout_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("reused id 44 must succeed");
+        assert_eq!(reused["id"], json!(44));
+        assert_eq!(reused["result"]["isError"], json!(false));
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        drop(stdin_tx);
+        let _ = served_rx.recv_timeout(WAIT_LIMIT);
+        drop(guard);
+    }
+
+    #[test]
+    fn ask_clean_eof_cancels_ask_while_draining_mail_in_fifo() {
+        let dir = ShortTempDir::new("mcp-mix-eof");
+        let sock_path = dir.path().join("c.sock");
+        let responder = Arc::new(|_idx: usize, req: &Value| {
+            Some(json!({
+                "id": req["id"],
+                "ok": true,
+                "result": { "messages": [], "marker": "drained" }
+            }))
+        });
+        let (_seen_rx, _closed_rx, accepted, guard) =
+            spawn_multi_peer(sock_path.clone(), Some(responder));
+
+        let (ask_seen_tx, ask_seen_rx) = mpsc::sync_channel::<()>(1);
+        let (ask_cancelled_tx, ask_cancelled_rx) = mpsc::sync_channel::<()>(1);
+        let ask_runner: Arc<ask::AskRunnerHook> = Arc::new(move |_input, cancel| {
+            let _ = ask_seen_tx.try_send(());
+            let deadline = Instant::now() + WAIT_LIMIT;
+            while Instant::now() < deadline {
+                if cancel.is_cancelled() {
+                    let _ = ask_cancelled_tx.try_send(());
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err("fake ask runner timed out".into())
+        });
+        let (stdin_tx, stdout_rx, served_rx) =
+            spawn_serve_with_ask(sock_path, false, Some(ask_runner));
+
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 50,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "rusterm_ask_user",
+                        "arguments": {
+                            "questions": [{
+                                "name": "q1",
+                                "question": "pick one",
+                                "options": [{"label": "a"}, {"label": "b"}]
+                            }]
+                        }
+                    }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send ask call 50");
+        ask_seen_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("fake ask runner must start id 50");
+
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 51,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_list", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send mail call 51");
+        drop(stdin_tx);
+
+        let served = served_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("serve_io must finish cleanly on mixed EOF");
+        assert!(served.is_ok());
+        ask_cancelled_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("clean EOF must cancel in-flight ask call 50");
+
+        let reply = stdout_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("clean EOF must drain accepted mail call 51");
+        assert_eq!(reply["id"], json!(51));
+        assert_eq!(reply["result"]["isError"], json!(false));
+        assert!(reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("drained"));
+        assert!(
+            stdout_rx.try_recv().is_err(),
+            "cancelled ask call 50 must emit no reply"
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        drop(guard);
+    }
+
+    #[test]
+    fn mail_queue_capacity_rejects_ninth_and_queued_cancel_skips_rpc() {
+        let dir = ShortTempDir::new("mcp-mail-cap");
+        let sock_path = dir.path().join("c.sock");
+        let (seen_rx, _closed_rx, accepted, guard) = spawn_multi_peer(sock_path.clone(), None);
+        let (stdin_tx, stdout_rx, served_rx) = spawn_serve(sock_path);
+
+        // Fill all 8 slots (id 1 held on socket, id 2..=8 queued).
+        for id in 1..=8 {
+            stdin_tx
+                .send(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "tools/call",
+                        "params": { "name": "rusterm_mail_list", "arguments": {} }
+                    })
+                    .to_string()
+                        + "\n",
+                )
+                .expect("send mail call");
+        }
+        assert_eq!(
+            seen_rx
+                .recv_timeout(WAIT_LIMIT)
+                .expect("first mail call must reach socket"),
+            "mail.list"
+        );
+
+        // 9th must be rejected immediately without blocking ping.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_list", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send ninth mail call");
+        let ninth = stdout_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("ninth mail call must be rejected immediately");
+        assert_eq!(ninth["id"], json!(9));
+        assert_eq!(ninth["result"]["isError"], json!(true));
+        assert!(ninth["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("too many concurrent mailbox calls"));
+
+        stdin_tx
+            .send(json!({ "jsonrpc": "2.0", "id": 100, "method": "ping" }).to_string() + "\n")
+            .expect("send ping");
+        let ping = stdout_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("ping must reply immediately while queue is full");
+        assert_eq!(ping["id"], json!(100));
+        assert_eq!(ping["result"], json!({}));
+
+        // Cancel all queued calls 2..=8 BEFORE releasing id 1.
+        for id in 2..=8 {
+            stdin_tx
+                .send(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": { "requestId": id }
+                    })
+                    .to_string()
+                        + "\n",
+                )
+                .expect("cancel queued mail call");
+        }
+        let _ = guard.release_tx.try_send(());
+        let first = stdout_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("released id 1 must complete");
+        assert_eq!(first["id"], json!(1));
+        assert_eq!(first["result"]["isError"], json!(false));
+
+        drop(stdin_tx);
+        let served = served_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("serve_io must exit cleanly");
+        assert!(served.is_ok());
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "cancelled queued requests 2..=8 and rejected 9 must never hit the socket"
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn mail_clean_eof_drains_accepted_calls_in_fifo_order() {
+        let dir = ShortTempDir::new("mcp-mail-fifo");
+        let sock_path = dir.path().join("c.sock");
+        let responder = Arc::new(|idx: usize, req: &Value| {
+            let label = match idx {
+                1 => "first",
+                2 => "second",
+                3 => "third",
+                _ => "extra",
+            };
+            Some(json!({
+                "id": req["id"],
+                "ok": true,
+                "result": { "messages": [], "marker": label }
+            }))
+        });
+        let (_seen_rx, _closed_rx, accepted, guard) =
+            spawn_multi_peer(sock_path.clone(), Some(responder));
+        let (stdin_tx, stdout_rx, served_rx) = spawn_serve(sock_path);
+
+        for id in [201, 202, 203] {
+            stdin_tx
+                .send(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "tools/call",
+                        "params": { "name": "rusterm_mail_list", "arguments": {} }
+                    })
+                    .to_string()
+                        + "\n",
+                )
+                .expect("send fifo mail call");
+        }
+        // Immediately close stdin (clean EOF) before replies come back.
+        drop(stdin_tx);
+
+        let served = served_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("serve_io must finish draining on clean EOF");
+        assert!(served.is_ok());
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+
+        let r1 = stdout_rx.recv_timeout(WAIT_LIMIT).expect("reply 201");
+        let r2 = stdout_rx.recv_timeout(WAIT_LIMIT).expect("reply 202");
+        let r3 = stdout_rx.recv_timeout(WAIT_LIMIT).expect("reply 203");
+        assert_eq!(
+            [&r1["id"], &r2["id"], &r3["id"]],
+            [&json!(201), &json!(202), &json!(203)]
+        );
+        assert!(r1["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("first"));
+        assert!(r2["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("second"));
+        assert!(r3["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("third"));
+        drop(guard);
+    }
+
+    #[test]
+    fn mail_stdin_io_error_cancels_inflight_call_promptly() {
+        struct ErrorAfterSeenReader {
+            first: Option<Vec<u8>>,
+            seen_rx: mpsc::Receiver<String>,
+        }
+
+        impl Read for ErrorAfterSeenReader {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if let Some(bytes) = self.first.take() {
+                    let n = out.len().min(bytes.len());
+                    out[..n].copy_from_slice(&bytes[..n]);
+                    if n < bytes.len() {
+                        self.first = Some(bytes[n..].to_vec());
+                    }
+                    return Ok(n);
+                }
+                let _ = self.seen_rx.recv_timeout(WAIT_LIMIT);
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "synthetic stdin error",
+                ))
+            }
+        }
+
+        let dir = ShortTempDir::new("mcp-mail-err");
+        let sock_path = dir.path().join("c.sock");
+        let (seen_rx, closed_rx, _accepted, guard) = spawn_multi_peer(sock_path.clone(), None);
+        let (stdout_tx, _stdout_rx) = mpsc::sync_channel::<Value>(8);
+        let (served_tx, served_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        let first_line = json!({
+            "jsonrpc": "2.0",
+            "id": 301,
+            "method": "tools/call",
+            "params": { "name": "rusterm_mail_list", "arguments": {} }
+        })
+        .to_string()
+            + "\n";
+        let sock_for_serve = sock_path.clone();
+        std::thread::Builder::new()
+            .name("mcp-serve-io-err".into())
+            .spawn(move || {
+                let reader = io::BufReader::new(ErrorAfterSeenReader {
+                    first: Some(first_line.into_bytes()),
+                    seen_rx,
+                });
+                let writer = ChannelWriter {
+                    tx: stdout_tx,
+                    partial: Vec::new(),
+                };
+                let _ = served_tx.try_send(serve_io(reader, writer, &sock_for_serve));
+            })
+            .expect("spawn serve_io err case");
+
+        let served = served_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("serve_io must return promptly on stdin error");
+        assert!(served.is_err());
+        let closed = closed_rx.recv_timeout(WAIT_LIMIT);
+        let _ = guard.release_tx.try_send(());
+        drop(guard);
+        assert!(
+            closed.is_ok(),
+            "stdin I/O error must cancel in-flight mail call immediately"
         );
     }
 }

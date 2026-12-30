@@ -22,6 +22,36 @@ pub(crate) fn offered() -> bool {
     !std::env::var_os(crate::names::var!("AGENT_CONTEXT")).is_some_and(|value| value == "0")
 }
 
+#[cfg(test)]
+pub(crate) type AskRunnerHook =
+    dyn Fn(&Value, &Cancel) -> Result<Option<Value>, String> + Send + Sync;
+
+#[cfg(test)]
+std::thread_local! {
+    static ASK_RUNNER_HOOK: std::cell::RefCell<Option<Arc<AskRunnerHook>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct AskRunnerGuard(Option<Arc<AskRunnerHook>>);
+
+#[cfg(test)]
+impl AskRunnerGuard {
+    pub(crate) fn install(hook: Arc<AskRunnerHook>) -> Self {
+        let prev = ASK_RUNNER_HOOK.with(|slot| slot.borrow_mut().replace(hook));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for AskRunnerGuard {
+    fn drop(&mut self) {
+        ASK_RUNNER_HOOK.with(|slot| {
+            *slot.borrow_mut() = self.0.take();
+        });
+    }
+}
+
 /// The calls that wait, by the id of their request.
 #[derive(Clone, Default)]
 pub(crate) struct Calls(Arc<Mutex<HashMap<String, Cancel>>>);
@@ -53,10 +83,16 @@ impl Calls {
     ) -> bool {
         let params = &message["params"];
         let id = message["id"].clone();
+        #[cfg(test)]
+        let test_runner = ASK_RUNNER_HOOK.with(|slot| slot.borrow().clone());
+        #[cfg(test)]
+        let is_offered = test_runner.is_some() || offered();
+        #[cfg(not(test))]
+        let is_offered = offered();
         if message["method"] != "tools/call"
             || params["name"] != super::TOOL
             || id.is_null()
-            || !offered()
+            || !is_offered
         {
             return false;
         }
@@ -68,8 +104,20 @@ impl Calls {
         self.lock().insert(key.clone(), cancel.clone());
         let calls = self.clone();
         scope.spawn(move || {
-            let asker = client::Asker::Command;
-            let ask = || client::ask(&socket, &input, patience, None, &cancel, asker);
+            #[cfg(test)]
+            let ask = || match &test_runner {
+                Some(runner) => runner(&input, &cancel),
+                None => Err(
+                    "test build must install AskRunnerGuard instead of calling real ask::client"
+                        .into(),
+                ),
+            };
+            #[cfg(not(test))]
+            let ask = || {
+                let asker = client::Asker::Command;
+                client::ask(&socket, &input, patience, None, &cancel, asker)
+            };
+            let _ = (&socket, patience);
             let answer = match token.is_null() {
                 true => ask(),
                 false => with_progress(
