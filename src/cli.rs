@@ -2554,7 +2554,12 @@ fn parse_tab_wait(args: &[String], default_ws: Option<&str>) -> Result<Command, 
 
 fn parse_msg(args: &[String], default_ws: Option<&str>) -> Result<Command, String> {
     let Some(sub) = args.first().map(String::as_str) else {
-        return Err(concat!("Usage: ", crate::names::cli!(), " msg <send|history> ...").to_owned());
+        return Err(concat!(
+            "Usage: ",
+            crate::names::cli!(),
+            " msg <send|history|queue|next|withdraw> ..."
+        )
+        .to_owned());
     };
     let rest = &args[1..];
     match sub {
@@ -2654,8 +2659,86 @@ fn parse_msg(args: &[String], default_ws: Option<&str>) -> Result<Command, Strin
                 json: json_out,
             }))
         }
+        "queue" => {
+            let mut json_out = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--json" => json_out = true,
+                    other => {
+                        return Err(format!("unknown flag '{other}' for '{CLI} msg queue'."));
+                    }
+                }
+            }
+            let mut params = Map::new();
+            if let Ok(sid) = std::env::var(crate::names::var!("SESSION_ID")) {
+                if let Ok(id) = sid.parse::<u64>() {
+                    params.insert("session_id".to_owned(), Value::from(id));
+                }
+            }
+            Ok(Command::Rpc(RpcCall {
+                method: "msg.queue",
+                params: Value::Object(params),
+                json: json_out,
+            }))
+        }
+        "next" => {
+            let mut json_out = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--json" => json_out = true,
+                    other => {
+                        return Err(format!("unknown flag '{other}' for '{CLI} msg next'."));
+                    }
+                }
+            }
+            let mut params = Map::new();
+            if let Ok(sid) = std::env::var(crate::names::var!("SESSION_ID")) {
+                if let Ok(id) = sid.parse::<u64>() {
+                    params.insert("session_id".to_owned(), Value::from(id));
+                }
+            }
+            Ok(Command::Rpc(RpcCall {
+                method: "msg.next",
+                params: Value::Object(params),
+                json: json_out,
+            }))
+        }
+        "withdraw" => {
+            let mut json_out = false;
+            let mut pos = Vec::new();
+            for arg in rest {
+                match arg.as_str() {
+                    "--json" => json_out = true,
+                    other => pos.push(other),
+                }
+            }
+            if pos.len() != 1 {
+                return Err(concat!(
+                    "Usage: ",
+                    crate::names::cli!(),
+                    " msg withdraw <id> [--json]"
+                )
+                .to_owned());
+            }
+            let id = pos[0]
+                .parse::<u64>()
+                .map_err(|_| format!("invalid message id '{}'", pos[0]))?;
+            let mut params = Map::new();
+            params.insert("id".to_owned(), Value::from(id));
+            if let Ok(sid) = std::env::var(crate::names::var!("SESSION_ID")) {
+                let owned = crate::is_tab_owner(&socket_path(), crate::names::var!("TAB_SOCKET"));
+                if let (true, Ok(sid_num)) = (owned, sid.parse::<u64>()) {
+                    params.insert("from_session_id".to_owned(), Value::from(sid_num));
+                }
+            }
+            Ok(Command::Rpc(RpcCall {
+                method: "msg.withdraw",
+                params: Value::Object(params),
+                json: json_out,
+            }))
+        }
         other => Err(format!(
-            "unknown msg subcommand '{other}'. Usage: {CLI} msg <send|history>"
+            "unknown msg subcommand '{other}'. Usage: {CLI} msg <send|history|queue|next|withdraw>"
         )),
     }
 }
@@ -2728,6 +2811,30 @@ fn format_human_result<W: Write>(method: &str, result: &Value, out: &mut W) {
         }
         "tab.send" => format_tab_action("Sent input to", result, out),
         "msg.send" if result["not_started"].is_u64() => format_msg_all(result, out),
+        "msg.send" if result["deliveries"][0]["status"] == "queued" => {
+            for answer in result["deliveries"].as_array().into_iter().flatten() {
+                if answer["status"] == "queued" {
+                    let id = answer["id"].as_u64().unwrap_or(0);
+                    let _ = writeln!(out, "Queued (id={id}).");
+                } else {
+                    write_pretty_fallback(answer, out);
+                }
+            }
+        }
+        "msg.next" => {
+            if let Some(body) = result["message"]["message"].as_str() {
+                let _ = writeln!(out, "{body}");
+            }
+        }
+        "msg.queue" => {
+            let items = result["messages"].as_array();
+            for item in items.into_iter().flatten() {
+                let id = item["id"].as_u64().unwrap_or(0);
+                let from = item["from_label"].as_str().unwrap_or("?");
+                let body = item["message"].as_str().unwrap_or("");
+                let _ = writeln!(out, "#{id} [{from}] {body}");
+            }
+        }
         "msg.send" if is_held(&result["deliveries"][0]) => {
             for answer in result["deliveries"].as_array().into_iter().flatten() {
                 if is_held(answer) {

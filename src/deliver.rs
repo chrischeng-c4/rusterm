@@ -378,7 +378,7 @@ pub enum Answer {
 impl Answer {
     /// Whether another try can be better. With a draft that was put aside it
     /// would see another box.
-    fn passes(self) -> bool {
+    pub(crate) fn passes(self) -> bool {
         matches!(self, Self::Not { why, stashed: false } if why.passes())
     }
 

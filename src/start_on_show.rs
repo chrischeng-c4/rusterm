@@ -509,7 +509,10 @@ impl Rusterm {
                     }
                 }
             }
-            Told::TextsAreLate => self.move_texts(sessions),
+            Told::TextsAreLate => {
+                self.move_texts(sessions);
+                self.move_queued_messages(sessions);
+            }
             Told::TextIsDone { tab_id, answer } => self.heard_of_text(&tab_id, &answer),
         }
     }
