@@ -1420,6 +1420,11 @@ fn exhaustive_phase_matrix_never_spins() {
         },
         Phase::Retry {
             at: base + Duration::from_secs(2),
+            reason: RetryReason::ScrolledUp,
+            delay: Duration::from_secs(2),
+        },
+        Phase::Retry {
+            at: base + Duration::from_secs(2),
             reason: RetryReason::SaveFailed,
             delay: Duration::from_secs(2),
         },
@@ -1438,6 +1443,10 @@ fn exhaustive_phase_matrix_never_spins() {
         Phase::Hold {
             deadline: Some(base + Duration::from_secs(30)),
             reason: HoldReason::Unreadable,
+        },
+        Phase::Hold {
+            deadline: Some(base + Duration::from_secs(30)),
+            reason: HoldReason::ScrolledUp,
         },
     ];
     let times = [
@@ -1568,6 +1577,9 @@ fn exhaustive_phase_matrix_never_spins() {
                                             },
                                             StepEvent::BoxChecked {
                                                 result: BoxCheck::Unreadable,
+                                            },
+                                            StepEvent::BoxChecked {
+                                                result: BoxCheck::ScrolledUp,
                                             },
                                         ];
                                         for ev in other_events {
@@ -2200,8 +2212,10 @@ fn review7_1_box_check_never_scrolls_and_reports_scrolled_up() {
 
     // Direct checks never scroll the user's view back to the bottom.
     for _ in 0..3 {
-        let checked = check_box_from_transport(Program::Agy, &*transport);
-        assert_ne!(checked, BoxCheck::Empty);
+        assert_eq!(
+            check_box_from_transport(Program::Agy, &*transport),
+            BoxCheck::ScrolledUp
+        );
         assert_eq!(
             transport.scroll_calls.load(Ordering::Acquire),
             0,
@@ -2209,6 +2223,12 @@ fn review7_1_box_check_never_scrolls_and_reports_scrolled_up() {
         );
         assert!(transport.scrolled.load(Ordering::Acquire));
     }
+    assert!(HoldReason::ScrolledUp
+        .label(true)
+        .to_lowercase()
+        .contains("the tab is scrolled up"));
+    assert!(HoldReason::ScrolledUp.label(true).contains("30 s"));
+    assert!(!HoldReason::ScrolledUp.label(false).contains("30 s"));
 
     // Queue flow: several checks while scrolled up leave the offset untouched
     // and report "the tab is scrolled up" for both Inspector and sender.
@@ -2222,12 +2242,7 @@ fn review7_1_box_check_never_scrolls_and_reports_scrolled_up() {
     msg.expected_program = ProgramKind::Agy;
     let mut rusterm = crate::resume_guard::tests::rusterm(vec![session]);
     rusterm.msg_queue.enqueue(msg).unwrap();
-    rusterm
-        .msg_queue
-        .tabs
-        .get_mut("tab-scroll")
-        .unwrap()
-        .phase = Phase::Retry {
+    rusterm.msg_queue.tabs.get_mut("tab-scroll").unwrap().phase = Phase::Retry {
         at: Instant::now() - Duration::from_secs(1),
         reason: RetryReason::Blocked,
         delay: RETRY_DELAY,
@@ -2245,7 +2260,11 @@ fn review7_1_box_check_never_scrolls_and_reports_scrolled_up() {
             });
             state.1.update(|r| r.starts.tx = Some(tx));
         });
-    sessions.insert_test_transport(10, "tab-scroll", Arc::clone(&transport) as Arc<dyn SessionTransport>);
+    sessions.insert_test_transport(
+        10,
+        "tab-scroll",
+        Arc::clone(&transport) as Arc<dyn SessionTransport>,
+    );
 
     for round in 1..=2 {
         state.1.update(|r| {
@@ -2260,7 +2279,10 @@ fn review7_1_box_check_never_scrolls_and_reports_scrolled_up() {
         while woke.load(Ordering::Acquire) < round && Instant::now() < limit {
             harness.take_wake(Duration::from_millis(10));
         }
-        assert!(woke.load(Ordering::Acquire) >= round, "box check did not wake");
+        assert!(
+            woke.load(Ordering::Acquire) >= round,
+            "box check did not wake"
+        );
         state.1.update(|r| r.move_queued_messages(&sessions));
         assert_eq!(
             transport.scroll_calls.load(Ordering::Acquire),
@@ -2307,6 +2329,49 @@ fn review7_1_box_check_never_scrolls_and_reports_scrolled_up() {
     state.1.update(|r| r.move_queued_messages(&sessions));
     assert_eq!(transport.deliver_calls.load(Ordering::Acquire), 1);
     assert_eq!(state.0.with(|r| r.msg_queue.count_for_tab("tab-scroll")), 0);
+
+    // Pure transition: scrolling back to a draft clears ScrolledUp back to Blocked,
+    // and Hold records HoldReason::ScrolledUp without moving the view.
+    let now = Instant::now();
+    let (next_retry, _) = step(
+        Phase::Retry {
+            at: now,
+            reason: RetryReason::ScrolledUp,
+            delay: RETRY_DELAY,
+        },
+        StepEvent::BoxChecked {
+            result: BoxCheck::HasDraft,
+        },
+        None,
+        idle_claude(),
+        now,
+    );
+    assert!(matches!(
+        next_retry,
+        Phase::Retry {
+            reason: RetryReason::Blocked,
+            ..
+        }
+    ));
+    let (next_hold, _) = step(
+        Phase::Hold {
+            deadline: Some(now),
+            reason: HoldReason::Unknown,
+        },
+        StepEvent::BoxChecked {
+            result: BoxCheck::ScrolledUp,
+        },
+        None,
+        idle_claude(),
+        now,
+    );
+    assert!(matches!(
+        next_hold,
+        Phase::Hold {
+            deadline: None,
+            reason: HoldReason::ScrolledUp,
+        }
+    ));
 }
 
 #[test]
@@ -2339,12 +2404,7 @@ fn review7_2_expired_hold_uses_fresh_snapshot_not_cached() {
         msg.expected_program = ProgramKind::Agy;
         let mut rusterm = crate::resume_guard::tests::rusterm(vec![session]);
         rusterm.msg_queue.enqueue(msg).unwrap();
-        rusterm
-            .msg_queue
-            .tabs
-            .get_mut("tab-hold")
-            .unwrap()
-            .phase = Phase::Hold {
+        rusterm.msg_queue.tabs.get_mut("tab-hold").unwrap().phase = Phase::Hold {
             deadline: Some(Instant::now() - Duration::from_secs(1)),
             reason: HoldReason::Unknown,
         };

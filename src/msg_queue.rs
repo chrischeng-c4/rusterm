@@ -269,6 +269,7 @@ impl WithdrawError {
 pub(crate) enum RetryReason {
     SaveFailed,
     Blocked,
+    ScrolledUp,
 }
 
 /// Why an unclear-delivery hold is still active.
@@ -278,6 +279,7 @@ pub(crate) enum HoldReason {
     Unknown,
     HasDraft,
     Unreadable,
+    ScrolledUp,
 }
 
 impl HoldReason {
@@ -294,45 +296,37 @@ impl HoldReason {
             (Self::Unreadable, false) => {
                 "Input box cannot be read — paused until a message waits or the agent runs."
             }
+            (Self::ScrolledUp, true) => "The tab is scrolled up — checking again in 30 s.",
+            (Self::ScrolledUp, false) => {
+                "The tab is scrolled up — paused until a message waits or the agent runs."
+            }
         }
     }
 }
 
-/// Result of checking the input box when a `Hold` deadline expires while idle.
+/// Result of checking the input box when a `Hold` or `Retry` check fires while idle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BoxCheck {
     Empty,
     HasDraft,
     Unreadable,
+    ScrolledUp,
 }
 
 /// Reads the live input box directly from `to.fresh_snapshot()` (never the
-/// cached window mirror), following scrolled-up tabs to the bottom as delivery
-/// does. Transport errors or still-scrolled views map to [`BoxCheck::Unreadable`].
+/// cached window mirror) without scrolling the user's view. A scrolled-up view
+/// maps to [`BoxCheck::ScrolledUp`]; transport errors map to
+/// [`BoxCheck::Unreadable`].
 fn check_box_from_transport(
     program: Program,
     to: &dyn crate::transport::SessionTransport,
 ) -> BoxCheck {
-    let mut screen = match to.fresh_snapshot() {
+    let screen = match to.fresh_snapshot() {
         Ok(screen) => screen,
         Err(_) => return BoxCheck::Unreadable,
     };
     if screen.scroll_offset > 0 {
-        to.scroll_to_bottom();
-        let deadline = Instant::now() + Duration::from_millis(500);
-        loop {
-            screen = match to.fresh_snapshot() {
-                Ok(screen) => screen,
-                Err(_) => return BoxCheck::Unreadable,
-            };
-            if screen.scroll_offset == 0 || Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        if screen.scroll_offset > 0 {
-            return BoxCheck::Unreadable;
-        }
+        return BoxCheck::ScrolledUp;
     }
     read_box_state(program, &screen)
 }
@@ -673,7 +667,7 @@ pub(crate) fn step(
                 if !state.reported || !is_idle(state.status) {
                     return (Phase::Ready, Vec::new());
                 }
-                if reason == RetryReason::Blocked {
+                if matches!(reason, RetryReason::Blocked | RetryReason::ScrolledUp) {
                     let next_delay = next_retry_delay(delay);
                     return (
                         Phase::Retry {
@@ -694,7 +688,14 @@ pub(crate) fn step(
             }
             (Phase::Retry { at, reason, delay }, Vec::new())
         }
-        (Phase::Retry { at, reason, delay }, StepEvent::BoxChecked { result }) => match result {
+        (
+            Phase::Retry {
+                at,
+                reason: _,
+                delay,
+            },
+            StepEvent::BoxChecked { result },
+        ) => match result {
             BoxCheck::Empty => {
                 let Some(msg) = front else {
                     return (Phase::Ready, Vec::new());
@@ -713,9 +714,22 @@ pub(crate) fn step(
                 }
                 (Phase::Ready, Vec::new())
             }
-            BoxCheck::HasDraft | BoxCheck::Unreadable => {
-                (Phase::Retry { at, reason, delay }, Vec::new())
-            }
+            BoxCheck::ScrolledUp => (
+                Phase::Retry {
+                    at,
+                    reason: RetryReason::ScrolledUp,
+                    delay,
+                },
+                Vec::new(),
+            ),
+            BoxCheck::HasDraft | BoxCheck::Unreadable => (
+                Phase::Retry {
+                    at,
+                    reason: RetryReason::Blocked,
+                    delay,
+                },
+                Vec::new(),
+            ),
         },
         (Phase::Hold { deadline, reason }, StepEvent::Tick) => {
             if let Some(fail) = front.and_then(|f| fail_reason(f, state)) {
@@ -758,6 +772,13 @@ pub(crate) fn step(
                 Phase::Hold {
                     deadline: front.is_some().then_some(now + HOLD_LIMIT),
                     reason: HoldReason::Unreadable,
+                },
+                Vec::new(),
+            ),
+            BoxCheck::ScrolledUp => (
+                Phase::Hold {
+                    deadline: front.is_some().then_some(now + HOLD_LIMIT),
+                    reason: HoldReason::ScrolledUp,
                 },
                 Vec::new(),
             ),
@@ -1350,6 +1371,10 @@ impl MsgQueue {
                 reason: RetryReason::Blocked,
                 ..
             } => Some("Draft or prompt in input box — waiting to retry."),
+            Phase::Retry {
+                reason: RetryReason::ScrolledUp,
+                ..
+            } => Some("The tab is scrolled up — waiting to retry."),
             Phase::Hold {
                 deadline, reason, ..
             } => Some(reason.label(deadline.is_some())),
