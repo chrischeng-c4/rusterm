@@ -407,6 +407,18 @@ impl Io {
                             // `begin_human_turn` before decrementing `pending`
                             // so no gap ever appears as Clear mid-transition.
                             drop(input);
+                            #[cfg(test)]
+                            {
+                                let hook = self
+                                    .shared
+                                    .before_human_submit_snapshot_hook
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .take();
+                                if let Some(hook) = hook {
+                                    hook();
+                                }
+                            }
                             let live_job = jobs.live_foreground_job();
                             {
                                 let mut screen = self.shared.screen.lock();
@@ -419,6 +431,18 @@ impl Io {
                             self.shared
                                 .human_submit_pending
                                 .fetch_sub(finished_submits, Ordering::Release);
+                            #[cfg(test)]
+                            {
+                                let hook = self
+                                    .shared
+                                    .after_human_submit_recorded_hook
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .take();
+                                if let Some(hook) = hook {
+                                    hook();
+                                }
+                            }
                             input = self.shared.input();
                         }
                     }

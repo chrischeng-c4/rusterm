@@ -458,6 +458,10 @@ struct Shared {
     #[cfg(test)]
     before_master_write_hook: Mutex<Option<BeforeMasterWriteHook>>,
     #[cfg(test)]
+    before_human_submit_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    after_human_submit_recorded_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
     guarded_write_cap: Mutex<Option<GuardedWriteCap>>,
 }
 
@@ -789,6 +793,10 @@ impl Terminal {
             #[cfg(test)]
             before_master_write_hook: Mutex::new(None),
             #[cfg(test)]
+            before_human_submit_snapshot_hook: Mutex::new(None),
+            #[cfg(test)]
+            after_human_submit_recorded_hook: Mutex::new(None),
+            #[cfg(test)]
             guarded_write_cap: Mutex::new(None),
         });
         let hangup_grace = options.hangup_grace;
@@ -939,6 +947,30 @@ impl Terminal {
         *self
             .shared
             .before_master_write_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_before_human_submit_snapshot_hook(
+        &self,
+        hook: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        *self
+            .shared
+            .before_human_submit_snapshot_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_after_human_submit_recorded_hook(
+        &self,
+        hook: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        *self
+            .shared
+            .after_human_submit_recorded_hook
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = hook;
     }

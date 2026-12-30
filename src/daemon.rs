@@ -19894,4 +19894,388 @@ while time.monotonic() < deadline:
     fn draft_clear_without_human_submit_still_wakes_without_osc_control() {
         run_draft_clear_case("human-turn-draft-ctrl", false);
     }
+
+    fn spawn_raw_capture_cat_in_daemon(tag: &str) -> (Arc<DaemonState>, SessionInfo, CaptureFile) {
+        let capture = CaptureFile::new(tag);
+        let ready = capture.path.with_extension("ready");
+        let _ = fs::remove_file(&ready);
+        let state = Arc::new(DaemonState::new());
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
+            OsString::from("-c"),
+            OsString::from(
+                "stty -echo -icanon -isig -icrnl min 0 time 20 && printf '1' > \"$2\" && exec /bin/cat > \"$1\"",
+            ),
+            OsString::from("rusterm-raw-cat"),
+            capture.path.as_os_str().to_owned(),
+            ready.as_os_str().to_owned(),
+        ]);
+        options.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn raw capture cat");
+        let ready_dl = Instant::now() + Duration::from_secs(2);
+        while !ready.exists() {
+            assert!(
+                Instant::now() < ready_dl,
+                "timed out waiting for raw stty ready marker ({tag})"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = fs::remove_file(&ready);
+        (state, info, capture)
+    }
+
+    #[test]
+    fn human_submit_split_paste_open_delimiter_ignores_inner_cr() {
+        let (state, info, capture) = spawn_raw_capture_cat_in_daemon("split-paste-open");
+        let term = Arc::clone(
+            state
+                .get_managed(info.id)
+                .expect("managed")
+                .transport
+                .terminal(),
+        );
+
+        for chunk in [b"\x1b[20".as_slice(), b"0~".as_slice(), b"a\r".as_slice()] {
+            assert!(matches!(
+                state.test_dispatch_write_user(info.id, chunk),
+                DaemonResponse::Ok
+            ));
+        }
+        let received_open = capture.wait_for_len(8, Duration::from_secs(2));
+        let blocking_during_open = term.is_human_turn_blocking();
+
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"\x1b[201~hi\r"),
+            DaemonResponse::Ok
+        ));
+        let received_all = capture.wait_for_len(17, Duration::from_secs(2));
+        let blocking_after_enter = term.is_human_turn_blocking();
+        state.shutdown();
+
+        assert_eq!(received_open, b"\x1b[200~a\r");
+        assert!(
+            !blocking_during_open,
+            "trailing `a\\r` inside split paste-open delimiter (`ESC[20` + `0~`) must NOT arm human turn"
+        );
+        assert_eq!(received_all, b"\x1b[200~a\r\x1b[201~hi\r");
+        assert!(
+            blocking_after_enter,
+            "human Enter after paste-close MUST arm human turn blocking"
+        );
+    }
+
+    #[test]
+    fn human_submit_split_paste_close_delimiter_ignores_paste_then_arms_on_enter() {
+        let (state, info, capture) = spawn_raw_capture_cat_in_daemon("split-paste-close");
+        let term = Arc::clone(
+            state
+                .get_managed(info.id)
+                .expect("managed")
+                .transport
+                .terminal(),
+        );
+
+        for chunk in [
+            b"\x1b[200~abc".as_slice(),
+            b"\x1b[20".as_slice(),
+            b"1~".as_slice(),
+        ] {
+            assert!(matches!(
+                state.test_dispatch_write_user(info.id, chunk),
+                DaemonResponse::Ok
+            ));
+        }
+        let received_paste = capture.wait_for_len(15, Duration::from_secs(2));
+        let blocking_during_paste = term.is_human_turn_blocking();
+
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"hi\r"),
+            DaemonResponse::Ok
+        ));
+        let received_all = capture.wait_for_len(18, Duration::from_secs(2));
+        let blocking_after_enter = term.is_human_turn_blocking();
+        state.shutdown();
+
+        assert_eq!(received_paste, b"\x1b[200~abc\x1b[201~");
+        assert!(
+            !blocking_during_paste,
+            "split paste-close delimiter (`ESC[20` + `1~`) without Enter must NOT arm human turn"
+        );
+        assert_eq!(received_all, b"\x1b[200~abc\x1b[201~hi\r");
+        assert!(
+            blocking_after_enter,
+            "human Enter after split paste-close delimiter MUST arm human turn blocking"
+        );
+    }
+
+    #[test]
+    fn human_submit_same_batch_enter_with_trailing_keys_arms_blocking() {
+        let (state, info, capture) = spawn_raw_capture_cat_in_daemon("batch-trailing-keys");
+        let term = Arc::clone(
+            state
+                .get_managed(info.id)
+                .expect("managed")
+                .transport
+                .terminal(),
+        );
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"x\ry"),
+            DaemonResponse::Ok
+        ));
+        let received = capture.wait_for_len(3, Duration::from_secs(2));
+        let blocking = term.is_human_turn_blocking();
+        state.shutdown();
+
+        assert_eq!(received, b"x\ry");
+        assert!(
+            blocking,
+            "non-tail human Enter followed by trailing keys in the same batch MUST arm blocking"
+        );
+    }
+
+    #[test]
+    fn human_submit_exclusions_ctrl_c_alt_enter_and_kitty_ctrl_c_do_not_arm() {
+        for (tag, bytes) in [
+            ("excl-ctrl-c", b"\x03".as_slice()),
+            ("excl-alt-enter", b"\x1b\r".as_slice()),
+            ("excl-kitty-ctrl-c", b"\x1b[99;5u".as_slice()),
+        ] {
+            let (state, info, capture) = spawn_raw_capture_cat_in_daemon(tag);
+            let term = Arc::clone(
+                state
+                    .get_managed(info.id)
+                    .expect("managed")
+                    .transport
+                    .terminal(),
+            );
+            assert!(matches!(
+                state.test_dispatch_write_user(info.id, bytes),
+                DaemonResponse::Ok
+            ));
+            let received = capture.wait_for_len(bytes.len(), Duration::from_secs(2));
+            let blocking = term.is_human_turn_blocking();
+            state.shutdown();
+
+            assert_eq!(received, bytes, "{tag}: exact bytes must reach PTY");
+            assert!(
+                !blocking,
+                "{tag}: excluded key sequence must NOT arm human turn blocking"
+            );
+        }
+    }
+
+    #[test]
+    fn human_submit_kitty_enter_13u_arms_blocking() {
+        let (state, info, capture) = spawn_raw_capture_cat_in_daemon("kitty-enter-13u");
+        let term = Arc::clone(
+            state
+                .get_managed(info.id)
+                .expect("managed")
+                .transport
+                .terminal(),
+        );
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"\x1b[13u"),
+            DaemonResponse::Ok
+        ));
+        let received = capture.wait_for_len(5, Duration::from_secs(2));
+        let blocking = term.is_human_turn_blocking();
+        state.shutdown();
+
+        assert_eq!(received, b"\x1b[13u");
+        assert!(
+            blocking,
+            "Kitty Enter (`ESC[13u`) MUST arm human turn blocking"
+        );
+    }
+
+    #[test]
+    fn human_submit_multiple_enters_stay_blocked_until_last_finishes() {
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        let pgid = before.live_job.expect("live_job").job_id as i32;
+        let term = Arc::clone(
+            state
+                .get_managed(info.id)
+                .expect("managed")
+                .transport
+                .terminal(),
+        );
+
+        let (rec1_tx, rec1_rx) = std::sync::mpsc::sync_channel(1);
+        term.set_test_after_human_submit_recorded_hook(Some(Box::new(move || {
+            let _ = rec1_tx.try_send(());
+        })));
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"x\r"),
+            DaemonResponse::Ok
+        ));
+        rec1_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first human Enter phase must be recorded");
+        assert!(term.is_human_turn_blocking());
+
+        // First Working observed, then a SECOND human Enter arrives (must reset Working evidence).
+        state.test_apply_osc_status(info.id, "state=working:app=claude-code", Some(pgid));
+        let (rec2_tx, rec2_rx) = std::sync::mpsc::sync_channel(1);
+        term.set_test_after_human_submit_recorded_hook(Some(Box::new(move || {
+            let _ = rec2_tx.try_send(());
+        })));
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"y\r"),
+            DaemonResponse::Ok
+        ));
+        rec2_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second human Enter phase must be recorded before emitting Done");
+        state.test_apply_osc_status(info.id, "state=done:app=claude-code", Some(pgid));
+        let blocking_after_first_done = term.is_human_turn_blocking();
+
+        // Only a fresh Working -> Done after the LAST Enter may clear blocking.
+        state.test_apply_osc_status(info.id, "state=working:app=claude-code", Some(pgid));
+        let blocking_during_second_work = term.is_human_turn_blocking();
+        state.test_apply_osc_status(info.id, "state=done:app=claude-code", Some(pgid));
+        let blocking_after_second_done = term.is_human_turn_blocking();
+        state.shutdown();
+
+        assert!(
+            blocking_after_first_done,
+            "second human Enter must reset prior Working evidence so Done does NOT unlock it"
+        );
+        assert!(blocking_during_second_work);
+        assert!(
+            !blocking_after_second_done,
+            "fresh Working -> Done after the last human Enter MUST clear blocking"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn human_submit_fg_switch_to_b_during_snapshot_cannot_be_cleared_by_b() {
+        use crate::loops::{LoopTabPort, QuestionState};
+        use std::os::unix::fs::DirBuilderExt;
+
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = fs::write(self.0.join("done"), b"1");
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static HFG_SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = (0..64)
+            .find_map(|_| {
+                let n = HFG_SEQ.fetch_add(1, Ordering::Relaxed);
+                let d = PathBuf::from(format!("/tmp/rhfg-{}-{n}", std::process::id()));
+                match fs::DirBuilder::new().mode(0o700).create(&d) {
+                    Ok(()) => Some(d),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("create 0700 dir failed: {e}"),
+                }
+            })
+            .expect("alloc private hfg dir");
+        let _dir_guard = DirGuard(dir.clone());
+
+        let state = Arc::new(DaemonState::new());
+        let exe = std::env::current_exe().expect("current test exe");
+        let mut opts = SpawnOptions::new(&exe, &dir)
+            .args([
+                "--exact",
+                "daemon::tests::daemon_fg_switch_helper_entry",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("RUSTERM_TEST_FG_ROLE", "leader")
+            .env("RUSTERM_TEST_FG_DIR", &dir)
+            .env("RUSTERM_TEST_HOME", &dir)
+            .env("HOME", &dir)
+            .env("TMPDIR", &dir)
+            .env("PATH", "/usr/bin:/bin");
+        crate::home::Alone::alone(&mut opts);
+        let info = state
+            .spawn_session(SpawnSessionRequest {
+                binding: crate::profiles::Binding::default(),
+                workspace: "ws".into(),
+                options: WireSpawnOptions::from(&opts),
+                fallback: false,
+                asked: None,
+            })
+            .expect("spawn private fg leader");
+        state.set_loop_question_state(info.id, QuestionState::None);
+        let managed = state.get_managed(info.id).expect("managed");
+        let term = Arc::clone(managed.transport.terminal());
+        let port = state.loop_tab_port(info.id).expect("port");
+
+        let ready_dl = Instant::now() + Duration::from_secs(6);
+        while !dir.join("ready_a").exists() && Instant::now() < ready_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(dir.join("ready_a").exists(), "private job A must be ready");
+        let fg_a = term
+            .live_foreground_job()
+            .expect("kernel foreground job A must be live");
+
+        let (hook_hit_tx, hook_hit_rx) = std::sync::mpsc::sync_channel(1);
+        let (recorded_tx, recorded_rx) = std::sync::mpsc::sync_channel(1);
+        let dir_hook = dir.clone();
+        let term_hook = Arc::clone(&term);
+        term.set_test_before_human_submit_snapshot_hook(Some(Box::new(move || {
+            // Confirm job A actually received exact `x\r` before switching to B.
+            let a_dl = Instant::now() + Duration::from_secs(2);
+            while fs::read(dir_hook.join("a_got.bin")).unwrap_or_default() != b"x\r"
+                && Instant::now() < a_dl
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let a_bytes = fs::read(dir_hook.join("a_got.bin")).unwrap_or_default();
+            let _ = fs::write(dir_hook.join("switch_to_b"), b"1");
+            let b_dl = Instant::now() + Duration::from_secs(4);
+            while !dir_hook.join("ready_b").exists() && Instant::now() < b_dl {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let ready_b = dir_hook.join("ready_b").exists();
+            let fg_b = term_hook.live_foreground_job();
+            let _ = hook_hit_tx.try_send((a_bytes, ready_b, fg_b));
+        })));
+        term.set_test_after_human_submit_recorded_hook(Some(Box::new(move || {
+            let _ = recorded_tx.try_send(());
+        })));
+
+        assert!(matches!(
+            state.test_dispatch_write_user(info.id, b"x\r"),
+            DaemonResponse::Ok
+        ));
+        let (a_bytes, ready_b, fg_b_opt) = hook_hit_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("before_human_submit_snapshot_hook must fire");
+        assert!(ready_b, "helper must confirm ready_b before switch check");
+        let fg_b = fg_b_opt.expect("kernel foreground job B must be live after switch");
+        recorded_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("after_human_submit_recorded_hook must confirm phase committed");
+
+        // B emits Working -> Done; B must NOT impersonate A's human turn.
+        state.test_apply_osc_status(info.id, "state=working:app=claude-code", Some(fg_b.0));
+        state.test_apply_osc_status(info.id, "state=done:app=claude-code", Some(fg_b.0));
+        let completed_after_b = port.observe().previous_turn_completed;
+        let b_bytes = fs::read(dir.join("b_got.bin")).unwrap_or_default();
+        state.shutdown();
+
+        assert_eq!(a_bytes, b"x\r", "job A must have received exact `x\\r`");
+        assert_ne!(
+            fg_b, fg_a,
+            "job B must have a distinct (pgid, birth) from job A"
+        );
+        assert!(b_bytes.is_empty(), "job B must receive ZERO bytes");
+        assert!(
+            !completed_after_b,
+            "job B Working->Done must NOT clear A's human turn after foreground switch during snapshot"
+        );
+    }
 }
