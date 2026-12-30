@@ -1550,9 +1550,27 @@ impl LiveMailHub {
     }
 }
 
+fn valid_explicit_deactivations(ids: &[String]) -> Vec<String> {
+    ids.iter()
+        .filter(|pid| !pid.trim().is_empty() && !pid.contains('\0'))
+        .cloned()
+        .collect()
+}
+
+fn confirm_committed_lifecycle(shared: &HubShared, gen: Option<u64>, committed_deact: Vec<String>) {
+    ack_root_deactivations(shared.store_dir.as_deref(), &committed_deact);
+    shared.notify_deactivation_ack(committed_deact);
+    if let Some(gen) = gen {
+        if shared.is_current_authority() {
+            shared.ack_lifecycle_gen(gen);
+        }
+    }
+}
+
 /// Returns `true` when sync completed (or no further retry is appropriate
-/// because the hub was superseded or the store was never initialized), and
-/// `false` when a transient error occurred while pending deactivations remain.
+/// because the hub was superseded, the commit is already confirmed, or the
+/// store was never initialized), and `false` when a transient pre-commit or
+/// unknown error occurred.
 fn run_sync_job(
     shared: &HubShared,
     gen: u64,
@@ -1604,18 +1622,27 @@ fn run_sync_job(
         worker_hook,
         HubTestPoint::AfterPendingDeactCapturedBeforeReconcile,
     );
+    let captured = std::cell::RefCell::new(None::<(u64, Vec<String>)>);
     match store.reconcile_lifecycle_with(&wait, || {
-        shared
-            .is_current_authority()
-            .then(|| (pair.0.clone(), pending_deact.clone(), pair.1.clone()))
+        captured.borrow_mut().take();
+        if !shared.is_current_authority() {
+            return None;
+        }
+        let valid_deact = valid_explicit_deactivations(&pending_deact);
+        *captured.borrow_mut() = Some((gen, valid_deact));
+        Some((pair.0.clone(), pending_deact.clone(), pair.1.clone()))
     }) {
         Ok(committed_deact) => {
-            ack_root_deactivations(shared.store_dir.as_deref(), &committed_deact);
-            shared.notify_deactivation_ack(committed_deact);
-            if shared.is_current_authority() {
-                shared.ack_lifecycle_gen(gen);
-            }
+            let committed_gen = captured.borrow_mut().take().map(|(g, _)| g);
+            confirm_committed_lifecycle(shared, committed_gen, committed_deact);
             true
+        }
+        Err(MailboxError::PostCommit { .. }) => {
+            if let Some((committed_gen, committed_deact)) = captured.borrow_mut().take() {
+                confirm_committed_lifecycle(shared, Some(committed_gen), committed_deact);
+                return true;
+            }
+            false
         }
         Err(err) => matches!(err, MailboxError::IncompatibleFormat { .. }),
     }
@@ -1662,21 +1689,19 @@ fn run_mail_job(
         ));
         return;
     }
-    let reconciled_gen = std::cell::Cell::new(None::<u64>);
-    let reconciled_had_pending = std::cell::Cell::new(false);
+    let captured = std::cell::RefCell::new(None::<(u64, Vec<String>)>);
     let committed_deact = match store.reconcile_lifecycle_with(&wait, || {
+        captured.borrow_mut().take();
         let (gen, snap) = shared.current_lifecycle_snapshot_with_gen()?;
-        reconciled_had_pending.set(!snap.1.is_empty());
-        reconciled_gen.set(Some(gen));
+        let valid_deact = valid_explicit_deactivations(&snap.1);
+        *captured.borrow_mut() = Some((gen, valid_deact));
         Some(snap)
     }) {
         Ok(list) => list,
         Err(err) => {
-            if matches!(err, MailboxError::PostCommit { .. }) && !reconciled_had_pending.get() {
-                if let Some(gen) = reconciled_gen.get() {
-                    if shared.is_current_authority() {
-                        shared.ack_lifecycle_gen(gen);
-                    }
+            if matches!(err, MailboxError::PostCommit { .. }) {
+                if let Some((committed_gen, committed_deact)) = captured.borrow_mut().take() {
+                    confirm_committed_lifecycle(shared, Some(committed_gen), committed_deact);
                 }
             }
             let _ = job
@@ -1685,13 +1710,8 @@ fn run_mail_job(
             return;
         }
     };
-    if let Some(gen) = reconciled_gen.get() {
-        if shared.is_current_authority() {
-            shared.ack_lifecycle_gen(gen);
-        }
-    }
-    ack_root_deactivations(shared.store_dir.as_deref(), &committed_deact);
-    shared.notify_deactivation_ack(committed_deact);
+    let committed_gen = captured.borrow_mut().take().map(|(g, _)| g);
+    confirm_committed_lifecycle(shared, committed_gen, committed_deact);
     if job.call.gone.load(Ordering::Acquire) {
         return;
     }
@@ -8820,7 +8840,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mail_reconcile_post_commit_with_pending_deactivation_must_ack_gen_and_deact_without_regression() {
+    fn mail_reconcile_post_commit_with_pending_deactivation_must_ack_gen_and_deact_without_regression(
+    ) {
         const PROF_P: &str = "prof-post-pending-ack";
         const TAB_P: &str = "00000000-0000-4000-8000-0000000000p2";
 
@@ -9297,7 +9318,11 @@ pub(crate) mod tests {
         armed.store(false, Ordering::SeqCst);
         let _ = idle_rx.try_recv();
 
-        assert_eq!(p_active, Some(0), "PROF_P must already be committed inactive");
+        assert_eq!(
+            p_active,
+            Some(0),
+            "PROF_P must already be committed inactive"
+        );
         assert!(
             !pending_after_sync.iter().any(|p| p == PROF_P),
             "run_sync_job PostCommit error must clear committed PROF_P from pending_root_deactivations"
