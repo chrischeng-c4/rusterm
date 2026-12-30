@@ -210,27 +210,27 @@ fn isolated_helper_options(
     exe: &Path,
     test_name: &str,
     dir: &Path,
-    ctl_socket: &Path,
-    pty_socket: &Path,
     tab_id: &str,
     mode: &str,
     gate_path: &Path,
     out_path: Option<&Path>,
 ) -> SpawnOptions {
+    let ctl_socket = dir.join("ctl.sock");
+    let pty_socket = dir.join("pty.sock");
     let mut opts = SpawnOptions::new(exe, dir)
         .args(["--exact", test_name, "--nocapture"])
         .env("RUSTERM_TAB_ID", tab_id)
-        .env("RUSTERM_SOCKET", ctl_socket)
-        .env("RUSTERM_TAB_SOCKET", ctl_socket)
-        .env("RUSTERM_PTY_SOCKET", pty_socket)
-        .env("RUSTERM_TAB_PTY_SOCKET", pty_socket)
+        .env("RUSTERM_SOCKET", &ctl_socket)
+        .env("RUSTERM_TAB_SOCKET", &ctl_socket)
+        .env("RUSTERM_PTY_SOCKET", &pty_socket)
+        .env("RUSTERM_TAB_PTY_SOCKET", &pty_socket)
         .env("RUSTERM_TEST_HOME", dir)
         .env("HOME", dir)
         .env("TMPDIR", dir)
         .env("PATH", "/usr/bin:/bin")
         .env(HELPER_ENV, mode)
         .env(HELPER_DIR_ENV, dir)
-        .env(HELPER_SOCK_ENV, pty_socket)
+        .env(HELPER_SOCK_ENV, &pty_socket)
         .env(HELPER_GATE_ENV, gate_path);
     if let Some(out) = out_path {
         opts = opts.env(HELPER_OUT_ENV, out);
@@ -348,7 +348,6 @@ fn unverified_same_uid_peer_forging_existing_tab_profile_is_rejected() {
     }
 
     let dir = PrivateDir::new("unauth");
-    let ctl_socket = dir.path().join("ctl.sock");
     let socket = dir.path().join("pty.sock");
     let store_path = dir.path().join("pty.sock.loops.json");
     let release_path = dir.path().join("release-hold");
@@ -374,8 +373,6 @@ fn unverified_same_uid_peer_forging_existing_tab_profile_is_rejected() {
         &exe,
         "unverified_same_uid_peer_forging_existing_tab_profile_is_rejected",
         dir.path(),
-        &ctl_socket,
-        &socket,
         TAB_A1,
         "hold",
         &release_path,
@@ -463,7 +460,6 @@ fn verified_tab_peer_lists_only_own_profile_and_tab_without_writing() {
     }
 
     let dir = PrivateDir::new("auth");
-    let ctl_socket = dir.path().join("ctl.sock");
     let socket = dir.path().join("pty.sock");
     let store_path = dir.path().join("pty.sock.loops.json");
     let ready_path = dir.path().join("parent-ready");
@@ -490,8 +486,6 @@ fn verified_tab_peer_lists_only_own_profile_and_tab_without_writing() {
         &exe,
         "verified_tab_peer_lists_only_own_profile_and_tab_without_writing",
         dir.path(),
-        &ctl_socket,
-        &socket,
         TAB_A1,
         "query",
         &ready_path,
@@ -583,7 +577,6 @@ fn raw_spawn_session_peer_with_self_claimed_binding_is_rejected() {
     }
 
     let dir = PrivateDir::new("rawsp");
-    let ctl_socket = dir.path().join("ctl.sock");
     let socket = dir.path().join("pty.sock");
     let store_path = dir.path().join("pty.sock.loops.json");
     let ready_path = dir.path().join("parent-ready");
@@ -610,8 +603,6 @@ fn raw_spawn_session_peer_with_self_claimed_binding_is_rejected() {
         &exe,
         "raw_spawn_session_peer_with_self_claimed_binding_is_rejected",
         dir.path(),
-        &ctl_socket,
-        &socket,
         TAB_A1,
         "query",
         &ready_path,
@@ -679,7 +670,10 @@ fn raw_spawn_session_peer_with_self_claimed_binding_is_rejected() {
     };
     harness.finish();
 
-    assert!(exited, "raw-spawned helper tab must exit within {HELPER_TIMEOUT:?}");
+    assert!(
+        exited,
+        "raw-spawned helper tab must exit within {HELPER_TIMEOUT:?}"
+    );
     let report_bytes = fs::read(&out_path).expect("helper must write result JSON");
     let report: Value = serde_json::from_slice(&report_bytes).expect("parse helper report");
 

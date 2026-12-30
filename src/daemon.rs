@@ -458,6 +458,10 @@ pub(crate) enum DaemonRequest {
         #[serde(default)]
         asking: Vec<SessionId>,
     },
+    LoopList {
+        #[serde(default)]
+        tab_id: Option<String>,
+    },
     Subscribe,
     Shutdown,
 }
@@ -512,6 +516,9 @@ pub(crate) enum DaemonResponse {
     },
     Telemetry {
         snapshot: Option<TelemetrySnapshot>,
+    },
+    LoopList {
+        records: Vec<crate::loops::LoopRecord>,
     },
     ShutdownAck,
 }
@@ -1299,10 +1306,20 @@ pub type DaemonEventListener = Arc<dyn Fn(DaemonEvent) + Send + Sync>;
 #[cfg(test)]
 type ConfirmPollSnapshotHook = Box<dyn FnOnce(&crate::terminal::LoopStatusSnapshot) + Send>;
 
+/// Server-assigned session creation origin used to verify loop callers.
+/// Never populated from JSON wire fields or environment variables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionOrigin {
+    TrustedDirect,
+    UntrustedRawWire,
+}
+
 struct ManagedSession {
     pub binding: crate::profiles::Binding,
     id: SessionId,
     tab_id: String,
+    origin: SessionOrigin,
+    child_born_us: Option<u64>,
     asked: Option<String>,
     workspace: String,
     fallback: Option<PathBuf>,
@@ -1556,11 +1573,63 @@ pub struct DaemonState {
 
 /// Bounded wait when stopping the single-writer loop scheduler thread.
 const LOOP_SCHEDULER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded capacity for queued external loop commands handled by the scheduler worker.
+const LOOP_CMD_QUEUE_CAPACITY: usize = 32;
+/// Bounded wait for a single loop command reply from the scheduler worker.
+const LOOP_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+/// Documented error returned when a loop caller cannot be independently verified.
+const LOOP_UNAUTHORIZED_MSG: &str = "loop caller identity could not be verified";
+
+type LoopReplySlot<T> = Arc<(Mutex<Option<Result<T, String>>>, Condvar)>;
+
+enum LoopCommand {
+    List {
+        caller: crate::loops::CallerContext,
+        tab_id: Option<String>,
+        reply: LoopReplySlot<Vec<crate::loops::LoopRecord>>,
+    },
+}
+
+impl LoopCommand {
+    fn reject(self, message: &str) {
+        match self {
+            Self::List { reply, .. } => finish_loop_reply(&reply, Err(message.to_owned())),
+        }
+    }
+}
+
+fn finish_loop_reply<T>(slot: &LoopReplySlot<T>, value: Result<T, String>) {
+    let mut guard = slot.0.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.is_none() {
+        *guard = Some(value);
+        slot.1.notify_all();
+    }
+}
+
+fn wait_loop_reply<T>(slot: &LoopReplySlot<T>, timeout: Duration) -> Result<T, String> {
+    let deadline = Instant::now() + timeout;
+    let mut guard = slot.0.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if let Some(res) = guard.take() {
+            return res;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("loop scheduler command timed out".into());
+        }
+        guard = slot
+            .1
+            .wait_timeout(guard, deadline - now)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
+}
 
 struct LoopWakeState {
     gen: u64,
     stop: bool,
     finished: bool,
+    commands: VecDeque<LoopCommand>,
 }
 
 struct LoopSchedulerShared {
@@ -1597,12 +1666,35 @@ impl LoopSchedulerShared {
 
     fn mark_finished(&self) {
         self.ready.store(false, Ordering::Release);
+        let pending = {
+            let mut ws = self
+                .wake_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            ws.finished = true;
+            self.cv.notify_all();
+            std::mem::take(&mut ws.commands)
+        };
+        for cmd in pending {
+            cmd.reject("loop scheduler is stopping");
+        }
+    }
+
+    fn enqueue_command(&self, cmd: LoopCommand) -> Result<(), String> {
         let mut ws = self
             .wake_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        ws.finished = true;
+        if ws.stop || ws.finished || !self.ready.load(Ordering::Acquire) {
+            return Err("loop scheduler is not running".into());
+        }
+        if ws.commands.len() >= LOOP_CMD_QUEUE_CAPACITY {
+            return Err("loop scheduler command queue is full".into());
+        }
+        ws.commands.push_back(cmd);
+        ws.gen = ws.gen.wrapping_add(1);
         self.cv.notify_all();
+        Ok(())
     }
 
     fn wait_finished_bounded(&self, timeout: Duration) -> bool {
@@ -1945,16 +2037,44 @@ fn run_loop_scheduler(
     use crate::loops::{AttemptSource, GateDecision, LoopStore, LoopTabPort};
 
     loop {
-        let start_gen = {
-            let ws = shared
+        let (start_gen, pending_cmds, should_stop) = {
+            let mut ws = shared
                 .wake_state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if ws.stop {
-                break;
-            }
-            ws.gen
+            let cmds = std::mem::take(&mut ws.commands);
+            (ws.gen, cmds, ws.stop)
         };
+        if should_stop {
+            for cmd in pending_cmds {
+                cmd.reject("loop scheduler is stopping");
+            }
+            break;
+        }
+        for cmd in pending_cmds {
+            match cmd {
+                LoopCommand::List {
+                    caller,
+                    tab_id,
+                    reply,
+                } => {
+                    let records = driver
+                        .engine()
+                        .list()
+                        .iter()
+                        .filter(|r| {
+                            r.binding.channel == caller.channel
+                                && r.binding.profile == caller.profile
+                                && tab_id
+                                    .as_deref()
+                                    .is_none_or(|wanted| r.binding.tab_id == wanted)
+                        })
+                        .cloned()
+                        .collect();
+                    finish_loop_reply(&reply, Ok(records));
+                }
+            }
+        }
         let Some(state) = weak_state.upgrade() else {
             break;
         };
@@ -2537,6 +2657,7 @@ impl DaemonState {
                 gen: 0,
                 stop: false,
                 finished: false,
+                commands: VecDeque::new(),
             }),
             cv: Condvar::new(),
             loop_count: AtomicUsize::new(0),
@@ -2734,10 +2855,18 @@ impl DaemonState {
         }
     }
 
-    /// Spawns a new PTY session owned by `rustermd`.
+    /// Spawns a new PTY session owned by `rustermd` from an in-process trusted caller.
     pub fn spawn_session(
         self: &Arc<Self>,
         req: SpawnSessionRequest,
+    ) -> Result<SessionInfo, String> {
+        self.spawn_session_with_origin(req, SessionOrigin::TrustedDirect)
+    }
+
+    fn spawn_session_with_origin(
+        self: &Arc<Self>,
+        req: SpawnSessionRequest,
+        origin: SessionOrigin,
     ) -> Result<SessionInfo, String> {
         let opening = self.opening.read().unwrap_or_else(PoisonError::into_inner);
         if self.is_shutting_down() {
@@ -2925,6 +3054,7 @@ impl DaemonState {
         .map_err(|err| err.to_string())?;
 
         let transport = Arc::new(InProcessTransport::new(terminal));
+        let child_born_us = transport.pid().and_then(proc_pid_start_us);
         let os_adapter =
             crate::loops::OsConversationAdapter::new(crate::loops::default_os_evidence_query());
         let default_producer: LoopConversationProducer = Arc::new(move |live_job| {
@@ -2934,6 +3064,8 @@ impl DaemonState {
         let managed = Arc::new(ManagedSession {
             id,
             tab_id,
+            origin,
+            child_born_us,
             asked: req.asked,
             workspace: req.workspace.clone(),
             binding: req.binding,
@@ -3789,7 +3921,130 @@ fn dispatch_request_on_conn(
             writer,
         );
     }
+    if let DaemonRequest::LoopList { tab_id } = req {
+        return handle_loop_list(state, tab_id, writer);
+    }
     dispatch_request(state, req)
+}
+
+#[cfg(target_os = "macos")]
+fn peer_pid_of_stream(stream: &UnixStream) -> Option<u32> {
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: `stream` is a live Unix domain socket and `pid`/`len` are valid stack pointers.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 && len == std::mem::size_of::<libc::pid_t>() as libc::socklen_t && pid > 0 {
+        u32::try_from(pid).ok()
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn peer_pid_of_stream(_stream: &UnixStream) -> Option<u32> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn proc_pid_start_us(pid: u32) -> Option<u64> {
+    let pid_i32 = libc::pid_t::try_from(pid).ok()?;
+    // SAFETY: `proc_bsdinfo` is a plain C struct safe to zero-initialize.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: queries only the single target PID into a correctly sized stack buffer.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid_i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if got != size || info.pbi_status == libc::SZOMB {
+        return None;
+    }
+    Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn proc_pid_start_us(_pid: u32) -> Option<u64> {
+    None
+}
+
+fn verify_loop_caller(
+    state: &DaemonState,
+    stream: &UnixStream,
+) -> Option<crate::loops::CallerContext> {
+    let peer_pid = peer_pid_of_stream(stream)?;
+    let live_born_us = proc_pid_start_us(peer_pid)?;
+    // Snapshot candidate trusted sessions and release `sessions` lock before checks.
+    let candidates: Vec<Arc<ManagedSession>> = state
+        .sessions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .filter(|s| s.origin == SessionOrigin::TrustedDirect && s.transport.pid() == Some(peer_pid))
+        .cloned()
+        .collect();
+    let mut matches: Vec<Arc<ManagedSession>> = candidates
+        .into_iter()
+        .filter(|s| {
+            s.child_born_us == Some(live_born_us) && s.transport.program_status().0.is_none()
+        })
+        .collect();
+    if matches.len() != 1 {
+        return None;
+    }
+    let session = matches.pop()?;
+    Some(crate::loops::CallerContext {
+        channel: crate::instance_name().into(),
+        profile: session.binding.profile_id.clone(),
+        verified: true,
+    })
+}
+
+fn handle_loop_list(
+    state: &Arc<DaemonState>,
+    tab_id: Option<String>,
+    stream: &UnixStream,
+) -> DaemonResponse {
+    let Some(caller) = verify_loop_caller(state, stream) else {
+        return DaemonResponse::Error {
+            message: LOOP_UNAUTHORIZED_MSG.into(),
+        };
+    };
+    let sched = state
+        .loop_scheduler
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let Some(sched) = sched else {
+        return DaemonResponse::Error {
+            message: "loop scheduler is not running".into(),
+        };
+    };
+    let reply: LoopReplySlot<Vec<crate::loops::LoopRecord>> =
+        Arc::new((Mutex::new(None), Condvar::new()));
+    if let Err(message) = sched.enqueue_command(LoopCommand::List {
+        caller,
+        tab_id,
+        reply: Arc::clone(&reply),
+    }) {
+        return DaemonResponse::Error { message };
+    }
+    match wait_loop_reply(&reply, LOOP_CMD_TIMEOUT) {
+        Ok(records) => DaemonResponse::LoopList { records },
+        Err(message) => DaemonResponse::Error { message },
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4025,10 +4280,12 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
             state.save_layout(layout);
             DaemonResponse::Ok
         }
-        DaemonRequest::SpawnSession { request } => match state.spawn_session(request) {
-            Ok(session) => DaemonResponse::SessionSpawned { session },
-            Err(message) => DaemonResponse::Error { message },
-        },
+        DaemonRequest::SpawnSession { request } => {
+            match state.spawn_session_with_origin(request, SessionOrigin::UntrustedRawWire) {
+                Ok(session) => DaemonResponse::SessionSpawned { session },
+                Err(message) => DaemonResponse::Error { message },
+            }
+        }
         DaemonRequest::WriteUser { id, bytes_b64 } => {
             let Some(session) = state.get_managed(id) else {
                 return DaemonResponse::Error {
@@ -4368,6 +4625,9 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
             state.set_auto_nudge(global, sessions);
             DaemonResponse::Ok
         }
+        DaemonRequest::LoopList { .. } => DaemonResponse::Error {
+            message: LOOP_UNAUTHORIZED_MSG.into(),
+        },
         DaemonRequest::Subscribe => DaemonResponse::Ok,
         DaemonRequest::Shutdown => DaemonResponse::ShutdownAck,
     }
