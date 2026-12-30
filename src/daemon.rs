@@ -1685,6 +1685,7 @@ fn run_loop_scheduler(
     weak_state: std::sync::Weak<DaemonState>,
     shared: Arc<LoopSchedulerShared>,
     driver: &mut crate::loops::DaemonLoopDriver,
+    store_ref: Arc<dyn crate::loops::LoopStore>,
     clock: Arc<dyn crate::loops::LoopClock>,
 ) {
     use crate::loops::{AttemptSource, GateDecision, LoopTabPort};
@@ -1722,6 +1723,8 @@ fn run_loop_scheduler(
             .map(|r| (r.id.clone(), r.binding.clone()))
             .collect();
 
+        let mut delivered_any = false;
+        let mut skipped_missing_tab = false;
         let mut seen_tabs = BTreeSet::new();
         'deliver: for (_loop_id, binding) in candidates {
             let tab_key = (
@@ -1733,6 +1736,7 @@ fn run_loop_scheduler(
                 continue;
             }
             let Some(session) = state.find_unique_session_by_binding(&binding) else {
+                skipped_missing_tab = true;
                 continue;
             };
             let port = ManagedLoopTabPort {
@@ -1740,27 +1744,73 @@ fn run_loop_scheduler(
                 owns_lock: Mutex::new(false),
             };
             let obs = port.observe();
+            let before_meta: Vec<(String, u64, Option<String>)> = driver
+                .engine()
+                .list()
+                .iter()
+                .filter(|r| r.binding.tab_id == obs.tab_id)
+                .map(|r| (r.id.clone(), r.missed_count, r.waiting_reason.clone()))
+                .collect();
             let Ok(decisions) = driver.engine_mut().on_tick(now_ms, &obs) else {
                 continue;
             };
-            for (decided_id, decision) in decisions {
-                if matches!(decision, GateDecision::Allow { .. }) {
-                    let _ = driver.deliver_due_once(
-                        &decided_id,
-                        AttemptSource::Scheduled,
-                        now_ms,
-                        &port,
-                    );
-                    // At most one delivery per wake cycle, then re-evaluate fresh `now_ms`.
-                    break 'deliver;
+            let had_stop = decisions
+                .iter()
+                .any(|(_, d)| matches!(d, GateDecision::Stop { .. }));
+            let mut allow_id: Option<String> = None;
+            for (decided_id, decision) in &decisions {
+                if allow_id.is_none() && matches!(decision, GateDecision::Allow { .. }) {
+                    allow_id = Some(decided_id.clone());
                 }
+            }
+            let wait_changed = driver
+                .engine()
+                .list()
+                .iter()
+                .filter(|r| r.binding.tab_id == obs.tab_id)
+                .any(|r| {
+                    before_meta
+                        .iter()
+                        .find(|(id, _, _)| id == &r.id)
+                        .is_some_and(|(_, m, w)| *m != r.missed_count || w != &r.waiting_reason)
+                });
+            if let Some(decided_id) = allow_id {
+                let _ =
+                    driver.deliver_due_once(&decided_id, AttemptSource::Scheduled, now_ms, &port);
+                delivered_any = true;
+                // At most one delivery per wake cycle, then re-evaluate fresh `now_ms`.
+                break 'deliver;
+            }
+            if (had_stop || wait_changed) && store_ref.save(&driver.engine().snapshot()).is_err() {
+                // Fail closed on persistence error: stop conservatively, never blind-resend.
+                shared.signal_stop();
+                break 'deliver;
             }
         }
 
         shared
             .loop_count
             .store(driver.engine().list().len(), Ordering::Release);
-        let next_wake = driver.engine().next_wake_ms(clock.now_ms());
+        let after_ms = clock.now_ms();
+        let next_wake = if skipped_missing_tab && !delivered_any {
+            // Do not spin at 1ms when a due loop's tab is temporarily absent;
+            // wait for the next future due time (if any) or an event wakeup
+            // (`bump_status_notifier` / `wake()`).
+            driver
+                .engine()
+                .list()
+                .iter()
+                .filter(|r| {
+                    !r.paused_individual
+                        && !r.paused_by_global
+                        && !r.pending_review
+                        && r.next_due_ms > after_ms
+                })
+                .map(|r| r.next_due_ms)
+                .min()
+        } else {
+            driver.engine().next_wake_ms(after_ms)
+        };
         drop(state);
 
         let mut ws = shared
@@ -2149,20 +2199,36 @@ impl DaemonState {
         store: Arc<dyn crate::loops::LoopStore>,
         clock: Arc<dyn crate::loops::LoopClock>,
     ) -> LoopSchedulerHandle {
+        // Claim the single scheduler slot BEFORE any store load/save or worker
+        // spawn so concurrent callers never touch `store` or stop the winner.
+        let shared = Arc::new(LoopSchedulerShared {
+            wake_state: Mutex::new(LoopWakeState {
+                gen: 0,
+                stop: false,
+                finished: false,
+            }),
+            cv: Condvar::new(),
+            loop_count: AtomicUsize::new(0),
+            wake_count: AtomicU64::new(0),
+            // Stay false until recovery, store save, AND worker spawn all succeed.
+            ready: AtomicBool::new(false),
+        });
         {
-            let guard = self
+            let mut slot = self
                 .loop_scheduler
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(existing) = guard.as_ref() {
+            if let Some(existing) = slot.as_ref() {
                 return LoopSchedulerHandle {
                     shared: Arc::clone(existing),
                     thread: None,
                     owns_worker: false,
                 };
             }
+            *slot = Some(Arc::clone(&shared));
         }
 
+        // No daemon or scheduler lock is held across store I/O or thread spawn.
         let mut engine = crate::loops::LoopEngine::new();
         let mut recovered_ok = false;
         if let Ok(loaded) = store.load() {
@@ -2179,45 +2245,33 @@ impl DaemonState {
                 };
             }
         }
+        shared
+            .loop_count
+            .store(engine.list().len(), Ordering::Release);
 
-        let initial_count = engine.list().len();
-        let shared = Arc::new(LoopSchedulerShared {
-            wake_state: Mutex::new(LoopWakeState {
-                gen: 0,
-                stop: false,
-                finished: false,
-            }),
-            cv: Condvar::new(),
-            loop_count: AtomicUsize::new(initial_count),
-            wake_count: AtomicU64::new(0),
-            // Stay false until recovery, store save, AND worker spawn all succeed.
-            ready: AtomicBool::new(false),
-        });
-
-        let mut slot = self
-            .loop_scheduler
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(existing) = slot.as_ref() {
+        // If recovery or initial persistence failed, do NOT spawn any worker
+        // and keep `supports_loop_gate` false.
+        if !recovered_ok || self.is_shutting_down() {
+            shared.signal_stop();
+            shared.mark_finished();
             return LoopSchedulerHandle {
-                shared: Arc::clone(existing),
+                shared,
                 thread: None,
-                owns_worker: false,
+                owns_worker: true,
             };
         }
-        *slot = Some(Arc::clone(&shared));
-        drop(slot);
 
         let weak_state = Arc::downgrade(self);
         let shared_bg = Arc::clone(&shared);
+        let store_ref = Arc::clone(&store);
         let mut driver = crate::loops::DaemonLoopDriver::new(engine, store);
         let thread = thread::Builder::new()
             .name("rustermd-loop-scheduler".into())
             .spawn(move || {
-                run_loop_scheduler(weak_state, shared_bg, &mut driver, clock);
+                run_loop_scheduler(weak_state, shared_bg, &mut driver, store_ref, clock);
             })
             .ok();
-        if thread.is_some() && recovered_ok && !self.is_shutting_down() {
+        if thread.is_some() && !self.is_shutting_down() {
             let ws = shared
                 .wake_state
                 .lock()
