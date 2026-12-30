@@ -2799,8 +2799,12 @@ fn review8_1_no_lock_file_when_empty_and_two_windows_lazy_lock() {
         release1.1.notify_all();
     }
     let limit = Instant::now() + Duration::from_secs(2);
-    while (s1.0.with(|r| matches!(r.msg_queue.phase_of("tab-1"), Phase::HandingOver(_)))
-        || s2.0.with(|r| matches!(r.msg_queue.phase_of("tab-2"), Phase::HandingOver(_))))
+    while (s1
+        .0
+        .with(|r| matches!(r.msg_queue.phase_of("tab-1"), Phase::HandingOver(_)))
+        || s2
+            .0
+            .with(|r| matches!(r.msg_queue.phase_of("tab-2"), Phase::HandingOver(_))))
         && Instant::now() < limit
     {
         h1.take_wake(Duration::from_millis(10));

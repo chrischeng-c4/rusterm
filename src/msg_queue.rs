@@ -1263,6 +1263,11 @@ fn writer_loop(shared: Arc<(Mutex<WriterState>, Condvar)>, write_fn: WriteFn) {
 
 #[derive(Default)]
 struct StoreOwner {
+    /// Directory beside the saved tab file (`file` is `Some`), remembered
+    /// before the lock is taken. `None` when the window keeps no tabs or after
+    /// another window already holds the lock.
+    candidate_dir: Option<PathBuf>,
+    /// Set only once this window actually holds the exclusive `LOCK_FILE`.
     dir: Option<PathBuf>,
     _lock: Option<std::fs::File>,
 }
@@ -1307,9 +1312,36 @@ pub(crate) struct MsgQueue {
 
 impl MsgQueue {
     /// Directory where this window persists its queue, or `None` when the
-    /// window has no saved layout file or another window holds the lock.
+    /// window has no saved layout file, has not saved a message yet, or
+    /// another window holds the lock.
     pub(crate) fn store_dir(&self) -> Option<PathBuf> {
         self.store.dir.clone()
+    }
+
+    /// Returns the persistence directory, lazily acquiring `LOCK_FILE` when
+    /// the first message is saved. Returns `None` (keeping this window purely
+    /// in memory) when no layout file is configured or another window holds
+    /// the lock.
+    pub(crate) fn ensure_store_dir(&mut self) -> Option<PathBuf> {
+        if let Some(dir) = &self.store.dir {
+            return Some(dir.clone());
+        }
+        let dir = self.store.candidate_dir.take()?;
+        match try_acquire_store_lock(&dir) {
+            Ok(Some(lock)) => {
+                self.store = StoreOwner {
+                    candidate_dir: Some(dir.clone()),
+                    dir: Some(dir.clone()),
+                    _lock: Some(lock),
+                };
+                Some(dir)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                eprintln!("{CLI}: {err}");
+                None
+            }
+        }
     }
 
     fn has_pending_lock(&self) -> bool {
@@ -1900,9 +1932,20 @@ impl Rusterm {
         wait_for_lock: bool,
         now: Instant,
     ) -> RestartLoad {
+        // Leave the folder untouched when no saved queue exists; the lock is
+        // taken lazily when the first message is saved.
+        if std::fs::symlink_metadata(dir.join(RESTART_FILE)).is_err() {
+            self.msg_queue.store = StoreOwner {
+                candidate_dir: Some(dir.to_path_buf()),
+                dir: None,
+                _lock: None,
+            };
+            return RestartLoad::default();
+        }
         match try_acquire_store_lock(dir) {
             Ok(Some(lock)) => {
                 self.msg_queue.store = StoreOwner {
+                    candidate_dir: Some(dir.to_path_buf()),
                     dir: Some(dir.to_path_buf()),
                     _lock: Some(lock),
                 };
@@ -1963,6 +2006,7 @@ impl Rusterm {
         if let Some(pending) = self.msg_queue.take_pending_lock() {
             let had_memory_msgs = !self.msg_queue.is_empty();
             self.msg_queue.store = StoreOwner {
+                candidate_dir: Some(pending.dir.clone()),
                 dir: Some(pending.dir.clone()),
                 _lock: Some(pending.lock),
             };
@@ -2036,7 +2080,7 @@ impl Rusterm {
         }
 
         if persist_needed {
-            if let Some(dir) = self.msg_queue.store_dir() {
+            if let Some(dir) = self.msg_queue.ensure_store_dir() {
                 let _ = self.msg_queue.persist_async(dir);
             }
         }
@@ -2124,7 +2168,7 @@ impl Rusterm {
         sessions: &Sessions,
         now: Instant,
     ) {
-        let Some(dir) = self.msg_queue.store_dir() else {
+        let Some(dir) = self.msg_queue.ensure_store_dir() else {
             // In-memory-only window (no saved layout file or another window holds
             // the lock): proceed without reading or writing disk.
             let event = StepEvent::Saved {

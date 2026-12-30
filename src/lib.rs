@@ -8775,7 +8775,7 @@ fn rpc_msg_send(
                 held_for.push(answer);
             } else {
                 set_state.update(|h| {
-                    if let Some(dir) = h.msg_queue.store_dir() {
+                    if let Some(dir) = h.msg_queue.ensure_store_dir() {
                         let _ = h.msg_queue.persist_async(dir);
                     }
                     h.move_queued_messages(sessions);
