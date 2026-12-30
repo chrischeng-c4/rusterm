@@ -344,10 +344,21 @@ struct Shared {
     suppress_auto_jobs: AtomicBool,
     #[cfg(test)]
     before_master_write_hook: Mutex<Option<BeforeMasterWriteHook>>,
+    #[cfg(test)]
+    guarded_write_cap: Mutex<Option<GuardedWriteCap>>,
 }
 
 #[cfg(test)]
 pub(crate) type BeforeMasterWriteHook = Box<dyn FnOnce(&[u8]) + Send>;
+
+#[cfg(test)]
+pub(crate) type AfterPartialGuardedWriteHook = Box<dyn FnOnce(usize) + Send>;
+
+#[cfg(test)]
+pub(crate) struct GuardedWriteCap {
+    pub(crate) max_bytes: usize,
+    pub(crate) after_first_chunk: AfterPartialGuardedWriteHook,
+}
 
 impl Shared {
     fn input(&self) -> MutexGuard<'_, Input> {
@@ -600,6 +611,8 @@ impl Terminal {
             suppress_auto_jobs: AtomicBool::new(false),
             #[cfg(test)]
             before_master_write_hook: Mutex::new(None),
+            #[cfg(test)]
+            guarded_write_cap: Mutex::new(None),
         });
         let hangup_grace = options.hangup_grace;
         let thread = std::thread::Builder::new()
@@ -758,6 +771,20 @@ impl Terminal {
             .before_master_write_hook
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_guarded_write_cap(&self, cap: Option<GuardedWriteCap>) {
+        *self
+            .shared
+            .guarded_write_cap
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = cap;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_guard_span_count(&self) -> usize {
+        self.shared.input().guard_spans.len()
     }
 
     #[cfg(test)]
@@ -1206,5 +1233,398 @@ mod tests {
         assert_eq!(logical.end_line, first_line + 2);
         assert_eq!(logical.text, "0123456789abcdefghijKLMNO");
         assert_eq!(logical.cells.len(), logical.text.len());
+    }
+
+    struct PrivateCaptureDir {
+        path: PathBuf,
+    }
+
+    impl PrivateCaptureDir {
+        fn new(label: &str) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "rusterm-fg-span-{label}-{}-{nonce}",
+                std::process::id()
+            ));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .expect("create private 0700 capture dir");
+            Self { path }
+        }
+
+        fn capture_path(&self) -> PathBuf {
+            self.path.join("capture.bin")
+        }
+    }
+
+    impl Drop for PrivateCaptureDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct CaptureTerm {
+        dir: PrivateCaptureDir,
+        term: Terminal,
+    }
+
+    impl std::ops::Deref for CaptureTerm {
+        type Target = Terminal;
+
+        fn deref(&self) -> &Self::Target {
+            &self.term
+        }
+    }
+
+    impl Drop for CaptureTerm {
+        fn drop(&mut self) {
+            self.term.terminate();
+            self.term.wait();
+        }
+    }
+
+    fn spawn_capture_terminal(label: &str) -> (CaptureTerm, (i32, u64)) {
+        use std::ffi::OsStr;
+        let dir = PrivateCaptureDir::new(label);
+        let capture = dir.capture_path();
+        let mut opts = SpawnOptions::new("/bin/sh", &dir.path)
+            .args([
+                OsStr::new("-c"),
+                OsStr::new("stty raw -echo && exec /bin/cat > \"$1\""),
+                OsStr::new("--"),
+                capture.as_os_str(),
+            ])
+            .env("PATH", "/usr/bin:/bin")
+            .size(80, 24);
+        opts.alone();
+        let term = Terminal::spawn(opts, || {}).expect("spawn private capture terminal");
+        let term = CaptureTerm { dir, term };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !capture.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for capture file creation after stty raw -echo"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let fg_job = loop {
+            if let Some(job) = term.live_foreground_job() {
+                break job;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for live_foreground_job"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        (term, fg_job)
+    }
+
+    fn wait_capture_bytes(
+        path: &std::path::Path,
+        expected_len: usize,
+        timeout: Duration,
+    ) -> Vec<u8> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let data = std::fs::read(path).unwrap_or_default();
+            if data.len() >= expected_len || Instant::now() >= deadline {
+                return data;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn partial_guarded_paste_cut_at_embedded_cr_reports_partial_unknown_and_ends_line_false() {
+        let (term, fg_job) = spawn_capture_terminal("partial-cr");
+        let capture = term.dir.capture_path();
+        let full = b"\x1b[200~MSG\rTAIL\x1b[201~";
+        let prefix = b"\x1b[200~MSG\r";
+        let (seq_before, ends_before) = term.test_input_typed();
+        assert!(ends_before, "fresh terminal starts with ends_line=true");
+
+        let capture_cb = capture.clone();
+        let seen_prefix = Arc::new(AtomicBool::new(false));
+        let seen_prefix_cb = Arc::clone(&seen_prefix);
+        term.set_test_guarded_write_cap(Some(GuardedWriteCap {
+            max_bytes: prefix.len(),
+            after_first_chunk: Box::new(move |written| {
+                assert_eq!(written, prefix.len(), "cap must cut exactly at embedded CR");
+                let got = wait_capture_bytes(&capture_cb, prefix.len(), Duration::from_secs(2));
+                assert_eq!(
+                    got, prefix,
+                    "child must actually receive exact partial prefix"
+                );
+                assert!(got.ends_with(b"\r"), "prefix must end on embedded CR");
+                seen_prefix_cb.store(true, Ordering::Release);
+                // Expire the guarded write deadline outside `input` lock so the
+                // remainder (`TAIL\x1b[201~`) is dropped by deadline expiry
+                // (not a foreground switch) while keeping the PTY alive.
+                std::thread::sleep(Duration::from_millis(250));
+            }),
+        }));
+
+        let outcome = term
+            .write_guarded(full, fg_job, Duration::from_millis(180))
+            .expect("write_guarded must return outcome");
+        assert!(seen_prefix.load(Ordering::Acquire));
+        assert_eq!(outcome, GuardWriteOutcome::PartialUnknown);
+
+        let (seq_after, ends_after) = term.test_input_typed();
+        assert_eq!(
+            seq_after,
+            seq_before + 1,
+            "partial write must bump seq once"
+        );
+        let got = wait_capture_bytes(&capture, full.len(), Duration::from_millis(150));
+        assert_eq!(
+            got, prefix,
+            "remainder after embedded CR must never be delivered"
+        );
+        assert!(
+            !ends_after,
+            "partial guarded paste cut at embedded CR must leave ends_line=false"
+        );
+
+        // Control: a complete Enter after the partial drop marks ends_line=true.
+        term.write(b"\r").expect("control Enter write");
+        assert!(term.test_input_typed().1);
+        term.terminate();
+        term.wait();
+    }
+
+    #[test]
+    fn rejected_zero_guarded_write_preserves_seq_and_ends_line() {
+        let (term, fg_job) = spawn_capture_terminal("rejected-zero");
+        let capture = term.dir.capture_path();
+        let wrong_job = (fg_job.0, fg_job.1.wrapping_add(1));
+        let (seq0, ends0) = term.test_input_typed();
+        assert!(ends0);
+
+        let outcome = term
+            .write_guarded(b"\x1b[200~NOPE\x1b[201~", wrong_job, Duration::from_secs(1))
+            .expect("write_guarded");
+        assert_eq!(outcome, GuardWriteOutcome::RejectedZero);
+        assert_eq!(term.test_input_typed(), (seq0, true));
+        assert!(wait_capture_bytes(&capture, 1, Duration::from_millis(120)).is_empty());
+
+        // With an existing partial human write, RejectedZero preserves ends_line=false.
+        term.write(b"abc").expect("human partial write");
+        let (seq1, ends1) = term.test_input_typed();
+        assert_eq!(seq1, seq0 + 1);
+        assert!(!ends1);
+
+        let outcome2 = term
+            .write_guarded(
+                b"\x1b[200~NOPE2\r\x1b[201~",
+                wrong_job,
+                Duration::from_secs(1),
+            )
+            .expect("write_guarded 2");
+        assert_eq!(outcome2, GuardWriteOutcome::RejectedZero);
+        assert_eq!(term.test_input_typed(), (seq1, false));
+        let got = wait_capture_bytes(&capture, 3, Duration::from_secs(1));
+        assert_eq!(got, b"abc");
+        term.terminate();
+        term.wait();
+    }
+
+    #[test]
+    fn guard_span_boundaries_preserve_prefix_suffix_and_later_human_ends_line() {
+        let (term, fg_job) = spawn_capture_terminal("boundaries");
+        let capture = term.dir.capture_path();
+        let wrong_job = (fg_job.0, fg_job.1.wrapping_add(1));
+        let (seq0, _) = term.test_input_typed();
+
+        let (hold_tx, hold_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        term.set_test_before_master_write_hook(Some(Box::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = hold_rx.recv_timeout(Duration::from_secs(3));
+        })));
+
+        // Trigger the hook with the ordinary prefix.
+        term.write(b"PRE:").expect("prefix write");
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("io thread must enter before_master_write_hook");
+
+        let t1_shared = Arc::clone(&term.shared);
+        let h1 = std::thread::spawn(move || {
+            t1_shared
+                .write_guarded(
+                    b"\x1b[200~DROP1\x1b[201~",
+                    wrong_job,
+                    Duration::from_secs(2),
+                )
+                .expect("span 1")
+        });
+        let wait_span = |want: usize| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while term.test_guard_span_count() < want {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {want} spans"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_span(1);
+
+        term.write(b"MID:").expect("middle human write");
+
+        let t2_shared = Arc::clone(&term.shared);
+        let h2 = std::thread::spawn(move || {
+            t2_shared
+                .write_guarded(b"OK2", fg_job, Duration::from_secs(2))
+                .expect("span 2")
+        });
+        wait_span(2);
+
+        term.write(b"END\r").expect("late human Enter write");
+
+        // Release Io::write to drain everything in order.
+        let _ = hold_tx.send(());
+        let o1 = h1.join().expect("join span 1");
+        let o2 = h2.join().expect("join span 2");
+        assert_eq!(o1, GuardWriteOutcome::RejectedZero);
+        assert_eq!(o2, GuardWriteOutcome::Complete);
+
+        let expected = b"PRE:MID:OK2END\r";
+        let got = wait_capture_bytes(&capture, expected.len(), Duration::from_secs(2));
+        assert_eq!(got, expected);
+        assert_eq!(
+            term.test_input_typed(),
+            (seq0 + 4, true),
+            "PRE/MID/OK2/END must count 4 (DROP1 excluded) and END\\r decides ends_line=true"
+        );
+        term.terminate();
+        term.wait();
+    }
+
+    #[test]
+    fn guarded_write_deadline_and_close_never_late_write() {
+        // Subcase A: deadline expiry while queued cancels before write.
+        let (term, fg_job) = spawn_capture_terminal("deadline");
+        let capture = term.dir.capture_path();
+        let (hold_tx, hold_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        term.set_test_before_master_write_hook(Some(Box::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = hold_rx.recv_timeout(Duration::from_secs(3));
+        })));
+        term.write(b"A:").expect("trigger hook");
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hook entered");
+
+        let outcome = term
+            .write_guarded(b"LATE", fg_job, Duration::from_millis(80))
+            .expect("expired guarded write");
+        assert_eq!(outcome, GuardWriteOutcome::RejectedZero);
+
+        let _ = hold_tx.send(());
+        term.write(b"OK\r").expect("sentinel");
+        let got = wait_capture_bytes(&capture, b"A:OK\r".len(), Duration::from_secs(2));
+        assert_eq!(got, b"A:OK\r", "expired span must never late-write");
+        term.terminate();
+        term.wait();
+
+        // Subcase B: close_input while pending rejects with zero bytes written.
+        let (term2, fg_job2) = spawn_capture_terminal("close");
+        let capture2 = term2.dir.capture_path();
+        let (hold2_tx, hold2_rx) = mpsc::channel();
+        let (entered2_tx, entered2_rx) = mpsc::channel();
+        term2.set_test_before_master_write_hook(Some(Box::new(move |_| {
+            let _ = entered2_tx.send(());
+            let _ = hold2_rx.recv_timeout(Duration::from_secs(3));
+        })));
+        term2.write(b"B:").expect("trigger hook 2");
+        entered2_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hook 2 entered");
+
+        let shared2 = Arc::clone(&term2.shared);
+        let h2 = std::thread::spawn(move || {
+            shared2
+                .write_guarded(b"CLOSED", fg_job2, Duration::from_secs(2))
+                .expect("closed guarded write")
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while term2.test_guard_span_count() < 1 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for close span"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        term2.test_close_input();
+        let _ = hold2_tx.send(());
+        assert_eq!(
+            h2.join().expect("join close span"),
+            GuardWriteOutcome::RejectedZero
+        );
+        let got2 = wait_capture_bytes(&capture2, b"B:".len() + 6, Duration::from_millis(150));
+        assert!(
+            !got2.windows(6).any(|w| w == b"CLOSED"),
+            "closed span must never be written: {got2:?}"
+        );
+        assert!(
+            b"B:".starts_with(&got2),
+            "closed capture may only contain prefix of B:: {got2:?}"
+        );
+        term2.terminate();
+        term2.wait();
+
+        // Subcase C: real terminate() while hook is blocked rejects with zero bytes written.
+        let (term3, fg_job3) = spawn_capture_terminal("terminate");
+        let capture3 = term3.dir.capture_path();
+        let (hold3_tx, hold3_rx) = mpsc::channel();
+        let (entered3_tx, entered3_rx) = mpsc::channel();
+        term3.set_test_before_master_write_hook(Some(Box::new(move |_| {
+            let _ = entered3_tx.send(());
+            let _ = hold3_rx.recv_timeout(Duration::from_secs(3));
+        })));
+        term3.write(b"C:").expect("trigger hook 3");
+        entered3_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hook 3 entered");
+
+        let shared3 = Arc::clone(&term3.shared);
+        let h3 = std::thread::spawn(move || {
+            shared3
+                .write_guarded(b"TERMD", fg_job3, Duration::from_secs(2))
+                .expect("terminated guarded write")
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while term3.test_guard_span_count() < 1 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for terminate span"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        term3.terminate();
+        let _ = hold3_tx.send(());
+        assert_eq!(
+            h3.join().expect("join terminate span"),
+            GuardWriteOutcome::RejectedZero
+        );
+        term3.wait();
+        let got3 = wait_capture_bytes(&capture3, b"C:".len() + 5, Duration::from_millis(150));
+        assert!(
+            !got3.windows(5).any(|w| w == b"TERMD"),
+            "terminated span must never be written: {got3:?}"
+        );
+        assert!(
+            b"C:".starts_with(&got3),
+            "terminated capture may only contain prefix of C:: {got3:?}"
+        );
     }
 }

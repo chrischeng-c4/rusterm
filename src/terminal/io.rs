@@ -286,6 +286,19 @@ impl Io {
                 let span_remaining = input.guard_spans[0].remaining;
                 let (front, _) = input.bytes.as_slices();
                 let limit = span_remaining.min(front.len());
+                #[cfg(test)]
+                let (limit, after_partial) = {
+                    let cap = self
+                        .shared
+                        .guarded_write_cap
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    match cap {
+                        Some(cap) => (limit.min(cap.max_bytes), Some(cap.after_first_chunk)),
+                        None => (limit, None),
+                    }
+                };
                 match master.write(&front[..limit]) {
                     Ok(0) => break,
                     Ok(count) => {
@@ -305,6 +318,12 @@ impl Io {
                             if let Some(span) = input.guard_spans.pop_front() {
                                 notify.push((span.result, super::GuardWriteOutcome::Complete));
                             }
+                        }
+                        #[cfg(test)]
+                        if let Some(after_partial) = after_partial {
+                            drop(input);
+                            after_partial(count);
+                            input = self.shared.input();
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
