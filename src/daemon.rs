@@ -1003,31 +1003,37 @@ impl ManagedLoopTabPort {
                     }
                 }
                 let current_job = snap.job_id.zip(snap.job_generation);
-                if current_job != Some((expected_job.job_id, expected_job.generation)) {
+                if snap.job_id == Some(expected_job.job_id) && snap.job_generation.is_none() {
+                    // Fresh OSC 7501 reports clear `leader_born` until the next
+                    // `records.jobs()` pass (`status.rs:637`). Wait only within
+                    // the original `deadline` for the real birth to backfill;
+                    // never guess or reuse the old generation.
+                } else if current_job != Some((expected_job.job_id, expected_job.generation)) {
                     return (crate::loops::EnterConfirm::Unknown, before_seq);
-                }
-                let fresh_root_working = snap.report_seq > before_seq
-                    && !snap.from_ack
-                    && snap.state == Some(State::Working);
-                if fresh_root_working {
-                    let box_cleared = matches!(
-                        read_loop_input_box(&self.session).as_ref(),
-                        Some(b)
-                            if !b.menu
-                                && !b.shell
-                                && !b.cut
-                                && !b.stashed
-                                && matches!(b.content, Content::Empty)
-                    );
-                    if box_cleared {
-                        if let Some((expected_binding, _, _)) = expected {
-                            if self.live_conversation_id(Some(expected_job)).as_deref()
-                                != Some(expected_binding.conversation_id.as_str())
-                            {
-                                return (crate::loops::EnterConfirm::Unknown, before_seq);
+                } else {
+                    let fresh_root_working = snap.report_seq > before_seq
+                        && !snap.from_ack
+                        && snap.state == Some(State::Working);
+                    if fresh_root_working {
+                        let box_cleared = matches!(
+                            read_loop_input_box(&self.session).as_ref(),
+                            Some(b)
+                                if !b.menu
+                                    && !b.shell
+                                    && !b.cut
+                                    && !b.stashed
+                                    && matches!(b.content, Content::Empty)
+                        );
+                        if box_cleared {
+                            if let Some((expected_binding, _, _)) = expected {
+                                if self.live_conversation_id(Some(expected_job)).as_deref()
+                                    != Some(expected_binding.conversation_id.as_str())
+                                {
+                                    return (crate::loops::EnterConfirm::Unknown, before_seq);
+                                }
                             }
+                            return (crate::loops::EnterConfirm::Confirmed, snap.report_seq);
                         }
-                        return (crate::loops::EnterConfirm::Confirmed, snap.report_seq);
                     }
                 }
             }
@@ -7524,12 +7530,14 @@ mod tests {
             .after_enter_submit_hook
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move || {
+            // Suppress automatic `bring_back` / `drop_gone_jobs` backfill so
+            // only the explicit `test_refresh_jobs()` call in the poll hook
+            // restores `leader_born`.
+            let term = sess_enter.transport.terminal();
+            term.set_test_suppress_auto_jobs(true);
             // Simulate OSC 7501 Working arriving with `leader_born: None`
             // (exact `status.rs:637` state before next `records.jobs()` run).
-            sess_enter
-                .transport
-                .terminal()
-                .test_apply_osc_status_without_jobs("state=working:app=claude-code", Some(pgid));
+            term.test_apply_osc_status_without_jobs("state=working:app=claude-code", Some(pgid));
         }));
 
         let observed_pending = Arc::new(AtomicBool::new(false));
@@ -7613,7 +7621,9 @@ mod tests {
             let (state, info) = spawn_responder_claude_box_in_daemon(after);
             state.apply_asking_snapshot(Some(&[]));
             let port = state.loop_tab_port(info.id).expect("port");
-            let pgid = port.observe().live_job.expect("live_job").job_id as i32;
+            let before = port.observe();
+            let before_job = before.live_job.expect("live_job");
+            let pgid = before_job.job_id as i32;
             port.paste_only("hello loop").expect("paste ok");
             assert!(
                 port.pre_enter_observe("hello loop")
@@ -7625,15 +7635,34 @@ mod tests {
                 .after_enter_submit_hook
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move || {
-                sess_hook
-                    .transport
-                    .terminal()
-                    .test_apply_osc_status_without_jobs(
-                        "state=working:app=claude-code",
-                        Some(pgid),
-                    );
+                // Suppress automatic `bring_back` / `drop_gone_jobs` backfill on
+                // this single synthetic Terminal so `leader_born` stays missing
+                // for the entire confirmation window.
+                let term = sess_hook.transport.terminal();
+                term.set_test_suppress_auto_jobs(true);
+                term.test_apply_osc_status_without_jobs(
+                    "state=working:app=claude-code",
+                    Some(pgid),
+                );
+            }));
+            let poll_count = Arc::new(AtomicU64::new(0));
+            let poll_count_cb = Arc::clone(&poll_count);
+            *session
+                .on_confirm_poll_snapshot_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move |snap| {
+                assert_eq!(snap.job_id, Some(before_job.job_id));
+                assert_eq!(
+                    snap.job_generation, None,
+                    "case B must keep leader_born missing on every poll"
+                );
+                poll_count_cb.fetch_add(1, Ordering::AcqRel);
             }));
             let (confirm, _) = port.confirm_and_submit_enter();
+            assert!(
+                poll_count.load(Ordering::Acquire) > 0,
+                "case B must poll at least once with missing leader_born"
+            );
             assert_eq!(
                 confirm,
                 EnterConfirm::Unknown,

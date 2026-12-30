@@ -114,6 +114,10 @@ impl Io {
     /// it enabled) when it is gone or the shell has the terminal again. What
     /// a stopped job reported is back when it has the terminal again.
     fn drop_gone_jobs(&mut self) {
+        #[cfg(test)]
+        if self.shared.suppress_auto_jobs.load(Ordering::Acquire) {
+            return;
+        }
         let mut screen = self.shared.screen.lock();
         if !screen.records.follows_jobs() && !screen.keyboard.has_main_owner() {
             return;

@@ -246,6 +246,8 @@ struct Shared {
     untold: AtomicBool,
     #[cfg(test)]
     force_would_block: AtomicBool,
+    #[cfg(test)]
+    suppress_auto_jobs: AtomicBool,
 }
 
 impl Shared {
@@ -413,6 +415,8 @@ impl Terminal {
             status: Box::new(status),
             #[cfg(test)]
             force_would_block: AtomicBool::new(false),
+            #[cfg(test)]
+            suppress_auto_jobs: AtomicBool::new(false),
         });
         let hangup_grace = options.hangup_grace;
         let thread = std::thread::Builder::new()
@@ -557,6 +561,13 @@ impl Terminal {
         screen.records.set_root_leader_born_for_test(born);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_suppress_auto_jobs(&self, suppress: bool) {
+        self.shared
+            .suppress_auto_jobs
+            .store(suppress, Ordering::Release);
+    }
+
     /// Returns a lightweight cloneable writer handle for asynchronous PTY writes.
     pub fn writer(&self) -> TerminalWriter {
         TerminalWriter {
@@ -667,6 +678,10 @@ impl Terminal {
     /// A job that was stopped and has the terminal again gets its records back
     /// with its next output. One that writes nothing gets them here.
     fn bring_back(&self) {
+        #[cfg(test)]
+        if self.shared.suppress_auto_jobs.load(Ordering::Acquire) {
+            return;
+        }
         let jobs = pty::Jobs {
             master: &self.shared.master,
             session: self.pid as libc::pid_t,
