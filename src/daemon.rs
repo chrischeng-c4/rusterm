@@ -22476,4 +22476,387 @@ while time.monotonic() < deadline:
         );
         assert_eq!(seq_after, seq_before + 1);
     }
+
+    #[test]
+    fn wire_write_human_command_steps_rejects_invalid_claude_payload_contents() {
+        use crate::loops::LoopTabPort;
+
+        let (dir, _unused) = alloc_private_loop_store_dir("wire-hcs-bad-claude");
+        let sock = dir.join("pty.sock");
+        let rx_log = dir.join("rx.bin");
+        let server = DaemonServer::start(&sock).expect("start private daemon");
+        let banner = "\x1b]7501;app=claude-code:state=done\x07\x1b[?2004hREADY\r\n";
+        let info = spawn_wire_capture_session(server.state(), &rx_log, banner);
+        let obs_before = wait_wire_capture_ready(server.state(), info.id, true);
+        let port = server.state().loop_tab_port(info.id).expect("port");
+        let seq_before = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+
+        let invalid_middle_payloads: Vec<(&str, Vec<u8>)> = vec![
+            ("non-utf8", b"\x1b[200~\xff\xfe\x1b[201~".to_vec()),
+            ("empty-markers", b"\x1b[200~\x1b[201~".to_vec()),
+            ("truncated-open", b"\x1b[200~echo ok".to_vec()),
+            ("missing-open", b"echo ok\x1b[201~".to_vec()),
+            (
+                "nested-open",
+                b"\x1b[200~\x1b[200~echo ok\x1b[201~".to_vec(),
+            ),
+            (
+                "extra-close",
+                b"\x1b[200~echo a\x1b[201~b\x1b[201~".to_vec(),
+            ),
+            ("embedded-raw-lf", b"\x1b[200~echo a\necho b\x1b[201~".to_vec()),
+            ("embedded-esc", b"\x1b[200~echo a\x1bX\x1b[201~".to_vec()),
+            ("embedded-etx", b"\x1b[200~echo a\x03\x1b[201~".to_vec()),
+        ];
+        let mut results = Vec::new();
+        for (name, mid) in &invalid_middle_payloads {
+            let resp = send_raw_daemon_json_line(
+                &sock,
+                &serde_json::json!({
+                    "op": "write_human_command_steps",
+                    "id": info.id,
+                    "steps": [
+                        [0, "IQ=="],
+                        [35, BASE64.encode(mid)],
+                        [20, "DQ=="],
+                    ],
+                }),
+            );
+            results.push((*name, resp));
+        }
+        let seq_mid = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+        let obs_mid = port.observe();
+        let sentinel = send_raw_daemon_json_line(
+            &sock,
+            &serde_json::json!({
+                "op": "write_user",
+                "id": info.id,
+                "bytes_b64": BASE64.encode(b"Z"),
+            }),
+        );
+        let dl = Instant::now() + Duration::from_secs(2);
+        while !fs::read(&rx_log).unwrap_or_default().contains(&b'Z') && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        server.shutdown();
+        let rx_bytes = fs::read(&rx_log).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(obs_before.previous_turn_completed);
+        for (name, resp) in &results {
+            assert_eq!(
+                resp["kind"], "error",
+                "invalid Claude payload {name} must be rejected (got {resp})"
+            );
+            assert!(
+                !resp["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("unknown variant"),
+                "invalid Claude payload {name} must fail validation, not unknown variant"
+            );
+        }
+        assert_eq!(seq_mid, seq_before, "rejected payloads must not bump seq");
+        assert!(
+            obs_mid.previous_turn_completed,
+            "rejected payloads must not arm human_turn_blocking barrier"
+        );
+        assert_eq!(sentinel["kind"], "ok");
+        assert_eq!(rx_bytes, b"Z", "zero prefix bytes before sentinel");
+    }
+
+    #[test]
+    fn wire_write_human_command_steps_rejects_invalid_plain_payload_contents() {
+        use crate::loops::LoopTabPort;
+
+        let (dir, _unused) = alloc_private_loop_store_dir("wire-hcs-bad-plain");
+        let sock = dir.join("pty.sock");
+        let rx_log = dir.join("rx.bin");
+        let server = DaemonServer::start(&sock).expect("start private daemon");
+        let info = spawn_wire_capture_session(server.state(), &rx_log, "READY\r\n");
+        let obs_before = wait_wire_capture_ready(server.state(), info.id, false);
+        let port = server.state().loop_tab_port(info.id).expect("port");
+        let seq_before = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+
+        let invalid_single_steps: Vec<(&str, Vec<u8>)> = vec![
+            ("only-cr", b"\r".to_vec()),
+            ("non-utf8", b"\xff\xfe\r".to_vec()),
+            ("whitespace-only-cr", b"   \r".to_vec()),
+            ("empty-bracketed-cr", b"\x1b[200~\x1b[201~\r".to_vec()),
+        ];
+        let mut results = Vec::new();
+        for (name, bytes) in &invalid_single_steps {
+            let resp = send_raw_daemon_json_line(
+                &sock,
+                &serde_json::json!({
+                    "op": "write_human_command_steps",
+                    "id": info.id,
+                    "steps": [
+                        [0, BASE64.encode(bytes)],
+                    ],
+                }),
+            );
+            results.push((*name, resp));
+        }
+        let seq_mid = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+        let obs_mid = port.observe();
+        let sentinel = send_raw_daemon_json_line(
+            &sock,
+            &serde_json::json!({
+                "op": "write_user",
+                "id": info.id,
+                "bytes_b64": BASE64.encode(b"Z"),
+            }),
+        );
+        let dl = Instant::now() + Duration::from_secs(2);
+        while !fs::read(&rx_log).unwrap_or_default().contains(&b'Z') && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        server.shutdown();
+        let rx_bytes = fs::read(&rx_log).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(obs_before.previous_turn_completed);
+        for (name, resp) in &results {
+            assert_eq!(
+                resp["kind"], "error",
+                "invalid plain payload {name} must be rejected (got {resp})"
+            );
+        }
+        assert_eq!(seq_mid, seq_before);
+        assert!(obs_mid.previous_turn_completed);
+        assert_eq!(sentinel["kind"], "ok");
+        assert_eq!(rx_bytes, b"Z");
+    }
+
+    fn wait_wire_capture_ready_mode(
+        state: &Arc<DaemonState>,
+        id: SessionId,
+        expect_claude: bool,
+        expect_bp: bool,
+    ) -> crate::loops::TabObservation {
+        use crate::loops::LoopTabPort;
+
+        let port = state.loop_tab_port(id).expect("port");
+        let session = state.get_managed(id).expect("managed session");
+        let ready_dl = Instant::now() + Duration::from_secs(4);
+        loop {
+            let obs = port.observe();
+            let snap = session.transport.snapshot();
+            let (_, status) = session.transport.program_status();
+            let app = status.as_ref().and_then(|s| s.app.as_deref());
+            let app_ok = if expect_claude {
+                app == Some("claude-code")
+            } else {
+                app.is_none()
+            };
+            if app_ok
+                && obs.bracketed_paste == expect_bp
+                && snap.text().contains("READY")
+                && obs.previous_turn_completed
+            {
+                return obs;
+            }
+            assert!(
+                Instant::now() < ready_dl,
+                "timed out waiting for wire capture ready (expect_claude={expect_claude}, expect_bp={expect_bp}, app={app:?}, bp={}, prev_done={}, text={:?})",
+                obs.bracketed_paste,
+                obs.previous_turn_completed,
+                snap.text()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn wire_write_human_command_steps_accepts_valid_utf8_multiline_and_plain_utf8() {
+        let (dir_c, _u1) = alloc_private_loop_store_dir("wire-hcs-utf8-c");
+        let sock_c = dir_c.join("pty.sock");
+        let rx_c = dir_c.join("rx.bin");
+        let srv_c = DaemonServer::start(&sock_c).expect("start claude daemon");
+        let banner = "\x1b]7501;app=claude-code:state=done\x07\x1b[?2004hREADY\r\n";
+        let info_c = spawn_wire_capture_session(srv_c.state(), &rx_c, banner);
+        wait_wire_capture_ready(srv_c.state(), info_c.id, true);
+        let paste_c = crate::input::paste("echo 一\necho 二", true);
+        let paste_cr = crate::input::paste("echo a\necho b", true);
+        assert_eq!(paste_cr, b"\x1b[200~echo a\recho b\x1b[201~");
+        let mut expected_c = vec![b'!'];
+        expected_c.extend_from_slice(&paste_c);
+        expected_c.push(b'\r');
+        let mut expected_cr = vec![b'!'];
+        expected_cr.extend_from_slice(&paste_cr);
+        expected_cr.push(b'\r');
+        let resp_c = send_raw_daemon_json_line(
+            &sock_c,
+            &serde_json::json!({
+                "op": "write_human_command_steps",
+                "id": info_c.id,
+                "steps": [
+                    [0, "IQ=="],
+                    [35, BASE64.encode(&paste_c)],
+                    [20, "DQ=="],
+                ],
+            }),
+        );
+        let resp_cr = send_raw_daemon_json_line(
+            &sock_c,
+            &serde_json::json!({
+                "op": "write_human_command_steps",
+                "id": info_c.id,
+                "steps": [
+                    [0, "IQ=="],
+                    [35, BASE64.encode(&paste_cr)],
+                    [20, "DQ=="],
+                ],
+            }),
+        );
+        let total_c = expected_c.len() + expected_cr.len();
+        let dl_c = Instant::now() + Duration::from_secs(2);
+        while fs::read(&rx_c).unwrap_or_default().len() < total_c && Instant::now() < dl_c {
+            thread::sleep(Duration::from_millis(10));
+        }
+        srv_c.shutdown();
+        let got_c = fs::read(&rx_c).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir_c);
+
+        let (dir_p, _u2) = alloc_private_loop_store_dir("wire-hcs-utf8-p");
+        let sock_p = dir_p.join("pty.sock");
+        let rx_p = dir_p.join("rx.bin");
+        let srv_p = DaemonServer::start(&sock_p).expect("start plain daemon");
+        let info_p = spawn_wire_capture_session(srv_p.state(), &rx_p, "READY\r\n");
+        wait_wire_capture_ready(srv_p.state(), info_p.id, false);
+        let mut expected_p = crate::input::paste("echo 中文", false);
+        expected_p.push(b'\r');
+        let resp_p = send_raw_daemon_json_line(
+            &sock_p,
+            &serde_json::json!({
+                "op": "write_human_command_steps",
+                "id": info_p.id,
+                "steps": [
+                    [0, BASE64.encode(&expected_p)],
+                ],
+            }),
+        );
+        let dl_p = Instant::now() + Duration::from_secs(2);
+        while fs::read(&rx_p).unwrap_or_default().len() < expected_p.len() && Instant::now() < dl_p
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        srv_p.shutdown();
+        let got_p = fs::read(&rx_p).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir_p);
+
+        assert_eq!(
+            resp_c["kind"], "ok",
+            "valid UTF-8 multiline Claude paste must succeed (got {resp_c})"
+        );
+        assert_eq!(
+            resp_cr["kind"], "ok",
+            "valid CR-normalized multiline Claude paste must succeed (got {resp_cr})"
+        );
+        let mut want_c = expected_c;
+        want_c.extend_from_slice(&expected_cr);
+        assert_eq!(got_c, want_c);
+        assert_eq!(
+            resp_p["kind"], "ok",
+            "valid UTF-8 plain command must succeed (got {resp_p})"
+        );
+        assert_eq!(got_p, expected_p);
+    }
+
+    #[test]
+    fn wire_write_human_command_steps_accepts_cross_bp_combinations() {
+        // Claude Code with bracketed paste OFF: 3 steps with plain paste middle.
+        let (dir_cb, _u1) = alloc_private_loop_store_dir("wire-hcs-c-bpoff");
+        let sock_cb = dir_cb.join("pty.sock");
+        let rx_cb = dir_cb.join("rx.bin");
+        let srv_cb = DaemonServer::start(&sock_cb).expect("start claude bp-off daemon");
+        let info_cb = spawn_wire_capture_session(
+            srv_cb.state(),
+            &rx_cb,
+            "\x1b]7501;app=claude-code:state=done\x07READY\r\n",
+        );
+        wait_wire_capture_ready_mode(srv_cb.state(), info_cb.id, true, false);
+        let paste_cb = crate::input::paste("echo a", false);
+        let mut expected_cb = vec![b'!'];
+        expected_cb.extend_from_slice(&paste_cb);
+        expected_cb.push(b'\r');
+        let resp_cb = send_raw_daemon_json_line(
+            &sock_cb,
+            &serde_json::json!({
+                "op": "write_human_command_steps",
+                "id": info_cb.id,
+                "steps": [
+                    [0, "IQ=="],
+                    [35, BASE64.encode(&paste_cb)],
+                    [20, "DQ=="],
+                ],
+            }),
+        );
+        let dl_cb = Instant::now() + Duration::from_secs(2);
+        while fs::read(&rx_cb).unwrap_or_default().len() < expected_cb.len()
+            && Instant::now() < dl_cb
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        srv_cb.shutdown();
+        let got_cb = fs::read(&rx_cb).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir_cb);
+
+        // Non-Claude with bracketed paste ON: 1 step with BP-wrapped paste + CR.
+        let (dir_pb, _u2) = alloc_private_loop_store_dir("wire-hcs-p-bpon");
+        let sock_pb = dir_pb.join("pty.sock");
+        let rx_pb = dir_pb.join("rx.bin");
+        let srv_pb = DaemonServer::start(&sock_pb).expect("start plain bp-on daemon");
+        let info_pb = spawn_wire_capture_session(srv_pb.state(), &rx_pb, "\x1b[?2004hREADY\r\n");
+        wait_wire_capture_ready_mode(srv_pb.state(), info_pb.id, false, true);
+        let mut expected_pb = crate::input::paste("echo a", true);
+        expected_pb.push(b'\r');
+        let resp_pb = send_raw_daemon_json_line(
+            &sock_pb,
+            &serde_json::json!({
+                "op": "write_human_command_steps",
+                "id": info_pb.id,
+                "steps": [
+                    [0, BASE64.encode(&expected_pb)],
+                ],
+            }),
+        );
+        let dl_pb = Instant::now() + Duration::from_secs(2);
+        while fs::read(&rx_pb).unwrap_or_default().len() < expected_pb.len()
+            && Instant::now() < dl_pb
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        srv_pb.shutdown();
+        let got_pb = fs::read(&rx_pb).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir_pb);
+
+        assert_eq!(
+            resp_cb["kind"], "ok",
+            "Claude BP-off 3-step plain paste must succeed (got {resp_cb})"
+        );
+        assert_eq!(got_cb, expected_cb);
+        assert_eq!(
+            resp_pb["kind"], "ok",
+            "non-Claude BP-on 1-step wrapped paste+CR must succeed (got {resp_pb})"
+        );
+        assert_eq!(got_pb, expected_pb);
+    }
 }

@@ -317,6 +317,10 @@ impl Queue {
     pub(crate) fn half_written(&self) -> bool {
         self.0.half_written.load(Ordering::Acquire)
     }
+
+    pub(crate) fn last_keys_drawn_for_test(&self, before: &str) -> crate::last_keys::Drawn {
+        lock(&self.0.last_keys).drawn(before)
+    }
 }
 
 impl Drop for Queue {

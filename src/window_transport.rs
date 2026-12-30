@@ -1093,6 +1093,10 @@ impl WindowTransport {
     pub(crate) fn half_written_for_test(&self) -> bool {
         self.input.half_written()
     }
+
+    pub(crate) fn last_keys_drawn_for_test(&self, before: &str) -> crate::last_keys::Drawn {
+        self.input.last_keys_drawn_for_test(before)
+    }
 }
 
 #[cfg(test)]

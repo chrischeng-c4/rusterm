@@ -5631,8 +5631,10 @@ while time.monotonic() < deadline:
         seen: SeenCommand,
         counting: Arc<AtomicBool>,
         drop_next_wu: Arc<AtomicBool>,
+        drop_next_hcs_reply: Arc<AtomicBool>,
         wu_count: Arc<std::sync::atomic::AtomicUsize>,
         dropped_wu_count: Arc<std::sync::atomic::AtomicUsize>,
+        dropped_hcs_reply_count: Arc<std::sync::atomic::AtomicUsize>,
         wc_count: Arc<std::sync::atomic::AtomicUsize>,
         hcs_count: Arc<std::sync::atomic::AtomicUsize>,
         entered_rx: Option<mpsc::Receiver<()>>,
@@ -5734,8 +5736,10 @@ while time.monotonic() < deadline:
             let stop = Arc::new(AtomicBool::new(false));
             let counting = Arc::new(AtomicBool::new(false));
             let drop_next_wu = Arc::new(AtomicBool::new(false));
+            let drop_next_hcs_reply = Arc::new(AtomicBool::new(false));
             let wu_count = Arc::new(AtomicUsize::new(0));
             let dropped_wu_count = Arc::new(AtomicUsize::new(0));
+            let dropped_hcs_reply_count = Arc::new(AtomicUsize::new(0));
             let wc_count = Arc::new(AtomicUsize::new(0));
             let hcs_count = Arc::new(AtomicUsize::new(0));
             let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
@@ -5750,8 +5754,10 @@ while time.monotonic() < deadline:
             let stop_bg = Arc::clone(&stop);
             let counting_bg = Arc::clone(&counting);
             let drop_wu_bg = Arc::clone(&drop_next_wu);
+            let drop_hcs_reply_bg = Arc::clone(&drop_next_hcs_reply);
             let wu_bg = Arc::clone(&wu_count);
             let dropped_wu_bg = Arc::clone(&dropped_wu_count);
+            let dropped_hcs_reply_bg = Arc::clone(&dropped_hcs_reply_count);
             let wc_bg = Arc::clone(&wc_count);
             let hcs_bg = Arc::clone(&hcs_count);
             let entered_bg = entered_tx;
@@ -5775,8 +5781,10 @@ while time.monotonic() < deadline:
                             let stop_w = Arc::clone(&stop_bg);
                             let counting_w = Arc::clone(&counting_bg);
                             let drop_wu_w = Arc::clone(&drop_wu_bg);
+                            let drop_hcs_reply_w = Arc::clone(&drop_hcs_reply_bg);
                             let wu_w = Arc::clone(&wu_bg);
                             let dropped_wu_w = Arc::clone(&dropped_wu_bg);
+                            let dropped_hcs_reply_w = Arc::clone(&dropped_hcs_reply_bg);
                             let wc_w = Arc::clone(&wc_bg);
                             let hcs_w = Arc::clone(&hcs_bg);
                             let entered_w = entered_bg.clone();
@@ -5885,6 +5893,15 @@ while time.monotonic() < deadline:
                                     if op.as_deref() == Some("hello") {
                                         answer = rewrite_hello_hcs(&answer, hello_mode);
                                     }
+                                    if active
+                                        && op.as_deref() == Some("write_human_command_steps")
+                                        && drop_hcs_reply_w.swap(false, Ordering::AcqRel)
+                                    {
+                                        if answer.contains(r#""kind":"ok""#) {
+                                            dropped_hcs_reply_w.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                        return;
+                                    }
                                     if client_w.write_all(answer.as_bytes()).is_err() {
                                         return;
                                     }
@@ -5981,8 +5998,10 @@ while time.monotonic() < deadline:
                 seen,
                 counting,
                 drop_next_wu,
+                drop_next_hcs_reply,
                 wu_count,
                 dropped_wu_count,
+                dropped_hcs_reply_count,
                 wc_count,
                 hcs_count,
                 entered_rx: Some(entered_rx),
@@ -6351,5 +6370,132 @@ while time.monotonic() < deadline:
             "stale Course::counted must not falsely acknowledge dropped ordinary key 'k'"
         );
         assert_eq!(seq_after, seq_before + 2);
+    }
+
+    #[test]
+    fn run_shown_plain_lost_reply_clears_counted_and_retries_next_key_once() {
+        let h = HcsQueueHarness::start(
+            "hcs-q-lost-reply",
+            false,
+            HcsProxyMode::ErrorAfterAdvertise,
+            false,
+        );
+        let seq_before = h
+            .client
+            .program_status(h.info.id)
+            .expect("status before")
+            .user_input_seq;
+        h.counting.store(true, Ordering::Release);
+        h.drop_next_hcs_reply.store(true, Ordering::Release);
+        let cmd_expected = b"echo run_ok\r";
+        h.live.run_shown("echo run_ok", Some(&h.seen));
+        let flushed_cmd = h
+            .live
+            .transport
+            .flush(Instant::now() + Duration::from_secs(5));
+        let flushed_at = Instant::now();
+        // Immediately queue a fresh ordinary key within the same Queue worker LINGER window
+        // while dropping the first WriteUser before forwarding.
+        h.drop_next_wu.store(true, Ordering::Release);
+        h.live
+            .transport
+            .write_user(b"k")
+            .expect("queue fresh ordinary key after lost HCS reply");
+        let queued_within_linger = flushed_at.elapsed() < Duration::from_millis(500);
+        let flushed_key = h
+            .live
+            .transport
+            .flush(Instant::now() + Duration::from_secs(5));
+        let key_dl = Instant::now() + Duration::from_secs(2);
+        let rx_final = loop {
+            let bytes = read_logged_rx_bytes(&h.priv_dir.rx_log);
+            if bytes.len() > cmd_expected.len() || Instant::now() >= key_dl {
+                break bytes;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let seq_after = h
+            .client
+            .program_status(h.info.id)
+            .expect("status after key")
+            .user_input_seq;
+        let hcs_count = h.hcs_count.load(Ordering::SeqCst);
+        let dropped_hcs_reply = h.dropped_hcs_reply_count.load(Ordering::SeqCst);
+        let dropped_wu = h.dropped_wu_count.load(Ordering::SeqCst);
+        h.shutdown();
+
+        assert!(flushed_cmd && flushed_key);
+        assert!(
+            queued_within_linger,
+            "fresh key must be queued well before LINGER expires"
+        );
+        assert_eq!(hcs_count, 1, "uncertain HCS must never be retried");
+        assert_eq!(
+            dropped_hcs_reply, 1,
+            "proxy must have seen real kind:ok before dropping the HCS reply"
+        );
+        assert_eq!(
+            dropped_wu, 1,
+            "proxy must have dropped the first WriteUser before forwarding"
+        );
+        let mut expected = cmd_expected.to_vec();
+        expected.push(b'k');
+        assert_eq!(
+            rx_final, expected,
+            "lost HCS reply must clear Course::counted so dropped ordinary key 'k' retries once"
+        );
+        assert_eq!(seq_after, seq_before + 2);
+    }
+
+    #[test]
+    fn run_shown_claude_records_last_keys_after_submit() {
+        let h = HcsQueueHarness::start(
+            "hcs-q-last-keys",
+            true,
+            HcsProxyMode::ErrorAfterAdvertise,
+            false,
+        );
+        let drawn_before = h.tab.last_keys_drawn_for_test("");
+        let seq_before = h
+            .client
+            .program_status(h.info.id)
+            .expect("status before")
+            .user_input_seq;
+        h.counting.store(true, Ordering::Release);
+        let expected = b"!\x1b[200~echo run_ok\x1b[201~\r";
+        h.live.run_shown("echo run_ok", Some(&h.seen));
+        let flushed = h
+            .live
+            .transport
+            .flush(Instant::now() + Duration::from_secs(5));
+        let dl = Instant::now() + Duration::from_secs(2);
+        let rx_final = loop {
+            let bytes = read_logged_rx_bytes(&h.priv_dir.rx_log);
+            if bytes.len() >= expected.len() || Instant::now() >= dl {
+                break bytes;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let seq_after = h
+            .client
+            .program_status(h.info.id)
+            .expect("status after cmd")
+            .user_input_seq;
+        let drawn_after = h.tab.last_keys_drawn_for_test("");
+        h.shutdown();
+
+        assert!(flushed);
+        assert_eq!(
+            drawn_before,
+            crate::last_keys::Drawn::Yes,
+            "empty LastKeys must start as Drawn::Yes"
+        );
+        assert_eq!(rx_final, expected);
+        assert_eq!(seq_after, seq_before + 3);
+        assert_eq!(
+            drawn_after,
+            crate::last_keys::Drawn::NoProof,
+            "confirmed Claude run_shown steps must update LastKeys so drawn(\"\") yields NoProof"
+        );
     }
 }
