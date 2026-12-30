@@ -45,6 +45,10 @@ pub(crate) const DELIVERY_WINDOW: Duration = Duration::from_secs(5);
 pub(crate) const SENDER_WAIT_LIMIT: Duration = Duration::from_secs(6);
 /// File name inside the channel data dir for window-restart handoff.
 pub(crate) const RESTART_FILE: &str = "msg-queue-restart.json";
+/// Exclusive lock file ensuring only one window reads/writes the saved queue.
+pub(crate) const LOCK_FILE: &str = "msg-queue-restart.lock";
+/// Maximum time a restarted window waits off-thread for the exiting window's lock.
+pub(crate) const LOCK_WAIT_LIMIT: Duration = Duration::from_secs(2);
 /// Hard size limit for the restart handoff file (fits 50 full 64 KiB messages
 /// across many tabs when each message body is stored once).
 pub(crate) const MAX_RESTART_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -303,15 +307,34 @@ pub(crate) enum BoxCheck {
 }
 
 /// Reads the live input box directly from `to.fresh_snapshot()` (never the
-/// cached window mirror). Transport errors map to [`BoxCheck::Unreadable`].
+/// cached window mirror), following scrolled-up tabs to the bottom as delivery
+/// does. Transport errors or still-scrolled views map to [`BoxCheck::Unreadable`].
 fn check_box_from_transport(
     program: Program,
     to: &dyn crate::transport::SessionTransport,
 ) -> BoxCheck {
-    match to.fresh_snapshot() {
-        Ok(screen) => read_box_state(program, &screen),
-        Err(_) => BoxCheck::Unreadable,
+    let mut screen = match to.fresh_snapshot() {
+        Ok(screen) => screen,
+        Err(_) => return BoxCheck::Unreadable,
+    };
+    if screen.scroll_offset > 0 {
+        to.scroll_to_bottom();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            screen = match to.fresh_snapshot() {
+                Ok(screen) => screen,
+                Err(_) => return BoxCheck::Unreadable,
+            };
+            if screen.scroll_offset == 0 || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        if screen.scroll_offset > 0 {
+            return BoxCheck::Unreadable;
+        }
     }
+    read_box_state(program, &screen)
 }
 
 /// Reads whether the agent's input box is readable and empty.
@@ -1218,15 +1241,63 @@ fn writer_loop(shared: Arc<(Mutex<WriterState>, Condvar)>, write_fn: WriteFn) {
 }
 
 #[derive(Default)]
+struct StoreOwner {
+    dir: Option<PathBuf>,
+    _lock: Option<std::fs::File>,
+}
+
+struct PendingStoreLock {
+    dir: PathBuf,
+    lock: std::fs::File,
+}
+
+fn try_acquire_store_lock(dir: &Path) -> Result<Option<std::fs::File>, String> {
+    let lock_path = dir.join(LOCK_FILE);
+    if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err("queue lock path is not a regular file".to_owned());
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|err| format!("could not open queue lock file: {err}"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(format!("could not lock queue file: {err}")),
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct MsgQueue {
     tabs: HashMap<String, TabQueue>,
     pending_events: Arc<Mutex<Vec<PendingEvent>>>,
+    pending_lock: Arc<Mutex<Option<PendingStoreLock>>>,
+    store: StoreOwner,
     timer_for: Option<Instant>,
     writer: QueueWriter,
     gap_timeouts: u64,
 }
 
 impl MsgQueue {
+    /// Directory where this window persists its queue, or `None` when the
+    /// window has no saved layout file or another window holds the lock.
+    pub(crate) fn store_dir(&self) -> Option<PathBuf> {
+        self.store.dir.clone()
+    }
+
+    fn has_pending_lock(&self) -> bool {
+        self.pending_lock.lock().is_ok_and(|p| p.is_some())
+    }
+
+    fn take_pending_lock(&self) -> Option<PendingStoreLock> {
+        self.pending_lock.lock().ok().and_then(|mut p| p.take())
+    }
     /// Every reporting non-shell agent tab uses this single queue path (even
     /// when idle) so handover, persistence, and the start gap are always
     /// tracked. Shell and non-reporting programs bypass it.
@@ -1745,9 +1816,9 @@ fn delivery_reply_json(answer: deliver::Answer, msg: &QueuedMsg) -> serde_json::
 
 impl Rusterm {
     /// Whether `move_queued_messages` has work right now. Derived purely from
-    /// pending worker events and [`phase_is_due`].
+    /// pending worker events, delayed lock handoff, and [`phase_is_due`].
     pub(crate) fn msg_queue_is_due(&self, sessions: &Sessions) -> bool {
-        if self.msg_queue.has_events() {
+        if self.msg_queue.has_events() || self.msg_queue.has_pending_lock() {
             return true;
         }
         if self.msg_queue.is_empty() {
@@ -1787,17 +1858,102 @@ impl Rusterm {
         }
     }
 
-    /// Loads the restart snapshot and immediately arms any timer required by
-    /// restored `AwaitStart` or `Hold` phases.
+    /// Acquires the exclusive queue lock in `dir`, loads the restart snapshot,
+    /// and immediately arms any timer required by restored `AwaitStart` or
+    /// `Hold` phases. Without the lock the window neither reads nor writes the
+    /// file and keeps its queue purely in memory.
+    #[cfg(test)]
     pub(crate) fn start_msg_queue_from_disk(&mut self, dir: &Path, now: Instant) -> RestartLoad {
-        let loaded = self.msg_queue.load_snapshot_after_restart(dir, now);
-        self.schedule_queue_wake(now);
-        loaded
+        self.start_msg_queue_from_disk_wait(dir, false, now)
+    }
+
+    /// Same as [`Self::start_msg_queue_from_disk`], optionally waiting up to
+    /// [`LOCK_WAIT_LIMIT`] off the drawing thread after "Restart Rusterm".
+    pub(crate) fn start_msg_queue_from_disk_wait(
+        &mut self,
+        dir: &Path,
+        wait_for_lock: bool,
+        now: Instant,
+    ) -> RestartLoad {
+        match try_acquire_store_lock(dir) {
+            Ok(Some(lock)) => {
+                self.msg_queue.store = StoreOwner {
+                    dir: Some(dir.to_path_buf()),
+                    _lock: Some(lock),
+                };
+                let loaded = self.msg_queue.load_snapshot_after_restart(dir, now);
+                self.schedule_queue_wake(now);
+                loaded
+            }
+            Ok(None) if wait_for_lock => {
+                let pending_lock = Arc::clone(&self.msg_queue.pending_lock);
+                let tx = self.starts.tx.clone();
+                let dir_owned = dir.to_path_buf();
+                let _ = std::thread::Builder::new()
+                    .name("msg-queue-lock".into())
+                    .spawn(move || {
+                        let deadline = Instant::now() + LOCK_WAIT_LIMIT;
+                        loop {
+                            match try_acquire_store_lock(&dir_owned) {
+                                Ok(Some(lock)) => {
+                                    if let Ok(mut slot) = pending_lock.lock() {
+                                        *slot = Some(PendingStoreLock {
+                                            dir: dir_owned,
+                                            lock,
+                                        });
+                                    }
+                                    if let Some(tx) = tx {
+                                        tx.send(Told::TextsAreLate);
+                                    }
+                                    return;
+                                }
+                                Ok(None) => {
+                                    if Instant::now() >= deadline {
+                                        return;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(25));
+                                }
+                                Err(err) => {
+                                    eprintln!("{CLI}: {err}");
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                RestartLoad::default()
+            }
+            Ok(None) => RestartLoad::default(),
+            Err(err) => {
+                eprintln!("{CLI}: {err}");
+                RestartLoad::default()
+            }
+        }
     }
 
     pub(crate) fn move_queued_messages(&mut self, sessions: &Sessions) {
         let now = Instant::now();
         let mut persist_needed = false;
+
+        // 0. Finish delayed lock acquisition after "Restart Rusterm".
+        if let Some(pending) = self.msg_queue.take_pending_lock() {
+            let had_memory_msgs = !self.msg_queue.is_empty();
+            self.msg_queue.store = StoreOwner {
+                dir: Some(pending.dir.clone()),
+                _lock: Some(pending.lock),
+            };
+            let loaded = self
+                .msg_queue
+                .load_snapshot_after_restart(&pending.dir, now);
+            if !loaded.queued.is_empty()
+                || !loaded.failed_unknown.is_empty()
+                || !loaded.failed_rejected.is_empty()
+            {
+                crate::restore_msg_history_snapshot(loaded);
+            }
+            if had_memory_msgs {
+                persist_needed = true;
+            }
+        }
 
         // 1. Apply completed background events (Saved / Delivered / BoxChecked).
         for pending in self.msg_queue.drain_events() {
@@ -1855,7 +2011,7 @@ impl Rusterm {
         }
 
         if persist_needed {
-            if let Some(dir) = crate::restart_window::data_dir() {
+            if let Some(dir) = self.msg_queue.store_dir() {
                 let _ = self.msg_queue.persist_async(dir);
             }
         }
@@ -1943,10 +2099,12 @@ impl Rusterm {
         sessions: &Sessions,
         now: Instant,
     ) {
-        let Some(dir) = crate::restart_window::data_dir() else {
+        let Some(dir) = self.msg_queue.store_dir() else {
+            // In-memory-only window (no saved layout file or another window holds
+            // the lock): proceed without reading or writing disk.
             let event = StepEvent::Saved {
                 msg_id: msg.id,
-                result: Err("no data directory to save queued messages".to_owned()),
+                result: Ok(()),
             };
             let next = self.msg_queue.apply_event(&msg.tab_id, event, state, now);
             self.execute_queue_effects(&msg.tab_id, next, state, sessions, now);

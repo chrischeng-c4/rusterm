@@ -1176,7 +1176,10 @@ fn hidden_tab_hold_checks_fresh_screen_after_draft_cleared() {
             "Hold ended prematurely while first text was still in the hidden box:\n{text}"
         );
     }
-    assert!(screen(&app, 1).contains("first"), "first must still be in box");
+    assert!(
+        screen(&app, 1).contains("first"),
+        "first must still be in box"
+    );
 
     // Now delete the stuck first text directly in rustermd while tab 1 stays hidden.
     app.direct.write_user(1, &[0x7f; 40]).expect("clear box");

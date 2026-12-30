@@ -16,7 +16,7 @@ Fixed by the owner and `rusterm:claude:console` (authorized by the owner on 2026
 - **Quiet outside indicator**: a blue-grey count (`SECONDARY_CONTAINER` `#1e3a4a` / `ON_SECONDARY_CONTAINER` `#cde7f5`) on the tab and Inspector toggle button; amber (`WAITING` `#ffb95f`) stays reserved for questions and permissions waiting on the user.
 - **Decision 1 — Handover batch size**: one message for each end of a turn, first in, first out (FIFO).
 - **Decision 2 — Remove / reorder in Inspector**: not in the first version. The sender can withdraw a message that still waits.
-- **Decision 3 — Restart**: the queue lives in the window and is saved atomically to a `0600` file (`msg-queue-restart.json`) in the channel data dir, so restarting or closing the window keeps waiting messages. In-flight messages across a restart become `failed` (`outcome: unknown`) and are never resent. Lasting shared storage comes with `#502` (one store for both).
+- **Decision 3 — Restart**: the queue lives in the window and, only when the window keeps its tabs (`file` is `Some`), is saved atomically to a `0600` file (`msg-queue-restart.json`) beside that file, guarded by an exclusive `0600` lock file (`msg-queue-restart.lock`) held for the life of the window. A window without a saved layout file or without the lock keeps its queue in memory and neither reads nor writes disk. After "Restart Rusterm", the new window waits up to `2 s` off the drawing thread for the exiting window's lock. In-flight messages across a restart become `failed` (`outcome: unknown`) and are never resent. Lasting shared storage comes with `#502` (one store for both).
 - **Decision 4 — Long turns**: part of the first version. An agent can look at its queue and take the next message by itself between pieces of work. A Codex that sleeps or waits for input inside a persistent turn counts as idle (pending reliable detection measurement; see section 5).
 
 ### Order of the work
@@ -47,7 +47,7 @@ Two locations were compared for the 320 px panel (content width 288 px, existing
 - **Limits**: at most `50` waiting messages per tab and `64 KiB` per message; exceeding either returns a clear error before queuing.
 - **No idle polling**: when all queues are empty, no timer thread or extra wake-up runs.
 - **Shell and non-reporting programs**: unchanged (immediate delivery as today).
-- **Window restart ("重新啟動 Rusterm")**: queued messages are saved to a `0600` file in the channel data dir keyed by stable `tab_id`, read once on window startup and deleted immediately so messages are neither lost nor duplicated. Message bodies are never written to logs or notifications.
+- **Window restart ("重新啟動 Rusterm")**: queued messages are saved to `msg-queue-restart.json` (`0600`) beside the window's saved tab file, keyed by stable `tab_id`, guarded by `msg-queue-restart.lock` (`File::try_lock`). Valid files stay on disk until replaced or removed by the next state write, and only the lock holder reads or writes them. Message bodies are never written to logs or notifications.
 - **Only the user steers**: neither the CLI nor MCP can steer (`--now` is not added).
 - **Turn-end handover**: when the agent finishes its turn, the next waiting message is handed over once and leaves the list; the following message moves up to `#1`.
 - **Blocked states (never bypassed by steer)**: a waiting agent question, a permission prompt, or a user draft in the input box is not idle. Steering does not bypass them; the message stays queued and the Inspector explains why.

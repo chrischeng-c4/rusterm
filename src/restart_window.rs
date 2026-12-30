@@ -632,7 +632,7 @@ pub(crate) fn finish(
     let failed = done.result.as_ref().err().cloned();
     let stopped = done.stopped;
     if answer(done) {
-        if let Some(dir) = data_dir() {
+        if let Some(dir) = shared.0.with(|h| h.msg_queue.store_dir()) {
             if let Err(err) = shared.0.with(|h| h.msg_queue.save_for_restart(&dir)) {
                 eprintln!("{CLI}: could not save queued messages for restart: {err}");
             }

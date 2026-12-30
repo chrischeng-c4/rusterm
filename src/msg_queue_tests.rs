@@ -1214,7 +1214,6 @@ fn review3_4_writer_spawn_failure_returns_err_without_hanging() {
 #[test]
 fn review3_4_save_wait_runs_off_window_thread() {
     let dir = temp_dir("rusterm-mq-offthread");
-    crate::restart_window::set_test_dir(Some(dir.clone()));
 
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let rx_slot = Arc::new(Mutex::new(Some(release_rx)));
@@ -1241,6 +1240,7 @@ fn review3_4_save_wait_runs_off_window_thread() {
     session.status = Status::Idle;
     let mut rusterm = crate::resume_guard::tests::rusterm(vec![session]);
     rusterm.msg_queue.set_writer(writer);
+    let _ = rusterm.start_msg_queue_from_disk(&dir, Instant::now());
     rusterm
         .msg_queue
         .enqueue(sample(403, "tab-save", Some(1), "off-thread"))
@@ -1259,7 +1259,6 @@ fn review3_4_save_wait_runs_off_window_thread() {
     ));
 
     let _ = release_tx.send(());
-    crate::restart_window::set_test_dir(None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2031,17 +2030,15 @@ fn review6_1_two_windows_share_folder_only_first_owns_file() {
     seed.save_for_restart(&dir).unwrap();
 
     // First window owns the lock and loads the queued message.
-    let mut win1 = crate::resume_guard::tests::rusterm(vec![crate::resume_guard::tests::tab(
-        None, None,
-    )]);
+    let mut win1 =
+        crate::resume_guard::tests::rusterm(vec![crate::resume_guard::tests::tab(None, None)]);
     let loaded1 = win1.start_msg_queue_from_disk(&dir, now);
     assert_eq!(loaded1.queued.len(), 1);
     assert_eq!(loaded1.queued[0].id, 1);
 
     // Second window against the SAME folder must NOT load or overwrite win1's file.
-    let mut win2 = crate::resume_guard::tests::rusterm(vec![crate::resume_guard::tests::tab(
-        None, None,
-    )]);
+    let mut win2 =
+        crate::resume_guard::tests::rusterm(vec![crate::resume_guard::tests::tab(None, None)]);
     let loaded2 = win2.start_msg_queue_from_disk(&dir, now);
     assert!(
         loaded2.queued.is_empty(),
@@ -2059,9 +2056,8 @@ fn review6_1_two_windows_share_folder_only_first_owns_file() {
 
     // After the first window ends (drops its lock), a new window gets the queue.
     drop(win1);
-    let mut win3 = crate::resume_guard::tests::rusterm(vec![crate::resume_guard::tests::tab(
-        None, None,
-    )]);
+    let mut win3 =
+        crate::resume_guard::tests::rusterm(vec![crate::resume_guard::tests::tab(None, None)]);
     let loaded3 = win3.start_msg_queue_from_disk(&dir, now);
     assert_eq!(loaded3.queued.len(), 1);
     assert_eq!(loaded3.queued[0].id, 1);
@@ -2195,4 +2191,96 @@ fn review6_5_box_check_scrolls_to_bottom_when_scrolled_up() {
         BoxCheck::Empty
     );
     assert_eq!(transport.scroll_calls.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn review6_1_restart_waits_for_lock_off_window_thread() {
+    let dir = temp_dir("rusterm-mq-r6-wait");
+    let mut seed = MsgQueue::default();
+    seed.enqueue(sample(7, "tab-r", Some(1), "after-restart"))
+        .unwrap();
+    seed.save_for_restart(&dir).unwrap();
+
+    // Window 1 holds the exclusive lock while shutting down.
+    let mut win1 =
+        crate::resume_guard::tests::rusterm(vec![crate::resume_guard::tests::tab(None, None)]);
+    let _ = win1.start_msg_queue_from_disk(&dir, Instant::now());
+    assert!(win1.msg_queue.store_dir().is_some());
+
+    let woke = Arc::new(AtomicBool::new(false));
+    let woke_rx = Arc::clone(&woke);
+    let dir_setup = dir.clone();
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-r".to_owned();
+    session.live = Some(10);
+    session.program = Program::Claude;
+    session.reported = true;
+    session.status = Status::Running;
+    let win2 = crate::resume_guard::tests::rusterm(vec![session]);
+    let started = Instant::now();
+    let (mut harness, state, sessions) =
+        crate::resume_guard::tests::open_with(win2, None, move |cx, state| {
+            let (tx, rx) = cx.channel();
+            cx.receive(rx, move |told| {
+                if matches!(told, Told::TextsAreLate) {
+                    woke_rx.store(true, Ordering::Release);
+                }
+            });
+            state.1.update(|r| {
+                r.starts.tx = Some(tx);
+                let immediate = r.start_msg_queue_from_disk_wait(&dir_setup, true, Instant::now());
+                assert!(immediate.queued.is_empty());
+                assert!(r.msg_queue.store_dir().is_none());
+            });
+        });
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "restart lock wait must not block the window thread"
+    );
+
+    // Release win1's lock after a brief delay.
+    let win1_store = std::mem::take(&mut win1.msg_queue.store);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        drop(win1_store);
+    });
+    let limit = Instant::now() + Duration::from_secs(2);
+    while !woke.load(Ordering::Acquire) && Instant::now() < limit {
+        harness.take_wake(Duration::from_millis(20));
+    }
+    assert!(
+        woke.load(Ordering::Acquire),
+        "lock handoff must wake window"
+    );
+    assert!(state.0.with(|r| r.msg_queue_is_due(&sessions)));
+    state.1.update(|r| r.move_queued_messages(&sessions));
+    assert_eq!(state.0.with(|r| r.msg_queue.store_dir()), Some(dir.clone()));
+    assert_eq!(state.0.with(|r| r.msg_queue.count_for_tab("tab-r")), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn review6_1_window_without_saved_file_stays_in_memory() {
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-mem".to_owned();
+    session.live = Some(10);
+    session.program = Program::Claude;
+    session.reported = true;
+    session.status = Status::Idle;
+    let mut rusterm = crate::resume_guard::tests::rusterm(vec![session]);
+    assert!(rusterm.msg_queue.store_dir().is_none());
+    rusterm
+        .msg_queue
+        .enqueue(sample(1, "tab-mem", Some(1), "in-memory"))
+        .unwrap();
+    let (_window, state, sessions) = crate::resume_guard::tests::open(rusterm, None);
+    // Without a saved file, Saving completes immediately in memory (never Retry/SaveFailed).
+    state.1.update(|r| r.move_queued_messages(&sessions));
+    assert!(!matches!(
+        state.0.with(|r| r.msg_queue.phase_of("tab-mem")),
+        Phase::Retry {
+            reason: RetryReason::SaveFailed,
+            ..
+        }
+    ));
 }

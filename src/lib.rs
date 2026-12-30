@@ -3890,6 +3890,10 @@ fn window(
         );
         // Read once, before the tabs are there. It is a small file.
         let has_file = file.is_some();
+        let queue_dir = file
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
         let (kept, saver) = match file {
             Some(file) => keeper(file),
             None => (None, None),
@@ -3964,8 +3968,10 @@ fn window(
             &kept_tabs,
             restart_window::tab_ids(&rusterm.saved()),
         );
-        if let Some(dir) = restart_window::data_dir() {
-            let loaded = rusterm.start_msg_queue_from_disk(&dir, Instant::now());
+        if let Some(dir) = queue_dir {
+            let wait_for_lock = restart_window::arrival().is_some();
+            let loaded =
+                rusterm.start_msg_queue_from_disk_wait(&dir, wait_for_lock, Instant::now());
             if !loaded.queued.is_empty()
                 || !loaded.failed_unknown.is_empty()
                 || !loaded.failed_rejected.is_empty()
@@ -8769,7 +8775,7 @@ fn rpc_msg_send(
                 held_for.push(answer);
             } else {
                 set_state.update(|h| {
-                    if let Some(dir) = restart_window::data_dir() {
+                    if let Some(dir) = h.msg_queue.store_dir() {
                         let _ = h.msg_queue.persist_async(dir);
                     }
                     h.move_queued_messages(sessions);
@@ -9048,7 +9054,7 @@ fn rpc_msg_next(
     set_state.update(|h| {
         taken = h.msg_queue.take_next_for_tab(&tab_id);
         if taken.is_some() {
-            if let Some(dir) = restart_window::data_dir() {
+            if let Some(dir) = h.msg_queue.store_dir() {
                 let _ = h.msg_queue.persist_async(dir);
             }
         }
@@ -9085,7 +9091,7 @@ fn rpc_msg_withdraw(
     set_state.update(|h| {
         outcome = h.msg_queue.withdraw(id, Some(caller_sid));
         if outcome.is_ok() {
-            if let Some(dir) = restart_window::data_dir() {
+            if let Some(dir) = h.msg_queue.store_dir() {
                 let _ = h.msg_queue.persist_async(dir);
             }
         }
