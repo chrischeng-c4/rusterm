@@ -2018,6 +2018,11 @@ fn tab(
         parts.push(badge);
     }
     parts.extend(crate::context_view::chip(app, index, session));
+    let queued = app.msg_queue.count_for_tab(&session.tab_id);
+    if let Some(pill) = crate::msg_queue_view::count_pill(&format!("session-{index}-queue"), queued)
+    {
+        parts.push(pill);
+    }
     let mut style = Style::row()
         .height(Length::Px(TAB_HEIGHT))
         .radius(8.)

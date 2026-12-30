@@ -326,3 +326,274 @@ fn capture_part2_screenshots() {
             .unwrap();
     });
 }
+
+fn find_by_id<A: surface_app::Application>(
+    runtime: &surface_app::Runtime<A>,
+    target: &str,
+) -> Option<surface::Color> {
+    runtime
+        .dom()
+        .iter()
+        .find(|(_, node)| node.stable_id() == Some(target))
+        .map(|(_, node)| node.style().background)
+}
+
+#[test]
+fn tab_strip_and_inspector_toggle_show_quiet_queue_pill_only_when_nonzero() {
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-pill".to_owned();
+    session.program = crate::Program::Claude;
+    session.reported = true;
+    session.status = Status::Running;
+    let empty_app = crate::resume_guard::tests::rusterm(vec![session.clone()]);
+    let empty_state = weave_reactive::signal(empty_app);
+    let empty_rt = surface_app::Runtime::new(weave_desktop::WeaveApp::new(
+        || {},
+        move |_| {
+            move || {
+                empty_state
+                    .0
+                    .with(|app| crate::view::window(app, empty_state, &None))
+            }
+        },
+    ))
+    .expect("runtime");
+    assert!(find_by_id(&empty_rt, "session-0-queue").is_none());
+    assert!(find_by_id(&empty_rt, "inspector-queue-count").is_none());
+
+    let mut busy_app = crate::resume_guard::tests::rusterm(vec![session]);
+    busy_app
+        .msg_queue
+        .enqueue(QueuedMsg {
+            tab_id: "tab-pill".to_owned(),
+            ..sample_msg(1, "worker-a", "First queued.", wall_now_ms())
+        })
+        .unwrap();
+    busy_app
+        .msg_queue
+        .enqueue(QueuedMsg {
+            tab_id: "tab-pill".to_owned(),
+            ..sample_msg(2, "worker-b", "Second queued.", wall_now_ms())
+        })
+        .unwrap();
+    let busy_state = weave_reactive::signal(busy_app);
+    let busy_rt = surface_app::Runtime::new(weave_desktop::WeaveApp::new(
+        || {},
+        move |_| {
+            move || {
+                busy_state
+                    .0
+                    .with(|app| crate::view::window(app, busy_state, &None))
+            }
+        },
+    ))
+    .expect("runtime");
+    let tab_pill_bg = find_by_id(&busy_rt, "session-0-queue").expect("tab strip pill");
+    assert_eq!(tab_pill_bg, SECONDARY_CONTAINER);
+    assert_ne!(tab_pill_bg, WAITING);
+    let toggle_pill_bg =
+        find_by_id(&busy_rt, "inspector-queue-count").expect("inspector toggle pill");
+    assert_eq!(toggle_pill_bg, SECONDARY_CONTAINER);
+    assert_ne!(toggle_pill_bg, WAITING);
+}
+
+#[test]
+fn hold_and_save_failed_reasons_render_without_steer_even_when_empty() {
+    use crate::msg_queue::{HoldReason, Phase, RetryReason, StepEvent, TabState};
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-hold-view".to_owned();
+    session.program = crate::Program::Claude;
+    session.reported = true;
+    session.status = Status::Idle;
+    session.live = Some(10);
+
+    let tab_state = TabState {
+        exists: true,
+        program: crate::Program::Claude,
+        reported: true,
+        status: Status::Idle,
+        exited: false,
+        live: Some(10),
+    };
+    let now = Instant::now();
+
+    for (box_check, expected_text) in [
+        (
+            crate::msg_queue::BoxCheck::HasDraft,
+            HoldReason::HasDraft.label(),
+        ),
+        (
+            crate::msg_queue::BoxCheck::Unreadable,
+            HoldReason::Unreadable.label(),
+        ),
+    ] {
+        let mut app = crate::resume_guard::tests::rusterm(vec![session.clone()]);
+        // Move tab into Hold with 0 queued messages by simulating unclear handover.
+        app.msg_queue
+            .enqueue(QueuedMsg {
+                tab_id: "tab-hold-view".to_owned(),
+                ..sample_msg(1, "worker-a", "unclear", wall_now_ms())
+            })
+            .unwrap();
+        let _ = app
+            .msg_queue
+            .apply_event("tab-hold-view", StepEvent::Tick, tab_state, now);
+        let _ = app.msg_queue.apply_event(
+            "tab-hold-view",
+            StepEvent::Saved {
+                msg_id: 1,
+                result: Ok(()),
+            },
+            tab_state,
+            now,
+        );
+        let _ = app.msg_queue.apply_event(
+            "tab-hold-view",
+            StepEvent::Delivered {
+                msg_id: 1,
+                delivered: false,
+                retryable: false,
+                unclear: true,
+                reason: Some("result is not known".to_owned()),
+                to_session_id: Some(10),
+                reply_json: serde_json::json!({}),
+            },
+            tab_state,
+            now,
+        );
+        let _ = app.msg_queue.apply_event(
+            "tab-hold-view",
+            StepEvent::BoxChecked { result: box_check },
+            tab_state,
+            now,
+        );
+        let state = weave_reactive::signal(app);
+        let labels = labels_of(state, session.clone());
+        assert!(labels.iter().any(|l| l == "No queued messages."));
+        assert!(
+            labels.iter().any(|l| l == expected_text),
+            "expected '{expected_text}' in {labels:?}"
+        );
+        assert!(!labels.join(" ").to_ascii_lowercase().contains("steer"));
+    }
+
+    // SaveFailed with a queued message displays retry save reason without steer.
+    let mut app = crate::resume_guard::tests::rusterm(vec![session.clone()]);
+    app.msg_queue
+        .enqueue(QueuedMsg {
+            tab_id: "tab-hold-view".to_owned(),
+            ..sample_msg(2, "worker-a", "retry-save", wall_now_ms())
+        })
+        .unwrap();
+    let _ = app
+        .msg_queue
+        .apply_event("tab-hold-view", StepEvent::Tick, tab_state, now);
+    let _ = app.msg_queue.apply_event(
+        "tab-hold-view",
+        StepEvent::Saved {
+            msg_id: 2,
+            result: Err("disk full".to_owned()),
+        },
+        tab_state,
+        now,
+    );
+    assert!(matches!(
+        app.msg_queue.phase_of("tab-hold-view"),
+        Phase::Retry {
+            reason: RetryReason::SaveFailed,
+            ..
+        }
+    ));
+    let state = weave_reactive::signal(app);
+    let labels = labels_of(state, session);
+    assert!(labels.iter().any(|l| l.contains("Could not save")));
+    assert!(!labels.join(" ").to_ascii_lowercase().contains("steer"));
+}
+
+#[test]
+fn idle_section_does_not_repeat_delivery_hint() {
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-idle-hint".to_owned();
+    session.program = crate::Program::Claude;
+    session.reported = true;
+    session.status = Status::Idle;
+    let mut app = crate::resume_guard::tests::rusterm(vec![session.clone()]);
+    app.msg_queue
+        .enqueue(QueuedMsg {
+            tab_id: "tab-idle-hint".to_owned(),
+            ..sample_msg(1, "worker-a", "Ready next.", wall_now_ms())
+        })
+        .unwrap();
+    let state = weave_reactive::signal(app);
+    let labels = labels_of(state, session);
+    let hint_count = labels
+        .iter()
+        .filter(|l| l.as_str() == DELIVERY_HINT)
+        .count();
+    assert_eq!(
+        hint_count, 1,
+        "delivery hint should appear once: {labels:?}"
+    );
+}
+
+#[test]
+fn inspector_overview_lists_sender_text_order_and_toggles_long_message() {
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-order".to_owned();
+    session.program = crate::Program::Claude;
+    session.reported = true;
+    session.status = Status::Running;
+    session.session_name = Some("console".to_owned());
+    let long_body = "Long update body for expand and collapse testing. ".repeat(4);
+    let mut app = crate::resume_guard::tests::rusterm(vec![session.clone()]);
+    app.inspector_open = true;
+    let now = wall_now_ms();
+    app.msg_queue
+        .enqueue(QueuedMsg {
+            tab_id: "tab-order".to_owned(),
+            ..sample_msg(10, "worker-alpha", "First item.", now - 60_000)
+        })
+        .unwrap();
+    app.msg_queue
+        .enqueue(QueuedMsg {
+            tab_id: "tab-order".to_owned(),
+            ..sample_msg(11, "worker-beta", &long_body, now - 10_000)
+        })
+        .unwrap();
+    let state = weave_reactive::signal(app);
+    let panel_labels = {
+        let s = session.clone();
+        let rt = surface_app::Runtime::new(weave_desktop::WeaveApp::new(
+            || {},
+            move |_| {
+                let s = s.clone();
+                move || {
+                    state
+                        .0
+                        .with(|a| crate::inspector::panel(a, &s, state, &None))
+                }
+            },
+        ))
+        .expect("runtime");
+        rt.dom()
+            .iter()
+            .map(|(_, node)| node.name().to_owned())
+            .filter(|n| !n.is_empty())
+            .collect::<Vec<_>>()
+    };
+    let joined = panel_labels.join(" ");
+    let first_pos = joined.find("worker-alpha").expect("worker-alpha");
+    let second_pos = joined.find("worker-beta").expect("worker-beta");
+    assert!(first_pos < second_pos, "must preserve FIFO order: {joined}");
+    assert!(joined.contains("First item."));
+    assert!(joined.contains("Show more"));
+    assert!(!joined.to_ascii_lowercase().contains("steer"));
+
+    // Toggle expanded state and verify label flips to "Show less" + full body.
+    state.1.update(|a| {
+        a.expanded_queued_msgs.insert(11);
+    });
+    let expanded_labels = labels_of(state, session);
+    assert!(expanded_labels.iter().any(|l| l == "Show less"));
+    assert!(expanded_labels.iter().any(|l| l == &long_body));
+}

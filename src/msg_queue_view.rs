@@ -25,6 +25,7 @@ pub(crate) const LONG_WAIT_SECS: u64 = 3 * 3600;
 const COLLAPSED_CHARS: usize = 96;
 /// Height cap for the scrollable list when many messages are queued.
 const LIST_MAX_HEIGHT: f32 = 280.;
+const DELIVERY_HINT: &str = "Delivered in order after this turn ends.";
 
 /// Quiet blue-grey count pill (`SECONDARY_CONTAINER` / `ON_SECONDARY_CONTAINER`).
 /// Never uses amber (`WAITING`), which stays reserved for prompts waiting on the user.
@@ -84,9 +85,7 @@ pub(crate) fn waiting_reason(status: Status, has_retry_block: bool) -> &'static 
         match status {
             Status::Running => "Agent is working.",
             Status::Waiting => "Waiting for your answer.",
-            Status::Idle | Status::Done | Status::Failed => {
-                "Delivered in order after this turn ends."
-            }
+            Status::Idle | Status::Done | Status::Failed => DELIVERY_HINT,
         }
     }
 }
@@ -220,17 +219,22 @@ fn card(index: usize, msg: &QueuedMsg, now_ms: u64, expanded: bool, (_, set_stat
 /// Contains no steer button or steer copy.
 pub(crate) fn section(app: &Rusterm, session: &Session, state: Shared, _ui: &Ui) -> Option<V> {
     let messages = app.msg_queue.list_for_tab(&session.tab_id);
+    let block = app.msg_queue.block_reason(&session.tab_id);
     if messages.is_empty() {
+        let mut children = vec![
+            medium("QUEUED MESSAGES", 11., ON_SURFACE_VARIANT),
+            text("No queued messages.", 12., ON_SURFACE_VARIANT),
+        ];
+        if let Some(reason) = block {
+            children.push(text(reason, 11.5, ON_SURFACE_VARIANT));
+        }
         return Some(
             V::new(
                 Node::new(Role::Group, "Queued messages")
                     .id("inspector-queue-empty")
                     .styled(Style::column().gap(4.)),
             )
-            .children([
-                medium("QUEUED MESSAGES", 11., ON_SURFACE_VARIANT),
-                text("No queued messages.", 12., ON_SURFACE_VARIANT),
-            ]),
+            .children(children),
         );
     }
 
@@ -242,16 +246,12 @@ pub(crate) fn section(app: &Rusterm, session: &Session, state: Shared, _ui: &Ui)
     }
     let header = group("", Style::row().align(Align::Center), header_row);
 
-    let reason = app
-        .msg_queue
-        .block_reason(&session.tab_id)
-        .unwrap_or_else(|| waiting_reason(session.status, false));
+    let reason = block.unwrap_or_else(|| waiting_reason(session.status, false));
     let sub = text(reason, 11.5, ON_SURFACE_VARIANT);
-    let hint = text(
-        "Delivered in order after this turn ends.",
-        11.,
-        ON_SURFACE_VARIANT,
-    );
+    let mut section_children = vec![header, sub];
+    if reason != DELIVERY_HINT {
+        section_children.push(text(DELIVERY_HINT, 11., ON_SURFACE_VARIANT));
+    }
 
     let cards: Vec<V> = messages
         .iter()
@@ -278,6 +278,7 @@ pub(crate) fn section(app: &Rusterm, session: &Session, state: Shared, _ui: &Ui)
     } else {
         list_inner
     };
+    section_children.push(list);
 
     Some(
         V::new(
@@ -285,7 +286,7 @@ pub(crate) fn section(app: &Rusterm, session: &Session, state: Shared, _ui: &Ui)
                 .id("inspector-queue-section")
                 .styled(Style::column().gap(8.)),
         )
-        .children([header, sub, hint, list]),
+        .children(section_children),
     )
 }
 
