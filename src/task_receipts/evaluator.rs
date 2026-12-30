@@ -4,8 +4,9 @@ use super::git_verify::{verify_code_delivery, verify_non_code_artifact, PrVerifi
 use super::model::{
     bindings_match_lifecycle, canonical_work_root, strict_ids_equal, validate_id,
     work_kind_matches_revision, work_roots_match, AgentKind, CheckedRevision,
-    CloseEligibilityToken, LiveAgentInstance, LiveTargetResolver, LiveTargetState, ReceiptError,
-    ReportKind, ResumeSupport, RetentionReason, ReviewVerdict, TaskState, UNDO_POOL_LIMIT,
+    CloseEligibilityToken, LiveAgentInstance, LiveTargetGuard, LiveTargetResolver, LiveTargetState,
+    ReceiptError, ReportKind, ResumeSupport, RetentionReason, ReviewVerdict, TaskState,
+    UNDO_POOL_LIMIT,
 };
 use super::service::TaskReceiptService;
 use super::store::ReceiptStore;
@@ -392,15 +393,16 @@ fn check_instance_matches(
     }
 }
 
-impl LiveTargetResolver for FakeTerminalOwner {
+struct FakeTerminalOwnerGuard<'a>(std::sync::MutexGuard<'a, FakeOwnerInner>);
+
+impl LiveTargetGuard for FakeTerminalOwnerGuard<'_> {
     fn lookup_live_target(
         &self,
         profile_id: &str,
         workspace_key: &str,
         tab_id: &str,
     ) -> Option<LiveTargetState> {
-        let guard = self.inner.lock().expect("fake owner lock");
-        let tab = guard.tabs.get(tab_id)?;
+        let tab = self.0.tabs.get(tab_id)?;
         if !strict_ids_equal(Some(&tab.profile_id), Some(profile_id))
             || !strict_ids_equal(Some(&tab.workspace_key), Some(workspace_key))
         {
@@ -418,6 +420,26 @@ impl LiveTargetResolver for FakeTerminalOwner {
             input_seq: tab.input_seq,
             live_instance: tab.live_instance.clone(),
         })
+    }
+}
+
+impl LiveTargetResolver for FakeTerminalOwner {
+    fn lookup_live_target(
+        &self,
+        profile_id: &str,
+        workspace_key: &str,
+        tab_id: &str,
+    ) -> Option<LiveTargetState> {
+        let guard = self.inner.lock().ok()?;
+        FakeTerminalOwnerGuard(guard).lookup_live_target(profile_id, workspace_key, tab_id)
+    }
+
+    fn lock_live_target(&self) -> Result<Box<dyn LiveTargetGuard + '_>, ReceiptError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| ReceiptError::UnknownIdentity)?;
+        Ok(Box::new(FakeTerminalOwnerGuard(guard)))
     }
 }
 

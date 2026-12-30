@@ -33,10 +33,10 @@ use task_receipts::git_verify::{
 use task_receipts::model::{
     strict_ids_equal, validate_hex_digest, validate_id, validate_text, work_roots_match, AgentKind,
     AssignRequest, CallerContext, CallerRole, CheckOutcome, CheckRecord, CheckedRevision,
-    DecisionRecord, DeliveryRecord, EvidenceRef, LiveAgentInstance, LiveTargetResolver,
-    LiveTargetState, PrHint, PrProvider, ReceiptError, ReportKind, ResumeSupport, RetentionReason,
-    ReviewRequest, ReviewVerdict, SubmitReportRequest, TabBinding, TaskRecord, TaskState, WorkKind,
-    WorkerTargetContext, UNDO_POOL_LIMIT,
+    DecisionRecord, DeliveryRecord, EvidenceRef, LiveAgentInstance, LiveTargetGuard,
+    LiveTargetResolver, LiveTargetState, PrHint, PrProvider, ReceiptError, ReportKind,
+    ResumeSupport, RetentionReason, ReviewRequest, ReviewVerdict, SubmitReportRequest, TabBinding,
+    TaskRecord, TaskState, WorkKind, WorkerTargetContext, UNDO_POOL_LIMIT,
 };
 use task_receipts::service::TaskReceiptService;
 use task_receipts::store::{MemoryStore, ReceiptStore, StoreSnapshot};
@@ -1927,7 +1927,7 @@ fn gap2_auth_before_idempotency_profile_partition_duplicate_ids_and_atomic_concu
     let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/conc");
     let tb = binding("tab-p1", AgentKind::Claude, 110, Some("conv-p1"), 1, 3);
     struct ProfileScopedLiveResolver(Vec<LiveTargetState>);
-    impl LiveTargetResolver for ProfileScopedLiveResolver {
+    impl LiveTargetGuard for &ProfileScopedLiveResolver {
         fn lookup_live_target(
             &self,
             profile_id: &str,
@@ -1942,6 +1942,20 @@ fn gap2_auth_before_idempotency_profile_partition_duplicate_ids_and_atomic_concu
                         && t.tab_id == tab_id
                 })
                 .cloned()
+        }
+    }
+    impl LiveTargetResolver for ProfileScopedLiveResolver {
+        fn lookup_live_target(
+            &self,
+            profile_id: &str,
+            workspace_key: &str,
+            tab_id: &str,
+        ) -> Option<LiveTargetState> {
+            LiveTargetGuard::lookup_live_target(&self, profile_id, workspace_key, tab_id)
+        }
+
+        fn lock_live_target(&self) -> Result<Box<dyn LiveTargetGuard + '_>, ReceiptError> {
+            Ok(Box::new(self))
         }
     }
     let resolver = Arc::new(ProfileScopedLiveResolver(vec![
@@ -5365,6 +5379,26 @@ impl ClosableFakeOwnerResolver {
     }
 }
 
+struct ClosableGuard<'a> {
+    closed: &'a std::sync::atomic::AtomicBool,
+    inner: Box<dyn LiveTargetGuard + 'a>,
+}
+
+impl LiveTargetGuard for ClosableGuard<'_> {
+    fn lookup_live_target(
+        &self,
+        profile_id: &str,
+        workspace_key: &str,
+        tab_id: &str,
+    ) -> Option<LiveTargetState> {
+        if self.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.inner
+            .lookup_live_target(profile_id, workspace_key, tab_id)
+    }
+}
+
 impl LiveTargetResolver for ClosableFakeOwnerResolver {
     fn lookup_live_target(
         &self,
@@ -5377,6 +5411,14 @@ impl LiveTargetResolver for ClosableFakeOwnerResolver {
         }
         self.owner
             .lookup_live_target(profile_id, workspace_key, tab_id)
+    }
+
+    fn lock_live_target(&self) -> Result<Box<dyn LiveTargetGuard + '_>, ReceiptError> {
+        let inner = self.owner.lock_live_target()?;
+        Ok(Box::new(ClosableGuard {
+            closed: &self.closed,
+            inner,
+        }))
     }
 }
 
@@ -9821,6 +9863,10 @@ impl LiveTargetResolver for SnapshotThenMutateResolver {
         }
         // Return the captured snapshot on that call; all subsequent calls read real latest state.
         captured
+    }
+
+    fn lock_live_target(&self) -> Result<Box<dyn LiveTargetGuard + '_>, ReceiptError> {
+        self.owner.lock_live_target()
     }
 }
 

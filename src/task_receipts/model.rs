@@ -140,7 +140,19 @@ pub struct LiveTargetState {
     pub live_instance: Option<LiveAgentInstance>,
 }
 
-/// Read-only server-owned live target resolver queried inside `with_write_tx`
+/// Locked read-only view of the live target owner held across store commit/rollback.
+/// Implementations MUST NOT call back into the receipt store while this guard is alive.
+pub trait LiveTargetGuard {
+    /// Returns `Some(state)` if the worker tab is currently open, or `None` if closed/absent.
+    fn lookup_live_target(
+        &self,
+        profile_id: &str,
+        workspace_key: &str,
+        tab_id: &str,
+    ) -> Option<LiveTargetState>;
+}
+
+/// Read-only server-owned live target resolver queried inside `with_write_tx_checked`
 /// following the `store -> owner` lock order. Implementations MUST NOT call back
 /// into the receipt store.
 pub trait LiveTargetResolver: Send + Sync {
@@ -151,6 +163,12 @@ pub trait LiveTargetResolver: Send + Sync {
         workspace_key: &str,
         tab_id: &str,
     ) -> Option<LiveTargetState>;
+
+    /// Acquires the authoritative owner lock for the duration of store validation and commit.
+    /// Default fails closed with `ReceiptError::UnknownIdentity` (never silently bypasses).
+    fn lock_live_target(&self) -> Result<Box<dyn LiveTargetGuard + '_>, ReceiptError> {
+        Err(ReceiptError::UnknownIdentity)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

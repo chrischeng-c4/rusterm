@@ -804,6 +804,24 @@ pub trait ReceiptStore {
     where
         F: FnOnce(&mut StoreSnapshot) -> Result<T, ReceiptError>;
 
+    /// Executes staging and pre-commit owner locking/rechecking inside `with_write_tx`,
+    /// holding the returned owner guard `G` strictly until after `with_write_tx` returns
+    /// (covering commit and rollback). `stage` runs at most once; `T` need not be `Clone`.
+    fn with_write_tx_checked<T, E, G, S, R>(&self, stage: S, recheck: R) -> Result<T, ReceiptError>
+    where
+        S: FnOnce(&mut StoreSnapshot) -> Result<(T, E), ReceiptError>,
+        R: FnOnce(E) -> Result<G, ReceiptError>,
+    {
+        let mut lease: Option<G> = None;
+        let result = self.with_write_tx(|snap| {
+            let (value, evidence) = stage(snap)?;
+            lease = Some(recheck(evidence)?);
+            Ok(value)
+        });
+        drop(lease);
+        result
+    }
+
     fn get_task(&self, profile_id: &str, task_id: &str)
         -> Result<Option<TaskRecord>, ReceiptError>;
     fn get_delivery(
