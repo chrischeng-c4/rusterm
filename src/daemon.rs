@@ -1336,6 +1336,10 @@ struct ManagedSession {
     loop_delivery_active: Mutex<bool>,
     /// Exclusive per-tab delivery lock flag backed by RAII [`LoopDeliveryGuard`].
     loop_delivery_held: Mutex<bool>,
+    /// Monotonic count of successful non-empty programmatic delivery writes
+    /// (`DeliverMessage` and `WriteCheckedSteps`) exposed on wire
+    /// `user_input_seq` without polluting pure-human `transport.user_input_seq()`.
+    delivered_input_seq: AtomicU64,
     /// Human keystroke batches buffered in arrival order while `loop_delivery_held` is true.
     /// Each accepted `WriteUser` chunk stays a separate batch so `half_written`
     /// boundaries (e.g. `Ctrl+C`, `\r`) are preserved identically on replay.
@@ -1430,6 +1434,12 @@ impl ManagedSession {
         replayed
     }
 
+    fn wire_input_seq(&self) -> u64 {
+        self.transport
+            .user_input_seq()
+            .saturating_add(self.delivered_input_seq.load(Ordering::Acquire))
+    }
+
     fn info(&self) -> SessionInfo {
         let (exit, status) = self.transport.program_status();
         SessionInfo {
@@ -1451,7 +1461,7 @@ impl ManagedSession {
             pid: self.transport.pid(),
             exit,
             status,
-            user_input_seq: self.transport.user_input_seq(),
+            user_input_seq: self.wire_input_seq(),
         }
     }
 
@@ -1460,7 +1470,7 @@ impl ManagedSession {
         ProgramStatusReply {
             exit,
             status,
-            user_input_seq: self.transport.user_input_seq(),
+            user_input_seq: self.wire_input_seq(),
             folder: self
                 .folder
                 .lock()
@@ -3131,6 +3141,7 @@ impl DaemonState {
             conversation_producer: Mutex::new(Some(default_producer)),
             loop_delivery_active: Mutex::new(false),
             loop_delivery_held: Mutex::new(false),
+            delivered_input_seq: AtomicU64::new(0),
             buffered_human_keys: Mutex::new(VecDeque::new()),
             #[cfg(test)]
             before_unheld_write_hook: Mutex::new(None),
@@ -3787,7 +3798,7 @@ fn verify_delivery_preconditions(auth: &mut DeliveryAuth<'_>) -> bool {
             stashed: false,
             busy: false,
             draft: None,
-            reason: Some("NoBox".into()),
+            reason: Some("Ended".into()),
         }));
         return false;
     }
@@ -3838,6 +3849,10 @@ impl crate::deliver::Tab for LockedDeliveryTab<'_> {
         self.to.write_delivery_bytes(bytes)?;
         if !bytes.is_empty() {
             self.delivery_writes = self.delivery_writes.saturating_add(1);
+            self.auth
+                .session
+                .delivered_input_seq
+                .fetch_add(1, Ordering::AcqRel);
         }
         #[cfg(test)]
         if bytes.starts_with(b"\x1b[200~") {
@@ -4166,12 +4181,17 @@ fn handle_authorized_delivery(
             stashed: false,
             busy: false,
             draft: None,
-            reason: Some("NoBox".into()),
+            reason: Some("Ended".into()),
         });
     }
-    let live_user_input_seq = session.transport.user_input_seq();
+    // Read pure-human `user_input_seq` exactly once under the delivery lock so
+    // `live_wire_seq` and `initial_user_input_seq` come from the same snapshot
+    // and no human key arriving in between can slip past the guard.
+    let initial_user_input_seq = session.transport.user_input_seq();
+    let live_wire_seq =
+        initial_user_input_seq.saturating_add(session.delivered_input_seq.load(Ordering::Acquire));
     if let Some(expected_seq) = expected_user_input_seq {
-        if live_user_input_seq != expected_seq {
+        if live_wire_seq != expected_seq {
             return DaemonResponse::Delivery(DeliveryReply {
                 sent: false,
                 stashed: false,
@@ -4181,7 +4201,6 @@ fn handle_authorized_delivery(
             });
         }
     }
-    let initial_user_input_seq = live_user_input_seq;
     let initial_job = session
         .transport
         .terminal()
@@ -4498,6 +4517,9 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
                     return DaemonResponse::Error {
                         message: err.to_string(),
                     };
+                }
+                if !bytes.is_empty() {
+                    session.delivered_input_seq.fetch_add(1, Ordering::AcqRel);
                 }
             }
             DaemonResponse::Ok
