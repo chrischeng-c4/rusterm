@@ -22005,4 +22005,475 @@ while time.monotonic() < deadline:
         assert!(rec_a_after.pending_review);
         assert_eq!(rec_a_after.attempts, rec_a_blocked.attempts);
     }
+
+    fn send_raw_daemon_json_line(socket: &Path, req: &serde_json::Value) -> serde_json::Value {
+        use std::io::{BufRead, BufReader, Write};
+
+        let mut stream = UnixStream::connect(socket).expect("connect private daemon socket");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set write timeout");
+        let mut line = serde_json::to_vec(req).expect("serialize JSON request");
+        line.push(b'\n');
+        stream.write_all(&line).expect("write JSON request");
+        stream.flush().expect("flush JSON request");
+        let mut reader = BufReader::new(stream);
+        let mut resp_line = String::new();
+        let n = reader.read_line(&mut resp_line).expect("read JSON reply");
+        assert!(n > 0, "daemon closed connection without replying");
+        serde_json::from_str(resp_line.trim()).expect("parse JSON reply")
+    }
+
+    fn spawn_wire_capture_session(
+        state: &Arc<DaemonState>,
+        rx_log: &Path,
+        banner: &str,
+    ) -> SessionInfo {
+        let py = r#"
+import os, select, sys, termios, time
+rx_path, banner = sys.argv[1:3]
+fd = 0
+attrs = termios.tcgetattr(fd)
+attrs[0] &= ~(termios.ICRNL)
+attrs[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
+attrs[6][termios.VMIN] = 0
+attrs[6][termios.VTIME] = 0
+termios.tcsetattr(fd, termios.TCSANOW, attrs)
+if banner:
+    os.write(1, banner.encode("utf-8"))
+deadline = time.monotonic() + 10.0
+while time.monotonic() < deadline:
+    r, _, _ = select.select([fd], [], [], 0.02)
+    if r:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        with open(rx_path, "ab") as f:
+            f.write(chunk)
+"#;
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
+            OsString::from("-c"),
+            OsString::from(
+                "set -m; /usr/bin/python3 -I -B -u -c \"$1\" \"$2\" \"$3\"; rc=$?; exit $rc",
+            ),
+            OsString::from("rusterm-shell"),
+            OsString::from(py),
+            rx_log.as_os_str().to_owned(),
+            OsString::from(banner),
+        ]);
+        options.alone();
+        state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn private wire capture responder")
+    }
+
+    fn wait_wire_capture_ready(
+        state: &Arc<DaemonState>,
+        id: SessionId,
+        expect_claude: bool,
+    ) -> crate::loops::TabObservation {
+        use crate::loops::LoopTabPort;
+
+        let port = state.loop_tab_port(id).expect("port");
+        let session = state.get_managed(id).expect("managed session");
+        let ready_dl = Instant::now() + Duration::from_secs(4);
+        loop {
+            let obs = port.observe();
+            let snap = session.transport.snapshot();
+            let (_, status) = session.transport.program_status();
+            let app = status.as_ref().and_then(|s| s.app.as_deref());
+            let mode_ok = if expect_claude {
+                app == Some("claude-code") && obs.bracketed_paste
+            } else {
+                app.is_none() && !obs.bracketed_paste
+            };
+            if mode_ok && snap.text().contains("READY") && obs.previous_turn_completed {
+                return obs;
+            }
+            assert!(
+                Instant::now() < ready_dl,
+                "timed out waiting for wire capture ready (expect_claude={expect_claude}, app={app:?}, bp={}, prev_done={}, text={:?})",
+                obs.bracketed_paste,
+                obs.previous_turn_completed,
+                snap.text()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn wire_hello_advertises_supports_human_command_steps() {
+        let (dir, _unused) = alloc_private_loop_store_dir("wire-hello-hcs");
+        let sock = dir.join("pty.sock");
+        let server = DaemonServer::start(&sock).expect("start private daemon");
+        let resp = send_raw_daemon_json_line(
+            &sock,
+            &serde_json::json!({
+                "op": "hello",
+                "client_protocol": DAEMON_PROTOCOL_VERSION,
+            }),
+        );
+        server.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(resp["kind"], "hello", "unexpected hello reply: {resp}");
+        assert_eq!(
+            resp["supports_human_command_steps"], true,
+            "hello must independently advertise supports_human_command_steps=true (got {resp})"
+        );
+    }
+
+    #[test]
+    fn wire_write_human_command_steps_claude_three_steps_and_barrier() {
+        use crate::loops::LoopTabPort;
+
+        let (dir, _unused) = alloc_private_loop_store_dir("wire-hcs-claude");
+        let sock = dir.join("pty.sock");
+        let rx_log = dir.join("rx.bin");
+        let server = DaemonServer::start(&sock).expect("start private daemon");
+        let banner = "\x1b]7501;app=claude-code:state=done\x07\x1b[?2004hREADY\r\n";
+        let info = spawn_wire_capture_session(server.state(), &rx_log, banner);
+        let obs_before = wait_wire_capture_ready(server.state(), info.id, true);
+        let port = server.state().loop_tab_port(info.id).expect("port");
+        let seq_before = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+        let paste = b"\x1b[200~echo ok\x1b[201~";
+        let expected = b"!\x1b[200~echo ok\x1b[201~\r";
+        let resp = send_raw_daemon_json_line(
+            &sock,
+            &serde_json::json!({
+                "op": "write_human_command_steps",
+                "id": info.id,
+                "steps": [
+                    [0, "IQ=="],
+                    [35, BASE64.encode(paste)],
+                    [20, "DQ=="],
+                ],
+            }),
+        );
+        let rx_dl = Instant::now() + Duration::from_secs(2);
+        while fs::read(&rx_log).unwrap_or_default().len() < expected.len()
+            && Instant::now() < rx_dl
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let seq_after = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+        let obs_after = port.observe();
+        server.shutdown();
+        let rx_bytes = fs::read(&rx_log).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            obs_before.previous_turn_completed,
+            "initial previous_turn_completed must be true before submitted CR"
+        );
+        assert_eq!(
+            resp["kind"], "ok",
+            "valid 3-step Claude write_human_command_steps must succeed (got {resp})"
+        );
+        assert_eq!(rx_bytes, expected, "exact 3-step bytes must reach PTY");
+        assert_eq!(
+            seq_after,
+            seq_before + 3,
+            "each successful non-empty step must increment user_input_seq by 1"
+        );
+        assert!(
+            !obs_after.previous_turn_completed,
+            "submitted CR must arm human_turn_blocking fresh-completion barrier"
+        );
+    }
+
+    #[test]
+    fn wire_write_human_command_steps_plain_single_step_and_barrier() {
+        use crate::loops::LoopTabPort;
+
+        let (dir, _unused) = alloc_private_loop_store_dir("wire-hcs-plain");
+        let sock = dir.join("pty.sock");
+        let rx_log = dir.join("rx.bin");
+        let server = DaemonServer::start(&sock).expect("start private daemon");
+        let info = spawn_wire_capture_session(server.state(), &rx_log, "READY\r\n");
+        let obs_before = wait_wire_capture_ready(server.state(), info.id, false);
+        let port = server.state().loop_tab_port(info.id).expect("port");
+        let seq_before = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+        let expected = b"echo ok\r";
+        let resp = send_raw_daemon_json_line(
+            &sock,
+            &serde_json::json!({
+                "op": "write_human_command_steps",
+                "id": info.id,
+                "steps": [
+                    [0, BASE64.encode(expected)],
+                ],
+            }),
+        );
+        let rx_dl = Instant::now() + Duration::from_secs(2);
+        while fs::read(&rx_log).unwrap_or_default().len() < expected.len()
+            && Instant::now() < rx_dl
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let seq_after = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+        let obs_after = port.observe();
+        server.shutdown();
+        let rx_bytes = fs::read(&rx_log).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            obs_before.previous_turn_completed,
+            "initial previous_turn_completed must be true before submitted CR"
+        );
+        assert_eq!(
+            resp["kind"], "ok",
+            "valid single-step plain write_human_command_steps must succeed (got {resp})"
+        );
+        assert_eq!(rx_bytes, expected, "exact single-step bytes must reach PTY");
+        assert_eq!(
+            seq_after,
+            seq_before + 1,
+            "single successful non-empty step must increment user_input_seq by 1"
+        );
+        assert!(
+            !obs_after.previous_turn_completed,
+            "submitted CR must arm human_turn_blocking fresh-completion barrier"
+        );
+    }
+
+    #[test]
+    fn wire_write_human_command_steps_busy_rejects_without_buffering_or_replay() {
+        let (dir, _unused) = alloc_private_loop_store_dir("wire-hcs-busy");
+        let sock = dir.join("pty.sock");
+        let rx_log = dir.join("rx.bin");
+        let server = DaemonServer::start(&sock).expect("start private daemon");
+        let banner = "\x1b]7501;app=claude-code:state=done\x07\x1b[?2004hREADY\r\n";
+        let info = spawn_wire_capture_session(server.state(), &rx_log, banner);
+        let _obs_before = wait_wire_capture_ready(server.state(), info.id, true);
+        let guard = server
+            .state()
+            .try_acquire_loop_delivery_lock(info.id)
+            .expect("acquire loop delivery lock");
+        let seq_before = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+        let paste = b"\x1b[200~echo busy\x1b[201~";
+        let resp = send_raw_daemon_json_line(
+            &sock,
+            &serde_json::json!({
+                "op": "write_human_command_steps",
+                "id": info.id,
+                "steps": [
+                    [0, "IQ=="],
+                    [35, BASE64.encode(paste)],
+                    [20, "DQ=="],
+                ],
+            }),
+        );
+        drop(guard);
+
+        let sentinel = send_raw_daemon_json_line(
+            &sock,
+            &serde_json::json!({
+                "op": "write_user",
+                "id": info.id,
+                "bytes_b64": BASE64.encode(b"h"),
+            }),
+        );
+        let rx_dl = Instant::now() + Duration::from_secs(2);
+        while !fs::read(&rx_log).unwrap_or_default().contains(&b'h') && Instant::now() < rx_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let seq_after = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+        server.shutdown();
+        let rx_bytes = fs::read(&rx_log).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            resp["kind"], "error",
+            "busy lock must reject write_human_command_steps (got {resp})"
+        );
+        let msg = resp["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("busy"),
+            "busy rejection must return an explicit busy error, not unknown variant (got {resp})"
+        );
+        assert_eq!(sentinel["kind"], "ok");
+        assert_eq!(
+            rx_bytes, b"h",
+            "rejected write_human_command_steps must not buffer or replay on unlock"
+        );
+        assert_eq!(seq_after, seq_before + 1);
+    }
+
+    #[test]
+    fn wire_write_human_command_steps_rejects_malformed_shapes_with_zero_prefix_bytes() {
+        let (dir, _unused) = alloc_private_loop_store_dir("wire-hcs-invalid");
+        let sock = dir.join("pty.sock");
+        let rx_log = dir.join("rx.bin");
+        let server = DaemonServer::start(&sock).expect("start private daemon");
+        let banner = "\x1b]7501;app=claude-code:state=done\x07\x1b[?2004hREADY\r\n";
+        let info = spawn_wire_capture_session(server.state(), &rx_log, banner);
+        let _obs_before = wait_wire_capture_ready(server.state(), info.id, true);
+        let seq_before = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+        let paste = b"\x1b[200~echo bad\x1b[201~";
+        let mut oversized_paste = Vec::with_capacity(crate::terminal::INPUT_LIMIT + 1);
+        oversized_paste.extend_from_slice(b"\x1b[200~");
+        oversized_paste.resize(crate::terminal::INPUT_LIMIT + 1 - b"\x1b[201~".len(), b'a');
+        oversized_paste.extend_from_slice(b"\x1b[201~");
+        assert_eq!(oversized_paste.len(), crate::terminal::INPUT_LIMIT + 1);
+        let invalid_cases = vec![
+            // Bad final step (not CR) after valid '!' and paste.
+            serde_json::json!({
+                "op": "write_human_command_steps",
+                "id": info.id,
+                "steps": [
+                    [0, "IQ=="],
+                    [35, BASE64.encode(paste)],
+                    [20, BASE64.encode(b"X")],
+                ],
+            }),
+            // Illegal delay on step 2 (not 35ms).
+            serde_json::json!({
+                "op": "write_human_command_steps",
+                "id": info.id,
+                "steps": [
+                    [0, "IQ=="],
+                    [36, BASE64.encode(paste)],
+                    [20, "DQ=="],
+                ],
+            }),
+            // Bounded illegal delay must still be rejected immediately without sleeping.
+            serde_json::json!({
+                "op": "write_human_command_steps",
+                "id": info.id,
+                "steps": [
+                    [0, "IQ=="],
+                    [100, BASE64.encode(paste)],
+                    [20, "DQ=="],
+                ],
+            }),
+            // Illegal delay on step 3 (not 20ms).
+            serde_json::json!({
+                "op": "write_human_command_steps",
+                "id": info.id,
+                "steps": [
+                    [0, "IQ=="],
+                    [35, BASE64.encode(paste)],
+                    [21, "DQ=="],
+                ],
+            }),
+            // Unsupported step counts (0, 2, 4).
+            serde_json::json!({
+                "op": "write_human_command_steps",
+                "id": info.id,
+                "steps": [],
+            }),
+            serde_json::json!({
+                "op": "write_human_command_steps",
+                "id": info.id,
+                "steps": [
+                    [0, "IQ=="],
+                    [35, BASE64.encode(paste)],
+                ],
+            }),
+            serde_json::json!({
+                "op": "write_human_command_steps",
+                "id": info.id,
+                "steps": [
+                    [0, "IQ=="],
+                    [35, BASE64.encode(paste)],
+                    [20, "DQ=="],
+                    [0, "DQ=="],
+                ],
+            }),
+            // Valid 3-step Claude bracketed-paste shape exceeding INPUT_LIMIT by 1 byte.
+            serde_json::json!({
+                "op": "write_human_command_steps",
+                "id": info.id,
+                "steps": [
+                    [0, "IQ=="],
+                    [35, BASE64.encode(oversized_paste)],
+                    [20, "DQ=="],
+                ],
+            }),
+        ];
+        let mut responses = Vec::new();
+        for case in &invalid_cases {
+            let started = Instant::now();
+            let resp = send_raw_daemon_json_line(&sock, case);
+            responses.push((resp, started.elapsed()));
+        }
+        let sentinel = send_raw_daemon_json_line(
+            &sock,
+            &serde_json::json!({
+                "op": "write_user",
+                "id": info.id,
+                "bytes_b64": BASE64.encode(b"Z"),
+            }),
+        );
+        let rx_dl = Instant::now() + Duration::from_secs(2);
+        while !fs::read(&rx_log).unwrap_or_default().contains(&b'Z') && Instant::now() < rx_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let seq_after = server
+            .state()
+            .get_session_info(info.id)
+            .expect("session info")
+            .user_input_seq;
+        server.shutdown();
+        let rx_bytes = fs::read(&rx_log).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+
+        for (i, (resp, elapsed)) in responses.iter().enumerate() {
+            assert_eq!(
+                resp["kind"], "error",
+                "invalid case {i} must be rejected (got {resp})"
+            );
+            let msg = resp["message"].as_str().unwrap_or("");
+            assert!(
+                !msg.contains("unknown variant"),
+                "invalid case {i} must be rejected by validation, not unknown variant (got {resp})"
+            );
+            assert!(
+                *elapsed < Duration::from_secs(1),
+                "invalid case {i} must fail immediately without sleeping (took {elapsed:?})"
+            );
+        }
+        assert_eq!(sentinel["kind"], "ok");
+        assert_eq!(
+            rx_bytes, b"Z",
+            "invalid write_human_command_steps cases must write zero prefix bytes"
+        );
+        assert_eq!(seq_after, seq_before + 1);
+    }
 }
