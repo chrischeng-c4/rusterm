@@ -815,7 +815,7 @@
   <header class="review-bar">
     <div class="review-title">
       <h1>Rusterm #510 · 待送訊息佇列（Tab Inspector）</h1>
-      <span class="draft-badge">設計草稿 v1 · 尚未核准</span>
+      <span class="draft-badge">已採用 v1 · 2026-12-30</span>
     </div>
     <nav class="review-nav" id="scene-nav" aria-label="設計檢視切換">
       <button data-scene="placement-a" class="active">1A 建議位置（概覽）</button>
@@ -825,8 +825,9 @@
       <button data-scene="steer">3–4 插話與結果</button>
       <button data-scene="blocked">5 無法插話</button>
       <button data-scene="turn-end">6 回合結束交接</button>
+      <button data-scene="long-wait">長回合等待（3 小時）</button>
       <button data-scene="indicators">7–8 提示與窄視窗</button>
-      <button data-scene="questions">待決定問題</button>
+      <button data-scene="questions">已決定事項</button>
     </nav>
   </header>
 
@@ -1492,6 +1493,64 @@
     </div>
   </section>
 
+  <!-- Scene 6B: Long-wait inside a multi-hour turn (still no amber) -->
+  <section class="scene" id="scene-long-wait">
+    <div class="scene-head">
+      <h2>長時間回合中等待已久的訊息（例如 3 小時）</h2>
+      <p>主控分頁可能連續執行好幾個小時。訊息卡安靜顯示已等待時間（不使用琥珀色，不閃爍、不搶焦點），讓使用者一眼看出停留太久，需要時可直接「插話送出」。</p>
+    </div>
+    <div class="gallery-2" style="grid-template-columns: 320px 1fr;">
+      <aside class="inspector-pane">
+        <div class="insp-head">
+          <div class="insp-title"><span class="status-dot dot-running"></span><span class="insp-title-text">console</span></div>
+          <button class="icon-btn" type="button">關閉</button>
+        </div>
+        <div class="insp-status">
+          <div class="insp-status-left running">執行中</div>
+          <div class="insp-status-time">4 小時 15 分</div>
+        </div>
+        <div class="page-bar">
+          <div class="page-tab active"><span class="page-tab-label">概覽</span><span class="page-tab-underline"></span></div>
+          <div class="page-tab"><span class="page-tab-label">程序</span><span class="page-tab-underline"></span></div>
+          <div class="page-tab muted"><span class="page-tab-label">問答</span><span class="page-tab-underline"></span></div>
+          <div class="page-tab muted"><span class="page-tab-label">排程</span><span class="page-tab-underline"></span></div>
+        </div>
+        <div class="insp-scroll">
+          <div class="section-head">
+            <span class="section-label">待送訊息</span>
+            <span class="queue-pill">2 則等待</span>
+          </div>
+          <div class="q-card">
+            <div class="q-meta">
+              <div class="q-meta-left"><span class="q-order">#1</span><span class="q-sender">worker-api</span></div>
+              <span class="q-wait" style="color:var(--on-secondary-container);font-weight:500;">等待 3 小時 12 分</span>
+            </div>
+            <div class="q-text">部署前檢查已完成，等待確認是否繼續下一階段。</div>
+            <div class="reason-line">已等待較久（這一輪尚未結束），需要時可按「插話送出」。</div>
+            <div class="q-actions"><button class="btn-steer" type="button">插話送出</button></div>
+          </div>
+          <div class="q-card">
+            <div class="q-meta">
+              <div class="q-meta-left"><span class="q-order">#2</span><span class="q-sender">worker-docs</span></div>
+              <span class="q-wait">等待 28 分</span>
+            </div>
+            <div class="q-text">發布說明草稿已更新完成。</div>
+            <div class="q-actions"><button class="btn-steer" type="button">插話送出</button></div>
+          </div>
+        </div>
+      </aside>
+      <div class="info-card">
+        <h3>長時間等待的顯示原則</h3>
+        <ul>
+          <li><strong>仍不使用琥珀色：</strong>琥珀色只保留給需要使用者立即回答的提問與權限確認。等待時間較久只使用較清楚的淺灰藍文字（<code>#cde7f5</code>）與一般灰色說明。</li>
+          <li><strong>安靜、不打擾：</strong>不閃爍、不彈通知、不搶焦點、不自動打開 Inspector。</li>
+          <li><strong>顯示清楚的累計時間：</strong>格式為「等待 3 小時 12 分」，讓使用者能快速辨識卡在長回合裡的訊息並決定是否插話。</li>
+          <li><strong>搭配代理自取（決定 #4）：</strong>第一版同時提供唯讀命令讓代理在工作之間自行查看與取走待送訊息，避免主控分頁長期收不到回報。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
   <!-- Scene 7-8: Outside quiet indicators & Narrow overlay + Keyboard focus -->
   <section class="scene" id="scene-indicators">
     <div class="scene-head">
@@ -1592,8 +1651,8 @@
   <!-- Scene 9: Open questions for the owner (max 3) -->
   <section class="scene" id="scene-questions">
     <div class="scene-head">
-      <h2>留給負責人決定的問題（共 4 題，附建議）</h2>
-      <p>以下問題在 #510 尚未定案，實作前需要確認；其餘「預設等回合結束、Tab Inspector 顯示、使用者可逐則插話」已依負責人 2026-12-30 的決定固定。</p>
+      <h2>已決定事項（2026-12-30，擁有者授權 rusterm:claude:console 決定）</h2>
+      <p>以下 4 題已於 2026-12-30 定案；程式實作等待 #507 合併後開始，沿用其閒置輸入機制。</p>
     </div>
     <div style="display:flex;flex-direction:column;gap:12px;">
       <div class="open-q">
