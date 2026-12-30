@@ -2,7 +2,15 @@
 //! `agy` (#456). Never writes to `agy`'s settings.
 
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use serde_json::Value;
+
+use crate::context_usage::{read_plain, INPUT_LIMIT};
+
+const SHIM_CANDIDATES: [&str; 4] = ["zsh", "rush", "sh", "bash"];
+const DEFAULT_REAL_SHELL: &str = "/bin/zsh";
 
 /// Whether `wt exec` keeps Rush's shim folder on `PATH` for `agy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,42 +19,180 @@ pub enum Decision {
     LeaveOutRush,
 }
 
+fn parse_rule(rule: &str) -> Option<(&str, &str)> {
+    let open = rule.find('(')?;
+    let target = rule.strip_suffix(')')?;
+    Some((&rule[..open], &target[open + 1..]))
+}
+
+fn has_parent_dir(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn rule_allows_folder(target: &str, folder: &Path) -> bool {
+    if target == "*" {
+        return true;
+    }
+    let rule_path = Path::new(target);
+    rule_path.is_absolute() && !has_parent_dir(rule_path) && folder.starts_with(rule_path)
+}
+
+fn rule_blocks_folder(target: &str, folder: &Path) -> bool {
+    if target == "*" {
+        return true;
+    }
+    let rule_path = Path::new(target);
+    if !rule_path.is_absolute() {
+        return false;
+    }
+    if has_parent_dir(rule_path) {
+        return true;
+    }
+    folder.starts_with(rule_path) || rule_path.starts_with(folder)
+}
+
+fn string_array<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Vec<&'a str>, ()> {
+    let Some(value) = obj.get(key) else {
+        return Ok(Vec::new());
+    };
+    let arr = value.as_array().ok_or(())?;
+    arr.iter().map(|v| v.as_str().ok_or(())).collect()
+}
+
 /// Decides from `agy`'s `settings.json` text, command-line arguments, the shim
 /// folder, and the real folder that the shims point to.
 pub fn decide(
-    _settings: Option<&str>,
-    _args: &[String],
-    _shims_dir: &Path,
-    _real_dir: &Path,
+    settings: Option<&str>,
+    args: &[String],
+    shims_dir: &Path,
+    real_dir: &Path,
 ) -> Decision {
-    Decision::KeepRush
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let flags = &args[..end];
+    if flags
+        .iter()
+        .any(|a| a == "--settings" || a.starts_with("--settings="))
+    {
+        return Decision::LeaveOutRush;
+    }
+    let has_sandbox_or_mode = flags
+        .iter()
+        .any(|a| a == "--sandbox" || a == "--mode" || a.starts_with("--mode="));
+
+    let Some(text) = settings else {
+        return Decision::LeaveOutRush;
+    };
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(text) else {
+        return Decision::LeaveOutRush;
+    };
+
+    let sandbox_off = match root.get("enableTerminalSandbox") {
+        None => false,
+        Some(Value::Bool(v)) => !v,
+        Some(_) => return Decision::LeaveOutRush,
+    };
+    let non_auto_mode = match root.get("agentMode") {
+        None => false,
+        Some(Value::String(mode)) => mode != "auto",
+        Some(_) => return Decision::LeaveOutRush,
+    };
+
+    let mut allowed_by_rules = false;
+    if let Some(perms_val) = root.get("permissions") {
+        let Some(perms) = perms_val.as_object() else {
+            return Decision::LeaveOutRush;
+        };
+        let Ok(allow) = string_array(perms, "allow") else {
+            return Decision::LeaveOutRush;
+        };
+        let Ok(deny) = string_array(perms, "deny") else {
+            return Decision::LeaveOutRush;
+        };
+        let Ok(ask) = string_array(perms, "ask") else {
+            return Decision::LeaveOutRush;
+        };
+        let covers = |folder: &Path| {
+            allow.iter().any(|rule| {
+                parse_rule(rule).is_some_and(|(action, target)| {
+                    matches!(action, "read_file" | "write_file")
+                        && rule_allows_folder(target, folder)
+                })
+            })
+        };
+        let blocked = |folder: &Path| {
+            deny.iter().chain(ask.iter()).any(|rule| {
+                parse_rule(rule).is_some_and(|(action, target)| {
+                    action == "read_file" && rule_blocks_folder(target, folder)
+                })
+            })
+        };
+        allowed_by_rules =
+            covers(shims_dir) && covers(real_dir) && !blocked(shims_dir) && !blocked(real_dir);
+    }
+
+    if allowed_by_rules || (sandbox_off && non_auto_mode && !has_sandbox_or_mode) {
+        Decision::KeepRush
+    } else {
+        Decision::LeaveOutRush
+    }
 }
 
 /// Reads `<home>/.gemini/antigravity-cli/settings.json` safely, returning
 /// `None` if missing, non-regular, unreadable, oversized, or not UTF-8.
-pub fn read_settings(_home: &Path) -> Option<String> {
-    None
+pub fn read_settings(home: &Path) -> Option<String> {
+    let path = home.join(".gemini/antigravity-cli/settings.json");
+    let bytes = read_plain(&path, INPUT_LIMIT, true)?;
+    String::from_utf8(bytes).ok()
 }
 
 /// Resolves the real folder that the shims inside `shims_dir` point to.
-pub fn real_shim_dir(_shims_dir: &Path) -> Option<PathBuf> {
-    None
+pub fn real_shim_dir(shims_dir: &Path) -> Option<PathBuf> {
+    SHIM_CANDIDATES.iter().find_map(|name| {
+        let target = fs::canonicalize(shims_dir.join(name)).ok()?;
+        target.parent().map(Path::to_owned)
+    })
+}
+
+fn same_dir(candidate: &Path, shims_dir: &Path, shims_canon: Option<&Path>) -> bool {
+    if candidate == shims_dir {
+        return true;
+    }
+    let Some(shims_canon) = shims_canon else {
+        return false;
+    };
+    fs::canonicalize(candidate).is_ok_and(|canon| canon == shims_canon)
 }
 
 /// Removes every `PATH` entry that is `shims_dir` (exact or canonical path),
 /// preserving the order of the remaining entries.
-pub fn strip_shims_from_path(path: &OsStr, _shims_dir: &Path) -> OsString {
-    path.to_os_string()
+pub fn strip_shims_from_path(path: &OsStr, shims_dir: &Path) -> OsString {
+    let shims_canon = fs::canonicalize(shims_dir).ok();
+    let kept: Vec<PathBuf> = std::env::split_paths(path)
+        .filter(|entry| !same_dir(entry, shims_dir, shims_canon.as_deref()))
+        .collect();
+    std::env::join_paths(kept).unwrap_or_default()
 }
 
 /// Returns the real shell (`login_shell` or `/bin/zsh`) when `shell` points
 /// into `shims_dir` (exact or canonical path), or `None` otherwise.
 pub fn real_shell_if_shim(
-    _shell: Option<&OsStr>,
-    _shims_dir: &Path,
-    _login_shell: Option<&OsStr>,
+    shell: Option<&OsStr>,
+    shims_dir: &Path,
+    login_shell: Option<&OsStr>,
 ) -> Option<OsString> {
-    None
+    let shell_path = Path::new(shell?);
+    let parent = shell_path.parent()?;
+    let shims_canon = fs::canonicalize(shims_dir).ok();
+    if !same_dir(parent, shims_dir, shims_canon.as_deref()) {
+        return None;
+    }
+    let fallback = login_shell
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| OsStr::new(DEFAULT_REAL_SHELL));
+    Some(fallback.to_os_string())
 }
 
 #[cfg(test)]
@@ -137,7 +283,9 @@ mod tests {
             ),
             (
                 "only shims allowed",
-                Some(r#"{"permissions":{"allow":["read_file(/Users/alice/.rusterm/rush/shims)"]}}"#),
+                Some(
+                    r#"{"permissions":{"allow":["read_file(/Users/alice/.rusterm/rush/shims)"]}}"#,
+                ),
                 &[],
                 Decision::LeaveOutRush,
             ),
@@ -345,9 +493,7 @@ mod tests {
             ("top-level array", Some("[]"), &[], Decision::LeaveOutRush),
             (
                 "permissions wrong type",
-                Some(
-                    r#"{"enableTerminalSandbox":false,"agentMode":"plan","permissions":"bad"}"#,
-                ),
+                Some(r#"{"enableTerminalSandbox":false,"agentMode":"plan","permissions":"bad"}"#),
                 &[],
                 Decision::LeaveOutRush,
             ),
@@ -428,7 +574,11 @@ mod tests {
         let exact = shims.join("rush");
         let via_alias = alias.join("zsh");
         assert_eq!(
-            real_shell_if_shim(Some(exact.as_os_str()), &shims, Some(OsStr::new("/bin/bash"))),
+            real_shell_if_shim(
+                Some(exact.as_os_str()),
+                &shims,
+                Some(OsStr::new("/bin/bash"))
+            ),
             Some(OsString::from("/bin/bash"))
         );
         assert_eq!(
@@ -436,7 +586,11 @@ mod tests {
             Some(OsString::from("/bin/zsh"))
         );
         assert_eq!(
-            real_shell_if_shim(Some(OsStr::new("/bin/bash")), &shims, Some(OsStr::new("/bin/zsh"))),
+            real_shell_if_shim(
+                Some(OsStr::new("/bin/bash")),
+                &shims,
+                Some(OsStr::new("/bin/zsh"))
+            ),
             None
         );
         assert_eq!(real_shell_if_shim(None, &shims, None), None);

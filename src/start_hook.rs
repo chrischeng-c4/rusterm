@@ -127,10 +127,15 @@ fn codex_hook_config(script_path: &str) -> io::Result<String> {
     ))
 }
 
+const AGY_SANDBOX_NOTE: &str = "Inside the sandbox of `agy`, `git` in a worktree, `gh`, `rusterm` and builds that download fail; run them outside of the sandbox from the start, in their plain form, and never go around a refused permission.";
+
 /// What the script prints for `agent`.
 pub(crate) fn output(agent: &str) -> String {
     match agent {
-        "agy" => json!({"injectSteps": [{"systemMessage": {"systemMessage": AGENT_BRIEF}}]}),
+        "agy" => {
+            let text = format!("{AGENT_BRIEF}\n\n{AGY_SANDBOX_NOTE}");
+            json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]})
+        }
         _ => json!({"hookSpecificOutput": {
             "hookEventName": "SessionStart",
             "additionalContext": AGENT_BRIEF,

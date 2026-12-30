@@ -883,6 +883,35 @@ pub fn exec(dir: &Path) -> i32 {
     if agent == Agent::Claude && brief {
         command.env_remove(crate::start_hook::MARK);
     }
+    if agent == Agent::Agy {
+        if let Some(shims_dir) = std::env::var_os("RUSH_SHIM_DIR").filter(|s| !s.is_empty()) {
+            let shims_dir = PathBuf::from(shims_dir);
+            let decision = match crate::agy_shell::real_shim_dir(&shims_dir) {
+                Some(real_dir) => {
+                    let settings = std::env::var_os("HOME")
+                        .filter(|h| !h.is_empty())
+                        .and_then(|home| crate::agy_shell::read_settings(Path::new(&home)));
+                    crate::agy_shell::decide(settings.as_deref(), &args, &shims_dir, &real_dir)
+                }
+                None => crate::agy_shell::Decision::LeaveOutRush,
+            };
+            if decision == crate::agy_shell::Decision::LeaveOutRush {
+                if let Some(path) = std::env::var_os("PATH") {
+                    let stripped = crate::agy_shell::strip_shims_from_path(&path, &shims_dir);
+                    command.env("PATH", stripped);
+                }
+                let shell = std::env::var_os("SHELL");
+                let login = std::env::var_os("RUSH_LOGIN_SHELL");
+                if let Some(real_shell) = crate::agy_shell::real_shell_if_shim(
+                    shell.as_deref(),
+                    &shims_dir,
+                    login.as_deref(),
+                ) {
+                    command.env("SHELL", real_shell);
+                }
+            }
+        }
+    }
     let why = command.args(args).exec();
     report(
         dir,
