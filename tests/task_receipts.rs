@@ -7278,7 +7278,7 @@ echo started > "{started}"
     /bin/sleep 0.02
     i=$((i + 1))
   done
-  if printf 'x\n'; then
+  if (printf 'x\n'); then
     echo open > "{probe}"
   else
     echo epipe > "{probe}"
