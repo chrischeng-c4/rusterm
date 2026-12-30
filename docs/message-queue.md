@@ -53,6 +53,7 @@ Two locations were compared for the 320 px panel (content width 288 px, existing
 - **Blocked states (never bypassed by steer)**: a waiting agent question, a permission prompt, or a user draft in the input box is not idle. Steering does not bypass them; the message stays queued and the Inspector explains why.
 - **User typing**: what the user types in the terminal is never queued.
 - **`agy` steering**: `agy` keeps messages until its turn ends ([message-and-draft.md](message-and-draft.md)). Whether `agy` can be steered at all is **not measured yet**; if it cannot, the Inspector shows `這個代理不支援插話，會在這一輪結束後依序送出。` without the steer button.
+- **`agy` background tasks**: while a background task of `agy` runs, `agy` continues reporting `working` even after its turn is over, so a message waits in the queue until the task ends and is then delivered once.
 - **Exact-once safety**: if a turn ends at the same moment the user confirms steer, the message is still handed over at most once. Closing the tab or changing its program never hands a waiting message to another program; the sender sees `failed`.
 - **User draft preservation**: a user draft in the input box stays intact, including after steering.
 

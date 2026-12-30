@@ -114,6 +114,9 @@ Two layouts from issue #512 were not covered by the 1.6.4 measurement above:
   full-width `─` edge below the input box, and appends `N task(s) · /tasks` to
   the footer line (for example
   `? for shortcuts                      auto · … · medium · 1 task(s) · /tasks`).
+  `agy` also keeps reporting `working` until the background task ends, even
+  after its turn is over, so a queued message waits for the duration of the
+  task and is delivered once after it finishes.
 - **Box taller than its visible height.** At 80 columns, when a pasted message
   needs more lines than the box shows (seen with about 14 lines), `agy` keeps
   the `>` sign on the first content row and replaces the first line with
