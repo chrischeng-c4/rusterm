@@ -3,9 +3,9 @@
 use super::model::{
     bindings_match_lifecycle, canonical_work_root, strict_ids_equal, validate_binding,
     validate_hex_digest, validate_id, validate_text, work_kind_matches_revision, AssignRequest,
-    CallerContext, CallerRole, CheckedRevision, DecisionRecord, DeliveryRecord, LiveTargetResolver,
-    LiveTargetState, ReceiptError, ReportKind, ReviewRequest, ReviewVerdict, SubmitReportRequest,
-    TabBinding, TaskRecord, TaskState, WorkerTargetContext,
+    CallerContext, CallerRole, CheckedRevision, DecisionRecord, DeliveryRecord, LiveTargetGuard,
+    LiveTargetResolver, LiveTargetState, ReceiptError, ReportKind, ReviewRequest, ReviewVerdict,
+    SubmitReportRequest, TabBinding, TaskRecord, TaskState, WorkerTargetContext,
 };
 use super::store::{IdempotencyEntry, IdempotencyRecord, ReceiptStore};
 use serde::Serialize;
@@ -116,6 +116,36 @@ fn verify_live_target_scope_and_root(
         return Err(ReceiptError::UntrustedWorkRoot);
     }
     Ok(())
+}
+
+fn recheck_live_evidence<'a>(
+    resolver: &'a Arc<dyn LiveTargetResolver>,
+    profile_id: &str,
+    workspace_key: &str,
+    worker_tab_id: &str,
+    expected_root: &Path,
+    expected_console: &str,
+    initial_live: &LiveTargetState,
+) -> Result<Box<dyn LiveTargetGuard + 'a>, ReceiptError> {
+    let guard = resolver.lock_live_target()?;
+    let current = guard
+        .lookup_live_target(profile_id, workspace_key, worker_tab_id)
+        .ok_or(ReceiptError::UnknownIdentity)?;
+    verify_live_target_scope_and_root(
+        &current,
+        profile_id,
+        workspace_key,
+        worker_tab_id,
+        expected_root,
+    )?;
+    verify_live_target_authority(&current, expected_console)?;
+    // Require exact equality with the first authoritative snapshot captured inside this
+    // same transaction so mid-tx drift on input_seq, active_task_generation, epoch, or
+    // instance fails closed and rolls back without affecting cross-transaction retries.
+    if current != *initial_live {
+        return Err(ReceiptError::UnknownIdentity);
+    }
+    Ok(guard)
 }
 
 fn verify_live_target_instance(
@@ -276,7 +306,7 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                 if let Some(cached) = cached {
                     let replayed: TaskRecord =
                         serde_json::from_str(&cached).map_err(|_| ReceiptError::StoreCorrupt)?;
-                    return Ok((replayed, ()));
+                    return Ok((replayed, live));
                 }
 
                 // Prevent a new assignment from regressing behind the already-recorded latest
@@ -321,34 +351,18 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                         response_json: encoded,
                     },
                 })?;
-                Ok((task, ()))
+                Ok((task, live))
             },
-            |()| {
-                // Hold the real owner lock across store validation and commit (store -> owner).
-                let guard = resolver.lock_live_target()?;
-                let live = guard
-                    .lookup_live_target(
-                        &caller.profile_id,
-                        &caller.workspace_key,
-                        &target_worker.tab_id,
-                    )
-                    .ok_or(ReceiptError::UnknownIdentity)?;
-                verify_live_target_scope_and_root(
-                    &live,
+            |initial_live| {
+                recheck_live_evidence(
+                    resolver,
                     &caller.profile_id,
                     &caller.workspace_key,
                     &target_worker.tab_id,
                     &server_work_root,
-                )?;
-                verify_live_target_authority(&live, &caller.tab_id)?;
-                if live.active_task_generation == 0 {
-                    return Err(ReceiptError::UnknownIdentity);
-                }
-                if target_binding.task_generation < live.active_task_generation {
-                    return Err(ReceiptError::NotLatestAssignment);
-                }
-                verify_live_target_instance(&live, target_binding)?;
-                Ok(guard)
+                    &caller.tab_id,
+                    &initial_live,
+                )
             },
         )
     }
@@ -452,6 +466,7 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                     task.worker_tab_id.clone(),
                     task.intended_console_tab_id.clone(),
                     task_root,
+                    live.clone(),
                 );
 
                 if let Some(cached) = snap.check_idempotency(
@@ -531,24 +546,16 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                 })?;
                 Ok((delivery, evidence))
             },
-            |(worker_tab_id, intended_console_tab_id, task_root)| {
-                let guard = resolver.lock_live_target()?;
-                let live = guard
-                    .lookup_live_target(&caller.profile_id, &caller.workspace_key, &worker_tab_id)
-                    .ok_or(ReceiptError::UnknownIdentity)?;
-                verify_live_target_scope_and_root(
-                    &live,
+            |(worker_tab_id, intended_console_tab_id, task_root, initial_live)| {
+                recheck_live_evidence(
+                    resolver,
                     &caller.profile_id,
                     &caller.workspace_key,
                     &worker_tab_id,
                     &task_root,
-                )?;
-                verify_live_target_authority(&live, &intended_console_tab_id)?;
-                if live.active_task_generation == 0 || live.input_seq != caller_binding.input_seq {
-                    return Err(ReceiptError::UnknownIdentity);
-                }
-                verify_live_target_instance(&live, caller_binding)?;
-                Ok(guard)
+                    &intended_console_tab_id,
+                    &initial_live,
+                )
             },
         )
     }
@@ -630,7 +637,7 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                     task.workspace_key.clone(),
                     task.worker_tab_id.clone(),
                     task_root,
-                    task.binding.clone(),
+                    live,
                 );
 
                 if let Some(cached) = snap.check_idempotency(
@@ -741,21 +748,16 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                 })?;
                 Ok((decision, evidence))
             },
-            |(workspace_key, worker_tab_id, task_root, task_binding)| {
-                let guard = resolver.lock_live_target()?;
-                let live = guard
-                    .lookup_live_target(&caller.profile_id, &workspace_key, &worker_tab_id)
-                    .ok_or(ReceiptError::UnknownIdentity)?;
-                verify_live_target_scope_and_root(
-                    &live,
+            |(workspace_key, worker_tab_id, task_root, initial_live)| {
+                recheck_live_evidence(
+                    resolver,
                     &caller.profile_id,
                     &workspace_key,
                     &worker_tab_id,
                     &task_root,
-                )?;
-                verify_live_target_authority(&live, &caller.tab_id)?;
-                verify_live_target_instance(&live, &task_binding)?;
-                Ok(guard)
+                    &caller.tab_id,
+                    &initial_live,
+                )
             },
         )
     }
