@@ -82,13 +82,38 @@ fn root_init_lock(dir: &Path) -> Arc<Mutex<()>> {
     )
 }
 
+fn check_registry_channel(
+    existing: &Arc<MailboxStore>,
+    channel: &str,
+) -> Result<Arc<MailboxStore>, MailboxError> {
+    if existing.config().channel != channel {
+        return Err(MailboxError::IncompatibleFormat {
+            message: format!(
+                "mailbox channel mismatch: expected '{}', got '{channel}'",
+                existing.config().channel
+            ),
+        });
+    }
+    Ok(Arc::clone(existing))
+}
+
+#[cfg(test)]
 fn acquire_root_init_lock<'a>(
-    #[cfg(test)] dir: &Path,
+    dir: &Path,
     init_lock: &'a Mutex<()>,
     timeout: std::time::Duration,
     cancel: Option<&CancelFlag>,
 ) -> Result<std::sync::MutexGuard<'a, ()>, MailboxError> {
     let deadline = std::time::Instant::now() + timeout;
+    acquire_root_init_lock_until(dir, init_lock, deadline, cancel)
+}
+
+fn acquire_root_init_lock_until<'a>(
+    #[cfg(test)] dir: &Path,
+    init_lock: &'a Mutex<()>,
+    deadline: std::time::Instant,
+    cancel: Option<&CancelFlag>,
+) -> Result<std::sync::MutexGuard<'a, ()>, MailboxError> {
     #[cfg(test)]
     let mut fired_wait_hook = false;
     loop {
@@ -102,8 +127,39 @@ fn acquire_root_init_lock<'a>(
             tests::fire_same_root_init_before_try_lock_hook(dir);
         }
         match init_lock.try_lock() {
-            Ok(guard) => return Ok(guard),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Ok(guard) => {
+                if cancel.is_some_and(CancelFlag::is_cancelled) {
+                    drop(guard);
+                    return Err(MailboxError::Cancelled {
+                        message: "mailbox request cancelled while waiting for store initialization"
+                            .into(),
+                    });
+                }
+                if std::time::Instant::now() >= deadline {
+                    drop(guard);
+                    return Err(MailboxError::Busy {
+                        message: "timed out waiting for store initialization lock".into(),
+                    });
+                }
+                return Ok(guard);
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                let guard = poisoned.into_inner();
+                if cancel.is_some_and(CancelFlag::is_cancelled) {
+                    drop(guard);
+                    return Err(MailboxError::Cancelled {
+                        message: "mailbox request cancelled while waiting for store initialization"
+                            .into(),
+                    });
+                }
+                if std::time::Instant::now() >= deadline {
+                    drop(guard);
+                    return Err(MailboxError::Busy {
+                        message: "timed out waiting for store initialization lock".into(),
+                    });
+                }
+                return Ok(guard);
+            }
             Err(std::sync::TryLockError::WouldBlock) => {
                 #[cfg(test)]
                 if !fired_wait_hook {
@@ -140,7 +196,7 @@ pub fn open_or_init_store_with_cancel(
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(existing) = reg.get(&dir) {
-            return Ok(Arc::clone(existing));
+            return check_registry_channel(existing, channel);
         }
     }
     if cancel.as_ref().is_some_and(CancelFlag::is_cancelled) {
@@ -149,12 +205,13 @@ pub fn open_or_init_store_with_cancel(
         });
     }
     let config = MailboxConfig::new(dir.clone(), channel, EngineKind::Rsqlite);
+    let deadline = std::time::Instant::now() + config.lock_timeout;
     let init_lock = root_init_lock(&dir);
-    let _per_root = acquire_root_init_lock(
+    let _per_root = acquire_root_init_lock_until(
         #[cfg(test)]
         &dir,
         &init_lock,
-        config.lock_timeout,
+        deadline,
         cancel.as_ref(),
     )?;
     {
@@ -162,7 +219,7 @@ pub fn open_or_init_store_with_cancel(
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(existing) = reg.get(&dir) {
-            return Ok(Arc::clone(existing));
+            return check_registry_channel(existing, channel);
         }
     }
     if cancel.as_ref().is_some_and(CancelFlag::is_cancelled) {
@@ -170,8 +227,14 @@ pub fn open_or_init_store_with_cancel(
             message: "mailbox request cancelled before opening store".into(),
         });
     }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(MailboxError::Busy {
+            message: "timed out waiting for store initialization lock".into(),
+        });
+    }
     ensure_private_dir(&dir)?;
-    let mut wait = LockWait::with_timeout(config.lock_timeout);
+    let mut wait = LockWait::with_timeout(remaining);
     if let Some(flag) = cancel {
         wait = wait.with_cancel(flag);
     }
@@ -187,7 +250,7 @@ pub fn open_or_init_store_with_cancel(
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let entry = reg.entry(dir).or_insert_with(|| Arc::clone(&arc));
-    Ok(Arc::clone(entry))
+    check_registry_channel(entry, channel)
 }
 
 /// Snapshot of a known tab synced from the window into `mail_routes`.
@@ -1419,7 +1482,7 @@ fn run_sync_job(
     // permission/IO errors.
     match std::fs::symlink_metadata(store_dir.join(super::foundation::FORMAT_FILE)) {
         Ok(meta) if meta.file_type().is_file() => {}
-        Ok(_) => return pending_deact.is_empty(),
+        Ok(_) => return false,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if crate::local_store::refuse_existing_store_files(
                 &store_dir,
@@ -1428,7 +1491,7 @@ fn run_sync_job(
             )
             .is_err()
             {
-                return pending_deact.is_empty();
+                return false;
             }
             shared.ack_lifecycle_gen(gen);
             if !pending_deact.is_empty() {
@@ -1437,10 +1500,11 @@ fn run_sync_job(
             }
             return true;
         }
-        Err(_) => return pending_deact.is_empty(),
+        Err(_) => return false,
     }
-    let Ok(store) = open_or_init_store(store_dir, &shared.channel) else {
-        return pending_deact.is_empty();
+    let store = match open_or_init_store(store_dir, &shared.channel) {
+        Ok(s) => s,
+        Err(err) => return matches!(err, MailboxError::IncompatibleFormat { .. }),
     };
     let wait = LockWait::with_timeout(store.config().lock_timeout);
     let pair = to_lifecycle_pair(&profiles, &routes);
@@ -1462,7 +1526,7 @@ fn run_sync_job(
             }
             true
         }
-        Err(_) => pending_deact.is_empty(),
+        Err(err) => matches!(err, MailboxError::IncompatibleFormat { .. }),
     }
 }
 
