@@ -449,19 +449,7 @@ fn read_line_bounded(mut stream: &UnixStream, deadline: Instant) -> Result<Vec<u
 fn parse_rpc_reply(line: &[u8]) -> Value {
     let answer: Value = serde_json::from_slice(line).unwrap_or_default();
     match answer["ok"].as_bool() {
-        Some(true) => {
-            let result = &answer["result"];
-            let text = serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string());
-            json!({
-                "content": [
-                    {
-                        "type": "text",
-                        "text": text
-                    }
-                ],
-                "isError": false
-            })
-        }
+        Some(true) => classify_delivery_result(&answer["result"]),
         Some(false) => {
             let raw = answer["error"]
                 .as_str()
@@ -485,6 +473,59 @@ fn parse_rpc_reply(line: &[u8]) -> Value {
             &format!(
                 "{APP} gave an answer that cannot be read. Result is uncertain; do not resend automatically."
             ),
+        ),
+    }
+}
+
+fn classify_delivery_result(result: &Value) -> Value {
+    let Some([delivery]) = result
+        .get("deliveries")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    else {
+        return tool_error(
+            Outcome::Unknown,
+            "Unexpected msg.send delivery response (expected exactly one delivery). Result is uncertain; do not resend automatically.",
+        );
+    };
+    match delivery.get("status").and_then(Value::as_str) {
+        Some("delivered") => {
+            let text = serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string());
+            json!({
+                "content": [
+                    {
+                        "type": "text",
+                        "text": text
+                    }
+                ],
+                "isError": false
+            })
+        }
+        Some("starting") => tool_error(
+            Outcome::Unknown,
+            "Delivery status is starting (queued for a not-started tab). Delivery is not confirmed; do not resend automatically.",
+        ),
+        Some("failed") => {
+            let reason = delivery
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("delivery failed");
+            let outcome = match delivery.get("outcome").and_then(Value::as_str) {
+                Some("not_done") => Outcome::NotDone,
+                Some(_) => Outcome::Unknown,
+                None => Outcome::of_an_older_window(reason),
+            };
+            let text = match outcome {
+                Outcome::Unknown => {
+                    format!("delivery failed: {reason}. Result is uncertain; do not resend automatically.")
+                }
+                Outcome::NotDone => format!("delivery failed: {reason}"),
+            };
+            tool_error(outcome, &text)
+        }
+        _ => tool_error(
+            Outcome::Unknown,
+            "Unrecognized msg.send delivery status. Result is uncertain; do not resend automatically.",
         ),
     }
 }
@@ -777,10 +818,15 @@ struct VerifiedCaller {
 /// environment binding. Fails closed when any binding variable is missing,
 /// malformed, or does not match `socket`.
 fn verified_caller(socket: &Path) -> Result<VerifiedCaller, String> {
+    let socket_var = var!("SOCKET");
+    let has_socket = std::env::var(socket_var).is_ok_and(|v| !v.trim().is_empty());
+    if !has_socket {
+        return Err("Missing or blank calling control socket (RUSTERM_SOCKET).".to_owned());
+    }
     let owner_var = var!("TAB_SOCKET");
-    let has_owner = std::env::var_os(owner_var).is_some_and(|v| !v.is_empty());
+    let has_owner = std::env::var(owner_var).is_ok_and(|v| !v.trim().is_empty());
     if !has_owner {
-        return Err("Missing calling tab socket binding.".to_owned());
+        return Err("Missing or blank calling tab socket binding (RUSTERM_TAB_SOCKET).".to_owned());
     }
     if !crate::is_tab_owner(socket, owner_var) {
         return Err("Calling tab socket binding does not match target socket.".to_owned());
@@ -842,6 +888,7 @@ fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::home::Alone;
     use std::process::Command;
 
     const SUBPROC_ENV: &str = "RUSTERM_TEST_SUBPROC_SOCKET_BIND";
@@ -850,9 +897,7 @@ mod tests {
     fn run_in_clean_subprocess(test_name: &str, envs: &[(&str, &str)]) {
         let exe = std::env::current_exe().expect("current test executable");
         let mut cmd = Command::new(exe);
-        cmd.env_clear()
-            .env("HOME", crate::home::home())
-            .env("RUSTERM_TEST_HOME", crate::home::home())
+        cmd.alone()
             .env(SUBPROC_ENV, "1")
             .args(["--exact", test_name, "--nocapture"]);
         for (k, v) in envs {

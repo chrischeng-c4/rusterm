@@ -1191,7 +1191,14 @@ fn send_only_cancels_matching_inflight_request_and_keeps_ping_responsive() {
     let (status, responses) = mcp.finish();
     peer.finish();
 
-    assert!(init_sent && init_resp.is_some(), "initialize failed");
+    let seen_ids: Vec<&Value> = responses.iter().map(|r| &r["id"]).collect();
+    assert!(
+        init_sent && init_resp.is_some(),
+        "initialize failed: init_sent={init_sent} init_resp_some={} status={status:?} seen_ids={seen_ids:?} received_req={} ping_live_some={}",
+        init_resp.is_some(),
+        received.is_some(),
+        ping_live.is_some()
+    );
     assert!(call_sent, "failed to send tools/call id 10");
     let received = received.expect("fake peer must receive in-flight msg.send");
     assert_eq!(received["method"], "msg.send");
@@ -1821,7 +1828,10 @@ fn send_only_delivery_starting_is_unconfirmed_unknown_and_not_resent() {
 #[test]
 fn send_only_missing_empty_multi_invalid_or_malformed_deliveries_is_unknown() {
     let cases = [
-        ("missing deliveries", json!({"id": 1, "ok": true, "result": {}})),
+        (
+            "missing deliveries",
+            json!({"id": 1, "ok": true, "result": {}}),
+        ),
         (
             "empty deliveries",
             json!({"id": 1, "ok": true, "result": {"deliveries": []}}),
