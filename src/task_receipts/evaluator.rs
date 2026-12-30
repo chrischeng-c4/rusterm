@@ -2,10 +2,10 @@
 
 use super::git_verify::{verify_code_delivery, verify_non_code_artifact, PrVerifier};
 use super::model::{
-    bindings_match_lifecycle, canonical_work_root, strict_ids_equal, validate_id, work_roots_match,
-    AgentKind, CheckedRevision, CloseEligibilityToken, LiveAgentInstance, LiveTargetResolver,
-    LiveTargetState, ReceiptError, ReportKind, ResumeSupport, RetentionReason, ReviewVerdict,
-    TaskState, UNDO_POOL_LIMIT,
+    bindings_match_lifecycle, canonical_work_root, strict_ids_equal, validate_id,
+    work_kind_matches_revision, work_roots_match, AgentKind, CheckedRevision,
+    CloseEligibilityToken, LiveAgentInstance, LiveTargetResolver, LiveTargetState, ReceiptError,
+    ReportKind, ResumeSupport, RetentionReason, ReviewVerdict, TaskState, UNDO_POOL_LIMIT,
 };
 use super::service::TaskReceiptService;
 use super::store::ReceiptStore;
@@ -685,6 +685,10 @@ pub fn evaluate_candidates<S: ReceiptStore>(
             };
             if !work_roots_match(&tab.work_root, rev_root) {
                 push_unique(&mut reasons, RetentionReason::UntrustedWorkRoot);
+            }
+
+            if !work_kind_matches_revision(task.work_kind, &delivery.checked_revision) {
+                push_unique(&mut reasons, RetentionReason::StoreError);
             }
 
             let verify_reasons = match &delivery.checked_revision {

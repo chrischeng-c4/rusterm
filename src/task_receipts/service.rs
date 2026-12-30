@@ -2,10 +2,10 @@
 
 use super::model::{
     bindings_match_lifecycle, canonical_work_root, strict_ids_equal, validate_binding,
-    validate_hex_digest, validate_id, validate_text, AssignRequest, CallerContext, CallerRole,
-    CheckedRevision, DecisionRecord, DeliveryRecord, LiveTargetResolver, LiveTargetState,
-    ReceiptError, ReportKind, ReviewRequest, ReviewVerdict, SubmitReportRequest, TabBinding,
-    TaskRecord, TaskState, WorkerTargetContext,
+    validate_hex_digest, validate_id, validate_text, work_kind_matches_revision, AssignRequest,
+    CallerContext, CallerRole, CheckedRevision, DecisionRecord, DeliveryRecord, LiveTargetResolver,
+    LiveTargetState, ReceiptError, ReportKind, ReviewRequest, ReviewVerdict, SubmitReportRequest,
+    TabBinding, TaskRecord, TaskState, WorkerTargetContext,
 };
 use super::store::{IdempotencyEntry, IdempotencyRecord, ReceiptStore};
 use serde::Serialize;
@@ -370,6 +370,9 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                 return Err(ReceiptError::UntrustedWorkRoot);
             }
             verify_revision_work_root(&req.checked_revision, &task_root)?;
+            if !work_kind_matches_revision(task.work_kind, &req.checked_revision) {
+                return Err(ReceiptError::RevisionMismatch);
+            }
             if !bindings_match_lifecycle(caller_binding, &task.binding) {
                 return Err(ReceiptError::UnknownIdentity);
             }
@@ -518,18 +521,22 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                 return Err(ReceiptError::NotLatestAssignment);
             }
 
-            // Re-verify live daemon reachability and currently designated workspace console
-            // AFTER acquiring the store lock (store -> owner order), BEFORE idempotency replay.
+            // Re-verify live daemon reachability, designated workspace console, worker root,
+            // reopen epoch, and live instance AFTER acquiring the store lock (store -> owner order),
+            // BEFORE idempotency replay and Accept/Return writes.
             let live = resolver
                 .lookup_live_target(&caller.profile_id, &task.workspace_key, &task.worker_tab_id)
                 .ok_or(ReceiptError::UnknownIdentity)?;
-            if !strict_ids_equal(Some(&live.profile_id), Some(&caller.profile_id))
-                || !strict_ids_equal(Some(&live.workspace_key), Some(&task.workspace_key))
-                || !strict_ids_equal(Some(&live.tab_id), Some(&task.worker_tab_id))
-            {
-                return Err(ReceiptError::CallerIdentityMismatch);
-            }
+            let task_root = canonical_work_root(&task.server_work_root)?;
+            verify_live_target_scope_and_root(
+                &live,
+                &caller.profile_id,
+                &task.workspace_key,
+                &task.worker_tab_id,
+                &task_root,
+            )?;
             verify_live_target_authority(&live, &caller.tab_id)?;
+            verify_live_target_instance(&live, &task.binding)?;
 
             if let Some(cached) = snap.check_idempotency(
                 &caller.profile_id,

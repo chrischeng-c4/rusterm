@@ -4,8 +4,9 @@
 //! keeping separate tables and lifecycle from the mailbox.
 
 use super::model::{
-    bindings_match_lifecycle, strict_ids_equal, validate_binding, validate_id, DecisionRecord,
-    DeliveryRecord, ReceiptError, ReportKind, ReviewVerdict, TaskRecord, TaskState,
+    bindings_match_lifecycle, strict_ids_equal, validate_binding, validate_id,
+    work_kind_matches_revision, DecisionRecord, DeliveryRecord, ReceiptError, ReportKind,
+    ReviewVerdict, TaskRecord, TaskState,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -444,6 +445,7 @@ impl StoreSnapshot {
                             || d.author_agent != d.binding.instance.agent_kind
                             || validate_binding(&d.binding).is_err()
                             || !bindings_match_lifecycle(&d.binding, &task.binding)
+                            || !work_kind_matches_revision(task.work_kind, &d.checked_revision)
                         {
                             return Err(ReceiptError::StoreCorrupt);
                         }
@@ -548,6 +550,7 @@ impl StoreSnapshot {
                     || d.author_agent != d.binding.instance.agent_kind
                     || validate_binding(&d.binding).is_err()
                     || !bindings_match_lifecycle(&d.binding, &task.binding)
+                    || !work_kind_matches_revision(task.work_kind, &d.checked_revision)
                 {
                     return Err(ReceiptError::StoreCorrupt);
                 }

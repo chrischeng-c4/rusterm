@@ -465,6 +465,15 @@ fn is_forbidden_char(ch: char) -> bool {
         )
 }
 
+/// Returns true iff `rev` matches the expected evidence category for `work_kind`.
+pub const fn work_kind_matches_revision(work_kind: WorkKind, rev: &CheckedRevision) -> bool {
+    matches!(
+        (work_kind, rev),
+        (WorkKind::CodeChange, CheckedRevision::Code { .. })
+            | (WorkKind::NonCode, CheckedRevision::Artifact { .. })
+    )
+}
+
 /// Validates and canonicalizes an explicit working root directory.
 /// Empty, missing, or non-directory paths fail closed with `UntrustedWorkRoot`.
 pub fn canonical_work_root(path: &Path) -> Result<PathBuf, ReceiptError> {
