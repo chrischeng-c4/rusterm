@@ -1568,6 +1568,8 @@ struct LoopSchedulerShared {
     cv: Condvar,
     loop_count: AtomicUsize,
     wake_count: AtomicU64,
+    #[cfg(test)]
+    waiting: AtomicBool,
     ready: AtomicBool,
 }
 
@@ -1645,6 +1647,18 @@ impl LoopSchedulerHandle {
     #[cfg(test)]
     pub(crate) fn wake_count(&self) -> u64 {
         self.shared.wake_count.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_until_parked(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !self.shared.waiting.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::yield_now();
+        }
+        true
     }
 
     fn stop_bounded(&mut self) {
@@ -1825,6 +1839,8 @@ fn run_loop_scheduler(
             shared.wake_count.fetch_add(1, Ordering::AcqRel);
             continue;
         }
+        #[cfg(test)]
+        shared.waiting.store(true, Ordering::Release);
         match next_wake {
             None => {
                 // Empty store or all loops paused/pending_review: sleep until next event.
@@ -1839,6 +1855,8 @@ fn run_loop_scheduler(
                     .0;
             }
         }
+        #[cfg(test)]
+        shared.waiting.store(false, Ordering::Release);
         if ws.stop {
             break;
         }
@@ -2210,6 +2228,8 @@ impl DaemonState {
             cv: Condvar::new(),
             loop_count: AtomicUsize::new(0),
             wake_count: AtomicU64::new(0),
+            #[cfg(test)]
+            waiting: AtomicBool::new(false),
             // Stay false until recovery, store save, AND worker spawn all succeed.
             ready: AtomicBool::new(false),
         });
@@ -11289,6 +11309,518 @@ mod tests {
         assert!(
             persisted_stopped,
             "on_tick Stop without delivery must persist paused_individual + Stopped to FileLoopStore"
+        );
+    }
+
+    fn spawn_two_round_claude_tui_in_daemon(
+        state: &Arc<DaemonState>,
+        capture: &CaptureFile,
+        done_trigger: &CaptureFile,
+        done_emitted: &CaptureFile,
+    ) -> (SessionInfo, crate::loops::TabObservation) {
+        use crate::loops::{BoxState, LoopTabPort};
+
+        let edge = "─".repeat(80);
+        // Independent foreground group, handles up to 2 exact rounds of:
+        //   22-byte `\x1b[200~hello loop\x1b[201~` -> echo `❯ hello loop`
+        //   1-byte `0x0d` Enter -> clear box + emit ONE real root Working OSC
+        // After round 1, waits (bounded 2s) for private trigger file "$2" to be
+        // non-empty before emitting ONE real root Done OSC over PTY stdout and
+        // writing marker `E` to "$3" so the test can distinguish output vs parse
+        // vs scheduler notification/delivery. Every stdin byte is logged via
+        // `tee -a "$1"` (never executed).
+        let inner = format!(
+            "stty -echo -icanon -isig -icrnl min 0 time 20 || exit 1; \
+             printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ \\r\\n%s\\r\\nready\\033[2;3H' '{edge}' '{edge}'; \
+             round=0; \
+             while [ \"$round\" -lt 2 ]; do \
+               got=$(dd bs=1 count=22 2>/dev/null | tee -a \"$1\" | od -An -tx1 | tr -d '[:space:]'); \
+               if [ \"$got\" != '1b5b3230307e68656c6c6f206c6f6f701b5b3230317e' ]; then break; fi; \
+               printf '\\033[2;1H\\033[K❯ hello loop\\033[2;13H'; \
+               enter=$(dd bs=1 count=1 2>/dev/null | tee -a \"$1\" | od -An -tx1 | tr -d '[:space:]'); \
+               if [ \"$enter\" != '0d' ]; then break; fi; \
+               printf '\\033]7501;state=working:app=claude-code\\007\\033[2;1H\\033[K❯ \\033[4;1H\\033[Kworking\\033[2;3H'; \
+               round=$((round + 1)); \
+               if [ \"$round\" -eq 1 ]; then \
+                 tries=0; \
+                 while [ ! -s \"$2\" ] && [ \"$tries\" -lt 200 ]; do \
+                   sleep 0.01; \
+                   tries=$((tries + 1)); \
+                 done; \
+                 if [ ! -s \"$2\" ]; then break; fi; \
+                 printf '\\033]7501;state=done:app=claude-code\\007\\033[4;1H\\033[Kready\\033[2;3H'; \
+                 printf E > \"$3\"; \
+               fi; \
+             done; \
+             stty -echo -icanon -isig -icrnl min 1 time 0; \
+             exec /bin/cat >> \"$1\""
+        );
+        let mut options = SpawnOptions::new("/bin/sh", "/tmp").args([
+            "-c",
+            "set -m; /bin/sh -c \"$1\" rusterm-2r-fg \"$2\" \"$3\" \"$4\"",
+            "rusterm-2r-shell",
+            &inner,
+            capture.path.to_str().expect("utf8 path"),
+            done_trigger.path.to_str().expect("utf8 trigger path"),
+            done_emitted.path.to_str().expect("utf8 marker path"),
+        ]);
+        options.alone();
+        let info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                options,
+                false,
+            ))
+            .expect("spawn two-round claude tui");
+        let port = state.loop_tab_port(info.id).expect("port");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let obs = loop {
+            let o = port.observe();
+            if matches!(o.box_state, BoxState::Empty)
+                && o.status == Some(crate::loops::AgentStatus::Done)
+                && o.live_job.is_some()
+            {
+                break o;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "two-round synthetic TUI did not reach Empty+Done+live_job within 2s"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        (info, obs)
+    }
+
+    #[test]
+    fn daemon_scheduler_delivers_second_round_only_after_new_working_done() {
+        use crate::loops::{
+            AttemptOutcome, CallerContext, FileLoopStore, LoopBinding, LoopEngine, LoopStore,
+            NewLoopSpec,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("sched-2r");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let capture = CaptureFile::new("sched-2r-cap");
+        let done_trigger = CaptureFile::new("sched-2r-done");
+        let done_emitted = CaptureFile::new("sched-2r-marker");
+        let state = Arc::new(DaemonState::new());
+        let (info, obs) =
+            spawn_two_round_claude_tui_in_daemon(&state, &capture, &done_trigger, &done_emitted);
+        state.apply_asking_snapshot(Some(&[]));
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-sched-2r".to_owned()))),
+        );
+        let before_job = obs.live_job.expect("live_job");
+        let port = state.loop_tab_port(info.id).expect("port");
+
+        let caller = CallerContext {
+            channel: obs.channel.clone(),
+            profile: obs.profile.clone(),
+            verified: true,
+        };
+        let mut seed = LoopEngine::new();
+        let rec = seed
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: obs.channel.clone(),
+                        profile: obs.profile.clone(),
+                        tab_id: obs.tab_id.clone(),
+                        conversation_id: "conv-sched-2r".to_owned(),
+                    },
+                    label: "two-round".to_owned(),
+                    prompt: "hello loop".to_owned(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("seed two-round loop");
+        let loop_id = rec.id;
+        store.save(&seed.snapshot()).expect("persist two-round");
+
+        let count_delivered = || {
+            store
+                .load()
+                .expect("reload 2r store")
+                .snapshot
+                .records
+                .iter()
+                .find(|r| r.id == loop_id)
+                .map_or(0, |r| {
+                    r.attempts
+                        .iter()
+                        .filter(|a| a.outcome == AttemptOutcome::Delivered)
+                        .count()
+                })
+        };
+
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+
+        // Round 1 due.
+        clock.set_ms(60_000);
+        handle.wake();
+        let dl1 = Instant::now() + Duration::from_secs(2);
+        while count_delivered() < 1 && Instant::now() < dl1 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(count_delivered(), 1, "round 1 must deliver exactly once");
+
+        // Wait until worker is parked after round 1 and verify real Working report.
+        assert!(
+            handle.wait_until_parked(Duration::from_secs(2)),
+            "scheduler must park after round 1 delivery"
+        );
+        let working_obs = crate::loops::LoopTabPort::observe(&port);
+        assert_eq!(working_obs.live_job, Some(before_job));
+        assert_eq!(
+            working_obs.status,
+            Some(crate::loops::AgentStatus::Working),
+            "round 1 Enter must have produced a single real Working report"
+        );
+        assert!(
+            working_obs.report_seq > obs.report_seq,
+            "round 1 Working report_seq must strictly exceed initial Done report_seq"
+        );
+
+        // At 120_000 the loop is overdue, but NO new Done has arrived yet -> must NOT send.
+        let w_stale = handle.wake_count();
+        clock.set_ms(120_000);
+        handle.wake();
+        let dl_stale = Instant::now() + Duration::from_secs(2);
+        while handle.wake_count() == w_stale && Instant::now() < dl_stale {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            handle.wake_count() > w_stale,
+            "scheduler must actually wake and inspect overdue state at 120_000"
+        );
+        assert!(
+            handle.wait_until_parked(Duration::from_secs(2)),
+            "scheduler must re-park after overdue inspection without new Done"
+        );
+        assert_eq!(
+            count_delivered(),
+            1,
+            "scheduler must NOT redeliver before a new Working -> Done turn completes"
+        );
+
+        // Signal the fake TUI child to emit ONE REAL OSC 7501 Done report over
+        // PTY stdout on the SAME `(pgid, gen)` while already overdue at 120_000.
+        // Per docs/loops.md:108-110, the scheduler should catch up ONCE immediately
+        // without waiting until 180_000.
+        let w_done = handle.wake_count();
+        fs::write(&done_trigger.path, b"D").expect("signal fake TUI to emit fresh Done OSC");
+        assert_eq!(
+            done_emitted.wait_for_len(1, Duration::from_secs(2)),
+            b"E",
+            "fake TUI child must have emitted the fresh Done OSC and marker byte E"
+        );
+
+        // Confirm the production OSC parser actually parsed the new Done report
+        // with report_seq strictly greater than round 1's Working report_seq.
+        let dl_parse = Instant::now() + Duration::from_secs(2);
+        let parsed_done = loop {
+            let cur = crate::loops::LoopTabPort::observe(&port);
+            if cur.live_job == Some(before_job)
+                && cur.status == Some(crate::loops::AgentStatus::Done)
+                && cur.report_seq > working_obs.report_seq
+            {
+                break true;
+            }
+            if Instant::now() >= dl_parse {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            parsed_done,
+            "production OSC parser must observe fresh Done (report_seq > working_obs.report_seq) on same (pgid, gen)"
+        );
+
+        // Confirm the scheduler woke on the real Done notification and delivered
+        // round 2 immediately at 120_000 (NO clock jump to 180_000).
+        let dl_wake = Instant::now() + Duration::from_secs(2);
+        while handle.wake_count() == w_done && Instant::now() < dl_wake {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            handle.wake_count() > w_done,
+            "scheduler must wake when real PTY OSC Done arrives on the same (pgid, gen)"
+        );
+        let dl2 = Instant::now() + Duration::from_secs(2);
+        while count_delivered() < 2 && Instant::now() < dl2 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let expected_two = b"\x1b[200~hello loop\x1b[201~\r\x1b[200~hello loop\x1b[201~\r";
+        let received = capture.wait_for_len(expected_two.len(), Duration::from_secs(1));
+        // Read persisted count BEFORE removing `store_path`!
+        let final_delivered = count_delivered();
+
+        handle.stop_and_join();
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(
+            final_delivered, 2,
+            "overdue loop MUST catch up once immediately when real Done arrives after round 1's Working (no second Working required)"
+        );
+        assert_eq!(
+            received, expected_two,
+            "PTY must receive exact 2 pastes and 2 Enters across both rounds"
+        );
+    }
+
+    #[test]
+    fn daemon_scheduler_runtime_save_error_revokes_ready_and_stops_writes() {
+        use crate::loops::{
+            CallerContext, FileLoopStore, LoopBinding, LoopEngine, LoopStore, LoopTabPort,
+            NewLoopSpec,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("sched-rt-savefail");
+        let file_store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        state.apply_asking_snapshot(Some(&[]));
+        // Conversation mismatch triggers `on_tick` -> `Stop` -> `store_ref.save(...)`.
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-mismatch".to_owned()))),
+        );
+        let port = state.loop_tab_port(info.id).expect("port");
+        let caller = CallerContext {
+            channel: before.channel.clone(),
+            profile: before.profile.clone(),
+            verified: true,
+        };
+        let mut seed = LoopEngine::new();
+        seed.add(
+            &caller,
+            NewLoopSpec {
+                binding: LoopBinding {
+                    channel: before.channel.clone(),
+                    profile: before.profile.clone(),
+                    tab_id: before.tab_id.clone(),
+                    conversation_id: "conv-expected".to_owned(),
+                },
+                label: "rt-savefail".to_owned(),
+                prompt: "hello loop".to_owned(),
+                interval_ms: 60_000,
+            },
+            0,
+        )
+        .expect("seed loop");
+        file_store.save(&seed.snapshot()).expect("persist seeded");
+
+        let counting = Arc::new(CountingLoopStore {
+            inner: file_store,
+            load_count: AtomicU64::new(0),
+            save_count: AtomicU64::new(0),
+            fail_save: AtomicBool::new(false),
+            hold_first_load: None,
+        });
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = counting.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(state.hello_info().supports_loop_gate);
+
+        counting.fail_save.store(true, Ordering::Release);
+        clock.set_ms(120_000);
+        handle.wake();
+
+        let dl = Instant::now() + Duration::from_secs(2);
+        while state.hello_info().supports_loop_gate && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let ready_after_err = state.hello_info().supports_loop_gate;
+
+        handle.stop_and_join();
+        assert!(
+            !port
+                .pre_enter_observe("hello loop")
+                .pasted_text_matches_verbatim,
+            "runtime save failure must send 0 paste"
+        );
+        assert_eq!(
+            port.observe().report_seq,
+            before.report_seq,
+            "runtime save failure must send 0 Enter"
+        );
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            !ready_after_err,
+            "runtime store save failure must revoke supports_loop_gate and exit worker"
+        );
+    }
+
+    #[test]
+    fn daemon_scheduler_empty_ignores_unrelated_tab_activity() {
+        use crate::loops::{FileLoopStore, LoopStore};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("sched-quiet-empty");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let state = Arc::new(DaemonState::new());
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store;
+        let handle = state.attach_loop_scheduler(sched_store, clock);
+        assert_eq!(handle.loop_count(), 0);
+        assert!(
+            handle.wait_until_parked(Duration::from_secs(2)),
+            "empty scheduler must deterministically park before bump"
+        );
+        let w0 = handle.wake_count();
+
+        state.bump_status_notifier();
+        state.bump_status_notifier();
+        let dl = Instant::now() + Duration::from_millis(100);
+        while handle.wake_count() == w0 && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let delta = handle.wake_count().saturating_sub(w0);
+
+        handle.stop_and_join();
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(
+            delta, 0,
+            "empty scheduler must ignore unrelated tab status notifications (woke {delta} times)"
+        );
+    }
+
+    #[test]
+    fn daemon_scheduler_all_paused_ignores_unrelated_tab_activity() {
+        use crate::loops::{
+            CallerContext, FileLoopStore, LoopBinding, LoopEngine, LoopStore, NewLoopSpec,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("sched-quiet-paused");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let channel = crate::instance_name().to_owned();
+        let caller = CallerContext {
+            channel: channel.clone(),
+            profile: "default".to_owned(),
+            verified: true,
+        };
+        let mut seed = LoopEngine::new();
+        let rec = seed
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel,
+                        profile: "default".to_owned(),
+                        tab_id: "tab-paused-quiet".to_owned(),
+                        conversation_id: "conv-paused-quiet".to_owned(),
+                    },
+                    label: "paused-quiet".to_owned(),
+                    prompt: "hello loop".to_owned(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("seed paused loop");
+        seed.pause(&rec.id).expect("pause loop");
+        store.save(&seed.snapshot()).expect("persist paused loop");
+
+        let state = Arc::new(DaemonState::new());
+        let clock = Arc::new(FakeLoopClock::new(120_000));
+        let sched_store: Arc<dyn LoopStore> = store;
+        let handle = state.attach_loop_scheduler(sched_store, clock);
+        assert_eq!(handle.loop_count(), 1);
+        assert!(
+            handle.wait_until_parked(Duration::from_secs(2)),
+            "all-paused scheduler must deterministically park before bump"
+        );
+        let w0 = handle.wake_count();
+
+        state.bump_status_notifier();
+        state.bump_status_notifier();
+        let dl = Instant::now() + Duration::from_millis(100);
+        while handle.wake_count() == w0 && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let delta = handle.wake_count().saturating_sub(w0);
+
+        handle.stop_and_join();
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(
+            delta, 0,
+            "all-paused scheduler must ignore unrelated tab status notifications (woke {delta} times)"
+        );
+    }
+
+    #[test]
+    fn daemon_scheduler_active_loop_wakes_on_status_notification() {
+        use crate::loops::{
+            CallerContext, FileLoopStore, LoopBinding, LoopEngine, LoopStore, NewLoopSpec,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("sched-quiet-active");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let channel = crate::instance_name().to_owned();
+        let caller = CallerContext {
+            channel: channel.clone(),
+            profile: "default".to_owned(),
+            verified: true,
+        };
+        let mut seed = LoopEngine::new();
+        let _rec = seed
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel,
+                        profile: "default".to_owned(),
+                        tab_id: "tab-active-wake".to_owned(),
+                        conversation_id: "conv-active-wake".to_owned(),
+                    },
+                    label: "active-wake".to_owned(),
+                    prompt: "hello loop".to_owned(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("seed active loop");
+        store.save(&seed.snapshot()).expect("persist active loop");
+
+        let state = Arc::new(DaemonState::new());
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store;
+        let handle = state.attach_loop_scheduler(sched_store, clock);
+        assert_eq!(handle.loop_count(), 1);
+        assert!(
+            handle.wait_until_parked(Duration::from_secs(2)),
+            "active scheduler must deterministically park before bump"
+        );
+        let w0 = handle.wake_count();
+
+        state.bump_status_notifier();
+        let dl = Instant::now() + Duration::from_secs(2);
+        while handle.wake_count() == w0 && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let delta = handle.wake_count().saturating_sub(w0);
+
+        handle.stop_and_join();
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            delta >= 1,
+            "active scheduler must still wake on status notification"
         );
     }
 }
