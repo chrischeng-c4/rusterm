@@ -14752,4 +14752,683 @@ mod tests {
         assert_eq!(delivered, 1, "trusted direct control must deliver once");
         assert!(seq_after > before.report_seq);
     }
+
+    struct StopRaceClock {
+        now_ms: AtomicU64,
+        arm_block: AtomicBool,
+        entered: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl StopRaceClock {
+        fn new(
+            initial_ms: u64,
+            entered: std::sync::mpsc::SyncSender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        ) -> Self {
+            Self {
+                now_ms: AtomicU64::new(initial_ms),
+                arm_block: AtomicBool::new(false),
+                entered: Mutex::new(Some(entered)),
+                release: Mutex::new(Some(release)),
+            }
+        }
+
+        fn set_ms(&self, ms: u64) {
+            self.now_ms.store(ms, Ordering::Release);
+        }
+
+        fn arm_next_block(&self) {
+            self.arm_block.store(true, Ordering::Release);
+        }
+    }
+
+    impl crate::loops::LoopClock for StopRaceClock {
+        fn now_ms(&self) -> u64 {
+            if self.arm_block.swap(false, Ordering::AcqRel) {
+                let tx = {
+                    self.entered
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                };
+                if let Some(tx) = tx {
+                    let _ = tx.try_send(());
+                }
+                let rx = {
+                    self.release
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                };
+                if let Some(rx) = rx {
+                    let _ = rx.recv_timeout(Duration::from_secs(3));
+                }
+            }
+            self.now_ms.load(Ordering::Acquire)
+        }
+    }
+
+    struct PauseNthSaveStore {
+        inner: Arc<crate::loops::FileLoopStore>,
+        save_calls: AtomicUsize,
+        pause_on: usize,
+        paused_save_ok: AtomicBool,
+        paused_saw_in_flight: AtomicBool,
+        entered: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl PauseNthSaveStore {
+        fn new(
+            inner: Arc<crate::loops::FileLoopStore>,
+            pause_on: usize,
+            entered: std::sync::mpsc::SyncSender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        ) -> Self {
+            Self {
+                inner,
+                save_calls: AtomicUsize::new(0),
+                pause_on,
+                paused_save_ok: AtomicBool::new(false),
+                paused_saw_in_flight: AtomicBool::new(false),
+                entered: Mutex::new(Some(entered)),
+                release: Mutex::new(Some(release)),
+            }
+        }
+    }
+
+    impl crate::loops::LoopStore for PauseNthSaveStore {
+        fn load(&self) -> Result<crate::loops::SnapshotLoadResult, crate::loops::LoopError> {
+            self.inner.load()
+        }
+
+        fn save(
+            &self,
+            snapshot: &crate::loops::LoopSnapshot,
+        ) -> Result<(), crate::loops::LoopError> {
+            use crate::loops::AttemptOutcome;
+            let n = self.save_calls.fetch_add(1, Ordering::AcqRel) + 1;
+            let has_in_flight = snapshot
+                .records
+                .iter()
+                .any(|r| r.attempts.iter().any(|a| a.outcome == AttemptOutcome::InFlight));
+            let res = self.inner.save(snapshot);
+            if n == self.pause_on {
+                self.paused_save_ok.store(res.is_ok(), Ordering::Release);
+                self.paused_saw_in_flight
+                    .store(has_in_flight, Ordering::Release);
+                let tx = {
+                    self.entered
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                };
+                if let Some(tx) = tx {
+                    let _ = tx.try_send(());
+                }
+                let rx = {
+                    self.release
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                };
+                if let Some(rx) = rx {
+                    let _ = rx.recv_timeout(Duration::from_secs(3));
+                }
+            }
+            res
+        }
+    }
+
+    #[test]
+    fn scheduler_stop_during_clock_now_starts_no_paste_or_enter() {
+        use crate::loops::{FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("stop-race-clock");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        state.set_loop_question_state(info.id, QuestionState::None);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-stop-clock".to_owned()))),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-stop-clock",
+            "stop-clock",
+            60_000,
+        );
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let clock = Arc::new(StopRaceClock::new(0, entered_tx, release_rx));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(
+            handle.wait_until_parked(Duration::from_secs(2)),
+            "scheduler must park before arming clock barrier"
+        );
+
+        let typed_before = managed.transport.terminal().test_input_typed();
+        {
+            // Acquire `wake_state` first to prove the CV wait released it, then
+            // arm the clock barrier and wake inside the same lock so the very
+            // next `clock.now_ms()` is the top-of-cycle call (not holding `wake_state`).
+            let mut ws = handle
+                .shared
+                .wake_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            clock.set_ms(60_000);
+            clock.arm_next_block();
+            ws.gen = ws.gen.wrapping_add(1);
+            handle.shared.cv.notify_all();
+        }
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must pause inside clock.now_ms()");
+
+        handle.shared.signal_stop();
+        assert!(handle.shared.is_stopped());
+        assert!(!state.hello_info().supports_loop_gate);
+        let _ = release_tx.try_send(());
+        handle.stop_and_join();
+
+        let delivered = delivered_count_in_store(&store, &loop_id);
+        let typed_after = managed.transport.terminal().test_input_typed();
+        let seq_after = port.observe().report_seq;
+        let lock_free = state.try_acquire_loop_delivery_lock(info.id).is_some();
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(
+            delivered, 0,
+            "stop signaled during clock.now_ms() must not deliver"
+        );
+        assert_eq!(
+            typed_after, typed_before,
+            "stop signaled during clock.now_ms() must start zero paste/Enter"
+        );
+        assert_eq!(seq_after, before.report_seq);
+        assert!(lock_free, "delivery lock must be released after stop");
+    }
+
+    #[test]
+    fn scheduler_stop_after_in_flight_save_before_paste_sends_zero_bytes() {
+        use crate::loops::{
+            AttemptOutcome, FileLoopStore, LoopEngine, LoopStore, LoopTabPort, QuestionState,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("stop-race-inflight");
+        let file_store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        state.set_loop_question_state(info.id, QuestionState::None);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-stop-inflight".to_owned()))),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &file_store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-stop-inflight",
+            "stop-inflight",
+            60_000,
+        );
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        // Save #1 is initial `InFlight` intent BEFORE paste.
+        let paused_store = Arc::new(PauseNthSaveStore::new(
+            file_store.clone(),
+            1,
+            entered_tx,
+            release_rx,
+        ));
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = Arc::clone(&paused_store) as Arc<dyn LoopStore>;
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        let typed_before = managed.transport.terminal().test_input_typed();
+        clock.set_ms(60_000);
+        handle.wake();
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker must pause after InFlight save #1 before paste");
+
+        let save_ok = paused_store.paused_save_ok.load(Ordering::Acquire);
+        let saw_in_flight = paused_store.paused_saw_in_flight.load(Ordering::Acquire);
+        handle.shared.signal_stop();
+        assert!(handle.shared.is_stopped());
+        assert!(!state.hello_info().supports_loop_gate);
+        let _ = release_tx.try_send(());
+        handle.stop_and_join();
+
+        let typed_after = managed.transport.terminal().test_input_typed();
+        let seq_after = port.observe().report_seq;
+        let lock_free = state.try_acquire_loop_delivery_lock(info.id).is_some();
+        let loaded = file_store.load().expect("reload after stop");
+        let mut recovered = LoopEngine::new();
+        recovered
+            .recover_after_restart(loaded.snapshot)
+            .expect("recover snapshot after stop");
+        let rec = recovered.get(&loop_id).expect("persisted loop");
+        let delivered = rec
+            .attempts
+            .iter()
+            .filter(|a| a.outcome == AttemptOutcome::Delivered)
+            .count();
+        let pending_review = rec.pending_review;
+        let next_wake = recovered.next_wake_ms(120_000);
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(save_ok && saw_in_flight, "save #1 must succeed with InFlight");
+        assert_eq!(delivered, 0);
+        assert_eq!(
+            typed_after, typed_before,
+            "stop after InFlight save #1 before paste must send zero bytes"
+        );
+        assert_eq!(seq_after, before.report_seq);
+        assert!(pending_review && next_wake.is_none());
+        assert!(lock_free, "delivery lock must be released after stop");
+    }
+
+    #[test]
+    fn scheduler_stop_during_pre_enter_intent_save_blocks_enter_and_holds_unknown() {
+        use crate::loops::{
+            AttemptOutcome, FileLoopStore, LoopEngine, LoopStore, LoopTabPort, QuestionState,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("stop-race-pre-enter");
+        let file_store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        state.set_loop_question_state(info.id, QuestionState::None);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-stop-pre-enter".to_owned()))),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &file_store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-stop-pre-enter",
+            "stop-pre-enter",
+            60_000,
+        );
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        // Save #1 is initial `InFlight` (before paste); save #2 is pre-Enter intent (after paste).
+        let paused_store = Arc::new(PauseNthSaveStore::new(
+            file_store.clone(),
+            2,
+            entered_tx,
+            release_rx,
+        ));
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = Arc::clone(&paused_store) as Arc<dyn LoopStore>;
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        clock.set_ms(60_000);
+        handle.wake();
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker must pause at pre-Enter intent save #2");
+
+        let save_ok = paused_store.paused_save_ok.load(Ordering::Acquire);
+        let saw_in_flight = paused_store.paused_saw_in_flight.load(Ordering::Acquire);
+        let pasted_before_stop = port
+            .pre_enter_observe("hello loop")
+            .pasted_text_matches_verbatim;
+        let typed_at_save2 = managed.transport.terminal().test_input_typed();
+        let seq_before_stop = port.observe().report_seq;
+        handle.shared.signal_stop();
+        assert!(handle.shared.is_stopped());
+        assert!(!state.hello_info().supports_loop_gate);
+        let _ = release_tx.try_send(());
+        handle.stop_and_join();
+
+        let typed_after = managed.transport.terminal().test_input_typed();
+        let seq_after = port.observe().report_seq;
+        let lock_free = state.try_acquire_loop_delivery_lock(info.id).is_some();
+        let raw_loaded = file_store.load().expect("reload raw snapshot after stop");
+        let raw_has_unknown = raw_loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .is_some_and(|r| {
+                r.attempts
+                    .iter()
+                    .any(|a| a.outcome == AttemptOutcome::UnknownAfterCrash)
+            });
+        let raw_delivered = raw_loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .map_or(0, |r| {
+                r.attempts
+                    .iter()
+                    .filter(|a| a.outcome == AttemptOutcome::Delivered)
+                    .count()
+            });
+        let mut recovered = LoopEngine::new();
+        recovered
+            .recover_after_restart(raw_loaded.snapshot)
+            .expect("recover snapshot after stop");
+        let rec = recovered.get(&loop_id).expect("persisted loop");
+        let has_unknown = rec
+            .attempts
+            .iter()
+            .any(|a| a.outcome == AttemptOutcome::UnknownAfterCrash);
+        let pending_review = rec.pending_review;
+        let next_wake = recovered.next_wake_ms(120_000);
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(save_ok && saw_in_flight, "save #2 must succeed with InFlight");
+        assert!(
+            pasted_before_stop,
+            "precondition: paste must already be echoed before pre-Enter intent save #2"
+        );
+        assert_eq!(seq_before_stop, before.report_seq);
+        assert_eq!(
+            typed_after, typed_at_save2,
+            "stop signaled before Enter must write ZERO Enter bytes (raw seq/ends_line unchanged)"
+        );
+        assert_eq!(
+            raw_delivered, 0,
+            "stop signaled before Enter must not persist Delivered"
+        );
+        assert!(
+            raw_has_unknown,
+            "graceful stop after paste must persist UnknownAfterCrash directly before restart"
+        );
+        assert_eq!(
+            seq_after, before.report_seq,
+            "stop signaled before Enter must send ZERO Enter"
+        );
+        assert!(
+            has_unknown && pending_review,
+            "paste completed before stop must recover as UnknownAfterCrash + pending_review"
+        );
+        assert_eq!(
+            next_wake, None,
+            "recovered UnknownAfterCrash loop must not auto-resend on restart"
+        );
+        assert!(lock_free, "delivery lock must be released after stop");
+    }
+
+    #[test]
+    fn scheduler_stop_while_guarded_paste_queued_prevents_write_to_terminal() {
+        use crate::loops::{FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("stop-race-queued");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        state.set_loop_question_state(info.id, QuestionState::None);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-stop-queued".to_owned()))),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let term = Arc::clone(managed.transport.terminal());
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-stop-queued",
+            "stop-queued",
+            60_000,
+        );
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let saw_span = Arc::new(AtomicBool::new(false));
+        let saw_span_cb = Arc::clone(&saw_span);
+        let saw_queued = Arc::new(Mutex::new(Vec::new()));
+        let saw_queued_cb = Arc::clone(&saw_queued);
+        let term_cb = Arc::clone(&term);
+        term.set_test_before_master_write_hook(Some(Box::new(move |queued| {
+            *saw_queued_cb.lock().unwrap_or_else(PoisonError::into_inner) = queued.to_vec();
+            if term_cb.test_guard_span_count() > 0 {
+                saw_span_cb.store(true, Ordering::Release);
+            }
+            let _ = entered_tx.try_send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+        })));
+
+        let typed_before = term.test_input_typed();
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        clock.set_ms(60_000);
+        handle.wake();
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("guarded paste must reach before_master_write_hook");
+
+        handle.shared.signal_stop();
+        assert!(handle.shared.is_stopped());
+        assert!(!state.hello_info().supports_loop_gate);
+        let _ = release_tx.try_send(());
+        handle.stop_and_join();
+
+        let delivered = delivered_count_in_store(&store, &loop_id);
+        let typed_after = term.test_input_typed();
+        let seq_after = port.observe().report_seq;
+        let lock_free = state.try_acquire_loop_delivery_lock(info.id).is_some();
+        let queued_bytes = saw_queued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(
+            saw_span.load(Ordering::Acquire),
+            "guarded paste span must be queued inside before_master_write_hook"
+        );
+        assert_eq!(
+            queued_bytes, b"\x1b[200~hello loop\x1b[201~",
+            "queued bytes inside hook must be exact bracketed paste"
+        );
+        assert_eq!(
+            delivered, 0,
+            "stop signaled while guarded paste is queued must not deliver"
+        );
+        assert_eq!(
+            typed_after, typed_before,
+            "queued guarded paste must not be written to terminal after scheduler stop"
+        );
+        assert_eq!(seq_after, before.report_seq);
+        assert!(lock_free, "delivery lock must be released after stop");
+    }
+
+    #[test]
+    fn scheduler_stop_while_guarded_enter_queued_never_sends_cr() {
+        use crate::loops::{
+            AttemptOutcome, FileLoopStore, LoopEngine, LoopStore, LoopTabPort, QuestionState,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("stop-race-queued-cr");
+        let file_store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        state.set_loop_question_state(info.id, QuestionState::None);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-stop-queued-cr".to_owned()))),
+        );
+        let managed = state.get_managed(info.id).expect("managed");
+        let term = Arc::clone(managed.transport.terminal());
+        let port = state.loop_tab_port(info.id).expect("port");
+        let loop_id = seed_single_due_loop(
+            &file_store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-stop-queued-cr",
+            "stop-queued-cr",
+            60_000,
+        );
+
+        let (save2_tx, save2_rx) = std::sync::mpsc::sync_channel(1);
+        let (save2_rel_tx, save2_rel_rx) = std::sync::mpsc::sync_channel(1);
+        let paused_store = Arc::new(PauseNthSaveStore::new(
+            file_store.clone(),
+            2,
+            save2_tx,
+            save2_rel_rx,
+        ));
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = Arc::clone(&paused_store) as Arc<dyn LoopStore>;
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        assert!(handle.wait_until_parked(Duration::from_secs(2)));
+
+        clock.set_ms(60_000);
+        handle.wake();
+        save2_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker must pause at pre-Enter save #2");
+
+        let (cr_entered_tx, cr_entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (cr_rel_tx, cr_rel_rx) = std::sync::mpsc::sync_channel(1);
+        let saw_cr_span = Arc::new(AtomicBool::new(false));
+        let saw_cr_span_cb = Arc::clone(&saw_cr_span);
+        let saw_cr = Arc::new(Mutex::new(Vec::new()));
+        let saw_cr_cb = Arc::clone(&saw_cr);
+        let term_cb = Arc::clone(&term);
+        term.set_test_before_master_write_hook(Some(Box::new(move |queued| {
+            *saw_cr_cb.lock().unwrap_or_else(PoisonError::into_inner) = queued.to_vec();
+            if term_cb.test_guard_span_count() > 0 {
+                saw_cr_span_cb.store(true, Ordering::Release);
+            }
+            let _ = cr_entered_tx.try_send(());
+            let _ = cr_rel_rx.recv_timeout(Duration::from_secs(3));
+        })));
+
+        let typed_before_cr = term.test_input_typed();
+        let _ = save2_rel_tx.try_send(());
+        cr_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("queued CR must reach before_master_write_hook");
+
+        handle.shared.signal_stop();
+        assert!(handle.shared.is_stopped());
+        assert!(!state.hello_info().supports_loop_gate);
+        let _ = cr_rel_tx.try_send(());
+        handle.stop_and_join();
+
+        let typed_after = term.test_input_typed();
+        let seq_after = port.observe().report_seq;
+        let lock_free = state.try_acquire_loop_delivery_lock(info.id).is_some();
+        let queued_cr = saw_cr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let raw_loaded = file_store.load().expect("reload snapshot after queued CR stop");
+        let raw_delivered = raw_loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .map_or(0, |r| {
+                r.attempts
+                    .iter()
+                    .filter(|a| a.outcome == AttemptOutcome::Delivered)
+                    .count()
+            });
+        let raw_has_unknown = raw_loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .is_some_and(|r| {
+                r.attempts
+                    .iter()
+                    .any(|a| a.outcome == AttemptOutcome::UnknownAfterCrash)
+            });
+        let mut recovered = LoopEngine::new();
+        recovered
+            .recover_after_restart(raw_loaded.snapshot)
+            .expect("recover snapshot after queued CR stop");
+        let pending_review = recovered.get(&loop_id).expect("loop").pending_review;
+        let next_wake = recovered.next_wake_ms(120_000);
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert!(saw_cr_span.load(Ordering::Acquire));
+        assert_eq!(queued_cr, b"\r", "queued bytes inside Enter hook must be exact CR");
+        assert_eq!(
+            typed_after, typed_before_cr,
+            "queued CR must never be written to terminal after scheduler stop"
+        );
+        assert_eq!(seq_after, before.report_seq);
+        assert_eq!(raw_delivered, 0);
+        assert!(raw_has_unknown && pending_review && next_wake.is_none());
+        assert!(lock_free, "delivery lock must be released after stop");
+    }
+
+    #[test]
+    fn scheduler_without_stop_still_delivers_control() {
+        use crate::loops::{FileLoopStore, LoopStore, LoopTabPort, QuestionState};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("stop-race-ctrl");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let (state, info, before) = spawn_empty_claude_tui_in_daemon();
+        state.set_loop_question_state(info.id, QuestionState::None);
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-stop-ctrl".to_owned()))),
+        );
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-stop-ctrl",
+            "stop-ctrl",
+            60_000,
+        );
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+
+        let port = state.loop_tab_port(info.id).expect("port");
+        let seq_after = port.observe().report_seq;
+        handle.stop_and_join();
+        let delivered = delivered_count_in_store(&store, &loop_id);
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(delivered, 1, "control without stop must deliver once");
+        assert!(seq_after > before.report_seq);
+    }
 }
