@@ -1696,14 +1696,37 @@ impl Drop for LoopSchedulerHandle {
     }
 }
 
+struct SchedulerStore {
+    inner: Arc<dyn crate::loops::LoopStore>,
+    shared: Arc<LoopSchedulerShared>,
+    save_failed: AtomicBool,
+}
+
+impl crate::loops::LoopStore for SchedulerStore {
+    fn save(&self, snapshot: &crate::loops::LoopSnapshot) -> Result<(), crate::loops::LoopError> {
+        let res = self.inner.save(snapshot);
+        if res.is_err() {
+            // Latch failure immediately (even when callers convert Err into
+            // `Ok(Unknown)`), revoke `supports_loop_gate`, and signal stop.
+            self.save_failed.store(true, Ordering::Release);
+            self.shared.signal_stop();
+        }
+        res
+    }
+
+    fn load(&self) -> Result<crate::loops::SnapshotLoadResult, crate::loops::LoopError> {
+        self.inner.load()
+    }
+}
+
 fn run_loop_scheduler(
     weak_state: std::sync::Weak<DaemonState>,
     shared: Arc<LoopSchedulerShared>,
     driver: &mut crate::loops::DaemonLoopDriver,
-    store_ref: Arc<dyn crate::loops::LoopStore>,
+    store_ref: Arc<SchedulerStore>,
     clock: Arc<dyn crate::loops::LoopClock>,
 ) {
-    use crate::loops::{AttemptSource, GateDecision, LoopTabPort};
+    use crate::loops::{AttemptSource, GateDecision, LoopStore, LoopTabPort};
 
     loop {
         let start_gen = {
@@ -1793,6 +1816,10 @@ fn run_loop_scheduler(
                 let _ =
                     driver.deliver_due_once(&decided_id, AttemptSource::Scheduled, now_ms, &port);
                 delivered_any = true;
+                if store_ref.save_failed.load(Ordering::Acquire) {
+                    shared.signal_stop();
+                    break 'deliver;
+                }
                 // At most one delivery per wake cycle, then re-evaluate fresh `now_ms`.
                 break 'deliver;
             }
@@ -1801,6 +1828,9 @@ fn run_loop_scheduler(
                 shared.signal_stop();
                 break 'deliver;
             }
+        }
+        if store_ref.save_failed.load(Ordering::Acquire) {
+            break;
         }
 
         shared
@@ -2296,8 +2326,14 @@ impl DaemonState {
 
         let weak_state = Arc::downgrade(self);
         let shared_bg = Arc::clone(&shared);
-        let store_ref = Arc::clone(&store);
-        let mut driver = crate::loops::DaemonLoopDriver::new(engine, store);
+        let sched_store = Arc::new(SchedulerStore {
+            inner: store,
+            shared: Arc::clone(&shared),
+            save_failed: AtomicBool::new(false),
+        });
+        let store_ref = Arc::clone(&sched_store);
+        let driver_store: Arc<dyn crate::loops::LoopStore> = sched_store;
+        let mut driver = crate::loops::DaemonLoopDriver::new(engine, driver_store);
         let thread = thread::Builder::new()
             .name("rustermd-loop-scheduler".into())
             .spawn(move || {
