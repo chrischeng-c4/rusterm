@@ -4600,7 +4600,10 @@ fn view_of(
     cx.close_requested(move || {
         let decision = decide();
         if matches!(decision, CloseDecision::Allow) {
-            set_state.update(Rusterm::log_lost_texts);
+            set_state.update(|h| {
+                h.msg_queue.flush_persist();
+                h.log_lost_texts();
+            });
             if let Some(sessions) = &quit_ui {
                 sessions.drop_all_kept(typed_ahead::WINDOW_ENDED);
             }
@@ -4683,7 +4686,10 @@ pub(crate) fn quit_detach(state: Shared, sessions: &Rc<Sessions>) {
 /// Closes the window without a close request, so what that would log is logged
 /// here.
 pub(crate) fn end_window((_, set_state): Shared, sessions: &Sessions) {
-    set_state.update(Rusterm::log_lost_texts);
+    set_state.update(|h| {
+        h.msg_queue.flush_persist();
+        h.log_lost_texts();
+    });
     sessions.drop_all_kept(typed_ahead::WINDOW_ENDED);
     sessions.close_window();
 }
@@ -8666,6 +8672,7 @@ fn rpc_msg_send(
         return Err("the sender did not wait; nothing was typed".to_owned());
     }
     let mut held_for = Vec::new();
+    let mut direct_waiters = Vec::new();
     for (_, to) in waiting {
         let mut answer = serde_json::json!({ "status": "starting" });
         let id = keep_message(record(&to, &answer));
@@ -8691,12 +8698,16 @@ fn rpc_msg_send(
                 let tab = h.tab_at(place);
                 h.msg_queue
                     .should_queue(&to.tab_id, tab.program, tab.reported, tab.status)
-                    .then_some((tab.program, tab.live))
+                    .then_some((
+                        tab.program,
+                        tab.live,
+                        h.msg_queue.can_deliver_immediately(&to.tab_id, tab.status),
+                    ))
             })
         } else {
             None
         };
-        if let Some((program, live_id)) = queue_meta {
+        if let Some((program, live_id, deliver_now)) = queue_meta {
             // Review item #4: a gone/timed-out sender must not enqueue and retry.
             if !call.begin() {
                 return Err("the sender did not wait; nothing was typed".to_owned());
@@ -8716,6 +8727,12 @@ fn rpc_msg_send(
             let queued_profile = state.with(|h| h.profile.id.clone());
             let mut answer = serde_json::json!({ "status": "queued" });
             let id = keep_message(record(&to, &answer));
+            let (direct_tx, direct_rx) = if deliver_now {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                (Some(msg_queue::DirectReplyHandle(Arc::new(tx))), Some(rx))
+            } else {
+                (None, None)
+            };
             let queued = msg_queue::QueuedMsg {
                 id,
                 profile_id: queued_profile,
@@ -8728,6 +8745,7 @@ fn rpc_msg_send(
                 expected_program: program.into(),
                 expected_live: live_id,
                 queued_at_ms: msg_queue::now_ms(),
+                direct_reply: direct_tx,
             };
             let mut enq = Ok(());
             set_state.update(|h| {
@@ -8737,6 +8755,12 @@ fn rpc_msg_send(
                 settle_message_status(id, to.id, "failed", Some(err.message()));
                 answer["status"] = "failed".into();
                 answer["reason"] = err.message().into();
+                answer["id"] = id.into();
+                answer["session_id"] = to.id.into();
+                answer["tab_id"] = to.tab_id.into();
+                answer["name"] = to.name.into();
+                answer["workspace"] = to.workspace.into();
+                held_for.push(answer);
             } else {
                 set_state.update(|h| {
                     if let Some(dir) = restart_window::data_dir() {
@@ -8744,13 +8768,17 @@ fn rpc_msg_send(
                     }
                     h.move_queued_messages(sessions);
                 });
+                if let Some(rx) = direct_rx {
+                    direct_waiters.push((id, to.id, to.workspace.clone(), rx));
+                } else {
+                    answer["id"] = id.into();
+                    answer["session_id"] = to.id.into();
+                    answer["tab_id"] = to.tab_id.into();
+                    answer["name"] = to.name.into();
+                    answer["workspace"] = to.workspace.into();
+                    held_for.push(answer);
+                }
             }
-            answer["id"] = id.into();
-            answer["session_id"] = to.id.into();
-            answer["tab_id"] = to.tab_id.into();
-            answer["name"] = to.name.into();
-            answer["workspace"] = to.workspace.into();
-            held_for.push(answer);
         } else {
             immediate.push((fate, to));
         }
@@ -8767,22 +8795,41 @@ fn rpc_msg_send(
             (to, post)
         })
         .collect();
-    let finish = move |answers: Vec<(Target, serde_json::Value)>| {
+    let finish = move |answers: Vec<(Target, serde_json::Value)>, extra: Vec<serde_json::Value>| {
         let sent = answers.into_iter().map(|(to, mut answer)| {
             answer["id"] = keep_message(record(&to, &answer)).into();
             answer["session_id"] = to.id.into();
             answer["workspace"] = to.workspace.into();
             answer
         });
-        let all: Vec<_> = sent.chain(held_for).collect();
+        let all: Vec<_> = sent.chain(extra).chain(held_for).collect();
         let mut answer = serde_json::json!({ "deliveries": all });
         if skipped > 0 {
             answer["not_started"] = skipped.into();
         }
         answer
     };
+    if targets.is_empty() && direct_waiters.is_empty() {
+        return Ok(Reply::Now(finish(Vec::new(), Vec::new())));
+    }
     if targets.is_empty() {
-        return Ok(Reply::Now(finish(Vec::new())));
+        return Ok(Reply::Later(Box::new(move |_| {
+            let waited: Vec<_> = direct_waiters
+                .into_iter()
+                .map(|(id, sid, ws, rx)| {
+                    rx.recv_timeout(std::time::Duration::from_secs(15))
+                        .unwrap_or_else(|_| {
+                            serde_json::json!({
+                                "id": id,
+                                "session_id": sid,
+                                "workspace": ws,
+                                "status": "queued",
+                            })
+                        })
+                })
+                .collect();
+            Ok(finish(Vec::new(), waited))
+        })));
     }
     let call = call.clone();
     Ok(Reply::Later(Box::new(move |_| {
@@ -8816,7 +8863,21 @@ fn rpc_msg_send(
                 })
                 .collect()
         });
-        Ok(finish(answers))
+        let waited: Vec<_> = direct_waiters
+            .into_iter()
+            .map(|(id, sid, ws, rx)| {
+                rx.recv_timeout(std::time::Duration::from_secs(15))
+                    .unwrap_or_else(|_| {
+                        serde_json::json!({
+                            "id": id,
+                            "session_id": sid,
+                            "workspace": ws,
+                            "status": "queued",
+                        })
+                    })
+            })
+            .collect();
+        Ok(finish(answers, waited))
     })))
 }
 

@@ -636,6 +636,7 @@ pub(crate) fn finish(
             if let Err(err) = shared.0.with(|h| h.msg_queue.save_for_restart(&dir)) {
                 eprintln!("{CLI}: could not save queued messages for restart: {err}");
             }
+            shared.0.with(|h| h.msg_queue.flush_persist());
         }
         // Also after a question whose stop did not come first.
         let ends = stopped || crate::resume_look::tabs_end_with_window(sessions);

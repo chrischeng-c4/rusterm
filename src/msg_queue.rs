@@ -1,14 +1,16 @@
 //! Per-tab FIFO message queue for busy/waiting agent tabs (#510, Part 1).
 //!
-//! Keeps messages queued while an agent reports `Running` or `Waiting` and
-//! hands them over one by one via the existing `src/deliver.rs` path. No
-//! background timer runs while all queues are empty.
+//! Every message to a reporting non-shell agent tab uses this single queue
+//! path so `in_flight` and the post-delivery start gap are always tracked.
+//! Idle tabs deliver immediately and wait for the real result; busy/waiting
+//! tabs return `queued` with an id immediately. No background timer runs while
+//! all queues are empty.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -26,6 +28,8 @@ pub(crate) const MAX_QUEUED_PER_TAB: usize = 50;
 pub(crate) const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// How long to wait for an agent to report `Running`/`Waiting` after handover.
 pub(crate) const START_GAP_LIMIT: Duration = Duration::from_secs(30);
+/// How long an unclear-delivery hold waits while the agent remains Idle.
+pub(crate) const HOLD_LIMIT: Duration = Duration::from_secs(30);
 /// Backoff when delivery is blocked by a user draft or waiting question.
 pub(crate) const RETRY_DELAY: Duration = Duration::from_secs(2);
 /// File name inside the channel data dir for window-restart handoff.
@@ -36,6 +40,10 @@ pub(crate) const MAX_RESTART_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const UNKNOWN_AFTER_RESTART: &str = "handed over before restart; result is not known";
 /// Reason recorded when a delivery outcome is unclear/unknown.
 pub(crate) const RESULT_UNKNOWN: &str = "result is not known";
+
+/// Optional one-shot channel for an idle-tab sender waiting for the real
+/// delivery answer (`delivered` / `failed` with `reason`, `outcome`, `draft`).
+pub(crate) type DirectReply = std::sync::mpsc::SyncSender<serde_json::Value>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct QueuedMsg {
@@ -50,7 +58,29 @@ pub(crate) struct QueuedMsg {
     pub(crate) expected_program: ProgramKind,
     pub(crate) expected_live: Option<SessionId>,
     pub(crate) queued_at_ms: u64,
+    /// Present only for an idle immediate delivery whose caller waits for the
+    /// result (review item B). Never serialized.
+    #[serde(skip)]
+    pub(crate) direct_reply: Option<DirectReplyHandle>,
 }
+
+/// Wrapper around `DirectReply` implementing `Debug`/`PartialEq`/`Eq`.
+#[derive(Clone)]
+pub(crate) struct DirectReplyHandle(pub(crate) Arc<DirectReply>);
+
+impl std::fmt::Debug for DirectReplyHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DirectReplyHandle")
+    }
+}
+
+impl PartialEq for DirectReplyHandle {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for DirectReplyHandle {}
 
 /// Serializable representation of the foreground program family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,10 +162,11 @@ struct TabQueue {
     in_flight: Option<QueuedMsg>,
     awaiting_start: Option<AwaitingStart>,
     retry_at: Option<Instant>,
-    /// Set after an unclear delivery outcome; waits for agent to report
-    /// `Running`/`Waiting` and return to `Idle`/`Done` before sending next.
+    /// Set after an unclear delivery outcome; clears when the agent is seen
+    /// busy and idle again, OR after `hold_deadline` expires (review item A).
     hold_until_idle: bool,
     hold_saw_busy: bool,
+    hold_deadline: Option<Instant>,
 }
 
 impl TabQueue {
@@ -158,29 +189,13 @@ pub(crate) struct TabState {
     pub(crate) live: Option<SessionId>,
 }
 
-struct FinishedDelivery {
-    tab_id: String,
-    delivered: bool,
-    retryable: bool,
-    unclear: bool,
-    reason: Option<String>,
-    to_session_id: Option<SessionId>,
-}
-
-#[derive(Default)]
-pub(crate) struct MsgQueue {
-    tabs: HashMap<String, TabQueue>,
-    finished: Arc<Mutex<Vec<FinishedDelivery>>>,
-    timer_for: Option<Instant>,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RestartLoad {
     pub(crate) queued: Vec<QueuedMsg>,
     pub(crate) failed_unknown: Vec<QueuedMsg>,
 }
 
-/// Persisted snapshot format (v2) keeping waiting messages, in-flight messages,
+/// Persisted snapshot format keeping waiting messages, in-flight messages,
 /// and active post-delivery start gaps.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PersistedSnapshot {
@@ -209,22 +224,57 @@ pub(crate) fn is_retryable_delivery(answer: deliver::Answer) -> bool {
         )
 }
 
-/// Whether `answer` has an unclear outcome (the message may have been typed
-/// or submitted, or the user's draft may have been stashed).
+/// Exhaustive check for unclear delivery outcomes (review item C — no `_`
+/// wildcard so any new `deliver::Why` variant forces an explicit decision).
 pub(crate) fn is_unclear_delivery(answer: deliver::Answer) -> bool {
-    matches!(
-        answer,
-        deliver::Answer::Not { stashed: true, .. }
-            | deliver::Answer::Not {
-                why: deliver::Why::NotRead
-                    | deliver::Why::NotReady
-                    | deliver::Why::NotShown
-                    | deliver::Why::StillThere
-                    | deliver::Why::Ended
-                    | deliver::Why::TypedBehind,
-                ..
-            }
-    )
+    use deliver::Why;
+    match answer {
+        deliver::Answer::Sent(_) => false,
+        deliver::Answer::Not { stashed: true, .. } => true,
+        deliver::Answer::Not {
+            why,
+            stashed: false,
+        } => match why {
+            Why::NotRead
+            | Why::NotReady
+            | Why::NotShown
+            | Why::StillThere
+            | Why::Ended
+            | Why::EndedTyped
+            | Why::TypedBehind
+            | Why::Unknown
+            | Why::QuestionCame
+            | Why::QuestionBehind
+            | Why::ShellBehind
+            | Why::MenuBehind
+            | Why::OtherInput => true,
+            Why::Question
+            | Why::TwoDrafts
+            | Why::ShellMode
+            | Why::NoBox
+            | Why::HalfWritten
+            | Why::Menu
+            | Why::Typing
+            | Why::NotDrawn
+            | Why::Full
+            | Why::NoText
+            | Why::NoStash
+            | Why::TakesNothing
+            | Why::KeepsBlank
+            | Why::Slow
+            | Why::QuestionFirst
+            | Why::OtherFirst
+            | Why::LostFirst
+            | Why::HasDraft
+            | Why::DraftThere
+            | Why::NotReported(_)
+            | Why::UnknownJob
+            | Why::CommandLines
+            | Why::EndedBlank
+            | Why::Gone
+            | Why::NoAnswer => false,
+        },
+    }
 }
 
 /// Current wall-clock time in Unix milliseconds.
@@ -234,11 +284,114 @@ pub(crate) fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+struct FinishedDelivery {
+    tab_id: String,
+    delivered: bool,
+    retryable: bool,
+    unclear: bool,
+    reason: Option<String>,
+    to_session_id: Option<SessionId>,
+    reply_json: serde_json::Value,
+}
+
+/// Single-threaded monotonic background writer (review item D).
+/// Coalesces rapid updates so only the newest snapshot is written and never
+/// regresses to an older state. Supports `flush()` for quit/restart and
+/// pre-typing durability.
+#[derive(Default)]
+struct WriterState {
+    next_seq: u64,
+    written_seq: u64,
+    pending: Option<(u64, PathBuf, PersistedSnapshot)>,
+    running: bool,
+}
+
+#[derive(Clone, Default)]
+struct QueueWriter(Arc<(Mutex<WriterState>, Condvar)>);
+
+impl QueueWriter {
+    fn enqueue(&self, dir: PathBuf, snap: PersistedSnapshot) -> u64 {
+        let (lock, cv) = &*self.0;
+        let Ok(mut st) = lock.lock() else {
+            return 0;
+        };
+        st.next_seq += 1;
+        let seq = st.next_seq;
+        st.pending = Some((seq, dir, snap));
+        if !st.running {
+            st.running = true;
+            let shared = Arc::clone(&self.0);
+            let _ = std::thread::Builder::new()
+                .name("msg-queue-writer".into())
+                .spawn(move || writer_loop(shared));
+        }
+        cv.notify_all();
+        seq
+    }
+
+    fn flush(&self, target_seq: u64) {
+        let (lock, cv) = &*self.0;
+        let Ok(mut st) = lock.lock() else {
+            return;
+        };
+        while st.written_seq < target_seq && st.running {
+            let Ok(next) = cv.wait(st) else {
+                break;
+            };
+            st = next;
+        }
+    }
+
+    fn flush_all(&self) {
+        let target = self.0 .0.lock().map(|s| s.next_seq).unwrap_or(0);
+        if target > 0 {
+            self.flush(target);
+        }
+    }
+}
+
+fn writer_loop(shared: Arc<(Mutex<WriterState>, Condvar)>) {
+    let (lock, cv) = &*shared;
+    loop {
+        let job = {
+            let Ok(mut st) = lock.lock() else {
+                return;
+            };
+            match st.pending.take() {
+                Some(job) => job,
+                None => {
+                    st.running = false;
+                    cv.notify_all();
+                    return;
+                }
+            }
+        };
+        let (seq, dir, snap) = job;
+        if let Err(err) = write_snapshot_atomic(&dir, &snap, seq) {
+            eprintln!("{CLI}: could not persist queued messages: {err}");
+        }
+        if let Ok(mut st) = lock.lock() {
+            if seq > st.written_seq {
+                st.written_seq = seq;
+            }
+            cv.notify_all();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct MsgQueue {
+    tabs: HashMap<String, TabQueue>,
+    finished: Arc<Mutex<Vec<FinishedDelivery>>>,
+    timer_for: Option<Instant>,
+    writer: QueueWriter,
+    gap_timeouts: u64,
+}
+
 impl MsgQueue {
-    /// Whether a message sent to this tab should go through the message queue.
     /// Every reporting non-shell agent tab uses this single path (even when
-    /// `Idle` or `Done`) so `in_flight` and the post-delivery start gap are
-    /// always tracked. Shell tabs and non-reporting programs bypass it.
+    /// `Idle`, `Done`, or `Failed`) so `in_flight` and the post-delivery start
+    /// gap are always tracked. Shell tabs and non-reporting programs bypass it.
     pub(crate) fn should_queue(
         &self,
         _tab_id: &str,
@@ -247,6 +400,14 @@ impl MsgQueue {
         _status: Status,
     ) -> bool {
         program != Program::Shell && reported
+    }
+
+    /// True if a message sent right now to `tab_id` can be handed over at once
+    /// (tab is Idle/Done/Failed with no queued message, no in-flight delivery,
+    /// no active start gap, and no unclear-delivery hold).
+    pub(crate) fn can_deliver_immediately(&self, tab_id: &str, status: Status) -> bool {
+        matches!(status, Status::Idle | Status::Done | Status::Failed)
+            && self.tabs.get(tab_id).is_none_or(TabQueue::is_idle)
     }
 
     pub(crate) fn enqueue(&mut self, msg: QueuedMsg) -> Result<(), EnqueueError> {
@@ -287,6 +448,11 @@ impl MsgQueue {
 
     pub(crate) fn tab_ids(&self) -> Vec<String> {
         self.tabs.keys().cloned().collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gap_timeouts_recorded(&self) -> u64 {
+        self.gap_timeouts
     }
 
     pub(crate) fn take_next_for_tab(&mut self, tab_id: &str) -> Option<QueuedMsg> {
@@ -339,11 +505,13 @@ impl MsgQueue {
         if q.hold_until_idle {
             if matches!(status, Status::Running | Status::Waiting) {
                 q.hold_saw_busy = true;
-            } else if q.hold_saw_busy
-                && matches!(status, Status::Idle | Status::Done | Status::Failed)
+            } else if (q.hold_saw_busy
+                && matches!(status, Status::Idle | Status::Done | Status::Failed))
+                || q.hold_deadline.is_some_and(|d| now >= d)
             {
                 q.hold_until_idle = false;
                 q.hold_saw_busy = false;
+                q.hold_deadline = None;
             }
         }
         let gap = q.awaiting_start.as_mut()?;
@@ -353,6 +521,7 @@ impl MsgQueue {
         }
         if !gap.started && now >= gap.deadline {
             q.awaiting_start = None;
+            self.gap_timeouts += 1;
             return Some(GapOutcome::TimedOut);
         }
         None
@@ -372,20 +541,35 @@ impl MsgQueue {
             return QueueAction::None;
         }
         if q.messages.is_empty() {
+            if q.hold_until_idle {
+                if matches!(state.status, Status::Running | Status::Waiting) {
+                    q.hold_saw_busy = true;
+                } else if (q.hold_saw_busy
+                    && matches!(state.status, Status::Idle | Status::Done | Status::Failed))
+                    || q.hold_deadline.is_some_and(|d| now >= d)
+                {
+                    q.hold_until_idle = false;
+                    q.hold_saw_busy = false;
+                    q.hold_deadline = None;
+                }
+            }
             if let Some(gap) = q.awaiting_start.as_ref() {
                 if !gap.started && now >= gap.deadline {
                     q.awaiting_start = None;
+                    self.gap_timeouts += 1;
                     if q.is_idle() {
                         self.tabs.remove(tab_id);
                     }
                     return QueueAction::GapTimedOut;
                 }
-                if gap.started && matches!(state.status, Status::Idle | Status::Done) {
+                if gap.started
+                    && matches!(state.status, Status::Idle | Status::Done | Status::Failed)
+                {
                     q.awaiting_start = None;
-                    if q.is_idle() {
-                        self.tabs.remove(tab_id);
-                    }
                 }
+            }
+            if q.is_idle() {
+                self.tabs.remove(tab_id);
             }
             return QueueAction::None;
         }
@@ -408,6 +592,9 @@ impl MsgQueue {
             let messages: Vec<QueuedMsg> = q.messages.drain(..).collect();
             q.awaiting_start = None;
             q.retry_at = None;
+            q.hold_until_idle = false;
+            q.hold_saw_busy = false;
+            q.hold_deadline = None;
             self.tabs.remove(tab_id);
             return QueueAction::FailTab { messages, reason };
         }
@@ -418,11 +605,13 @@ impl MsgQueue {
                 q.hold_saw_busy = true;
                 return QueueAction::None;
             }
-            if q.hold_saw_busy
-                && matches!(state.status, Status::Idle | Status::Done | Status::Failed)
+            if (q.hold_saw_busy
+                && matches!(state.status, Status::Idle | Status::Done | Status::Failed))
+                || q.hold_deadline.is_some_and(|d| now >= d)
             {
                 q.hold_until_idle = false;
                 q.hold_saw_busy = false;
+                q.hold_deadline = None;
             } else {
                 return QueueAction::None;
             }
@@ -434,10 +623,10 @@ impl MsgQueue {
                 if matches!(state.status, Status::Running | Status::Waiting) {
                     return QueueAction::None;
                 }
-                // Agent started and returned to Idle/Done/Failed: clear gap and proceed.
                 q.awaiting_start = None;
             } else if now >= gap.deadline {
                 q.awaiting_start = None;
+                self.gap_timeouts += 1;
                 return QueueAction::GapTimedOut;
             } else {
                 return QueueAction::None;
@@ -463,12 +652,6 @@ impl MsgQueue {
         QueueAction::Deliver(msg)
     }
 
-    /// Record the completion of an in-flight delivery attempt.
-    ///
-    /// - If `delivered == true`: starts the post-delivery start gap.
-    /// - If `delivered == false && retryable == true`: puts the message back at
-    ///   the front of the queue with a backoff timer (never marks `failed`).
-    /// - Otherwise: drops the in-flight message (caller marks it `failed`).
     pub(crate) fn finish_delivery(
         &mut self,
         tab_id: &str,
@@ -499,6 +682,23 @@ impl MsgQueue {
         }
     }
 
+    /// Record an unclear delivery outcome: drop the in-flight message (never
+    /// resend it) and hold the queue until busy→idle OR `HOLD_LIMIT` elapses.
+    pub(crate) fn finish_delivery_unclear(
+        &mut self,
+        tab_id: &str,
+        now: Instant,
+    ) -> Option<QueuedMsg> {
+        let q = self.tabs.get_mut(tab_id)?;
+        let msg = q.in_flight.take()?;
+        q.retry_at = None;
+        q.awaiting_start = None;
+        q.hold_until_idle = true;
+        q.hold_saw_busy = false;
+        q.hold_deadline = Some(now + HOLD_LIMIT);
+        Some(msg)
+    }
+
     /// Earliest instant a waiting tab needs a wake-up, or `None` when no timer
     /// is needed (zero extra wake-ups while idle or empty).
     pub(crate) fn next_wake_at(&self) -> Option<Instant> {
@@ -516,34 +716,11 @@ impl MsgQueue {
             if let Some(gap) = q.awaiting_start.as_ref().filter(|g| !g.started) {
                 consider(gap.deadline);
             }
+            if let Some(hold_deadline) = q.hold_deadline.filter(|_| q.hold_until_idle) {
+                consider(hold_deadline);
+            }
         }
         earliest
-    }
-
-    /// Record an unclear delivery outcome: drop the in-flight message (never
-    /// resend it) and hold the queue until the agent is observed busy and idle
-    /// again.
-    pub(crate) fn finish_delivery_unclear(
-        &mut self,
-        tab_id: &str,
-        _now: Instant,
-    ) -> Option<QueuedMsg> {
-        let q = self.tabs.get_mut(tab_id)?;
-        let msg = q.in_flight.take()?;
-        q.retry_at = None;
-        q.awaiting_start = None;
-        q.hold_until_idle = true;
-        q.hold_saw_busy = false;
-        Some(msg)
-    }
-
-    /// Persist queued messages, in-flight messages, and active start gaps for
-    /// restart/crash recovery using an atomic `0600` file in `dir`. Never logs
-    /// message content.
-    pub(crate) fn save_for_restart(&self, dir: &Path) -> Result<(), String> {
-        let now = Instant::now();
-        let snap = self.persisted_snapshot(now);
-        write_snapshot_atomic(dir, &snap)
     }
 
     fn persisted_snapshot(&self, now: Instant) -> PersistedSnapshot {
@@ -579,23 +756,37 @@ impl MsgQueue {
         }
     }
 
-    /// Spawn a background write to keep the `0600` queue file current off the
-    /// UI thread (review item #1).
-    pub(crate) fn persist_async(&self, dir: std::path::PathBuf) {
-        let snap = self.persisted_snapshot(Instant::now());
-        let _ = std::thread::Builder::new()
-            .name("msg-queue-save".into())
-            .spawn(move || {
-                if let Err(err) = write_snapshot_atomic(&dir, &snap) {
-                    eprintln!("{CLI}: could not persist queued messages: {err}");
-                }
-            });
+    /// Persist queued messages, in-flight messages, and active start gaps
+    /// synchronously (atomic `0600` file). Never logs message content.
+    pub(crate) fn save_for_restart(&self, dir: &Path) -> Result<(), String> {
+        let seq = self
+            .writer
+            .enqueue(dir.to_path_buf(), self.persisted_snapshot(Instant::now()));
+        if seq > 0 {
+            self.writer.flush(seq);
+        }
+        Ok(())
+    }
+
+    /// Schedule a coalesced background write through the single monotonic writer.
+    pub(crate) fn persist_async(&self, dir: PathBuf) -> u64 {
+        self.writer
+            .enqueue(dir, self.persisted_snapshot(Instant::now()))
+    }
+
+    /// Wait for the latest scheduled write (called on quit/restart and before
+    /// typing the first key of an `in_flight` message).
+    pub(crate) fn flush_persist(&self) {
+        self.writer.flush_all();
     }
 
     /// Read queued messages, in-flight messages (returned as `failed_unknown`),
-    /// and active start gaps after a window start/restart, deleting the handoff
-    /// file immediately so messages are never duplicated. Refuses symlinks,
-    /// oversized files, and corrupt JSON without logging message content.
+    /// and active start gaps after a window start/restart.
+    ///
+    /// **Review item E:** valid handoff files are kept on disk until the next
+    /// state write replaces or removes them, so a second quit never loses them.
+    /// Symlinks, oversized files, and corrupt files are refused, deleted, and
+    /// logged without printing content.
     pub(crate) fn load_snapshot_after_restart(&mut self, dir: &Path, now: Instant) -> RestartLoad {
         let target = dir.join(RESTART_FILE);
         let Ok(meta) = std::fs::symlink_metadata(&target) else {
@@ -614,14 +805,13 @@ impl MsgQueue {
         let Ok(bytes) = std::fs::read(&target) else {
             return RestartLoad::default();
         };
-        let _ = std::fs::remove_file(&target);
 
         let snap: PersistedSnapshot = match serde_json::from_slice(&bytes) {
             Ok(snap) => snap,
             Err(_) => {
-                // Fall back to legacy v1 array format if present.
                 let Ok(legacy) = serde_json::from_slice::<Vec<QueuedMsg>>(&bytes) else {
                     eprintln!("{CLI}: ignored unreadable restart queue file");
+                    let _ = std::fs::remove_file(&target);
                     return RestartLoad::default();
                 };
                 PersistedSnapshot {
@@ -645,9 +835,6 @@ impl MsgQueue {
                 deadline: now + Duration::from_millis(gap.remaining_ms),
             });
         }
-        // Any in-flight message at restart time MUST be reported failed (unknown)
-        // and MUST NOT be re-queued, and its tab keeps an active start gap so the
-        // next queued message does not race right after restart.
         for msg in &snap.in_flight {
             let q = self.tabs.entry(msg.tab_id.clone()).or_default();
             q.awaiting_start.get_or_insert(AwaitingStart {
@@ -661,7 +848,6 @@ impl MsgQueue {
         }
     }
 
-    /// Compatibility wrapper returning restored queued messages.
     #[cfg(test)]
     pub(crate) fn load_after_restart(&mut self, dir: &Path) -> Vec<QueuedMsg> {
         self.load_snapshot_after_restart(dir, Instant::now()).queued
@@ -683,7 +869,7 @@ impl MsgQueue {
     }
 }
 
-fn write_snapshot_atomic(dir: &Path, snap: &PersistedSnapshot) -> Result<(), String> {
+fn write_snapshot_atomic(dir: &Path, snap: &PersistedSnapshot, seq: u64) -> Result<(), String> {
     let target = dir.join(RESTART_FILE);
     if snap.queued.is_empty() && snap.in_flight.is_empty() && snap.gaps.is_empty() {
         let _ = std::fs::remove_file(&target);
@@ -691,7 +877,7 @@ fn write_snapshot_atomic(dir: &Path, snap: &PersistedSnapshot) -> Result<(), Str
     }
     let body = serde_json::to_vec(snap)
         .map_err(|err| format!("could not encode queued messages: {err}"))?;
-    let tmp = dir.join(format!("{RESTART_FILE}.{}.tmp", std::process::id()));
+    let tmp = dir.join(format!("{RESTART_FILE}.{}.{seq}.tmp", std::process::id()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -707,9 +893,16 @@ fn write_snapshot_atomic(dir: &Path, snap: &PersistedSnapshot) -> Result<(), Str
     Ok(())
 }
 
+fn delivery_reply_json(answer: deliver::Answer, msg: &QueuedMsg) -> serde_json::Value {
+    let mut val = crate::delivery(Ok(Some(answer)));
+    val["id"] = msg.id.into();
+    val["session_id"] = msg.expected_live.into();
+    val["workspace"] = msg.workspace.clone().into();
+    val
+}
+
 impl Rusterm {
-    /// Whether `move_queued_messages` has work right now (finished deliveries,
-    /// status updates, expired timers, or an idle tab with a waiting message).
+    /// Whether `move_queued_messages` has work right now.
     pub(crate) fn msg_queue_is_due(&self, sessions: &Sessions) -> bool {
         if self.msg_queue.is_empty() && !self.msg_queue.has_finished() {
             return false;
@@ -723,6 +916,21 @@ impl Rusterm {
                 continue;
             }
             let state = self.queue_tab_state(tab_id, sessions);
+            // Review item A: wake during unclear-delivery hold on busy, idle-after-busy, or deadline.
+            if q.hold_until_idle {
+                if !q.hold_saw_busy && matches!(state.status, Status::Running | Status::Waiting) {
+                    return true;
+                }
+                if q.hold_saw_busy
+                    && matches!(state.status, Status::Idle | Status::Done | Status::Failed)
+                {
+                    return true;
+                }
+                if q.hold_deadline.is_some_and(|d| now >= d) {
+                    return true;
+                }
+                continue;
+            }
             if let Some(gap) = q.awaiting_start.as_ref() {
                 if !gap.started && matches!(state.status, Status::Running | Status::Waiting) {
                     return true;
@@ -730,7 +938,9 @@ impl Rusterm {
                 if !gap.started && now >= gap.deadline {
                     return true;
                 }
-                if gap.started && matches!(state.status, Status::Idle | Status::Done) {
+                if gap.started
+                    && matches!(state.status, Status::Idle | Status::Done | Status::Failed)
+                {
                     return true;
                 }
                 continue;
@@ -752,7 +962,10 @@ impl Rusterm {
                     continue;
                 }
             }
-            if state.reported && matches!(state.status, Status::Idle | Status::Done) {
+            // Review item F: Status::Failed counts as a finished turn.
+            if state.reported
+                && matches!(state.status, Status::Idle | Status::Done | Status::Failed)
+            {
                 return true;
             }
         }
@@ -783,35 +996,35 @@ impl Rusterm {
         }
     }
 
-    /// Process completed queued deliveries, advance start gaps, fail closed/changed
-    /// tabs, and start the next eligible delivery via `src/deliver.rs`.
     pub(crate) fn move_queued_messages(&mut self, sessions: &Sessions) {
         let now = Instant::now();
         let mut changed = false;
         for done in self.msg_queue.drain_finished() {
             changed = true;
-            if done.unclear {
-                if let Some(msg) = self.msg_queue.finish_delivery_unclear(&done.tab_id, now) {
-                    settle_message_status(
-                        msg.id,
-                        done.to_session_id,
-                        "failed",
-                        done.reason.as_deref().or(Some(RESULT_UNKNOWN)),
-                    );
-                }
-                continue;
-            }
-            let msg = self.msg_queue.finish_delivery(
-                &done.tab_id,
-                done.delivered,
-                done.retryable,
-                now,
-                START_GAP_LIMIT,
-                RETRY_DELAY,
-            );
+            let msg = if done.unclear {
+                self.msg_queue.finish_delivery_unclear(&done.tab_id, now)
+            } else {
+                self.msg_queue.finish_delivery(
+                    &done.tab_id,
+                    done.delivered,
+                    done.retryable,
+                    now,
+                    START_GAP_LIMIT,
+                    RETRY_DELAY,
+                )
+            };
             if let Some(msg) = msg {
                 if done.delivered {
                     settle_message_status(msg.id, done.to_session_id, "delivered", None);
+                    if let Some(reply) = msg.direct_reply {
+                        let _ = reply.0.send(done.reply_json);
+                    }
+                } else if done.unclear {
+                    let reason = done.reason.as_deref().unwrap_or(RESULT_UNKNOWN);
+                    settle_message_status(msg.id, done.to_session_id, "failed", Some(reason));
+                    if let Some(reply) = msg.direct_reply {
+                        let _ = reply.0.send(done.reply_json);
+                    }
                 } else if !done.retryable {
                     settle_message_status(
                         msg.id,
@@ -819,6 +1032,12 @@ impl Rusterm {
                         "failed",
                         done.reason.as_deref(),
                     );
+                    if let Some(reply) = msg.direct_reply {
+                        let _ = reply.0.send(done.reply_json);
+                    }
+                } else if let Some(reply) = msg.direct_reply {
+                    // Direct waiter retries are surfaced directly if needed.
+                    let _ = reply.0.send(done.reply_json);
                 }
             }
         }
@@ -826,7 +1045,14 @@ impl Rusterm {
         let tab_ids = self.msg_queue.tab_ids();
         for tab_id in tab_ids {
             let state = self.queue_tab_state(&tab_id, sessions);
-            let _ = self.msg_queue.observe_status(&tab_id, state.status, now);
+            // Review item H: record start-gap timeout explicitly.
+            if matches!(
+                self.msg_queue.observe_status(&tab_id, state.status, now),
+                Some(GapOutcome::TimedOut)
+            ) {
+                changed = true;
+                eprintln!("{CLI}: queued message start-gap timed out for tab {tab_id}; continuing");
+            }
             match self.msg_queue.next_action(&tab_id, state, now) {
                 QueueAction::None => {}
                 QueueAction::GapTimedOut => {
@@ -839,10 +1065,27 @@ impl Rusterm {
                     changed = true;
                     for msg in messages {
                         settle_message_status(msg.id, state.live, "failed", Some(reason));
+                        if let Some(reply) = &msg.direct_reply {
+                            let val = serde_json::json!({
+                                "id": msg.id,
+                                "session_id": state.live,
+                                "workspace": msg.workspace,
+                                "status": "failed",
+                                "reason": reason,
+                            });
+                            let _ = reply.0.send(val);
+                        }
                     }
                 }
                 QueueAction::Deliver(msg) => {
                     changed = true;
+                    // Review item D: persist `in_flight` BEFORE typing the first key.
+                    if let Some(dir) = crate::restart_window::data_dir() {
+                        let seq = self.msg_queue.persist_async(dir);
+                        if seq > 0 {
+                            self.msg_queue.writer.flush(seq);
+                        }
+                    }
                     self.spawn_queued_delivery(msg, state, sessions);
                 }
             }
@@ -857,6 +1100,18 @@ impl Rusterm {
     }
 
     fn spawn_queued_delivery(&mut self, msg: QueuedMsg, state: TabState, sessions: &Sessions) {
+        let fail_direct = |msg: &QueuedMsg, live_id: Option<SessionId>, reason: &str| {
+            settle_message_status(msg.id, live_id, "failed", Some(reason));
+            if let Some(reply) = &msg.direct_reply {
+                let _ = reply.0.send(serde_json::json!({
+                    "id": msg.id,
+                    "session_id": live_id,
+                    "workspace": msg.workspace,
+                    "status": "failed",
+                    "reason": reason,
+                }));
+            }
+        };
         let Some(live_id) = state.live else {
             self.msg_queue.finish_delivery(
                 &msg.tab_id,
@@ -866,7 +1121,7 @@ impl Rusterm {
                 START_GAP_LIMIT,
                 RETRY_DELAY,
             );
-            settle_message_status(msg.id, None, "failed", Some("the tab has no terminal"));
+            fail_direct(&msg, None, "the tab has no terminal");
             return;
         };
         let Some(live) = sessions.live(live_id) else {
@@ -878,12 +1133,7 @@ impl Rusterm {
                 START_GAP_LIMIT,
                 RETRY_DELAY,
             );
-            settle_message_status(
-                msg.id,
-                Some(live_id),
-                "failed",
-                Some("the tab has no terminal"),
-            );
+            fail_direct(&msg, Some(live_id), "the tab has no terminal");
             return;
         };
         let to = Arc::clone(live.transport());
@@ -895,44 +1145,46 @@ impl Rusterm {
             _ => For::Anyone,
         };
         let message = Message {
-            text: msg.formatted,
+            text: msg.formatted.clone(),
             paste: false,
             call: control::Call::default(),
             came: Instant::now(),
             whom,
             met: deliver::Met::default(),
         };
+        let msg_for_reply = msg.clone();
         let spawned = std::thread::Builder::new()
             .name("msg-queue-deliver".into())
             .spawn(move || {
-                // Review item #8: re-check live agent status right before typing.
-                if let (_exit, Some(status)) = to.program_status() {
-                    if matches!(
-                        status.state,
-                        crate::terminal::State::Working | crate::terminal::State::Blocked
-                    ) {
-                        if let Ok(mut list) = finished.lock() {
-                            list.push(FinishedDelivery {
-                                tab_id,
-                                delivered: false,
-                                retryable: true,
-                                unclear: false,
-                                reason: Some("agent is busy".to_owned()),
-                                to_session_id: Some(live_id),
-                            });
+                // Review item G: re-check working state before each slice of the 5 s window.
+                let overall_end = Instant::now() + Duration::from_secs(5);
+                let answer = loop {
+                    if let (_exit, Some(status)) = to.program_status() {
+                        if matches!(
+                            status.state,
+                            crate::terminal::State::Working | crate::terminal::State::Blocked
+                        ) {
+                            break deliver::Answer::Not {
+                                why: deliver::Why::Question,
+                                stashed: false,
+                            };
                         }
-                        if let Some(tx) = tx {
-                            tx.send(Told::TextsAreLate);
-                        }
-                        return;
                     }
-                }
-                let end = Instant::now() + Duration::from_secs(5);
-                let answer = deliver::deliver_until(&*to, &message, end);
+                    let slice_end = overall_end.min(Instant::now() + Duration::from_millis(500));
+                    let ans = deliver::deliver_until(&*to, &message, slice_end);
+                    if matches!(ans, deliver::Answer::Sent(_))
+                        || !is_retryable_delivery(ans)
+                        || Instant::now() >= overall_end
+                    {
+                        break ans;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                };
                 let delivered = matches!(answer, deliver::Answer::Sent(_));
                 let unclear = !delivered && is_unclear_delivery(answer);
                 let retryable = !delivered && !unclear && is_retryable_delivery(answer);
                 let reason = answer.reason();
+                let reply_json = delivery_reply_json(answer, &msg_for_reply);
                 if let Ok(mut list) = finished.lock() {
                     list.push(FinishedDelivery {
                         tab_id,
@@ -941,6 +1193,7 @@ impl Rusterm {
                         unclear,
                         reason,
                         to_session_id: Some(live_id),
+                        reply_json,
                     });
                 }
                 if let Some(tx) = tx {
@@ -957,12 +1210,10 @@ impl Rusterm {
                 START_GAP_LIMIT,
                 RETRY_DELAY,
             );
-            settle_message_status(msg.id, Some(live_id), "failed", Some(&reason));
+            fail_direct(&msg, Some(live_id), &reason);
         }
     }
 
-    /// Spawn a single one-shot wake timer only when a waiting tab has a
-    /// pending retry or start-gap deadline. Zero wake-ups when empty.
     fn schedule_queue_wake(&mut self, now: Instant) {
         let Some(wake_at) = self.msg_queue.next_wake_at() else {
             self.msg_queue.timer_for = None;

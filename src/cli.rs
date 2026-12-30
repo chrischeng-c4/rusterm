@@ -2810,7 +2810,14 @@ fn format_human_result<W: Write>(method: &str, result: &Value, out: &mut W) {
             format_started("The text is sent when Claude is ready.", result, out);
         }
         "tab.send" => format_tab_action("Sent input to", result, out),
-        "msg.send" if result["not_started"].is_u64() => format_msg_all(result, out),
+        "msg.send"
+            if result["not_started"].is_u64()
+                || result["deliveries"]
+                    .as_array()
+                    .is_some_and(|a| a.len() > 1 && a.iter().any(is_queued)) =>
+        {
+            format_msg_all(result, out)
+        }
         "msg.send" if result["deliveries"][0]["status"] == "queued" => {
             for answer in result["deliveries"].as_array().into_iter().flatten() {
                 if answer["status"] == "queued" {

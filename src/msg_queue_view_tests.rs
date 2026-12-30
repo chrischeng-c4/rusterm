@@ -15,6 +15,7 @@ fn sample_msg(id: u64, sender: &str, text: &str, queued_at_ms: u64) -> QueuedMsg
         expected_program: ProgramKind::Claude,
         expected_live: Some(10),
         queued_at_ms,
+        direct_reply: None,
     }
 }
 

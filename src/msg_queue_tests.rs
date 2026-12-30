@@ -16,6 +16,7 @@ fn sample(id: u64, tab_id: &str, from: Option<SessionId>, text: &str) -> QueuedM
         expected_program: ProgramKind::Claude,
         expected_live: Some(10),
         queued_at_ms: 1_700_000_000_000 + id,
+        direct_reply: None,
     }
 }
 
@@ -506,6 +507,7 @@ fn review12_rpc_queue_next_withdraw_and_history_states() {
 fn review_a_hold_is_due_when_agent_becomes_running_and_times_out() {
     let mut session = crate::resume_guard::tests::tab(None, None);
     session.tab_id = "tab-hold".to_owned();
+    session.live = Some(10);
     session.program = Program::Claude;
     session.reported = true;
     session.status = Status::Idle;
@@ -519,25 +521,28 @@ fn review_a_hold_is_due_when_agent_becomes_running_and_times_out() {
         .msg_queue
         .enqueue(sample(2, "tab-hold", Some(2), "two"))
         .unwrap();
-    let sessions = Sessions::default();
-    assert!(matches!(
-        rusterm.msg_queue.next_action("tab-hold", idle_claude(), now),
-        QueueAction::Deliver(m) if m.id == 1
-    ));
-    rusterm.msg_queue.finish_delivery_unclear("tab-hold", now);
-
-    // Agent becomes Running while hold is active -> `msg_queue_is_due` MUST return true
-    // so the window observes busy and sets `hold_saw_busy`!
-    rusterm.workspaces[0].sessions[0].status = Status::Running;
+    let (_window, state, sessions) = crate::resume_guard::tests::open(rusterm, None);
+    state.1.update(|r| {
+        assert!(matches!(
+            r.msg_queue.next_action("tab-hold", idle_claude(), now),
+            QueueAction::Deliver(m) if m.id == 1
+        ));
+        r.msg_queue.finish_delivery_unclear("tab-hold", now);
+        // Agent becomes Running while hold is active -> `msg_queue_is_due` MUST return true
+        // so the window observes busy and sets `hold_saw_busy`!
+        r.workspaces[0].sessions[0].status = Status::Running;
+    });
     assert!(
-        rusterm.msg_queue_is_due(&sessions),
+        state.0.with(|r| r.msg_queue_is_due(&sessions)),
         "msg_queue_is_due must wake on Running during unclear-delivery hold"
     );
-    rusterm.move_queued_messages(&sessions);
+    state.1.update(|r| r.move_queued_messages(&sessions));
 
     // Now agent returns to Idle -> hold should clear and `msg_queue_is_due` returns true.
-    rusterm.workspaces[0].sessions[0].status = Status::Idle;
-    assert!(rusterm.msg_queue_is_due(&sessions));
+    state.1.update(|r| {
+        r.workspaces[0].sessions[0].status = Status::Idle;
+    });
+    assert!(state.0.with(|r| r.msg_queue_is_due(&sessions)));
 }
 
 #[test]
@@ -595,9 +600,9 @@ fn review_f_msg_queue_is_due_recognizes_failed_status() {
         .msg_queue
         .enqueue(sample(1, "tab-fail", Some(1), "after-fail"))
         .unwrap();
-    let sessions = Sessions::default();
+    let (_window, state, sessions) = crate::resume_guard::tests::open(rusterm, None);
     assert!(
-        rusterm.msg_queue_is_due(&sessions),
+        state.0.with(|r| r.msg_queue_is_due(&sessions)),
         "queue behind Status::Failed must be due so it does not stall"
     );
 }
