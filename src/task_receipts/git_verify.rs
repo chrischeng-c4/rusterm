@@ -5,8 +5,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{ErrorKind, Read};
+use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -68,7 +69,60 @@ enum CmdError {
     SpawnFailed,
 }
 
+fn set_nonblocking(fd: libc::c_int) -> Result<(), CmdError> {
+    // SAFETY: `fd` is a live pipe fd owned by `ChildStdout`/`ChildStderr`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(CmdError::SpawnFailed);
+    }
+    // SAFETY: preserves existing descriptor flags and only sets `O_NONBLOCK`.
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if rc < 0 {
+        return Err(CmdError::SpawnFailed);
+    }
+    Ok(())
+}
+
+enum DrainResult {
+    Progress,
+    Timeout,
+    Error,
+}
+
+fn drain_nonblocking<R: Read>(
+    pipe: &mut Option<R>,
+    out: &mut Vec<u8>,
+    deadline: Instant,
+) -> DrainResult {
+    let Some(reader) = pipe.as_mut() else {
+        return DrainResult::Progress;
+    };
+    let mut buf = [0u8; 4096];
+    // Bound reads per turn so continuous output cannot starve the other pipe or deadline.
+    for _ in 0..8 {
+        if Instant::now() >= deadline {
+            return DrainResult::Timeout;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                *pipe = None;
+                return DrainResult::Progress;
+            }
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == ErrorKind::WouldBlock => return DrainResult::Progress,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return DrainResult::Error,
+        }
+    }
+    DrainResult::Progress
+}
+
 fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<CmdOutput, CmdError> {
+    let deadline = Instant::now() + timeout;
+    if Instant::now() >= deadline {
+        return Err(CmdError::Timeout);
+    }
+
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -78,53 +132,165 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<CmdOu
         Err(_) => return Err(CmdError::SpawnFailed),
     };
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let out_reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    if let Some(ref p) = stdout_pipe {
+        if set_nonblocking(p.as_raw_fd()).is_err() {
+            drop(stdout_pipe);
+            drop(stderr_pipe);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CmdError::SpawnFailed);
         }
-        buf
-    });
-    let err_reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
+    }
+    if let Some(ref p) = stderr_pipe {
+        if set_nonblocking(p.as_raw_fd()).is_err() {
+            drop(stdout_pipe);
+            drop(stderr_pipe);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CmdError::SpawnFailed);
         }
-        buf
-    });
+    }
 
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    // Detach reader threads so a grandchild holding pipes open cannot defeat timeout.
-                    drop(out_reader);
-                    drop(err_reader);
-                    return Err(CmdError::Timeout);
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
+    if Instant::now() >= deadline {
+        drop(stdout_pipe);
+        drop(stderr_pipe);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(CmdError::Timeout);
+    }
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut exit_status: Option<ExitStatus> = None;
+
+    loop {
+        if Instant::now() >= deadline {
+            drop(stdout_pipe);
+            drop(stderr_pipe);
+            if exit_status.is_none() {
                 let _ = child.kill();
                 let _ = child.wait();
+            }
+            return Err(CmdError::Timeout);
+        }
+
+        match drain_nonblocking(&mut stdout_pipe, &mut stdout, deadline) {
+            DrainResult::Progress => {}
+            DrainResult::Timeout => {
+                drop(stdout_pipe);
+                drop(stderr_pipe);
+                if exit_status.is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return Err(CmdError::Timeout);
+            }
+            DrainResult::Error => {
+                drop(stdout_pipe);
+                drop(stderr_pipe);
+                if exit_status.is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
                 return Err(CmdError::SpawnFailed);
             }
         }
-    };
 
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
-    Ok(CmdOutput {
-        success: status.success(),
-        stdout,
-        stderr,
-    })
+        match drain_nonblocking(&mut stderr_pipe, &mut stderr, deadline) {
+            DrainResult::Progress => {}
+            DrainResult::Timeout => {
+                drop(stdout_pipe);
+                drop(stderr_pipe);
+                if exit_status.is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return Err(CmdError::Timeout);
+            }
+            DrainResult::Error => {
+                drop(stdout_pipe);
+                drop(stderr_pipe);
+                if exit_status.is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return Err(CmdError::SpawnFailed);
+            }
+        }
+
+        if exit_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(st)) => exit_status = Some(st),
+                Ok(None) => {}
+                Err(_) => {
+                    drop(stdout_pipe);
+                    drop(stderr_pipe);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CmdError::SpawnFailed);
+                }
+            }
+        }
+
+        if let Some(st) = exit_status {
+            if stdout_pipe.is_none() && stderr_pipe.is_none() {
+                if Instant::now() >= deadline {
+                    return Err(CmdError::Timeout);
+                }
+                return Ok(CmdOutput {
+                    success: st.success(),
+                    stdout,
+                    stderr,
+                });
+            }
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            // Synchronously close both pipe read ends so any grandchild writer sees EPIPE.
+            drop(stdout_pipe);
+            drop(stderr_pipe);
+            if exit_status.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(CmdError::Timeout);
+        }
+
+        let wait_ms = remaining.as_millis().clamp(1, 10) as libc::c_int;
+        let mut fds = [libc::pollfd {
+            fd: -1,
+            events: libc::POLLIN,
+            revents: 0,
+        }; 2];
+        let mut nfds = 0usize;
+        if let Some(ref p) = stdout_pipe {
+            fds[nfds].fd = p.as_raw_fd();
+            nfds += 1;
+        }
+        if let Some(ref p) = stderr_pipe {
+            fds[nfds].fd = p.as_raw_fd();
+            nfds += 1;
+        }
+
+        if nfds > 0 {
+            // SAFETY: `fds[..nfds]` contains live open pipe fds owned by this function.
+            let _ = unsafe { libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, wait_ms) };
+            if Instant::now() >= deadline {
+                drop(stdout_pipe);
+                drop(stderr_pipe);
+                if exit_status.is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return Err(CmdError::Timeout);
+            }
+        } else {
+            thread::sleep(Duration::from_millis(wait_ms as u64));
+        }
+    }
 }
 
 fn percent_encode(raw: &str) -> String {
@@ -142,35 +308,131 @@ fn percent_encode(raw: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ParsedRemote {
     provider: PrProvider,
+    host: String,
     repo_path: String,
 }
 
-fn parse_remote_url(raw: &str) -> Option<ParsedRemote> {
-    let trimmed = raw.trim();
-    let (host, path) = if let Some(rest) = trimmed.strip_prefix("https://") {
-        let after_auth = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest);
-        after_auth.split_once('/')?
-    } else if let Some(rest) = trimmed.strip_prefix("ssh://") {
-        let after_auth = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest);
-        after_auth.split_once('/')?
+fn is_valid_remote_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || !host.contains('.') {
+        return false;
+    }
+    if host.starts_with('.') || host.ends_with('.') || host.starts_with('-') || host.ends_with('-')
+    {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn parse_host_and_port(authority: &str, default_port: u16) -> Option<String> {
+    if authority.is_empty() || authority.contains('[') || authority.contains(']') {
+        return None;
+    }
+    let host_part = if let Some((h, p)) = authority.split_once(':') {
+        if p.is_empty() || p.contains(':') || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port: u16 = p.parse().ok()?;
+        if port != default_port {
+            return None;
+        }
+        h
     } else {
+        authority
+    };
+    let host = host_part.to_ascii_lowercase();
+    if !is_valid_remote_host(&host) {
+        return None;
+    }
+    Some(host)
+}
+
+fn is_valid_repo_path(path: &str) -> bool {
+    if path.is_empty() || !path.contains('/') {
+        return false;
+    }
+    if path.starts_with('/') || path.ends_with('/') {
+        return false;
+    }
+    path.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn parse_remote_url(raw: &str, hint: Option<&PrHint>) -> Option<ParsedRemote> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('\\')
+    {
+        return None;
+    }
+
+    let (host, path) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        let (raw_auth, raw_path) = rest.split_once('/')?;
+        let authority = if let Some((userinfo, h)) = raw_auth.split_once('@') {
+            if userinfo.is_empty() || h.contains('@') {
+                return None;
+            }
+            h
+        } else {
+            raw_auth
+        };
+        (parse_host_and_port(authority, 443)?, raw_path)
+    } else if let Some(rest) = trimmed.strip_prefix("ssh://") {
+        let (raw_auth, raw_path) = rest.split_once('/')?;
+        let authority = if let Some((userinfo, h)) = raw_auth.split_once('@') {
+            if userinfo.is_empty() || h.contains('@') {
+                return None;
+            }
+            h
+        } else {
+            raw_auth
+        };
+        (parse_host_and_port(authority, 22)?, raw_path)
+    } else {
+        if trimmed.contains("://") {
+            return None;
+        }
         let rest = trimmed.strip_prefix("git@")?;
-        rest.split_once(':')?
+        let (raw_host, raw_path) = rest.split_once(':')?;
+        if raw_host.contains('/') || raw_host.contains(':') || raw_host.contains('@') {
+            return None;
+        }
+        let h = raw_host.to_ascii_lowercase();
+        if !is_valid_remote_host(&h) {
+            return None;
+        }
+        (h, raw_path)
     };
 
-    let host = host.split(':').next()?.to_ascii_lowercase();
-    let path = path.trim_end_matches('/').trim_end_matches(".git");
-    if path.is_empty() || !path.contains('/') {
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    if !is_valid_repo_path(path) {
         return None;
     }
 
     let provider = if host == "github.com" {
         PrProvider::GitHub
-    } else {
+    } else if host == "gitlab.com" {
         PrProvider::GitLab
+    } else if matches!(hint, Some(h) if h.provider == PrProvider::GitLab) {
+        // Explicit GitLab hint only selects provider routing; actual remote host,
+        // repo path, project ID, branch, and non-fork status are strictly verified.
+        PrProvider::GitLab
+    } else {
+        return None;
     };
     Some(ParsedRemote {
         provider,
+        host,
         repo_path: path.to_owned(),
     })
 }
@@ -195,7 +457,7 @@ fn resolve_remote(
         return Err(PrFailure::InvalidRemote);
     }
     let url = String::from_utf8_lossy(&out.stdout);
-    let parsed = parse_remote_url(&url).ok_or(PrFailure::InvalidRemote)?;
+    let parsed = parse_remote_url(&url, hint).ok_or(PrFailure::InvalidRemote)?;
     if let Some(h) = hint {
         if h.provider != parsed.provider {
             return Err(PrFailure::InvalidRemote);
@@ -261,11 +523,14 @@ impl CliPrVerifier {
     fn resolve_gitlab_project_id(
         &self,
         repo_root: &Path,
+        host: &str,
         expected_repo_path: &str,
         deadline: Instant,
     ) -> Result<u64, PrFailure> {
         let args = vec![
             "api".to_owned(),
+            "--hostname".to_owned(),
+            host.to_owned(),
             format!("projects/{}", percent_encode(expected_repo_path)),
         ];
         let meta = self.invoke_cli_json(&self.glab_path, repo_root, &args, deadline)?;
@@ -315,7 +580,12 @@ impl PrVerifier for CliPrVerifier {
         let gitlab_project_id = match remote.provider {
             PrProvider::GitHub => None,
             PrProvider::GitLab => {
-                match self.resolve_gitlab_project_id(repo_root, &remote.repo_path, deadline) {
+                match self.resolve_gitlab_project_id(
+                    repo_root,
+                    &remote.host,
+                    &remote.repo_path,
+                    deadline,
+                ) {
                     Ok(id) => Some(id),
                     Err(err) => return PrLookupOutcome::Failed(err),
                 }
@@ -329,6 +599,8 @@ impl PrVerifier for CliPrVerifier {
                     &self.gh_path,
                     vec![
                         "api".to_owned(),
+                        "--hostname".to_owned(),
+                        remote.host.clone(),
                         format!(
                             "repos/{}/pulls?state=all&per_page={page_size}&page={page}",
                             remote.repo_path
@@ -341,6 +613,8 @@ impl PrVerifier for CliPrVerifier {
                         &self.glab_path,
                         vec![
                             "api".to_owned(),
+                            "--hostname".to_owned(),
+                            remote.host.clone(),
                             format!(
                                 "projects/{project_id}/merge_requests?state=all&source_branch={}&per_page={page_size}&page={page}",
                                 percent_encode(branch)
@@ -736,15 +1010,33 @@ pub fn verify_non_code_artifact(
         Err(()) => reasons.push(RetentionReason::ArtifactMissingOrUnverifiable),
     }
 
-    // Check git worktree status fail-closed: only a confirmed "not a git repository" skips status.
-    let has_dot_git = fs::symlink_metadata(canon_root.join(".git")).is_ok();
-    match run_git(&canon_root, &["rev-parse", "--is-inside-work-tree"]) {
+    // Check git worktree status fail-closed for both outer root and the artifact's actual
+    // containing directory (covers nested git repos inside non-repos or clean outer repos).
+    check_git_worktree_for_dir(&canon_root, &mut reasons);
+    if let Some(file_dir) = canon_file.parent() {
+        if file_dir != canon_root {
+            check_git_worktree_for_dir(file_dir, &mut reasons);
+        }
+    }
+
+    reasons
+}
+
+fn push_unique_reason(reasons: &mut Vec<RetentionReason>, reason: RetentionReason) {
+    if !reasons.contains(&reason) {
+        reasons.push(reason);
+    }
+}
+
+fn check_git_worktree_for_dir(dir: &Path, reasons: &mut Vec<RetentionReason>) {
+    let has_dot_git = fs::symlink_metadata(dir.join(".git")).is_ok();
+    match run_git(dir, &["rev-parse", "--is-inside-work-tree"]) {
         Ok(inside) if inside.success => {
             if String::from_utf8_lossy(&inside.stdout).trim() == "true" {
-                match is_clean_worktree(&canon_root) {
+                match is_clean_worktree(dir) {
                     Ok(true) => {}
-                    Ok(false) => reasons.push(RetentionReason::DirtyWorktree),
-                    Err(()) => reasons.push(RetentionReason::WorktreeCheckFailed),
+                    Ok(false) => push_unique_reason(reasons, RetentionReason::DirtyWorktree),
+                    Err(()) => push_unique_reason(reasons, RetentionReason::WorktreeCheckFailed),
                 }
             }
         }
@@ -752,11 +1044,9 @@ pub fn verify_non_code_artifact(
             let stderr = String::from_utf8_lossy(&inside.stderr).to_ascii_lowercase();
             let definitely_no_repo = !has_dot_git && stderr.contains("not a git repository");
             if !definitely_no_repo {
-                reasons.push(RetentionReason::WorktreeCheckFailed);
+                push_unique_reason(reasons, RetentionReason::WorktreeCheckFailed);
             }
         }
-        Err(_) => reasons.push(RetentionReason::WorktreeCheckFailed),
+        Err(_) => push_unique_reason(reasons, RetentionReason::WorktreeCheckFailed),
     }
-
-    reasons
 }
