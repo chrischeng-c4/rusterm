@@ -42,8 +42,21 @@ pub fn run_stdio() -> i32 {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MailPhase {
+    AfterResultBeforeOutput,
+    AfterWriteBeforeRelease,
+    AfterWriteErrorHandled,
+}
+
+#[cfg(test)]
+type MailPhaseHook = dyn Fn(MailPhase, &Value) + Send + Sync;
+
+#[cfg(test)]
 std::thread_local! {
     static FAIL_NEXT_MAIL_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MAIL_PHASE_HOOK: std::cell::RefCell<Option<Arc<MailPhaseHook>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 const MAX_MAIL_WORKERS: usize = 8;
@@ -209,6 +222,8 @@ impl MailCalls {
             let ids = active_ids.clone();
             #[cfg(test)]
             let inject_spawn_fail = FAIL_NEXT_MAIL_SPAWN.with(|slot| slot.replace(false));
+            #[cfg(test)]
+            let mail_phase_hook = MAIL_PHASE_HOOK.with(|slot| slot.borrow().clone());
             #[cfg(not(test))]
             let inject_spawn_fail = false;
             let spawned = if inject_spawn_fail {
@@ -251,6 +266,12 @@ impl MailCalls {
                                 &task.cancel,
                             )
                         };
+                        #[cfg(test)]
+                        let observed_id = task.id.clone();
+                        #[cfg(test)]
+                        if let Some(ref hook) = mail_phase_hook {
+                            hook(MailPhase::AfterResultBeforeOutput, &observed_id);
+                        }
                         let result = match outcome {
                             Ok(None) => None,
                             Ok(Some(result)) => {
@@ -274,6 +295,10 @@ impl MailCalls {
                         let write_err = result.is_some_and(|res| {
                             ask::write(writer, &jsonrpc_result(task.id, res)).is_err()
                         });
+                        #[cfg(test)]
+                        if let Some(ref hook) = mail_phase_hook {
+                            hook(MailPhase::AfterWriteBeforeRelease, &observed_id);
+                        }
                         // Release the ID only after any response write completes (or
                         // cancellation is observed).
                         {
@@ -289,6 +314,10 @@ impl MailCalls {
                         ids.release(&task.key, task.seq);
                         if write_err {
                             calls.cancel_all(&ids);
+                            #[cfg(test)]
+                            if let Some(ref hook) = mail_phase_hook {
+                                hook(MailPhase::AfterWriteErrorHandled, &observed_id);
+                            }
                             break;
                         }
                     })
@@ -2617,6 +2646,878 @@ mod tests {
         assert!(
             closed.is_ok(),
             "stdin I/O error must cancel in-flight mail call immediately"
+        );
+    }
+
+    struct MailPhaseGuard(Option<Arc<MailPhaseHook>>);
+
+    impl MailPhaseGuard {
+        fn install(hook: Arc<MailPhaseHook>) -> Self {
+            let prev = MAIL_PHASE_HOOK.with(|slot| slot.borrow_mut().replace(hook));
+            Self(prev)
+        }
+    }
+
+    impl Drop for MailPhaseGuard {
+        fn drop(&mut self) {
+            MAIL_PHASE_HOOK.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+
+    #[test]
+    fn mail_cancel_after_result_before_output_allows_reuse_without_stale_reply() {
+        let dir = ShortTempDir::new("mcp-mail-race");
+        let sock_path = dir.path().join("c.sock");
+        let responder: MultiPeerResponder = Arc::new(|idx: usize, req: &Value| {
+            let marker = if idx == 1 { "stale" } else { "fresh" };
+            Some(json!({
+                "id": req["id"],
+                "ok": true,
+                "result": { "messages": [], "marker": marker }
+            }))
+        });
+        let (_seen_rx, _closed_rx, accepted, guard) =
+            spawn_multi_peer(sock_path.clone(), Some(responder));
+
+        let (paused_tx, paused_rx) = mpsc::sync_channel::<()>(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(1);
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
+        let first_once = Arc::new(AtomicBool::new(false));
+        let phase_hook: Arc<MailPhaseHook> = Arc::new(move |phase, id| {
+            if phase == MailPhase::AfterResultBeforeOutput
+                && *id == json!(70)
+                && !first_once.swap(true, Ordering::SeqCst)
+            {
+                let _ = paused_tx.try_send(());
+                let rx = resume_rx.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = rx.recv_timeout(WAIT_LIMIT);
+            }
+        });
+
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<String>(32);
+        let (stdout_tx, stdout_rx) = mpsc::sync_channel::<Value>(32);
+        let (served_tx, served_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        let sock_for_serve = sock_path.clone();
+        std::thread::Builder::new()
+            .name("mcp-serve-mail-race".into())
+            .spawn(move || {
+                let _phase_guard = MailPhaseGuard::install(phase_hook);
+                let reader = io::BufReader::new(ChannelReader {
+                    rx: stdin_rx,
+                    buf: VecDeque::new(),
+                });
+                let writer = ChannelWriter {
+                    tx: stdout_tx,
+                    partial: Vec::new(),
+                };
+                let _ = served_tx.try_send(serve_io(reader, writer, &sock_for_serve));
+            })
+            .expect("spawn serve_io");
+
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 70,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_list", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send first mail 70");
+        paused_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("first mail 70 must pause after result before output");
+
+        // Cancel id 70 and synchronize with a ping barrier.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "requestId": 70 }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("cancel mail 70");
+        stdin_tx
+            .send(json!({ "jsonrpc": "2.0", "id": 701, "method": "ping" }).to_string() + "\n")
+            .expect("send ping barrier");
+        let ping = stdout_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("ping barrier reply");
+        assert_eq!(ping["id"], json!(701));
+
+        // Reuse id 70 immediately after cancel + ping barrier, then send ping 702
+        // as an acceptance barrier BEFORE resuming the paused FIFO worker.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 70,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_list", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("reuse mail 70");
+        stdin_tx
+            .send(json!({ "jsonrpc": "2.0", "id": 702, "method": "ping" }).to_string() + "\n")
+            .expect("send acceptance ping barrier 702");
+
+        let mut replies = Vec::new();
+        loop {
+            let msg = stdout_rx
+                .recv_timeout(WAIT_LIMIT)
+                .expect("acceptance ping 702 must reply without blocking on FIFO worker");
+            if msg["id"] == json!(702) {
+                break;
+            }
+            replies.push(msg);
+        }
+        // Now unblock the paused old worker and drain cleanly on EOF.
+        let _ = resume_tx.try_send(());
+        drop(stdin_tx);
+        let served = served_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("serve_io must drain cleanly after resume");
+        drop(guard);
+        while let Ok(msg) = stdout_rx.try_recv() {
+            replies.push(msg);
+        }
+
+        assert!(served.is_ok(), "serve_io failed: {served:?}");
+        if let Some(dup) = replies
+            .iter()
+            .find(|m| m["error"]["code"] == json!(ERR_INVALID_REQUEST))
+        {
+            panic!("reusing mail id 70 after cancel+ping was falsely rejected as duplicate: {dup}");
+        }
+        let mail_replies: Vec<&Value> = replies.iter().filter(|m| m["id"] == json!(70)).collect();
+        assert_eq!(
+            mail_replies.len(),
+            1,
+            "expected exactly 1 fresh reply for reused mail 70 (no stale), got: {replies:?}"
+        );
+        let text = mail_replies[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.contains("fresh") && !text.contains("stale"),
+            "expected only fresh reply for reused mail 70, got: {:?}",
+            mail_replies[0]
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn ask_cancel_after_result_before_output_allows_reuse_without_stale_reply() {
+        let dir = ShortTempDir::new("mcp-ask-race");
+        let sock_path = dir.path().join("c.sock");
+        let (paused_tx, paused_rx) = mpsc::sync_channel::<()>(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(1);
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
+        let run_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let run_count_hook = Arc::clone(&run_count);
+
+        let ask_runner: Arc<ask::AskRunnerHook> = Arc::new(move |_input, _cancel| {
+            let n = run_count_hook.fetch_add(1, Ordering::SeqCst) + 1;
+            let label = if n == 1 { "stale" } else { "fresh" };
+            Ok(Some(json!({ "state": "answered", "marker": label })))
+        });
+        let first_once = Arc::new(AtomicBool::new(false));
+        let phase_hook: Arc<ask::AskPhaseHook> = Arc::new(move |phase, id| {
+            if phase == ask::AskPhase::AfterResultBeforeOutput
+                && *id == json!(71)
+                && !first_once.swap(true, Ordering::SeqCst)
+            {
+                let _ = paused_tx.try_send(());
+                let rx = resume_rx.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = rx.recv_timeout(WAIT_LIMIT);
+            }
+        });
+
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<String>(32);
+        let (stdout_tx, stdout_rx) = mpsc::sync_channel::<Value>(32);
+        let (served_tx, served_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        std::thread::Builder::new()
+            .name("mcp-serve-ask-race".into())
+            .spawn(move || {
+                let _ask_guard = ask::AskRunnerGuard::install(ask_runner);
+                let _phase_guard = ask::AskPhaseGuard::install(phase_hook);
+                let reader = io::BufReader::new(ChannelReader {
+                    rx: stdin_rx,
+                    buf: VecDeque::new(),
+                });
+                let writer = ChannelWriter {
+                    tx: stdout_tx,
+                    partial: Vec::new(),
+                };
+                let _ = served_tx.try_send(serve_io(reader, writer, &sock_path));
+            })
+            .expect("spawn serve_io");
+
+        let ask_req = json!({
+            "jsonrpc": "2.0",
+            "id": 71,
+            "method": "tools/call",
+            "params": {
+                "name": "rusterm_ask_user",
+                "arguments": {
+                    "questions": [{
+                        "name": "q1",
+                        "question": "pick one",
+                        "options": [{"label": "a"}, {"label": "b"}]
+                    }]
+                }
+            }
+        })
+        .to_string()
+            + "\n";
+        stdin_tx.send(ask_req.clone()).expect("send first ask 71");
+        paused_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("first ask 71 must pause after result before output");
+
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "requestId": 71 }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("cancel ask 71");
+        stdin_tx
+            .send(json!({ "jsonrpc": "2.0", "id": 711, "method": "ping" }).to_string() + "\n")
+            .expect("send ping barrier");
+        let ping = stdout_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("ping barrier reply");
+        assert_eq!(ping["id"], json!(711));
+
+        // Reuse id 71 immediately after cancel + ping barrier, then use ping 712
+        // as an acceptance barrier BEFORE resuming the paused old ask worker.
+        stdin_tx.send(ask_req).expect("reuse ask 71");
+        stdin_tx
+            .send(json!({ "jsonrpc": "2.0", "id": 712, "method": "ping" }).to_string() + "\n")
+            .expect("send acceptance ping barrier 712");
+
+        let mut replies = Vec::new();
+        loop {
+            let msg = stdout_rx
+                .recv_timeout(WAIT_LIMIT)
+                .expect("acceptance ping 712 must reply");
+            if msg["id"] == json!(712) {
+                break;
+            }
+            replies.push(msg);
+        }
+        let _ = resume_tx.try_send(());
+        // Wait for the new ask 71 reply (or duplicate rejection) BEFORE sending
+        // clean EOF so stdin EOF does not cancel the still-running reused ask.
+        let mut saw_71 = replies.iter().any(|m| m["id"] == json!(71));
+        let deadline = Instant::now() + WAIT_LIMIT;
+        while !saw_71 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match stdout_rx.recv_timeout(left) {
+                Ok(msg) => {
+                    if msg["id"] == json!(71) {
+                        saw_71 = true;
+                    }
+                    replies.push(msg);
+                }
+                Err(_) => break,
+            }
+        }
+        drop(stdin_tx);
+        let served = served_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("serve_io must wait for old and new ask workers to finish");
+        while let Ok(msg) = stdout_rx.try_recv() {
+            replies.push(msg);
+        }
+
+        assert!(served.is_ok(), "serve_io failed: {served:?}");
+        if let Some(dup) = replies
+            .iter()
+            .find(|m| m["error"]["code"] == json!(ERR_INVALID_REQUEST))
+        {
+            panic!("reusing ask id 71 after cancel+ping was falsely rejected as duplicate: {dup}");
+        }
+        let ask_replies: Vec<&Value> = replies.iter().filter(|m| m["id"] == json!(71)).collect();
+        assert_eq!(
+            ask_replies.len(),
+            1,
+            "expected exactly 1 fresh reply for reused ask 71 (no stale), got: {replies:?}"
+        );
+        let text = ask_replies[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.contains("fresh") && !text.contains("stale"),
+            "expected only fresh reply for reused ask 71, got: {:?}",
+            ask_replies[0]
+        );
+    }
+
+    #[test]
+    fn queued_mail_cancel_immediately_frees_capacity_slot() {
+        let dir = ShortTempDir::new("mcp-mail-qfree");
+        let sock_path = dir.path().join("c.sock");
+        let (seen_rx, _closed_rx, _accepted, guard) = spawn_multi_peer(sock_path.clone(), None);
+        let (stdin_tx, stdout_rx, served_rx) = spawn_serve(sock_path);
+
+        for id in 1..=8 {
+            stdin_tx
+                .send(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "tools/call",
+                        "params": { "name": "rusterm_mail_list", "arguments": {} }
+                    })
+                    .to_string()
+                        + "\n",
+                )
+                .expect("send mail call");
+        }
+        assert_eq!(
+            seen_rx
+                .recv_timeout(WAIT_LIMIT)
+                .expect("first mail call must reach socket"),
+            "mail.list"
+        );
+
+        // Cancel queued id 2 and sync via ping barrier while id 1 is still held.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "requestId": 2 }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("cancel queued id 2");
+        stdin_tx
+            .send(json!({ "jsonrpc": "2.0", "id": 721, "method": "ping" }).to_string() + "\n")
+            .expect("send ping barrier");
+        let ping = stdout_rx.recv_timeout(WAIT_LIMIT).expect("ping reply");
+        assert_eq!(ping["id"], json!(721));
+
+        // Now send id 9 while id 1 is still held: slot freed by cancelling queued id 2 must allow id 9.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_list", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send mail id 9");
+        // Cancel remaining queued calls 3..=8 (keeping id 1 held and id 9 queued),
+        // then sync with ping 722 before releasing id 1.
+        for id in 3..=8 {
+            stdin_tx
+                .send(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": { "requestId": id }
+                    })
+                    .to_string()
+                        + "\n",
+                )
+                .expect("cancel queued mail call");
+        }
+        stdin_tx
+            .send(json!({ "jsonrpc": "2.0", "id": 722, "method": "ping" }).to_string() + "\n")
+            .expect("send acceptance ping barrier 722");
+
+        let mut replies = Vec::new();
+        loop {
+            let msg = stdout_rx
+                .recv_timeout(WAIT_LIMIT)
+                .expect("acceptance ping 722 must reply");
+            if msg["id"] == json!(722) {
+                break;
+            }
+            replies.push(msg);
+        }
+
+        // Release id 1 and drain cleanly on EOF: both id 1 and id 9 must succeed.
+        let _ = guard.release_tx.try_send(());
+        drop(stdin_tx);
+        let served = served_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("serve_io must drain id 1 and id 9 cleanly");
+        drop(guard);
+        while let Ok(msg) = stdout_rx.try_recv() {
+            replies.push(msg);
+        }
+
+        assert!(served.is_ok(), "serve_io failed: {served:?}");
+        let r1 = replies.iter().find(|m| m["id"] == json!(1));
+        let r9 = replies.iter().find(|m| m["id"] == json!(9));
+        assert!(
+            r1.is_some_and(|m| m["result"]["isError"] == json!(false))
+                && r9.is_some_and(|m| m["result"]["isError"] == json!(false)),
+            "cancelling queued mail id 2 must free capacity so id 9 succeeds after id 1, got: {replies:?}"
+        );
+    }
+
+    #[test]
+    fn inflight_id_rejects_same_id_ping_and_malformed_mail_as_duplicate() {
+        let dir = ShortTempDir::new("mcp-mail-dup");
+        let sock_path = dir.path().join("c.sock");
+        let (seen_rx, _closed_rx, _accepted, guard) = spawn_multi_peer(sock_path.clone(), None);
+        let (stdin_tx, stdout_rx, served_rx) = spawn_serve(sock_path);
+
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 77,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_list", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send mail 77");
+        assert_eq!(
+            seen_rx
+                .recv_timeout(WAIT_LIMIT)
+                .expect("mail 77 must reach socket"),
+            "mail.list"
+        );
+
+        // Same-id ping must be rejected as duplicate in-flight id.
+        stdin_tx
+            .send(json!({ "jsonrpc": "2.0", "id": 77, "method": "ping" }).to_string() + "\n")
+            .expect("send colliding ping 77");
+        let ping_dup = stdout_rx.recv_timeout(WAIT_LIMIT).expect("ping dup reply");
+
+        // Same-id malformed mail must be rejected as duplicate before arg validation.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 77,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_send", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send colliding malformed mail 77");
+        let mal_dup = stdout_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("malformed dup reply");
+
+        let _ = guard.release_tx.try_send(());
+        drop(stdin_tx);
+        let _ = served_rx.recv_timeout(WAIT_LIMIT);
+        drop(guard);
+
+        assert_eq!(
+            ping_dup["error"]["code"],
+            json!(ERR_INVALID_REQUEST),
+            "in-flight id 77 must reject colliding ping as duplicate, got: {ping_dup}"
+        );
+        assert_eq!(
+            mal_dup["error"]["code"],
+            json!(ERR_INVALID_REQUEST),
+            "in-flight id 77 must reject colliding malformed mail as duplicate, got: {mal_dup}"
+        );
+    }
+
+    #[test]
+    fn mail_writer_error_stops_accepting_new_mail_and_returns_io_error() {
+        struct FailFirstWriteWriter {
+            failed_tx: mpsc::SyncSender<()>,
+            failed: bool,
+        }
+
+        impl Write for FailFirstWriteWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                if !self.failed {
+                    self.failed = true;
+                    let _ = self.failed_tx.try_send(());
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "synthetic writer failure",
+                ))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "synthetic writer flush failure",
+                ))
+            }
+        }
+
+        let dir = ShortTempDir::new("mcp-mail-werr");
+        let sock_path = dir.path().join("c.sock");
+        let responder: MultiPeerResponder = Arc::new(|_idx: usize, req: &Value| {
+            Some(json!({
+                "id": req["id"],
+                "ok": true,
+                "result": { "messages": [] }
+            }))
+        });
+        let (_seen_rx, _closed_rx, accepted, guard) =
+            spawn_multi_peer(sock_path.clone(), Some(responder));
+        let (write_handled_tx, write_handled_rx) = mpsc::sync_channel::<()>(1);
+        let phase_hook: Arc<MailPhaseHook> = Arc::new(move |phase, id| {
+            if phase == MailPhase::AfterWriteErrorHandled && *id == json!(81) {
+                let _ = write_handled_tx.try_send(());
+            }
+        });
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<String>(8);
+        let (served_tx, served_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        let sock_for_serve = sock_path.clone();
+
+        std::thread::Builder::new()
+            .name("mcp-serve-werr".into())
+            .spawn(move || {
+                let _phase_guard = MailPhaseGuard::install(phase_hook);
+                let reader = io::BufReader::new(ChannelReader {
+                    rx: stdin_rx,
+                    buf: VecDeque::new(),
+                });
+                let writer = FailFirstWriteWriter {
+                    failed_tx: mpsc::sync_channel(1).0,
+                    failed: false,
+                };
+                let _ = served_tx.try_send(serve_io(reader, writer, &sock_for_serve));
+            })
+            .expect("spawn serve_io writer error case");
+
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 81,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_list", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send first mail 81");
+        write_handled_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("mail worker must handle write failure before sending id 82");
+
+        // After writer failure is observed, send another mail + EOF.
+        let _ = stdin_tx.send(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 82,
+                "method": "tools/call",
+                "params": { "name": "rusterm_mail_list", "arguments": {} }
+            })
+            .to_string()
+                + "\n",
+        );
+        drop(stdin_tx);
+
+        let served = served_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("serve_io must terminate promptly after writer error");
+        drop(guard);
+        assert!(
+            served.is_err(),
+            "serve_io must return I/O error after worker writer failure, got: {served:?}"
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "serve_io must not accept new mail after worker writer failure"
+        );
+    }
+
+    #[test]
+    fn mail_after_write_before_release_allows_immediate_reuse() {
+        let dir = ShortTempDir::new("mcp-mail-awbr");
+        let sock_path = dir.path().join("c.sock");
+        let responder: MultiPeerResponder = Arc::new(|idx: usize, req: &Value| {
+            let marker = if idx == 1 { "first" } else { "second" };
+            Some(json!({
+                "id": req["id"],
+                "ok": true,
+                "result": { "messages": [], "marker": marker }
+            }))
+        });
+        let (_seen_rx, _closed_rx, accepted, guard) =
+            spawn_multi_peer(sock_path.clone(), Some(responder));
+
+        let (paused_tx, paused_rx) = mpsc::sync_channel::<()>(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(1);
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
+        let first_once = Arc::new(AtomicBool::new(false));
+        let phase_hook: Arc<MailPhaseHook> = Arc::new(move |phase, id| {
+            if phase == MailPhase::AfterWriteBeforeRelease
+                && *id == json!(73)
+                && !first_once.swap(true, Ordering::SeqCst)
+            {
+                let _ = paused_tx.try_send(());
+                let rx = resume_rx.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = rx.recv_timeout(WAIT_LIMIT);
+            }
+        });
+
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<String>(32);
+        let (stdout_tx, stdout_rx) = mpsc::sync_channel::<Value>(32);
+        let (served_tx, served_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        let sock_for_serve = sock_path.clone();
+        std::thread::Builder::new()
+            .name("mcp-serve-mail-awbr".into())
+            .spawn(move || {
+                let _phase_guard = MailPhaseGuard::install(phase_hook);
+                let reader = io::BufReader::new(ChannelReader {
+                    rx: stdin_rx,
+                    buf: VecDeque::new(),
+                });
+                let writer = ChannelWriter {
+                    tx: stdout_tx,
+                    partial: Vec::new(),
+                };
+                let _ = served_tx.try_send(serve_io(reader, writer, &sock_for_serve));
+            })
+            .expect("spawn serve_io");
+
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 73,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_list", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("send first mail 73");
+        paused_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("first mail 73 must pause after write before release");
+
+        // Reuse id 73 while old worker has written its reply but not yet released ID,
+        // then send ping 732 as an acceptance barrier BEFORE resuming.
+        stdin_tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 73,
+                    "method": "tools/call",
+                    "params": { "name": "rusterm_mail_list", "arguments": {} }
+                })
+                .to_string()
+                    + "\n",
+            )
+            .expect("reuse mail 73");
+        stdin_tx
+            .send(json!({ "jsonrpc": "2.0", "id": 732, "method": "ping" }).to_string() + "\n")
+            .expect("send ping barrier 732");
+
+        let mut replies = Vec::new();
+        loop {
+            let msg = stdout_rx
+                .recv_timeout(WAIT_LIMIT)
+                .expect("acceptance ping 732 must reply");
+            if msg["id"] == json!(732) {
+                break;
+            }
+            replies.push(msg);
+        }
+        let _ = resume_tx.try_send(());
+        drop(stdin_tx);
+        let served = served_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("serve_io must drain cleanly");
+        drop(guard);
+        while let Ok(msg) = stdout_rx.try_recv() {
+            replies.push(msg);
+        }
+
+        assert!(served.is_ok(), "serve_io failed: {served:?}");
+        if let Some(dup) = replies
+            .iter()
+            .find(|m| m["error"]["code"] == json!(ERR_INVALID_REQUEST))
+        {
+            panic!("mail id 73 written but not yet released rejected reuse as duplicate: {dup}");
+        }
+        let mail_replies: Vec<&Value> = replies.iter().filter(|m| m["id"] == json!(73)).collect();
+        assert_eq!(
+            mail_replies.len(),
+            2,
+            "expected both first and second replies: {replies:?}"
+        );
+        assert!(mail_replies[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("first"));
+        assert!(mail_replies[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("second"));
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn ask_after_write_before_release_allows_immediate_reuse() {
+        let dir = ShortTempDir::new("mcp-ask-awbr");
+        let sock_path = dir.path().join("c.sock");
+        let (paused_tx, paused_rx) = mpsc::sync_channel::<()>(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(1);
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
+        let run_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let run_count_hook = Arc::clone(&run_count);
+
+        let ask_runner: Arc<ask::AskRunnerHook> = Arc::new(move |_input, _cancel| {
+            let n = run_count_hook.fetch_add(1, Ordering::SeqCst) + 1;
+            let label = if n == 1 { "first" } else { "second" };
+            Ok(Some(json!({ "state": "answered", "marker": label })))
+        });
+        let first_once = Arc::new(AtomicBool::new(false));
+        let phase_hook: Arc<ask::AskPhaseHook> = Arc::new(move |phase, id| {
+            if phase == ask::AskPhase::AfterWriteBeforeRelease
+                && *id == json!(74)
+                && !first_once.swap(true, Ordering::SeqCst)
+            {
+                let _ = paused_tx.try_send(());
+                let rx = resume_rx.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = rx.recv_timeout(WAIT_LIMIT);
+            }
+        });
+
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<String>(32);
+        let (stdout_tx, stdout_rx) = mpsc::sync_channel::<Value>(32);
+        let (served_tx, served_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        std::thread::Builder::new()
+            .name("mcp-serve-ask-awbr".into())
+            .spawn(move || {
+                let _ask_guard = ask::AskRunnerGuard::install(ask_runner);
+                let _phase_guard = ask::AskPhaseGuard::install(phase_hook);
+                let reader = io::BufReader::new(ChannelReader {
+                    rx: stdin_rx,
+                    buf: VecDeque::new(),
+                });
+                let writer = ChannelWriter {
+                    tx: stdout_tx,
+                    partial: Vec::new(),
+                };
+                let _ = served_tx.try_send(serve_io(reader, writer, &sock_path));
+            })
+            .expect("spawn serve_io");
+
+        let ask_req = json!({
+            "jsonrpc": "2.0",
+            "id": 74,
+            "method": "tools/call",
+            "params": {
+                "name": "rusterm_ask_user",
+                "arguments": {
+                    "questions": [{
+                        "name": "q1",
+                        "question": "pick one",
+                        "options": [{"label": "a"}, {"label": "b"}]
+                    }]
+                }
+            }
+        })
+        .to_string()
+            + "\n";
+        stdin_tx.send(ask_req.clone()).expect("send first ask 74");
+        paused_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("first ask 74 must pause after write before release");
+
+        stdin_tx.send(ask_req).expect("reuse ask 74");
+        stdin_tx
+            .send(json!({ "jsonrpc": "2.0", "id": 742, "method": "ping" }).to_string() + "\n")
+            .expect("send ping barrier 742");
+
+        let mut replies = Vec::new();
+        loop {
+            let msg = stdout_rx
+                .recv_timeout(WAIT_LIMIT)
+                .expect("acceptance ping 742 must reply");
+            if msg["id"] == json!(742) {
+                break;
+            }
+            replies.push(msg);
+        }
+        let _ = resume_tx.try_send(());
+        // Wait for either the second ask 74 reply or an explicit duplicate rejection
+        // BEFORE closing stdin so EOF does not cancel the new ask worker.
+        let mut ask_count = replies.iter().filter(|m| m["id"] == json!(74)).count();
+        let mut saw_dup = replies
+            .iter()
+            .any(|m| m["error"]["code"] == json!(ERR_INVALID_REQUEST));
+        let deadline = Instant::now() + WAIT_LIMIT;
+        while ask_count < 2 && !saw_dup {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match stdout_rx.recv_timeout(left) {
+                Ok(msg) => {
+                    if msg["error"]["code"] == json!(ERR_INVALID_REQUEST) {
+                        saw_dup = true;
+                    }
+                    if msg["id"] == json!(74) {
+                        ask_count += 1;
+                    }
+                    replies.push(msg);
+                }
+                Err(_) => break,
+            }
+        }
+        drop(stdin_tx);
+        let served = served_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("serve_io must wait for both ask workers");
+        while let Ok(msg) = stdout_rx.try_recv() {
+            replies.push(msg);
+        }
+
+        assert!(served.is_ok(), "serve_io failed: {served:?}");
+        if let Some(dup) = replies
+            .iter()
+            .find(|m| m["error"]["code"] == json!(ERR_INVALID_REQUEST))
+        {
+            panic!("ask id 74 written but not yet released rejected reuse as duplicate: {dup}");
+        }
+        let ask_replies: Vec<&Value> = replies.iter().filter(|m| m["id"] == json!(74)).collect();
+        assert_eq!(
+            ask_replies.len(),
+            2,
+            "expected both first and second replies: {replies:?}"
+        );
+        let joined = format!("{ask_replies:?}");
+        assert!(
+            joined.contains("first") && joined.contains("second"),
+            "expected both first and second ask replies: {replies:?}"
         );
     }
 }

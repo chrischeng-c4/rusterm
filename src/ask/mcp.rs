@@ -30,9 +30,41 @@ pub(crate) type AskRunnerHook =
     dyn Fn(&Value, &Cancel) -> Result<Option<Value>, String> + Send + Sync;
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AskPhase {
+    AfterResultBeforeOutput,
+    AfterWriteBeforeRelease,
+}
+
+#[cfg(test)]
+pub(crate) type AskPhaseHook = dyn Fn(AskPhase, &Value) + Send + Sync;
+
+#[cfg(test)]
 std::thread_local! {
     static ASK_RUNNER_HOOK: std::cell::RefCell<Option<Arc<AskRunnerHook>>> =
         const { std::cell::RefCell::new(None) };
+    static ASK_PHASE_HOOK: std::cell::RefCell<Option<Arc<AskPhaseHook>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct AskPhaseGuard(Option<Arc<AskPhaseHook>>);
+
+#[cfg(test)]
+impl AskPhaseGuard {
+    pub(crate) fn install(hook: Arc<AskPhaseHook>) -> Self {
+        let prev = ASK_PHASE_HOOK.with(|slot| slot.borrow_mut().replace(hook));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for AskPhaseGuard {
+    fn drop(&mut self) {
+        ASK_PHASE_HOOK.with(|slot| {
+            *slot.borrow_mut() = self.0.take();
+        });
+    }
 }
 
 #[cfg(test)]
@@ -123,6 +155,8 @@ impl Calls {
         #[cfg(test)]
         let test_runner = ASK_RUNNER_HOOK.with(|slot| slot.borrow().clone());
         #[cfg(test)]
+        let phase_hook = ASK_PHASE_HOOK.with(|slot| slot.borrow().clone());
+        #[cfg(test)]
         let is_offered = test_runner.is_some() || offered();
         #[cfg(not(test))]
         let is_offered = offered();
@@ -192,6 +226,10 @@ impl Calls {
             };
             // A cancelled request gets no answer. Release the ID only after any
             // response has been written (or cancellation observed).
+            #[cfg(test)]
+            if let Some(ref hook) = phase_hook {
+                hook(AskPhase::AfterResultBeforeOutput, &id);
+            }
             let result = match answer {
                 Ok(None) => None,
                 Ok(Some(answer)) => Some(json!({
@@ -206,6 +244,10 @@ impl Calls {
                     writer,
                     &json!({"jsonrpc": "2.0", "id": id, "result": result}),
                 );
+            }
+            #[cfg(test)]
+            if let Some(ref hook) = phase_hook {
+                hook(AskPhase::AfterWriteBeforeRelease, &id);
             }
             {
                 let mut map = calls.lock();
