@@ -883,7 +883,13 @@ mod tests {
             entry["enabledTools"],
             serde_json::json!(["rusterm_send_message"])
         );
-        assert_eq!(entry["eager"], serde_json::json!(true));
+        assert!(entry.get("eager").is_none());
+        assert_eq!(
+            entry["tools"],
+            serde_json::json!({
+                "rusterm_send_message": { "eager": true }
+            })
+        );
         fs::remove_dir_all(data).unwrap();
     }
 

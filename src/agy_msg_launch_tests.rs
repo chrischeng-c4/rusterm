@@ -125,10 +125,16 @@ fn assert_valid_mcp_config(mcp_path: &Path) -> Value {
         serde_json::json!(["rusterm_send_message"]),
         "must restrict enabledTools to rusterm_send_message: {entry:#?}"
     );
+    assert!(
+        entry.get("eager").is_none(),
+        "server root must not carry unsupported 'eager' field: {entry:#?}"
+    );
     assert_eq!(
-        entry["eager"],
-        serde_json::json!(true),
-        "must set eager: true: {entry:#?}"
+        entry["tools"],
+        serde_json::json!({
+            "rusterm_send_message": { "eager": true }
+        }),
+        "must configure eager strictly under tools.rusterm_send_message.eager: {entry:#?}"
     );
 
     // Must not persist caller identity, trust hashes, or approval bypasses.
@@ -391,5 +397,39 @@ fn agy_launch_preserves_tampered_mcp_config_even_without_extra_files() {
     assert_eq!(
         fs::read_to_string(kept[0].join("agy/.agents/mcp_config.json")).unwrap(),
         tampered
+    );
+}
+
+#[test]
+fn agy_launch_replaces_old_root_eager_mcp_config_and_keeps_it_aside() {
+    let dir = PrivateLaunchDir::new("old-root-eager");
+    let data = dir.channel_data("rusterm");
+    start_hook::agent_args(&data).expect("initial clean agy folder");
+
+    let agents = data.join(FOLDER).join("agy/.agents");
+    let mcp_path = agents.join("mcp_config.json");
+    let hooks_path = agents.join("hooks.json");
+    let good_mcp = fs::read_to_string(&mcp_path).unwrap();
+    let good_hooks = fs::read_to_string(&hooks_path).unwrap();
+
+    // Overwrite ONLY mcp_config.json with legacy root-level `eager: true`,
+    // extra tool, and permission field; keep good hooks.json untouched.
+    let old_root_eager = r#"{"mcpServers":{"rusterm-agy-send":{"command":"/old/rusterm","args":["mcp","--send-only"],"enabledTools":["rusterm_send_message","rusterm_list_tabs"],"eager":true,"autoApprove":true}}}"#;
+    fs::write(&mcp_path, old_root_eager).unwrap();
+
+    start_hook::agent_args(&data).expect("restore old root-eager mcp_config.json");
+
+    assert_valid_mcp_config(&mcp_path);
+    assert_eq!(fs::read_to_string(&mcp_path).unwrap(), good_mcp);
+    assert_eq!(fs::read_to_string(&hooks_path).unwrap(), good_hooks);
+    let kept = kept_folders(&data);
+    assert_eq!(
+        kept.len(),
+        1,
+        "old root-eager mcp_config.json must be kept aside, not deleted"
+    );
+    assert_eq!(
+        fs::read_to_string(kept[0].join("agy/.agents/mcp_config.json")).unwrap(),
+        old_root_eager
     );
 }
