@@ -1674,6 +1674,171 @@ mod tests {
             "human key `H` typed between nudge paste and delayed Enter must arrive strictly AFTER `\\r`, once, in order"
         );
     }
+
+    fn spawn_nudge_boundary_box(
+        label: &str,
+    ) -> (
+        Arc<DaemonState>,
+        u64,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = (0..64)
+            .find_map(|_| {
+                let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let d = std::path::PathBuf::from(format!(
+                    "/tmp/rnb-{}-{label}-{n}",
+                    std::process::id()
+                ));
+                match std::fs::DirBuilder::new().mode(0o700).create(&d) {
+                    Ok(()) => Some(d),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("create 0700 nudge dir: {e}"),
+                }
+            })
+            .expect("allocate unique 0700 nudge dir");
+        let cap_path = dir.join("pty_in.bin");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&cap_path)
+            .expect("create 0600 nudge capture file");
+
+        let daemon = Arc::new(DaemonState::new());
+        let edge = "─".repeat(80);
+        let script = format!(
+            "stty -echo -icanon -isig -icrnl || exit 1; \
+             printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ \\r\\n%s\\r\\nready\\033[2;3H' '{edge}' '{edge}'; \
+             exec /bin/cat >> \"$1\""
+        );
+        let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp").args([
+            "-c",
+            &script,
+            "rusterm-nudge-boundary-tui",
+            cap_path.to_str().expect("utf8 path"),
+        ]);
+        opts.alone();
+        let info = daemon
+            .spawn_session(crate::daemon::SpawnSessionRequest::from_options(
+                "ws".into(),
+                opts,
+                false,
+            ))
+            .expect("spawn synthetic claude box");
+        let transport = daemon.get_transport(info.id).expect("transport");
+        let notifier = daemon.status_notifier();
+        let (lock, cv) = &*notifier;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let screen = transport.snapshot();
+                if input_box::read(&screen).is_some_and(|b| b.content == Content::Empty)
+                    && screen.cursor_cell.is_some()
+                {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (next, _) = cv
+                    .wait_timeout(guard, (deadline - now).min(Duration::from_millis(20)))
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next;
+            }
+        }
+        assert!(
+            input_box::read(&transport.snapshot()).is_some_and(|b| b.content == Content::Empty),
+            "synthetic box must be recognized as Empty before calling type_line"
+        );
+        (daemon, info.id, dir, cap_path)
+    }
+
+    #[test]
+    fn auto_nudge_type_line_refuses_when_permission_wait_before_lock() {
+        let (daemon, sid, dir, cap_path) = spawn_nudge_boundary_box("pre");
+        let pid = daemon
+            .get_transport(sid)
+            .expect("transport")
+            .pid()
+            .expect("pid") as i32;
+        daemon.test_apply_osc_status(sid, "state=blocked:app=claude-code", Some(pid));
+
+        let line = Line {
+            prompt: "NUDGE".into(),
+            reason: "test".into(),
+        };
+        type_line(&daemon, sid, &line, 0);
+
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let received = loop {
+            let b = std::fs::read(&cap_path).unwrap_or_default();
+            if !b.is_empty() || Instant::now() >= deadline {
+                break b;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        daemon.shutdown();
+        let _ = std::fs::remove_file(&cap_path);
+        let _ = std::fs::remove_dir(&dir);
+
+        assert!(
+            received.is_empty(),
+            "auto_nudge::type_line must write 0 bytes when state is Blocked before lock (got {received:?})"
+        );
+    }
+
+    #[test]
+    fn auto_nudge_type_line_aborts_enter_when_permission_wait_arrives_after_paste() {
+        let (daemon, sid, dir, cap_path) = spawn_nudge_boundary_box("mid");
+        let pid = daemon
+            .get_transport(sid)
+            .expect("transport")
+            .pid()
+            .expect("pid") as i32;
+        let hook_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_fired_cb = Arc::clone(&hook_fired);
+        let daemon_cb = Arc::clone(&daemon);
+        daemon.set_test_after_control_paste_hook(
+            sid,
+            Some(Box::new(move || {
+                hook_fired_cb.store(true, std::sync::atomic::Ordering::Release);
+                daemon_cb.test_apply_osc_status(sid, "state=blocked:app=claude-code", Some(pid));
+            })),
+        );
+
+        let line = Line {
+            prompt: "NUDGE".into(),
+            reason: "test".into(),
+        };
+        type_line(&daemon, sid, &line, 0);
+
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let received = loop {
+            let b = std::fs::read(&cap_path).unwrap_or_default();
+            if b.contains(&b'\r') || Instant::now() >= deadline {
+                break b;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        daemon.shutdown();
+        let _ = std::fs::remove_file(&cap_path);
+        let _ = std::fs::remove_dir(&dir);
+
+        assert!(
+            hook_fired.load(std::sync::atomic::Ordering::Acquire),
+            "after-control-paste hook must have fired between paste and delayed Enter"
+        );
+        assert!(
+            !received.contains(&b'\r'),
+            "auto_nudge::type_line must NOT send Enter when state becomes Blocked after paste (got {received:?})"
+        );
+    }
 }
 
 #[cfg(test)]

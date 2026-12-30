@@ -1726,6 +1726,22 @@ impl DaemonState {
         }
     }
 
+    /// Injects a synthetic OSC 7501 status report into a test-owned session
+    /// without exposing `ManagedSession` or modifying any production API.
+    #[cfg(test)]
+    pub(crate) fn test_apply_osc_status(
+        &self,
+        id: SessionId,
+        body: &str,
+        sender_pgid: Option<i32>,
+    ) {
+        let session = self.get_managed(id).expect("test session");
+        session
+            .transport
+            .terminal()
+            .test_apply_osc_status(body, sender_pgid);
+    }
+
     #[cfg(test)]
     pub(crate) fn test_dispatch_write_user(
         self: &Arc<Self>,
@@ -9639,6 +9655,89 @@ mod tests {
         } else {
             assert_eq!(ans, Answer::Sent(Draft::None));
             assert_eq!(received, expected_ctrl);
+        }
+    }
+
+    #[test]
+    fn window_change_checked_while_loop_holds_lock_must_not_buffer_as_human_key() {
+        run_change_checked_lock_case("chk-held", true);
+    }
+
+    #[test]
+    fn window_change_checked_after_lock_released_delivers_once() {
+        run_change_checked_lock_case("chk-free", false);
+    }
+
+    fn run_change_checked_lock_case(label: &str, hold_lock: bool) {
+        let capture = CaptureFile::new(label);
+        let state = Arc::new(DaemonState::new());
+        let info = spawn_empty_msg_capture_box(&state, &capture);
+        let (sock_guard, stop, server) =
+            spawn_test_daemon_socket(Arc::clone(&state), &format!("{label}-srv"));
+
+        let guard = if hold_lock {
+            Some(
+                state
+                    .try_acquire_loop_delivery_lock(info.id)
+                    .expect("acquire loop delivery lock"),
+            )
+        } else {
+            None
+        };
+        let seq_before = state.get_transport(info.id).expect("t").user_input_seq();
+        let client = Arc::new(
+            crate::daemon_client::DaemonClient::connect_any_version(&sock_guard.sock)
+                .expect("connect checked client"),
+        );
+        let queue = crate::tab_input::Queue::new(&client, info.id, Arc::new(NoopTabHeard));
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        queue
+            .put(crate::tab_input::Change::Checked {
+                bytes: 3,
+                make: Box::new(|_| vec![(Duration::ZERO, b"CHK".to_vec())]),
+                done: Box::new(move |ok| {
+                    let _ = done_tx.send(ok);
+                }),
+            })
+            .expect("enqueue Change::Checked");
+        let done_ok = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Change::Checked done callback");
+        let seq_before_unlock = state.get_transport(info.id).expect("t").user_input_seq();
+        drop(guard);
+
+        let received = if hold_lock {
+            capture.wait_for_len(1, Duration::from_millis(200))
+        } else {
+            capture.wait_for_len(3, Duration::from_secs(2))
+        };
+
+        drop(queue);
+        drop(client);
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+        state.shutdown();
+        drop(sock_guard);
+
+        if hold_lock {
+            assert!(
+                !done_ok,
+                "programmatic Change::Checked must NOT report success while loop holds delivery lock"
+            );
+            assert_eq!(
+                seq_before_unlock, seq_before,
+                "programmatic Change::Checked must NOT be miscounted as human user_input_seq"
+            );
+            assert!(
+                received.is_empty(),
+                "programmatic Change::Checked must NOT be buffered and replayed on unlock (got {received:?})"
+            );
+        } else {
+            assert!(done_ok, "Change::Checked with free lock must succeed");
+            assert_eq!(
+                received, b"CHK",
+                "Change::Checked with free lock must deliver exact bytes once (got {received:?})"
+            );
         }
     }
 }
