@@ -5338,3 +5338,690 @@ fn assign_succeeds_after_lock_wait_for_new_designated_console_and_reachable_daem
     assert!(service.store().has_idempotency_key("a-qconsole-ok"));
     assert!(owner.closed_tabs().is_empty());
 }
+
+struct ClosableFakeOwnerResolver {
+    owner: Arc<FakeTerminalOwner>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl ClosableFakeOwnerResolver {
+    fn new(owner: Arc<FakeTerminalOwner>) -> Self {
+        Self {
+            owner,
+            closed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn mark_closed(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    fn reopen_flag_for_test(&self) {
+        self.closed.store(false, Ordering::SeqCst);
+    }
+}
+
+impl LiveTargetResolver for ClosableFakeOwnerResolver {
+    fn lookup_live_target(
+        &self,
+        profile_id: &str,
+        workspace_key: &str,
+        tab_id: &str,
+    ) -> Option<LiveTargetState> {
+        if self.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.owner
+            .lookup_live_target(profile_id, workspace_key, tab_id)
+    }
+}
+
+#[test]
+fn review_rejects_after_lock_wait_when_console_changed_or_daemon_unreachable() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    for (label, verdict, mutate_kind) in [
+        ("accept-console-changed", ReviewVerdict::Accept, "console"),
+        ("return-console-changed", ReviewVerdict::Return, "console"),
+        ("accept-daemon-unreachable", ReviewVerdict::Accept, "daemon"),
+    ] {
+        let ws = format!("ws-qrev-{label}");
+        let old_console = "tab-console-old";
+        let new_console = "tab-console-new";
+        let repo = TempDir::new(&format!("qrev-{label}"));
+        let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/qrev");
+        let tb = binding("tab-qrev", AgentKind::Claude, 601, Some("conv-qrev"), 1, 5);
+        let tab = live_tab(&ws, old_console, &tb, repo.path(), "feat/qrev");
+        let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+        let service = Arc::new(TaskReceiptService::new_with_live_resolver(
+            LockQueuedFakeStore::new(),
+            Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+        ));
+
+        service
+            .assign_task(
+                &console_caller(&ws, old_console),
+                &worker_target(&ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
+                AssignRequest {
+                    idempotency_key: "a-qrev".to_owned(),
+                    task_id: "t-qrev".to_owned(),
+                    assignment_id: "a-qrev".to_owned(),
+                    worker_tab_id: tb.tab_id.clone(),
+                    work_kind: WorkKind::CodeChange,
+                    summary: "seed for queued review".to_owned(),
+                    claimed_caller_tab_id: None,
+                    now_ms: 1_000,
+                },
+            )
+            .expect("assign");
+        let rev = code_rev(repo.path(), "feat/qrev", &sha);
+        let rev_key = rev.key();
+        service
+            .submit_report(
+                &worker_caller(&ws, tb, Some(repo.path())),
+                SubmitReportRequest {
+                    idempotency_key: "s-qrev".to_owned(),
+                    task_id: "t-qrev".to_owned(),
+                    assignment_id: "a-qrev".to_owned(),
+                    delivery_id: "d-qrev".to_owned(),
+                    report_kind: ReportKind::Delivery,
+                    checked_revision: rev,
+                    pr_hint: None,
+                    checks: vec![],
+                    evidence_refs: vec![],
+                    unverified_parts: vec![],
+                    summary: "submitted delivery".to_owned(),
+                    claimed_caller_tab_id: None,
+                    now_ms: 2_000,
+                },
+            )
+            .expect("submit");
+
+        let (start_tx, start_rx) = mpsc::channel::<()>();
+        let (queued_tx, queued_rx) = mpsc::channel::<()>();
+        service.store().set_on_write_enter(move || {
+            queued_tx
+                .send(())
+                .expect("signal review queued on task lock");
+        });
+
+        let svc_review = Arc::clone(&service);
+        let ws_review = ws.clone();
+        let rev_key_thread = rev_key.clone();
+        let review_result = std::thread::scope(|s| {
+            let handle = s.spawn(move || {
+                start_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("wait for lock holder");
+                svc_review.review_delivery(
+                    &console_caller(&ws_review, old_console),
+                    ReviewRequest {
+                        idempotency_key: "r-qrev-race".to_owned(),
+                        decision_id: "dec-qrev-race".to_owned(),
+                        task_id: "t-qrev".to_owned(),
+                        assignment_id: "a-qrev".to_owned(),
+                        delivery_id: "d-qrev".to_owned(),
+                        reviewed_revision_key: rev_key_thread,
+                        verdict,
+                        reason_code: "check".to_owned(),
+                        note: "racing review".to_owned(),
+                        current_workspace_console_tab_id: Some(old_console.to_owned()),
+                        claimed_caller_tab_id: None,
+                        now_ms: 3_000,
+                    },
+                )
+            });
+            service
+                .store()
+                .with_serialized_read(|_| {
+                    start_tx.send(()).expect("start queued review");
+                    queued_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("review reached task lock");
+                    owner.mutate_tab("tab-qrev", |t| match mutate_kind {
+                        "console" => t.workspace_console_tab_id = Some(new_console.to_owned()),
+                        "daemon" => t.daemon_reachable = false,
+                        _ => unreachable!(),
+                    });
+                    Ok(())
+                })
+                .expect("hold task lock");
+            handle.join().expect("join review thread")
+        });
+
+        assert!(
+            review_result.is_err(),
+            "case '{label}' MUST reject review_delivery after lock wait"
+        );
+        let task = service.get_task("default", "t-qrev").expect("task intact");
+        assert_eq!(task.state, TaskState::Submitted, "case '{label}'");
+        assert_eq!(task.latest_decision_id, None, "case '{label}'");
+        let delivery = service
+            .store()
+            .get_delivery("default", "d-qrev")
+            .expect("get delivery")
+            .expect("delivery intact");
+        assert!(!delivery.returned_terminal, "case '{label}'");
+        assert_eq!(
+            service
+                .store()
+                .get_decision("default", "dec-qrev-race")
+                .expect("get decision"),
+            None,
+            "case '{label}' MUST NOT persist decision"
+        );
+        assert!(
+            !service.store().has_idempotency_key("r-qrev-race"),
+            "case '{label}' MUST NOT leave an idempotency record"
+        );
+    }
+}
+
+#[test]
+fn review_retry_rejects_when_console_changed_or_daemon_unreachable() {
+    let ws = "ws-qrev-retry";
+    let old_console = "tab-console-old";
+    let new_console = "tab-console-new";
+    let repo = TempDir::new("qrev-retry-repo");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/qrev-retry");
+    let tb = binding(
+        "tab-qrev-retry",
+        AgentKind::Agy,
+        602,
+        Some("conv-qrev-retry"),
+        1,
+        5,
+    );
+    let tab = live_tab(ws, old_console, &tb, repo.path(), "feat/qrev-retry");
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let service = TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    );
+
+    service
+        .assign_task(
+            &console_caller(ws, old_console),
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: "a-qrev-retry".to_owned(),
+                task_id: "t-qrev-retry".to_owned(),
+                assignment_id: "a-qrev-retry".to_owned(),
+                worker_tab_id: tb.tab_id.clone(),
+                work_kind: WorkKind::CodeChange,
+                summary: "seed for review retry".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("assign");
+    let rev = code_rev(repo.path(), "feat/qrev-retry", &sha);
+    let rev_key = rev.key();
+    service
+        .submit_report(
+            &worker_caller(ws, tb, Some(repo.path())),
+            SubmitReportRequest {
+                idempotency_key: "s-qrev-retry".to_owned(),
+                task_id: "t-qrev-retry".to_owned(),
+                assignment_id: "a-qrev-retry".to_owned(),
+                delivery_id: "d-qrev-retry".to_owned(),
+                report_kind: ReportKind::Delivery,
+                checked_revision: rev,
+                pr_hint: None,
+                checks: vec![],
+                evidence_refs: vec![],
+                unverified_parts: vec![],
+                summary: "submitted".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 2_000,
+            },
+        )
+        .expect("submit");
+
+    let req = ReviewRequest {
+        idempotency_key: "r-qrev-retry".to_owned(),
+        decision_id: "dec-qrev-retry".to_owned(),
+        task_id: "t-qrev-retry".to_owned(),
+        assignment_id: "a-qrev-retry".to_owned(),
+        delivery_id: "d-qrev-retry".to_owned(),
+        reviewed_revision_key: rev_key,
+        verdict: ReviewVerdict::Accept,
+        reason_code: "ok".to_owned(),
+        note: "approved".to_owned(),
+        current_workspace_console_tab_id: Some(old_console.to_owned()),
+        claimed_caller_tab_id: None,
+        now_ms: 3_000,
+    };
+    let decision = service
+        .review_delivery(&console_caller(ws, old_console), req.clone())
+        .expect("initial authorized review");
+    assert_eq!(decision.decision_id, "dec-qrev-retry");
+
+    owner.mutate_tab("tab-qrev-retry", |t| {
+        t.daemon_reachable = false;
+    });
+    assert!(
+        service
+            .review_delivery(&console_caller(ws, old_console), req.clone())
+            .is_err(),
+        "same-key review retry MUST NOT replay decision when daemon is unreachable"
+    );
+
+    owner.mutate_tab("tab-qrev-retry", |t| {
+        t.daemon_reachable = true;
+        t.workspace_console_tab_id = Some(new_console.to_owned());
+    });
+    assert!(
+        service
+            .review_delivery(&console_caller(ws, old_console), req)
+            .is_err(),
+        "same-key review retry from old console MUST NOT replay decision after console switch"
+    );
+}
+
+#[test]
+fn submit_rejects_after_lock_wait_when_worker_closed_reopened_replaced_unreachable_or_root_changed()
+{
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    for mutate_kind in ["closed", "reopened", "replaced", "daemon", "root"] {
+        let ws = format!("ws-qsub-{mutate_kind}");
+        let console_id = "tab-console";
+        let repo = TempDir::new(&format!("qsub-{mutate_kind}"));
+        let other_repo = TempDir::new(&format!("qsub-other-{mutate_kind}"));
+        let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/qsub");
+        let (_, _) = init_repo_with_feature_branch(other_repo.path(), "feat/qsub");
+        let tb = binding("tab-qsub", AgentKind::Codex, 603, Some("conv-qsub-old"), 1, 5);
+        let replacement = instance(AgentKind::Codex, 699, Some("conv-qsub-new"));
+        let tab = live_tab(&ws, console_id, &tb, repo.path(), "feat/qsub");
+        let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+        let resolver = Arc::new(ClosableFakeOwnerResolver::new(Arc::clone(&owner)));
+        let service = Arc::new(TaskReceiptService::new_with_live_resolver(
+            LockQueuedFakeStore::new(),
+            Arc::clone(&resolver) as Arc<dyn LiveTargetResolver>,
+        ));
+
+        service
+            .assign_task(
+                &console_caller(&ws, console_id),
+                &worker_target(&ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
+                AssignRequest {
+                    idempotency_key: "a-qsub".to_owned(),
+                    task_id: "t-qsub".to_owned(),
+                    assignment_id: "a-qsub".to_owned(),
+                    worker_tab_id: tb.tab_id.clone(),
+                    work_kind: WorkKind::CodeChange,
+                    summary: "seed for queued submit".to_owned(),
+                    claimed_caller_tab_id: None,
+                    now_ms: 1_000,
+                },
+            )
+            .expect("assign");
+
+        let (start_tx, start_rx) = mpsc::channel::<()>();
+        let (queued_tx, queued_rx) = mpsc::channel::<()>();
+        service.store().set_on_write_enter(move || {
+            queued_tx
+                .send(())
+                .expect("signal submit queued on task lock");
+        });
+
+        let svc_submit = Arc::clone(&service);
+        let ws_submit = ws.clone();
+        let tb_submit = tb.clone();
+        let submit_root = repo.path().to_path_buf();
+        let other_root = other_repo.path().to_path_buf();
+        let rev = code_rev(repo.path(), "feat/qsub", &sha);
+        let submit_result = std::thread::scope(|s| {
+            let handle = s.spawn(move || {
+                start_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("wait for lock holder");
+                svc_submit.submit_report(
+                    &worker_caller(&ws_submit, tb_submit, Some(&submit_root)),
+                    SubmitReportRequest {
+                        idempotency_key: "s-qsub-race".to_owned(),
+                        task_id: "t-qsub".to_owned(),
+                        assignment_id: "a-qsub".to_owned(),
+                        delivery_id: "d-qsub-race".to_owned(),
+                        report_kind: ReportKind::Delivery,
+                        checked_revision: rev,
+                        pr_hint: None,
+                        checks: vec![],
+                        evidence_refs: vec![],
+                        unverified_parts: vec![],
+                        summary: "racing submit".to_owned(),
+                        claimed_caller_tab_id: None,
+                        now_ms: 2_000,
+                    },
+                )
+            });
+            service
+                .store()
+                .with_serialized_read(|_| {
+                    start_tx.send(()).expect("start queued submit");
+                    queued_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("submit reached task lock");
+                    match mutate_kind {
+                        "closed" => resolver.mark_closed(),
+                        "reopened" => owner.mutate_tab("tab-qsub", |t| {
+                            t.tab_reopen_epoch = 2;
+                        }),
+                        "replaced" => owner.mutate_tab("tab-qsub", |t| {
+                            t.live_instance = Some(replacement);
+                        }),
+                        "daemon" => owner.mutate_tab("tab-qsub", |t| {
+                            t.daemon_reachable = false;
+                        }),
+                        "root" => owner.mutate_tab("tab-qsub", |t| {
+                            t.work_root = other_root;
+                        }),
+                        _ => unreachable!(),
+                    }
+                    Ok(())
+                })
+                .expect("hold task lock");
+            handle.join().expect("join submit thread")
+        });
+
+        assert!(
+            submit_result.is_err(),
+            "case '{mutate_kind}' MUST reject submit_report after lock wait"
+        );
+        let task = service.get_task("default", "t-qsub").expect("task intact");
+        assert_eq!(task.state, TaskState::Assigned, "case '{mutate_kind}'");
+        assert_eq!(task.latest_delivery_id, None, "case '{mutate_kind}'");
+        assert_eq!(
+            service
+                .store()
+                .get_delivery("default", "d-qsub-race")
+                .expect("get delivery"),
+            None,
+            "case '{mutate_kind}' MUST NOT persist delivery"
+        );
+        assert!(
+            !service.store().has_idempotency_key("s-qsub-race"),
+            "case '{mutate_kind}' MUST NOT leave an idempotency record"
+        );
+    }
+}
+
+#[test]
+fn submit_retry_rejects_when_worker_state_invalidated() {
+    let ws = "ws-qsub-retry";
+    let console_id = "tab-console";
+    let repo = TempDir::new("qsub-retry-repo");
+    let other_repo = TempDir::new("qsub-retry-other");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/qsub-retry");
+    let (_, _) = init_repo_with_feature_branch(other_repo.path(), "feat/qsub-retry");
+    let tb = binding(
+        "tab-qsub-retry",
+        AgentKind::Claude,
+        604,
+        Some("conv-qsub-retry"),
+        1,
+        5,
+    );
+    let replacement = instance(AgentKind::Claude, 698, Some("conv-qsub-retry-new"));
+    let tab = live_tab(ws, console_id, &tb, repo.path(), "feat/qsub-retry");
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let resolver = Arc::new(ClosableFakeOwnerResolver::new(Arc::clone(&owner)));
+    let service = TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&resolver) as Arc<dyn LiveTargetResolver>,
+    );
+
+    service
+        .assign_task(
+            &console_caller(ws, console_id),
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: "a-qsub-retry".to_owned(),
+                task_id: "t-qsub-retry".to_owned(),
+                assignment_id: "a-qsub-retry".to_owned(),
+                worker_tab_id: tb.tab_id.clone(),
+                work_kind: WorkKind::CodeChange,
+                summary: "seed for submit retry".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("assign");
+
+    let req = SubmitReportRequest {
+        idempotency_key: "s-qsub-retry".to_owned(),
+        task_id: "t-qsub-retry".to_owned(),
+        assignment_id: "a-qsub-retry".to_owned(),
+        delivery_id: "d-qsub-retry".to_owned(),
+        report_kind: ReportKind::Delivery,
+        checked_revision: code_rev(repo.path(), "feat/qsub-retry", &sha),
+        pr_hint: None,
+        checks: vec![],
+        evidence_refs: vec![],
+        unverified_parts: vec![],
+        summary: "initial valid submit".to_owned(),
+        claimed_caller_tab_id: None,
+        now_ms: 2_000,
+    };
+    let worker = worker_caller(ws, tb.clone(), Some(repo.path()));
+    let delivered = service
+        .submit_report(&worker, req.clone())
+        .expect("initial valid submit");
+    assert_eq!(delivered.delivery_id, "d-qsub-retry");
+
+    // 1. Daemon unreachable.
+    owner.mutate_tab("tab-qsub-retry", |t| t.daemon_reachable = false);
+    assert!(
+        service.submit_report(&worker, req.clone()).is_err(),
+        "submit retry MUST reject when daemon is unreachable"
+    );
+    owner.mutate_tab("tab-qsub-retry", |t| t.daemon_reachable = true);
+
+    // 2. Tab reopened.
+    owner.mutate_tab("tab-qsub-retry", |t| t.tab_reopen_epoch = 2);
+    assert!(
+        service.submit_report(&worker, req.clone()).is_err(),
+        "submit retry MUST reject when tab was reopened"
+    );
+    owner.mutate_tab("tab-qsub-retry", |t| t.tab_reopen_epoch = 1);
+
+    // 3. Instance replaced.
+    owner.mutate_tab("tab-qsub-retry", |t| {
+        t.live_instance = Some(replacement);
+    });
+    assert!(
+        service.submit_report(&worker, req.clone()).is_err(),
+        "submit retry MUST reject when live instance was replaced"
+    );
+    owner.mutate_tab("tab-qsub-retry", |t| {
+        t.live_instance = Some(tb.instance.clone());
+    });
+
+    // 4. Work root changed.
+    owner.mutate_tab("tab-qsub-retry", |t| {
+        t.work_root = other_repo.path().to_path_buf();
+    });
+    assert!(
+        service.submit_report(&worker, req.clone()).is_err(),
+        "submit retry MUST reject when work root changed"
+    );
+    owner.mutate_tab("tab-qsub-retry", |t| {
+        t.work_root = repo.path().to_path_buf();
+    });
+
+    // 5. Tab closed.
+    resolver.mark_closed();
+    assert!(
+        service.submit_report(&worker, req.clone()).is_err(),
+        "submit retry MUST reject when tab was closed"
+    );
+    resolver.reopen_flag_for_test();
+
+    // Positive sanity: valid unchanged state still replays cleanly.
+    assert_eq!(
+        service
+            .submit_report(&worker, req)
+            .expect("valid retry replays"),
+        delivered
+    );
+}
+
+#[test]
+fn submit_and_review_succeed_after_lock_wait_and_exact_retry_replays() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let ws = "ws-qsr-ok";
+    let console_id = "tab-console";
+    let repo = TempDir::new("qsr-ok-repo");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/qsr-ok");
+    let tb = binding(
+        "tab-qsr-ok",
+        AgentKind::Claude,
+        605,
+        Some("conv-qsr-ok"),
+        1,
+        5,
+    );
+    let tab = live_tab(ws, console_id, &tb, repo.path(), "feat/qsr-ok");
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let service = Arc::new(TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    ));
+
+    service
+        .assign_task(
+            &console_caller(ws, console_id),
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: "a-qsr-ok".to_owned(),
+                task_id: "t-qsr-ok".to_owned(),
+                assignment_id: "a-qsr-ok".to_owned(),
+                worker_tab_id: tb.tab_id.clone(),
+                work_kind: WorkKind::CodeChange,
+                summary: "seed for valid submit and review".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("assign");
+
+    let rev = code_rev(repo.path(), "feat/qsr-ok", &sha);
+    let rev_key = rev.key();
+    let submit_req = SubmitReportRequest {
+        idempotency_key: "s-qsr-ok".to_owned(),
+        task_id: "t-qsr-ok".to_owned(),
+        assignment_id: "a-qsr-ok".to_owned(),
+        delivery_id: "d-qsr-ok".to_owned(),
+        report_kind: ReportKind::Delivery,
+        checked_revision: rev,
+        pr_hint: None,
+        checks: vec![],
+        evidence_refs: vec![],
+        unverified_parts: vec![],
+        summary: "valid submit after lock wait".to_owned(),
+        claimed_caller_tab_id: None,
+        now_ms: 2_000,
+    };
+
+    // Submit after lock wait succeeds and exact retry replays.
+    let (s_start_tx, s_start_rx) = mpsc::channel::<()>();
+    let (s_queued_tx, s_queued_rx) = mpsc::channel::<()>();
+    service.store().set_on_write_enter(move || {
+        s_queued_tx
+            .send(())
+            .expect("signal submit queued on task lock");
+    });
+    let svc_s = Arc::clone(&service);
+    let tb_s = tb.clone();
+    let root_s = repo.path().to_path_buf();
+    let submit_req_thread = submit_req.clone();
+    let delivered = std::thread::scope(|s| {
+        let handle = s.spawn(move || {
+            s_start_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wait for lock holder");
+            svc_s.submit_report(
+                &worker_caller(ws, tb_s, Some(&root_s)),
+                submit_req_thread,
+            )
+        });
+        service
+            .store()
+            .with_serialized_read(|_| {
+                s_start_tx.send(()).expect("start queued submit");
+                s_queued_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("submit reached task lock");
+                Ok(())
+            })
+            .expect("hold task lock");
+        handle.join().expect("join submit thread")
+    })
+    .expect("valid submit after lock wait must succeed");
+    assert_eq!(
+        service
+            .submit_report(&worker_caller(ws, tb, Some(repo.path())), submit_req)
+            .expect("exact submit retry replays"),
+        delivered
+    );
+
+    // Review after lock wait succeeds and exact retry replays.
+    let review_req = ReviewRequest {
+        idempotency_key: "r-qsr-ok".to_owned(),
+        decision_id: "dec-qsr-ok".to_owned(),
+        task_id: "t-qsr-ok".to_owned(),
+        assignment_id: "a-qsr-ok".to_owned(),
+        delivery_id: "d-qsr-ok".to_owned(),
+        reviewed_revision_key: rev_key,
+        verdict: ReviewVerdict::Accept,
+        reason_code: "ok".to_owned(),
+        note: "approved".to_owned(),
+        current_workspace_console_tab_id: Some(console_id.to_owned()),
+        claimed_caller_tab_id: None,
+        now_ms: 3_000,
+    };
+    let (r_start_tx, r_start_rx) = mpsc::channel::<()>();
+    let (r_queued_tx, r_queued_rx) = mpsc::channel::<()>();
+    service.store().set_on_write_enter(move || {
+        r_queued_tx
+            .send(())
+            .expect("signal review queued on task lock");
+    });
+    let svc_r = Arc::clone(&service);
+    let review_req_thread = review_req.clone();
+    let decided = std::thread::scope(|s| {
+        let handle = s.spawn(move || {
+            r_start_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wait for lock holder");
+            svc_r.review_delivery(&console_caller(ws, console_id), review_req_thread)
+        });
+        service
+            .store()
+            .with_serialized_read(|_| {
+                r_start_tx.send(()).expect("start queued review");
+                r_queued_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("review reached task lock");
+                Ok(())
+            })
+            .expect("hold task lock");
+        handle.join().expect("join review thread")
+    })
+    .expect("valid review after lock wait must succeed");
+    assert_eq!(
+        service
+            .review_delivery(&console_caller(ws, console_id), review_req)
+            .expect("exact review retry replays"),
+        decided
+    );
+    assert_eq!(
+        service.get_task("default", "t-qsr-ok").unwrap().state,
+        TaskState::Accepted
+    );
+}
