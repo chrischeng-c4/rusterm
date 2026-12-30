@@ -161,8 +161,27 @@ impl DaemonLoopDriver {
             .paste_only_for_target(&prompt, &expected_binding, expected_job)
             .is_ok();
         after_paste(&mut self.engine, port);
-        let pre_enter = port.pre_enter_observe(&prompt);
-        let pre_enter_seq = port.observe().report_seq;
+        let mut pre_enter = port.pre_enter_observe(&prompt);
+        let post_pre_obs = port.observe();
+        let obs_matches_expected = post_pre_obs.channel == expected_binding.channel
+            && post_pre_obs.profile == expected_binding.profile
+            && post_pre_obs.tab_id == expected_binding.tab_id
+            && post_pre_obs.conversation_id.as_deref()
+                == Some(expected_binding.conversation_id.as_str())
+            && post_pre_obs.live_job == Some(expected_job);
+        let pre_enter_seq = if obs_matches_expected {
+            Some(post_pre_obs.report_seq)
+        } else {
+            // Never attribute a foreign job/binding/conversation's report_seq to
+            // this attempt, and fail closed before Enter while preserving the
+            // trusted pre-paste baseline.
+            pre_enter.channel = post_pre_obs.channel;
+            pre_enter.profile = post_pre_obs.profile;
+            pre_enter.tab_id = post_pre_obs.tab_id;
+            pre_enter.conversation_id = post_pre_obs.conversation_id;
+            pre_enter.live_job = post_pre_obs.live_job;
+            None
+        };
 
         let enter_report_seq = Cell::new(None);
         let mut outcome = match self.engine.finish_delivery_with_confirm_and_seq(
@@ -172,7 +191,7 @@ impl DaemonLoopDriver {
             Vec::new(),
             now_ms,
             self.store.as_ref(),
-            Some(pre_enter_seq),
+            pre_enter_seq,
             || {
                 let (confirm, seq) = port.confirm_and_submit_enter_for_target(
                     &expected_binding,

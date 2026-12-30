@@ -1012,7 +1012,14 @@ impl ManagedLoopTabPort {
         }
 
         let before = self.session.transport.terminal().loop_status_snapshot(None);
-        let before_seq = before.as_ref().map_or(0, |s| s.report_seq);
+        let before_job = before.as_ref().and_then(|s| s.job_id.zip(s.job_generation));
+        let mut before_seq = match (expected, before_job) {
+            (Some((_, exp_job, _)), Some(job)) if job == (exp_job.job_id, exp_job.generation) => {
+                before.as_ref().map_or(0, |s| s.report_seq)
+            }
+            (None, Some(_)) => before.as_ref().map_or(0, |s| s.report_seq),
+            _ => 0,
+        };
         let expected_job = if let Some((expected_binding, exp_job, expected_text)) = expected {
             // Re-verify ALL gates immediately before writing `\r`. If anything
             // changed during the pre-Enter intent save, send 0 Enter.
@@ -1042,6 +1049,9 @@ impl ManagedLoopTabPort {
             if Self::check_deliverable_status(&snap).is_err() {
                 return (crate::loops::EnterConfirm::NotSent, before_seq);
             }
+            // Use the verified binding/job/status snapshot's report_seq as the
+            // final trusted baseline immediately before submitting Enter.
+            before_seq = snap.report_seq;
             exp_job
         } else {
             let Some((job_id, generation)) =
