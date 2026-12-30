@@ -194,6 +194,14 @@ pub trait SessionTransport: Send + Sync {
     /// session closes first. `size` is about how many bytes it will be.
     fn write_checked(&self, size: usize, make: MakeSteps, done: SentDone) -> io::Result<()>;
 
+    /// Human-originated counterpart of [`Self::write_checked`]: re-checks live
+    /// terminal modes via `look`/`make`, then writes each step through the real
+    /// human input channel (`WriteUser`) so `user_input_seq`, `half_written`,
+    /// and held-lock FIFO replay apply identically.
+    fn write_user_checked(&self, size: usize, make: MakeSteps, done: SentDone) -> io::Result<()> {
+        self.write_checked(size, make, done)
+    }
+
     /// Types a message next to a draft of the user, never into it. Tries once,
     /// and waits for the end, so the thread that draws does not call it.
     fn deliver(&self, message: Message) -> Answer;

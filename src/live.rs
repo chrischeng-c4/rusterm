@@ -1535,10 +1535,12 @@ impl Live {
         true
     }
 
-    /// [`Self::send`] of what depends on the program as it is then.
+    /// [`Self::send`] of human input that depends on the program as it is then.
     fn send_checked(&self, size: usize, make: MakeSteps) -> bool {
         self.transport.acknowledge_status();
-        let sent = self.transport.write_checked(size, make, Box::new(|_| {}));
+        let sent = self
+            .transport
+            .write_user_checked(size, make, Box::new(|_| {}));
         if sent.is_ok() {
             self.typed();
         }

@@ -59,6 +59,13 @@ pub(crate) enum Change {
         make: MakeSteps,
         done: SentDone,
     },
+    /// Human-originated input that re-checks live terminal modes and writes
+    /// through the real `WriteUser` channel (seq, half_written, held FIFO).
+    UserChecked {
+        bytes: usize,
+        make: MakeSteps,
+        done: SentDone,
+    },
     /// A message of another tab, for a program with an input box.
     Message {
         message: Message,
@@ -80,7 +87,7 @@ impl Change {
         match self {
             Self::Write(bytes) | Self::Unmarked(bytes) => bytes.len(),
             Self::Control { text, .. } => text.len(),
-            Self::Checked { bytes, .. } => *bytes,
+            Self::Checked { bytes, .. } | Self::UserChecked { bytes, .. } => *bytes,
             Self::Message { message, .. } => message.text.len(),
             _ => 0,
         }
@@ -95,6 +102,7 @@ impl Change {
                 | Self::Control { .. }
                 | Self::AtPrompt(_)
                 | Self::Checked { .. }
+                | Self::UserChecked { .. }
                 | Self::Message { .. }
                 | Self::Hold(_)
         )
@@ -118,7 +126,7 @@ impl Change {
         match self {
             Self::Write(bytes) | Self::Unmarked(bytes) => u64::from(!bytes.is_empty()),
             // Not known yet, and the tab may not count as untouched.
-            Self::Checked { .. } | Self::Message { .. } => 1,
+            Self::Checked { .. } | Self::UserChecked { .. } | Self::Message { .. } => 1,
             _ => 0,
         }
     }
@@ -449,6 +457,11 @@ impl Shared {
                 done(matches!(typed, Ok(true)));
                 typed.map(|_| ())
             }
+            Change::UserChecked { make, done, .. } => {
+                let typed = self.write_user_checked(make, course);
+                done(matches!(typed, Ok(true)));
+                typed.map(|_| ())
+            }
             Change::Message { message, reply } => {
                 // Honor original Call cancellation before any RPC.
                 if message.call.is_gone() {
@@ -653,6 +666,28 @@ impl Shared {
                 ));
             }
         }
+        if let Some(last) = last.filter(|_| asks(&now)) {
+            lock(&self.last_keys).no_text(&last);
+        }
+        if now.screen.scroll_offset > 0 {
+            let _ = self.ask_again(&DaemonRequest::ScrollToBottom { id: self.id });
+        }
+        Ok(true)
+    }
+
+    /// Human-originated variant of [`Self::write_checked`]: re-checks live
+    /// terminal modes via `look`/`make` and writes via `WriteUser` so
+    /// `user_input_seq`, `half_written`, and daemon held-lock FIFO replay apply.
+    fn write_user_checked(&self, make: MakeSteps, course: &mut Course) -> io::Result<bool> {
+        let now = self.look(course)?;
+        // Closed meanwhile: `make` does not hear of a text that is not typed.
+        self.pause(Duration::ZERO, course)?;
+        let steps = make(&now);
+        if steps.is_empty() {
+            return Ok(false);
+        }
+        let last = steps.last().map(|(_, bytes)| bytes.clone());
+        self.write_all(steps, course)?;
         if let Some(last) = last.filter(|_| asks(&now)) {
             lock(&self.last_keys).no_text(&last);
         }

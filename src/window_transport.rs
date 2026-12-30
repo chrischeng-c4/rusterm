@@ -917,6 +917,11 @@ impl SessionTransport for WindowTransport {
         self.take_input(size, Change::Checked { bytes, make, done })
     }
 
+    fn write_user_checked(&self, size: usize, make: MakeSteps, done: SentDone) -> io::Result<()> {
+        let bytes = size;
+        self.take_input(size, Change::UserChecked { bytes, make, done })
+    }
+
     fn deliver(&self, message: Message) -> Answer {
         let (reply, answer) = sync_channel(1);
         let size = message.text.len();
@@ -2020,8 +2025,7 @@ mod tests {
         *lock(&tab.mirror.screen) = Arc::new(stale_snap);
         tab.mirror.old.store(true, Ordering::Release);
         assert!(
-            !tab.snapshot().application_cursor
-                && client.snapshot(id).unwrap().application_cursor,
+            !tab.snapshot().application_cursor && client.snapshot(id).unwrap().application_cursor,
             "mirror application_cursor (false) must differ from daemon (true)"
         );
         assert!(!tab.is_current(), "mirror must be stale before sending key");
@@ -2093,11 +2097,13 @@ mod tests {
             tab.mirror.old.store(true, Ordering::Release);
         }
         assert!(
-            !tab.snapshot().application_cursor
-                && client.snapshot(id).unwrap().application_cursor,
+            !tab.snapshot().application_cursor && client.snapshot(id).unwrap().application_cursor,
             "mirror application_cursor (false) must differ from daemon (true)"
         );
-        assert!(!tab.is_current(), "mirror must be stale before creating Live");
+        assert!(
+            !tab.is_current(),
+            "mirror must be stale before creating Live"
+        );
 
         let live = crate::live::Live::from_transport(
             id,
