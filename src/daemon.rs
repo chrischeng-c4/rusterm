@@ -9805,4 +9805,220 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn daemon_hello_keeps_loop_gate_false_until_scheduler_exists() {
+        let state = Arc::new(DaemonState::new());
+        assert!(
+            !state.hello_info().supports_loop_gate,
+            "daemon must keep supports_loop_gate=false until the real loop scheduler is wired"
+        );
+        state.shutdown();
+    }
+
+    fn alloc_private_loop_store_dir(label: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::DirBuilderExt;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = (0..64)
+            .find_map(|_| {
+                let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                let d = PathBuf::from(format!("/tmp/rls-{}-{label}-{n}", std::process::id()));
+                match fs::DirBuilder::new().mode(0o700).create(&d) {
+                    Ok(()) => Some(d),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("create 0700 loop store dir: {e}"),
+                }
+            })
+            .expect("allocate unique 0700 loop store dir");
+        let store_path = dir.join("loops.json");
+        (dir, store_path)
+    }
+
+    #[test]
+    fn daemon_restart_with_in_flight_in_file_store_recovers_pending_review_without_resend() {
+        use crate::loops::{
+            AttemptOutcome, AttemptSource, CallerContext, DaemonLoopDriver, FileLoopStore,
+            LoopBinding, LoopEngine, LoopError, LoopStore, LoopTabPort, NewLoopSpec,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("inflight");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+
+        // First daemon run: persist a real `InFlight` attempt via `begin_delivery`.
+        let (loop_id, binding) = {
+            let (state, info, _init_obs) = spawn_empty_claude_tui_in_daemon();
+            state.apply_asking_snapshot(Some(&[]));
+            state.set_loop_conversation_producer(
+                info.id,
+                Some(Arc::new(|_job| Some("conv-sched-1".to_owned()))),
+            );
+            let port = state.loop_tab_port(info.id).expect("port");
+            let obs = port.observe();
+            let binding = LoopBinding {
+                channel: obs.channel.clone(),
+                profile: obs.profile.clone(),
+                tab_id: obs.tab_id.clone(),
+                conversation_id: "conv-sched-1".to_owned(),
+            };
+            let caller = CallerContext {
+                channel: obs.channel.clone(),
+                profile: obs.profile.clone(),
+                verified: true,
+            };
+            let mut engine = LoopEngine::new();
+            let rec = engine
+                .add(
+                    &caller,
+                    NewLoopSpec {
+                        binding: binding.clone(),
+                        label: "inflight-restart".to_owned(),
+                        prompt: "hello loop".to_owned(),
+                        interval_ms: 60_000,
+                    },
+                    0,
+                )
+                .expect("add 1m loop");
+            let _ticket = engine
+                .begin_delivery(
+                    &rec.id,
+                    AttemptSource::Scheduled,
+                    &obs,
+                    60_000,
+                    store.as_ref(),
+                )
+                .expect("persist InFlight");
+            state.shutdown();
+            (rec.id, binding)
+        };
+
+        // Restart into a brand-new daemon and recover from disk FileLoopStore.
+        let loaded = store.load().expect("load loops.json");
+        let mut recovered = LoopEngine::new();
+        recovered
+            .recover_after_restart(loaded.snapshot)
+            .expect("recover_after_restart");
+        let rec = recovered.get(&loop_id).expect("recovered record");
+        assert!(
+            rec.pending_review,
+            "recovered InFlight loop must enter pending_review"
+        );
+        assert!(
+            rec.attempts
+                .iter()
+                .any(|a| a.outcome == AttemptOutcome::UnknownAfterCrash),
+            "recovered InFlight attempt must become UnknownAfterCrash"
+        );
+        assert!(
+            !recovered.tab_holds().is_empty(),
+            "recovered InFlight loop must persist a tab-level hold"
+        );
+
+        let (state2, info2, before2) = spawn_empty_claude_tui_in_daemon();
+        state2.apply_asking_snapshot(Some(&[]));
+        state2.set_loop_conversation_producer(
+            info2.id,
+            Some(Arc::new(move |_job| Some(binding.conversation_id.clone()))),
+        );
+        let port2 = state2.loop_tab_port(info2.id).expect("port2");
+        let mut driver2 = DaemonLoopDriver::new(recovered, store);
+        let err = driver2
+            .deliver_due_once(&loop_id, AttemptSource::Restart, 120_000, &port2)
+            .expect_err("pending_review loop must refuse automatic resend");
+        assert!(
+            matches!(err, LoopError::PendingReview),
+            "expected LoopError::PendingReview (got {err:?})"
+        );
+        assert!(
+            !port2
+                .pre_enter_observe("hello loop")
+                .pasted_text_matches_verbatim,
+            "recovered InFlight loop must send 0 paste"
+        );
+        assert_eq!(
+            port2.observe().report_seq,
+            before2.report_seq,
+            "recovered InFlight loop must send 0 Enter"
+        );
+        state2.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn daemon_restart_with_delivered_loop_and_old_done_does_not_redeliver() {
+        use crate::loops::{
+            AttemptOutcome, AttemptSource, CallerContext, DaemonLoopDriver, FileLoopStore,
+            GateDecision, LoopBinding, LoopEngine, LoopStore, LoopTabPort, NewLoopSpec,
+        };
+
+        let (dir, store_path) = alloc_private_loop_store_dir("delivered");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+
+        let (state, info, _init_obs) = spawn_empty_claude_tui_in_daemon();
+        state.apply_asking_snapshot(Some(&[]));
+        state.set_loop_conversation_producer(
+            info.id,
+            Some(Arc::new(|_job| Some("conv-sched-2".to_owned()))),
+        );
+        let port = state.loop_tab_port(info.id).expect("port");
+        let obs = port.observe();
+        let mut engine = LoopEngine::new();
+        let caller = CallerContext {
+            channel: obs.channel.clone(),
+            profile: obs.profile.clone(),
+            verified: true,
+        };
+        let rec = engine
+            .add(
+                &caller,
+                NewLoopSpec {
+                    binding: LoopBinding {
+                        channel: obs.channel.clone(),
+                        profile: obs.profile.clone(),
+                        tab_id: obs.tab_id.clone(),
+                        conversation_id: "conv-sched-2".to_owned(),
+                    },
+                    label: "delivered-barrier".to_owned(),
+                    prompt: "hello loop".to_owned(),
+                    interval_ms: 60_000,
+                },
+                0,
+            )
+            .expect("add 1m loop");
+        let loop_id = rec.id;
+
+        let driver_store: Arc<dyn LoopStore> = store.clone();
+        let mut driver = DaemonLoopDriver::new(engine, driver_store);
+        let run = driver
+            .deliver_due_once(&loop_id, AttemptSource::Scheduled, 60_000, &port)
+            .expect("deliver once");
+        assert!(run.outcome.sent_enter, "first due delivery must send Enter");
+        assert_eq!(run.outcome.attempt.outcome, AttemptOutcome::Delivered);
+
+        // Reload persisted snapshot from disk and verify `Delivered` + old Done barrier.
+        let loaded = store.load().expect("load persisted loops.json");
+        let mut recovered = LoopEngine::new();
+        recovered
+            .recover_after_restart(loaded.snapshot)
+            .expect("recover delivered snapshot");
+        let persisted = recovered.get(&loop_id).expect("persisted loop");
+        assert!(
+            persisted
+                .attempts
+                .iter()
+                .any(|a| a.outcome == AttemptOutcome::Delivered),
+            "disk FileLoopStore must record AttemptOutcome::Delivered"
+        );
+        let decision = recovered
+            .evaluate_gate(&loop_id, &obs)
+            .expect("evaluate gate against old Done");
+        assert!(
+            matches!(decision, GateDecision::Wait { .. }),
+            "old Done report_seq must NOT allow redelivery (got {decision:?})"
+        );
+        state.shutdown();
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+    }
 }
