@@ -7386,3 +7386,369 @@ exit 0"#,
         "pipe read end MUST be closed after timeout so reader thread cannot block forever ({state})"
     );
 }
+
+#[test]
+fn non_code_artifact_under_nested_broken_git_dir_fails_closed() {
+    let outer = TempDir::new("nested-broken-outer");
+    fs::set_permissions(outer.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    // Positive control: plain non-git nested directory passes cleanly.
+    let plain_docs = outer.path().join("plain/docs");
+    fs::create_dir_all(&plain_docs).expect("create plain docs");
+    let plain_bytes = b"plain report\n";
+    let plain_sha = sha256_hex(plain_bytes);
+    fs::write(plain_docs.join("report.md"), plain_bytes).expect("write plain report");
+    assert!(
+        verify_non_code_artifact(outer.path(), Path::new("plain/docs/report.md"), &plain_sha)
+            .is_empty(),
+        "plain non-git nested path should pass"
+    );
+
+    // Broken nested `.git` one level above `docs/report.md` MUST fail closed.
+    let nonexistent_gitdir = outer.path().join("missing-gitdir-target");
+    let nested_docs = outer.path().join("nested/docs");
+    fs::create_dir_all(&nested_docs).expect("create nested docs");
+    fs::write(
+        outer.path().join("nested/.git"),
+        format!("gitdir: {}\n", nonexistent_gitdir.display()),
+    )
+    .expect("write broken nested .git");
+    let nested_bytes = b"nested report\n";
+    let nested_sha = sha256_hex(nested_bytes);
+    fs::write(nested_docs.join("report.md"), nested_bytes).expect("write nested report");
+
+    let reasons = verify_non_code_artifact(
+        outer.path(),
+        Path::new("nested/docs/report.md"),
+        &nested_sha,
+    );
+    assert!(
+        reasons.contains(&RetentionReason::WorktreeCheckFailed),
+        "broken ancestor nested/.git MUST fail closed with WorktreeCheckFailed, got {reasons:?}"
+    );
+}
+
+#[test]
+fn cli_pr_verifier_uses_effective_fetch_url_for_insteadof() {
+    let dir = TempDir::new("effective-insteadof");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    let repo_instead = dir.path().join("repo-instead");
+    let (_, sha_instead) = init_repo_with_feature_branch(&repo_instead, "feat/instead");
+    git(
+        &repo_instead,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://raw.example.invalid/example-group/demo-repo.git",
+        ],
+    );
+    git(
+        &repo_instead,
+        &[
+            "config",
+            "url.https://gitlab.effective.example.invalid/.insteadOf",
+            "https://raw.example.invalid/",
+        ],
+    );
+
+    let argv_log = dir.path().join("insteadof-argv.log");
+    let glab_stub = write_stub_script(
+        dir.path(),
+        "glab-insteadof-stub",
+        &format!(
+            r#"echo "$*" >> "{log}"
+case "$*" in
+  *"--hostname gitlab.effective.example.invalid"*projects/example-group%2Fdemo-repo*)
+    echo '{{"id":710,"path_with_namespace":"example-group/demo-repo"}}'
+    ;;
+  *"--hostname gitlab.effective.example.invalid"*merge_requests*)
+    echo '[{{"iid":71,"state":"merged","draft":false,"source_branch":"feat/instead","source_project_id":710,"target_project_id":710,"sha":"{sha_instead}"}}]'
+    ;;
+  *projects/example-group%2Fdemo-repo*)
+    echo '{{"id":990,"path_with_namespace":"example-group/demo-repo"}}'
+    ;;
+  *merge_requests*)
+    echo '[{{"iid":99,"state":"merged","draft":false,"source_branch":"feat/instead","source_project_id":990,"target_project_id":990,"sha":"{sha_instead}"}}]'
+    ;;
+  *)
+    echo '[]'
+    ;;
+esac"#,
+            log = argv_log.display(),
+        ),
+    );
+    let verifier = CliPrVerifier {
+        gh_path: dir.path().join("no-gh"),
+        glab_path: glab_stub,
+        search_path: vec![dir.path().to_path_buf()],
+        page_size: 20,
+        max_pages: 3,
+        timeout: std::time::Duration::from_secs(2),
+    };
+
+    assert_eq!(
+        verifier.check_branch(
+            &repo_instead,
+            "feat/instead",
+            Some(&PrHint {
+                provider: PrProvider::GitLab,
+                number: 71,
+            }),
+        ),
+        PrLookupOutcome::Merged {
+            pr_number: 71,
+            head_oid: sha_instead,
+        },
+        "insteadOf effective host gitlab.effective.example.invalid must be queried instead of raw.example.invalid"
+    );
+
+    let logged = fs::read_to_string(&argv_log).expect("read argv log");
+    assert!(
+        logged.contains("gitlab.effective.example.invalid")
+            && !logged.contains("raw.example.invalid"),
+        "unexpected glab argv log:\n{logged}"
+    );
+}
+
+#[test]
+fn cli_pr_verifier_uses_first_effective_fetch_url_for_multi_url() {
+    let dir = TempDir::new("effective-multi-url");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    let repo_multi = dir.path().join("repo-multi");
+    let (_, sha_multi) = init_repo_with_feature_branch(&repo_multi, "feat/multi-url");
+    git(
+        &repo_multi,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://gitlab.com/example-group/first-repo.git",
+        ],
+    );
+    git(
+        &repo_multi,
+        &[
+            "remote",
+            "set-url",
+            "--add",
+            "origin",
+            "https://gitlab.com/example-group/second-repo.git",
+        ],
+    );
+
+    let argv_log = dir.path().join("multi-url-argv.log");
+    let glab_stub = write_stub_script(
+        dir.path(),
+        "glab-multi-stub",
+        &format!(
+            r#"echo "$*" >> "{log}"
+case "$*" in
+  *"--hostname gitlab.com"*"projects/example-group%2Ffirst-repo"*)
+    echo '{{"id":720,"path_with_namespace":"example-group/first-repo"}}'
+    ;;
+  *"--hostname gitlab.com"*"projects/example-group%2Fsecond-repo"*)
+    echo '{{"id":820,"path_with_namespace":"example-group/second-repo"}}'
+    ;;
+  *"--hostname gitlab.com"*"projects/720/merge_requests"*)
+    echo '[{{"iid":72,"state":"merged","draft":false,"source_branch":"feat/multi-url","source_project_id":720,"target_project_id":720,"sha":"{sha_multi}"}}]'
+    ;;
+  *"--hostname gitlab.com"*"projects/820/merge_requests"*)
+    echo '[{{"iid":82,"state":"merged","draft":false,"source_branch":"feat/multi-url","source_project_id":820,"target_project_id":820,"sha":"{sha_multi}"}}]'
+    ;;
+  *)
+    echo '[]'
+    ;;
+esac"#,
+            log = argv_log.display(),
+        ),
+    );
+    let verifier = CliPrVerifier {
+        gh_path: dir.path().join("no-gh"),
+        glab_path: glab_stub,
+        search_path: vec![dir.path().to_path_buf()],
+        page_size: 20,
+        max_pages: 3,
+        timeout: std::time::Duration::from_secs(2),
+    };
+
+    let outcome = verifier.check_branch(
+        &repo_multi,
+        "feat/multi-url",
+        Some(&PrHint {
+            provider: PrProvider::GitLab,
+            number: 72,
+        }),
+    );
+    let logged = fs::read_to_string(&argv_log).unwrap_or_default();
+
+    assert!(
+        logged.contains("--hostname gitlab.com")
+            && logged.contains("projects/example-group%2Ffirst-repo")
+            && !logged.contains("second-repo"),
+        "expected first effective fetch URL host/path without second-repo; outcome={outcome:?}\nargv:\n{logged}"
+    );
+    assert_eq!(
+        outcome,
+        PrLookupOutcome::Merged {
+            pr_number: 72,
+            head_oid: sha_multi,
+        },
+        "multi-URL remote must query the first effective fetch URL; argv:\n{logged}"
+    );
+}
+
+#[test]
+fn git_verify_ignores_inherited_git_dir_and_git_work_tree_env() {
+    use home::Alone;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new("env-poison");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let child_home = dir.path().join("child-home");
+    let child_tmp = dir.path().join("child-tmp");
+    fs::create_dir_all(&child_home).expect("child home");
+    fs::create_dir_all(&child_tmp).expect("child tmp");
+    fs::set_permissions(&child_home, fs::Permissions::from_mode(0o700)).expect("chmod home");
+    fs::set_permissions(&child_tmp, fs::Permissions::from_mode(0o700)).expect("chmod tmp");
+
+    // Repo A is dirty (untracked file); Repo B is a clean clone on the exact same
+    // non-default feature branch, HEAD SHA, and origin/HEAD -> origin/main refs.
+    let repo_a = dir.path().join("repo-a-dirty");
+    let (base_sha, sha_a) = init_repo_with_feature_branch(&repo_a, "feat/env");
+    let readme_bytes = fs::read(repo_a.join("README.md")).expect("read README.md");
+    let readme_sha = sha256_hex(&readme_bytes);
+
+    let repo_b = dir.path().join("repo-b-clean");
+    let clone_out = Command::new("git")
+        .args(["clone", "--branch", "feat/env"])
+        .arg(&repo_a)
+        .arg(&repo_b)
+        .output()
+        .expect("clone repo B");
+    assert!(clone_out.status.success(), "clone repo B failed");
+    git(
+        &repo_b,
+        &["update-ref", "refs/remotes/origin/main", &base_sha],
+    );
+    git(
+        &repo_b,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    let sha_b = git(&repo_b, &["rev-parse", "HEAD"]);
+    assert_eq!(sha_a, sha_b, "repos A and B must share the exact same SHA");
+
+    let merged = MapPrVerifier::new(vec![(
+        "feat/env",
+        PrLookupOutcome::Merged {
+            pr_number: 88,
+            head_oid: sha_a.clone(),
+        },
+    )]);
+
+    // Positive control: clean repo B satisfies every verification check cleanly.
+    assert!(
+        verify_code_delivery(&repo_b, "feat/env", &sha_b, None, &merged).is_empty(),
+        "clean repo B must pass verify_code_delivery"
+    );
+    assert!(
+        verify_non_code_artifact(&repo_b, Path::new("README.md"), &readme_sha).is_empty(),
+        "clean repo B must pass verify_non_code_artifact"
+    );
+
+    // Original control: dirty repo A is retained ONLY for DirtyWorktree.
+    fs::write(repo_a.join("wip.tmp"), "dirty A\n").expect("dirty repo A");
+    assert_eq!(
+        verify_code_delivery(&repo_a, "feat/env", &sha_a, None, &merged),
+        vec![RetentionReason::DirtyWorktree],
+        "dirty repo A must be retained solely for DirtyWorktree (code)"
+    );
+    assert_eq!(
+        verify_non_code_artifact(&repo_a, Path::new("README.md"), &readme_sha),
+        vec![RetentionReason::DirtyWorktree],
+        "dirty repo A must be retained solely for DirtyWorktree (non-code)"
+    );
+
+    let out_file = dir.path().join("child.stdout");
+    let err_file = dir.path().join("child.stderr");
+    let out_fd = fs::File::create(&out_file).expect("create child stdout");
+    let err_fd = fs::File::create(&err_file).expect("create child stderr");
+
+    let exe = std::env::current_exe().expect("current test exe");
+    let mut cmd = Command::new(exe);
+    cmd.alone()
+        .env("HOME", &child_home)
+        .env("TMPDIR", &child_tmp)
+        .env("GIT_DIR", repo_b.join(".git"))
+        .env("GIT_WORK_TREE", &repo_b)
+        .env("RUSTERM_TEST_INNER_CHILD", "1")
+        .env("RUSTERM_TEST_REPO_A", &repo_a)
+        .env("RUSTERM_TEST_SHA", &sha_a)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_fd))
+        .stderr(Stdio::from(err_fd))
+        .args([
+            "--exact",
+            "git_verify_ignores_inherited_git_dir_and_git_work_tree_child",
+            "--nocapture",
+        ]);
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+
+    let mut child = cmd.spawn().expect("spawn isolated child test");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait().expect("poll child test") {
+            Some(st) => break st,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("isolated child test timed out after 5s");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let stdout = fs::read_to_string(&out_file).unwrap_or_default();
+    let stderr = fs::read_to_string(&err_file).unwrap_or_default();
+    assert!(
+        status.success(),
+        "isolated child failed under GIT_DIR/GIT_WORK_TREE:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn git_verify_ignores_inherited_git_dir_and_git_work_tree_child() {
+    if std::env::var("RUSTERM_TEST_INNER_CHILD").as_deref() != Ok("1") {
+        return;
+    }
+    let repo_a = PathBuf::from(std::env::var_os("RUSTERM_TEST_REPO_A").expect("repo A env"));
+    let sha = std::env::var("RUSTERM_TEST_SHA").expect("sha env");
+    let readme_bytes = fs::read(repo_a.join("README.md")).expect("read README.md");
+    let readme_sha = sha256_hex(&readme_bytes);
+
+    let merged = MapPrVerifier::new(vec![(
+        "feat/env",
+        PrLookupOutcome::Merged {
+            pr_number: 88,
+            head_oid: sha.clone(),
+        },
+    )]);
+    let code_reasons = verify_code_delivery(&repo_a, "feat/env", &sha, None, &merged);
+    let art_reasons = verify_non_code_artifact(&repo_a, Path::new("README.md"), &readme_sha);
+    let code_ok = code_reasons.contains(&RetentionReason::DirtyWorktree);
+    let art_ok = art_reasons.contains(&RetentionReason::DirtyWorktree);
+    assert!(
+        code_ok && art_ok,
+        "inherited GIT_DIR/GIT_WORK_TREE must NOT hide dirty repo A: code={code_reasons:?}, non_code={art_reasons:?}"
+    );
+}
