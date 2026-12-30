@@ -1206,4 +1206,126 @@ mod tests {
             ControlResponse::err(json!(2), "rejected before begin").unless_known(Outcome::NotDone);
         assert_eq!(not_done.outcome, Some(Outcome::NotDone));
     }
+
+    #[test]
+    fn serve_connection_timeout_after_confirmed_commit_emits_done_envelope_and_retries_once() {
+        let (paused_tx, paused_rx) = mpsc::sync_channel::<()>(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(1);
+        let resume_rx = Arc::new(Mutex::new(resume_rx));
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_hook = Arc::clone(&armed);
+        let once = Arc::new(AtomicBool::new(false));
+        let fault: crate::mailbox::FaultHook = Arc::new(move |pt| {
+            if pt == crate::local_store::FaultPoint::PostCommitPermissionCheck
+                && armed_hook.load(Ordering::SeqCst)
+                && !once.swap(true, Ordering::SeqCst)
+            {
+                let _ = paused_tx.try_send(());
+                let rx = resume_rx.lock().unwrap_or_else(|p| p.into_inner());
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("post-commit serve_connection barrier resume must arrive");
+            }
+            Ok(())
+        });
+
+        let (_temp, store, hub, peer_a, sync_done_rx, _guard) =
+            crate::mailbox::rpc::tests::setup_begin_hub_fixture(
+                "ctl-post-commit-timeout",
+                Some(fault),
+                Some(Arc::clone(&armed)),
+            );
+
+        let body_canary = "CTL_POST_COMMIT_CANARY_9901";
+        let (mut caller, server_stream) = UnixStream::pair().expect("socket pair");
+        caller
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set caller read timeout");
+        writeln!(
+            caller,
+            "{}",
+            json!({
+                "id": 990,
+                "method": "mail.send",
+                "params": {
+                    "to": crate::mailbox::rpc::tests::BEGIN_FIXED_RECIPIENT_ID,
+                    "body": body_canary,
+                    "key": "ctl-to-1",
+                }
+            })
+        )
+        .expect("write mail.send request");
+
+        let hub_dispatch = Arc::clone(&hub);
+        let dispatch: Arc<dyn Fn(ControlEnvelope) + Send + Sync> = Arc::new(move |mut env| {
+            env.peer_cred = Some(peer_a);
+            hub_dispatch.enqueue(env);
+        });
+        let limits = Arc::new(Mutex::new(Limits {
+            window: Duration::from_millis(120),
+            ..LIMITS
+        }));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let server_thread = thread::spawn(move || {
+            let slot = ActiveGuard(Arc::new(AtomicUsize::new(1)));
+            handle_client(server_stream, &dispatch, &shutdown_srv, &limits, slot);
+        });
+
+        paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker must commit and pause in PostCommitPermissionCheck");
+
+        // Keep client socket open while handle_client hits its 120ms deadline.
+        let mut raw_line = String::new();
+        BufReader::new(&caller)
+            .read_line(&mut raw_line)
+            .expect("read timeout envelope from serve_connection");
+        let _ = resume_tx.try_send(());
+        server_thread.join().expect("serve_connection thread exits");
+        sync_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker must finish post-commit cycle");
+
+        let resp: Value = serde_json::from_str(raw_line.trim()).expect("parse JSON envelope");
+        assert_eq!(resp["ok"], json!(true), "outer envelope must be ok: {resp}");
+        assert_eq!(resp["id"], json!(990));
+        assert_eq!(resp["result"]["ok"], json!(false), "{resp}");
+        assert_eq!(resp["result"]["outcome"], json!("done"), "{resp}");
+        assert_eq!(resp["result"]["code"], json!("post_commit_error"), "{resp}");
+        let msg = resp["result"]["message"]
+            .as_str()
+            .expect("post_commit_error message");
+        assert!(!msg.is_empty() && !msg.contains(body_canary), "{resp}");
+
+        // Same-key retry must deduplicate to the single committed row.
+        let (retry_tx, retry_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: ControlRequest {
+                id: json!(991),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": crate::mailbox::rpc::tests::BEGIN_FIXED_RECIPIENT_ID,
+                    "body": body_canary,
+                    "key": "ctl-to-1",
+                }),
+            },
+            reply: retry_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let retry = retry_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("retry reply");
+        sync_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker finishes retry");
+        assert!(retry.ok, "retry failed: {retry:?}");
+        let res = retry.result.expect("retry result");
+        assert_eq!(res["deduplicated"], json!(true), "{res}");
+        assert_eq!(
+            crate::mailbox::rpc::tests::test_list_sent_ids(&store).len(),
+            1
+        );
+    }
 }

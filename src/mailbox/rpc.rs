@@ -5248,4 +5248,409 @@ pub(crate) mod tests {
             "confirmed post-commit timeout must not report Outcome::Unknown (msg={timeout_msg:?}); should distinguish committed done / post_commit_error"
         );
     }
+
+    #[test]
+    fn temporary_tty_cross_profile_and_cross_channel_callers_are_rejected() {
+        const PROF_A: &str = "prof-scope-a";
+        const PROF_B: &str = "prof-scope-b";
+        const TAB_A_ID: &str = "00000000-0000-4000-8000-00000000a001";
+        const TAB_B_ID: &str = "00000000-0000-4000-8000-00000000b002";
+        const TAB_C_ID: &str = "00000000-0000-4000-8000-00000000c003";
+        const TAB_D_ID: &str = "00000000-0000-4000-8000-00000000d004";
+        const TAB_TTY_ID: &str = "00000000-0000-4000-8000-00000000e005";
+
+        let temp = OwnedTempDir::new("scope-rejections");
+        let dir = temp.path().join("mailbox");
+        ensure_private_dir(&dir).expect("create private mailbox dir");
+        let config = MailboxConfig::new(dir.clone(), TEST_CHANNEL, EngineKind::Rsqlite);
+        let store = Arc::new(
+            MailboxStore::init_new(config, Arc::new(SystemClock)).expect("init mailbox store"),
+        );
+        store
+            .register_route(PROF_A, TAB_A_ID, "ws-a", "sender-a", Some(101))
+            .expect("register A");
+        store
+            .register_route(PROF_A, TAB_B_ID, "ws-a", "recip-b", Some(102))
+            .expect("register B");
+        store
+            .register_route(PROF_B, TAB_C_ID, "ws-b", "sender-c", Some(201))
+            .expect("register C");
+        store
+            .register_route(PROF_B, TAB_D_ID, "ws-b", "recip-d", Some(202))
+            .expect("register D");
+
+        store_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dir.clone(), Arc::clone(&store));
+        let _reg = BeginRegistryGuard(dir.clone());
+
+        let (sync_tx, sync_rx) = mpsc::sync_channel::<()>(8);
+        let worker_hook: Arc<HubTestHook> = Arc::new(move |pt| {
+            if pt == HubTestPoint::AfterDirtyCheckEmptyBeforeRecv {
+                let _ = sync_tx.try_send(());
+            }
+        });
+
+        let peer_a = PeerCred {
+            pid: 5101,
+            sid: 5101,
+            started_us: 1_700_000_001_000_000,
+            leader_started_us: 1_700_000_001_000_000,
+        };
+        let peer_c = PeerCred {
+            pid: 5102,
+            sid: 5102,
+            started_us: 1_700_000_002_000_000,
+            leader_started_us: 1_700_000_002_000_000,
+        };
+        let peer_tty = PeerCred {
+            pid: 5103,
+            sid: 5103,
+            started_us: 1_700_000_003_000_000,
+            leader_started_us: 1_700_000_003_000_000,
+        };
+        let pin = |p: PeerCred| SpawnPin {
+            leader_pid: p.pid,
+            leader_started_us: p.leader_started_us,
+        };
+        let _peer_guard = PeerLookupGuard::install(Arc::new(move |pid| {
+            [peer_a, peer_c, peer_tty]
+                .into_iter()
+                .find(|p| p.pid == pid)
+        }));
+
+        let hub = {
+            let _worker_guard = HubTestHookGuard::install(worker_hook);
+            LiveMailHub::new(TEST_CHANNEL.into(), Some(dir))
+        };
+        hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec![PROF_A.to_owned(), PROF_B.to_owned()],
+            routes: vec![
+                RouteSnapshot {
+                    profile_id: PROF_A.to_owned(),
+                    tab_id: TAB_A_ID.to_owned(),
+                    workspace: "ws-a".to_owned(),
+                    name: "sender-a".to_owned(),
+                    numeric_session_id: Some(101),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: PROF_A.to_owned(),
+                    tab_id: TAB_B_ID.to_owned(),
+                    workspace: "ws-a".to_owned(),
+                    name: "recip-b".to_owned(),
+                    numeric_session_id: Some(102),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: PROF_B.to_owned(),
+                    tab_id: TAB_C_ID.to_owned(),
+                    workspace: "ws-b".to_owned(),
+                    name: "sender-c".to_owned(),
+                    numeric_session_id: Some(201),
+                    open: true,
+                },
+                RouteSnapshot {
+                    profile_id: PROF_B.to_owned(),
+                    tab_id: TAB_D_ID.to_owned(),
+                    workspace: "ws-b".to_owned(),
+                    name: "recip-d".to_owned(),
+                    numeric_session_id: Some(202),
+                    open: true,
+                },
+            ],
+            live_tabs: vec![
+                (
+                    ActiveTabContext {
+                        channel: TEST_CHANNEL.to_owned(),
+                        profile_id: PROF_A.to_owned(),
+                        tab_id: TAB_A_ID.to_owned(),
+                        workspace: "ws-a".to_owned(),
+                        name: "sender-a".to_owned(),
+                        numeric_session_id: Some(101),
+                        open: true,
+                        temporary_tty: false,
+                    },
+                    Some(pin(peer_a)),
+                ),
+                (
+                    ActiveTabContext {
+                        channel: TEST_CHANNEL.to_owned(),
+                        profile_id: PROF_B.to_owned(),
+                        tab_id: TAB_C_ID.to_owned(),
+                        workspace: "ws-b".to_owned(),
+                        name: "sender-c".to_owned(),
+                        numeric_session_id: Some(201),
+                        open: true,
+                        temporary_tty: false,
+                    },
+                    Some(pin(peer_c)),
+                ),
+                (
+                    ActiveTabContext {
+                        channel: TEST_CHANNEL.to_owned(),
+                        profile_id: PROF_A.to_owned(),
+                        tab_id: TAB_TTY_ID.to_owned(),
+                        workspace: "ws-a".to_owned(),
+                        name: "temp-tty".to_owned(),
+                        numeric_session_id: Some(301),
+                        open: true,
+                        temporary_tty: true,
+                    },
+                    Some(pin(peer_tty)),
+                ),
+            ],
+        });
+        sync_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("initial scope snapshot sync");
+
+        let send_via_hub = |id: u64, peer: PeerCred, method: &str, params: Value| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            hub.enqueue(ControlEnvelope {
+                request: crate::control::ControlRequest {
+                    id: json!(id),
+                    method: method.into(),
+                    params,
+                },
+                reply: tx,
+                tty_client: None,
+                peer_cred: Some(peer),
+                call: Call::default(),
+            });
+            rx.recv_timeout(WAIT_LIMIT).expect("hub reply")
+        };
+
+        let count_sent_a = || -> usize {
+            let auth = LiveCallerAuthority {
+                resolve: || {
+                    Ok(ActiveTabContext {
+                        channel: TEST_CHANNEL.to_owned(),
+                        profile_id: PROF_A.to_owned(),
+                        tab_id: TAB_A_ID.to_owned(),
+                        workspace: "ws-a".to_owned(),
+                        name: "sender-a".to_owned(),
+                        numeric_session_id: Some(101),
+                        open: true,
+                        temporary_tty: false,
+                    })
+                },
+            };
+            let listed = handle_mail_rpc(
+                &store,
+                "mail.list",
+                &json!({ "sent": true, "limit": 50 }),
+                &auth,
+                None,
+            )
+            .expect("list sent letters for PROF_A sender");
+            listed["letters"].as_array().expect("letters array").len()
+        };
+
+        // 1. Positive control: A -> B inside PROF_A succeeds.
+        let canary = "SCOPE_CANARY_AB_9101";
+        let ok_send = send_via_hub(
+            1,
+            peer_a,
+            "mail.send",
+            json!({ "to": TAB_B_ID, "body": canary, "key": "scope-ok-1" }),
+        );
+        sync_rx.recv_timeout(WAIT_LIMIT).expect("ok send sync");
+        assert!(ok_send.ok, "positive control must succeed: {ok_send:?}");
+        let msg_id = ok_send.result.expect("result")["message_id"]
+            .as_str()
+            .expect("message_id")
+            .to_owned();
+        assert_eq!(count_sent_a(), 1);
+
+        // 2. Temporary TTY caller must be rejected even if its peer matches a live entry.
+        let tty_res = send_via_hub(
+            2,
+            peer_tty,
+            "mail.send",
+            json!({ "to": TAB_B_ID, "body": "tty-must-fail", "key": "scope-tty-1" }),
+        );
+        assert!(
+            !tty_res.ok,
+            "temporary TTY caller must be rejected: {tty_res:?}"
+        );
+        assert_eq!(count_sent_a(), 1);
+
+        // 3. Same-channel cross-profile caller (C in PROF_B) cannot send to B or read A's status.
+        let xprof_send = send_via_hub(
+            3,
+            peer_c,
+            "mail.send",
+            json!({ "to": TAB_B_ID, "body": "xprof-must-fail", "key": "scope-xp-1" }),
+        );
+        sync_rx.recv_timeout(WAIT_LIMIT).expect("xprof send sync");
+        assert!(
+            !xprof_send.ok,
+            "cross-profile send must be rejected: {xprof_send:?}"
+        );
+        let xprof_status = send_via_hub(4, peer_c, "mail.status", json!({ "message_id": msg_id }));
+        sync_rx.recv_timeout(WAIT_LIMIT).expect("xprof status sync");
+        assert!(
+            !xprof_status.ok,
+            "cross-profile status must be rejected: {xprof_status:?}"
+        );
+        assert!(
+            !format!("{xprof_status:?}").contains(canary),
+            "cross-profile rejection must not leak body"
+        );
+        assert_eq!(count_sent_a(), 1);
+
+        // 4. Cross-channel caller identity must be rejected by the store.
+        let other_channel_caller = crate::mailbox::CallerIdentity {
+            channel: "other-channel".to_owned(),
+            profile_id: PROF_A.to_owned(),
+            tab_id: TAB_A_ID.to_owned(),
+            kind: crate::mailbox::CallerKind::Tab,
+        };
+        assert!(
+            store.addresses(&other_channel_caller).is_err(),
+            "cross-channel addresses must be rejected"
+        );
+        assert!(
+            store.status(&other_channel_caller, &msg_id).is_err(),
+            "cross-channel status must be rejected"
+        );
+        assert!(
+            store
+                .send(
+                    &other_channel_caller,
+                    TAB_B_ID,
+                    "xchan-must-fail",
+                    false,
+                    Some("scope-xc-1"),
+                )
+                .is_err(),
+            "cross-channel send must be rejected"
+        );
+        assert_eq!(count_sent_a(), 1);
+    }
+
+    #[test]
+    fn hive_and_legacy_workspace_canaries_untouched_and_body_hidden_outside_read() {
+        let (fix_temp, store, hub, peer_a, sync_done_rx, _guard) =
+            setup_begin_hub_fixture("hive-canary-active", None, None);
+
+        // Place synthetic legacy workspaces.json and hive.json canaries directly
+        // beside the active fixture's `mailbox/` store root.
+        let legacy_ws_path = fix_temp.path().join("workspaces.json");
+        let hive_path = fix_temp.path().join("hive.json");
+        let legacy_bytes = br#"{"version":1,"canary":"LEGACY_WS_KEEP_42"}"#;
+        let hive_bytes = br#"{"version":1,"canary":"HIVE_KEEP_73"}"#;
+        fs::write(&legacy_ws_path, legacy_bytes).expect("write legacy canary");
+        fs::write(&hive_path, hive_bytes).expect("write hive canary");
+        assert!(
+            fix_temp.path().join("mailbox").is_dir(),
+            "canaries must live beside the active mailbox root"
+        );
+
+        let unused_ws_dir = fix_temp.path().join("unused-legacy-window");
+        ensure_private_dir(&unused_ws_dir).expect("create unused legacy dir");
+
+        // Snapshot update on an unused window without mail root must never create a mailbox dir.
+        let unused_hub = LiveMailHub::new("unused-channel".into(), None);
+        unused_hub.update_snapshot(LiveMailSnapshot {
+            active_profiles: vec!["default".to_owned()],
+            routes: vec![],
+            live_tabs: vec![],
+        });
+        assert!(
+            !unused_ws_dir.join("mailbox").exists(),
+            "unused legacy/hive workspace must not create mailbox db"
+        );
+
+        let body_canary = "BODY_CANARY_BUSY_DRAFT_9912";
+        let (send_tx, send_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(995),
+                method: "mail.send".into(),
+                params: json!({
+                    "to": FIXED_RECIPIENT_ID,
+                    "body": body_canary,
+                    "key": "hive-canary-send-1",
+                }),
+            },
+            reply: send_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let sent = send_rx.recv_timeout(WAIT_LIMIT).expect("send reply");
+        sync_done_rx.recv_timeout(WAIT_LIMIT).expect("send sync");
+        assert!(sent.ok, "send must succeed: {sent:?}");
+        assert!(
+            !format!("{sent:?}").contains(body_canary),
+            "send response must not echo body canary"
+        );
+        let msg_id = sent.result.expect("send result")["message_id"]
+            .as_str()
+            .expect("message_id")
+            .to_owned();
+
+        let (status_tx, status_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(996),
+                method: "mail.status".into(),
+                params: json!({ "message_id": msg_id }),
+            },
+            reply: status_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let status = status_rx.recv_timeout(WAIT_LIMIT).expect("status reply");
+        sync_done_rx.recv_timeout(WAIT_LIMIT).expect("status sync");
+        assert!(status.ok, "status must succeed: {status:?}");
+        assert!(
+            !format!("{status:?}").contains(body_canary),
+            "status response must not leak body canary"
+        );
+
+        let (list_tx, list_rx) = mpsc::sync_channel(1);
+        hub.enqueue(ControlEnvelope {
+            request: crate::control::ControlRequest {
+                id: json!(997),
+                method: "mail.list".into(),
+                params: json!({}),
+            },
+            reply: list_tx,
+            tty_client: None,
+            peer_cred: Some(peer_a),
+            call: Call::default(),
+        });
+        let list = list_rx.recv_timeout(WAIT_LIMIT).expect("list reply");
+        sync_done_rx.recv_timeout(WAIT_LIMIT).expect("list sync");
+        assert!(list.ok, "list must succeed: {list:?}");
+        assert!(
+            !format!("{list:?}").contains(body_canary),
+            "list response must not leak body canary"
+        );
+
+        // Only explicit read by the recipient reveals the body canary.
+        let recip_caller = crate::mailbox::CallerIdentity {
+            channel: TEST_CHANNEL.to_owned(),
+            profile_id: TEST_PROFILE.to_owned(),
+            tab_id: FIXED_RECIPIENT_ID.to_owned(),
+            kind: crate::mailbox::CallerKind::Tab,
+        };
+        let read_out = store
+            .read(&recip_caller, Some(10), Some("hive-canary-read-1"))
+            .expect("recipient explicit read");
+        assert_eq!(read_out.letters.len(), 1);
+        assert_eq!(read_out.letters[0].body_utf8.as_deref(), Some(body_canary));
+
+        // Synthetic legacy workspaces.json and hive.json canaries remain byte-for-byte intact.
+        assert_eq!(
+            fs::read(&legacy_ws_path).expect("read legacy canary"),
+            legacy_bytes
+        );
+        assert_eq!(fs::read(&hive_path).expect("read hive canary"), hive_bytes);
+    }
 }
