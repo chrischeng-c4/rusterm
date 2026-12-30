@@ -6029,3 +6029,629 @@ fn submit_and_review_succeed_after_lock_wait_and_exact_retry_replays() {
         TaskState::Accepted
     );
 }
+
+#[test]
+fn submit_rejects_mismatched_work_kind_and_revision_in_both_directions() {
+    let ws = "ws-wk-mismatch";
+    let console_id = "tab-console";
+    let repo = TempDir::new("wk-mismatch-repo");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/wk-mismatch");
+    let artifact_bytes = b"approved spec\n";
+    fs::write(repo.path().join("spec.md"), artifact_bytes).expect("write spec");
+    let artifact_sha = sha256_hex(artifact_bytes);
+
+    let tb_code = binding("tab-wk-code", AgentKind::Claude, 701, Some("conv-wk-c"), 1, 5);
+    let tb_doc = binding("tab-wk-doc", AgentKind::Agy, 702, Some("conv-wk-d"), 1, 5);
+    let service = TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        live_owner(vec![
+            live_tab(ws, console_id, &tb_code, repo.path(), "feat/wk-mismatch"),
+            live_tab(ws, console_id, &tb_doc, repo.path(), "feat/wk-mismatch"),
+        ]),
+    );
+
+    let code_revision = code_rev(repo.path(), "feat/wk-mismatch", &sha);
+    let artifact_revision = CheckedRevision::Artifact {
+        workspace_root: repo.path().to_path_buf(),
+        relative_path: PathBuf::from("spec.md"),
+        sha256: artifact_sha,
+    };
+
+    service
+        .assign_task(
+            &console_caller(ws, console_id),
+            &worker_target(ws, &tb_code.tab_id, Some(tb_code.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: "a-wk-code".to_owned(),
+                task_id: "t-wk-code".to_owned(),
+                assignment_id: "a-wk-code".to_owned(),
+                worker_tab_id: tb_code.tab_id.clone(),
+                work_kind: WorkKind::CodeChange,
+                summary: "code change task".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("assign code task");
+    service
+        .assign_task(
+            &console_caller(ws, console_id),
+            &worker_target(ws, &tb_doc.tab_id, Some(tb_doc.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: "a-wk-doc".to_owned(),
+                task_id: "t-wk-doc".to_owned(),
+                assignment_id: "a-wk-doc".to_owned(),
+                worker_tab_id: tb_doc.tab_id.clone(),
+                work_kind: WorkKind::NonCode,
+                summary: "non-code task".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("assign non-code task");
+
+    // Direction 1: CodeChange task MUST reject Artifact delivery.
+    let err_code = service.submit_report(
+        &worker_caller(ws, tb_code.clone(), Some(repo.path())),
+        SubmitReportRequest {
+            idempotency_key: "s-wk-code-bad".to_owned(),
+            task_id: "t-wk-code".to_owned(),
+            assignment_id: "a-wk-code".to_owned(),
+            delivery_id: "d-wk-code-bad".to_owned(),
+            report_kind: ReportKind::Delivery,
+            checked_revision: artifact_revision.clone(),
+            pr_hint: None,
+            checks: vec![],
+            evidence_refs: vec![],
+            unverified_parts: vec![],
+            summary: "artifact for code task".to_owned(),
+            claimed_caller_tab_id: None,
+            now_ms: 2_000,
+        },
+    );
+    assert!(
+        err_code.is_err(),
+        "CodeChange task MUST reject NonCode Artifact delivery"
+    );
+    let code_task = service.get_task("default", "t-wk-code").expect("code task");
+    assert_eq!(code_task.state, TaskState::Assigned);
+    assert_eq!(code_task.latest_delivery_id, None);
+    assert_eq!(
+        service
+            .store()
+            .get_delivery("default", "d-wk-code-bad")
+            .expect("get delivery"),
+        None
+    );
+    assert!(!service.store().has_idempotency_key("s-wk-code-bad"));
+
+    // Direction 2: NonCode task MUST reject Code delivery.
+    let err_doc = service.submit_report(
+        &worker_caller(ws, tb_doc.clone(), Some(repo.path())),
+        SubmitReportRequest {
+            idempotency_key: "s-wk-doc-bad".to_owned(),
+            task_id: "t-wk-doc".to_owned(),
+            assignment_id: "a-wk-doc".to_owned(),
+            delivery_id: "d-wk-doc-bad".to_owned(),
+            report_kind: ReportKind::Delivery,
+            checked_revision: code_revision.clone(),
+            pr_hint: None,
+            checks: vec![],
+            evidence_refs: vec![],
+            unverified_parts: vec![],
+            summary: "code for non-code task".to_owned(),
+            claimed_caller_tab_id: None,
+            now_ms: 2_000,
+        },
+    );
+    assert!(
+        err_doc.is_err(),
+        "NonCode task MUST reject CodeChange Code delivery"
+    );
+    let doc_task = service.get_task("default", "t-wk-doc").expect("doc task");
+    assert_eq!(doc_task.state, TaskState::Assigned);
+    assert_eq!(doc_task.latest_delivery_id, None);
+    assert_eq!(
+        service
+            .store()
+            .get_delivery("default", "d-wk-doc-bad")
+            .expect("get delivery"),
+        None
+    );
+    assert!(!service.store().has_idempotency_key("s-wk-doc-bad"));
+
+    // Positive controls: matching kinds submit cleanly.
+    service
+        .submit_report(
+            &worker_caller(ws, tb_code, Some(repo.path())),
+            SubmitReportRequest {
+                idempotency_key: "s-wk-code-ok".to_owned(),
+                task_id: "t-wk-code".to_owned(),
+                assignment_id: "a-wk-code".to_owned(),
+                delivery_id: "d-wk-code-ok".to_owned(),
+                report_kind: ReportKind::Delivery,
+                checked_revision: code_revision,
+                pr_hint: None,
+                checks: vec![],
+                evidence_refs: vec![],
+                unverified_parts: vec![],
+                summary: "matching code delivery".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 2_500,
+            },
+        )
+        .expect("matching CodeChange delivery succeeds");
+    service
+        .submit_report(
+            &worker_caller(ws, tb_doc, Some(repo.path())),
+            SubmitReportRequest {
+                idempotency_key: "s-wk-doc-ok".to_owned(),
+                task_id: "t-wk-doc".to_owned(),
+                assignment_id: "a-wk-doc".to_owned(),
+                delivery_id: "d-wk-doc-ok".to_owned(),
+                report_kind: ReportKind::Delivery,
+                checked_revision: artifact_revision,
+                pr_hint: None,
+                checks: vec![],
+                evidence_refs: vec![],
+                unverified_parts: vec![],
+                summary: "matching artifact delivery".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 2_500,
+            },
+        )
+        .expect("matching NonCode delivery succeeds");
+}
+
+#[test]
+fn evaluator_and_store_reject_stored_work_kind_revision_mismatch() {
+    let ws = "ws-wk-stored";
+    let console_id = "tab-console";
+    let repo = TempDir::new("wk-stored-repo");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/wk-stored");
+    let artifact_bytes = b"stored spec\n";
+    fs::write(repo.path().join("spec.md"), artifact_bytes).expect("write spec");
+    let artifact_sha = sha256_hex(artifact_bytes);
+
+    let tb_code = binding("tab-wks-code", AgentKind::Claude, 703, Some("conv-wks-c"), 1, 5);
+    let tb_doc = binding("tab-wks-doc", AgentKind::Codex, 704, Some("conv-wks-d"), 1, 5);
+    let tab_code = live_tab(ws, console_id, &tb_code, repo.path(), "feat/wk-stored");
+    let tab_doc = live_tab(ws, console_id, &tb_doc, repo.path(), "feat/wk-stored");
+    let verifier = MapPrVerifier::new(vec![(
+        "feat/wk-stored",
+        PrLookupOutcome::Merged {
+            pr_number: 1703,
+            head_oid: sha.clone(),
+        },
+    )]);
+
+    let code_revision = code_rev(repo.path(), "feat/wk-stored", &sha);
+    let artifact_revision = CheckedRevision::Artifact {
+        workspace_root: repo.path().to_path_buf(),
+        relative_path: PathBuf::from("spec.md"),
+        sha256: artifact_sha,
+    };
+
+    let seed = TaskReceiptService::new_with_live_resolver(
+        MemoryStore::new(),
+        live_owner(vec![tab_code.clone(), tab_doc.clone()]),
+    );
+    assign_submit_accept(
+        &seed,
+        console_id,
+        ws,
+        "t-wks-code",
+        "a-wks-code",
+        "d-wks-code",
+        &tb_code,
+        code_revision.clone(),
+    );
+    assign_submit_accept(
+        &seed,
+        console_id,
+        ws,
+        "t-wks-doc",
+        "a-wks-doc",
+        "d-wks-doc",
+        &tb_doc,
+        artifact_revision.clone(),
+    );
+
+    // Positive control: both matching stored tasks are eligible.
+    let ok_snap = evaluate_candidates(&seed, &verifier, &[tab_code.clone(), tab_doc.clone()]);
+    assert!(ok_snap.store_error.is_none());
+    assert_eq!(ok_snap.eligible.len(), 2);
+
+    let base_json = seed.store().snapshot_json().expect("base snapshot json");
+
+    // Case A: stored CodeChange task carrying an Artifact delivery & decision.
+    let store_a = MemoryStore::restore_from_json(&base_json).expect("restore A");
+    let art_key = artifact_revision.key();
+    store_a.mutate_snapshot_for_test(|snap| {
+        if let Some(d) = snap
+            .deliveries
+            .get_mut("default")
+            .and_then(|m| m.get_mut("d-wks-code"))
+        {
+            d.checked_revision = artifact_revision;
+        }
+        if let Some(dec) = snap
+            .decisions
+            .get_mut("default")
+            .and_then(|m| m.get_mut("dec-d-wks-code"))
+        {
+            dec.reviewed_revision_key = art_key;
+        }
+    });
+    let svc_a = TaskReceiptService::new_with_live_resolver(
+        store_a,
+        live_owner(vec![tab_code.clone(), tab_doc.clone()]),
+    );
+    let snap_a = evaluate_candidates(&svc_a, &verifier, &[tab_code.clone(), tab_doc.clone()]);
+    assert!(
+        snap_a.store_error.is_some()
+            || !snap_a.eligible.iter().any(|e| e.tab_id == "tab-wks-code"),
+        "stored CodeChange task with Artifact delivery MUST NOT be close-eligible"
+    );
+
+    // Case B: stored NonCode task carrying a Code delivery & decision.
+    let store_b = MemoryStore::restore_from_json(&base_json).expect("restore B");
+    let code_key = code_revision.key();
+    store_b.mutate_snapshot_for_test(|snap| {
+        if let Some(d) = snap
+            .deliveries
+            .get_mut("default")
+            .and_then(|m| m.get_mut("d-wks-doc"))
+        {
+            d.checked_revision = code_revision;
+        }
+        if let Some(dec) = snap
+            .decisions
+            .get_mut("default")
+            .and_then(|m| m.get_mut("dec-d-wks-doc"))
+        {
+            dec.reviewed_revision_key = code_key;
+        }
+    });
+    let svc_b = TaskReceiptService::new_with_live_resolver(
+        store_b,
+        live_owner(vec![tab_code.clone(), tab_doc.clone()]),
+    );
+    let snap_b = evaluate_candidates(&svc_b, &verifier, &[tab_code, tab_doc]);
+    assert!(
+        snap_b.store_error.is_some()
+            || !snap_b.eligible.iter().any(|e| e.tab_id == "tab-wks-doc"),
+        "stored NonCode task with Code delivery MUST NOT be close-eligible"
+    );
+}
+
+#[test]
+fn review_rejects_after_lock_wait_when_worker_state_changes_with_same_console() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    for (verdict_label, verdict) in [("accept", ReviewVerdict::Accept), ("return", ReviewVerdict::Return)] {
+        for mutate_kind in [
+            "instance_replaced",
+            "conversation_changed",
+            "reopened",
+            "agent_started_us_changed",
+            "work_root_changed",
+        ] {
+            let ws = format!("ws-qrevw-{verdict_label}-{mutate_kind}");
+            let console_id = "tab-console";
+            let repo = TempDir::new(&format!("qrevw-{verdict_label}-{mutate_kind}"));
+            let other_repo = TempDir::new(&format!("qrevw-other-{verdict_label}-{mutate_kind}"));
+            let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/qrevw");
+            let (_, _) = init_repo_with_feature_branch(other_repo.path(), "feat/qrevw");
+            let tb = binding("tab-qrevw", AgentKind::Claude, 705, Some("conv-qrevw-old"), 1, 5);
+            let replacement = instance(AgentKind::Claude, 799, Some("conv-qrevw-new"));
+            let tab = live_tab(&ws, console_id, &tb, repo.path(), "feat/qrevw");
+            let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+            let service = Arc::new(TaskReceiptService::new_with_live_resolver(
+                LockQueuedFakeStore::new(),
+                Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+            ));
+
+            service
+                .assign_task(
+                    &console_caller(&ws, console_id),
+                    &worker_target(&ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
+                    AssignRequest {
+                        idempotency_key: "a-qrevw".to_owned(),
+                        task_id: "t-qrevw".to_owned(),
+                        assignment_id: "a-qrevw".to_owned(),
+                        worker_tab_id: tb.tab_id.clone(),
+                        work_kind: WorkKind::CodeChange,
+                        summary: "seed for queued review worker check".to_owned(),
+                        claimed_caller_tab_id: None,
+                        now_ms: 1_000,
+                    },
+                )
+                .expect("assign");
+            let rev = code_rev(repo.path(), "feat/qrevw", &sha);
+            let rev_key = rev.key();
+            service
+                .submit_report(
+                    &worker_caller(&ws, tb, Some(repo.path())),
+                    SubmitReportRequest {
+                        idempotency_key: "s-qrevw".to_owned(),
+                        task_id: "t-qrevw".to_owned(),
+                        assignment_id: "a-qrevw".to_owned(),
+                        delivery_id: "d-qrevw".to_owned(),
+                        report_kind: ReportKind::Delivery,
+                        checked_revision: rev,
+                        pr_hint: None,
+                        checks: vec![],
+                        evidence_refs: vec![],
+                        unverified_parts: vec![],
+                        summary: "submitted delivery".to_owned(),
+                        claimed_caller_tab_id: None,
+                        now_ms: 2_000,
+                    },
+                )
+                .expect("submit");
+
+            let (start_tx, start_rx) = mpsc::channel::<()>();
+            let (queued_tx, queued_rx) = mpsc::channel::<()>();
+            service.store().set_on_write_enter(move || {
+                queued_tx
+                    .send(())
+                    .expect("signal review queued on task lock");
+            });
+
+            let svc_review = Arc::clone(&service);
+            let ws_review = ws.clone();
+            let rev_key_thread = rev_key.clone();
+            let other_root = other_repo.path().to_path_buf();
+            let review_result = std::thread::scope(|s| {
+                let handle = s.spawn(move || {
+                    start_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("wait for lock holder");
+                    svc_review.review_delivery(
+                        &console_caller(&ws_review, console_id),
+                        ReviewRequest {
+                            idempotency_key: "r-qrevw-race".to_owned(),
+                            decision_id: "dec-qrevw-race".to_owned(),
+                            task_id: "t-qrevw".to_owned(),
+                            assignment_id: "a-qrevw".to_owned(),
+                            delivery_id: "d-qrevw".to_owned(),
+                            reviewed_revision_key: rev_key_thread,
+                            verdict,
+                            reason_code: "check".to_owned(),
+                            note: "racing review".to_owned(),
+                            current_workspace_console_tab_id: Some(console_id.to_owned()),
+                            claimed_caller_tab_id: None,
+                            now_ms: 3_000,
+                        },
+                    )
+                });
+                service
+                    .store()
+                    .with_serialized_read(|_| {
+                        start_tx.send(()).expect("start queued review");
+                        queued_rx
+                            .recv_timeout(Duration::from_secs(2))
+                            .expect("review reached task lock");
+                        owner.mutate_tab("tab-qrevw", |t| match mutate_kind {
+                            "instance_replaced" => t.live_instance = Some(replacement),
+                            "conversation_changed" => {
+                                if let Some(inst) = &mut t.live_instance {
+                                    inst.conversation_id = Some("conv-qrevw-other".to_owned());
+                                }
+                            }
+                            "reopened" => t.tab_reopen_epoch = 2,
+                            "agent_started_us_changed" => {
+                                if let Some(inst) = &mut t.live_instance {
+                                    inst.agent_started_us += 1;
+                                }
+                            }
+                            "work_root_changed" => t.work_root = other_root,
+                            _ => unreachable!(),
+                        });
+                        Ok(())
+                    })
+                    .expect("hold task lock");
+                handle.join().expect("join review thread")
+            });
+
+            assert!(
+                review_result.is_err(),
+                "case '{verdict_label}/{mutate_kind}' MUST reject review_delivery when worker changed"
+            );
+            let task = service.get_task("default", "t-qrevw").expect("task intact");
+            assert_eq!(
+                task.state,
+                TaskState::Submitted,
+                "case '{verdict_label}/{mutate_kind}'"
+            );
+            assert_eq!(
+                task.latest_decision_id, None,
+                "case '{verdict_label}/{mutate_kind}'"
+            );
+            let delivery = service
+                .store()
+                .get_delivery("default", "d-qrevw")
+                .expect("get delivery")
+                .expect("delivery intact");
+            assert!(
+                !delivery.returned_terminal,
+                "case '{verdict_label}/{mutate_kind}'"
+            );
+            assert_eq!(
+                service
+                    .store()
+                    .get_decision("default", "dec-qrevw-race")
+                    .expect("get decision"),
+                None,
+                "case '{verdict_label}/{mutate_kind}' MUST NOT persist decision"
+            );
+            assert!(
+                !service.store().has_idempotency_key("r-qrevw-race"),
+                "case '{verdict_label}/{mutate_kind}' MUST NOT leave an idempotency record"
+            );
+        }
+    }
+}
+
+#[test]
+fn review_retry_rejects_when_worker_state_changes_with_same_console() {
+    let ws = "ws-qrevw-retry";
+    let console_id = "tab-console";
+    let repo = TempDir::new("qrevw-retry-repo");
+    let other_repo = TempDir::new("qrevw-retry-other");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/qrevw-retry");
+    let (_, _) = init_repo_with_feature_branch(other_repo.path(), "feat/qrevw-retry");
+    let tb = binding(
+        "tab-qrevw-retry",
+        AgentKind::Agy,
+        706,
+        Some("conv-qrevw-retry"),
+        1,
+        5,
+    );
+    let replacement = instance(AgentKind::Agy, 798, Some("conv-qrevw-retry-new"));
+    let tab = live_tab(ws, console_id, &tb, repo.path(), "feat/qrevw-retry");
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let service = TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&owner) as Arc<dyn LiveTargetResolver>,
+    );
+
+    service
+        .assign_task(
+            &console_caller(ws, console_id),
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: "a-qrevw-retry".to_owned(),
+                task_id: "t-qrevw-retry".to_owned(),
+                assignment_id: "a-qrevw-retry".to_owned(),
+                worker_tab_id: tb.tab_id.clone(),
+                work_kind: WorkKind::CodeChange,
+                summary: "seed for review retry worker check".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("assign");
+    let rev = code_rev(repo.path(), "feat/qrevw-retry", &sha);
+    let rev_key = rev.key();
+    service
+        .submit_report(
+            &worker_caller(ws, tb.clone(), Some(repo.path())),
+            SubmitReportRequest {
+                idempotency_key: "s-qrevw-retry".to_owned(),
+                task_id: "t-qrevw-retry".to_owned(),
+                assignment_id: "a-qrevw-retry".to_owned(),
+                delivery_id: "d-qrevw-retry".to_owned(),
+                report_kind: ReportKind::Delivery,
+                checked_revision: rev,
+                pr_hint: None,
+                checks: vec![],
+                evidence_refs: vec![],
+                unverified_parts: vec![],
+                summary: "submitted".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 2_000,
+            },
+        )
+        .expect("submit");
+
+    let req = ReviewRequest {
+        idempotency_key: "r-qrevw-retry".to_owned(),
+        decision_id: "dec-qrevw-retry".to_owned(),
+        task_id: "t-qrevw-retry".to_owned(),
+        assignment_id: "a-qrevw-retry".to_owned(),
+        delivery_id: "d-qrevw-retry".to_owned(),
+        reviewed_revision_key: rev_key,
+        verdict: ReviewVerdict::Accept,
+        reason_code: "ok".to_owned(),
+        note: "approved".to_owned(),
+        current_workspace_console_tab_id: Some(console_id.to_owned()),
+        claimed_caller_tab_id: None,
+        now_ms: 3_000,
+    };
+    let decision = service
+        .review_delivery(&console_caller(ws, console_id), req.clone())
+        .expect("initial authorized review");
+    assert_eq!(decision.decision_id, "dec-qrevw-retry");
+
+    // 1. Instance replaced.
+    owner.mutate_tab("tab-qrevw-retry", |t| {
+        t.live_instance = Some(replacement);
+    });
+    assert!(
+        service
+            .review_delivery(&console_caller(ws, console_id), req.clone())
+            .is_err(),
+        "review retry MUST reject when worker instance was replaced"
+    );
+    owner.mutate_tab("tab-qrevw-retry", |t| {
+        t.live_instance = Some(tb.instance.clone());
+    });
+
+    // 2. Conversation changed.
+    owner.mutate_tab("tab-qrevw-retry", |t| {
+        if let Some(inst) = &mut t.live_instance {
+            inst.conversation_id = Some("conv-qrevw-other".to_owned());
+        }
+    });
+    assert!(
+        service
+            .review_delivery(&console_caller(ws, console_id), req.clone())
+            .is_err(),
+        "review retry MUST reject when worker conversation changed"
+    );
+    owner.mutate_tab("tab-qrevw-retry", |t| {
+        t.live_instance = Some(tb.instance.clone());
+    });
+
+    // 3. Reopened.
+    owner.mutate_tab("tab-qrevw-retry", |t| t.tab_reopen_epoch = 2);
+    assert!(
+        service
+            .review_delivery(&console_caller(ws, console_id), req.clone())
+            .is_err(),
+        "review retry MUST reject when worker tab reopened"
+    );
+    owner.mutate_tab("tab-qrevw-retry", |t| t.tab_reopen_epoch = 1);
+
+    // 4. Process start time changed.
+    owner.mutate_tab("tab-qrevw-retry", |t| {
+        if let Some(inst) = &mut t.live_instance {
+            inst.agent_started_us += 1;
+        }
+    });
+    assert!(
+        service
+            .review_delivery(&console_caller(ws, console_id), req.clone())
+            .is_err(),
+        "review retry MUST reject when worker agent_started_us changed"
+    );
+    owner.mutate_tab("tab-qrevw-retry", |t| {
+        t.live_instance = Some(tb.instance.clone());
+    });
+
+    // 5. Work root changed.
+    owner.mutate_tab("tab-qrevw-retry", |t| {
+        t.work_root = other_repo.path().to_path_buf();
+    });
+    assert!(
+        service
+            .review_delivery(&console_caller(ws, console_id), req.clone())
+            .is_err(),
+        "review retry MUST reject when worker work_root changed"
+    );
+    owner.mutate_tab("tab-qrevw-retry", |t| {
+        t.work_root = repo.path().to_path_buf();
+    });
+
+    // Positive control: unchanged valid worker & same console still replay cached decision.
+    assert_eq!(
+        service
+            .review_delivery(&console_caller(ws, console_id), req)
+            .expect("valid review retry replays"),
+        decision
+    );
+}
