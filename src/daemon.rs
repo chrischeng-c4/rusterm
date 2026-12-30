@@ -1305,6 +1305,8 @@ struct ManagedSession {
     #[cfg(test)]
     on_confirm_poll_snapshot_hook:
         Mutex<Option<Box<dyn FnOnce(&crate::terminal::LoopStatusSnapshot) + Send>>>,
+    #[cfg(test)]
+    on_delivery_look_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     transport: Arc<InProcessTransport>,
     /// Keeps per-session rate limiters alive until the session is closed.
     _output_limiter: Arc<wake::Limiter>,
@@ -2085,6 +2087,8 @@ impl DaemonState {
             after_enter_submit_hook: Mutex::new(None),
             #[cfg(test)]
             on_confirm_poll_snapshot_hook: Mutex::new(None),
+            #[cfg(test)]
+            on_delivery_look_hook: Mutex::new(None),
             transport,
             _output_limiter: output_limiter,
             _status_limiter: status_limiter,
@@ -2660,13 +2664,15 @@ struct LockedDeliveryTab<'a> {
     to: &'a crate::transport::InProcessTransport,
     half_written: bool,
     delivery_writes: u64,
+    #[cfg(test)]
+    on_look: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl crate::deliver::Tab for LockedDeliveryTab<'_> {
     fn look(&mut self) -> io::Result<crate::transport::Now> {
         let screen = self.to.snapshot();
         let (exit, status) = self.to.program_status();
-        Ok(crate::transport::Now {
+        let now = crate::transport::Now {
             screen,
             exit,
             status,
@@ -2674,7 +2680,12 @@ impl crate::deliver::Tab for LockedDeliveryTab<'_> {
                 .to
                 .user_input_seq()
                 .saturating_add(self.delivery_writes),
-        })
+        };
+        #[cfg(test)]
+        if let Some(hook) = self.on_look.take() {
+            hook();
+        }
+        Ok(now)
     }
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -2870,6 +2881,12 @@ fn run_locked_delivery(
         to: session.transport.as_ref(),
         half_written: session.transport.user_half_written(),
         delivery_writes: 0,
+        #[cfg(test)]
+        on_look: session
+            .on_delivery_look_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(),
     };
     let answer = crate::deliver::try_now(&mut tab, &message);
     let reply = match answer {
@@ -7711,5 +7728,498 @@ mod tests {
             let _keys = port.drain_buffered_human_keys();
             state.shutdown();
         }
+    }
+
+    #[test]
+    fn deliver_message_cancelled_during_read_only_look_before_begin_must_not_send() {
+        run_deliver_message_late_cancel_case("msg-late-cancel", true);
+    }
+
+    #[test]
+    fn deliver_message_with_read_only_look_hook_without_cancel_delivers_once() {
+        run_deliver_message_late_cancel_case("msg-late-ok", false);
+    }
+
+    fn run_deliver_message_late_cancel_case(label: &str, cancel_at_look: bool) {
+        let capture = CaptureFile::new(label);
+        let state = Arc::new(DaemonState::new());
+        let info = spawn_empty_msg_capture_box(&state, &capture);
+        let session = state.get_managed(info.id).expect("session");
+        let (sock_guard, stop, server) =
+            spawn_test_daemon_socket(Arc::clone(&state), &format!("{label}-srv"));
+
+        let call = crate::control::Call::default();
+        let look_fired = Arc::new(AtomicBool::new(false));
+        let look_fired_hook = Arc::clone(&look_fired);
+        let call_hook = call.clone();
+        *session
+            .on_delivery_look_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move || {
+            look_fired_hook.store(true, Ordering::Release);
+            if cancel_at_look {
+                // Cancel original Call during daemon's read-only `tab.look()`,
+                // before `deliver.rs` / `deliver_agent.rs` reaches its first
+                // irreversible `call.begin()`.
+                call_hook.test_cancel();
+            }
+        }));
+
+        let client = Arc::new(
+            crate::daemon_client::DaemonClient::connect_any_version(&sock_guard.sock)
+                .expect("connect late-cancel client"),
+        );
+        let queue = crate::tab_input::Queue::new(&client, info.id, Arc::new(NoopTabHeard));
+        let seq_before = state.get_transport(info.id).expect("t").user_input_seq();
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let msg = crate::deliver::Message {
+            text: "MSG".into(),
+            paste: false,
+            call,
+            came: Instant::now() - Duration::from_secs(1),
+            whom: crate::deliver::For::Anyone,
+            met: Default::default(),
+        };
+        queue
+            .put(crate::tab_input::Change::Message {
+                message: msg,
+                reply: reply_tx,
+            })
+            .expect("enqueue Change::Message");
+
+        let ans = reply_rx
+            .recv_timeout(Duration::from_secs(4))
+            .expect("late-cancel reply");
+        let expected = b"\x1b[200~MSG\x1b[201~\r";
+        let received = if cancel_at_look {
+            capture.wait_for_len(1, Duration::from_millis(200))
+        } else {
+            capture.wait_for_len(expected.len(), Duration::from_secs(2))
+        };
+        let seq_after = state.get_transport(info.id).expect("t").user_input_seq();
+
+        drop(queue);
+        drop(client);
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+        state.shutdown();
+        drop(sock_guard);
+
+        assert!(
+            look_fired.load(Ordering::Acquire),
+            "on_delivery_look_hook must have fired inside LockedDeliveryTab::look"
+        );
+        assert_eq!(seq_after, seq_before);
+        if cancel_at_look {
+            assert!(
+                matches!(
+                    ans,
+                    crate::deliver::Answer::Not {
+                        why: crate::deliver::Why::Gone,
+                        ..
+                    }
+                ) && received.is_empty(),
+                "Call cancelled during daemon read-only look() before first begin() must return Why::Gone and send 0 bytes (ans={ans:?}, received_len={})",
+                received.len()
+            );
+        } else {
+            assert_eq!(
+                ans,
+                crate::deliver::Answer::Sent(crate::deliver::Draft::None)
+            );
+            assert_eq!(received, expected);
+        }
+    }
+
+    #[test]
+    fn deliver_message_client_must_not_send_require_auth_without_explicit_auth_capability() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!("/tmp/rla-{}-{n}", std::process::id()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("create 0700 auth-cap dir");
+        let sock_guard = SocketDirGuard {
+            sock: dir.join("d.sock"),
+            dir,
+        };
+        let listener = UnixListener::bind(&sock_guard.sock).expect("bind auth-cap mock");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking auth-cap mock");
+
+        let saw_require_auth = Arc::new(AtomicBool::new(false));
+        let saw_hello_loop_gate = Arc::new(AtomicBool::new(false));
+        let saw_auth_srv = Arc::clone(&saw_require_auth);
+        let saw_loop_srv = Arc::clone(&saw_hello_loop_gate);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let outer_deadline = Instant::now() + Duration::from_secs(5);
+        let srv = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_srv.load(Ordering::Acquire) && Instant::now() < outer_deadline {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let saw_auth_w = Arc::clone(&saw_auth_srv);
+                        let saw_loop_w = Arc::clone(&saw_loop_srv);
+                        let stop_w = Arc::clone(&stop_srv);
+                        workers.push(thread::spawn(move || {
+                            let Ok(mut writer) = stream.try_clone() else {
+                                return;
+                            };
+                            let mut reader = BufReader::new(stream);
+                            let mut line = String::new();
+                            while !stop_w.load(Ordering::Acquire) && Instant::now() < outer_deadline
+                            {
+                                match reader.read_line(&mut line) {
+                                    Ok(0) => break,
+                                    Ok(_) => {
+                                        let trimmed = line.trim_end();
+                                        if trimmed.contains(r#""op":"hello""#) {
+                                            // Older peer advertising ONLY `supports_atomic_delivery: true`
+                                            // without an explicit auth-protocol capability field.
+                                            let hello_json = format!(
+                                                "{{\"kind\":\"hello\",\"protocol_version\":{DAEMON_PROTOCOL_VERSION},\"daemon_pid\":77,\"uptime_secs\":1,\"session_count\":1,\"supports_atomic_delivery\":true,\"supports_loop_gate\":false}}\n"
+                                            );
+                                            if let Ok(DaemonResponse::Hello(info)) =
+                                                serde_json::from_str::<DaemonResponse>(&hello_json)
+                                            {
+                                                if info.supports_loop_gate {
+                                                    saw_loop_w.store(true, Ordering::Release);
+                                                }
+                                            }
+                                            if writer.write_all(hello_json.as_bytes()).is_err()
+                                                || writer.flush().is_err()
+                                            {
+                                                break;
+                                            }
+                                        } else if trimmed.contains(r#""op":"deliver_message""#) {
+                                            if trimmed.contains(r#""require_auth":true"#) {
+                                                saw_auth_w.store(true, Ordering::Release);
+                                            }
+                                            // Simulate an older peer that ignores `require_auth`
+                                            // and replies directly without `DeliveryReady`.
+                                            let reply = DaemonResponse::Delivery(DeliveryReply {
+                                                sent: true,
+                                                stashed: false,
+                                                busy: false,
+                                                draft: Some("none".into()),
+                                                reason: None,
+                                            });
+                                            if write_json_line(&mut writer, &reply).is_err() {
+                                                break;
+                                            }
+                                        } else if write_json_line(&mut writer, &DaemonResponse::Ok)
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        line.clear();
+                                    }
+                                    Err(e)
+                                        if e.kind() == io::ErrorKind::WouldBlock
+                                            || e.kind() == io::ErrorKind::TimedOut =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let client = Arc::new(
+            crate::daemon_client::DaemonClient::connect_any_version(&sock_guard.sock)
+                .expect("connect auth-cap client"),
+        );
+        let remote = crate::daemon_client::DaemonSessionTransport::unread(client, 1, None);
+        let msg = crate::deliver::Message {
+            text: "MSG".into(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now() - Duration::from_secs(1),
+            whom: crate::deliver::For::Anyone,
+            met: Default::default(),
+        };
+        let _ans = remote.deliver(msg);
+
+        stop.store(true, Ordering::Release);
+        drop(remote);
+        let _ = srv.join();
+        drop(sock_guard);
+
+        assert!(
+            !saw_hello_loop_gate.load(Ordering::Acquire),
+            "peer without auth capability must keep supports_loop_gate=false"
+        );
+        assert!(
+            !saw_require_auth.load(Ordering::Acquire),
+            "client must NOT blindly send require_auth:true to a peer that only advertised supports_atomic_delivery without an explicit auth-protocol capability"
+        );
+    }
+
+    #[test]
+    fn deliver_message_drop_final_reply_after_ready_and_proceed_returns_unknown_without_retry() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let capture = CaptureFile::new("msg-drop-final");
+        let state = Arc::new(DaemonState::new());
+        let info = spawn_empty_msg_capture_box(&state, &capture);
+        let (real_guard, real_stop, real_server) =
+            spawn_test_daemon_socket(Arc::clone(&state), "msg-drop-final-real");
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!("/tmp/rlf-{}-{n}", std::process::id()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("create 0700 drop-final proxy dir");
+        let proxy_guard = SocketDirGuard {
+            sock: dir.join("p.sock"),
+            dir,
+        };
+        let listener = UnixListener::bind(&proxy_guard.sock).expect("bind drop-final proxy");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking drop-final proxy");
+
+        let deliver_count = Arc::new(AtomicU64::new(0));
+        let saw_ready = Arc::new(AtomicBool::new(false));
+        let saw_proceed = Arc::new(AtomicBool::new(false));
+        let saw_upstream_sent = Arc::new(AtomicBool::new(false));
+
+        let dc_srv = Arc::clone(&deliver_count);
+        let sr_srv = Arc::clone(&saw_ready);
+        let sp_srv = Arc::clone(&saw_proceed);
+        let ss_srv = Arc::clone(&saw_upstream_sent);
+        let proxy_stop = Arc::new(AtomicBool::new(false));
+        let proxy_stop_srv = Arc::clone(&proxy_stop);
+        let real_sock = real_guard.sock.clone();
+        let outer_deadline = Instant::now() + Duration::from_secs(8);
+
+        let proxy = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !proxy_stop_srv.load(Ordering::Acquire) && Instant::now() < outer_deadline {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        let Ok(upstream) = UnixStream::connect(&real_sock) else {
+                            continue;
+                        };
+                        let _ = client.set_nonblocking(false);
+                        let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+                        let _ = client.set_write_timeout(Some(Duration::from_secs(3)));
+                        let _ = upstream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = upstream.set_write_timeout(Some(Duration::from_secs(3)));
+                        let dc = Arc::clone(&dc_srv);
+                        let sr = Arc::clone(&sr_srv);
+                        let sp = Arc::clone(&sp_srv);
+                        let ss = Arc::clone(&ss_srv);
+                        let stop_w = Arc::clone(&proxy_stop_srv);
+                        workers.push(thread::spawn(move || {
+                            let Ok(client_clone) = client.try_clone() else {
+                                return;
+                            };
+                            let Ok(upstream_clone) = upstream.try_clone() else {
+                                return;
+                            };
+                            let mut requests = BufReader::new(client_clone);
+                            let mut answers = BufReader::new(upstream_clone);
+                            let (mut client, mut upstream) = (client, upstream);
+                            let (mut req_line, mut resp_line) = (String::new(), String::new());
+                            while !stop_w.load(Ordering::Acquire) && Instant::now() < outer_deadline
+                            {
+                                match requests.read_line(&mut req_line) {
+                                    Ok(0) => break,
+                                    Ok(_) => {
+                                        let is_deliver =
+                                            req_line.contains(r#""op":"deliver_message""#);
+                                        if is_deliver {
+                                            dc.fetch_add(1, Ordering::AcqRel);
+                                        }
+                                        if upstream.write_all(req_line.as_bytes()).is_err()
+                                            || upstream.flush().is_err()
+                                        {
+                                            break;
+                                        }
+                                        match answers.read_line(&mut resp_line) {
+                                            Ok(0) => break,
+                                            Ok(_) => {
+                                                if resp_line.contains(r#""kind":"delivery_ready""#)
+                                                {
+                                                    sr.store(true, Ordering::Release);
+                                                    // Forward DeliveryReady to client.
+                                                    if client
+                                                        .write_all(resp_line.as_bytes())
+                                                        .is_err()
+                                                        || client.flush().is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                    // Read client's DeliveryDecision and forward it.
+                                                    let mut dec_line = String::new();
+                                                    let dec_ok = loop {
+                                                        if stop_w.load(Ordering::Acquire)
+                                                            || Instant::now() >= outer_deadline
+                                                        {
+                                                            break false;
+                                                        }
+                                                        match requests.read_line(&mut dec_line) {
+                                                            Ok(0) => break false,
+                                                            Ok(_) => break true,
+                                                            Err(e)
+                                                                if e.kind()
+                                                                    == io::ErrorKind::WouldBlock
+                                                                    || e.kind()
+                                                                        == io::ErrorKind::TimedOut =>
+                                                            {
+                                                                continue;
+                                                            }
+                                                            Err(_) => break false,
+                                                        }
+                                                    };
+                                                    if !dec_ok {
+                                                        break;
+                                                    }
+                                                    if dec_line.contains(r#""proceed":true"#) {
+                                                        sp.store(true, Ordering::Release);
+                                                    }
+                                                    if upstream
+                                                        .write_all(dec_line.as_bytes())
+                                                        .is_err()
+                                                        || upstream.flush().is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                    // Read real daemon's final Delivery reply,
+                                                    // verify it succeeded, then DROP ONLY it.
+                                                    let mut final_line = String::new();
+                                                    if let Ok(n) =
+                                                        answers.read_line(&mut final_line)
+                                                    {
+                                                        if n > 0
+                                                            && final_line.contains(r#""sent":true"#)
+                                                        {
+                                                            ss.store(true, Ordering::Release);
+                                                        }
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                            Err(_) => break,
+                                        }
+                                        if client.write_all(resp_line.as_bytes()).is_err()
+                                            || client.flush().is_err()
+                                        {
+                                            break;
+                                        }
+                                        req_line.clear();
+                                        resp_line.clear();
+                                    }
+                                    Err(e)
+                                        if e.kind() == io::ErrorKind::WouldBlock
+                                            || e.kind() == io::ErrorKind::TimedOut =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let client = Arc::new(
+            crate::daemon_client::DaemonClient::connect_any_version(&proxy_guard.sock)
+                .expect("connect drop-final client"),
+        );
+        let queue = crate::tab_input::Queue::new(&client, info.id, Arc::new(NoopTabHeard));
+        let seq_before = state.get_transport(info.id).expect("t").user_input_seq();
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let msg = crate::deliver::Message {
+            text: "MSG".into(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now() - Duration::from_secs(1),
+            whom: crate::deliver::For::Anyone,
+            met: Default::default(),
+        };
+        queue
+            .put(crate::tab_input::Change::Message {
+                message: msg,
+                reply: reply_tx,
+            })
+            .expect("enqueue drop-final Change::Message");
+
+        let ans = reply_rx
+            .recv_timeout(Duration::from_secs(4))
+            .expect("drop-final reply");
+        let expected = b"\x1b[200~MSG\x1b[201~\r";
+        let received = capture.wait_for_len(expected.len(), Duration::from_secs(2));
+        let seq_after = state.get_transport(info.id).expect("t").user_input_seq();
+
+        drop(queue);
+        drop(client);
+        proxy_stop.store(true, Ordering::Release);
+        let _ = proxy.join();
+        real_stop.store(true, Ordering::Release);
+        let _ = real_server.join();
+        state.shutdown();
+        drop(proxy_guard);
+        drop(real_guard);
+
+        assert!(
+            saw_ready.load(Ordering::Acquire),
+            "proxy must have forwarded DeliveryReady"
+        );
+        assert!(
+            saw_proceed.load(Ordering::Acquire),
+            "proxy must have forwarded DeliveryDecision(proceed: true)"
+        );
+        assert!(
+            saw_upstream_sent.load(Ordering::Acquire),
+            "real daemon must have completed paste+Enter with sent: true"
+        );
+        assert_eq!(
+            deliver_count.load(Ordering::Acquire),
+            1,
+            "DeliverMessage MUST NOT be retried after final reply is dropped"
+        );
+        assert!(
+            matches!(
+                ans,
+                crate::deliver::Answer::Not {
+                    why: crate::deliver::Why::Unknown,
+                    stashed: false
+                }
+            ),
+            "dropped final reply after Ready+Proceed must return Why::Unknown (got {ans:?})"
+        );
+        assert_eq!(received, expected, "PTY must receive exact MSG+CR once");
+        assert_eq!(seq_after, seq_before);
     }
 }
