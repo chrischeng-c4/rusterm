@@ -9785,3 +9785,316 @@ fn assign_rejects_regressing_generation_after_higher_generation_recorded() {
         "regressing gen 1 MUST NOT overwrite latest_task_for_tab"
     );
 }
+
+struct SnapshotThenMutateResolver {
+    owner: Arc<FakeTerminalOwner>,
+    on_first_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl SnapshotThenMutateResolver {
+    fn new(owner: Arc<FakeTerminalOwner>) -> Self {
+        Self {
+            owner,
+            on_first_lookup: Mutex::new(None),
+        }
+    }
+
+    fn arm(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.on_first_lookup.lock().expect("hook lock") = Some(Box::new(hook));
+    }
+}
+
+impl LiveTargetResolver for SnapshotThenMutateResolver {
+    fn lookup_live_target(
+        &self,
+        profile_id: &str,
+        workspace_key: &str,
+        tab_id: &str,
+    ) -> Option<LiveTargetState> {
+        // First capture the real valid snapshot from owner.
+        let captured = self
+            .owner
+            .lookup_live_target(profile_id, workspace_key, tab_id);
+        let hook = self.on_first_lookup.lock().expect("hook lock").take();
+        if let Some(cb) = hook {
+            cb();
+        }
+        // Return the captured snapshot on that call; all subsequent calls read real latest state.
+        captured
+    }
+}
+
+#[test]
+fn assign_rechecks_live_authority_before_commit_after_initial_lookup() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let ws = "ws-tx-assign";
+    let old_console = "tab-console-old";
+    let new_console = "tab-console-new";
+    let repo = TempDir::new("tx-assign-repo");
+    fs::set_permissions(repo.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let (_, _) = init_repo_with_feature_branch(repo.path(), "feat/tx-assign");
+    let tb = binding("tab-txa", AgentKind::Claude, 971, Some("conv-txa"), 1, 5);
+    let tab = live_tab(ws, old_console, &tb, repo.path(), "feat/tx-assign");
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let resolver = Arc::new(SnapshotThenMutateResolver::new(Arc::clone(&owner)));
+    let service = TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&resolver) as Arc<dyn LiveTargetResolver>,
+    );
+
+    // Positive control: hook runs without mutating authority -> assign succeeds.
+    resolver.arm(|| {});
+    service
+        .assign_task(
+            &console_caller(ws, old_console),
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: "txa-ok".to_owned(),
+                task_id: "t-txa-ok".to_owned(),
+                assignment_id: "a-txa-ok".to_owned(),
+                worker_tab_id: "tab-txa".to_owned(),
+                work_kind: WorkKind::CodeChange,
+                summary: "valid control assign".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("unchanged authority must allow assign");
+
+    // Negative: console switches on real owner between initial lookup and commit.
+    let mut tb2 = tb;
+    tb2.task_generation = 2;
+    let owner_mut = Arc::clone(&owner);
+    resolver.arm(move || {
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                owner_mut.mutate_tab("tab-txa", |t| {
+                    t.workspace_console_tab_id = Some(new_console.to_owned());
+                });
+                done_tx.send(()).expect("signal owner mutated");
+            });
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wait for owner mutation");
+        });
+    });
+
+    let res = service.assign_task(
+        &console_caller(ws, old_console),
+        &worker_target(ws, &tb2.tab_id, Some(tb2.clone()), Some(repo.path())),
+        AssignRequest {
+            idempotency_key: "txa-race".to_owned(),
+            task_id: "t-txa-race".to_owned(),
+            assignment_id: "a-txa-race".to_owned(),
+            worker_tab_id: "tab-txa".to_owned(),
+            work_kind: WorkKind::CodeChange,
+            summary: "assign committed after authority changed".to_owned(),
+            claimed_caller_tab_id: None,
+            now_ms: 2_000,
+        },
+    );
+    assert!(
+        res.is_err(),
+        "assign_task MUST re-verify live authority before commit when console changed mid-tx"
+    );
+    assert_eq!(
+        service.get_task("default", "t-txa-race"),
+        Err(ReceiptError::NotFound)
+    );
+    assert!(!service.store().has_idempotency_key("txa-race"));
+}
+
+#[test]
+fn submit_rechecks_live_authority_before_commit_after_initial_lookup() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let ws = "ws-tx-submit";
+    let console_id = "tab-console";
+    let repo = TempDir::new("tx-submit-repo");
+    fs::set_permissions(repo.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/tx-submit");
+    let tb = binding("tab-txs", AgentKind::Agy, 972, Some("conv-txs"), 1, 5);
+    let tab = live_tab(ws, console_id, &tb, repo.path(), "feat/tx-submit");
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let resolver = Arc::new(SnapshotThenMutateResolver::new(Arc::clone(&owner)));
+    let service = TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&resolver) as Arc<dyn LiveTargetResolver>,
+    );
+
+    service
+        .assign_task(
+            &console_caller(ws, console_id),
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: "txs-a".to_owned(),
+                task_id: "t-txs".to_owned(),
+                assignment_id: "a-txs".to_owned(),
+                worker_tab_id: "tab-txs".to_owned(),
+                work_kind: WorkKind::CodeChange,
+                summary: "seed for submit pre-commit check".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("assign");
+
+    // Advance input_seq on real owner between initial lookup and commit.
+    let owner_mut = Arc::clone(&owner);
+    resolver.arm(move || {
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                owner_mut.mutate_tab("tab-txs", |t| {
+                    t.input_seq = 6;
+                });
+                done_tx.send(()).expect("signal input_seq mutated");
+            });
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wait for input_seq mutation");
+        });
+    });
+
+    let res = service.submit_report(
+        &worker_caller(ws, tb, Some(repo.path())),
+        SubmitReportRequest {
+            idempotency_key: "txs-s-race".to_owned(),
+            task_id: "t-txs".to_owned(),
+            assignment_id: "a-txs".to_owned(),
+            delivery_id: "d-txs-race".to_owned(),
+            report_kind: ReportKind::Delivery,
+            checked_revision: code_rev(repo.path(), "feat/tx-submit", &sha),
+            pr_hint: None,
+            checks: vec![],
+            evidence_refs: vec![],
+            unverified_parts: vec![],
+            summary: "submit committed after input_seq changed".to_owned(),
+            claimed_caller_tab_id: None,
+            now_ms: 2_000,
+        },
+    );
+    assert!(
+        res.is_err(),
+        "submit_report MUST re-verify live input_seq before commit when owner changed mid-tx"
+    );
+    assert_eq!(
+        service
+            .store()
+            .get_delivery("default", "d-txs-race")
+            .expect("get delivery"),
+        None
+    );
+    assert!(!service.store().has_idempotency_key("txs-s-race"));
+}
+
+#[test]
+fn review_rechecks_live_authority_before_commit_after_initial_lookup() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let ws = "ws-tx-review";
+    let console_id = "tab-console";
+    let repo = TempDir::new("tx-review-repo");
+    fs::set_permissions(repo.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let (_, sha) = init_repo_with_feature_branch(repo.path(), "feat/tx-review");
+    let tb = binding("tab-txr", AgentKind::Codex, 973, Some("conv-txr-old"), 1, 5);
+    let replacement = instance(AgentKind::Codex, 979, Some("conv-txr-new"));
+    let tab = live_tab(ws, console_id, &tb, repo.path(), "feat/tx-review");
+    let owner = Arc::new(FakeTerminalOwner::new(vec![tab], Vec::new()));
+    let resolver = Arc::new(SnapshotThenMutateResolver::new(Arc::clone(&owner)));
+    let service = TaskReceiptService::new_with_live_resolver(
+        LockQueuedFakeStore::new(),
+        Arc::clone(&resolver) as Arc<dyn LiveTargetResolver>,
+    );
+
+    service
+        .assign_task(
+            &console_caller(ws, console_id),
+            &worker_target(ws, &tb.tab_id, Some(tb.clone()), Some(repo.path())),
+            AssignRequest {
+                idempotency_key: "txr-a".to_owned(),
+                task_id: "t-txr".to_owned(),
+                assignment_id: "a-txr".to_owned(),
+                worker_tab_id: "tab-txr".to_owned(),
+                work_kind: WorkKind::CodeChange,
+                summary: "seed for review pre-commit check".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 1_000,
+            },
+        )
+        .expect("assign");
+    let rev = code_rev(repo.path(), "feat/tx-review", &sha);
+    let rev_key = rev.key();
+    service
+        .submit_report(
+            &worker_caller(ws, tb, Some(repo.path())),
+            SubmitReportRequest {
+                idempotency_key: "txr-s".to_owned(),
+                task_id: "t-txr".to_owned(),
+                assignment_id: "a-txr".to_owned(),
+                delivery_id: "d-txr".to_owned(),
+                report_kind: ReportKind::Delivery,
+                checked_revision: rev,
+                pr_hint: None,
+                checks: vec![],
+                evidence_refs: vec![],
+                unverified_parts: vec![],
+                summary: "submitted".to_owned(),
+                claimed_caller_tab_id: None,
+                now_ms: 2_000,
+            },
+        )
+        .expect("submit");
+
+    // Replace live instance on real owner between initial lookup and commit.
+    let owner_mut = Arc::clone(&owner);
+    resolver.arm(move || {
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                owner_mut.mutate_tab("tab-txr", |t| {
+                    t.live_instance = Some(replacement);
+                });
+                done_tx.send(()).expect("signal instance replaced");
+            });
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wait for instance replacement");
+        });
+    });
+
+    let res = service.review_delivery(
+        &console_caller(ws, console_id),
+        ReviewRequest {
+            idempotency_key: "txr-r-race".to_owned(),
+            decision_id: "dec-txr-race".to_owned(),
+            task_id: "t-txr".to_owned(),
+            assignment_id: "a-txr".to_owned(),
+            delivery_id: "d-txr".to_owned(),
+            reviewed_revision_key: rev_key,
+            verdict: ReviewVerdict::Accept,
+            reason_code: "ok".to_owned(),
+            note: "review committed after instance replaced".to_owned(),
+            current_workspace_console_tab_id: Some(console_id.to_owned()),
+            claimed_caller_tab_id: None,
+            now_ms: 3_000,
+        },
+    );
+    assert!(
+        res.is_err(),
+        "review_delivery MUST re-verify live instance before commit when owner changed mid-tx"
+    );
+    assert_eq!(
+        service
+            .store()
+            .get_decision("default", "dec-txr-race")
+            .expect("get decision"),
+        None
+    );
+    assert!(!service.store().has_idempotency_key("txr-r-race"));
+}
