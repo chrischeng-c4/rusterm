@@ -82,6 +82,42 @@ fn root_init_lock(dir: &Path) -> Arc<Mutex<()>> {
     )
 }
 
+fn acquire_root_init_lock<'a>(
+    #[cfg(test)] dir: &Path,
+    init_lock: &'a Mutex<()>,
+    timeout: std::time::Duration,
+    cancel: Option<&CancelFlag>,
+) -> Result<std::sync::MutexGuard<'a, ()>, MailboxError> {
+    let deadline = std::time::Instant::now() + timeout;
+    #[cfg(test)]
+    let mut fired_wait_hook = false;
+    loop {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(MailboxError::Cancelled {
+                message: "mailbox request cancelled while waiting for store initialization".into(),
+            });
+        }
+        match init_lock.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                if !fired_wait_hook {
+                    fired_wait_hook = true;
+                    tests::fire_same_root_init_wait_hook(dir);
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(MailboxError::Busy {
+                        message: "timed out waiting for store initialization lock".into(),
+                    });
+                }
+                thread::sleep(remaining.min(std::time::Duration::from_millis(20)));
+            }
+        }
+    }
+}
+
 /// Resolves or initializes the private `MailboxStore` for `dir` and `channel`.
 pub fn open_or_init_store(dir: PathBuf, channel: &str) -> Result<Arc<MailboxStore>, MailboxError> {
     open_or_init_store_with_cancel(dir, channel, None)
@@ -108,10 +144,15 @@ pub fn open_or_init_store_with_cancel(
             message: "mailbox request cancelled before opening store".into(),
         });
     }
+    let config = MailboxConfig::new(dir.clone(), channel, EngineKind::Rsqlite);
     let init_lock = root_init_lock(&dir);
-    #[cfg(test)]
-    tests::fire_same_root_init_wait_hook(&dir);
-    let _per_root = init_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let _per_root = acquire_root_init_lock(
+        #[cfg(test)]
+        &dir,
+        &init_lock,
+        config.lock_timeout,
+        cancel.as_ref(),
+    )?;
     {
         let reg = store_registry()
             .lock()
@@ -126,7 +167,6 @@ pub fn open_or_init_store_with_cancel(
         });
     }
     ensure_private_dir(&dir)?;
-    let config = MailboxConfig::new(dir.clone(), channel, EngineKind::Rsqlite);
     let mut wait = LockWait::with_timeout(config.lock_timeout);
     if let Some(flag) = cancel {
         wait = wait.with_cancel(flag);
@@ -6323,8 +6363,7 @@ pub(crate) mod tests {
 
         cancel_flag.store(true, Ordering::Release);
         let early = done_rx.recv_timeout(Duration::from_secs(2));
-        let cancelled_while_held =
-            matches!(&early, Ok(Err(msg)) if msg.starts_with("cancelled:"));
+        let cancelled_while_held = matches!(&early, Ok(Err(msg)) if msg.starts_with("cancelled:"));
 
         // Always release lock and join worker before asserting so RED never hangs.
         drop(first_guard);
