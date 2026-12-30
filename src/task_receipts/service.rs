@@ -276,6 +276,14 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                 return serde_json::from_str(&cached).map_err(|_| ReceiptError::StoreCorrupt);
             }
 
+            // Prevent a new assignment from regressing behind the already-recorded latest
+            // task generation for this tab (historical same-key retries return above).
+            if let Some(latest) = snap.latest_task_for_tab(&caller.profile_id, &req.worker_tab_id) {
+                if target_binding.task_generation < latest.binding.task_generation {
+                    return Err(ReceiptError::NotLatestAssignment);
+                }
+            }
+
             let task = TaskRecord {
                 task_id: req.task_id,
                 assignment_id: req.assignment_id,
@@ -413,7 +421,14 @@ impl<S: ReceiptStore> TaskReceiptService<S> {
                 &req.idempotency_key,
                 &fp,
             )? {
-                return serde_json::from_str(&cached).map_err(|_| ReceiptError::StoreCorrupt);
+                let replayed: DeliveryRecord =
+                    serde_json::from_str(&cached).map_err(|_| ReceiptError::StoreCorrupt)?;
+                if replayed.binding.input_seq != live.input_seq
+                    || replayed.binding.input_seq != caller_binding.input_seq
+                {
+                    return Err(ReceiptError::UnknownIdentity);
+                }
+                return Ok(replayed);
             }
 
             // Strict state transitions: multiple independent tasks on the same tab may each submit.

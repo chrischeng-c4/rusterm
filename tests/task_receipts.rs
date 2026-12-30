@@ -8772,6 +8772,7 @@ fn verify_code_delivery_rejects_branch_remote_config_error_and_allows_unset() {
 
     let repo = dir.path().join("repo");
     fs::create_dir_all(&repo).expect("repo dir");
+    fs::create_dir(repo.join(".git")).expect("fixture git marker");
     let sha = "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3";
     let _ = write_stub_script(
         &fake_bin,

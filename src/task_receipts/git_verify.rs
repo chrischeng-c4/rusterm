@@ -1118,30 +1118,29 @@ fn push_unique_reason(reasons: &mut Vec<RetentionReason>, reason: RetentionReaso
     }
 }
 
-fn check_no_symlinked_or_unreadable_dot_git_ancestors(start: &Path) -> Result<bool, ()> {
-    let mut found_dot_git = false;
+fn find_nearest_dot_git_parent(start: &Path) -> Result<Option<PathBuf>, ()> {
     let mut cur = Some(start);
     while let Some(dir) = cur {
         let dot_git = dir.join(".git");
         match fs::symlink_metadata(&dot_git) {
             Ok(meta) if meta.file_type().is_symlink() => return Err(()),
-            Ok(_) => found_dot_git = true,
+            Ok(_) => return Ok(Some(dir.to_path_buf())),
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(_) => return Err(()),
         }
         cur = dir.parent();
     }
-    Ok(found_dot_git)
+    Ok(None)
 }
 
 fn verify_worktree_toplevel_contains(dir: &Path) -> Result<Option<PathBuf>, ()> {
     let canon_dir = fs::canonicalize(dir).map_err(|_| ())?;
-    let found_dot_git = check_no_symlinked_or_unreadable_dot_git_ancestors(&canon_dir)?;
+    let nearest_dot_git_dir = find_nearest_dot_git_parent(&canon_dir)?;
 
     let inside = run_git(&canon_dir, &["rev-parse", "--is-inside-work-tree"]).map_err(|_| ())?;
     if !inside.success {
         let stderr = String::from_utf8_lossy(&inside.stderr).to_ascii_lowercase();
-        if !found_dot_git
+        if nearest_dot_git_dir.is_none()
             && inside.code == Some(128)
             && stderr.starts_with("fatal: not a git repository")
         {
@@ -1162,8 +1161,12 @@ fn verify_worktree_toplevel_contains(dir: &Path) -> Result<Option<PathBuf>, ()> 
         return Err(());
     }
     let canon_top = fs::canonicalize(top_raw).map_err(|_| ())?;
-    // Component-wise containment rejects `core.worktree` redirecting A -> clean B.
-    if !canon_dir.starts_with(&canon_top) {
+    // Require both component-wise containment AND exact match with the nearest `.git`
+    // marker's canonical parent so `core.worktree` cannot redirect A=B/work -> ancestor B.
+    let Some(expected_top) = nearest_dot_git_dir else {
+        return Err(());
+    };
+    if !canon_dir.starts_with(&canon_top) || canon_top != expected_top {
         return Err(());
     }
     Ok(Some(canon_top))
