@@ -120,6 +120,9 @@ impl SessionTransport for FakeTransport {
     fn snapshot(&self) -> Arc<Snapshot> {
         Arc::new(crate::terminal::snapshot_from_vt(80, 24, b""))
     }
+    fn fresh_snapshot(&self) -> std::io::Result<Arc<Snapshot>> {
+        Ok(self.snapshot())
+    }
     fn tail_lines(&self, _: usize) -> Vec<String> {
         Vec::new()
     }
@@ -1864,4 +1867,156 @@ fn review4_6_blocked_retry_checks_box_without_disk_writes_and_backs_off_to_30s()
     assert!(effs
         .iter()
         .any(|e| matches!(e, StepEffect::SaveForHandover(_))));
+}
+
+struct SplitSnapshotTransport {
+    cached: Arc<Snapshot>,
+    fresh: Option<Arc<Snapshot>>,
+    fresh_calls: AtomicUsize,
+}
+
+impl SessionTransport for SplitSnapshotTransport {
+    fn write_user(&self, _: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn send_control_input(&self, _: &str, _: bool) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn resize(&self, _: u16, _: u16, _: u16, _: u16) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn scroll(&self, _: i32) {}
+    fn scroll_to_bottom(&self) {}
+    fn snapshot(&self) -> Arc<Snapshot> {
+        Arc::clone(&self.cached)
+    }
+    fn fresh_snapshot(&self) -> std::io::Result<Arc<Snapshot>> {
+        self.fresh_calls.fetch_add(1, Ordering::AcqRel);
+        self.fresh
+            .clone()
+            .ok_or_else(|| std::io::Error::new(ErrorKind::BrokenPipe, "daemon unavailable"))
+    }
+    fn tail_lines(&self, _: usize) -> Vec<String> {
+        Vec::new()
+    }
+    fn text_between(&self, _: crate::terminal::Position, _: crate::terminal::Position) -> String {
+        String::new()
+    }
+    fn copy_between(
+        &self,
+        _: crate::terminal::Position,
+        _: crate::terminal::Position,
+        done: CopyDone,
+    ) {
+        done(Some(String::new()));
+    }
+    fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
+        (None, None)
+    }
+    fn acknowledge_status(&self) {}
+    fn prompt(&self) -> Prompt {
+        Prompt::Busy
+    }
+    fn type_at_prompt(&self, _: &str) -> std::io::Result<Prompt> {
+        Ok(Prompt::Busy)
+    }
+    fn pid(&self) -> Option<u32> {
+        None
+    }
+    fn terminate(&self) {}
+    fn wait(&self) {}
+    fn user_input_seq(&self) -> u64 {
+        0
+    }
+    fn search(&self, _: &str, done: SearchDone) {
+        done(Some(Vec::new()));
+    }
+    fn scroll_to_match(&self, _: &str, _: SearchMatch) -> Option<SearchMatch> {
+        None
+    }
+    fn clear_scrollback(&self) -> bool {
+        false
+    }
+    fn follow_match(&self, _: &str, _: SearchMatch, done: FollowDone) {
+        done(None);
+    }
+    fn clear_later(&self, done: ClearDone) {
+        done(false);
+    }
+    fn write_checked(&self, _: usize, _: MakeSteps, done: SentDone) -> std::io::Result<()> {
+        done(false);
+        Ok(())
+    }
+    fn deliver(&self, _: Message) -> deliver::Answer {
+        deliver::Answer::Not {
+            why: deliver::Why::NoBox,
+            stashed: false,
+        }
+    }
+    fn hold_input(&self, _: Hold) {}
+    fn drop_input(&self) {}
+    fn flush(&self, _: Instant) -> bool {
+        true
+    }
+    fn logical_line(&self, _: usize) -> Option<LogicalLine> {
+        None
+    }
+    fn set_shown(&self, _: bool) {}
+    fn sync_state(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn is_current(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn review5_1_box_check_uses_fresh_snapshot_not_cached_snapshot() {
+    let line = "─".repeat(80);
+    let empty_box = Arc::new(crate::terminal::snapshot_from_vt(
+        80,
+        24,
+        format!("\x1b[?2004h{line}\r\n> \r\n{line}\r\n? for shortcuts\x1b[2;3H").as_bytes(),
+    ));
+    let draft_box = Arc::new(crate::terminal::snapshot_from_vt(
+        80,
+        24,
+        format!("\x1b[?2004h{line}\r\n> draft\r\n{line}\r\n? for shortcuts\x1b[2;8H").as_bytes(),
+    ));
+
+    // Stale draft cached in window, live box empty -> Empty (unblocks Retry).
+    let cleared = SplitSnapshotTransport {
+        cached: Arc::clone(&draft_box),
+        fresh: Some(Arc::clone(&empty_box)),
+        fresh_calls: AtomicUsize::new(0),
+    };
+    assert_eq!(
+        check_box_from_transport(Program::Agy, &cleared),
+        BoxCheck::Empty
+    );
+    assert_eq!(cleared.fresh_calls.load(Ordering::Acquire), 1);
+
+    // Stale empty cached in window, live box has draft -> HasDraft (keeps Hold).
+    let dirty = SplitSnapshotTransport {
+        cached: Arc::clone(&empty_box),
+        fresh: Some(Arc::clone(&draft_box)),
+        fresh_calls: AtomicUsize::new(0),
+    };
+    assert_eq!(
+        check_box_from_transport(Program::Agy, &dirty),
+        BoxCheck::HasDraft
+    );
+    assert_eq!(dirty.fresh_calls.load(Ordering::Acquire), 1);
+
+    // Transport error -> Unreadable.
+    let failed = SplitSnapshotTransport {
+        cached: Arc::clone(&empty_box),
+        fresh: None,
+        fresh_calls: AtomicUsize::new(0),
+    };
+    assert_eq!(
+        check_box_from_transport(Program::Agy, &failed),
+        BoxCheck::Unreadable
+    );
+    assert_eq!(failed.fresh_calls.load(Ordering::Acquire), 1);
 }

@@ -1601,6 +1601,10 @@ impl SessionTransport for DaemonSessionTransport {
         Arc::clone(&cached)
     }
 
+    fn fresh_snapshot(&self) -> io::Result<Arc<Snapshot>> {
+        self.client.snapshot(self.id).map(Arc::new)
+    }
+
     fn tail_lines(&self, max_lines: usize) -> Vec<String> {
         self.client
             .tail_lines(self.id, max_lines)

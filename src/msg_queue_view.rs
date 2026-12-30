@@ -23,6 +23,8 @@ pub(crate) const LONG_MSG_CHARS: usize = 120;
 pub(crate) const LONG_WAIT_SECS: u64 = 3 * 3600;
 /// Characters shown when a long message is collapsed (roughly 3 lines in 320 px).
 const COLLAPSED_CHARS: usize = 96;
+/// Maximum lines shown when a message preview is collapsed.
+const MAX_PREVIEW_LINES: usize = 3;
 /// Height cap for the scrollable list when many messages are queued.
 const LIST_MAX_HEIGHT: f32 = 280.;
 const DELIVERY_HINT: &str = "Delivered in order after this turn ends.";
@@ -90,16 +92,45 @@ pub(crate) fn waiting_reason(status: Status, has_retry_block: bool) -> &'static 
     }
 }
 
+/// Strips control characters (preserving `\n`) and bidirectional/direction
+/// override characters before displaying queued message text.
+fn sanitize_preview(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    normalized
+        .chars()
+        .filter(|&c| {
+            c == '\n'
+                || (!c.is_control()
+                    && !matches!(
+                        c,
+                        '\u{2028}'
+                            | '\u{2029}'
+                            | '\u{200e}'
+                            | '\u{200f}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}'
+                    ))
+        })
+        .collect()
+}
+
 /// Collapse helper for long messages (pure, character-safe for UTF-8/CJK).
+/// Clamps collapsed previews to at most [`MAX_PREVIEW_LINES`] lines and
+/// [`COLLAPSED_CHARS`] characters, removing control and direction characters.
 pub(crate) fn preview_text(raw: &str, expanded: bool) -> (String, bool) {
-    let total = raw.chars().count();
-    if total <= LONG_MSG_CHARS {
-        return (raw.to_owned(), false);
+    let clean = sanitize_preview(raw);
+    let total_chars = clean.chars().count();
+    let lines: Vec<&str> = clean.split('\n').collect();
+    let is_long = lines.len() > MAX_PREVIEW_LINES || total_chars > LONG_MSG_CHARS;
+    if !is_long || expanded {
+        return (clean, is_long);
     }
-    if expanded {
-        return (raw.to_owned(), true);
-    }
-    let shortened: String = raw.chars().take(COLLAPSED_CHARS).collect();
+    let line_clamped = if lines.len() > MAX_PREVIEW_LINES {
+        lines[..MAX_PREVIEW_LINES].join("\n")
+    } else {
+        clean
+    };
+    let shortened: String = line_clamped.chars().take(COLLAPSED_CHARS).collect();
     (format!("{shortened}…"), true)
 }
 

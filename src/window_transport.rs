@@ -967,6 +967,12 @@ impl SessionTransport for WindowTransport {
         Arc::clone(&lock(&self.mirror.screen))
     }
 
+    /// Asks `rustermd` directly for the live screen (background tabs receive no
+    /// mirror updates).
+    fn fresh_snapshot(&self) -> io::Result<Arc<Snapshot>> {
+        self.client.snapshot(self.id).map(Arc::new)
+    }
+
     /// Asks `rustermd` and waits.
     fn tail_lines(&self, max_lines: usize) -> Vec<String> {
         self.direct.tail_lines(max_lines)

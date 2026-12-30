@@ -492,11 +492,11 @@ fn hold_and_save_failed_reasons_render_without_steer_even_when_empty() {
     for (box_check, expected_text) in [
         (
             crate::msg_queue::BoxCheck::HasDraft,
-            HoldReason::HasDraft.label(),
+            HoldReason::HasDraft.label(false),
         ),
         (
             crate::msg_queue::BoxCheck::Unreadable,
-            HoldReason::Unreadable.label(),
+            HoldReason::Unreadable.label(false),
         ),
     ] {
         let mut app = crate::resume_guard::tests::rusterm(vec![session.clone()]);
@@ -751,6 +751,6 @@ fn hold_label_reflects_whether_a_check_is_scheduled() {
             !empty_reason.contains("30 s"),
             "empty Hold has no 30 s timer: {empty_reason}"
         );
-        assert!(HoldReason::HasDraft.label().contains("30 s"));
+        assert!(HoldReason::HasDraft.label(true).contains("30 s"));
     }
 }

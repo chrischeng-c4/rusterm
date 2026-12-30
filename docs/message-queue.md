@@ -4,7 +4,7 @@ Issue #510.
 
 > **已採用，2026-12-30，擁有者授權 `rusterm:claude:console` 決定。**
 >
-> Approved design: `work/design-510/` at commit `49989de4` (plus long-wait state `10-long-wait.png`). Target Folio location: project **Rusterm Design**, asset `design-rusterm-msg-queue-510`, version `1` (original HTML + PNG previews together). Upload is pending live Folio workspace access details; no upload has been claimed.
+> Approved design revision: commit `49989de4` (plus the long-wait state). Target Folio location: project **Rusterm Design**, asset `design-rusterm-msg-queue-510`, version `1` (original HTML + PNG previews together). Upload is pending live Folio workspace access details; no upload has been claimed.
 
 ## 1. Decisions (2026-12-30)
 
@@ -16,7 +16,7 @@ Fixed by the owner and `rusterm:claude:console` (authorized by the owner on 2026
 - **Quiet outside indicator**: a blue-grey count (`SECONDARY_CONTAINER` `#1e3a4a` / `ON_SECONDARY_CONTAINER` `#cde7f5`) on the tab and Inspector toggle button; amber (`WAITING` `#ffb95f`) stays reserved for questions and permissions waiting on the user.
 - **Decision 1 — Handover batch size**: one message for each end of a turn, first in, first out (FIFO).
 - **Decision 2 — Remove / reorder in Inspector**: not in the first version. The sender can withdraw a message that still waits.
-- **Decision 3 — Restart**: the queue lives in `rustermd`, so a restart of the window keeps it. When `rustermd` ends, a waiting message is reported to the sender as not delivered where possible, never silently as delivered. Lasting storage comes with `#502` (one store for both).
+- **Decision 3 — Restart**: the queue lives in the window and is saved atomically to a `0600` file (`msg-queue-restart.json`) in the channel data dir, so restarting or closing the window keeps waiting messages. In-flight messages across a restart become `failed` (`outcome: unknown`) and are never resent. Lasting shared storage comes with `#502` (one store for both).
 - **Decision 4 — Long turns**: part of the first version. An agent can look at its queue and take the next message by itself between pieces of work. A Codex that sleeps or waits for input inside a persistent turn counts as idle (pending reliable detection measurement; see section 5).
 
 ### Order of the work
@@ -74,11 +74,11 @@ Based on PR **`#507`** (`feat/loop-delivery-397`, head commit **`02e0492b1ca5680
 | `GateDecision` (`Allow { live_job }`, `Wait { reason }`, `Stop { reason }`) | Unified gate verdict. |
 | `DeliveryTicket` (single-use opaque ticket) | Guarantees exact-once delivery across racing turn-end and steer attempts. |
 | `EnterConfirm` (`Confirmed`, `NotSent`, `Unknown`) & `TabTurnBarrier` | Two-phase paste-then-Enter confirmation and per-tab serialization. |
-| `LoopEngine::evaluate_gate`, `begin_delivery`, `finish_delivery_with_confirm` | Reference gate and two-phase transition flow to share once extracted/wired in `rustermd`. |
+| `LoopEngine::evaluate_gate`, `begin_delivery`, `finish_delivery_with_confirm` | Reference gate and two-phase transition flow to share once extracted/wired in the delivery layer. |
 
 ### 4.2 What the message queue must add
 
-- Per-tab FIFO message queue inside `rustermd` (in-memory across window restarts; reports `failed` / not delivered if `rustermd` exits).
+- Per-tab FIFO message queue in the window with atomic `0600` restart persistence (`msg-queue-restart.json`); in-flight messages across a restart are reported `failed` (`outcome: unknown`) and never resent.
 - `msg send` returning `queued` + id immediately; `msg history` status transitions (`queued` → `delivered` / `failed`); sender withdraw while still queued.
 - Human-only GUI steer action (CLI/MCP cannot invoke steer).
 - Agent self-inspect/claim command between tasks (Decision 4), aligned with `#502`'s store.
@@ -106,47 +106,35 @@ Checked read-only against `src/terminal/status.rs`, `src/lib.rs`, `docs/codex.md
 - **Where Rusterm gets `running` today**: `src/terminal/status.rs` parses OSC 7501 (`State::Working`). `shown_state` (`src/lib.rs:385`, mapped at `src/lib.rs:403`) turns `State::Working` directly into `Status::Running`.
 - **What Codex exposes today**: `codex` (0.180.0) natively emits OSC 7501 (`idle`, `working`, `done`, `blocked` with `kind=permission`) and supports hooks (`SessionStart`, `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`). In persistent mode (`/persistent`), the TUI footer shows `∞ Sleeping` (or *Resting*) when pausing to poll without ending the turn.
 - **Can Rusterm reliably distinguish persistent-mode `Sleeping` / `Waiting for user input` today?**: **No reliable signal is confirmed yet.** Neither `src/terminal/status.rs` nor `docs/codex.md` records any OSC 7501 state/sub-kind or hook event that fires when a persistent turn enters `Sleeping` or `Waiting for user input` (matching the 19-hour real case on `#510` where `tab status` stayed `running` while the screen waited for input).
-- **Next step**: console must run a live measurement on Codex persistent mode to verify whether OSC 7501 or a hook distinguishes `Sleeping` / `Waiting for user input` from active `Working`. Until then, do not claim reliable idle detection for persistent-mode Codex; Decision 4 (agent self-inspect/claim) and the visible wait duration (`10-long-wait.png`) cover long turns.
+- **Next step**: console must run a live measurement on Codex persistent mode to verify whether OSC 7501 or a hook distinguishes `Sleeping` / `Waiting for user input` from active `Working`. Until then, do not claim reliable idle detection for persistent-mode Codex; Decision 4 (agent self-inspect/claim) and the visible wait duration cover long turns.
 
 ## 6. Visual and interaction design
 
 Uses the Rusterm Material Dark tokens from `src/look.rs` (`DIALOG` `#14252c`, `SURFACE_HIGH` `#1a2f38`, `SECONDARY_CONTAINER` `#1e3a4a`, `ON_SECONDARY_CONTAINER` `#cde7f5`, `PRIMARY` `#38bdf8`, `DONE` `#4ee6aa`, `ERROR` `#ffb4ab`, `ERROR_CONTAINER` `#4a181c`, `WAITING` `#ffb95f` reserved for questions/permissions).
 
-### 6.1 States in `work/design-510/`
+### 6.1 Visual states
 
-- **Placement (`01-placement-overview.png`, `02-placement-pagebar.png`)**: `Overview` `待送訊息` section vs. crowded 5th page bar tab.
-- **Empty, single, long (`03-states-empty-single-long.png`)**: quiet empty card, single card with `#1`/sender/wait time/text/`插話送出`, and 3-line clamped long card with `展開全文` / `收合`.
-- **Many messages (`04-many-scroll.png`)**: 8+ messages scrolling inside the queue container without pushing away header, status line, page bar, or task summary.
-- **Steer confirmation & outcomes (`05-steer-flow.png`)**: inline card confirmation (`取消` / `確定插話`), `正在送出…` (button disabled), `已交給代理`, and `送出失敗` with reason while keeping the message queued.
-- **Steer unavailable (`06-steer-blocked.png`)**: disabled button with amber reason text only for permission/question; disabled button with plain gray text for user draft (amber reserved for prompts waiting on the user); no button with plain text (`這個代理不支援插話，會在這一輪結束後依序送出。`) for unsupported agents. *(Design note: whether `agy` can be steered is not measured yet; keep that note in docs, not in UI copy.)*
-- **Turn-end handover (`07-turn-end-handover.png`)**: `#1` hands over and leaves the list, `#2` promotes to `#1`.
-- **Long wait inside a long turn (`10-long-wait.png`)**: message waiting `3 小時 12 分` renders calmly with slightly brighter cool slate text (`#cde7f5`) and plain gray note — **no amber**, no blinking, no notification, no focus stealing — so the user can spot a stuck message and steer if desired.
-- **Quiet outside indicators, narrow overlay, keyboard (`08-indicators-and-narrow.png`)**: blue-grey count on tab strip and Inspector toggle; `< 60 cols` right-side overlay (`min(320 px, viewport - 24 px)`) with `返回` and `關閉`, zero terminal PTY resize.
+- **Placement**: `Overview` `待送訊息` section vs. crowded 5th page bar tab.
+- **Empty, single, long**: quiet empty card, single card with `#1`/sender/wait time/text (steer button deferred to Part 3), and 3-line clamped long card with `Show more` / `Show less`.
+- **Many messages**: 8+ messages scrolling inside the queue container without pushing away header, status line, page bar, or task summary.
+- **Steer confirmation & outcomes (Part 3)**: inline card confirmation, sending state (button disabled), handed over, and failure with reason while keeping the message queued.
+- **Steer unavailable (Part 3)**: disabled button with amber reason text only for permission/question; disabled button with plain gray text for user draft (amber reserved for prompts waiting on the user); no button with plain text for unsupported agents. *(Design note: whether `agy` can be steered is not measured yet; keep that note in docs, not in UI copy.)*
+- **Turn-end handover**: `#1` hands over and leaves the list, `#2` promotes to `#1`.
+- **Long wait inside a long turn**: message waiting 3+ hours renders calmly with slightly brighter cool slate text (`#cde7f5`) and plain gray note — **no amber**, no blinking, no notification, no focus stealing — so the user can spot a stuck message.
+- **Quiet outside indicators, narrow overlay, keyboard**: blue-grey count on tab strip, tab picker row, and Inspector toggle; `< 60 cols` right-side overlay (`min(320 px, viewport - 24 px)`) with `Back` and `Close`, zero terminal PTY resize.
 
 ### 6.2 Keyboard and arrival invariants
 
 - Arriving messages **never** steal focus, **never** open a collapsed Inspector, **never** switch tabs or pages, and **never** resize the terminal.
-- Focus order inside Inspector: `返回 / 關閉` → page bar → per-message `展開 / 收合` → `插話送出` → (when open) `取消` / `確定插話`.
+- Focus order inside Inspector: `Back / Close` → page bar → per-message `Show more / Show less` → (Part 3) steer controls.
 - While focus is in the terminal, the queue consumes zero keys.
-- Overlay `Esc` priority (matches `#501`): 1. cancel IME composition → 2. close inline steer confirmation → 3. close overlay and return focus to terminal.
+- Overlay `Esc` priority (matches `#501`): 1. cancel IME composition → 2. close inline steer confirmation (Part 3) → 3. close overlay and return focus to terminal.
 - Explicit exclusions: no priorities, no replies, no search.
 
-## 7. Test checklist (for after `#507` merges)
+## 7. Verification status
 
-| #510 Acceptance Criterion | Test / Verification | File (planned) | Stand-in / Runner |
-|---|---|---|---|
-| Message sent while working waits until turn ends, delivered once (Claude Code, Codex, `agy`) | `queued_message_waits_for_turn_end_and_delivers_once` | `tests/msg_queue_delivery.rs` | Fake agent PTY emitting OSC 7501 `working` → `done` |
-| **Real-agent check (all 3 agents)** | Send while real agent works; verify timing & exact-once arrival | Console manual check | **Console with real `claude`, `codex`, `agy`** |
-| 3 messages from 2 senders arrive in FIFO order, none twice, none lost | `fifo_order_three_messages_two_senders` | `tests/msg_queue_delivery.rs` | Fake agent PTY + two stub senders |
-| Inspector shows sender, text, and order of waiting messages | `inspector_overview_lists_sender_text_order` | `src/inspector_tests.rs` | `weave_desktop::testing::Harness` |
-| Steer hands over exactly the chosen message, once (including race with turn end) | `steer_delivers_chosen_message_once_and_wins_race_safely` | `tests/msg_queue_steer.rs` | Fake gate + barrier forcing simultaneous turn end and steer |
-| Neither CLI nor MCP can steer | `cli_and_mcp_reject_steer_and_now_flag` | `tests/msg_queue_cli.rs` | CLI binary + MCP RPC test client |
-| Tab close or program change never hands message to another program; sender sees `failed` | `tab_close_and_program_change_fail_queued_message` | `tests/msg_queue_lifecycle.rs` | Fake PTY with changing `JobIdentity` / exit |
-| User draft stays intact, including after steering | `user_draft_preserved_after_turn_end_and_steer` | `tests/msg_queue_steer.rs` | Fake agent input box with draft + stash |
-| `msg send` returns `queued` + id; `msg history` tracks `queued` → `delivered` / `failed`; sender withdraw works | `msg_send_history_and_withdraw_states` | `tests/msg_queue_cli.rs` | Isolated test `HOME` + `rustermd` |
-| Blocked states (question, permission, draft) prevent both turn-end and steer | `blocked_states_keep_message_queued_with_reason` | `src/inspector_tests.rs`, `tests/msg_queue_steer.rs` | Fake `QuestionState` / `BoxState::Draft` |
-| Long-wait card shows elapsed time without amber; no focus steal or terminal resize | `long_wait_non_amber_and_no_focus_or_resize` | `src/inspector_tests.rs` | `weave_desktop::testing::Harness` + `capture_extended` |
-| Narrow overlay `Esc` priority (IME → inline confirm → close) | `narrow_overlay_esc_priority_for_steer_confirm` | `src/inspector_tests.rs` | `weave_desktop::testing::Harness` |
-| Codex persistent mode (`Sleeping` / `Waiting for user input`) detection | Measure real OSC 7501 / hook events | Console measurement | **Console with real `codex` `/persistent`** |
-| Whether `agy` can be steered | Measure live steering behavior on `agy` | Console measurement | **Console with real `agy`** |
-| `rusterm help agent`, start text, and docs state that a message waits | `help_text_and_docs_mention_queue_default` | `tests/msg_queue_cli.rs` + doc review | CLI output check |
+- **Unit tests (Part 1 state machine & persistence)**: `src/msg_queue_tests.rs` (single `Phase` enum, pure `step()`, strict delivery deadline + per-try check, `Result`-returning 2 s writer, `Hold` box check, `Hold`/`Retry` backoff and empty-queue silence, restart wake scheduling, single-copy snapshot persistence, capacity enforcement, exhaustive matrix across `Tick`/`Saved`/`Delivered`/`BoxChecked`).
+- **Unit tests (Part 2 Inspector view & count pills)**: `src/msg_queue_view_tests.rs` (tab strip, tab picker, and Inspector toggle pills, empty/many/long states, 3-line & control/direction sanitization, `Hold`/`SaveFailed` reasons, no steer controls/copy).
+- **Integration tests (real window + `rustermd`)**: `tests/message_draft.rs` (idle delivery, busy/waiting/draft queuing, hidden-tab `Retry` and `Hold` live-screen checks), `tests/late_answer.rs`, `tests/cli_mcp.rs` (including `docs/agent-context.md` ≤ 1500 byte check).
+- **Real-agent manual test (ignored)**: `tests/msg_queue_real_agents.rs` (run manually with live Claude Code, Codex, and `agy`).
+- **Still pending (Part 3 / measurements)**: steer button + exact-once turn-end/steer race tests, Codex persistent-mode (`Sleeping` / `Waiting for user input`) detection measurement, and live `agy` steering measurement.

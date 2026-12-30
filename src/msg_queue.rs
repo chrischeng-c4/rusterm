@@ -277,11 +277,19 @@ pub(crate) enum HoldReason {
 }
 
 impl HoldReason {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Unknown => "Previous delivery result unknown — waiting to check the input box.",
-            Self::HasDraft => "Input box still has text — checking again in 30 s.",
-            Self::Unreadable => "Input box cannot be read — checking again in 30 s.",
+    pub(crate) fn label(self, scheduled: bool) -> &'static str {
+        match (self, scheduled) {
+            (Self::Unknown, _) => {
+                "Previous delivery result unknown — waiting to check the input box."
+            }
+            (Self::HasDraft, true) => "Input box still has text — checking again in 30 s.",
+            (Self::HasDraft, false) => {
+                "Input box still has text — paused until a message waits or the agent runs."
+            }
+            (Self::Unreadable, true) => "Input box cannot be read — checking again in 30 s.",
+            (Self::Unreadable, false) => {
+                "Input box cannot be read — paused until a message waits or the agent runs."
+            }
         }
     }
 }
@@ -292,6 +300,18 @@ pub(crate) enum BoxCheck {
     Empty,
     HasDraft,
     Unreadable,
+}
+
+/// Reads the live input box directly from `to.fresh_snapshot()` (never the
+/// cached window mirror). Transport errors map to [`BoxCheck::Unreadable`].
+fn check_box_from_transport(
+    program: Program,
+    to: &dyn crate::transport::SessionTransport,
+) -> BoxCheck {
+    match to.fresh_snapshot() {
+        Ok(screen) => read_box_state(program, &screen),
+        Err(_) => BoxCheck::Unreadable,
+    }
 }
 
 /// Reads whether the agent's input box is readable and empty.
@@ -1259,7 +1279,9 @@ impl MsgQueue {
                 reason: RetryReason::Blocked,
                 ..
             } => Some("Draft or prompt in input box — waiting to retry."),
-            Phase::Hold { reason, .. } => Some(reason.label()),
+            Phase::Hold {
+                deadline, reason, ..
+            } => Some(reason.label(deadline.is_some())),
             Phase::Ready
             | Phase::Saving(_)
             | Phase::HandingOver(_)
@@ -2132,12 +2154,7 @@ impl Rusterm {
         let spawned = std::thread::Builder::new()
             .name("msg-queue-box".into())
             .spawn(move || {
-                let result = if to.sync_state().is_ok() {
-                    let screen = to.snapshot();
-                    read_box_state(program, &screen)
-                } else {
-                    BoxCheck::Unreadable
-                };
+                let result = check_box_from_transport(program, &*to);
                 if let Ok(mut list) = pending_events.lock() {
                     list.push(PendingEvent {
                         tab_id: tab_id_owned,
