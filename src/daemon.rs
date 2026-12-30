@@ -1581,13 +1581,15 @@ struct SubscriberPending {
 }
 
 struct Subscriber {
+    trusted_window: bool,
     pending: Mutex<SubscriberPending>,
     cv: Condvar,
 }
 
 impl Subscriber {
-    fn new() -> Arc<Self> {
+    fn new(trusted_window: bool) -> Arc<Self> {
         Arc::new(Self {
+            trusted_window,
             pending: Mutex::new(SubscriberPending::default()),
             cv: Condvar::new(),
         })
@@ -2722,7 +2724,11 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .filter(|s| s.binding.profile_id == binding.profile && s.tab_id == binding.tab_id)
+            .filter(|s| {
+                s.origin == SessionOrigin::TrustedDirect
+                    && s.binding.profile_id == binding.profile
+                    && s.tab_id == binding.tab_id
+            })
             .cloned()
             .collect();
         if matches.len() == 1 {
@@ -3494,23 +3500,33 @@ impl DaemonState {
     }
 
     fn remove_subscriber(&self, gone: &Arc<Subscriber>) {
-        let no_subscribers = {
+        let no_trusted_subscribers = {
             let mut subs = self
                 .subscribers
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             subs.retain(|sub| !Arc::ptr_eq(sub, gone));
-            subs.is_empty()
+            gone.trusted_window && !subs.iter().any(|sub| sub.trusted_window)
         };
-        if no_subscribers {
-            // Last window subscriber disconnected: fail closed until a fresh
-            // authoritative AskingChanged snapshot arrives.
+        if no_trusted_subscribers {
+            // Last trusted window subscriber disconnected: fail closed until a
+            // fresh authoritative AskingChanged snapshot arrives, even if
+            // unverified raw wire spectators remain connected.
             self.apply_asking_snapshot(None);
         }
     }
 
+    #[cfg(test)]
     fn register_subscriber(&self) -> Arc<Subscriber> {
-        let sub = Subscriber::new();
+        self.register_subscriber_with_trust(true)
+    }
+
+    fn register_wire_subscriber(&self) -> Arc<Subscriber> {
+        self.register_subscriber_with_trust(false)
+    }
+
+    fn register_subscriber_with_trust(&self, trusted_window: bool) -> Arc<Subscriber> {
+        let sub = Subscriber::new(trusted_window);
         self.subscribers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -3778,7 +3794,9 @@ fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
         if matches!(req, DaemonRequest::Subscribe) {
             // Registered first, so that no change after the "ok" goes untold.
             // Only this thread writes, so no push can come before the "ok".
-            let subscriber = state.register_subscriber();
+            // Raw wire subscriptions receive normal push events but do NOT
+            // count as trusted Window sources for loop question-state gates.
+            let subscriber = state.register_wire_subscriber();
             if write_json_line(&mut writer, &DaemonResponse::Ok).is_ok() {
                 let stream = reader.into_inner();
                 // Without a second handle nothing could end the read of the
@@ -4096,6 +4114,21 @@ fn dispatch_request_on_conn_with_peer(
     }
     if let DaemonRequest::LoopList { tab_id } = req {
         return handle_loop_list(state, tab_id, writer, conn_peer);
+    }
+    if let DaemonRequest::SetAutoNudge {
+        global,
+        sessions,
+        judge,
+        asking,
+    } = req
+    {
+        // Unverified raw wire callers may still configure Auto-Ask / judge and
+        // emit AskingChanged for existing listeners, but must not clear or
+        // overwrite loop `question_state` until formal Window authentication exists.
+        state.emit_event(DaemonEvent::AskingChanged { sessions: asking });
+        state.set_judge(judge);
+        state.set_auto_nudge(global, sessions);
+        return DaemonResponse::Ok;
     }
     dispatch_request(state, req)
 }
@@ -5241,7 +5274,7 @@ mod tests {
         ));
 
         // Closed subscriber ignores wake_session / push_telemetry without panicking.
-        let closed = Subscriber::new();
+        let closed = Subscriber::new(true);
         closed.close();
         closed.wake_session(1);
         closed.push_telemetry(TelemetrySnapshot::default());
@@ -14602,8 +14635,8 @@ mod tests {
     }
 
     #[test]
-    fn unverified_set_auto_nudge_with_raw_spectator_cannot_clear_loop_question_state_to_deliverable()
-    {
+    fn unverified_set_auto_nudge_with_raw_spectator_cannot_clear_loop_question_state_to_deliverable(
+    ) {
         run_unverified_set_auto_nudge_case("trust-auto-nudge-spec", true);
     }
 
