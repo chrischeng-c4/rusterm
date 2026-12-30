@@ -152,9 +152,9 @@ pub enum Command {
     Inside {
         json: bool,
     },
-    Mcp,
     /// Send-only MCP stdio server for `agy` tabs (`docs/agy-messaging.md`).
     McpSendOnly,
+    Mcp,
     /// A new worktree, tab and agent (`docs/new-work.md`).
     NewWork {
         request: crate::new_work::Request,
@@ -187,8 +187,8 @@ pub fn maybe_run(args: &[String]) -> Option<i32> {
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
     match parsed {
-        Ok(Command::Mcp) => Some(crate::mcp::run_stdio()),
         Ok(Command::McpSendOnly) => Some(crate::agy_msg_mcp::run_stdio()),
+        Ok(Command::Mcp) => Some(crate::mcp::run_stdio()),
         other => Some(execute_parsed(
             other,
             &socket_path(),
@@ -282,8 +282,8 @@ fn execute_parsed<W: Write, E: Write>(
                 1
             }
         },
-        Ok(Command::Mcp) => crate::mcp::run_stdio(),
         Ok(Command::McpSendOnly) => crate::agy_msg_mcp::run_stdio(),
+        Ok(Command::Mcp) => crate::mcp::run_stdio(),
         Ok(Command::AskHook(args)) => {
             crate::ask::hook::run(socket, &args, &mut io::stdin().lock(), stdout)
         }
