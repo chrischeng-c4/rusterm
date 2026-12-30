@@ -240,6 +240,7 @@ fn every_kind() -> Vec<DaemonResponse> {
             uptime_secs: 1,
             session_count: 1,
             supports_atomic_delivery: false,
+            supports_delivery_auth: false,
             supports_loop_gate: false,
         }),
         DaemonResponse::Status(DaemonStatus {
@@ -691,6 +692,7 @@ fn serving(socket: &Path, line: &Arc<Mutex<String>>) {
                             uptime_secs: 1,
                             session_count: 1,
                             supports_atomic_delivery: false,
+                            supports_delivery_auth: false,
                             supports_loop_gate: false,
                         })),
                         _ => line_of(&DaemonResponse::TailLines {

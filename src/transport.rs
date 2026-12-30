@@ -272,9 +272,11 @@ pub struct InProcessTransport {
     /// The input behind a [`SessionTransport::hold_input`] that goes on.
     held: Arc<Mutex<Option<VecDeque<Later>>>>,
     #[cfg(test)]
-    after_control_paste_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    after_control_paste_hook: Arc<Mutex<Option<AfterControlPasteHook>>>,
 }
 
+#[cfg(test)]
+type AfterControlPasteHook = Box<dyn FnOnce() + Send>;
 type Later = Box<dyn FnOnce(&InProcessTransport) -> io::Result<()> + Send>;
 
 impl InProcessTransport {

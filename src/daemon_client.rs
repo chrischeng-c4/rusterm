@@ -1772,21 +1772,31 @@ impl SessionTransport for DaemonSessionTransport {
                 };
             }
         };
-        if info.supports_atomic_delivery {
-            return match self.client.deliver_message(self.id, &message) {
+        match (info.supports_atomic_delivery, info.supports_delivery_auth) {
+            (true, true) => match self.client.deliver_message(self.id, &message) {
                 Ok(reply) => answer_from_delivery_reply(reply),
                 Err(_) => Answer::Not {
                     why: crate::deliver::Why::Unknown,
                     stashed: false,
                 },
-            };
+            },
+            (false, false) => {
+                // Legacy daemon without `supports_atomic_delivery` or
+                // `supports_delivery_auth`: keep old `msg` path.
+                let mut tab = Direct {
+                    to: self,
+                    half_written: false,
+                };
+                try_now(&mut tab, &message)
+            }
+            // Mixed/incompatible daemon version (e.g. atomic true without explicit
+            // auth capability): fail closed — never send `require_auth: true`
+            // blindly and never fall back to unauthenticated writes.
+            _ => Answer::Not {
+                why: crate::deliver::Why::NoAnswer,
+                stashed: false,
+            },
         }
-        // Legacy daemon without `supports_atomic_delivery`: keep old `msg` path.
-        let mut tab = Direct {
-            to: self,
-            half_written: false,
-        };
-        try_now(&mut tab, &message)
     }
 
     fn hold_input(&self, until: Hold) {
@@ -2101,6 +2111,7 @@ mod tests {
                             session_count: 0,
                             uptime_secs: 0,
                             supports_atomic_delivery: false,
+                            supports_delivery_auth: false,
                             supports_loop_gate: false,
                         });
                         let mut answer = serde_json::to_vec(&hello).expect("json");
@@ -2194,6 +2205,7 @@ mod tests {
                                         uptime_secs: 1,
                                         session_count: 0,
                                         supports_atomic_delivery: false,
+                                        supports_delivery_auth: false,
                                         supports_loop_gate: false,
                                     })
                                 }

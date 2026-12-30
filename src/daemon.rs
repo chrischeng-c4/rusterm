@@ -246,6 +246,11 @@ pub struct HelloInfo {
     /// Older daemons omit this field, defaulting to `false` (legacy `msg` fallback).
     #[serde(default)]
     pub supports_atomic_delivery: bool,
+    /// True when this daemon supports the late same-connection
+    /// `DeliveryReady` -> `DeliveryDecision` authorization handshake.
+    /// Older daemons omit this field, defaulting to `false`.
+    #[serde(default)]
+    pub supports_delivery_auth: bool,
     /// True when this daemon enforces the full shared per-tab loop gate.
     /// Remains `false` until loop scheduling and full gate wiring are complete.
     #[serde(default)]
@@ -1274,6 +1279,9 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
 
 pub type DaemonEventListener = Arc<dyn Fn(DaemonEvent) + Send + Sync>;
 
+#[cfg(test)]
+type ConfirmPollSnapshotHook = Box<dyn FnOnce(&crate::terminal::LoopStatusSnapshot) + Send>;
+
 struct ManagedSession {
     pub binding: crate::profiles::Binding,
     id: SessionId,
@@ -1303,8 +1311,7 @@ struct ManagedSession {
     #[cfg(test)]
     after_enter_submit_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
-    on_confirm_poll_snapshot_hook:
-        Mutex<Option<Box<dyn FnOnce(&crate::terminal::LoopStatusSnapshot) + Send>>>,
+    on_confirm_poll_snapshot_hook: Mutex<Option<ConfirmPollSnapshotHook>>,
     #[cfg(test)]
     on_delivery_look_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     transport: Arc<InProcessTransport>,
@@ -1607,6 +1614,7 @@ impl DaemonState {
             uptime_secs: self.uptime_secs(),
             session_count,
             supports_atomic_delivery: true,
+            supports_delivery_auth: true,
             supports_loop_gate: false,
         }
     }
@@ -2655,6 +2663,15 @@ fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
     }
 }
 
+struct DeliveryAuth<'a> {
+    session: &'a ManagedSession,
+    met: Option<String>,
+    reader: &'a mut BufReader<UnixStream>,
+    writer: &'a mut UnixStream,
+    decision: Option<bool>,
+    post_auth_error: Option<DaemonResponse>,
+}
+
 /// Per-call `deliver::Tab` adapter for atomic `DaemonRequest::DeliverMessage`.
 /// Tracks this adapter's own programmatic writes separately from
 /// `user_input_seq` so `deliver::try_now` accurately detects real human keys
@@ -2664,6 +2681,7 @@ struct LockedDeliveryTab<'a> {
     to: &'a crate::transport::InProcessTransport,
     half_written: bool,
     delivery_writes: u64,
+    auth: Option<DeliveryAuth<'a>>,
     #[cfg(test)]
     on_look: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -2727,6 +2745,62 @@ impl crate::deliver::Tab for LockedDeliveryTab<'_> {
 
     fn front_job(&mut self) -> Option<u32> {
         crate::deliver::agent::front_job(self.to.pid())
+    }
+
+    fn begin_write(&mut self, call: &crate::control::Call) -> bool {
+        let Some(auth) = self.auth.as_mut() else {
+            return call.begin();
+        };
+        if let Some(decided) = auth.decision {
+            return decided;
+        }
+        // Ask the client once on this exact dedicated connection at the first
+        // irreversible write point (after all read-only checks, with no screen
+        // lock held across socket I/O).
+        if write_json_line(auth.writer, &DaemonResponse::DeliveryReady).is_err() {
+            auth.decision = Some(false);
+            return false;
+        }
+        let prev_timeout = auth.reader.get_ref().read_timeout().ok().flatten();
+        let _ = auth
+            .reader
+            .get_ref()
+            .set_read_timeout(Some(AUTH_DECISION_TIMEOUT));
+        let mut line = String::new();
+        let read_res = auth.reader.read_line(&mut line);
+        let _ = auth.reader.get_ref().set_read_timeout(prev_timeout);
+        let proceed = match read_res {
+            Ok(0) | Err(_) => false,
+            Ok(_) => matches!(
+                serde_json::from_str::<DaemonRequest>(line.trim()),
+                Ok(DaemonRequest::DeliveryDecision { proceed: true })
+            ),
+        };
+        if !proceed {
+            auth.decision = Some(false);
+            return false;
+        }
+        // Immediately re-verify closed state and `met` program identity after approval.
+        if auth.session.transport.terminal().input_closed() {
+            auth.post_auth_error = Some(DaemonResponse::Error {
+                message: "terminal input is closed".into(),
+            });
+            auth.decision = Some(false);
+            return false;
+        }
+        if !verify_delivery_met(auth.session, auth.met.as_deref()) {
+            auth.post_auth_error = Some(DaemonResponse::Delivery(DeliveryReply {
+                sent: false,
+                stashed: false,
+                busy: false,
+                draft: None,
+                reason: Some("NoBox".into()),
+            }));
+            auth.decision = Some(false);
+            return false;
+        }
+        auth.decision = Some(true);
+        true
     }
 }
 
@@ -2801,56 +2875,15 @@ fn handle_authorized_delivery(
             reason: Some("NoBox".into()),
         });
     }
-    // Ask the client for a single-use Proceed/Cancel decision on this exact
-    // dedicated connection after `Call::begin()` before any irreversible write.
-    if write_json_line(writer, &DaemonResponse::DeliveryReady).is_err() {
-        return DaemonResponse::Delivery(DeliveryReply {
-            sent: false,
-            stashed: false,
-            busy: false,
-            draft: None,
-            reason: Some("Gone".into()),
-        });
-    }
-    let prev_timeout = reader.get_ref().read_timeout().ok().flatten();
-    let _ = reader
-        .get_ref()
-        .set_read_timeout(Some(AUTH_DECISION_TIMEOUT));
-    let mut line = String::new();
-    let read_res = reader.read_line(&mut line);
-    let _ = reader.get_ref().set_read_timeout(prev_timeout);
-    let proceed = match read_res {
-        Ok(0) | Err(_) => false,
-        Ok(_) => matches!(
-            serde_json::from_str::<DaemonRequest>(line.trim()),
-            Ok(DaemonRequest::DeliveryDecision { proceed: true })
-        ),
+    let auth = DeliveryAuth {
+        session: &session,
+        met: met.clone(),
+        reader,
+        writer,
+        decision: None,
+        post_auth_error: None,
     };
-    if !proceed {
-        return DaemonResponse::Delivery(DeliveryReply {
-            sent: false,
-            stashed: false,
-            busy: false,
-            draft: None,
-            reason: Some("Gone".into()),
-        });
-    }
-    // Re-verify closed state and `met` program identity after authorization.
-    if session.transport.terminal().input_closed() {
-        return DaemonResponse::Error {
-            message: "terminal input is closed".into(),
-        };
-    }
-    if !verify_delivery_met(&session, met.as_deref()) {
-        return DaemonResponse::Delivery(DeliveryReply {
-            sent: false,
-            stashed: false,
-            busy: false,
-            draft: None,
-            reason: Some("NoBox".into()),
-        });
-    }
-    run_locked_delivery(&session, text, paste, whom, met)
+    run_locked_delivery(&session, text, paste, whom, met, Some(auth))
 }
 
 fn run_locked_delivery(
@@ -2859,6 +2892,7 @@ fn run_locked_delivery(
     paste: bool,
     whom: DeliveryFor,
     met: Option<String>,
+    auth: Option<DeliveryAuth<'_>>,
 ) -> DaemonResponse {
     let deliver_for = match whom {
         DeliveryFor::Anyone => crate::deliver::For::Anyone,
@@ -2881,6 +2915,7 @@ fn run_locked_delivery(
         to: session.transport.as_ref(),
         half_written: session.transport.user_half_written(),
         delivery_writes: 0,
+        auth,
         #[cfg(test)]
         on_look: session
             .on_delivery_look_hook
@@ -2889,6 +2924,9 @@ fn run_locked_delivery(
             .take(),
     };
     let answer = crate::deliver::try_now(&mut tab, &message);
+    if let Some(err_resp) = tab.auth.and_then(|a| a.post_auth_error) {
+        return err_resp;
+    }
     let reply = match answer {
         crate::deliver::Answer::Sent(draft) => {
             let label = match draft {
@@ -3136,7 +3174,7 @@ fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> DaemonRespo
                     reason: Some("NoBox".into()),
                 });
             }
-            run_locked_delivery(&session, text, paste, whom, met)
+            run_locked_delivery(&session, text, paste, whom, met, None)
         }
         DaemonRequest::DeliveryDecision { .. } => DaemonResponse::Error {
             message: "unexpected DeliveryDecision without active DeliverMessage".into(),
@@ -5158,9 +5196,21 @@ mod tests {
         state.shutdown();
     }
 
+    type SaveHook = Box<dyn FnMut(usize, &crate::loops::LoopSnapshot) + Send>;
+    type MutableConvDriverSetup = (
+        Arc<DaemonState>,
+        SessionInfo,
+        Arc<Mutex<Option<String>>>,
+        crate::loops::DaemonLoopDriver,
+        String,
+        crate::loops::TabObservation,
+    );
+    type ConvSlot = Arc<Mutex<Option<Arc<Mutex<Option<String>>>>>>;
+    type StateSlot = Arc<Mutex<Option<(Arc<DaemonState>, SessionInfo, i32)>>>;
+
     struct TargetHookStore {
         saved: Mutex<Vec<crate::loops::LoopSnapshot>>,
-        on_save: Mutex<Option<Box<dyn FnMut(usize, &crate::loops::LoopSnapshot) + Send>>>,
+        on_save: Mutex<Option<SaveHook>>,
     }
 
     impl TargetHookStore {
@@ -5207,14 +5257,7 @@ mod tests {
 
     fn setup_driver_with_mutable_conv(
         on_save: impl FnMut(usize, &crate::loops::LoopSnapshot) + Send + 'static,
-    ) -> (
-        Arc<DaemonState>,
-        SessionInfo,
-        Arc<Mutex<Option<String>>>,
-        crate::loops::DaemonLoopDriver,
-        String,
-        crate::loops::TabObservation,
-    ) {
+    ) -> MutableConvDriverSetup {
         use crate::loops::{
             CallerContext, DaemonLoopDriver, LoopBinding, LoopEngine, LoopTabPort, NewLoopSpec,
         };
@@ -5269,7 +5312,7 @@ mod tests {
 
         let switched = Arc::new(Mutex::new(false));
         let switched_cb = Arc::clone(&switched);
-        let conv_slot: Arc<Mutex<Option<Arc<Mutex<Option<String>>>>>> = Arc::new(Mutex::new(None));
+        let conv_slot: ConvSlot = Arc::new(Mutex::new(None));
         let conv_slot_cb = Arc::clone(&conv_slot);
 
         let (state, info, active_conv, mut driver, loop_id, before) =
@@ -5320,7 +5363,7 @@ mod tests {
 
         let switched = Arc::new(Mutex::new(false));
         let switched_cb = Arc::clone(&switched);
-        let conv_slot: Arc<Mutex<Option<Arc<Mutex<Option<String>>>>>> = Arc::new(Mutex::new(None));
+        let conv_slot: ConvSlot = Arc::new(Mutex::new(None));
         let conv_slot_cb = Arc::clone(&conv_slot);
 
         let (state, info, active_conv, mut driver, loop_id, before) =
@@ -6116,8 +6159,7 @@ mod tests {
         ];
 
         for (name, mutator) in cases {
-            let state_slot: Arc<Mutex<Option<(Arc<DaemonState>, SessionInfo, i32)>>> =
-                Arc::new(Mutex::new(None));
+            let state_slot: StateSlot = Arc::new(Mutex::new(None));
             let state_slot_cb = Arc::clone(&state_slot);
             let applied = Arc::new(Mutex::new(false));
             let applied_cb = Arc::clone(&applied);
@@ -6188,8 +6230,7 @@ mod tests {
         ];
 
         for (name, body) in cases {
-            let state_slot: Arc<Mutex<Option<(Arc<DaemonState>, SessionInfo, i32)>>> =
-                Arc::new(Mutex::new(None));
+            let state_slot: StateSlot = Arc::new(Mutex::new(None));
             let state_slot_cb = Arc::clone(&state_slot);
             let applied = Arc::new(Mutex::new(false));
             let applied_cb = Arc::clone(&applied);
@@ -6871,6 +6912,7 @@ mod tests {
                                                         uptime_secs: 1,
                                                         session_count: 1,
                                                         supports_atomic_delivery: true,
+                                                        supports_delivery_auth: true,
                                                         supports_loop_gate: false,
                                                     });
                                                     if write_json_line(&mut writer, &hello).is_err()
@@ -7528,8 +7570,8 @@ mod tests {
         // controlled hook deterministically injects the fresh root Working
         // report with `leader_born: None`, observes the exact pending snapshot
         // inside the confirm poll loop, and synchronously backfills `records.jobs()`.
-        let after = format!("'\\033[2;1H\\033[K❯ \\033[4;1H\\033[Kworking\\033[2;3H'");
-        let (state, info) = spawn_responder_claude_box_in_daemon(&after);
+        let after = "'\\033[2;1H\\033[K❯ \\033[4;1H\\033[Kworking\\033[2;3H'";
+        let (state, info) = spawn_responder_claude_box_in_daemon(after);
         state.apply_asking_snapshot(Some(&[]));
         let port = state.loop_tab_port(info.id).expect("port");
         let before = port.observe();

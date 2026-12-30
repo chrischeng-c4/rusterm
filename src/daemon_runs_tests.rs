@@ -136,6 +136,7 @@ fn the_client_asks_for_runs() {
                             uptime_secs: 1,
                             session_count: 1,
                             supports_atomic_delivery: false,
+                            supports_delivery_auth: false,
                             supports_loop_gate: false,
                         })),
                     };
