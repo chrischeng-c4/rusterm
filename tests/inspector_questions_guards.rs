@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -65,15 +65,26 @@ struct Window {
 
 impl Window {
     fn open(size: (f32, f32)) -> Self {
-        Self::open_with(size, socket_path("no-daemon"))
+        Self::open_with_clock(size, socket_path("no-daemon"), None)
     }
 
     fn open_with(size: (f32, f32), daemon: PathBuf) -> Self {
+        Self::open_with_clock(size, daemon, None)
+    }
+
+    fn open_with_clock(
+        size: (f32, f32),
+        daemon: PathBuf,
+        clock: Option<Arc<Mutex<Instant>>>,
+    ) -> Self {
         let socket = socket_path("window");
         let for_app = socket.clone();
         let clipboard = Clipboard::memory();
         let notifier: Arc<dyn rusterm::notify::Notifier> = Arc::new(NoopNotifier);
         let harness = Harness::open(size.0, size.1, move |wake| {
+            if let Some(clock) = clock.clone() {
+                rusterm::clock_of_the_next_window(move || *clock.lock().unwrap());
+            }
             rusterm::live_app_with_daemon_and_control(
                 move || wake.wake(),
                 || {
@@ -392,7 +403,10 @@ fn designate_console(window: &mut Window, tab_index: usize) {
 
 #[test]
 fn go_to_console_unlocks_notice_and_arms_220ms_guard_for_both_locked_and_unlocked() {
-    let mut window = Window::open(WIDE);
+    let t0 = Instant::now();
+    let now = Arc::new(Mutex::new(t0));
+    let mut window =
+        Window::open_with_clock(WIDE, socket_path("no-daemon"), Some(Arc::clone(&now)));
     let console = window.first_caller();
     let w1 = window.open_tab("auth-worker");
     let w2 = window.open_tab("billing-worker");
@@ -416,6 +430,7 @@ fn go_to_console_unlocks_notice_and_arms_220ms_guard_for_both_locked_and_unlocke
     window.focus_tab(&w2);
     window.open_questions();
     window.shows("ask-forwarded");
+    *now.lock().unwrap() = t0;
     window.press("ask-go-console");
     window.harness.draw();
 
@@ -426,6 +441,7 @@ fn go_to_console_unlocks_notice_and_arms_220ms_guard_for_both_locked_and_unlocke
         Some("ask-option-0"),
         "ask-go-console must unlock safe notice into option focus"
     );
+    *now.lock().unwrap() = t0 + Duration::from_millis(219);
     window.key_raw(Key::Enter, Modifiers::default());
     window.key_raw(Key::Space, Modifiers::default());
     assert_eq!(
@@ -436,7 +452,7 @@ fn go_to_console_unlocks_notice_and_arms_220ms_guard_for_both_locked_and_unlocke
     assert!(q2.try_wait().unwrap().is_none());
 
     // After the guard passes, answering q2 succeeds cleanly.
-    let_pass(&mut window, Duration::from_millis(260));
+    *now.lock().unwrap() = t0 + Duration::from_millis(220);
     window.press("ask-option-0");
     window.press("ask-send");
     assert_eq!(window.answer_of(q2)["answers"][0]["chosen"], json!(["C"]));
@@ -450,10 +466,13 @@ fn go_to_console_unlocks_notice_and_arms_220ms_guard_for_both_locked_and_unlocke
     window.focus_tab(&w1);
     window.open_questions();
     window.shows("ask-forwarded");
+    let t1 = t0 + Duration::from_secs(1);
+    *now.lock().unwrap() = t1;
     window.press("ask-go-console");
     window.harness.draw();
 
     assert_eq!(window.focused().as_deref(), Some("ask-option-0"));
+    *now.lock().unwrap() = t1 + Duration::from_millis(219);
     window.key_raw(Key::Enter, Modifiers::default());
     window.key_raw(Key::Space, Modifiers::default());
     assert_eq!(
@@ -463,7 +482,7 @@ fn go_to_console_unlocks_notice_and_arms_220ms_guard_for_both_locked_and_unlocke
     );
     assert!(q3.try_wait().unwrap().is_none());
 
-    let_pass(&mut window, Duration::from_millis(260));
+    *now.lock().unwrap() = t1 + Duration::from_millis(220);
     window.press("ask-option-1");
     window.press("ask-send");
     assert_eq!(window.answer_of(q3)["answers"][0]["chosen"], json!(["F"]));
