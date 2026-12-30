@@ -15497,15 +15497,19 @@ mod tests {
     fn spawn_draft_clear_responder_in_daemon(
         state: &Arc<DaemonState>,
         clear_sentinel: &Path,
+        allow_echo: &Path,
         conv_id: &'static str,
     ) -> (SessionInfo, crate::loops::TabObservation) {
         use crate::loops::{BoxState, LoopTabPort, QuestionState};
 
         let edge = "─".repeat(80);
         let sentinel = clear_sentinel.to_string_lossy();
+        let allow_echo_s = allow_echo.to_string_lossy();
         // Start Done with a visible draft (`my draft`), wait for `clear_sentinel`
         // (max ~5s), then redraw the box empty with ZERO new OSC 7501 status report.
-        // Only after exact 22-byte bracketed paste + exact 0x0d Enter does it emit Working.
+        // After exact 22-byte bracketed paste, wait for `allow_echo` (max ~5s) before
+        // echoing or reading exact 0x0d Enter so the test can deterministically observe
+        // `BoxState::Empty` and unchanged `report_seq` first.
         let inner = format!(
             "stty -echo -icanon -isig -icrnl min 0 time 20 || {{ printf '\\033[2;1H\\033[K❯ STTY_FAILED\\033[2;14H'; exit 1; }}; \
              printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ my draft\\r\\n%s\\r\\nready\\033[2;11H' '{edge}' '{edge}'; \
@@ -15515,7 +15519,12 @@ mod tests {
              fi; \
              got=$(dd bs=1 count=22 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
              if [ \"$got\" = '1b5b3230307e68656c6c6f206c6f6f701b5b3230317e' ]; then \
-               printf '\\033[2;1H\\033[K❯ hello loop\\033[2;13H'; \
+               j=0; while [ ! -f '{allow_echo_s}' ] && [ $j -lt 500 ]; do sleep 0.01; j=$((j+1)); done; \
+               if [ -f '{allow_echo_s}' ]; then \
+                 printf '\\033[2;1H\\033[K❯ hello loop\\033[2;13H'; \
+               else \
+                 printf '\\033[2;1H\\033[K❯ ECHO_GATE_TIMEOUT\\033[2;20H'; \
+               fi; \
              else \
                printf '\\033[2;1H\\033[K❯ PASTE_MISMATCH\\033[2;17H'; \
              fi; \
@@ -15567,15 +15576,42 @@ mod tests {
         (info, before)
     }
 
+    fn assert_parked_wait_snapshot(store: &crate::loops::FileLoopStore, loop_id: &str) {
+        use crate::loops::LoopStore;
+
+        let loaded = store.load().expect("load parked wait snapshot");
+        let rec = loaded
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == loop_id)
+            .expect("seeded loop record");
+        assert!(
+            rec.waiting_reason.is_some(),
+            "parked loop must persist waiting_reason"
+        );
+        assert_eq!(rec.next_due_ms, 60_000, "original due_ms must be preserved");
+        assert_eq!(rec.missed_count, 1, "due wait must record missed_count=1");
+        assert!(
+            rec.attempts.is_empty(),
+            "wait state must persist zero delivery attempts"
+        );
+    }
+
     fn run_draft_clear_case(label: &str, manual_wake: bool) {
         use crate::loops::{BoxState, FileLoopStore, LoopStore, LoopTabPort};
 
         let (dir, store_path) = alloc_private_loop_store_dir(label);
         let sentinel = dir.join("clear-draft");
+        let allow_echo = dir.join("allow-echo");
         let store = Arc::new(FileLoopStore::new(&store_path));
         let state = Arc::new(DaemonState::new());
-        let (info, before) =
-            spawn_draft_clear_responder_in_daemon(&state, &sentinel, "conv-draft-clear");
+        let (info, before) = spawn_draft_clear_responder_in_daemon(
+            &state,
+            &sentinel,
+            &allow_echo,
+            "conv-draft-clear",
+        );
         let port = state.loop_tab_port(info.id).expect("port");
         let loop_id = seed_single_due_loop(
             &store,
@@ -15591,6 +15627,7 @@ mod tests {
         let sched_store: Arc<dyn LoopStore> = store.clone();
         let handle = state.attach_loop_scheduler(sched_store, clock.clone());
         run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+        assert_parked_wait_snapshot(&store, &loop_id);
 
         // Must stay parked without busy-spinning while draft blocks delivery.
         let w_parked = handle.wake_count();
@@ -15603,6 +15640,7 @@ mod tests {
         assert_eq!(port.observe().report_seq, before.report_seq);
 
         // Trigger genuine PTY redraw clearing the draft (NO new OSC report).
+        // `allow_echo` stays absent until Empty and unchanged `report_seq` are verified.
         fs::write(&sentinel, b"1").expect("write clear-draft sentinel");
         let clear_dl = Instant::now() + Duration::from_secs(2);
         while !matches!(port.observe().box_state, BoxState::Empty) {
@@ -15617,6 +15655,7 @@ mod tests {
             before.report_seq,
             "redraw clearing draft must not emit a new OSC status report"
         );
+        fs::write(&allow_echo, b"1").expect("release echo gate");
 
         if manual_wake {
             handle.wake();
@@ -15629,6 +15668,7 @@ mod tests {
         handle.stop_and_join();
         let delivered = delivered_count_in_store(&store, &loop_id);
         state.shutdown();
+        let _ = fs::remove_file(&allow_echo);
         let _ = fs::remove_file(&sentinel);
         let _ = fs::remove_file(&store_path);
         let _ = fs::remove_dir(&dir);
@@ -15658,21 +15698,32 @@ mod tests {
         use crate::loops::{BoxState, FileLoopStore, LoopStore, LoopTabPort, QuestionState};
 
         let (dir, store_path) = alloc_private_loop_store_dir("park-half-line");
+        let human_received = dir.join("human-received");
+        let allow_echo = dir.join("allow-echo");
+        let human_received_s = human_received.to_string_lossy();
+        let allow_echo_s = allow_echo.to_string_lossy();
         let store = Arc::new(FileLoopStore::new(&store_path));
         let state = Arc::new(DaemonState::new());
         let edge = "─".repeat(80);
-        // Consume 2 human bytes (`x` + `\r`) first with NO new OSC report, then
-        // wait for the exact 22-byte bracketed paste + exact 0x0d Enter.
+        // Consume 2 human bytes (`x` + `\r`) first with NO new OSC report, write
+        // `human-received` only on exact `780d`, then gate echo behind `allow-echo`.
         let inner = format!(
             "stty -echo -icanon -isig -icrnl min 0 time 20 || {{ printf '\\033[2;1H\\033[K❯ STTY_FAILED\\033[2;14H'; exit 1; }}; \
              printf '\\033[?2004h\\033]7501;state=done:app=claude-code\\007\\033[2J\\033[H%s\\r\\n❯ \\r\\n%s\\r\\nready\\033[2;3H' '{edge}' '{edge}'; \
              pre=$(dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
-             if [ \"$pre\" != '780d' ]; then \
+             if [ \"$pre\" = '780d' ]; then \
+               printf '1' > '{human_received_s}'; \
+             else \
                printf '\\033[2;1H\\033[K❯ PRE_MISMATCH\\033[2;15H'; \
              fi; \
              got=$(dd bs=1 count=22 2>/dev/null | od -An -tx1 | tr -d '[:space:]'); \
              if [ \"$got\" = '1b5b3230307e68656c6c6f206c6f6f701b5b3230317e' ]; then \
-               printf '\\033[2;1H\\033[K❯ hello loop\\033[2;13H'; \
+               j=0; while [ ! -f '{allow_echo_s}' ] && [ $j -lt 500 ]; do sleep 0.01; j=$((j+1)); done; \
+               if [ -f '{allow_echo_s}' ]; then \
+                 printf '\\033[2;1H\\033[K❯ hello loop\\033[2;13H'; \
+               else \
+                 printf '\\033[2;1H\\033[K❯ ECHO_GATE_TIMEOUT\\033[2;20H'; \
+               fi; \
              else \
                printf '\\033[2;1H\\033[K❯ PASTE_MISMATCH\\033[2;17H'; \
              fi; \
@@ -15727,6 +15778,7 @@ mod tests {
         let sched_store: Arc<dyn LoopStore> = store.clone();
         let handle = state.attach_loop_scheduler(sched_store, clock.clone());
         run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+        assert_parked_wait_snapshot(&store, &loop_id);
 
         let w_parked = handle.wake_count();
         thread::sleep(Duration::from_millis(120));
@@ -15738,14 +15790,29 @@ mod tests {
         assert_eq!(port.observe().report_seq, before.report_seq);
 
         // Clear half-line with real human Enter (NO new OSC report, NO manual wake).
+        // `allow_echo` stays absent until human-received, Empty, and unchanged `report_seq` are verified.
         assert!(matches!(
             state.test_dispatch_write_user(info.id, b"\r"),
             DaemonResponse::Ok
         ));
+        let human_dl = Instant::now() + Duration::from_secs(2);
+        while !human_received.exists() {
+            assert!(
+                Instant::now() < human_dl,
+                "timed out waiting for responder to confirm exact 780d human input"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(
             matches!(port.observe().box_state, BoxState::Empty),
             "human Enter must clear HalfLine to Empty"
         );
+        assert_eq!(
+            port.observe().report_seq,
+            before.report_seq,
+            "human Enter clearing HalfLine must not emit a new OSC status report"
+        );
+        fs::write(&allow_echo, b"1").expect("release echo gate");
 
         let deliver_dl = Instant::now() + Duration::from_secs(2);
         while port.observe().report_seq == before.report_seq && Instant::now() < deliver_dl {
@@ -15755,6 +15822,8 @@ mod tests {
         handle.stop_and_join();
         let delivered = delivered_count_in_store(&store, &loop_id);
         state.shutdown();
+        let _ = fs::remove_file(&allow_echo);
+        let _ = fs::remove_file(&human_received);
         let _ = fs::remove_file(&store_path);
         let _ = fs::remove_dir(&dir);
 
@@ -15766,8 +15835,94 @@ mod tests {
     }
 
     #[test]
+    fn scheduler_waiting_on_draft_ignores_unrelated_tab_pty_output_burst() {
+        use crate::loops::{FileLoopStore, LoopStore, LoopTabPort};
+
+        let (dir, store_path) = alloc_private_loop_store_dir("park-burst-other");
+        let clear_sentinel = dir.join("clear-draft");
+        let allow_echo = dir.join("allow-echo");
+        let burst_sentinel = dir.join("go-burst");
+        let store = Arc::new(FileLoopStore::new(&store_path));
+        let state = Arc::new(DaemonState::new());
+
+        let (target_info, before) = spawn_draft_clear_responder_in_daemon(
+            &state,
+            &clear_sentinel,
+            &allow_echo,
+            "conv-draft-other",
+        );
+        let target_port = state.loop_tab_port(target_info.id).expect("target port");
+
+        let script = format!(
+            "while [ ! -f '{}' ]; do sleep 0.01; done; \
+             i=0; while [ $i -lt 20 ]; do echo line-$i; i=$((i+1)); done; \
+             echo BURST_DONE; exec /bin/cat",
+            burst_sentinel.to_string_lossy()
+        );
+        let mut other_opts = SpawnOptions::new("/bin/sh", "/tmp").args(["-c", &script]);
+        other_opts.alone();
+        let other_info = state
+            .spawn_session(SpawnSessionRequest::from_options(
+                "ws".into(),
+                other_opts,
+                false,
+            ))
+            .expect("spawn unrelated burst tab");
+        let other_term = Arc::clone(
+            state
+                .get_managed(other_info.id)
+                .expect("other managed")
+                .transport
+                .terminal(),
+        );
+
+        let loop_id = seed_single_due_loop(
+            &store,
+            &before.channel,
+            &before.profile,
+            &before.tab_id,
+            "conv-draft-other",
+            "park-burst-other",
+            60_000,
+        );
+        let clock = Arc::new(FakeLoopClock::new(0));
+        let sched_store: Arc<dyn LoopStore> = store.clone();
+        let handle = state.attach_loop_scheduler(sched_store, clock.clone());
+        run_due_cycle_and_assert_parked(&handle, &clock, 60_000);
+        assert_parked_wait_snapshot(&store, &loop_id);
+
+        let w_parked = handle.wake_count();
+        fs::write(&burst_sentinel, b"1").expect("trigger unrelated tab burst");
+        let dl = Instant::now() + Duration::from_secs(2);
+        while !other_term.snapshot().text().contains("BURST_DONE") {
+            assert!(Instant::now() < dl, "timed out waiting for BURST_DONE");
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(100));
+        let w_after = handle.wake_count();
+        let seq_after = target_port.observe().report_seq;
+        handle.stop_and_join();
+        let delivered = delivered_count_in_store(&store, &loop_id);
+        state.shutdown();
+        let _ = fs::remove_file(&burst_sentinel);
+        let _ = fs::remove_file(&allow_echo);
+        let _ = fs::remove_file(&clear_sentinel);
+        let _ = fs::remove_file(&store_path);
+        let _ = fs::remove_dir(&dir);
+
+        assert_eq!(
+            w_after, w_parked,
+            "unrelated tab PTY output burst must not wake scheduler waiting on target tab"
+        );
+        assert_eq!(delivered, 0);
+        assert_eq!(seq_after, before.report_seq);
+    }
+
+    #[test]
     fn scheduler_empty_or_paused_ignores_arbitrary_pty_output_bursts() {
-        use crate::loops::{CallerContext, FileLoopStore, LoopBinding, LoopEngine, LoopStore, NewLoopSpec};
+        use crate::loops::{
+            CallerContext, FileLoopStore, LoopBinding, LoopEngine, LoopStore, NewLoopSpec,
+        };
 
         // Part A: empty store ignores a burst of ordinary PTY output.
         {
@@ -15808,7 +15963,10 @@ mod tests {
             let _ = fs::remove_file(&store_path);
             let _ = fs::remove_dir(&dir);
 
-            assert_eq!(w1, w0, "empty scheduler must ignore arbitrary PTY output burst");
+            assert_eq!(
+                w1, w0,
+                "empty scheduler must ignore arbitrary PTY output burst"
+            );
         }
 
         // Part B: all-paused store ignores a burst of ordinary PTY output.
@@ -15876,7 +16034,10 @@ mod tests {
             let _ = fs::remove_file(&store_path);
             let _ = fs::remove_dir(&dir);
 
-            assert_eq!(w1, w0, "all-paused scheduler must ignore arbitrary PTY output burst");
+            assert_eq!(
+                w1, w0,
+                "all-paused scheduler must ignore arbitrary PTY output burst"
+            );
         }
     }
 }
