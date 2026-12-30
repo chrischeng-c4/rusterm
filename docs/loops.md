@@ -219,6 +219,49 @@ rusterm loop resume-all [--json]
 | `rustermd` push events | `DaemonPush::LoopStateChanged`, `DaemonPush::LoopFired { session_id, loop_id, label }` |
 | MCP tools | `rusterm_loop_add`, `rusterm_loop_list`, `rusterm_loop_pause`, `rusterm_loop_resume`, `rusterm_loop_remove`, `rusterm_loop_run` |
 
+### Same-conversation command & daemon RPC contract (Batch A/B — planned, not yet implemented)
+
+> **Implementation status:** The scheduler worker (`DaemonState::attach_loop_scheduler_with_lock`), pure `LoopEngine`, `FileLoopStore`, and `HelloInfo::supports_loop_gate` exist. The single-writer command channel (Batch A) and `DaemonRequest::Loop*` / `DaemonResponse::Loop*` / `DaemonPush::Loop*` / `control.rs` / `cli.rs` / `mcp.rs` wiring (Batch B–D) are **not yet implemented**.
+
+- **Single-writer ownership and immediate wake-up**:
+  - The single attached scheduler thread owns both `LoopEngine` state and all `FileLoopStore` writes. No other thread mutates `LoopEngine` or writes `loops.json`.
+  - External operations (`add`, `list`, `update`, `pause`, `resume`, `remove`, `restore`, `run`, `resolve_unknown`, `pause_all`, `resume_all`) follow a fixed ordering: **enqueue** into a **bounded** command queue first, **notify** the `Condvar` (monotonic wake generation) immediately, and then perform a **bounded wait** on the per-request reply channel.
+  - While the scheduler is mid-paste (after paste, before Enter), `pause`, `remove`, and `edit` must preserve their ability to block/invalidate Enter at the pre-Enter check and must **not** return success prematurely before the in-flight attempt is invalidated or resolved.
+  - Every mutating command persists atomically before reporting success. If persistence fails, the worker latches `save_failed`, immediately revokes `supports_loop_gate` (`false`), stops further dispatch, and returns `StoreFailed` (never claiming success).
+- **Bounded queue, timeout/cancellation, and unknown outcome**:
+  - Commands rejected before entering the worker (queue full, scheduler unattached, stopped, or `save_failed`) return `not_done` (never touching disk and never sending PTY input).
+  - Read-only queries (`loop.list`) and non-sending mutations that time out or lose their reply before confirmation return explicit error / `unknown` without retrying blind side effects.
+  - **`LoopRunNow` (`loop.run`) never retries and never falls back**: once dispatched to the daemon/worker, any client-side timeout, cancelled wait, or lost reply returns `Outcome::Unknown` (CLI exit code `3`) rather than `not_done`, and **must never overwrite** a `Delivered` outcome that was already durably persisted on the daemon side.
+  - Only genuinely uncertain writes (e.g. `InFlight` without confirmed completion, partial send, or lost link before confirmation) enter `unknown_after_crash`（「結果不明（待查）」）hold. A post-Enter save failure or directory `fsync` error after atomic `rename` must **never** be falsely reported as "not sent" (`not_done`).
+- **Stop, restart, and legacy daemon rejection**:
+  - On `DaemonState::shutdown()`, owner handle stop, or runtime `save_failed`, the worker rejects queued/new commands immediately with a safe error.
+  - `LOOP_SCHEDULER_STOP_TIMEOUT` (`5s`) is the bounded **wait limit** for shutdown/stop: if the worker has not exited by the deadline, `ready` / `supports_loop_gate` remain `false` and the `loop_scheduler` slot and cross-process store lock are **not** released so no competing writer can start.
+  - Clients check `HelloInfo::supports_loop_gate` before issuing mutating or `loop.run` requests. If an older daemon omits the field (default `false`) or reports `false`, clients fail closed immediately with a message requiring a full `rustermd` restart — never mutating the store, never falling back to `WriteUser`, and never retrying.
+- **Caller identity, target verification, and authorized scope**:
+  - **Never trust caller-supplied `verified`, `profile`, `tab_id`, or `session_id` fields.**
+  - **Same UID (`getpeereid`), environment-based `cli::add_caller`, or `is_tab_owner` alone do NOT prove tab identity.** The server must independently verify the caller's peer/session context or trusted window binding, and must reject forged claims even when they name an existing `tab_id` or `profile`.
+  - **Authorized scope applies to `loop.list` AND every mutation** (including `pause_all` and `resume_all`): all reads and mutations are restricted to the caller's verified `profile` and authorized tabs (`--ws` / `--tab` only narrow within that scope). Records from another `profile`, workspace, or unauthorized tab are never leaked or modified.
+  - **Existing proof APIs vs. current gaps**:
+    - *Already present*: `peer::check_path` / `peer::check_peer` (`getpeereid` same-UID socket check); `cli::add_caller` injecting `_caller` when `is_tab_owner` holds (convenience hint only, not server proof); `ManagedSession` holding `binding.profile_id` and stable `tab_id`; `DaemonState::find_unique_session_by_binding` matching `(channel, profile, tab_id)` uniquely; `OsConversationAdapter` resolving `agy` `presence/*.lock` on macOS.
+    - *Current gaps (fail closed until wired)*: `control.rs` / `daemon.rs` do not yet derive a verified server-side `CallerContext` from trusted peer/window bindings for `loop.*` requests or cover `Loop*` in `DaemonRequest::of_a_tab`; `MacOsEvidenceQuery::read_claude_pid_meta` (Claude `sessions/<pid>.json`) and Codex `--no-daemon` launch-time metadata are not yet wired (both currently return `None` / `false`, keeping live resolution fail-closed).
+- **First planned `snake_case` daemon wire contract (`loop_list` — planned, not yet implemented)**:
+  - Request (sent over the daemon Unix socket once Batch B is implemented):
+    ```json
+    {"op":"loop_list","tab_id":"tab-1"}
+    ```
+    (`tab_id` is optional; caller-supplied `verified` or `profile` fields are ignored or rejected.)
+  - Success response (filtered server-side to the verified caller's `profile`, never containing records from another profile):
+    ```json
+    {"kind":"loop_list","records":[]}
+    ```
+  - Unauthorized / unverified error response (zero data leaked):
+    ```json
+    {"kind":"error","message":"loop caller identity could not be verified"}
+    ```
+- **Limits and prompt text privacy**:
+  - Existing limits apply uniformly across RPC, CLI, and MCP: minimum interval `1m` (`60_000 ms`), maximum `20` loops per tab, maximum `64 KiB` UTF-8 prompt body, and rejection of unsafe control characters.
+  - Prompt body text is **never** written into ordinary logs, error messages, crash diagnostics, push event payloads (`DaemonPush::LoopFired` carries only `{ session_id, loop_id, label }`), or the delivery attempt ledger (`DeliveryAttempt`).
+
 ## 6. Approved same-conversation UI (`#400`, aligned with `#501`)
 
 Approved design: Folio `Rusterm Design` / `design-rusterm-loop-397` **v2** (`HTML SHA256: a702852a94a3358901d04c8ccab85857a8ae44b75e469f0a1a9c5b941065e894`).
