@@ -430,6 +430,313 @@ fn removing_a_profile_through_the_ui_permanently_deactivates_its_mailbox_profile
     );
 }
 
+fn allocate_saved_intent_dir(pid: u32) -> (PathBuf, String) {
+    use std::os::unix::fs::PermissionsExt;
+
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    for _ in 0..64 {
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = base.join(format!("rt-small-saved-intent-{pid}-{n}"));
+        match fs::create_dir(&path) {
+            Ok(()) => {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                    .expect("chmod 0700 handoff dir");
+                let canonical = fs::canonicalize(&path).expect("canonicalize handoff dir");
+                let marker = format!("saved-intent:{pid}:{n}");
+                return (canonical, marker);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("atomic create_dir failed for {}: {e}", path.display()),
+        }
+    }
+    panic!("exhausted unique handoff dir attempts for pid {pid}");
+}
+
+struct OwnedHandoffDir(PathBuf);
+
+impl Drop for OwnedHandoffDir {
+    fn drop(&mut self) {
+        if let Ok(meta) = fs::symlink_metadata(&self.0) {
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn explicit_profile_removal_child_reopen_helper() {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    const WORK_TAB: &str = "00000000-0000-4000-8000-0000000000a2";
+    // SAFETY: `getppid` takes no arguments and has no preconditions.
+    let ppid = unsafe { libc::getppid() } as u32;
+    let dir = std::env::current_dir().expect("child cwd");
+
+    let dir_meta = fs::symlink_metadata(&dir)
+        .unwrap_or_else(|e| panic!("child handoff dir {} missing: {e}", dir.display()));
+    assert!(
+        dir_meta.file_type().is_dir() && !dir_meta.file_type().is_symlink(),
+        "child handoff dir must be a real directory (not symlink)"
+    );
+    assert_eq!(
+        dir_meta.permissions().mode() & 0o777,
+        0o700,
+        "child handoff dir must have mode 0700"
+    );
+    let expected_name_prefix = format!("rt-small-saved-intent-{ppid}-");
+    let dir_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    assert!(
+        dir_name.starts_with(&expected_name_prefix),
+        "unexpected child handoff dir name: {dir_name:?}"
+    );
+    let expected_parent = fs::canonicalize(std::env::temp_dir()).expect("canonical temp_dir");
+    let actual_parent = fs::canonicalize(dir.parent().expect("dir parent")).expect("parent");
+    assert_eq!(
+        actual_parent, expected_parent,
+        "child handoff dir must reside directly under temp_dir"
+    );
+
+    let marker_path = dir.join("reopen.marker");
+    let marker_meta = fs::symlink_metadata(&marker_path)
+        .unwrap_or_else(|e| panic!("child reopen marker {} missing: {e}", marker_path.display()));
+    assert!(
+        marker_meta.file_type().is_file() && !marker_meta.file_type().is_symlink(),
+        "child reopen marker must be a regular file"
+    );
+    let marker = fs::read_to_string(&marker_path).expect("read reopen.marker");
+    let expected_prefix = format!("saved-intent:{ppid}:");
+    assert!(
+        marker.starts_with(&expected_prefix),
+        "unexpected reopen.marker contents: {marker:?}"
+    );
+
+    let store_file = dir.join("workspaces.json");
+    let sf_meta = fs::symlink_metadata(&store_file).expect("workspaces.json metadata");
+    assert!(
+        sf_meta.file_type().is_file() && !sf_meta.file_type().is_symlink(),
+        "workspaces.json must be a regular file"
+    );
+
+    let mailbox_dir = dir.join("mailbox");
+    let work_caller = rusterm::mailbox::CallerIdentity {
+        channel: "rusterm".to_owned(),
+        profile_id: WORK.to_owned(),
+        tab_id: WORK_TAB.to_owned(),
+        kind: rusterm::mailbox::CallerKind::Tab,
+    };
+
+    empty_home();
+    let mut app = App::keeping(
+        "saved-intent-reopen",
+        Clipboard::memory(),
+        Some(store_file),
+        |_| {},
+    );
+    let store = rusterm::mailbox::rpc::open_or_init_store(mailbox_dir, "rusterm")
+        .expect("open sibling mailbox store in child");
+    let deadline = Instant::now() + PATIENCE;
+    let deactivated = loop {
+        match store.addresses(&work_caller) {
+            Err(rusterm::mailbox::MailboxError::Forbidden { .. }) => break true,
+            Ok(_) if Instant::now() < deadline => {
+                app.serve(Duration::from_millis(20));
+            }
+            Ok(_) => break false,
+            Err(err) => panic!("unexpected mailbox error in child: {err:?}"),
+        }
+    };
+    assert!(
+        deactivated,
+        "reopened child process must finish pending explicit deactivation of Work from persisted Saved state"
+    );
+
+    // Record exclusive completion proof so parent never mistakes a 0-test `--exact` exit 0 for success.
+    let done_path = dir.join("child.done");
+    let mut done_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&done_path)
+        .expect("create child.done marker");
+    done_file
+        .write_all(format!("done:{marker}").as_bytes())
+        .expect("write child.done marker");
+}
+
+#[test]
+fn explicit_profile_removal_survives_restart_when_mail_lock_blocks_commit() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const WORK_TAB: &str = "00000000-0000-4000-8000-0000000000a2";
+    let work_caller = rusterm::mailbox::CallerIdentity {
+        channel: "rusterm".to_owned(),
+        profile_id: WORK.to_owned(),
+        tab_id: WORK_TAB.to_owned(),
+        kind: rusterm::mailbox::CallerKind::Tab,
+    };
+
+    // Parent phase: atomically create a brand new 0700 handoff dir (never pre-deleting).
+    let pid = std::process::id();
+    let (handoff_path, marker) = allocate_saved_intent_dir(pid);
+    let _handoff_guard = OwnedHandoffDir(handoff_path.clone());
+    let mut marker_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(handoff_path.join("reopen.marker"))
+        .expect("create reopen.marker");
+    marker_file
+        .write_all(marker.as_bytes())
+        .expect("write reopen.marker");
+    drop(marker_file);
+
+    let store_file = handoff_path.join("workspaces.json");
+    let mailbox_dir = handoff_path.join("mailbox");
+    let store = rusterm::mailbox::rpc::open_or_init_store(mailbox_dir.clone(), "rusterm")
+        .expect("init sibling mailbox store");
+    store
+        .register_route(WORK, WORK_TAB, "ws", "work-tab", Some(1))
+        .expect("register Work profile route");
+    assert!(store.addresses(&work_caller).is_ok());
+
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mailbox_dir.join("mail.lock"))
+        .expect("open mail.lock");
+    // SAFETY: `lock_file` owns an open fd.
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0, "failed to acquire exclusive flock on mail.lock");
+
+    // Reuse `handoff_path` directly without going through `Folder::new` (which pre-deletes).
+    empty_home();
+    let tab = json!({"folder": handoff_path});
+    let home = json!([{"name": "home", "folder": null, "selected": 0, "tabs": [tab]}]);
+    let saved = json!({
+        "version": 2, "selected": 0, "profile_index": 0, "workspaces": home,
+        "inactive": [{
+            "profile": {"id": WORK, "name": "Work", "source": "oauth", "configured": true},
+            "selected": 0, "workspaces": [],
+        }],
+    });
+    fs::write(&store_file, saved.to_string()).expect("write initial workspaces.json");
+    let mut app = App::keeping(
+        "saved-intent",
+        Clipboard::memory(),
+        Some(store_file.clone()),
+        |_| {},
+    );
+    app.call("profile.select", json!({"profile": "Work"}));
+    app.settle();
+    for id in ["profile-menu-button", "profile-manage", "profile-remove"] {
+        press(&mut app, id);
+    }
+    press(&mut app, "profile-confirm");
+    asked(&mut app);
+    removed(&mut app);
+
+    // Wait for workspaces.json Saver to persist the profile removal.
+    let save_deadline = Instant::now() + PATIENCE;
+    while fs::read_to_string(&store_file).is_ok_and(|text| text.contains(WORK)) {
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&store_file).unwrap()).unwrap_or(Value::Null);
+        let still_in_inactive = parsed["inactive"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|p| p["profile"]["id"].as_str() == Some(WORK))
+        });
+        if !still_in_inactive {
+            break;
+        }
+        assert!(
+            Instant::now() < save_deadline,
+            "timed out waiting for Saver to persist Work removal in workspaces.json"
+        );
+        app.serve(Duration::from_millis(20));
+    }
+
+    // Drop the window while mail.lock is still held so DB commit could not finish.
+    drop(app);
+    // SAFETY: `lock_file` owns an open fd.
+    unsafe {
+        libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+    }
+    drop(lock_file);
+
+    assert!(
+        store.addresses(&work_caller).is_ok(),
+        "Work must still be active in DB before child restart (blocked by mail.lock)"
+    );
+
+    // Spawn a dedicated ignored child test in our exact new 0700 handoff dir.
+    let mut child = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .current_dir(&handoff_path)
+        .arg("--ignored")
+        .arg("--exact")
+        .arg("explicit_profile_removal_child_reopen_helper")
+        .arg("--nocapture")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn child reopen process");
+    let child_deadline = Instant::now() + PATIENCE + Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait().expect("poll child reopen process") {
+            Some(s) => break s,
+            None if Instant::now() < child_deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("child reopen process timed out");
+            }
+        }
+    };
+    let output = child.wait_with_output().expect("collect child output");
+    assert!(
+        status.success(),
+        "child reopen failed (status={status}): stdout='{}' stderr='{}'",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Require the child's exclusive completion marker (never trust exit 0 alone).
+    let done_path = handoff_path.join("child.done");
+    let done_meta = fs::symlink_metadata(&done_path)
+        .expect("child.done marker must exist after child test executes");
+    assert!(
+        done_meta.file_type().is_file() && !done_meta.file_type().is_symlink(),
+        "child.done must be a regular file"
+    );
+    let done_text = fs::read_to_string(&done_path).expect("read child.done");
+    assert_eq!(
+        done_text,
+        format!("done:{marker}"),
+        "child.done contents mismatch"
+    );
+}
+
+#[test]
+fn legacy_saved_without_pending_deactivations_loads_and_creates_no_mailbox() {
+    let folder = Folder::new("legacy-saved-mail");
+    let mut app = two_profiles("legacy-saved-mail", &folder);
+    app.settle();
+    assert_eq!(profiles(&mut app), ["Default", "Work"]);
+    assert!(
+        !folder.0.join("mailbox").exists(),
+        "loading a legacy Saved file without mail requests must not create a mailbox dir or DB"
+    );
+}
+
 #[test]
 fn a_key_to_another_profile_does_not_disturb_a_removal() {
     let folder = Folder::new("key");
