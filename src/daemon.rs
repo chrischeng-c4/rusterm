@@ -352,6 +352,10 @@ pub(crate) enum DaemonRequest {
         /// before the first irreversible write.
         #[serde(default)]
         require_auth: bool,
+        /// Elapsed milliseconds since the original message arrived in the window
+        /// (relative duration only; never serializes a local `Instant`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        came_age_ms: Option<u64>,
     },
     /// Single-use proceed/cancel decision sent by the client on the same
     /// dedicated connection immediately after [`DaemonResponse::DeliveryReady`].
@@ -2666,6 +2670,8 @@ fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
 struct DeliveryAuth<'a> {
     session: &'a ManagedSession,
     met: Option<String>,
+    initial_user_input_seq: u64,
+    initial_job: Option<(u32, u64)>,
     reader: &'a mut BufReader<UnixStream>,
     writer: &'a mut UnixStream,
     decision: Option<bool>,
@@ -2684,6 +2690,54 @@ struct LockedDeliveryTab<'a> {
     auth: DeliveryAuth<'a>,
     #[cfg(test)]
     on_look: Option<Box<dyn FnOnce() + Send>>,
+}
+
+fn verify_delivery_preconditions(auth: &mut DeliveryAuth<'_>) -> bool {
+    if auth.session.transport.terminal().input_closed() {
+        auth.post_auth_error = Some(DaemonResponse::Error {
+            message: "terminal input is closed".into(),
+        });
+        return false;
+    }
+    if auth.session.transport.user_input_seq() != auth.initial_user_input_seq {
+        auth.post_auth_error = Some(DaemonResponse::Delivery(DeliveryReply {
+            sent: false,
+            stashed: false,
+            busy: false,
+            draft: None,
+            reason: Some("OtherInput".into()),
+        }));
+        return false;
+    }
+    if let Some((exp_job_id, exp_gen)) = auth.initial_job {
+        let job_matches = auth
+            .session
+            .transport
+            .terminal()
+            .loop_status_snapshot(None)
+            .is_some_and(|s| s.job_id == Some(exp_job_id) && s.job_generation == Some(exp_gen));
+        if !job_matches {
+            auth.post_auth_error = Some(DaemonResponse::Delivery(DeliveryReply {
+                sent: false,
+                stashed: false,
+                busy: false,
+                draft: None,
+                reason: Some("UnknownJob".into()),
+            }));
+            return false;
+        }
+    }
+    if !verify_delivery_met(auth.session, auth.met.as_deref()) {
+        auth.post_auth_error = Some(DaemonResponse::Delivery(DeliveryReply {
+            sent: false,
+            stashed: false,
+            busy: false,
+            draft: None,
+            reason: Some("NoBox".into()),
+        }));
+        return false;
+    }
+    true
 }
 
 impl crate::deliver::Tab for LockedDeliveryTab<'_> {
@@ -2752,6 +2806,13 @@ impl crate::deliver::Tab for LockedDeliveryTab<'_> {
         if let Some(decided) = auth.decision {
             return decided;
         }
+        // Re-verify human input seq, foreground job/generation, closed state,
+        // and `met` BEFORE sending DeliveryReady so stale requests abort with
+        // 0 writes and no unnecessary authorization prompt.
+        if !verify_delivery_preconditions(auth) {
+            auth.decision = Some(false);
+            return false;
+        }
         // Ask the client once on this exact dedicated connection at the first
         // irreversible write point (after all read-only checks, with no screen
         // lock held across socket I/O).
@@ -2778,22 +2839,9 @@ impl crate::deliver::Tab for LockedDeliveryTab<'_> {
             auth.decision = Some(false);
             return false;
         }
-        // Immediately re-verify closed state and `met` program identity after approval.
-        if auth.session.transport.terminal().input_closed() {
-            auth.post_auth_error = Some(DaemonResponse::Error {
-                message: "terminal input is closed".into(),
-            });
-            auth.decision = Some(false);
-            return false;
-        }
-        if !verify_delivery_met(auth.session, auth.met.as_deref()) {
-            auth.post_auth_error = Some(DaemonResponse::Delivery(DeliveryReply {
-                sent: false,
-                stashed: false,
-                busy: false,
-                draft: None,
-                reason: Some("NoBox".into()),
-            }));
+        // Immediately re-verify closed state, human input seq, foreground
+        // job/generation, and `met` program identity after approval.
+        if !verify_delivery_preconditions(auth) {
             auth.decision = Some(false);
             return false;
         }
@@ -2827,6 +2875,7 @@ fn dispatch_request_on_conn(
         whom,
         met,
         require_auth,
+        came_age_ms,
     } = req
     {
         if !require_auth {
@@ -2834,7 +2883,17 @@ fn dispatch_request_on_conn(
                 message: "DeliverMessage requires explicit authorization handshake".into(),
             };
         }
-        return handle_authorized_delivery(state, id, text, paste, whom, met, reader, writer);
+        return handle_authorized_delivery(
+            state,
+            id,
+            text,
+            paste,
+            whom,
+            met,
+            came_age_ms,
+            reader,
+            writer,
+        );
     }
     dispatch_request(state, req)
 }
@@ -2847,6 +2906,7 @@ fn handle_authorized_delivery(
     paste: bool,
     whom: DeliveryFor,
     met: Option<String>,
+    came_age_ms: Option<u64>,
     reader: &mut BufReader<UnixStream>,
     writer: &mut UnixStream,
 ) -> DaemonResponse {
@@ -2878,15 +2938,23 @@ fn handle_authorized_delivery(
             reason: Some("NoBox".into()),
         });
     }
+    let initial_user_input_seq = session.transport.user_input_seq();
+    let initial_job = session
+        .transport
+        .terminal()
+        .loop_status_snapshot(None)
+        .and_then(|s| Some((s.job_id?, s.job_generation?)));
     let auth = DeliveryAuth {
         session: &session,
         met: met.clone(),
+        initial_user_input_seq,
+        initial_job,
         reader,
         writer,
         decision: None,
         post_auth_error: None,
     };
-    run_locked_delivery(&session, text, paste, whom, met, auth)
+    run_locked_delivery(&session, text, paste, whom, met, came_age_ms, auth)
 }
 
 fn run_locked_delivery(
@@ -2895,6 +2963,7 @@ fn run_locked_delivery(
     paste: bool,
     whom: DeliveryFor,
     met: Option<String>,
+    came_age_ms: Option<u64>,
     auth: DeliveryAuth<'_>,
 ) -> DaemonResponse {
     let deliver_for = match whom {
@@ -2906,11 +2975,16 @@ fn run_locked_delivery(
     if let Some(app) = met {
         let _ = message_met.set(app);
     }
+    // Use real elapsed age from the window (never fake `now - 1s`, never
+    // serialize local `Instant` or raw human keystrokes).
+    let came = came_age_ms
+        .and_then(|ms| Instant::now().checked_sub(Duration::from_millis(ms)))
+        .unwrap_or_else(Instant::now);
     let message = crate::deliver::Message {
         text,
         paste,
         call: Default::default(),
-        came: Instant::now() - Duration::from_secs(1),
+        came,
         whom: deliver_for,
         met: message_met,
     };
@@ -8847,19 +8921,22 @@ mod tests {
         }
 
         // 2. Plain shell (no OSC app, `For::Anyone`) with `half_written=true`
-        //    must still follow `as_before` and deliver the message once.
+        //    must still follow `as_before` and deliver exact `MSG\r`.
         {
             let capture = CaptureFile::new("half-shell");
+            let ready = CaptureFile::new("half-shell-ready");
             let state = Arc::new(DaemonState::new());
             let mut opts = SpawnOptions::new("/bin/sh", "/");
             let cap_path = capture.path.to_string_lossy().into_owned();
+            let ready_path = ready.path.to_string_lossy().into_owned();
             opts.args = vec![
                 OsString::from("-c"),
                 OsString::from(
-                    "stty -echo -icanon -isig -icrnl min 0 time 20; exec /bin/cat >> \"$1\"",
+                    "stty -echo -icanon -isig -icrnl min 0 time 20 && printf R > \"$2\" && exec /bin/cat >> \"$1\" || exit 1",
                 ),
                 OsString::from("sh"),
                 OsString::from(cap_path),
+                OsString::from(ready_path),
             ];
             let shell_info = state
                 .spawn_session(SpawnSessionRequest {
@@ -8870,6 +8947,11 @@ mod tests {
                     asked: None,
                 })
                 .expect("spawn plain shell");
+            assert_eq!(
+                ready.wait_for_len(1, Duration::from_secs(2)),
+                b"R",
+                "plain shell fixture must finish stty -icrnl before input is sent"
+            );
             let shell_session = state.get_managed(shell_info.id).expect("shell session");
             let mut tab = Direct {
                 to: shell_session.transport.as_ref(),
@@ -8889,8 +8971,8 @@ mod tests {
 
             assert_eq!(ans, Answer::Sent(crate::deliver::Draft::None));
             assert_eq!(
-                received, b"MSG\n",
-                "plain shell with half_written=true must still deliver exact MSG+LF via as_before (got {received:?})"
+                received, b"MSG\r",
+                "plain shell with half_written=true must still deliver exact MSG+CR via as_before (got {received:?})"
             );
         }
     }
@@ -8979,19 +9061,22 @@ mod tests {
         }
 
         // 2. Plain shell (`app=None`, fake `/bin/cat` stdin — never executes commands)
-        //    with real `user_half_written == true` and `For::Anyone` must still deliver.
+        //    with real `user_half_written == true` and `For::Anyone` must still deliver exact `xMSG\r`.
         {
             let capture = CaptureFile::new("q-half-shell");
+            let ready = CaptureFile::new("q-half-shell-ready");
             let state = Arc::new(DaemonState::new());
             let mut opts = SpawnOptions::new("/bin/sh", "/");
             let cap_path = capture.path.to_string_lossy().into_owned();
+            let ready_path = ready.path.to_string_lossy().into_owned();
             opts.args = vec![
                 OsString::from("-c"),
                 OsString::from(
-                    "stty -echo -icanon -isig -icrnl min 0 time 20; exec /bin/cat >> \"$1\"",
+                    "stty -echo -icanon -isig -icrnl min 0 time 20 && printf R > \"$2\" && exec /bin/cat >> \"$1\" || exit 1",
                 ),
                 OsString::from("sh"),
                 OsString::from(cap_path),
+                OsString::from(ready_path),
             ];
             let shell_info = state
                 .spawn_session(SpawnSessionRequest {
@@ -9002,6 +9087,11 @@ mod tests {
                     asked: None,
                 })
                 .expect("spawn plain shell for Queue");
+            assert_eq!(
+                ready.wait_for_len(1, Duration::from_secs(2)),
+                b"R",
+                "queue plain shell fixture must finish stty -icrnl before input is sent"
+            );
             let shell_session = state.get_managed(shell_info.id).expect("shell session");
             let (sock_guard, stop, server) =
                 spawn_test_daemon_socket(Arc::clone(&state), "q-half-shell-srv");
@@ -9057,8 +9147,8 @@ mod tests {
 
             assert_eq!(ans, Answer::Sent(Draft::None));
             assert_eq!(
-                received, b"xMSG\n",
-                "Queue Change::Message to plain shell with half_written=true must still deliver exact xMSG+LF (got {received:?})"
+                received, b"xMSG\r",
+                "Queue Change::Message to plain shell with half_written=true must still deliver exact xMSG+CR (got {received:?})"
             );
         }
     }

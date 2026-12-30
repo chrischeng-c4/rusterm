@@ -1040,6 +1040,12 @@ impl DaemonClient {
                 crate::daemon::DeliveryFor::ClaudeKeys { enter }
             }
         };
+        let came_age_ms = Some(
+            Instant::now()
+                .saturating_duration_since(message.came)
+                .as_millis()
+                .min(u64::MAX as u128) as u64,
+        );
         let req = DaemonRequest::DeliverMessage {
             id,
             text: message.text.clone(),
@@ -1047,6 +1053,7 @@ impl DaemonClient {
             whom,
             met: message.met.get().cloned(),
             require_auth: true,
+            came_age_ms,
         };
         // Dedicated non-pooled connection so no other request can interleave
         // or misread the single-use DeliveryReady -> DeliveryDecision exchange.
@@ -1872,6 +1879,9 @@ pub(crate) fn answer_from_delivery_reply(reply: crate::daemon::DeliveryReply) ->
         Some("QuestionBehind") => Why::QuestionBehind,
         Some("ShellBehind") => Why::ShellBehind,
         Some("MenuBehind") => Why::MenuBehind,
+        Some("NotReported(Claude)") => Why::NotReported(crate::Program::Claude),
+        Some("NotReported(Codex)") => Why::NotReported(crate::Program::Codex),
+        Some("NotReported(Agy)") => Why::NotReported(crate::Program::Agy),
         Some("UnknownJob") => Why::UnknownJob,
         Some("CommandLines") => Why::CommandLines,
         Some("OtherInput") => Why::OtherInput,

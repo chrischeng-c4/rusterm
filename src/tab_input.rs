@@ -491,7 +491,9 @@ impl Shared {
                     });
                     return (Ok(()), false);
                 }
-                if half_written && !now.is_claude_code() {
+                let has_app = now.status.as_ref().is_some_and(|s| s.app.is_some());
+                let is_plain_shell = !has_app && message.whom == deliver::For::Anyone;
+                if half_written && !now.is_claude_code() && !is_plain_shell {
                     let _ = reply.send(Answer::Not {
                         why: deliver::Why::HalfWritten,
                         stashed: false,
