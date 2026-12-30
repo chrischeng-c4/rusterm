@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::pty::{self, Process};
 use super::screen::Parser;
+use super::status::Look as _;
 use super::{ExitStatus, Shared};
 
 /// Output parsed under one lock. The UI can take a snapshot between batches.
@@ -79,6 +80,7 @@ pub(super) fn run(shared: Arc<Shared>, process: Process, slave: File, hangup_gra
             Err(_) => break,
         }
     }
+    io.shared.close_input();
     io.hang_up(ended);
 }
 
@@ -184,6 +186,14 @@ impl Io {
     }
 
     /// Send queued input as far as the PTY takes it.
+    ///
+    /// Guarded loop spans are never merged across boundaries: right before
+    /// every `master.write()` covering a guarded span (including partial,
+    /// `EINTR`, and `WouldBlock` retries), the kernel foreground job is
+    /// re-verified without holding `input` or `screen` locks. Note that
+    /// `tcgetpgrp`/`proc_pidinfo` followed by `write(2)` are two separate
+    /// syscalls and are not inherently atomic in the OS kernel; this shrinks
+    /// the race window to the single syscall boundary.
     fn write(&mut self) {
         if self.closed {
             return;
@@ -218,23 +228,126 @@ impl Io {
                 }
             }
         }
+        let jobs = pty::Jobs {
+            master: &self.shared.master,
+            session: self.process.id(),
+        };
+        let mut notify = Vec::new();
         let mut master = &self.shared.master;
         while !input.bytes.is_empty() {
-            let (front, _) = input.bytes.as_slices();
-            match master.write(front) {
-                Ok(0) => break,
-                Ok(count) => drop(input.bytes.drain(..count)),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                // The program side is closing. The next read sees it.
-                Err(_) => {
-                    input.bytes.clear();
-                    input.deferred_replay.clear();
+            let front_guard = input
+                .guard_spans
+                .front()
+                .filter(|span| span.offset == 0)
+                .map(|span| (span.id, span.expected_job, span.deadline));
+            if let Some((span_id, expected_job, deadline)) = front_guard {
+                if input.closed
+                    || self.shared.shutdown.load(Ordering::Acquire)
+                    || Instant::now() >= deadline
+                {
+                    if let Some(span) = input.remove_span_bytes(0) {
+                        let outcome = if span.written > 0 {
+                            super::GuardWriteOutcome::PartialUnknown
+                        } else {
+                            super::GuardWriteOutcome::RejectedZero
+                        };
+                        notify.push((span.result, outcome));
+                    }
+                    continue;
+                }
+                // Drop `input` while querying the kernel so we never hold the
+                // mutex across process inspection syscalls.
+                drop(input);
+                let verified = jobs.verify_foreground_job(expected_job);
+                input = self.shared.input();
+                let still_front = input
+                    .guard_spans
+                    .front()
+                    .is_some_and(|span| span.id == span_id && span.offset == 0);
+                if !still_front {
+                    continue;
+                }
+                if !verified
+                    || input.closed
+                    || self.shared.shutdown.load(Ordering::Acquire)
+                    || Instant::now() >= deadline
+                    || jobs.group() != expected_job.0
+                {
+                    if let Some(span) = input.remove_span_bytes(0) {
+                        let outcome = if span.written > 0 {
+                            super::GuardWriteOutcome::PartialUnknown
+                        } else {
+                            super::GuardWriteOutcome::RejectedZero
+                        };
+                        notify.push((span.result, outcome));
+                    }
+                    continue;
+                }
+                let span_remaining = input.guard_spans[0].remaining;
+                let (front, _) = input.bytes.as_slices();
+                let limit = span_remaining.min(front.len());
+                match master.write(&front[..limit]) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        let ends_line = super::prompt::ends_line(&front[..count]);
+                        input.record_guarded_write_ends_line(0, ends_line);
+                        drop(input.bytes.drain(..count));
+                        let finished = {
+                            let span = &mut input.guard_spans[0];
+                            span.remaining = span.remaining.saturating_sub(count);
+                            span.written = span.written.saturating_add(count);
+                            span.remaining == 0
+                        };
+                        for later in input.guard_spans.iter_mut().skip(1) {
+                            later.offset = later.offset.saturating_sub(count);
+                        }
+                        if finished {
+                            if let Some(span) = input.guard_spans.pop_front() {
+                                notify.push((span.result, super::GuardWriteOutcome::Complete));
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    // The program side is closing. The next read sees it.
+                    Err(_) => {
+                        notify.extend(input.fail_all_spans());
+                        input.bytes.clear();
+                        input.deferred_replay.clear();
+                        break;
+                    }
+                }
+            } else {
+                let (front, _) = input.bytes.as_slices();
+                let limit = input
+                    .guard_spans
+                    .front()
+                    .map_or(front.len(), |span| span.offset.min(front.len()));
+                match master.write(&front[..limit]) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        drop(input.bytes.drain(..count));
+                        for later in input.guard_spans.iter_mut() {
+                            later.offset = later.offset.saturating_sub(count);
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    // The program side is closing. The next read sees it.
+                    Err(_) => {
+                        notify.extend(input.fail_all_spans());
+                        input.bytes.clear();
+                        input.deferred_replay.clear();
+                        break;
+                    }
                 }
             }
         }
         let pending = !input.bytes.is_empty() || !input.deferred_replay.is_empty();
         drop(input);
+        for (tx, outcome) in notify {
+            let _ = tx.try_send(outcome);
+        }
         self.shared
             .queue
             .watch_writable(&self.shared.master, pending);

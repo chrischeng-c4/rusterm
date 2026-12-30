@@ -39,9 +39,9 @@ use std::fmt;
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::sync::FairMutex;
 
@@ -171,9 +171,47 @@ fn clamp(columns: u16, rows: u16) -> Size {
 /// order by `Io::write` on `EVFILT_WRITE` / `queue.wake()`.
 const REPLAY_RESERVE_LIMIT: usize = 64 * 1024;
 
+/// Outcome of a guarded loop write carried all the way to `master.write`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardWriteOutcome {
+    /// Every byte of the guarded span was written while the expected kernel
+    /// foreground job matched.
+    Complete,
+    /// Zero bytes were written before foreground mismatch, expiry, or close.
+    RejectedZero,
+    /// At least one byte was written, then the remainder was dropped because
+    /// foreground changed, deadline expired, or the PTY closed/errored.
+    PartialUnknown,
+}
+
+struct GuardSpan {
+    id: u64,
+    /// Enqueue sequence shared with ordinary writes so late guarded bytes
+    /// never overwrite `ends_line` of a newer recorded write.
+    order: u64,
+    /// Whether `Input::seq` has already been incremented once for accepted bytes.
+    recorded_write: bool,
+    /// Byte offset from the front of `Input::bytes` where this span starts.
+    offset: usize,
+    /// Remaining bytes belonging to this span (always `> 0` while queued).
+    remaining: usize,
+    /// Expected kernel foreground `(pgid, leader_born_us)`.
+    expected_job: (i32, u64),
+    /// Hard wall-clock deadline; once reached, remaining bytes are dropped.
+    deadline: Instant,
+    /// Bytes already handed to `master.write`.
+    written: usize,
+    /// Result channel waited on without holding `input`/`screen`/`session` locks.
+    result: mpsc::SyncSender<GuardWriteOutcome>,
+}
+
 struct Input {
     bytes: VecDeque<u8>,
     deferred_replay: VecDeque<u8>,
+    guard_spans: VecDeque<GuardSpan>,
+    next_span_id: u64,
+    order: u64,
+    ends_line_order: u64,
     closed: bool,
     /// How many writes there were.
     seq: u64,
@@ -186,6 +224,10 @@ impl Default for Input {
         Self {
             bytes: VecDeque::new(),
             deferred_replay: VecDeque::new(),
+            guard_spans: VecDeque::new(),
+            next_span_id: 1,
+            order: 0,
+            ends_line_order: 0,
             closed: false,
             seq: 0,
             // Nothing typed yet.
@@ -196,8 +238,26 @@ impl Default for Input {
 
 impl Input {
     fn record_write(&mut self, bytes: &[u8]) {
+        self.order = self.order.wrapping_add(1);
+        self.ends_line_order = self.order;
         self.seq += 1;
         self.ends_line = prompt::ends_line(bytes);
+    }
+
+    fn record_guarded_write_ends_line(&mut self, span_index: usize, ends_line: bool) {
+        let (order, first) = {
+            let span = &mut self.guard_spans[span_index];
+            let first = !span.recorded_write;
+            span.recorded_write = true;
+            (span.order, first)
+        };
+        if first {
+            self.seq += 1;
+        }
+        if order >= self.ends_line_order {
+            self.ends_line = ends_line;
+            self.ends_line_order = order;
+        }
     }
 
     /// Queues bytes that a user or a program on their behalf sends. The
@@ -219,6 +279,40 @@ impl Input {
         }
         self.deferred_replay.extend(bytes);
         self.record_write(bytes);
+    }
+
+    /// Removes only the bytes belonging to `guard_spans[index]`, preserving
+    /// every byte before and after it and shifting later span offsets down.
+    fn remove_span_bytes(&mut self, index: usize) -> Option<GuardSpan> {
+        let span = self.guard_spans.remove(index)?;
+        let end = span
+            .offset
+            .saturating_add(span.remaining)
+            .min(self.bytes.len());
+        let start = span.offset.min(end);
+        let removed = end - start;
+        self.bytes.drain(start..end);
+        for later in self.guard_spans.iter_mut().skip(index) {
+            later.offset = later.offset.saturating_sub(removed);
+        }
+        Some(span)
+    }
+
+    /// Finishes and removes all remaining guard spans with their conservative
+    /// outcome (`PartialUnknown` if any byte was written, else `RejectedZero`).
+    fn fail_all_spans(&mut self) -> Vec<(mpsc::SyncSender<GuardWriteOutcome>, GuardWriteOutcome)> {
+        let spans = std::mem::take(&mut self.guard_spans);
+        spans
+            .into_iter()
+            .map(|span| {
+                let outcome = if span.written > 0 {
+                    GuardWriteOutcome::PartialUnknown
+                } else {
+                    GuardWriteOutcome::RejectedZero
+                };
+                (span.result, outcome)
+            })
+            .collect()
     }
 }
 
@@ -249,8 +343,11 @@ struct Shared {
     #[cfg(test)]
     suppress_auto_jobs: AtomicBool,
     #[cfg(test)]
-    before_master_write_hook: Mutex<Option<Box<dyn FnOnce(&[u8]) + Send>>>,
+    before_master_write_hook: Mutex<Option<BeforeMasterWriteHook>>,
 }
+
+#[cfg(test)]
+pub(crate) type BeforeMasterWriteHook = Box<dyn FnOnce(&[u8]) + Send>;
 
 impl Shared {
     fn input(&self) -> MutexGuard<'_, Input> {
@@ -290,6 +387,88 @@ impl Shared {
         input.closed = true;
         input.bytes = VecDeque::new();
         input.deferred_replay = VecDeque::new();
+        let notify = input.fail_all_spans();
+        drop(input);
+        for (tx, outcome) in notify {
+            let _ = tx.try_send(outcome);
+        }
+    }
+
+    fn write_guarded(
+        &self,
+        bytes: &[u8],
+        expected_job: (i32, u64),
+        timeout: Duration,
+    ) -> std::io::Result<GuardWriteOutcome> {
+        if bytes.is_empty() {
+            return Ok(GuardWriteOutcome::Complete);
+        }
+        if expected_job.0 <= 1 {
+            return Ok(GuardWriteOutcome::RejectedZero);
+        }
+        let deadline = Instant::now() + timeout;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let span_id = {
+            let mut input = self.input();
+            if input.closed {
+                return Ok(GuardWriteOutcome::RejectedZero);
+            }
+            #[cfg(test)]
+            if self.force_would_block.load(Ordering::Acquire) {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            if !input.deferred_replay.is_empty() || input.bytes.len() + bytes.len() > INPUT_LIMIT {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            let offset = input.bytes.len();
+            let id = input.next_span_id;
+            input.next_span_id = input.next_span_id.wrapping_add(1).max(1);
+            input.order = input.order.wrapping_add(1);
+            let order = input.order;
+            // Do NOT call `input.take(bytes)` here: guarded bytes must not bump
+            // `Input::seq` or overwrite `Input::ends_line` before `master.write`
+            // actually accepts them.
+            input.bytes.extend(bytes);
+            input.guard_spans.push_back(GuardSpan {
+                id,
+                order,
+                recorded_write: false,
+                offset,
+                remaining: bytes.len(),
+                expected_job,
+                deadline,
+                written: 0,
+                result: tx,
+            });
+            id
+        };
+        self.queue.wake();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(outcome) => Ok(outcome),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Cancel the queued span if the I/O thread has not finished it yet,
+                // preventing any late write after the caller timed out.
+                let removed = {
+                    let mut input = self.input();
+                    input
+                        .guard_spans
+                        .iter()
+                        .position(|span| span.id == span_id)
+                        .and_then(|idx| input.remove_span_bytes(idx))
+                };
+                if let Some(span) = removed {
+                    Ok(if span.written > 0 {
+                        GuardWriteOutcome::PartialUnknown
+                    } else {
+                        GuardWriteOutcome::RejectedZero
+                    })
+                } else {
+                    Ok(rx.try_recv().unwrap_or(GuardWriteOutcome::PartialUnknown))
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(GuardWriteOutcome::PartialUnknown),
+        }
     }
 
     fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
@@ -573,10 +752,7 @@ impl Terminal {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_test_before_master_write_hook(
-        &self,
-        hook: Option<Box<dyn FnOnce(&[u8]) + Send>>,
-    ) {
+    pub(crate) fn set_test_before_master_write_hook(&self, hook: Option<BeforeMasterWriteHook>) {
         *self
             .shared
             .before_master_write_hook
@@ -744,6 +920,39 @@ impl Terminal {
             .lock()
             .records
             .loop_status_snapshot(expected_job)
+    }
+
+    /// Verifies that the live kernel foreground process group of this terminal
+    /// currently matches `(pgid, leader_born_us)` and is alive and non-stopped.
+    pub fn verify_live_foreground_job(&self, expected_job: (i32, u64)) -> bool {
+        let jobs = pty::Jobs {
+            master: &self.shared.master,
+            session: self.pid as libc::pid_t,
+        };
+        jobs.verify_foreground_job(expected_job)
+    }
+
+    /// Queries the live kernel foreground process group `(pgid, leader_born_us)`
+    /// for this terminal, returning `None` if unavailable, stopped, or unreadable.
+    pub fn live_foreground_job(&self) -> Option<(i32, u64)> {
+        let jobs = pty::Jobs {
+            master: &self.shared.master,
+            session: self.pid as libc::pid_t,
+        };
+        jobs.live_foreground_job()
+    }
+
+    /// Queues `bytes` as a guarded span verified against `expected_job` right
+    /// before every `master.write()` call (including partial, `EINTR`, and
+    /// `WouldBlock` retries) and waits boundedly for completion without holding
+    /// terminal locks.
+    pub fn write_guarded(
+        &self,
+        bytes: &[u8],
+        expected_job: (i32, u64),
+        timeout: Duration,
+    ) -> std::io::Result<GuardWriteOutcome> {
+        self.shared.write_guarded(bytes, expected_job, timeout)
     }
 
     /// `None` while the program runs.

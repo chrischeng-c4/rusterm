@@ -810,6 +810,14 @@ impl ManagedLoopTabPort {
         {
             return Err("foreground job identity mismatch");
         }
+        if !self
+            .session
+            .transport
+            .terminal()
+            .verify_live_foreground_job((exp_pgid, expected_job.generation))
+        {
+            return Err("kernel foreground job changed or unverifiable");
+        }
         if self.live_conversation_id(Some(expected_job)).as_deref()
             != Some(expected_binding.conversation_id.as_str())
         {
@@ -826,7 +834,7 @@ impl ManagedLoopTabPort {
         use crate::input_box::Content;
         use crate::loops::{JobIdentity, QuestionState};
 
-        {
+        let expected_kernel_job: (i32, u64) = {
             let mut held = self
                 .session
                 .loop_delivery_held
@@ -867,12 +875,16 @@ impl ManagedLoopTabPort {
                     "input box is not empty or unrecognized".into(),
                 ));
             }
-            if let Some((expected_binding, expected_job)) = expected {
+            let kernel_job = if let Some((expected_binding, expected_job)) = expected {
                 let snap = self
                     .verify_target_matches(expected_binding, expected_job)
                     .map_err(|reason| crate::loops::LoopError::StoreFailed(reason.into()))?;
                 Self::check_deliverable_status(&snap)
                     .map_err(|reason| crate::loops::LoopError::StoreFailed(reason.into()))?;
+                let pgid = i32::try_from(expected_job.job_id).map_err(|_| {
+                    crate::loops::LoopError::StoreFailed("foreground job id out of range".into())
+                })?;
+                (pgid, expected_job.generation)
             } else {
                 let Some(snap) = self.session.transport.terminal().loop_status_snapshot(None)
                 else {
@@ -880,32 +892,66 @@ impl ManagedLoopTabPort {
                         "no verifiable foreground job".into(),
                     ));
                 };
-                let live_job = snap
+                let Some(live_job) = snap
                     .job_id
                     .zip(snap.job_generation)
-                    .map(|(job_id, generation)| JobIdentity { job_id, generation });
-                if live_job.is_none() {
+                    .map(|(job_id, generation)| JobIdentity { job_id, generation })
+                else {
                     return Err(crate::loops::LoopError::StoreFailed(
                         "no verifiable foreground job".into(),
+                    ));
+                };
+                let pgid = i32::try_from(live_job.job_id).map_err(|_| {
+                    crate::loops::LoopError::StoreFailed("foreground job id out of range".into())
+                })?;
+                if !self
+                    .session
+                    .transport
+                    .terminal()
+                    .verify_live_foreground_job((pgid, live_job.generation))
+                {
+                    return Err(crate::loops::LoopError::StoreFailed(
+                        "kernel foreground job changed or unverifiable".into(),
                     ));
                 }
                 Self::check_deliverable_status(&snap)
                     .map_err(|reason| crate::loops::LoopError::StoreFailed(reason.into()))?;
-                if self.live_conversation_id(live_job).is_none() {
+                if self.live_conversation_id(Some(live_job)).is_none() {
                     return Err(crate::loops::LoopError::StoreFailed(
                         "no trusted live conversation id".into(),
                     ));
                 }
-            }
+                (pgid, live_job.generation)
+            };
             *held = true;
             *self
                 .owns_lock
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = true;
-        }
-        if let Err(err) = self.session.transport.loop_paste_only(text) {
-            let _ = self.release_owned_lock();
-            return Err(crate::loops::LoopError::StoreFailed(err.to_string()));
+            kernel_job
+        };
+        match self.session.transport.loop_paste_guarded(
+            text,
+            expected_kernel_job,
+            LOOP_GUARDED_WRITE_TIMEOUT,
+        ) {
+            Ok(crate::terminal::GuardWriteOutcome::Complete) => {}
+            Ok(crate::terminal::GuardWriteOutcome::RejectedZero) => {
+                let _ = self.release_owned_lock();
+                return Err(crate::loops::LoopError::StoreFailed(
+                    "kernel foreground job changed before paste write".into(),
+                ));
+            }
+            Ok(crate::terminal::GuardWriteOutcome::PartialUnknown) => {
+                let _ = self.release_owned_lock();
+                return Err(crate::loops::LoopError::StoreFailed(
+                    "guarded paste interrupted after partial write".into(),
+                ));
+            }
+            Err(err) => {
+                let _ = self.release_owned_lock();
+                return Err(crate::loops::LoopError::StoreFailed(err.to_string()));
+            }
         }
         *self
             .session
@@ -990,13 +1036,30 @@ impl ManagedLoopTabPort {
             crate::loops::JobIdentity { job_id, generation }
         };
 
-        if self
+        let Ok(exp_pgid) = i32::try_from(expected_job.job_id) else {
+            return (crate::loops::EnterConfirm::Unknown, before_seq);
+        };
+        let expected_kernel_job = (exp_pgid, expected_job.generation);
+        if !self
             .session
             .transport
-            .loop_submit_enter_if_locked()
-            .is_err()
+            .terminal()
+            .verify_live_foreground_job(expected_kernel_job)
         {
             return (crate::loops::EnterConfirm::Unknown, before_seq);
+        }
+
+        match self
+            .session
+            .transport
+            .loop_submit_enter_guarded(expected_kernel_job, LOOP_GUARDED_WRITE_TIMEOUT)
+        {
+            Ok(crate::terminal::GuardWriteOutcome::Complete) => {}
+            Ok(crate::terminal::GuardWriteOutcome::RejectedZero)
+            | Ok(crate::terminal::GuardWriteOutcome::PartialUnknown)
+            | Err(_) => {
+                return (crate::loops::EnterConfirm::Unknown, before_seq);
+            }
         }
         #[cfg(test)]
         {
@@ -1054,6 +1117,14 @@ impl ManagedLoopTabPort {
                                     && matches!(b.content, Content::Empty)
                         );
                         if box_cleared {
+                            if !self
+                                .session
+                                .transport
+                                .terminal()
+                                .verify_live_foreground_job(expected_kernel_job)
+                            {
+                                return (crate::loops::EnterConfirm::Unknown, before_seq);
+                            }
                             if let Some((expected_binding, _, _)) = expected {
                                 if self.live_conversation_id(Some(expected_job)).as_deref()
                                     != Some(expected_binding.conversation_id.as_str())
@@ -1119,6 +1190,9 @@ fn read_loop_input_box(session: &ManagedSession) -> Option<LoopInputBox> {
     }
 }
 
+/// Bounded wait for a guarded loop write (`master.write`) to complete.
+const LOOP_GUARDED_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Bounded wait for a short delayed verbatim paste echo inside `pre_enter_observe`.
 const PRE_ENTER_ECHO_TIMEOUT: Duration = Duration::from_millis(150);
 const PRE_ENTER_ECHO_POLL: Duration = Duration::from_millis(10);
@@ -1134,6 +1208,7 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
         use crate::terminal::State;
 
         let snap = self.session.transport.terminal().loop_status_snapshot(None);
+        let kernel_fg = self.session.transport.terminal().live_foreground_job();
         let question = *self
             .session
             .question_state
@@ -1150,10 +1225,13 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
                     State::Error => AgentStatus::Error,
                     State::Blocked => AgentStatus::Blocked,
                 });
-                let live = s
-                    .job_id
-                    .zip(s.job_generation)
-                    .map(|(job_id, generation)| JobIdentity { job_id, generation });
+                let live = s.job_id.zip(s.job_generation).and_then(|(job_id, born)| {
+                    let pgid = i32::try_from(job_id).ok()?;
+                    (kernel_fg == Some((pgid, born))).then_some(JobIdentity {
+                        job_id,
+                        generation: born,
+                    })
+                });
                 (st, s.from_ack, s.any_working_or_blocked, s.report_seq, live)
             }
             None => (None, false, false, 0, None),
@@ -1204,9 +1282,16 @@ impl crate::loops::LoopTabPort for ManagedLoopTabPort {
         let mut initial_identity: Option<(Option<JobIdentity>, Option<String>)> = None;
         loop {
             let snap = self.session.transport.terminal().loop_status_snapshot(None);
-            let live_job = snap
-                .and_then(|s| s.job_id.zip(s.job_generation))
-                .map(|(job_id, generation)| JobIdentity { job_id, generation });
+            let kernel_fg = self.session.transport.terminal().live_foreground_job();
+            let live_job =
+                snap.and_then(|s| s.job_id.zip(s.job_generation))
+                    .and_then(|(job_id, born)| {
+                        let pgid = i32::try_from(job_id).ok()?;
+                        (kernel_fg == Some((pgid, born))).then_some(JobIdentity {
+                            job_id,
+                            generation: born,
+                        })
+                    });
             let question = *self
                 .session
                 .question_state
@@ -13463,7 +13548,7 @@ mod tests {
             }
             "after_paste" => {
                 let dir_hook = dir.clone();
-                let term_hook = Arc::clone(&term);
+                let term_hook = Arc::clone(term);
                 let echoed_flag = Arc::new(AtomicBool::new(false));
                 let echoed_cb = Arc::clone(&echoed_flag);
                 let res = driver.deliver_due_once_with_hook(
@@ -13721,7 +13806,7 @@ mod tests {
         let hook_fired = Arc::new(AtomicBool::new(false));
         let hook_fired_cb = Arc::clone(&hook_fired);
         let dir_hook = dir.clone();
-        let term_hook = Arc::clone(&term);
+        let term_hook = Arc::clone(term);
         let saw_queued = Arc::new(Mutex::new(Vec::new()));
         let saw_queued_cb = Arc::clone(&saw_queued);
         let saw_fg_b = Arc::new(AtomicBool::new(false));
@@ -13982,7 +14067,7 @@ mod tests {
         let saw_stale_a = Arc::new(AtomicBool::new(false));
         let saw_stale_a_cb = Arc::clone(&saw_stale_a);
         let dir_after = dir.clone();
-        let term_after = Arc::clone(&term);
+        let term_after = Arc::clone(term);
         let state_after = Arc::clone(&state);
 
         let port = state.loop_tab_port(info.id).expect("loop tab port");

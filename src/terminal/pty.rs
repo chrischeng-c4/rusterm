@@ -371,6 +371,40 @@ impl Look for Jobs<'_> {
     }
 }
 
+impl Jobs<'_> {
+    /// Verifies that the kernel foreground process group of `self.master`
+    /// currently matches `expected_job = (pgid, leader_born_us)`, belongs to
+    /// `self.session`, has the matching non-stopped leader process, and is
+    /// readable right now. Fails closed on any error or mismatch.
+    pub(super) fn verify_foreground_job(&self, expected_job: (i32, u64)) -> bool {
+        let (expected_pgid, expected_born) = expected_job;
+        if expected_pgid <= 1 {
+            return false;
+        }
+        let fg = self.group();
+        if fg != expected_pgid {
+            return false;
+        }
+        self.members(fg)
+            .iter()
+            .any(|m| m.pid == expected_pgid && m.born == expected_born && !m.stopped)
+    }
+
+    /// Queries the live kernel foreground process group `(pgid, leader_born_us)`
+    /// for `self.master` within `self.session`, returning `None` if unavailable,
+    /// stopped, or without a readable leader.
+    pub(super) fn live_foreground_job(&self) -> Option<(i32, u64)> {
+        let fg = self.group();
+        if fg <= 1 {
+            return None;
+        }
+        self.members(fg)
+            .iter()
+            .find(|m| m.pid == fg && !m.stopped)
+            .map(|m| (fg, m.born))
+    }
+}
+
 /// `None` for a process that has ended.
 fn bsd_info(pid: libc::pid_t) -> Option<libc::proc_bsdinfo> {
     // SAFETY: a plain struct that the call fills, with its size.

@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use crate::deliver::{half_written_after, try_now, Answer, Direct, Message};
 use crate::input;
 use crate::terminal::{
-    ExitStatus, LogicalLine, Position, ProgramStatus, Prompt, SearchMatch, Snapshot, State,
-    Terminal,
+    ExitStatus, GuardWriteOutcome, LogicalLine, Position, ProgramStatus, Prompt, SearchMatch,
+    Snapshot, State, Terminal,
 };
 
 /// Delay between pasting control-plane input and sending the trailing `\r`
@@ -313,6 +313,37 @@ impl InProcessTransport {
             .after_control_paste_hook
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    /// Controlled two-phase loop paste guarded at the actual `master.write()`
+    /// boundary against `expected_job = (pgid, leader_born_us)`.
+    pub fn loop_paste_guarded(
+        &self,
+        text: &str,
+        expected_job: (i32, u64),
+        timeout: Duration,
+    ) -> io::Result<GuardWriteOutcome> {
+        if text.is_empty() {
+            return Ok(GuardWriteOutcome::Complete);
+        }
+        if !self.terminal.bracketed_paste_enabled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "bracketed paste mode is disabled",
+            ));
+        }
+        let bytes = input::paste(text, true);
+        self.terminal.write_guarded(&bytes, expected_job, timeout)
+    }
+
+    /// Submits one `\r` guarded at the actual `master.write()` boundary against
+    /// `expected_job = (pgid, leader_born_us)`.
+    pub fn loop_submit_enter_guarded(
+        &self,
+        expected_job: (i32, u64),
+        timeout: Duration,
+    ) -> io::Result<GuardWriteOutcome> {
+        self.terminal.write_guarded(b"\r", expected_job, timeout)
     }
 }
 
