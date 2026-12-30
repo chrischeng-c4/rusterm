@@ -445,6 +445,8 @@ struct HubShared {
     ack_sink: Mutex<Option<DeactivationAckSink>>,
 }
 
+type LifecycleSnapshot = (Vec<String>, Vec<String>, Vec<LifecycleRoute>);
+
 impl HubShared {
     fn is_current_authority(&self) -> bool {
         let closed = self
@@ -464,10 +466,10 @@ impl HubShared {
         true
     }
 
-    fn current_lifecycle_snapshot(
+    fn current_lifecycle_snapshot_with_gen(
         &self,
         explicit_deactivated: &[String],
-    ) -> Option<(Vec<String>, Vec<String>, Vec<LifecycleRoute>)> {
+    ) -> Option<(u64, LifecycleSnapshot)> {
         if !self.is_current_authority() {
             return None;
         }
@@ -475,9 +477,10 @@ impl HubShared {
         if inner.closed {
             return None;
         }
+        let gen = inner.lifecycle_gen;
         let (profiles, routes) =
             to_lifecycle_pair(&inner.snapshot.active_profiles, &inner.snapshot.routes);
-        Some((profiles, explicit_deactivated.to_vec(), routes))
+        Some((gen, (profiles, explicit_deactivated.to_vec(), routes)))
     }
 
     fn is_sync_stale(&self, gen: u64) -> bool {
@@ -1594,9 +1597,12 @@ fn run_mail_job(
         return;
     }
     let pending_deact = pending_root_deactivations(shared.store_dir.as_deref());
-    let committed_deact = match store
-        .reconcile_lifecycle_with(&wait, || shared.current_lifecycle_snapshot(&pending_deact))
-    {
+    let reconciled_gen = std::cell::Cell::new(None::<u64>);
+    let committed_deact = match store.reconcile_lifecycle_with(&wait, || {
+        let (gen, snap) = shared.current_lifecycle_snapshot_with_gen(&pending_deact)?;
+        reconciled_gen.set(Some(gen));
+        Some(snap)
+    }) {
         Ok(list) => list,
         Err(err) => {
             let _ = job
@@ -1605,6 +1611,11 @@ fn run_mail_job(
             return;
         }
     };
+    if let Some(gen) = reconciled_gen.get() {
+        if shared.is_current_authority() {
+            shared.ack_lifecycle_gen(gen);
+        }
+    }
     ack_root_deactivations(shared.store_dir.as_deref(), &committed_deact);
     shared.notify_deactivation_ack(committed_deact);
     if job.call.gone.load(Ordering::Acquire) {
@@ -7410,12 +7421,12 @@ pub(crate) mod tests {
             HubTestPoint::WorkerJobDequeued if phase_h.load(Ordering::SeqCst) == 1 => {
                 phase_h.store(2, Ordering::SeqCst);
                 let _ = mail_deq_tx.try_send(());
-                let rx = mail_deq_go_rx.lock().unwrap_or_else(PoisonError::into_inner);
+                let rx = mail_deq_go_rx
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 let _ = rx.recv_timeout(WAIT_LIMIT);
             }
-            HubTestPoint::AfterWorkerJobBeforeDirtyCheck
-                if phase_h.load(Ordering::SeqCst) == 2 =>
-            {
+            HubTestPoint::AfterWorkerJobBeforeDirtyCheck if phase_h.load(Ordering::SeqCst) == 2 => {
                 let n = after_job_h.fetch_add(1, Ordering::SeqCst) + 1;
                 if n == 1 {
                     let _ = after_mail_tx.try_send(());
@@ -7578,9 +7589,7 @@ pub(crate) mod tests {
 
             let fault: crate::mailbox::FaultHook = Arc::new(move |pt| {
                 if pt == crate::local_store::FaultPoint::MidTransactionBeforeCommit {
-                    let is_worker = *worker_tid_f
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
+                    let is_worker = *worker_tid_f.lock().unwrap_or_else(PoisonError::into_inner)
                         == Some(thread::current().id());
                     if is_worker && fail_once_f.swap(false, Ordering::SeqCst) {
                         return Err(MailboxError::Io {
@@ -7629,14 +7638,18 @@ pub(crate) mod tests {
                 started_us: 1_700_000_000_000_000,
                 leader_started_us: 1_700_000_000_000_000,
             };
-            let _peer_guard =
-                PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
+            let _peer_guard = PeerLookupGuard::install(Arc::new(move |pid| {
+                (pid == peer_a.pid).then_some(peer_a)
+            }));
 
             let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let phase_h = Arc::clone(&phase);
             let (deq_tx, deq_rx) = mpsc::sync_channel::<()>(1);
             let (deq_go_tx, deq_go_rx) = mpsc::sync_channel::<()>(1);
             let deq_go_rx = Arc::new(Mutex::new(deq_go_rx));
+            let (job_done_tx, job_done_rx) = mpsc::sync_channel::<usize>(8);
+            let job_done_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let job_done_h = Arc::clone(&job_done_count);
             let (idle_tx, idle_rx) = mpsc::sync_channel::<()>(8);
 
             let hook: Arc<HubTestHook> = Arc::new(move |pt| match pt {
@@ -7649,6 +7662,12 @@ pub(crate) mod tests {
                         let rx = deq_go_rx.lock().unwrap_or_else(PoisonError::into_inner);
                         let _ = rx.recv_timeout(WAIT_LIMIT);
                     }
+                }
+                HubTestPoint::AfterWorkerJobBeforeDirtyCheck
+                    if phase_h.load(Ordering::SeqCst) >= 2 =>
+                {
+                    let n = job_done_h.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = job_done_tx.try_send(n);
                 }
                 HubTestPoint::AfterDirtyCheckEmptyBeforeRecv => {
                     let _ = idle_tx.try_send(());
@@ -7714,11 +7733,18 @@ pub(crate) mod tests {
             hub.update_snapshot(make_snap("must-persist"));
             fail_once.store(true, Ordering::SeqCst);
             let _ = deq_go_tx.try_send(());
-            let failed_reply = reply_rx.recv_timeout(WAIT_LIMIT).expect("failed mail reply");
-            assert!(!failed_reply.ok, "mail reconcile must fail as injected");
-            idle_rx
+            let failed_reply = reply_rx
                 .recv_timeout(WAIT_LIMIT)
-                .expect("queued Sync(gen=2) must drain after failed mail reconcile");
+                .expect("failed mail reply");
+            assert!(!failed_reply.ok, "mail reconcile must fail as injected");
+            // Wait deterministically for both queued worker jobs to finish:
+            // #1 failed mail.send, #2 queued Sync(gen=2).
+            for expected_n in 1..=2 {
+                let got_n = job_done_rx
+                    .recv_timeout(WAIT_LIMIT)
+                    .unwrap_or_else(|e| panic!("worker job #{expected_n} did not finish: {e}"));
+                assert_eq!(got_n, expected_n, "unexpected worker job completion order");
+            }
 
             let (_, name_b, _, _) = read_durable_routes(&dir, TEST_PROFILE)
                 .into_iter()
@@ -7774,8 +7800,9 @@ pub(crate) mod tests {
                 started_us: 1_700_000_000_000_000,
                 leader_started_us: 1_700_000_000_000_000,
             };
-            let _peer_guard =
-                PeerLookupGuard::install(Arc::new(move |pid| (pid == peer_a.pid).then_some(peer_a)));
+            let _peer_guard = PeerLookupGuard::install(Arc::new(move |pid| {
+                (pid == peer_a.pid).then_some(peer_a)
+            }));
 
             let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let phase_h = Arc::clone(&phase);
