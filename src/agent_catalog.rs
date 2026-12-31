@@ -266,8 +266,13 @@ pub fn format_utc_date(unix_secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+fn is_executable(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
 /// Resolves an agent executable using the existing rules: `claude` with a
-/// non-native auth source uses `claude_program` when set, otherwise `PATH`.
+/// non-native auth source uses `claude_program` when set (verifying it exists
+/// and is executable, without falling back to `PATH`), otherwise `PATH`.
 pub fn lookup_program(
     agent_name: &str,
     path: Option<&OsStr>,
@@ -277,16 +282,13 @@ pub fn lookup_program(
     let own = auth_source.is_some_and(|source| source != "native");
     if agent_name == "claude" && own {
         if let Some(program) = claude_program.filter(|p| !p.as_os_str().is_empty()) {
-            return Some(program.to_path_buf());
+            return is_executable(program).then(|| program.to_path_buf());
         }
     }
     let path = path?;
     std::env::split_paths(path)
         .map(|dir| dir.join(agent_name))
-        .find(|candidate| {
-            fs::metadata(candidate)
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
+        .find(|candidate| is_executable(candidate))
 }
 
 fn valid_model_id(id: &str) -> bool {

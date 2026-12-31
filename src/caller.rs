@@ -63,6 +63,10 @@ pub struct Failed {
     pub outcome: Outcome,
     why: String,
     look: &'static [Look],
+    /// Optional structured metadata attached to an error (for example
+    /// `role: "reviewer", read_only: false` when a writable tab opened before
+    /// failing).
+    pub(crate) meta: Option<Value>,
 }
 
 /// Where to look before a second try.
@@ -81,6 +85,26 @@ impl Failed {
             why: more(self.why),
             ..self
         }
+    }
+
+    /// Attaches structured fields (such as `role` and `read_only`) emitted in
+    /// `--json` error output and MCP `structuredContent`.
+    pub(crate) fn with_meta(self, meta: Value) -> Self {
+        Self {
+            meta: Some(meta),
+            ..self
+        }
+    }
+
+    /// Serializes this error with `outcome`, `error`, and any attached `meta`.
+    pub(crate) fn as_json(&self, error: &str) -> Value {
+        let mut obj = as_json(self.outcome, error);
+        if let (Some(dst), Some(Value::Object(extra))) = (obj.as_object_mut(), &self.meta) {
+            for (k, v) in extra {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        obj
     }
 
     /// The text for an agent that has the MCP tools.
@@ -126,6 +150,7 @@ impl From<String> for Failed {
             outcome: Outcome::NotDone,
             why,
             look: &[],
+            meta: None,
         }
     }
 }
@@ -190,6 +215,7 @@ impl Asked {
                 outcome,
                 why,
                 look: self.look,
+                meta: None,
             },
         }
     }

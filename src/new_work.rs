@@ -287,6 +287,7 @@ struct Checked {
     model: Option<String>,
     effort: Option<String>,
     role: Option<crate::roles::AgentRole>,
+    pinned_profile_id: Option<String>,
     branch: String,
     prompt: Option<String>,
     warnings: Vec<String>,
@@ -297,6 +298,56 @@ struct LaunchSelection {
     model: Option<String>,
     effort: Option<String>,
     role: Option<crate::roles::AgentRole>,
+    pinned_profile_id: Option<String>,
+    profile_auth_source: Option<String>,
+}
+
+/// Validates offline request constraints (no RPC, no `git`) before querying
+/// `profile.current` so bad flags or missing folders fail immediately.
+fn check_offline_agent_inputs(
+    role_name: Option<&str>,
+    flag_agent: Option<&str>,
+    flag_model: Option<&str>,
+    flag_effort: Option<&str>,
+    session_name: Option<&str>,
+    prompt: Option<&str>,
+    prompt_file: Option<&Path>,
+) -> Result<Option<String>, String> {
+    if let Some(raw_role) = role_name {
+        crate::roles::AgentRole::parse(raw_role).ok_or_else(|| {
+            format!("unknown role {raw_role:?}. Supported: console, worker, reviewer.")
+        })?;
+    }
+    let known_agent =
+        match flag_agent {
+            Some(name) => Some(Agent::parse(name).ok_or_else(|| {
+                format!("unknown agent {name:?}. Supported: {}.", AGENTS.join(", "))
+            })?),
+            None if role_name.is_none() => Some(Agent::parse(AGENTS[0]).ok_or_else(|| {
+                format!(
+                    "unknown agent {:?}. Supported: {}.",
+                    AGENTS[0],
+                    AGENTS.join(", ")
+                )
+            })?),
+            None => None,
+        };
+    if let Some(agent) = known_agent {
+        crate::agent_catalog::check_syntax(agent.name(), flag_model, flag_effort)?;
+    }
+    if let Some(name) = session_name {
+        crate::pane_name::checked(name)?;
+    }
+    let prompt = match (prompt, prompt_file) {
+        (Some(_), Some(_)) => return Err("give --prompt or --prompt-file, not both.".into()),
+        (Some(text), None) => Some(text.to_owned()),
+        (None, Some(file)) => Some(read_prompt(file)?),
+        (None, None) => None,
+    };
+    if let (Some(agent), Some(prompt)) = (known_agent, &prompt) {
+        check_prompt(agent, prompt)?;
+    }
+    Ok(prompt)
 }
 
 /// Resolves `--role` against `profile.current` when requested, else keeps the
@@ -318,12 +369,24 @@ fn resolve_selection(
             model: flag_model.map(str::to_owned),
             effort: flag_effort.map(str::to_owned),
             role: None,
+            pinned_profile_id: None,
+            profile_auth_source: None,
         });
     };
     let role = crate::roles::AgentRole::parse(raw_role).ok_or_else(|| {
         format!("unknown role {raw_role:?}. Supported: console, worker, reviewer.")
     })?;
     let profile = ask(&env.socket, "profile.current", json!({}), patience)?;
+    let pinned_profile_id = profile
+        .get("profile_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let profile_auth_source = profile
+        .get("auth_source")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let flags = crate::roles::RoleFlags {
         agent: flag_agent.map(str::to_owned),
         model: flag_model.map(str::to_owned),
@@ -343,18 +406,19 @@ fn resolve_selection(
         model: resolved.model,
         effort: resolved.effort,
         role: Some(role),
+        pinned_profile_id,
+        profile_auth_source,
     })
 }
 
-/// Checks catalog validation, session name, prompt, and (when `--role` is set)
-/// executable availability before any `git` work or `tab.open` RPC.
+/// Checks catalog validation, prompt, and (when `--role` is set) executable
+/// availability before any `git` work or `tab.open` RPC.
 fn check_agent_options(
     selection: &LaunchSelection,
-    session_name: Option<&str>,
+    explicit_auth_source: Option<&str>,
     prompt: Option<&str>,
-    prompt_file: Option<&Path>,
     catalog_env: &crate::agent_catalog::Env,
-) -> Result<(Option<String>, Vec<String>), String> {
+) -> Result<Vec<String>, String> {
     let agent = selection.agent;
     let validation = crate::agent_catalog::validate(
         agent.name(),
@@ -362,30 +426,25 @@ fn check_agent_options(
         selection.effort.as_deref(),
         catalog_env,
     )?;
-    if selection.role.is_some()
-        && crate::agent_catalog::lookup_program(
+    if selection.role.is_some() {
+        let auth_source = explicit_auth_source
+            .or(selection.profile_auth_source.as_deref())
+            .or(catalog_env.auth_source.as_deref());
+        if crate::agent_catalog::lookup_program(
             agent.name(),
             catalog_env.path.as_deref(),
-            catalog_env.auth_source.as_deref(),
+            auth_source,
             catalog_env.claude_program.as_deref(),
         )
         .is_none()
-    {
-        return Err(format!(
-            "{} is not installed (not found in PATH).",
-            agent.name()
-        ));
+        {
+            return Err(format!(
+                "{} is not installed (not found in PATH).",
+                agent.name()
+            ));
+        }
     }
-    if let Some(name) = session_name {
-        crate::pane_name::checked(name)?;
-    }
-    let prompt = match (prompt, prompt_file) {
-        (Some(_), Some(_)) => return Err("give --prompt or --prompt-file, not both.".into()),
-        (Some(text), None) => Some(text.to_owned()),
-        (None, Some(file)) => Some(read_prompt(file)?),
-        (None, None) => None,
-    };
-    if let Some(prompt) = &prompt {
+    if let Some(prompt) = prompt {
         check_prompt(agent, prompt)?;
     }
     let mut warnings = validation.warnings;
@@ -396,30 +455,18 @@ fn check_agent_options(
             warnings.push(warn);
         }
     }
-    Ok((prompt, warnings))
+    Ok(warnings)
 }
 
 fn check(
     request: &Request,
     selection: LaunchSelection,
+    prompt: Option<String>,
     catalog_env: &crate::agent_catalog::Env,
 ) -> Result<Checked, String> {
-    discover::validate_worktree_name(&request.name)?;
     let branch = request.branch.as_deref().unwrap_or(&request.name);
     let refused = || format!("{branch:?} is not a valid branch name.");
-    if branch.starts_with('-') {
-        return Err(refused());
-    }
-    if let Some(base) = &request.base {
-        discover::validate_git_ref("base", base)?;
-    }
-    let (prompt, warnings) = check_agent_options(
-        &selection,
-        request.session_name.as_deref(),
-        request.prompt.as_deref(),
-        request.prompt_file.as_deref(),
-        catalog_env,
-    )?;
+    let warnings = check_agent_options(&selection, None, prompt.as_deref(), catalog_env)?;
     let valid = Command::new("git")
         .args(["check-ref-format", &format!("refs/heads/{branch}")])
         .status()
@@ -432,6 +479,7 @@ fn check(
         model: selection.model,
         effort: selection.effort,
         role: selection.role,
+        pinned_profile_id: selection.pinned_profile_id,
         branch: branch.to_owned(),
         prompt,
         warnings,
@@ -797,6 +845,24 @@ pub(crate) fn start(
     env: &Env,
     patience: &mut Patience,
 ) -> Result<Started, Failed> {
+    // Offline checks run before `profile.current`, `git`, or any mutating RPC.
+    discover::validate_worktree_name(&request.name)?;
+    let branch = request.branch.as_deref().unwrap_or(&request.name);
+    if branch.starts_with('-') {
+        return Err(format!("{branch:?} is not a valid branch name.").into());
+    }
+    if let Some(base) = &request.base {
+        discover::validate_git_ref("base", base)?;
+    }
+    let prompt = check_offline_agent_inputs(
+        request.role.as_deref(),
+        request.agent.as_deref(),
+        request.model.as_deref(),
+        request.effort.as_deref(),
+        request.session_name.as_deref(),
+        request.prompt.as_deref(),
+        request.prompt_file.as_deref(),
+    )?;
     let selection = resolve_selection(
         request.role.as_deref(),
         request.agent.as_deref(),
@@ -805,8 +871,14 @@ pub(crate) fn start(
         env,
         patience,
     )?;
-    let checked = check(request, selection, &env.catalog)?;
-    let workspaces = ask(&env.socket, "workspace.list", json!({}), patience)?;
+    let checked = check(request, selection, prompt, &env.catalog)?;
+    let pin = |mut params: Value| {
+        if let Some(id) = &checked.pinned_profile_id {
+            params["profile_id"] = json!(id);
+        }
+        params
+    };
+    let workspaces = ask(&env.socket, "workspace.list", pin(json!({})), patience)?;
     let workspace = workspace(&workspaces, request.workspace.as_deref())?;
     let repo = repository(&env.cwd, &workspace, &request.name)?;
     let in_repo = |why: String| format!("{why}\nRepository: {}", repo.display());
@@ -825,7 +897,7 @@ pub(crate) fn start(
     if has_branch(env, &repo, &branch) {
         return Err(in_repo(format!("the branch {branch} already exists.")).into());
     }
-    let tabs = ask(&env.socket, "tab.list", json!({}), patience);
+    let tabs = ask(&env.socket, "tab.list", pin(json!({})), patience);
     let tabs = tabs.map_err(|failed| failed.explained(in_repo))?;
     // The name is that of the pane, whatever runs in it. Only `claude` takes
     // it on its command line too.
@@ -848,8 +920,10 @@ pub(crate) fn start(
     let mut tab = None;
     let started = (|| {
         let worktree = fs::canonicalize(&target).map_err(|e| e.to_string())?;
-        let mut params = json!({"workspace": workspace.selector, "cwd": worktree, "cmd": line,
-            "session_name": session_name});
+        let mut params = pin(
+            json!({"workspace": workspace.selector, "cwd": worktree, "cmd": line,
+            "session_name": session_name}),
+        );
         if request.background {
             params["focus"] = json!(false);
         }
@@ -866,7 +940,7 @@ pub(crate) fn start(
         Ok::<_, Failed>((worktree, session_id, waits))
     })();
     let (worktree, session_id, waits) = started.map_err(|failed| {
-        let tab = match (tab, failed.outcome) {
+        let tab_label = match (tab, failed.outcome) {
             (Some(id), _) => format!("tab #{id}"),
             (None, Outcome::NotDone) => "no tab".to_owned(),
             // The folder with its arguments is removed when this returns, but
@@ -875,12 +949,28 @@ pub(crate) fn start(
                 format!("and maybe a tab, with or without {}", checked.agent.name())
             }
         };
-        failed.explained(|why| {
+        let ro_note = if tab.is_some() {
+            match checked.role.and_then(|r| r.read_only_flag()) {
+                Some(false) => " (read_only: false; this tab can write files until #515)",
+                _ => "",
+            }
+        } else {
+            ""
+        };
+        let out = failed.explained(|why| {
             in_repo(format!(
-                "{why}\nLeft in place (nothing was deleted): worktree {}, branch {branch}, {tab}.",
+                "{why}\nLeft in place (nothing was deleted): worktree {}, branch {branch}, {tab_label}{ro_note}.",
                 target.display()
             ))
-        })
+        });
+        if tab.is_some() {
+            if let Some(role) = checked.role {
+                if let Some(ro) = role.read_only_flag() {
+                    return out.with_meta(json!({"role": role.as_str(), "read_only": ro}));
+                }
+            }
+        }
+        out
     })?;
     Ok(Started {
         repository: repo,
@@ -1182,22 +1272,7 @@ pub(crate) fn start_in_folder(
             return Err("Use native, oauth or api_key".into());
         }
     }
-    let selection = resolve_selection(
-        request.role.as_deref(),
-        request.agent.as_deref(),
-        request.model.as_deref(),
-        request.effort.as_deref(),
-        env,
-        patience,
-    )?;
-    let (prompt, warnings) = check_agent_options(
-        &selection,
-        request.session_name.as_deref(),
-        request.prompt.as_deref(),
-        request.prompt_file.as_deref(),
-        &env.catalog,
-    )?;
-    let agent = selection.agent;
+    // Offline checks run before `profile.current` or `tab.open`.
     if request.cwd.trim().is_empty() {
         return Err("missing or empty --cwd: give an existing directory.".into());
     }
@@ -1219,6 +1294,30 @@ pub(crate) fn start_in_folder(
     } else {
         Some(resolve_existing_cwd(&request.cwd)?)
     };
+    let prompt = check_offline_agent_inputs(
+        request.role.as_deref(),
+        request.agent.as_deref(),
+        request.model.as_deref(),
+        request.effort.as_deref(),
+        request.session_name.as_deref(),
+        request.prompt.as_deref(),
+        request.prompt_file.as_deref(),
+    )?;
+    let selection = resolve_selection(
+        request.role.as_deref(),
+        request.agent.as_deref(),
+        request.model.as_deref(),
+        request.effort.as_deref(),
+        env,
+        patience,
+    )?;
+    let warnings = check_agent_options(
+        &selection,
+        request.auth_source.as_deref(),
+        prompt.as_deref(),
+        &env.catalog,
+    )?;
+    let agent = selection.agent;
     let args = agent.build_args(
         request.session_name.as_deref(),
         selection.model.as_deref(),
@@ -1232,6 +1331,9 @@ pub(crate) fn start_in_folder(
         quoted(&launch.0)?
     );
     let mut params = Map::new();
+    if let Some(id) = &selection.pinned_profile_id {
+        params.insert("profile_id".into(), json!(id));
+    }
     if let Some(ws) = &request.workspace {
         params.insert("workspace".into(), ws.clone());
     }
@@ -1274,12 +1376,28 @@ pub(crate) fn start_in_folder(
                 format!("and maybe a tab, with or without {}", agent.name())
             }
         };
-        failed.explained(|why| {
+        let ro_note = if tab.is_some() {
+            match selection.role.and_then(|r| r.read_only_flag()) {
+                Some(false) => " (read_only: false; this tab can write files until #515)",
+                _ => "",
+            }
+        } else {
+            ""
+        };
+        let out = failed.explained(|why| {
             format!(
-                "{why}\nFolder untouched ({}): {tab_note}.",
+                "{why}\nFolder untouched ({}): {tab_note}{ro_note}.",
                 actual_cwd.display()
             )
-        })
+        });
+        if tab.is_some() {
+            if let Some(role) = selection.role {
+                if let Some(ro) = role.read_only_flag() {
+                    return out.with_meta(json!({"role": role.as_str(), "read_only": ro}));
+                }
+            }
+        }
+        out
     })?;
     let workspace = opened["workspace"].as_str().unwrap_or_default().to_owned();
     let session_name = opened["session_name"]

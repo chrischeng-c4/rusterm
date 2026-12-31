@@ -7068,22 +7068,46 @@ fn scoped_control(
 ) -> Result<Reply, String> {
     let (current, target) = shared.0.with(|h| {
         let current = h.profile_index;
+        let pinned_id = match params.get("profile_id") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(
+                v.as_str()
+                    .ok_or_else(|| "parameter 'profile_id' must be a string.".to_owned())?,
+            ),
+        };
         let Some(caller) = params.get("_caller") else {
+            if let Some(id) = pinned_id {
+                let target = h
+                    .profiles
+                    .iter()
+                    .position(|p| p.profile.id == id)
+                    .ok_or_else(|| format!("Unknown profile_id: {id}"))?;
+                return Ok((current, target));
+            }
             // A tab id names one tab of any profile. Numbers, names and
             // workspaces are those of the selected profile.
             return Ok((current, named_profile(h, params).unwrap_or(current)));
         };
-        let id = caller["session_id"].as_u64().ok_or("Invalid caller")?;
-        let p = h.owner(id).ok_or("Unknown originating session")?;
+        let id = caller["session_id"]
+            .as_u64()
+            .ok_or_else(|| "Invalid caller".to_owned())?;
+        let p = h
+            .owner(id)
+            .ok_or_else(|| "Unknown originating session".to_owned())?;
         if caller["profile_id"] != h.profiles[p].profile.id {
-            return Err("Caller profile mismatch");
+            return Err("Caller profile mismatch".to_owned());
+        }
+        if let Some(pinned) = pinned_id {
+            if pinned != h.profiles[p].profile.id {
+                return Err("Caller profile mismatch".to_owned());
+            }
         }
         if method == "profile.select" {
-            return Err("Profile switching requires an external client");
+            return Err("Profile switching requires an external client".to_owned());
         }
         if method == "config.auto_nudge" && params.get("enabled").is_some() && h.profiles.len() > 1
         {
-            return Err("Global settings require an external client");
+            return Err("Global settings require an external client".to_owned());
         }
         Ok((current, p))
     })?;
@@ -7149,18 +7173,26 @@ fn rpc_profile_roles(
     (state, set_state): Shared,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    let asked_profile = match params.get("profile") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(v.as_str().ok_or("parameter 'profile' must be a string.")?),
+    };
+    let action = match params.get("action") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(v.as_str().ok_or("parameter 'action' must be a string.")?),
+    };
     let target = state.with(|h| {
         if let Some(caller) = params.get("_caller") {
             let id = caller["session_id"].as_u64().ok_or("Invalid caller")?;
             let owner = h.owner(id).ok_or("Unknown originating session")?;
-            if let Some(asked) = params.get("profile").and_then(serde_json::Value::as_str) {
+            if let Some(asked) = asked_profile {
                 let p = &h.profiles[owner];
                 if asked != p.profile.id && asked != p.profile.name {
                     return Err("Managed tabs can only access their own profile.".to_owned());
                 }
             }
             Ok(owner)
-        } else if let Some(asked) = params.get("profile").and_then(serde_json::Value::as_str) {
+        } else if let Some(asked) = asked_profile {
             h.profiles
                 .iter()
                 .position(|p| p.profile.id == asked)
@@ -7171,7 +7203,7 @@ fn rpc_profile_roles(
         }
     })?;
 
-    match params.get("action").and_then(serde_json::Value::as_str) {
+    match action {
         None => Ok(state.with(|h| describe_profile_roles(&h.profiles[target]))),
         Some("set") => {
             let raw_role = params

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use crate::caller::{as_json, Failed, Outcome, Patience};
+use crate::caller::{Failed, Outcome, Patience};
 use crate::sort::SortOrder;
 use crate::tab_id::TabRef;
 
@@ -99,8 +99,8 @@ fn failed(
 ) -> i32 {
     let text = failed.to_string();
     let _ = writeln!(stderr, "{who}: {text}");
-    if json && failed.outcome == Outcome::Unknown {
-        write_pretty_fallback(&as_json(failed.outcome, &text), stdout);
+    if json && (failed.outcome == Outcome::Unknown || failed.meta.is_some()) {
+        write_pretty_fallback(&failed.as_json(&text), stdout);
     }
     failed.outcome.exit_code()
 }

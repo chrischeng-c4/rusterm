@@ -2616,9 +2616,7 @@ fn profile_roles_managed_caller_cannot_edit_other_profile() {
 #[test]
 fn review_point_2_profile_roles_rejects_non_string_profile() {
     let mut win = ControlWindow::open("roles-bad-profile", None);
-    let err = win
-        .rpc("profile.roles", json!({"profile": 1}))
-        .unwrap_err();
+    let err = win.rpc("profile.roles", json!({"profile": 1})).unwrap_err();
     assert!(err.contains("string"), "{err}");
 
     let err = win
@@ -2629,9 +2627,7 @@ fn review_point_2_profile_roles_rejects_non_string_profile() {
         .unwrap_err();
     assert!(err.contains("string"), "{err}");
 
-    let err = win
-        .rpc("profile.roles", json!({"action": 1}))
-        .unwrap_err();
+    let err = win.rpc("profile.roles", json!({"action": 1})).unwrap_err();
     assert!(err.contains("string"), "{err}");
 }
 
@@ -2646,6 +2642,15 @@ fn review_point_10_cross_profile_role_write_is_refused_and_leaves_other_profile_
     let caller = json!({"session_id": first_tab, "profile_id": default_id});
 
     // Create a second profile ("Work") through the real UI switcher.
+    fn click(win: &mut ControlWindow, id: &str) {
+        assert!(
+            win.harness.runtime().dom().by_id(id).is_some(),
+            "missing {id}"
+        );
+        win.harness.runtime_mut().activate(id).unwrap();
+        win.harness.draw();
+        win.harness.draw();
+    }
     click(&mut win, "profile-menu-button");
     click(&mut win, "profile-add");
     win.harness

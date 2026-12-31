@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use serde_json::{json, Map, Value};
 
 use crate::ask::mcp as ask;
-use crate::caller::{as_json, Failed, Patience};
+use crate::caller::{Failed, Patience};
 use crate::cli::{request, socket_path};
 use crate::sort::SortOrder;
 use crate::tab_id::TabRef;
@@ -300,7 +300,7 @@ fn open_agent_tab(args: &Map<String, Value>, socket: &Path) -> Value {
 fn tool_error_result(failed: &Failed) -> Value {
     let message = failed.for_tools();
     let mut result = tool_error(&message);
-    result["structuredContent"] = as_json(failed.outcome, &message);
+    result["structuredContent"] = failed.as_json(&message);
     result
 }
 

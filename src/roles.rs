@@ -147,7 +147,8 @@ impl<'de> Deserialize<'de> for RoleDefaults {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(deserializer)?;
         match value {
-            Value::Null => Ok(Self::Empty),
+            // An absent `roles` field uses `#[serde(default)]` (`Empty`).
+            // An explicit `"roles": null` is preserved and warned as malformed.
             Value::Object(map) => {
                 if map.is_empty() {
                     Ok(Self::Empty)
@@ -235,12 +236,20 @@ impl RoleDefaults {
     }
 
     /// Removes the saved override for `role`, returning it to its built-in default.
+    /// If the entire `roles` field was malformed (for example `null` or a string),
+    /// clears it back to `Empty` so subsequent `set` calls work again.
     pub fn reset(&mut self, role: AgentRole) {
-        if let Self::Map(map) = self {
-            map.remove(role.as_str());
-            if map.is_empty() {
+        match self {
+            Self::Map(map) => {
+                map.remove(role.as_str());
+                if map.is_empty() {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Malformed(_) => {
                 *self = Self::Empty;
             }
+            Self::Empty => {}
         }
     }
 
@@ -255,16 +264,21 @@ impl RoleDefaults {
             Self::Map(map) => {
                 for (name, value) in map {
                     if let Some(role) = AgentRole::parse(name) {
-                        if let Err(err) = parse_entry(role, value) {
-                            warnings.push(err);
-                        } else if let Ok(Some(spec)) = parse_entry(role, value) {
-                            if let Err(err) = agent_catalog::check_syntax(
-                                &spec.agent,
-                                spec.model.as_deref(),
-                                spec.effort.as_deref(),
-                            ) {
-                                warnings.push(format!("role '{}': {err}", role.as_str()));
+                        if let Some(obj) = value.as_object() {
+                            warnings.extend(unknown_field_warnings(role, obj));
+                        }
+                        match parse_entry(role, value) {
+                            Err(err) => warnings.push(err),
+                            Ok(Some(spec)) => {
+                                if let Err(err) = agent_catalog::check_syntax(
+                                    &spec.agent,
+                                    spec.model.as_deref(),
+                                    spec.effort.as_deref(),
+                                ) {
+                                    warnings.push(format!("role '{}': {err}", role.as_str()));
+                                }
                             }
+                            Ok(None) => {}
                         }
                     } else {
                         warnings.push(format!("unrecognized role default '{name}' preserved."));
@@ -289,32 +303,42 @@ impl RoleDefaults {
                 Self::Empty => describe_spec(role, RoleSource::Default, &role.default_spec(), None),
                 Self::Map(map) => match map.get(role.as_str()) {
                     None => describe_spec(role, RoleSource::Default, &role.default_spec(), None),
-                    Some(raw) => match parse_entry(role, raw) {
-                        Ok(None) => {
-                            describe_spec(role, RoleSource::Default, &role.default_spec(), None)
-                        }
-                        Ok(Some(spec)) => {
-                            let warning = agent_catalog::check_syntax(
-                                &spec.agent,
-                                spec.model.as_deref(),
-                                spec.effort.as_deref(),
-                            )
-                            .err()
-                            .map(|e| format!("role '{}': {e}", role.as_str()));
-                            describe_spec(role, RoleSource::Profile, &spec, warning)
-                        }
-                        Err(warning) => {
-                            let mut obj = Map::new();
-                            obj.insert("source".into(), json!(RoleSource::Profile.as_str()));
-                            obj.insert("invalid".into(), json!(true));
-                            obj.insert("raw".into(), raw.clone());
-                            obj.insert("warning".into(), json!(warning));
-                            if let Some(ro) = role.read_only_flag() {
-                                obj.insert("read_only".into(), json!(ro));
+                    Some(raw) => {
+                        let extra_warnings = raw
+                            .as_object()
+                            .map(|obj| unknown_field_warnings(role, obj))
+                            .unwrap_or_default();
+                        match parse_entry(role, raw) {
+                            Ok(None) => {
+                                describe_spec(role, RoleSource::Default, &role.default_spec(), None)
                             }
-                            Value::Object(obj)
+                            Ok(Some(spec)) => {
+                                let mut warns = extra_warnings;
+                                if let Err(e) = agent_catalog::check_syntax(
+                                    &spec.agent,
+                                    spec.model.as_deref(),
+                                    spec.effort.as_deref(),
+                                ) {
+                                    warns.push(format!("role '{}': {e}", role.as_str()));
+                                }
+                                let warning = (!warns.is_empty()).then(|| warns.join(" "));
+                                describe_spec(role, RoleSource::Profile, &spec, warning)
+                            }
+                            Err(err) => {
+                                let mut warns = extra_warnings;
+                                warns.push(err);
+                                let mut obj = Map::new();
+                                obj.insert("source".into(), json!(RoleSource::Profile.as_str()));
+                                obj.insert("invalid".into(), json!(true));
+                                obj.insert("raw".into(), raw.clone());
+                                obj.insert("warning".into(), json!(warns.join(" ")));
+                                if let Some(ro) = role.read_only_flag() {
+                                    obj.insert("read_only".into(), json!(ro));
+                                }
+                                Value::Object(obj)
+                            }
                         }
-                    },
+                    }
                 },
             };
             out.insert(role.as_str().to_owned(), entry);
@@ -371,6 +395,26 @@ fn optional_string_field(
     }
 }
 
+fn unknown_field_warnings(role: AgentRole, obj: &Map<String, Value>) -> Vec<String> {
+    obj.keys()
+        .filter(|k| !matches!(k.as_str(), "agent" | "model" | "effort"))
+        .map(|k| {
+            format!(
+                "role '{}': unrecognized field '{k}' preserved.",
+                role.as_str()
+            )
+        })
+        .collect()
+}
+
+fn raw_agent_of(raw: &Value) -> Option<&str> {
+    raw.get("agent").and_then(Value::as_str).or_else(|| {
+        raw.get("raw")
+            .and_then(|inner| inner.get("agent"))
+            .and_then(Value::as_str)
+    })
+}
+
 fn parse_entry(role: AgentRole, raw: &Value) -> Result<Option<RoleSpec>, String> {
     let Some(obj) = raw.as_object() else {
         return Err(format!(
@@ -378,11 +422,13 @@ fn parse_entry(role: AgentRole, raw: &Value) -> Result<Option<RoleSpec>, String>
             role.as_str()
         ));
     };
+    if obj.is_empty() {
+        return Ok(None);
+    }
     let agent = optional_string_field(obj, "agent", role)?;
     let model = optional_string_field(obj, "model", role)?;
     let effort = optional_string_field(obj, "effort", role)?;
     match (agent, model, effort) {
-        (None, None, None) => Ok(None),
         (None, _, _) => Err(format!(
             "role '{}' default is missing 'agent'.",
             role.as_str()
@@ -454,14 +500,18 @@ pub fn resolve_role(
                 Ok(Some(spec)) => (RoleSource::Profile, spec),
                 Err(err) => {
                     if let Some(flag_agent) = &flags.agent {
-                        return Ok(ResolvedRole {
-                            role,
-                            source: RoleSource::Profile,
-                            agent: flag_agent.clone(),
-                            model: flags.model.clone(),
-                            effort: flags.effort.clone(),
-                            read_only: role.read_only_flag(),
-                        });
+                        // Only drop a broken entry when switching to a *different* agent.
+                        // Keeping the same agent must report the error rather than drop fields.
+                        if raw_agent_of(raw) != Some(flag_agent.as_str()) {
+                            return Ok(ResolvedRole {
+                                role,
+                                source: RoleSource::Profile,
+                                agent: flag_agent.clone(),
+                                model: flags.model.clone(),
+                                effort: flags.effort.clone(),
+                                read_only: role.read_only_flag(),
+                            });
+                        }
                     }
                     return Err(err);
                 }
@@ -484,10 +534,7 @@ pub fn resolve_from_profile_json(
     if !roles_val.is_object() {
         return Err("profile role defaults are malformed (expected a JSON object).".into());
     }
-    if profile_reply
-        .get("roles_raw")
-        .is_some_and(|raw| !raw.is_null())
-    {
+    if profile_reply.get("roles_raw").is_some() {
         return Err("profile role defaults are malformed (expected a JSON object).".into());
     }
     let Some(entry) = roles_val.get(role.as_str()) else {
@@ -495,14 +542,16 @@ pub fn resolve_from_profile_json(
     };
     if entry.get("invalid").and_then(Value::as_bool) == Some(true) {
         if let Some(flag_agent) = &flags.agent {
-            return Ok(ResolvedRole {
-                role,
-                source: RoleSource::Profile,
-                agent: flag_agent.clone(),
-                model: flags.model.clone(),
-                effort: flags.effort.clone(),
-                read_only: role.read_only_flag(),
-            });
+            if raw_agent_of(entry) != Some(flag_agent.as_str()) {
+                return Ok(ResolvedRole {
+                    role,
+                    source: RoleSource::Profile,
+                    agent: flag_agent.clone(),
+                    model: flags.model.clone(),
+                    effort: flags.effort.clone(),
+                    read_only: role.read_only_flag(),
+                });
+            }
         }
         let msg = entry
             .get("warning")
@@ -519,14 +568,16 @@ pub fn resolve_from_profile_json(
         Ok(None) => role.default_spec(),
         Err(err) => {
             if let Some(flag_agent) = &flags.agent {
-                return Ok(ResolvedRole {
-                    role,
-                    source,
-                    agent: flag_agent.clone(),
-                    model: flags.model.clone(),
-                    effort: flags.effort.clone(),
-                    read_only: role.read_only_flag(),
-                });
+                if raw_agent_of(entry) != Some(flag_agent.as_str()) {
+                    return Ok(ResolvedRole {
+                        role,
+                        source,
+                        agent: flag_agent.clone(),
+                        model: flags.model.clone(),
+                        effort: flags.effort.clone(),
+                        read_only: role.read_only_flag(),
+                    });
+                }
             }
             return Err(err);
         }
