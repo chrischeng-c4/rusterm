@@ -16,9 +16,9 @@ This document describes Rusterm's public security boundaries, isolation mechanis
 - **Client-side injection**: the CLI and MCP server strip any incoming `_caller` argument and attach one from the tab's environment (`RUSTERM_SESSION_ID`, `RUSTERM_PROFILE_ID`) when `is_tab_owner` (`src/lib.rs:258-264`) accepts the target socket: either `RUSTERM_TAB_SOCKET` matches the target socket, or it is unset/empty (kept for compatibility with tabs created before the variable existed) (`src/cli.rs`, `add_caller`).
 - **Server-side scoping**: `scoped_control` (`src/lib.rs:7062-7128`) checks that `_caller.session_id` exists and matches `_caller.profile_id`, resolves relative tab numbers, names, workspaces, and closed tabs inside the caller's profile, prevents a hidden tab from switching the visible profile (`profile.select`), and blocks changing global `config.auto_nudge` when multiple profiles exist.
 - **Who may send input to whom**:
-  - **Tab caller (`_caller` present)**: may target tabs in its own profile only (and may target its own tab for `msg queue`/`msg next` via `verified_caller_sid` in `src/lib.rs:9177-9185`); only the sender may withdraw its own queued message.
+  - **Tab caller (`_caller` present)**: resolves relative targets in its own profile. `msg queue` and `msg next` require a present `_caller` matching an open tab (`verified_caller_sid`, `src/lib.rs:9177-9185`). `msg withdraw` checks the recorded `from_session_id` on the queued message (`src/lib.rs:8921`).
   - **External client (no `_caller`)**: follows the GUI's selected profile, an explicit `profile_id`, or the profile owning a referenced `tab_id` (`src/lib.rs:7078-7090`). `tab.focus` without `_caller` switches profile if no modal dialog is open (`src/lib.rs:7118-7124`).
-  - **Broadcast (`msg.send` to `@all`)**: stays inside the caller's workspace (or current workspace), excludes the sender tab itself, excludes private TTY tabs, and skips unstarted cold tabs (`src/lib.rs:8794-8819`).
+  - **Broadcast (`msg.send` to `@all`)**: uses `caller_workspace` (or current workspace) and excludes `from_session_id`, private TTY tabs, and unstarted tabs (`src/lib.rs:8774-8808`). Neither `caller_workspace` nor `from_session_id` is bound to `_caller`, and MCP allows supplying both (`src/mcp.rs:1048-1054`).
   - **Private TTY tabs**: every control method naming a private TTY except `tab.status` is rejected (`src/lib.rs:7292-7307`).
   - See [control-plane.md](control-plane.md) for the full RPC summary.
 - **Cross-instance isolation**: `instance_socket` (`src/lib.rs`) prevents an inherited default socket from the opposite channel (Release vs. Preview) from redirecting a CLI or window.
@@ -60,7 +60,7 @@ When Hive runs a project check command (`src/hive/worker.rs`), it wraps executio
 
 - Denies all network access (`deny network*`).
 - Denies all file writes except the job's worktree (`WORK`), private `0700` scratch directory (`SCRATCH`), and `/dev/null`.
-- Denies reads on sensitive user directories (`PROFILES` under `~/.rusterm/profiles`, using fixed `names::cli!()` in `src/hive/worker.rs:134-137`, plus `~/.claude`, `~/.codex`, `~/.gemini`, `~/.ssh`, `~/.aws`, `~/Library/Keychains`, and the Hive root).
+- Denies reads on sensitive user directories (`PROFILES` under `~/.rusterm/profiles`, using fixed `names::cli!()` in `src/hive/worker.rs:134-137`, plus `~/.claude`, `~/.codex`, `~/.gemini`, `~/.ssh`, `~/.aws`, `~/Library/Keychains`, and the Hive root), with explicit read exceptions for `WORK` and `SCRATCH` (`src/hive/worker.rs:109-114`).
 - Runs with `TMPDIR` and `CARGO_TARGET_DIR` inside `SCRATCH`, and `CI=1`.
 - **Limit**: this sandbox restricts project check commands in Hive; interactive terminal tabs run with the user's normal environment (and any sandbox configured by an agent CLI itself).
 
