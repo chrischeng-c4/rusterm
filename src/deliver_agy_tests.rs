@@ -925,3 +925,203 @@ fn issue_540_not_shown_reason_mentions_text_may_remain_in_box() {
         "expected NotShown reason to say text can remain in input box, got: {reason}"
     );
 }
+
+#[test]
+fn issue_540_rejects_user_text_missing_parts_changed_text_and_suspicious_hidden() {
+    let holds = super::agy::AGY.holds;
+    let base_paras: Vec<String> = (1..=20).map(|n| format!("paragraph line {n}")).collect();
+    let text = base_paras.join("\n");
+    let vis = |from: usize, to: usize| base_paras[from..to].to_vec();
+
+    let check = |cols: usize, hidden: usize, rows: &[&str], msg: &str| -> bool {
+        let screen = agy_overflow_screen(cols, hidden, rows);
+        let snap = snapshot_from_vt(cols as u16, 60, screen.as_bytes());
+        holds(&snap, msg)
+    };
+
+    // Baseline: exact tail of 10 rows with 10 hidden rows passes.
+    let v_ok = vis(10, 20);
+    let r_ok: Vec<&str> = v_ok.iter().map(String::as_str).collect();
+    assert!(check(80, 10, &r_ok, &text));
+
+    // 1. User typed text BEFORE the message -> extra hidden line(s).
+    assert!(!check(80, 11, &r_ok, &text));
+    assert!(!check(80, 15, &r_ok, &text));
+
+    // 1b. Single-char prefix before a full-width (78-col) first line pushes it
+    //     to 2 hidden lines; observed visible width 78 tightens width_lo to 78.
+    let full_a = "a".repeat(78);
+    let full_b = "b".repeat(78);
+    let full_c = "c".repeat(78);
+    let full_msg = format!("{full_a}\n{full_b}\n{full_c}");
+    assert!(check(80, 1, &[&full_b, &full_c], &full_msg));
+    assert!(!check(80, 2, &[&full_b, &full_c], &full_msg));
+
+    // 2. User typed text AFTER the message (extra char, word, trailing Enter).
+    let mut extra_char = v_ok.clone();
+    extra_char.last_mut().unwrap().push('x');
+    let r: Vec<&str> = extra_char.iter().map(String::as_str).collect();
+    assert!(!check(80, 10, &r, &text));
+
+    let mut extra_blank = v_ok.clone();
+    extra_blank.push(String::new());
+    let r: Vec<&str> = extra_blank.iter().map(String::as_str).collect();
+    assert!(!check(80, 9, &r, &text));
+    assert!(!check(80, 10, &r, &text));
+
+    // 2b. Extra emoji after the message that also appeared in the hidden part
+    //     must be rejected (symbols are scoped to the visible slice only).
+    let emoji_msg = format!("🎉 hidden start\n{}", base_paras[1..].join("\n"));
+    let mut with_extra_emoji = vis(10, 20);
+    with_extra_emoji.last_mut().unwrap().push('🎉');
+    let r: Vec<&str> = with_extra_emoji.iter().map(String::as_str).collect();
+    assert!(!check(80, 10, &r, &emoji_msg));
+
+    // 3. Missing segment (deleted paragraph, deleted char, merged paragraphs,
+    //    missing blank line).
+    let mut missing_para = v_ok.clone();
+    missing_para.remove(4);
+    let r: Vec<&str> = missing_para.iter().map(String::as_str).collect();
+    assert!(!check(80, 10, &r, &text));
+    assert!(!check(80, 11, &r, &text));
+
+    let mut merged = v_ok.clone();
+    let next = merged.remove(5);
+    merged[4].push_str(&next);
+    let r: Vec<&str> = merged.iter().map(String::as_str).collect();
+    assert!(!check(80, 10, &r, &text));
+    assert!(!check(80, 11, &r, &text));
+
+    let blank_msg = "top\n\nmid\n\nbottom\nend";
+    assert!(check(80, 2, &["mid", "", "bottom", "end"], blank_msg));
+    assert!(!check(80, 2, &["mid", "bottom", "end"], blank_msg));
+    assert!(!check(80, 2, &["mid", "", "", "bottom", "end"], blank_msg));
+
+    // 4. Different content (single char changed, internal ASCII space changed,
+    //    fullwidth space altered).
+    let mut changed = v_ok.clone();
+    changed[3] = "paragraph line X".to_owned();
+    let r: Vec<&str> = changed.iter().map(String::as_str).collect();
+    assert!(!check(80, 10, &r, &text));
+
+    let mut extra_space = v_ok.clone();
+    extra_space[2] = "paragraph  line 13".to_owned();
+    let r: Vec<&str> = extra_space.iter().map(String::as_str).collect();
+    assert!(!check(80, 10, &r, &text));
+
+    let fw_msg = "h1\nh2\nh3\n甲\u{3000}乙\nend";
+    assert!(check(80, 3, &["甲\u{3000}乙", "end"], fw_msg));
+    assert!(!check(80, 3, &["甲 乙", "end"], fw_msg));
+
+    // 5. Suspicious hidden part only (too few, too many, or nothing missing).
+    assert!(!check(80, 9, &r_ok, &text));
+    assert!(!check(80, 0, &r_ok, &text));
+    let whole: Vec<&str> = base_paras.iter().map(String::as_str).collect();
+    assert!(!check(80, 1, &whole, &text));
+
+    // 6. Blank-only visible tail is refused when uncertain.
+    let trailing_blanks = "hello\n\n\n\n";
+    assert!(!check(80, 1, &["", "", ""], trailing_blanks));
+}
+
+/// Splits `para` into rows at arbitrary positions (simulating `agy`'s wrap
+/// differing from both `Wrap::Char` and `Wrap::Word`).
+fn wrap_with_shift(para: &str, width: usize, shift: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut cur = String::new();
+    let mut used = 0usize;
+    let mut target = width.saturating_sub(shift).max(4);
+    let mut line_idx = 0usize;
+    for ch in para.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used > 0 && used + cw > target {
+            rows.push(cur.trim_end().to_owned());
+            cur.clear();
+            used = 0;
+            line_idx += 1;
+            target = if line_idx % 2 == 0 {
+                width.saturating_sub(shift).max(4)
+            } else {
+                width
+            };
+        }
+        cur.push(ch);
+        used += cw;
+    }
+    rows.push(cur.trim_end().to_owned());
+    rows
+}
+
+#[test]
+fn issue_540_matrix_wraps_at_60_80_120() {
+    let holds = super::agy::AGY.holds;
+
+    let pure_cjk = "這是一段純中文測試訊息沒有任何空白字元用來確認輸入框折行位置不同時依然能正確比對並安全送出避免卡住";
+    let pure_en = "This is a long pure English paragraph with several words of varying lengths so wrapping rules differ across terminals and CLI versions cleanly";
+    let mixed = "請先確認本機服務 ready（例如沿用 ECHO）。接著驗證 shell 收到 0 個字、新檔案與舊紀錄都保持不變，並回報 cargoq test --lib --locked 的結果";
+    let long_word = "https://example.invalid/".to_owned() + &"abcdefghij0123456789".repeat(10);
+    let fullwidth_punct = "甲，乙。丙、丁；戊：己（「庚」『辛』）！壬？癸，子。丑、寅；卯：辰（「巳」『午』）！未？";
+
+    let cases: [(&str, String); 6] = [
+        ("pure_chinese", format!("前導\n{pure_cjk}\n中段\n{pure_cjk}\n結尾")),
+        ("pure_english", format!("Intro\n{pure_en}\nMiddle\n{pure_en}\nOutro")),
+        ("mixed", format!("標題\n{mixed}\n\n{mixed}\n完成")),
+        ("long_word", format!("URL:\n{long_word}\nDone\n{long_word}\nEnd")),
+        ("blank_lines", format!("一\n\n{pure_cjk}\n\n\n{mixed}\n\n尾\n")),
+        (
+            "fullwidth_punct",
+            format!("開始\n{fullwidth_punct}\n繼續\n{fullwidth_punct}\n結束"),
+        ),
+    ];
+
+    for cols in [60usize, 80, 120] {
+        let width = cols - 2;
+        for (name, text) in &cases {
+            let paras: Vec<&str> = text.split('\n').collect();
+            let mut rendered = Vec::new();
+            for (idx, para) in paras.iter().enumerate() {
+                if para.is_empty() {
+                    rendered.push(String::new());
+                } else {
+                    // Alternate shifted breaks across lines (including inside
+                    // the hidden part and visible part).
+                    let shift = if idx % 2 == 0 { 0 } else { 2 };
+                    rendered.extend(wrap_with_shift(para, width, shift));
+                }
+            }
+            // Ensure at least 1 hidden row and at least 2 visible content rows.
+            let visible_count = rendered.len().min(4).max(2);
+            let hidden = rendered.len().saturating_sub(visible_count).max(1);
+            let visible_rows: Vec<&str> = rendered[rendered.len() - (rendered.len() - hidden)..]
+                .iter()
+                .map(String::as_str)
+                .collect();
+            // Skip blank-only visible tails (which are intentionally refused).
+            if visible_rows
+                .iter()
+                .all(|r| r.chars().all(char::is_whitespace))
+            {
+                continue;
+            }
+            let screen = agy_overflow_screen(cols, hidden, &visible_rows);
+            let snap = snapshot_from_vt(cols as u16, 60, screen.as_bytes());
+            assert!(
+                holds(&snap, text),
+                "matrix failed: case={name} cols={cols} hidden={hidden} visible={visible_rows:?}"
+            );
+            // Also verify that an extra bogus hidden line (when count is tight)
+            // or tampered last line is refused.
+            let mut tampered: Vec<String> = visible_rows.iter().map(|s| (*s).to_owned()).collect();
+            if let Some(last_non_empty) = tampered.iter_mut().rev().find(|r| !r.is_empty()) {
+                last_non_empty.push('!');
+                let t_refs: Vec<&str> = tampered.iter().map(String::as_str).collect();
+                let bad_screen = agy_overflow_screen(cols, hidden, &t_refs);
+                let bad_snap = snapshot_from_vt(cols as u16, 60, bad_screen.as_bytes());
+                assert!(
+                    !holds(&bad_snap, text),
+                    "expected tampered rejection: case={name} cols={cols}"
+                );
+            }
+        }
+    }
+}

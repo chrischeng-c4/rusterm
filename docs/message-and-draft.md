@@ -122,7 +122,7 @@ A tab whose program reports nothing gets its text as before, and the answer come
 | A question came up, or something else typed into the tab, before the message was typed; a blank may be in the box | no |
 | `rustermd` answers too slowly; the message was not typed | yes, unless the draft was put aside already |
 | The input box has a draft; several lines without Enter were not typed | yes |
-| The input box does not hold exactly the message; Enter was not pressed | no |
+| The input box does not hold exactly the message; Enter was not pressed; the message can still be in the input box | no |
 | The input box could not be read after the message was typed; Enter was not pressed, and the message may have arrived | no |
 | The message is in the input box, but the program did not show that it still takes input; Enter was not pressed | no |
 | A question came up while the message was typed; Enter was not pressed | no |
@@ -228,15 +228,38 @@ starting with `● ` and a second full-width `─` line below the input box, wit
 checks (`>`, cursor position, draft, shell mode, question). Unrecognized rows in
 the task section or an unrecognized footer are still refused.
 
-When a pasted message is taller than the `agy` box (#512), `agy` keeps `>` on
-the first row inside the box and replaces that line with `↑ N more lines`.
+When a pasted message is taller than the `agy` box (#512, #540), `agy` keeps `>`
+on the first row inside the box and replaces that line with `↑ N more lines`.
 Before pasting, the box must still be empty. After pasting, Enter is pressed
-only when the visible lines below the indicator match the tail of the pasted
-message line by line and `N` matches the exact number of hidden lines (for the
-box's wrapped line width, including wrapped CJK lines). If either the visible
-lines or the hidden count does not match, Enter is not pressed. With the message
-queue ([message-queue.md](message-queue.md)), both cases deliver once after a
-turn ends without blocking later queued messages.
+without depending on `agy`'s exact soft-wrap break positions inside a paragraph:
+
+- The visible rows below the indicator must contain at least one non-whitespace,
+  non-symbol character and match the exact tail of the message paragraph by
+  paragraph. Every `\n` aligns with a row boundary (missing paragraphs, merged
+  paragraphs, and added or missing blank lines are refused). Within a paragraph,
+  ASCII spaces may be omitted only at soft-wrap boundaries between rows; internal
+  spaces and fullwidth spaces (`\u{3000}`) must match. Symbols (such as emoji)
+  shown on screen must appear in that same visible paragraph slice of the
+  message, never in the hidden prefix.
+- Because the hidden prefix cannot be seen on screen, Rusterm verifies `N`
+  against the tight line-count range `[min, max]` of the exact missing prefix
+  before the visible cut point: each empty hidden paragraph counts as 1 line,
+  and each non-empty hidden paragraph is bounded between greedy wrapping at
+  `cols - 2` (dropping ASCII space runs at wrap breaks) and the larger of
+  character and word wrapping at `max(cols - 4, max_visible_row_width)` (capped
+  at `cols - 2`). If nothing is missing from the message or `N` is outside that
+  range, Enter is not pressed.
+
+Limit: a few unseen characters typed on the same first line of a tall wrapped
+paragraph cannot be detected from the screen alone when the hidden line count
+stays inside `[min, max]`. The pre-paste quiet checks and `now.typed != writes`
+still guard against keys arriving in that window.
+
+When either check fails, Enter is not pressed, the failure reason states that
+the message can still be in the input box, and the message queue
+([message-queue.md](message-queue.md)) enters an unclear-delivery hold instead
+of sending the next queued message behind it. When the check passes, both
+cases deliver once after a turn ends without blocking later queued messages.
 
 Ctrl+C does not empty the box of `agy`, so a text that is left there after it
 stops a message, because the box is read. When a question comes up after the
