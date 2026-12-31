@@ -2,7 +2,7 @@
 
 Issue: #189. Decided by the owner on 2026-12-21. Snapshots and corrections of 2026-12-22: #191, #214.
 
-The design lives in one Claude Design canvas, **Rusterm Design**: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy. Its link never changes. Versions are kept in two ways: the canvas shows each artboard's state, and git keeps a snapshot of the canvas at each release that changes a screen.
+From 2026-12-29 on, the active design lives in **Folio** (project **Rusterm Design**). Earlier screens (through `design/v0.9.4/`) lived in one Claude Design canvas, **Rusterm Design**: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy, whose link never changes. Versions are kept in two ways: the canvas/Folio shows each screen's state, and git keeps a snapshot at each release that changes a screen.
 
 ## Why not one canvas per version
 

@@ -47,7 +47,7 @@
 
 找不到相符的上一版時，面板顯示 Restart required，舊 daemon 照常工作，不會停止或失敗。
 
-已知限制（0.8.0）：每份副本只記一個上一版。daemon 執行 A 且一直忙碌，期間連續更新到 B 再到 C 時，C 的上一版是 B，與執行中的 A 不符，面板顯示 Restart required。A 照常工作。
+已知限制：每份副本只記一個上一版（`src/app_rush.rs` 的 `keep_previous`）。daemon 執行 A 且一直忙碌，期間連續更新到 B 再到 C 時，C 的上一版是 B，與執行中的 A 不符，面板顯示 Restart required。A 照常工作。
 
 處理方式：這裡的 daemon 是這個通道的 `rush --daemon`，**不是 rustermd**；停止 rustermd 會結束所有分頁。
 
@@ -64,7 +64,7 @@ shim 資料夾加上 `rush` 連結，指向分頁使用的同一份程式。Rush
 
 ## `rusterm` 指令
 
-不在本次範圍，另開 #213。DMG 安裝後 `rusterm` 不在 app 外的 `PATH` 上，與現在相同；分頁內也沒有。
+不在本次範圍，另開 #213。從原始碼用 `scripts/bundle-app.sh` 安裝時會建立 `~/.local/bin/rusterm`（Preview 為 `rusterm-preview`）連結，但 DMG 安裝後 `rusterm` 不在 app 外的 `PATH` 上，與現在相同；分頁內也沒有。
 
 ## 授權文字
 
