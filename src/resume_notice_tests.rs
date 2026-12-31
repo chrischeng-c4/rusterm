@@ -1417,6 +1417,10 @@ fn stale_press_typed_reply_does_not_offset_user_key_in_new_shell() {
             live: Some(999_999),
             outcome: Outcome::Typed("x".into()),
         });
+        assert!(
+            h.awaits_typed(&id) == Some(false),
+            "stale Outcome::Typed marked awaits.typed true"
+        );
         h.press_failed(&id);
         h.workspaces[0].sessions[0].starting = None;
         h.workspaces[0].sessions[0].claude_session_id = None;

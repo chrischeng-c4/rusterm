@@ -336,6 +336,11 @@ impl Rusterm {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn awaits_typed(&self, tab_id: &str) -> Option<bool> {
+        self.awaited.get(tab_id).map(|awaits| awaits.typed)
+    }
+
     /// The press has typed nothing.
     pub(crate) fn press_failed(&mut self, tab_id: &str) {
         if let Some(awaits) = self.awaited.get_mut(tab_id) {
@@ -1371,6 +1376,14 @@ while (1) {{
         );
         assert!(settled, "keys stayed in starting");
         assert_eq!(history_of(msg_id), ("delivered".into(), None));
+        let screen = state.0.with(|h| {
+            let live = h.workspaces[0].sessions[0].live.unwrap();
+            sessions.live(live).unwrap().transport().tail_lines(20)
+        });
+        assert!(
+            screen.iter().any(|line| line.contains("> draft")),
+            "draft is not in the input box: {screen:?}"
+        );
         // No Enter was pressed, so nothing was submitted.
         assert!(!log.exists());
     }
@@ -2021,5 +2034,210 @@ while (1) {{
         // One real user keypress must still lift the refusal.
         live.transport().write_user(b"l").unwrap();
         assert_eq!(state.0.with(|h| h.text_for(&id, &sessions)), TextFor::Goes);
+    }
+
+    /// Finding 5: when `agy` has ended and `tab.other_agent` is cleared back to
+    /// `Program::Shell`, the failure reason must still name `agy` (not Claude).
+    #[test]
+    fn after_agy_ends_failure_reason_names_agy_not_claude() {
+        let agy_id = "90909090-2222-3333-4444-555555555555";
+        let home = Home::new();
+        let bin = home.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("prompt.sh"), "exec cat > /dev/null\n").unwrap();
+        let (_window, state, sessions) = open(rusterm(vec![agy_tab(agy_id)]), Some(bin));
+        let id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        let msg_id = record_msg(0, &id, "after agy ends");
+        state.1.update(|h| {
+            h.hold_text(
+                &id,
+                Held {
+                    text: "after agy ends".into(),
+                    enter: true,
+                    paste: false,
+                    target: None,
+                    history: History::Has(msg_id),
+                },
+                &sessions,
+            );
+            h.pending_resume.clear();
+            let awaits = h.awaited.get_mut(&id).unwrap();
+            awaits.ready = true;
+            let tab = &mut h.workspaces[0].sessions[0];
+            tab.starting = None;
+            tab.program = Program::Shell;
+            tab.other_agent = None;
+            h.move_texts(&sessions);
+        });
+        assert_eq!(
+            history_of(msg_id),
+            ("failed".into(), Some("agy has ended".into()))
+        );
+    }
+
+    /// Finding 5 & 6: goes through `held_text::type_next()` (which builds
+    /// `For::Agent(Program::Agy)`) and verifies `Why::Ended` during delivery
+    /// names `agy` instead of generic "the program has ended".
+    #[test]
+    fn why_ended_during_agy_delivery_names_agy() {
+        let agy_id = "91919191-2222-3333-4444-555555555555";
+        let home = Home::new();
+        let bin = home.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // No `exec`, so `sh` (`Front::Shell`) stays in front while emitting a
+        // stale `antigravity` idle report — `deliver_agent` returns `Why::Ended`.
+        let script = "stty raw -echo\n\
+             printf '\\033]7501;app=antigravity:state=idle\\007'\n\
+             sleep 30\n";
+        std::fs::write(bin.join("prompt.sh"), script).unwrap();
+        let (mut window, state, sessions) = open_with_starts(rusterm(vec![agy_tab(agy_id)]), bin);
+        let id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        let msg_id = record_msg(0, &id, "delivered into ended agy");
+        state.1.update(|h| {
+            h.hold_text(
+                &id,
+                Held {
+                    text: "delivered into ended agy".into(),
+                    enter: true,
+                    paste: false,
+                    target: None,
+                    history: History::Has(msg_id),
+                },
+                &sessions,
+            );
+            h.pending_resume.clear();
+            let tab = &mut h.workspaces[0].sessions[0];
+            tab.starting = None;
+            tab.typed_agy();
+        });
+        let settled = pump_until(
+            &mut window,
+            state,
+            &sessions,
+            Duration::from_secs(5),
+            || history_of(msg_id).0 != "starting",
+        );
+        let diag = state.0.with(|h| {
+            let tab = &h.workspaces[0].sessions[0];
+            let live = tab.live.and_then(|id| sessions.live(id));
+            let prompt = live.as_ref().map(|l| l.transport().prompt());
+            let status = live.as_ref().and_then(|l| l.status());
+            format!(
+                "program={:?} reported={} runs_agy={} awaits={} typing={} prompt={prompt:?} status={status:?}",
+                tab.program,
+                tab.reported,
+                tab.runs_agy(),
+                h.awaited.contains_key(&id),
+                h.awaited.get(&id).is_some_and(|a| a.typing.is_some()),
+            )
+        });
+        assert!(settled, "stayed in starting: {:?}; {diag}", history_of(msg_id));
+        assert_eq!(
+            history_of(msg_id),
+            ("failed".into(), Some("agy has ended".into()))
+        );
+    }
+
+    /// Finding 6: a message held while a closed `agy` tab is being reopened
+    /// stays held and is delivered once the reopened `agy` reports ready.
+    #[test]
+    fn a_held_message_during_agy_tab_reopen_is_delivered() {
+        let agy_id = "92929292-2222-3333-4444-555555555555";
+        let home = Home::new();
+        seed_agy_conversation(&home, agy_id);
+        let bin = home.root.join("bin");
+        let log = home.root.join("agy-reopen.log");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_fake_agy(&bin, &log);
+        let (mut window, state, sessions) = open_with_starts(rusterm(vec![tab(None, None)]), bin);
+        let closed_session = agy_tab(agy_id);
+        let tab_id = closed_session.tab_id.clone();
+        let msg_id = record_msg(0, &tab_id, "hello reopened agy");
+        let closing = crate::Reopening {
+            entry: crate::ClosedTab {
+                workspace_name: "home".into(),
+                workspace_folder: None,
+                tab_index: 1,
+                session: closed_session.clone(),
+                closed_at: Instant::now(),
+            },
+            at: 0,
+            workspace: 0,
+            revived: false,
+        };
+        state.1.update(|h| {
+            h.begin_reopening(&closing);
+            assert!(h.reopens_a_conversation(&tab_id));
+            h.hold_text(
+                &tab_id,
+                Held {
+                    text: "hello reopened agy".into(),
+                    enter: true,
+                    paste: false,
+                    target: None,
+                    history: History::Has(msg_id),
+                },
+                &sessions,
+            );
+            assert!(h.text_must_wait(&tab_id));
+            assert_eq!(
+                h.awaited.get(&tab_id).and_then(|a| a.texts.first()).and_then(|t| t.target),
+                Some(Program::Agy)
+            );
+            // Finish placing the reopened tab in the workspace and start it.
+            h.workspaces[0].sessions.push(closed_session);
+            h.end_reopening(&tab_id);
+            h.start_tab(&tab_id, None, &sessions);
+        });
+        let settled = pump_until_tab(
+            &mut window,
+            state,
+            &sessions,
+            1,
+            Duration::from_secs(20),
+            || history_of(msg_id).0 != "starting",
+        );
+        assert!(settled, "reopened agy message stayed in starting");
+        assert_eq!(history_of(msg_id), ("delivered".into(), None));
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap_or_default(),
+            "hello reopened agy\n---END---\n"
+        );
+    }
+
+    fn pump_until_tab(
+        window: &mut Harness,
+        state: Shared,
+        sessions: &std::rc::Rc<Sessions>,
+        session_idx: usize,
+        limit: Duration,
+        mut done: impl FnMut() -> bool,
+    ) -> bool {
+        let until = Instant::now() + limit;
+        while Instant::now() < until {
+            let pending = state.0.with(|h| !h.pending_resume.is_empty());
+            if pending {
+                let mut out = Vec::new();
+                state
+                    .1
+                    .update(|h| out = std::mem::take(&mut h.pending_resume));
+                let found = crate::resume_once::look(out);
+                state.1.update(|h| h.resume_confirmed(found, sessions));
+            }
+            if let Some(live) = state.0.with(|h| h.workspaces[0].sessions[session_idx].live) {
+                sessions.sync_claude(live);
+                crate::apply_claude(state, sessions, live);
+            }
+            state.1.update(|h| h.settle_starts(sessions));
+            if state.0.with(|h| h.texts_are_due(sessions)) {
+                state.1.update(|h| h.move_texts(sessions));
+            }
+            window.take_wake(Duration::from_millis(20));
+            window.draw();
+            if done() {
+                return true;
+            }
+        }
+        false
     }
 }

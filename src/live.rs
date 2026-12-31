@@ -3360,6 +3360,47 @@ mod tests {
 
     /// Nothing else draws the window of a quiet tab, so the failure must
     /// ask for it itself.
+    /// Mouse reports (down, move, hover, up, cancel, wheel in mouse mode) must
+    /// not count as user keyboard input (`user_keys`). Real typing still must.
+    #[test]
+    fn mouse_reports_do_not_increment_user_keys() {
+        let (live, wakes) = start_live("printf '\\033[?1003h\\033[?1006hREADY\\n'; exec cat > /dev/null", 40, 8);
+        wait_text(&live, &wakes, "READY");
+        assert_eq!(live.transport.user_keys(), 0);
+        let bounds = surface::Rect::new(0., 0., 400., 200.);
+        let pointer = |phase, button, position| PointerInput {
+            phase,
+            button,
+            position,
+            bounds,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        };
+        // Hover motion (?1003h).
+        live.pointer_input(pointer(PointerPhase::Move, None, (20., 20.)));
+        // Click down, drag, release.
+        live.pointer_input(pointer(PointerPhase::Down, Some(PointerButton::Primary), (20., 20.)));
+        live.pointer_input(pointer(PointerPhase::Move, Some(PointerButton::Primary), (40., 20.)));
+        live.pointer_input(pointer(PointerPhase::Up, Some(PointerButton::Primary), (40., 20.)));
+        // Down then cancel.
+        live.pointer_input(pointer(PointerPhase::Down, Some(PointerButton::Primary), (20., 20.)));
+        live.pointer_input(pointer(PointerPhase::Cancel, Some(PointerButton::Primary), (20., 20.)));
+        // Wheel in mouse mode.
+        live.scroll_input(ScrollInput {
+            position: (20., 20.),
+            delta: (0., 30.),
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(
+            live.transport.user_keys(),
+            0,
+            "mouse reports must not raise user_keys"
+        );
+        // Real typing must raise user_keys.
+        assert!(live.send(b"a"));
+        assert_eq!(live.transport.user_keys(), 1);
+    }
+
     #[test]
     fn a_link_that_cannot_be_opened_wakes_the_window() {
         let (live, _wakes) = start_live("exec sleep 30", 40, 8);

@@ -988,8 +988,9 @@ fn rule4_recognized_agent_sends_only_to_matching_recipient() {
 }
 
 /// Review-3 rule 5: an unrecognized non-shell foreground process sends when
-/// the agent report is valid and the input box is readable; when the box cannot
-/// be read it waits (`Why::NoBox`) instead of failing with `Why::Ended`.
+/// `status.job` exists and matches `front_job`, the agent report is valid, and
+/// the input box is readable; without `status.job` (old `rustermd`) it is
+/// refused, and when the box cannot be read it waits (`Why::NoBox`).
 #[test]
 fn rule5_unrecognized_non_shell_sends_when_report_and_box_valid() {
     let mut tab = AgyTab::new(FakeAgy::default());
@@ -1001,10 +1002,66 @@ fn rule5_unrecognized_non_shell_sends_when_report_and_box_valid() {
     assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
     assert_eq!(tab.agy.sent, ["for stand-in"]);
 
+    // Without `status.job` (old `rustermd`), `Front::Other` is refused.
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.old_rustermd = true;
+    tab.front = Some(agent::Front::Other);
+    let message = Message {
+        whom: For::Agent(Program::Agy),
+        ..tab.message("refuse without job")
+    };
+    refused(&mut tab, &message, Why::Ended);
+
+    // Mismatched job under `Front::Other` (e.g. pwsh/xonsh after agy exited) is refused.
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.front = Some(agent::Front::Other);
+    tab.job = 77;
+    let message = Message {
+        whom: For::Agent(Program::Agy),
+        ..tab.message("refuse wrong job")
+    };
+    refused(&mut tab, &message, Why::Ended);
+
     let mut tab = AgyTab::new(FakeAgy::default());
     tab.front = Some(agent::Front::Other);
     tab.screen = Some("\x1b[?2004h\x1b]7501;app=antigravity:state=idle\x07> ".into());
     held_back(&mut tab, Why::NoBox);
+}
+
+#[test]
+fn recognized_agy_in_front_succeeds_for_agent_and_keys_and_old_rustermd() {
+    for old_rustermd in [false, true] {
+        let mut tab = AgyTab::new(FakeAgy::default());
+        tab.in_front = true;
+        tab.old_rustermd = old_rustermd;
+        let message = Message {
+            whom: For::Agent(Program::Agy),
+            ..tab.message("normal agy")
+        };
+        assert_eq!(
+            try_now(&mut tab, &message),
+            Answer::Sent(Draft::None),
+            "old_rustermd={old_rustermd}"
+        );
+        assert_eq!(tab.agy.sent, ["normal agy"]);
+
+        let mut tab = AgyTab::new(FakeAgy::default());
+        tab.in_front = true;
+        tab.old_rustermd = old_rustermd;
+        let message = Message {
+            whom: For::AgentKeys {
+                program: Program::Agy,
+                enter: true,
+            },
+            ..tab.message("keys with enter for agy")
+        };
+        assert_eq!(
+            try_now(&mut tab, &message),
+            Answer::Sent(Draft::None),
+            "keys old_rustermd={old_rustermd}"
+        );
+        assert_eq!(tab.agy.sent, ["keys with enter for agy"]);
+    }
 }
 
 #[test]

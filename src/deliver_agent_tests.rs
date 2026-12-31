@@ -523,7 +523,7 @@ fn codex_front_rules_refuse_shell_unknown_and_wrong_agent_but_allow_other() {
         assert!(tab.writes.is_empty(), "{front:?}: {:?}", tab.writes);
     }
 
-    // Unrecognized non-shell foreground process sends when report and box are valid.
+    // Unrecognized non-shell foreground process sends when report, job, and box are valid.
     let mut tab = CodexTab::new(FakeCodex::default());
     tab.front = Some(agent::Front::Other);
     let message = Message {
@@ -536,6 +536,42 @@ fn codex_front_rules_refuse_shell_unknown_and_wrong_agent_but_allow_other() {
     };
     assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
     assert_eq!(tab.codex.sent, ["hi"]);
+
+    // Without `status.job` (old `rustermd`), `Front::Other` is refused.
+    let mut tab = CodexTab::new(FakeCodex::default());
+    tab.old_rustermd = true;
+    tab.front = Some(agent::Front::Other);
+    let message = Message {
+        text: "hi".into(),
+        paste: false,
+        call: Call::default(),
+        came: tab.time,
+        whom: For::Agent(Program::Codex),
+        met: Met::default(),
+    };
+    assert_eq!(try_now(&mut tab, &message), not(Why::Ended));
+    assert!(tab.writes.is_empty());
+
+    // Recognized Codex in front succeeds with and without `status.job`.
+    for old_rustermd in [false, true] {
+        let mut tab = CodexTab::new(FakeCodex::default());
+        tab.in_front = true;
+        tab.old_rustermd = old_rustermd;
+        let message = Message {
+            text: "hi".into(),
+            paste: false,
+            call: Call::default(),
+            came: tab.time,
+            whom: For::Agent(Program::Codex),
+            met: Met::default(),
+        };
+        assert_eq!(
+            try_now(&mut tab, &message),
+            Answer::Sent(Draft::None),
+            "old_rustermd={old_rustermd}"
+        );
+        assert_eq!(tab.codex.sent, ["hi"]);
+    }
 
     // When the box cannot be read under an unrecognized non-shell, it waits (`Why::NoBox`).
     let mut tab = CodexTab::new(FakeCodex::default());
