@@ -1,5 +1,7 @@
 # Private TTY 分頁
 
+> This doc has moved to [security.md](security.md#3-private-tty-isolation).
+
 `rusterm tty -- PROGRAM [ARGS...]` 在一個暫時的前景分頁執行需要終端的指令（例如登入），等它結束，只回傳結束狀態。
 
 - 分頁不進儲存的版面、重啟還原和復原清單，Auto-Ask 固定關閉。

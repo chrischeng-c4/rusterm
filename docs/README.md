@@ -32,7 +32,6 @@ Not written yet (listed without links to avoid broken references):
 
 - `docs/status-and-messaging.md` — Status detection, draft safety, send-once, `unknown`, and message queue (planned, #524).
 - `docs/storage.md` — On-disk files, schemas/versions, locks, atomic writes, and Keychain layout (planned, #525).
-- `docs/security.md` — Trust boundaries, peer checks, private TTY, credentials, and signing/update checks (planned, #526).
 
 ## All documents
 
@@ -55,9 +54,10 @@ Not written yet (listed without links to avoid broken references):
 ### Control plane, CLI, MCP, and security
 
 - [control-plane.md](control-plane.md) — `active` — Control socket JSON-RPC, CLI commands, and MCP server specification.
+- [security.md](security.md) — `active` — Trust boundaries, peer UID checks, `_caller` scoping, private TTY, credentials, Hive sandbox, and signing/update checks.
 - [agent-context.md](agent-context.md) — `embedded` (`read_by_code`) — Short startup context injected into agents.
 - [agent-guide.md](agent-guide.md) — `embedded` (`read_by_code`) — Full agent CLI/MCP guide and exit codes (`rusterm help agent`).
-- [private-tty.md](private-tty.md) — `active` (`zh-Hant`) — Short overview of `rusterm tty -- PROGRAM`.
+- [private-tty.md](private-tty.md) — `active` (`zh-Hant`) — Redirects to [security.md](security.md#3-private-tty-isolation).
 - [worktree-layout.md](worktree-layout.md) — `active` — `<repo>/main` and parallel git worktree conventions.
 - [new-work.md](new-work.md) — `active` — `rusterm wt new` and `/rusterm:new-wt` workflow.
 - [agent-launch.md](agent-launch.md) — `active` — Unified interactive agent launch specification.
