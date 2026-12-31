@@ -686,6 +686,7 @@ impl Rusterm {
         sessions: &Sessions,
     ) {
         let mut sent = Vec::new();
+        let mut typed_tabs = Vec::new();
         for (wait, found) in found {
             if let Found::Sent {
                 typed: false, end, ..
@@ -837,6 +838,7 @@ impl Rusterm {
                         tab.program = Program::Claude;
                         tab.resume_pending = !running;
                         self.notices.remove(&wait.tab_id);
+                        typed_tabs.push(wait.tab_id.clone());
                         continue;
                     }
                     say_kept(tab, &saved);
@@ -873,6 +875,9 @@ impl Rusterm {
                     }
                 }
             }
+        }
+        for tab_id in typed_tabs {
+            self.resume_line_typed(&tab_id);
         }
         if !sent.is_empty() {
             self.resume_confirmed(sent, sessions);
@@ -951,6 +956,7 @@ impl Rusterm {
                     tab.typed_agy();
                 }
                 self.notices.remove(&wait.tab_id);
+                self.resume_line_typed(&wait.tab_id);
             }
             _ => {
                 taken.release(&key);

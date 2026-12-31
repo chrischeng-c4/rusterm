@@ -63,6 +63,22 @@ fn not_ready_in_time(program: Option<Program>) -> &'static str {
     }
 }
 
+fn pinned_target(tab: &Session) -> Option<Program> {
+    if tab.waiting_agy().is_some() && tab.has_claude_conversation() {
+        return None;
+    }
+    expected_program(tab)
+}
+
+fn changed_program(expected: Program) -> &'static str {
+    match expected {
+        Program::Agy => "the program changed from agy to another agent",
+        Program::Codex => "the program changed from codex to another agent",
+        Program::Claude => "the program changed from Claude to another agent",
+        Program::Shell => "the program changed",
+    }
+}
+
 /// The reporting agent that this tab expects to run, if any.
 fn expected_program(tab: &Session) -> Option<Program> {
     if tab.runs_agy() || (tab.waiting_agy().is_some() && !tab.has_claude_conversation()) {
@@ -158,6 +174,9 @@ pub(crate) struct Awaits {
     into: Option<(SessionId, control::Call)>,
     /// What the user had typed into the shell before Claude was asked for.
     typed_before: u64,
+    /// How many resume lines Rusterm itself typed into the shell since
+    /// `typed_before`, so they are never mistaken for user input.
+    own_writes: u64,
     /// The text before, which knows whether Claude worked already when it was
     /// typed. `None` before the first text.
     before: Option<control::Call>,
@@ -203,6 +222,7 @@ impl Awaits {
             typing: None,
             into: None,
             typed_before: 0,
+            own_writes: 0,
             before: None,
         }
     }
@@ -221,6 +241,10 @@ pub(crate) struct Held {
     pub(crate) text: String,
     pub(crate) enter: bool,
     pub(crate) paste: bool,
+    /// The agent that this text was accepted for, pinned at hold time.
+    /// `None` only when a tab held both a Claude and an `agy` conversation and
+    /// had not yet decided which one to resume.
+    pub(crate) target: Option<Program>,
     pub(crate) history: History,
 }
 
@@ -279,6 +303,7 @@ impl Rusterm {
         awaits.old_report = old_report;
         awaits.old_job = old_job;
         awaits.typed_before = typed_before;
+        awaits.own_writes = 0;
     }
 
     /// The resume in this shell came to nothing, and no notice says so.
@@ -305,10 +330,18 @@ impl Rusterm {
         refusal.filter(|refusal| Some(refusal.live) == live)
     }
 
+    /// Rusterm itself typed a resume line into this tab.
+    pub(crate) fn resume_line_typed(&mut self, tab_id: &str) {
+        if let Some(awaits) = self.awaited.get_mut(tab_id) {
+            awaits.own_writes = awaits.own_writes.saturating_add(1);
+        }
+    }
+
     /// The line of the press is typed.
     pub(crate) fn press_typed(&mut self, tab_id: &str) {
         if let Some(awaits) = self.awaited.get_mut(tab_id) {
             awaits.typed = true;
+            awaits.own_writes = awaits.own_writes.saturating_add(1);
         }
     }
 
@@ -393,7 +426,19 @@ impl Rusterm {
     }
 
     /// Takes a text for the tab, and starts the tab if nobody has.
-    pub(crate) fn hold_text(&mut self, tab_id: &str, held: Held, sessions: &Sessions) {
+    pub(crate) fn hold_text(&mut self, tab_id: &str, mut held: Held, sessions: &Sessions) {
+        if held.target.is_none() {
+            held.target = self
+                .place_of(tab_id)
+                .map(|place| self.tab_at(place))
+                .or_else(|| {
+                    self.reopening
+                        .iter()
+                        .find(|back| back.session.tab_id == tab_id)
+                        .map(|back| &back.session)
+                })
+                .and_then(pinned_target);
+        }
         self.start_tab(tab_id, None, sessions);
         let tx = self.starts.tx.clone();
         // They are there already, unless the tab was closed right now.
@@ -525,7 +570,7 @@ impl Rusterm {
                         let refusal = Refusal {
                             live,
                             why,
-                            typed_before: awaits.typed_before,
+                            typed_before: awaits.typed_before.saturating_add(awaits.own_writes),
                             old_report: awaits.old_report,
                             old_job: awaits.old_job,
                         };
@@ -572,11 +617,19 @@ impl Rusterm {
         };
         let held = awaits.texts.remove(0);
         let Some(program) = program else {
-            self.text_is_done(tab_id, held.history, Some(ended(expected)));
+            let why = held.target.map_or_else(|| ended(expected), changed_program);
+            self.text_is_done(tab_id, held.history, Some(why));
             return;
         };
+        if let Some(target) = held.target.filter(|&target| target != program) {
+            // Keep `typing` empty so any later text is still checked against
+            // its own pinned target.
+            self.text_is_done(tab_id, held.history, Some(changed_program(target)));
+            return;
+        }
         let until = awaits.until;
-        let whom = match (program, held.enter && !held.text.is_empty()) {
+        let whom_program = held.target.unwrap_or(program);
+        let whom = match (whom_program, held.enter && !held.text.is_empty()) {
             (Program::Claude, true) => For::Claude,
             (Program::Claude, false) => For::ClaudeKeys { enter: held.enter },
             (program, true) => For::Agent(program),
@@ -718,6 +771,7 @@ pub(crate) mod tests {
             text: "secret".into(),
             enter: true,
             paste: false,
+            target: None,
             history: History::Has(number),
         }
     }
@@ -983,6 +1037,7 @@ pub(crate) mod tests {
             text: "secret".into(),
             enter: true,
             paste: false,
+            target: None,
             history: History::Has(number),
         }));
         let waited = format!("a text for the tab {id} was not sent: the window has ended");
@@ -1187,6 +1242,7 @@ while (1) {{
                     text: "hello agy".into(),
                     enter: true,
                     paste: false,
+                    target: None,
                     history: History::Has(msg_id),
                 },
                 &sessions,
@@ -1250,6 +1306,7 @@ while (1) {{
                         text: text.into(),
                         enter: true,
                         paste: false,
+                        target: None,
                         history: History::Has(msg_id),
                     },
                     &sessions,
@@ -1294,6 +1351,7 @@ while (1) {{
                     text: "draft".into(),
                     enter: false,
                     paste: false,
+                    target: None,
                     history: History::Has(msg_id),
                 },
                 &sessions,
@@ -1313,19 +1371,38 @@ while (1) {{
     }
 
     /// An old `antigravity` `done` report left in the shell must not make the
-    /// tab ready, and once the new `agy` is observed with its lock, it must no
-    /// longer block the new `agy`.
+    /// tab ready, must deliver 0 bytes to the shell, and once the new `agy`
+    /// starts with its conversation lock, must deliver the message exactly once.
     #[test]
     fn an_old_agy_report_does_not_make_a_pressed_tab_ready_or_block_the_new_one() {
         let home = Home::new();
         let bin = home.root.join("bin");
+        let shell_log = home.root.join("old-shell.log");
+        let agy_log = home.root.join("old-new-agy.log");
         std::fs::create_dir_all(&bin).unwrap();
-        let script = "stty raw -echo\n\
-             printf '\\033]7501;state=done:app=antigravity\\033\\\\'\n\
-             printf '\\033]133;A\\007$ \\033]133;B\\007'\n\
-             exec cat > /dev/null\n";
+        write_fake_agy(&bin, &agy_log);
+        let script = format!(
+            "exec /usr/bin/perl -e '\n\
+             use strict; use warnings;\n\
+             $| = 1;\n\
+             system(\"stty raw -echo 2>/dev/null\");\n\
+             print \"\\x1b]7501;state=done:app=antigravity\\x1b\\\\\";\n\
+             print \"\\x1b]133;A\\x07\\$ \\x1b]133;B\\x07\";\n\
+             while (1) {{\n\
+                 my $ch = \"\";\n\
+                 my $n = sysread(STDIN, $ch, 1);\n\
+                 last if !$n;\n\
+                 if ($ch eq \"r\") {{ exec \"{}/agy\"; }}\n\
+                 open(my $fh, \">>\", \"{}\") or die $!;\n\
+                 print $fh $ch;\n\
+                 close($fh);\n\
+             }}\n'\n",
+            bin.display(),
+            shell_log.display()
+        );
         std::fs::write(bin.join("prompt.sh"), script).unwrap();
-        let (mut window, state, sessions) = open(rusterm(vec![agy_tab(AGY_ID_OLD)]), Some(bin));
+        let (mut window, state, sessions) =
+            open_with_starts(rusterm(vec![agy_tab(AGY_ID_OLD)]), bin);
         let id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
         state.1.update(|h| {
             h.start_tab(&id, None, &sessions);
@@ -1341,23 +1418,67 @@ while (1) {{
             window.draw();
             std::thread::sleep(Duration::from_millis(20));
         }
+        let msg_id = record_msg(0, &id, "after old report");
         state.1.update(|h| {
             h.await_pressed(&id, &sessions);
+            h.awaited.get_mut(&id).unwrap().texts.push(Held {
+                text: "after old report".into(),
+                enter: true,
+                paste: false,
+                target: Some(Program::Agy),
+                history: History::Has(msg_id),
+            });
             h.press_typed(&id);
             h.move_texts(&sessions);
         });
         assert_eq!(state.0.with(|h| h.text_for(&id, &sessions)), TextFor::Waits);
         assert!(!state.0.with(|h| h.texts_are_due(&sessions)));
-        // Once agy_scan sees the resumed agy holding its conversation lock,
-        // the old report no longer holds back the new agy.
+        assert_eq!(std::fs::read_to_string(&shell_log).unwrap_or_default(), "");
+
+        // Now start the new fake agy in this shell and report its conversation lock.
         let live = live_of(state, &sessions);
+        live.transport().write_user(b"r\r").unwrap();
         live.agy_slot().lock().unwrap().look =
             crate::agy_scan::Look::Conversation(AGY_ID_OLD.to_owned());
         state.1.update(|h| {
             let tab = &mut h.workspaces[0].sessions[0];
             tab.typed_agy();
         });
-        assert!(state.0.with(|h| h.texts_are_due(&sessions)));
+        let settled = pump_until(
+            &mut window,
+            state,
+            &sessions,
+            Duration::from_secs(15),
+            || history_of(msg_id).0 != "starting",
+        );
+        let diag = state.0.with(|h| {
+            let tab = &h.workspaces[0].sessions[0];
+            let live = tab.live.and_then(|id| sessions.live(id));
+            let screen = live.as_ref().map(|l| l.transport().tail_lines(20));
+            let status = live.as_ref().and_then(|l| l.status());
+            let prompt = live.as_ref().map(|l| l.transport().prompt());
+            let shell = std::fs::read_to_string(&shell_log).unwrap_or_default();
+            let agy = std::fs::read_to_string(&agy_log).unwrap_or_default();
+            format!(
+                "program={:?} reported={} awaits={} due={} status={status:?} prompt={prompt:?} \
+                 shell={shell:?} agy={agy:?} screen={screen:?}",
+                tab.program,
+                tab.reported,
+                h.awaited.contains_key(&id),
+                h.texts_are_due(&sessions),
+            )
+        });
+        assert!(
+            settled,
+            "message stayed in starting: {:?}; {diag}",
+            history_of(msg_id)
+        );
+        assert_eq!(history_of(msg_id), ("delivered".into(), None));
+        assert_eq!(std::fs::read_to_string(&shell_log).unwrap_or_default(), "");
+        assert_eq!(
+            std::fs::read_to_string(&agy_log).unwrap_or_default(),
+            "after old report\n---END---\n"
+        );
     }
 
     #[test]
@@ -1376,6 +1497,7 @@ while (1) {{
                 text: "never".into(),
                 enter: true,
                 paste: false,
+                target: None,
                 history: History::Has(msg_id),
             });
         });
@@ -1428,11 +1550,23 @@ while (1) {{
             _ => "claude --resume missing-claude\r",
         };
         let (tx, rx) = std::sync::mpsc::channel();
-        live.type_untouched(line.into(), 0, Box::new(move |ok| {
-            let _ = tx.send(ok);
-        }));
+        live.type_untouched(
+            line.into(),
+            0,
+            Box::new(move |ok| {
+                let _ = tx.send(ok);
+            }),
+        );
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
-        let before = std::fs::read_to_string(&shell_log).unwrap_or_default();
+        let wait_log = Instant::now() + Duration::from_secs(5);
+        let mut before = String::new();
+        while Instant::now() < wait_log {
+            before = std::fs::read_to_string(&shell_log).unwrap_or_default();
+            if before.contains(line.trim_end()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(before.contains(line.trim_end()), "{before:?}");
         state.1.update(|h| {
             h.workspaces[0].sessions[0].starting = None;
@@ -1485,8 +1619,10 @@ while (1) {{
             log.display()
         );
         std::fs::write(bin.join("prompt.sh"), script).unwrap();
-        let (mut window, state, sessions) =
-            open_with_starts(rusterm(vec![agy_tab("77777777-2222-3333-4444-555555555555")]), bin);
+        let (mut window, state, sessions) = open_with_starts(
+            rusterm(vec![agy_tab("77777777-2222-3333-4444-555555555555")]),
+            bin,
+        );
         let tab_id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
         let msg_id = record_msg(0, &tab_id, "for agy only");
         state.1.update(|h| {
@@ -1496,6 +1632,7 @@ while (1) {{
                     text: "for agy only".into(),
                     enter: true,
                     paste: false,
+                    target: None,
                     history: History::Has(msg_id),
                 },
                 &sessions,
@@ -1523,7 +1660,10 @@ while (1) {{
             "unexpected reason: {reason:?}"
         );
         let got = std::fs::read_to_string(&log).unwrap_or_default();
-        assert!(!got.contains("for agy only"), "Claude got agy message: {got:?}");
+        assert!(
+            !got.contains("for agy only"),
+            "Claude got agy message: {got:?}"
+        );
     }
 
     /// Item 3 (reverse): a message held for Claude must fail if the tab switches
@@ -1551,6 +1691,7 @@ while (1) {{
                     text: "for claude only".into(),
                     enter: true,
                     paste: false,
+                    target: None,
                     history: History::Has(msg_id),
                 },
                 &sessions,
