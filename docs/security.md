@@ -29,7 +29,7 @@ This document describes Rusterm's public security boundaries, isolation mechanis
 `rusterm tty -- PROGRAM [ARGS...]` runs an interactive command (such as login) in a temporary foreground tab (`src/tty.rs`).
 
 - **Excluded from state**: private TTY tabs (`tty_parent.is_some()`) are omitted from saved layouts, restart restore, the closed-tab undo list, and Auto-Ask.
-- **Control plane restrictions**: control RPCs can query a private TTY only via `tab.status`. Reading screen contents, sending messages or input, `tab.close`, `tab.focus`, and `tab.move` are refused.
+- **Control plane restrictions**: `tab.list` still includes private TTY tab metadata without reading live terminal state (`src/lib.rs:7607, 7634-7647, 8112-8135`). Among methods that name a private TTY directly, only `tab.status` is allowed; reading screen contents, sending messages or input, `tab.close`, `tab.focus`, and `tab.move` are refused.
 - **Status-only return channel**: no terminal bytes are forwarded back to the calling CLI; only exit status (`code`, `signal`, or `cancelled`) is returned. Closing the tab cancels (`130`); startup/connection errors exit `125` without retrying.
 - **Profile inheritance**: inherits the calling tab's profile and authentication source, and requires matching profile when opening via `tty.run` (`src/lib.rs`).
 
@@ -43,9 +43,9 @@ This document describes Rusterm's public security boundaries, isolation mechanis
 
 ## 5. Input-injection and bidirectional-text guards
 
-- **Display sanitization**: UI previews and inspectors strip ASCII/Unicode control characters (preserving `\n` where multi-line) and bidirectional/direction-override characters (`U+200E`, `U+200F`, `U+2028`, `U+2029`, `U+202A`–`U+202E`, `U+2066`–`U+2069`) before rendering queued messages (`src/msg_queue_view.rs`), questions (`src/ask.rs`), inspector text (`src/inspector.rs`), and links (`src/links.rs`).
+- **Display sanitization**: UI previews strip control and direction characters, with exact sets varying by site: queued messages (`src/msg_queue_view.rs`), inspector text (`src/inspector.rs`), and links (`src/links.rs`) strip `U+200E`, `U+200F`, `U+202A`–`U+202E`, and `U+2066`–`U+2069` (with `msg_queue_view` also stripping controls except `\n`, plus `U+2028`–`U+2029`); question validation in `src/ask.rs:214-232, 242-245` refuses control characters, `U+2028`–`U+2029`, `U+202A`–`U+202E`, and `U+2066`–`U+2069`, and does not refuse `U+200E` or `U+200F`.
 - **Codex shell-mode guard**: `src/deliver_codex.rs` prepends a leading space to messages beginning with `!` so Codex does not enter shell mode, refuses multi-line `/` commands (which Codex would truncate), and appends a trailing space so `@`/`$` completion menus do not consume Enter.
-- **Delivery gating**: automated message delivery requires bracketed paste, checks the input box for existing user drafts or open prompts/menus, and never bypasses permissions or folder-trust dialogs (`src/deliver.rs`, `src/deliver_agent.rs`, [message-and-draft.md](message-and-draft.md)).
+- **Delivery gating**: for supported reporting agents (when not at a shell prompt), delivery requires bracketed paste (for Claude Code), checks the input box for existing user drafts or open prompts/menus, and never bypasses permissions or folder-trust dialogs (`src/deliver.rs`, `src/deliver_agent.rs`, [message-and-draft.md](message-and-draft.md)). For shells and unreported programs, `msg.send` falls through to `as_before` (`src/deliver.rs:705-725, 1214-1241`), which writes directly without requiring bracketed paste or checking the input box.
 - **Human-only steering**: neither CLI nor MCP can steer a message into a running turn (`src/msg_queue.rs`, [message-queue.md](message-queue.md)).
 
 ## 6. Auto-Ask Judge routing and fallback
