@@ -250,7 +250,21 @@ fn existing_rules_unknown_fields_and_deny_survive_and_undo_restores_original() {
     let codex = fs::read_to_string(codex_path(&env)).unwrap();
     assert!(codex.contains("prefix_rule(pattern = [\"echo\"], decision = \"allow\")"));
 
-    // Undo restores exact original bytes when files were not edited afterward.
+    // Undo removes only what Rusterm added, keeps backups on disk, and prints where.
+    let manifest_path = env.home.join(".rusterm/setup-permission.json");
+    let manifest = read_json(&manifest_path);
+    let claude_bak = PathBuf::from(
+        manifest["entries"]["claude"]["backup_path"]
+            .as_str()
+            .unwrap(),
+    );
+    let agy_bak = PathBuf::from(manifest["entries"]["agy"]["backup_path"].as_str().unwrap());
+    let codex_bak = PathBuf::from(
+        manifest["entries"]["codex"]["backup_path"]
+            .as_str()
+            .unwrap(),
+    );
+
     let undo = Options {
         agent: None,
         mode: Mode::Undo,
@@ -259,8 +273,23 @@ fn existing_rules_unknown_fields_and_deny_survive_and_undo_restores_original() {
     };
     let (ucode, uout, uerr) = run_cmd(&undo, &env, "y\n");
     assert_eq!(ucode, 0, "out={uout}\nerr={uerr}");
-    assert_eq!(fs::read_to_string(claude_path(&env)).unwrap(), claude_orig);
-    assert_eq!(fs::read_to_string(agy_path(&env)).unwrap(), agy_orig);
+    // Backups remain on disk and their paths are printed.
+    for bak in [&claude_bak, &agy_bak, &codex_bak] {
+        assert!(bak.is_file(), "backup {} must stay on disk", bak.display());
+        assert!(
+            uout.contains(&bak.to_string_lossy().into_owned()),
+            "undo output must print backup path {}: {uout}",
+            bak.display()
+        );
+    }
+    // Logical contents match the originals (never overwriting from backup).
+    let claude_after = read_json(&claude_path(&env));
+    assert_eq!(
+        claude_after,
+        serde_json::from_str::<Value>(claude_orig).unwrap()
+    );
+    let agy_after = read_json(&agy_path(&env));
+    assert_eq!(agy_after, serde_json::from_str::<Value>(agy_orig).unwrap());
     assert_eq!(fs::read_to_string(codex_path(&env)).unwrap(), codex_orig);
 }
 
@@ -627,9 +656,6 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
         &["gh", "release", "delete"],
         &["gh", "workflow", "run"],
         &["cargo", "publish"],
-        &["cargo", "+stable", "publish"],
-        &["cargo", "+beta", "publish"],
-        &["cargo", "+nightly", "publish"],
         &["rusterm", "update"],
         &["./scripts/bundle-app.sh"],
         &["gh", "pr", "merge"],
@@ -638,6 +664,23 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
     ] {
         assert!(has(ask, Decision::Ask), "missing ask rule {ask:?}");
     }
+    // Point 5: do not enumerate endless cargo +<toolchain> publish forms.
+    for extra in [
+        &["cargo", "+stable", "publish"][..],
+        &["cargo", "+beta", "publish"],
+        &["cargo", "+nightly", "publish"],
+    ] {
+        assert!(
+            !has(extra, Decision::Ask),
+            "should not enumerate {extra:?}; document prefix limit instead"
+        );
+    }
+    assert!(
+        KNOWN_LIMITS.iter().any(|l| {
+            l.contains("refs/tags") && l.contains("force-with-lease=") && l.contains("cargo +")
+        }),
+        "KNOWN_LIMITS must state agy/Codex prefix limits: {KNOWN_LIMITS:?}"
+    );
     // Finding 6: Claude globs for #546-named forms.
     let claude_ask = claude_ask_rules();
     for expected in [
@@ -705,7 +748,6 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
     for (cmd, expected) in [
         (&["cargo", "test"][..], Some("allow")),
         (&["cargo", "publish"][..], Some("prompt")),
-        (&["cargo", "+stable", "publish"][..], Some("prompt")),
         (&["git", "push", "origin", "main"][..], Some("allow")),
         (&["git", "push", "--mirror", "origin"][..], Some("prompt")),
         (&["git", "push", "--prune", "origin"][..], Some("prompt")),
@@ -717,6 +759,7 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
             &["git", "push", "origin", "main", "--force"][..],
             Some("allow"),
         ),
+        (&["cargo", "+stable", "publish"][..], Some("allow")),
         (&["gh", "run", "view", "1"][..], Some("allow")),
         (&["gh", "run", "list"][..], Some("allow")),
         (&["gh", "run", "watch", "1"][..], Some("allow")),
@@ -941,8 +984,8 @@ fn finding_1_concurrent_change_during_confirm_is_not_overwritten_on_apply_or_und
 }
 
 #[test]
-fn finding_2_undo_verifies_backup_integrity_before_restoring() {
-    let root = fresh_root("f2-backup-sha");
+fn finding_2_undo_never_restores_backup_and_keeps_it_with_path_printed() {
+    let root = fresh_root("f2-never-restore");
     let env = make_env(&root, &["claude"]);
 
     fs::create_dir_all(claude_path(&env).parent().unwrap()).unwrap();
@@ -951,7 +994,7 @@ fn finding_2_undo_verifies_backup_integrity_before_restoring() {
 
     assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
 
-    // Corrupt/truncate the backup file.
+    // Replace backup with completely different content: undo must NEVER restore it!
     let manifest_path = env.home.join(".rusterm/setup-permission.json");
     let manifest: Value = read_json(&manifest_path);
     let backup = PathBuf::from(
@@ -959,7 +1002,7 @@ fn finding_2_undo_verifies_backup_integrity_before_restoring() {
             .as_str()
             .unwrap(),
     );
-    fs::write(&backup, "").unwrap();
+    fs::write(&backup, "{\"should\":\"never-be-restored\"}").unwrap();
 
     let undo = Options {
         agent: Some(Agent::Claude),
@@ -969,10 +1012,202 @@ fn finding_2_undo_verifies_backup_integrity_before_restoring() {
     };
     let (code, out, err) = run_cmd(&undo, &env, "y\n");
     assert_eq!(code, 0, "out={out}\nerr={err}");
-    // Must fall back to surgical removal instead of restoring empty backup!
+    assert!(backup.is_file(), "backup must stay on disk");
+    assert!(
+        out.contains(&backup.to_string_lossy().into_owned()),
+        "undo must print backup path: {out}"
+    );
     let after: Value = read_json(&claude_path(&env));
     assert_eq!(after["keep"], true);
+    assert!(after.get("should").is_none());
     assert!(strs(&after["permissions"]["allow"]).contains(&"Bash(user-rule *)".to_owned()));
+}
+
+#[test]
+fn recheck_mode_change_and_manifest_change_during_confirm_stop_write() {
+    let root = fresh_root("recheck-mode-manifest");
+    let env = make_env(&root, &["claude", "agy"]);
+
+    // 1. Mode change during confirm (0644 -> 0600) stops apply for that file.
+    fs::create_dir_all(claude_path(&env).parent().unwrap()).unwrap();
+    fs::write(claude_path(&env), "{}\n").unwrap();
+    fs::set_permissions(claude_path(&env), fs::Permissions::from_mode(0o644)).unwrap();
+
+    let claude_target = claude_path(&env);
+    let mut mode_input = MutatingInput {
+        answer: Cursor::new(b"y\n".to_vec()),
+        hook: Some(|| {
+            fs::set_permissions(&claude_target, fs::Permissions::from_mode(0o600)).unwrap();
+        }),
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&apply_opts(), &env, &mut mode_input, &mut out, &mut err);
+    assert_eq!(code, 1, "mode change must stop claude apply");
+    assert_eq!(
+        fs::metadata(claude_path(&env)).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "new mode must not be reverted"
+    );
+    assert_eq!(fs::read_to_string(claude_path(&env)).unwrap(), "{}\n");
+    assert!(agy_path(&env).is_file());
+
+    // 2. Manifest modified during undo confirmation must not be overwritten.
+    let manifest_path = env.home.join(".rusterm/setup-permission.json");
+    let mut manifest = read_json(&manifest_path);
+    let mut updated_during_prompt = manifest.clone();
+    updated_during_prompt["entries"]["codex"] = serde_json::json!({
+        "path": codex_path(&env).to_string_lossy(),
+        "existed": false,
+        "written_sha256": "abc"
+    });
+    let mut manifest_input = MutatingInput {
+        answer: Cursor::new(b"y\n".to_vec()),
+        hook: Some(|| {
+            fs::write(
+                &manifest_path,
+                serde_json::to_string_pretty(&updated_during_prompt).unwrap(),
+            )
+            .unwrap();
+        }),
+    };
+    let undo_agy = Options {
+        agent: Some(Agent::Agy),
+        mode: Mode::Undo,
+        dry_run: false,
+        json: false,
+    };
+    let (mut uout, mut uerr) = (Vec::new(), Vec::new());
+    let ucode = run(&undo_agy, &env, &mut manifest_input, &mut uout, &mut uerr);
+    assert_eq!(ucode, 1, "manifest change during undo confirm must stop");
+    manifest = read_json(&manifest_path);
+    assert!(
+        manifest["entries"]["codex"].is_object(),
+        "concurrently added manifest entry must survive"
+    );
+}
+
+#[test]
+fn recheck_created_file_edited_and_reapplied_is_not_deleted_on_undo() {
+    let root = fresh_root("recheck-created-reapply");
+    let env = make_env(&root, &["claude"]);
+
+    // First apply creates the file (existed = false).
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+
+    // User adds their own field and deletes one Rusterm rule.
+    let mut claude = read_json(&claude_path(&env));
+    claude["user_key"] = Value::String("keep-me".to_owned());
+    claude["permissions"]["allow"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|v| v.as_str() != Some("Bash(git *)"));
+    fs::write(
+        claude_path(&env),
+        serde_json::to_string_pretty(&claude).unwrap(),
+    )
+    .unwrap();
+
+    // Re-apply adds back Bash(git *).
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+
+    // Undo must NOT delete the file because user_key remains!
+    let undo = Options {
+        agent: Some(Agent::Claude),
+        mode: Mode::Undo,
+        dry_run: false,
+        json: false,
+    };
+    assert_eq!(run_cmd(&undo, &env, "y\n").0, 0);
+    assert!(
+        claude_path(&env).is_file(),
+        "file with user_key must survive undo"
+    );
+    let after = read_json(&claude_path(&env));
+    assert_eq!(after["user_key"], "keep-me");
+    assert!(after.get("permissions").is_none());
+}
+
+#[test]
+fn recheck_codex_validation_uses_codex_cli_and_refuses_when_codex_rejects() {
+    // 1. Stub codex returning exit 1 leaves existing file alone.
+    let root = fresh_root("recheck-codex-stub-fail");
+    let env = make_env(&root, &[]);
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let stub = bin.join("codex");
+    fs::write(&stub, "#!/bin/sh\necho 'syntax error' >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::create_dir_all(codex_path(&env).parent().unwrap()).unwrap();
+    let orig = "# existing\n";
+    fs::write(codex_path(&env), orig).unwrap();
+    let (code, _out, err) = run_cmd(&apply_opts(), &env, "y\n");
+    assert_eq!(code, 1, "codex rejection must fail; err={err}");
+    assert_eq!(fs::read_to_string(codex_path(&env)).unwrap(), orig);
+
+    // 2. Real codex (when on PATH): valid variable/multiline rule succeeds, malformed fails.
+    let real_codex = std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join("codex"))
+            .find(|p| p.is_file())
+    });
+    let Some(real_codex) = real_codex else {
+        return;
+    };
+    let root2 = fresh_root("recheck-codex-real");
+    let mut env2 = make_env(&root2, &[]);
+    env2.path = OsString::from(real_codex.parent().unwrap());
+
+    fs::create_dir_all(codex_path(&env2).parent().unwrap()).unwrap();
+    let valid_complex = "msg = \"hello\\nworld\"\nprefix_rule(\n    pattern = [\"echo\"],\n    decision = \"allow\",\n    justification = \"\"\"line one\nline two\"\"\",\n)\n";
+    fs::write(codex_path(&env2), valid_complex).unwrap();
+    let (ok_code, ok_out, ok_err) = run_cmd(&apply_opts(), &env2, "y\n");
+    assert_eq!(
+        ok_code, 0,
+        "valid Starlark rules must pass codex: out={ok_out}\nerr={ok_err}"
+    );
+
+    let root3 = fresh_root("recheck-codex-bad");
+    let mut env3 = make_env(&root3, &[]);
+    env3.path = OsString::from(real_codex.parent().unwrap());
+    fs::create_dir_all(codex_path(&env3).parent().unwrap()).unwrap();
+    let bad_syntax = "prefix_rule(pattern = , decision=\"allow\")\n";
+    fs::write(codex_path(&env3), bad_syntax).unwrap();
+    let (bad_code, _bad_out, bad_err) = run_cmd(&apply_opts(), &env3, "y\n");
+    assert_eq!(
+        bad_code, 1,
+        "malformed syntax must be rejected by codex; err={bad_err}"
+    );
+    assert_eq!(fs::read_to_string(codex_path(&env3)).unwrap(), bad_syntax);
+}
+
+#[test]
+fn recheck_undo_checks_stored_path_parents_even_after_codex_home_changes() {
+    let root = fresh_root("recheck-undo-stored-symlink");
+    let mut env = make_env(&root, &["codex"]);
+
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+    assert!(codex_path(&env).is_file());
+
+    // Replace ~/.codex with a symlink and change CODEX_HOME to somewhere else.
+    let old_codex = env.home.join(".codex");
+    let elsewhere = root.join("elsewhere");
+    fs::rename(&old_codex, &elsewhere).unwrap();
+    symlink(&elsewhere, &old_codex).unwrap();
+    env.codex_home = root.join("different-codex");
+
+    let undo = Options {
+        agent: Some(Agent::Codex),
+        mode: Mode::Undo,
+        dry_run: false,
+        json: false,
+    };
+    let (code, _out, err) = run_cmd(&undo, &env, "y\n");
+    assert_eq!(
+        code, 1,
+        "undo must refuse symlinked stored parent; err={err}"
+    );
+    assert!(elsewhere.join("rules/rusterm.rules").is_file());
 }
 
 #[test]
@@ -1008,7 +1243,10 @@ fn finding_4_broken_codex_rules_and_invalid_json_deny_are_untouched() {
     let bad_claude = r#"{"permissions":{"deny":[123]}}"#;
     fs::write(claude_path(&env), bad_claude).unwrap();
 
-    // Truncated prefix_rule( in Codex.
+    // Truncated prefix_rule( in Codex, rejected by the codex executable.
+    let stub = root.join("bin/codex");
+    fs::write(&stub, "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    *.rules) if grep -q 'pattern = \\[\"echo\"\\],' \"$a\"; then exit 1; fi ;;\n  esac\ndone\nexit 0\n").unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
     fs::create_dir_all(codex_path(&env).parent().unwrap()).unwrap();
     let bad_codex = "prefix_rule(pattern = [\"echo\"],\n";
     fs::write(codex_path(&env), bad_codex).unwrap();
@@ -1109,9 +1347,31 @@ fn finding_9_codex_undo_preserves_crlf_and_removes_added_header() {
 
     assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
 
-    // User appends a new rule afterward (forcing surgical undo instead of backup restore).
+    // User deletes all managed rules manually afterward; undo still removes dangling header.
     let mut after_apply = fs::read_to_string(codex_path(&env)).unwrap();
-    after_apply.push_str("prefix_rule(pattern = [\"ls\"], decision = \"allow\")\r\n");
+    let without_rules: String = after_apply
+        .split_inclusive('\n')
+        .filter(|line| {
+            !line
+                .trim_start()
+                .starts_with("prefix_rule(pattern = [\"rusterm")
+                && !line
+                    .trim_start()
+                    .starts_with("prefix_rule(pattern = [\"cargo")
+                && !line
+                    .trim_start()
+                    .starts_with("prefix_rule(pattern = [\"git")
+                && !line.trim_start().starts_with("prefix_rule(pattern = [\"gh")
+                && !line
+                    .trim_start()
+                    .starts_with("prefix_rule(pattern = [\"./scripts")
+                && !line
+                    .trim_start()
+                    .starts_with("prefix_rule(pattern = [\"scripts")
+        })
+        .collect();
+    after_apply = without_rules;
+    after_apply.push_str("prefix_rule(pattern = [\"ls\"], decision = \"allow\")");
     fs::write(codex_path(&env), &after_apply).unwrap();
 
     let undo = Options {
@@ -1125,7 +1385,7 @@ fn finding_9_codex_undo_preserves_crlf_and_removes_added_header() {
     assert!(!after_undo.contains("Managed by rusterm setup permission"));
     assert!(after_undo.contains("# user rule\r\n"));
     assert!(after_undo.contains("prefix_rule(pattern = [\"echo\"], decision = \"allow\")"));
-    assert!(after_undo.contains("prefix_rule(pattern = [\"ls\"], decision = \"allow\")\r\n"));
+    assert!(after_undo.ends_with("prefix_rule(pattern = [\"ls\"], decision = \"allow\")"));
 }
 
 #[test]
