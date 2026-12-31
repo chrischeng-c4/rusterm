@@ -1424,3 +1424,30 @@ fn issue_540_review_handles_fullwidth_space_and_tab_widths_and_wrap_boundary() {
     let internal_fw = format!("{}\n甲\u{3000}乙", hidden_lines.join("\n"));
     assert!(!check(80, 10, &["甲 乙"], &internal_fw));
 }
+
+#[test]
+fn issue_540_recheck_accepts_cjk_space_and_tab_wrap_at_76_cols() {
+    let holds = super::agy::AGY.holds;
+    let check = |cols: usize, hidden: usize, rows: &[&str], msg: &str| -> bool {
+        let screen = agy_overflow_screen(cols, hidden, rows);
+        let snap = snapshot_from_vt(cols as u16, 60, screen.as_bytes());
+        holds(&snap, msg)
+    };
+
+    // Exact case from recheck report:
+    //   80-col terminal, actual wrap width 76.
+    //   Hidden prefix: `甲×34` (68) + ' ' (1) + `乙×4` (8) + '\t' + `丙×34` (68).
+    //     Line 1: `甲×34` (68) + ' ' (1) + `乙×3` (6) = 75 cols.
+    //     Line 2: `乙` (2) + '\t' (advances 2 -> 8) + `丙×34` (68) = 76 cols.
+    //   Next visible char: `丁` (2 cols) -> wraps to line 3.
+    let hidden_prefix = format!("{}{}{}{}", "甲".repeat(34), " ", "乙".repeat(4), "\t");
+    let hidden_prefix = format!("{hidden_prefix}{}", "丙".repeat(34));
+    let tail: Vec<String> = (1..=10).map(|n| format!("後續第 {n} 行")).collect();
+    let msg = format!("{hidden_prefix}丁戊己\n{}", tail.join("\n"));
+    let mut vis = vec!["丁戊己"];
+    vis.extend(tail.iter().map(String::as_str));
+    assert!(
+        check(80, 2, &vis, &msg),
+        "expected mixed CJK/space/tab 2-line hidden prefix (75 + 76 cols) to be accepted"
+    );
+}
