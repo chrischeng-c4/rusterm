@@ -1,5 +1,8 @@
-//! Profile role defaults (`console`, `worker`, `reviewer`) and `--role`
-//! resolution (#519, part of #517).
+//! Profile role defaults (`console`, `worker`, `reviewer`, `planner`) and
+//! `--role` resolution (#519, #543, part of #517).
+//!
+//! This module is the single source of truth for the list of roles; CLI help,
+//! error messages, and MCP schemas derive their role lists from [`AgentRole`].
 //!
 //! Each role stores an optional `(agent, model, effort)` override on `Profile`
 //! in `workspaces.json` v2. Unrecognized role names, extra fields (leaving room
@@ -9,29 +12,38 @@
 //! substituted.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Map, Value};
 
 use crate::agent_catalog::{self, AgentKind};
 
-/// The three agent roles that can have defaults on a Profile.
+/// The four agent roles that can have defaults on a Profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentRole {
     Console,
     Worker,
     Reviewer,
+    Planner,
 }
 
 impl AgentRole {
-    pub const ALL: [Self; 3] = [Self::Console, Self::Worker, Self::Reviewer];
+    pub const ALL: [Self; 4] = [Self::Console, Self::Worker, Self::Reviewer, Self::Planner];
+    pub const NAMES: [&'static str; 4] = [
+        Self::Console.as_str(),
+        Self::Worker.as_str(),
+        Self::Reviewer.as_str(),
+        Self::Planner.as_str(),
+    ];
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "console" => Some(Self::Console),
             "worker" => Some(Self::Worker),
             "reviewer" => Some(Self::Reviewer),
+            "planner" => Some(Self::Planner),
             _ => None,
         }
     }
@@ -41,6 +53,7 @@ impl AgentRole {
             Self::Console => "console",
             Self::Worker => "worker",
             Self::Reviewer => "reviewer",
+            Self::Planner => "planner",
         }
     }
 
@@ -50,7 +63,7 @@ impl AgentRole {
             Self::Console => RoleSpec {
                 agent: "claude".to_owned(),
                 model: Some("opus".to_owned()),
-                effort: Some("high".to_owned()),
+                effort: Some("low".to_owned()),
             },
             Self::Worker => RoleSpec {
                 agent: "agy".to_owned(),
@@ -62,17 +75,52 @@ impl AgentRole {
                 model: Some("gpt-6.3-astra".to_owned()),
                 effort: Some("persistent".to_owned()),
             },
+            Self::Planner => RoleSpec {
+                agent: "claude".to_owned(),
+                model: Some("opus".to_owned()),
+                effort: Some("high".to_owned()),
+            },
         }
     }
 
-    /// Until #515 lands, `reviewer` opens a writable tab and explicitly reports
-    /// `read_only: false`.
+    /// Until #515 lands, `reviewer` and `planner` open writable tabs and
+    /// explicitly report `read_only: false`.
     pub const fn read_only_flag(self) -> Option<bool> {
         match self {
-            Self::Reviewer => Some(false),
+            Self::Reviewer | Self::Planner => Some(false),
             Self::Console | Self::Worker => None,
         }
     }
+}
+
+/// Pipe-separated role names derived from [`AgentRole::ALL`].
+pub fn names_pipe() -> &'static str {
+    static TEXT: LazyLock<String> = LazyLock::new(|| AgentRole::NAMES.join("|"));
+    TEXT.as_str()
+}
+
+/// Comma-separated role names derived from [`AgentRole::ALL`].
+pub fn names_comma() -> &'static str {
+    static TEXT: LazyLock<String> = LazyLock::new(|| AgentRole::NAMES.join(", "));
+    TEXT.as_str()
+}
+
+/// Comma-separated role names that currently report `read_only: false` until #515.
+pub fn read_only_pending_names() -> &'static str {
+    static TEXT: LazyLock<String> = LazyLock::new(|| {
+        AgentRole::ALL
+            .iter()
+            .filter(|r| r.read_only_flag() == Some(false))
+            .map(|r| r.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    TEXT.as_str()
+}
+
+/// Error message for an unrecognized role name, derived from [`AgentRole::ALL`].
+pub fn unknown_role_error(raw: &str) -> String {
+    format!("unknown role {raw:?}. Supported: {}.", names_comma())
 }
 
 /// One role's raw `(agent, model, effort)` specification.
@@ -116,7 +164,7 @@ pub struct ResolvedRole {
     pub agent: String,
     pub model: Option<String>,
     pub effort: Option<String>,
-    /// `Some(false)` for `reviewer` until #515 lands; `None` for other roles.
+    /// `Some(false)` for `reviewer` and `planner` until #515 lands; `None` for other roles.
     pub read_only: Option<bool>,
 }
 
@@ -289,7 +337,7 @@ impl RoleDefaults {
         warnings
     }
 
-    /// Read-only JSON description of all three roles for `profile.current`,
+    /// Read-only JSON description of all four roles for `profile.current`,
     /// `profile.list`, and `profile.roles`.
     pub fn describe(&self) -> Value {
         let mut out = Map::new();

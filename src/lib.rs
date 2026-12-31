@@ -7210,9 +7210,8 @@ fn rpc_profile_roles(
                 .get("role")
                 .and_then(serde_json::Value::as_str)
                 .ok_or("missing required parameter 'role'")?;
-            let role = roles::AgentRole::parse(raw_role).ok_or_else(|| {
-                format!("unknown role {raw_role:?}; expected console, worker, or reviewer.")
-            })?;
+            let role = roles::AgentRole::parse(raw_role)
+                .ok_or_else(|| roles::unknown_role_error(raw_role))?;
             let agent = params
                 .get("agent")
                 .and_then(serde_json::Value::as_str)
@@ -7257,9 +7256,8 @@ fn rpc_profile_roles(
                 .get("role")
                 .and_then(serde_json::Value::as_str)
                 .ok_or("missing required parameter 'role'")?;
-            let role = roles::AgentRole::parse(raw_role).ok_or_else(|| {
-                format!("unknown role {raw_role:?}; expected console, worker, or reviewer.")
-            })?;
+            let role = roles::AgentRole::parse(raw_role)
+                .ok_or_else(|| roles::unknown_role_error(raw_role))?;
             set_state.update(|h| {
                 h.profiles[target].profile.roles.reset(role);
             });

@@ -591,8 +591,11 @@ fn open_tab_tool_schema() -> Value {
                 },
                 "role": {
                     "type": "string",
-                    "enum": ["console", "worker", "reviewer"],
-                    "description": "Optional role default from the calling Profile (flags override profile defaults, which override built-in defaults; changing 'agent' drops prior model and effort). Note: 'reviewer' is currently writable (read_only: false until #515), and codex 'persistent' warns that messages queue (#510)."
+                    "enum": crate::roles::AgentRole::NAMES,
+                    "description": format!(
+                        "Optional role default from the calling Profile (flags override profile defaults, which override built-in defaults; changing 'agent' drops prior model and effort). Note: {} currently open writable tabs (read_only: false until #515), and codex 'persistent' warns that messages queue (#510).",
+                        crate::roles::read_only_pending_names()
+                    )
                 },
                 "model": {
                     "type": "string",
@@ -658,7 +661,14 @@ pub fn tool_definitions() -> Value {
                     "workspace": {"type": "string"},
                     "branch": {"type": "string"},
                     "base": {"type": "string", "description": "Start here instead; nothing is fetched."},
-                    "role": {"type": "string", "enum": ["console", "worker", "reviewer"], "description": "Optional role default from the calling Profile (flags override profile defaults, which override built-in defaults; changing 'agent' drops prior model and effort). Note: 'reviewer' is currently writable (read_only: false until #515), and codex 'persistent' warns that messages queue (#510)."},
+                    "role": {
+                        "type": "string",
+                        "enum": crate::roles::AgentRole::NAMES,
+                        "description": format!(
+                            "Optional role default from the calling Profile (flags override profile defaults, which override built-in defaults; changing 'agent' drops prior model and effort). Note: {} currently open writable tabs (read_only: false until #515), and codex 'persistent' warns that messages queue (#510).",
+                            crate::roles::read_only_pending_names()
+                        )
+                    },
                     "agent": {"type": "string", "enum": crate::new_work::AGENTS},
                     "model": {"type": "string"},
                     "effort": {"type": "string", "description": "How much the agent thinks (claude and agy: low, medium, high, xhigh, max; codex: lowercase letters mapped to -c model_reasoning_effort=<level>; checked against a fresh catalog when available, else allowed with a warning)."},
@@ -671,7 +681,7 @@ pub fn tool_definitions() -> Value {
                 "additionalProperties": false
             }
         },
-        {"name":"rusterm_current_profile","description":concat!("Show the calling ", crate::names::app!(), " profile, its default authentication source, and read-only role defaults (console, worker, reviewer)."),"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"rusterm_current_profile","description":format!("Show the calling {} profile, its default authentication source, and read-only role defaults ({}).", crate::names::APP, crate::roles::names_comma()),"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"rusterm_select_profile","description":"Select a profile by name or ID from outside a tab.","inputSchema":{"type":"object","properties":{"profile":{"type":"string"}},"required":["profile"],"additionalProperties":false}},
         {
             "name": "rusterm_list_workspaces",

@@ -122,24 +122,14 @@ impl Agent {
     }
 }
 
-/// The usage line of the command.
-macro_rules! usage {
-    () => {
-        concat!(
-            crate::names::cli!(),
-            " ",
-            $crate::new_work::group!(),
-            " ",
-            $crate::new_work::verb!(),
-            " <name> [--ws <ws>] [--branch <br>] [--base <ref>]\n",
-            "              [--role console|worker|reviewer]\n",
-            "              [--agent claude|agy|codex] [--model <model>] [--effort <level>]\n",
-            "              [--session-name <name>]\n",
-            "              [--prompt <text> | --prompt-file <file>] [--bg] [--json]"
-        )
-    };
+/// The usage line of the command, derived from [`crate::roles::names_pipe`].
+pub(crate) fn usage() -> String {
+    format!(
+        "{CLI} {GROUP} {VERB} <name> [--ws <ws>] [--branch <br>] [--base <ref>]\n              [--role {}]\n              [--agent claude|agy|codex] [--model <model>] [--effort <level>]\n              [--session-name <name>]\n              [--prompt <text> | --prompt-file <file>] [--bg] [--json]",
+        crate::roles::names_pipe()
+    )
 }
-pub(crate) use {group, usage, verb};
+pub(crate) use {group, verb};
 
 /// What the caller asks for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -314,9 +304,8 @@ fn check_offline_agent_inputs(
     prompt_file: Option<&Path>,
 ) -> Result<Option<String>, String> {
     if let Some(raw_role) = role_name {
-        crate::roles::AgentRole::parse(raw_role).ok_or_else(|| {
-            format!("unknown role {raw_role:?}. Supported: console, worker, reviewer.")
-        })?;
+        crate::roles::AgentRole::parse(raw_role)
+            .ok_or_else(|| crate::roles::unknown_role_error(raw_role))?;
     }
     let known_agent =
         match flag_agent {
@@ -383,9 +372,8 @@ fn resolve_selection(
             profile_auth_source: None,
         });
     };
-    let role = crate::roles::AgentRole::parse(raw_role).ok_or_else(|| {
-        format!("unknown role {raw_role:?}. Supported: console, worker, reviewer.")
-    })?;
+    let role = crate::roles::AgentRole::parse(raw_role)
+        .ok_or_else(|| crate::roles::unknown_role_error(raw_role))?;
     let profile = ask(&env.socket, "profile.current", json!({}), patience)?;
     let pinned_profile_id = profile
         .get("profile_id")
