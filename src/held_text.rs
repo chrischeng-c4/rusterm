@@ -1389,4 +1389,194 @@ while (1) {{
             TextFor::Refused("agy has not reported in this tab; look at it first")
         );
     }
+
+    /// Item 1: when Rusterm itself types a resume line (bumping `user_input_seq`)
+    /// and the agent is missing, message B must still be refused and never reach
+    /// the shell unless the user actually typed something or a new agent reports.
+    fn missing_agent_resume_keeps_refusal(kind: Program) {
+        let home = Home::new();
+        let bin = home.root.join("bin");
+        let shell_log = home.root.join("shell-got.log");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = format!(
+            "stty raw -echo\n\
+             printf '\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'\n\
+             exec cat >> '{}'\n",
+            shell_log.display()
+        );
+        std::fs::write(bin.join("prompt.sh"), script).unwrap();
+        let initial = match kind {
+            Program::Agy => agy_tab("66666666-2222-3333-4444-555555555555"),
+            _ => tab(Some("missing-claude"), None),
+        };
+        let (_window, state, sessions) = open(rusterm(vec![initial]), Some(bin));
+        let id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        state.1.update(|h| {
+            h.start_tab(&id, None, &sessions);
+            h.await_pressed(&id, &sessions);
+        });
+        let live = live_of(state, &sessions);
+        let until = Instant::now() + Duration::from_secs(10);
+        while live.transport().prompt() != crate::terminal::Prompt::Ready {
+            assert!(Instant::now() < until, "no ready prompt");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Simulate Rusterm itself typing the resume command (which increments
+        // `user_input_seq` from 0 to 1) for a program that does not exist.
+        let line = match kind {
+            Program::Agy => "agy --no-server --conversation 66666666-2222-3333-4444-555555555555\r",
+            _ => "claude --resume missing-claude\r",
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        live.type_untouched(line.into(), 0, Box::new(move |ok| {
+            let _ = tx.send(ok);
+        }));
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        let before = std::fs::read_to_string(&shell_log).unwrap_or_default();
+        assert!(before.contains(line.trim_end()), "{before:?}");
+        state.1.update(|h| {
+            h.workspaces[0].sessions[0].starting = None;
+            h.press_typed(&id);
+            h.press_failed(&id);
+            if kind == Program::Agy {
+                h.workspaces[0].sessions[0].other_agent = None;
+            } else {
+                h.workspaces[0].sessions[0].claude_session_id = None;
+                h.workspaces[0].sessions[0].waiting_claude_session_id = None;
+            }
+            // Message A fails because the conversation was not resumed.
+            h.awaited.get_mut(&id).unwrap().texts.push(held(1010));
+            h.move_texts(&sessions);
+        });
+        // Without touching the keyboard, message B must still be refused so the
+        // shell receives 0 additional bytes.
+        let fate = state.0.with(|h| h.text_for(&id, &sessions));
+        assert!(
+            matches!(fate, TextFor::Refused(_)),
+            "{kind:?}: expected Refused, got {fate:?}"
+        );
+        let after = std::fs::read_to_string(&shell_log).unwrap_or_default();
+        assert_eq!(after, before, "{kind:?}: shell got unexpected bytes");
+    }
+
+    #[test]
+    fn a_missing_agy_resume_line_does_not_unlock_refusal_for_shell() {
+        missing_agent_resume_keeps_refusal(Program::Agy);
+    }
+
+    #[test]
+    fn a_missing_claude_resume_line_does_not_unlock_refusal_for_shell() {
+        missing_agent_resume_keeps_refusal(Program::Claude);
+    }
+
+    /// Item 3: a message held for `agy` must fail if the tab switches to Claude
+    /// while waiting, and never be delivered to the other agent.
+    #[test]
+    fn a_held_message_for_agy_fails_if_the_tab_switches_to_claude() {
+        let home = Home::new();
+        let bin = home.root.join("bin");
+        let log = home.root.join("claude-got.log");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = format!(
+            "stty raw -echo\n\
+             printf '\\033]7501;state=idle:app=claude-code\\033\\\\'\n\
+             printf '\\033[?2004h\\xe2\\x94\\x80\\xe2\\x94\\x80\\xe2\\x94\\x80\\r\\n\\xe2\\x9d\\xaf \\r\\n\\xe2\\x94\\x80\\xe2\\x94\\x80\\xe2\\x94\\x80\\x1b[2;3H'\n\
+             exec cat >> '{}'\n",
+            log.display()
+        );
+        std::fs::write(bin.join("prompt.sh"), script).unwrap();
+        let (mut window, state, sessions) =
+            open_with_starts(rusterm(vec![agy_tab("77777777-2222-3333-4444-555555555555")]), bin);
+        let tab_id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        let msg_id = record_msg(0, &tab_id, "for agy only");
+        state.1.update(|h| {
+            h.hold_text(
+                &tab_id,
+                Held {
+                    text: "for agy only".into(),
+                    enter: true,
+                    paste: false,
+                    history: History::Has(msg_id),
+                },
+                &sessions,
+            );
+            // Drop the pending agy resume check so it does not create a notice
+            // before the tab switches to Claude.
+            h.pending_resume.clear();
+            let tab = &mut h.workspaces[0].sessions[0];
+            tab.other_agent = None;
+            tab.program = Program::Claude;
+            tab.claude_session_id = Some("switched-claude".into());
+        });
+        let settled = pump_until(
+            &mut window,
+            state,
+            &sessions,
+            Duration::from_secs(10),
+            || history_of(msg_id).0 != "starting",
+        );
+        assert!(settled, "stayed in starting");
+        let (status, reason) = history_of(msg_id);
+        assert_eq!(status, "failed", "reason={reason:?}");
+        assert!(
+            reason.as_deref().is_some_and(|r| r.contains("changed")),
+            "unexpected reason: {reason:?}"
+        );
+        let got = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(!got.contains("for agy only"), "Claude got agy message: {got:?}");
+    }
+
+    /// Item 3 (reverse): a message held for Claude must fail if the tab switches
+    /// to `agy` while waiting.
+    #[test]
+    fn a_held_message_for_claude_fails_if_the_tab_switches_to_agy() {
+        let home = Home::new();
+        let bin = home.root.join("bin");
+        let log = home.root.join("agy-switched.log");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_fake_agy(&bin, &log);
+        std::fs::write(
+            bin.join("prompt.sh"),
+            format!("#!/bin/sh\nexec {}/agy\n", bin.display()),
+        )
+        .unwrap();
+        let (mut window, state, sessions) =
+            open_with_starts(rusterm(vec![tab(Some("claude-first"), None)]), bin);
+        let tab_id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        let msg_id = record_msg(0, &tab_id, "for claude only");
+        state.1.update(|h| {
+            h.hold_text(
+                &tab_id,
+                Held {
+                    text: "for claude only".into(),
+                    enter: true,
+                    paste: false,
+                    history: History::Has(msg_id),
+                },
+                &sessions,
+            );
+            // While waiting, the tab switches to agy.
+            let tab = &mut h.workspaces[0].sessions[0];
+            tab.claude_session_id = None;
+            tab.other_agent = Some(crate::other_agent::AgentSession::agy(
+                "88888888-2222-3333-4444-555555555555",
+            ));
+            tab.typed_agy();
+        });
+        let settled = pump_until(
+            &mut window,
+            state,
+            &sessions,
+            Duration::from_secs(10),
+            || history_of(msg_id).0 != "starting",
+        );
+        assert!(settled, "stayed in starting");
+        let (status, reason) = history_of(msg_id);
+        assert_eq!(status, "failed", "reason={reason:?}");
+        assert!(
+            reason.as_deref().is_some_and(|r| r.contains("changed")),
+            "unexpected reason: {reason:?}"
+        );
+        assert!(!log.exists(), "agy got Claude message");
+    }
 }

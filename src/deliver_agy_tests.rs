@@ -623,6 +623,51 @@ fn outlived_for_agy_requires_a_matching_running_agy_and_job() {
     );
 }
 
+/// Item 2: if `agy` exits to the shell while its last `done` report and box
+/// remain on screen (no OSC 133;B prompt mark), neither the paste nor the Enter
+/// may reach the shell.
+#[test]
+fn no_paste_when_agy_exits_to_shell_before_paste() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.in_front = true;
+    tab.job = 0;
+    tab.during = Some(|tab, pause| {
+        if pause == 1 {
+            // The agy job ended and the shell is back in front, keeping the
+            // stale report and box on screen without a prompt mark.
+            tab.in_front = false;
+            tab.job = 77;
+        }
+    });
+    let message = Message {
+        whom: For::Agent(Program::Agy),
+        ..tab.message("secret")
+    };
+    refused(&mut tab, &message, Why::Ended);
+}
+
+#[test]
+fn no_enter_when_agy_exits_to_shell_before_enter() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.in_front = true;
+    tab.job = 0;
+    tab.during = Some(|tab, _| {
+        if tab.writes.len() == 1 {
+            // Exited to the shell right after paste, before Enter.
+            tab.in_front = false;
+            tab.job = 77;
+        }
+    });
+    let message = Message {
+        whom: For::Agent(Program::Agy),
+        ..tab.message("secret")
+    };
+    assert_eq!(try_now(&mut tab, &message), not(Why::Ended));
+    let enters = tab.writes.iter().filter(|w| *w == ENTER).count();
+    assert_eq!(enters, 0, "{:?}", tab.writes);
+    assert!(tab.agy.sent.is_empty());
+}
+
 #[test]
 fn a_message_that_met_another_program_is_not_for_agy() {
     let mut tab = AgyTab::new(FakeAgy::default());
