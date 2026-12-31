@@ -145,8 +145,16 @@ impl App {
         let out = dir.join("out");
         fs::create_dir_all(&out).unwrap();
         script(&bin.join("claude"), STAYS);
-        script(&bin.join("agy"), STAYS);
-        script(&bin.join("codex"), STAYS);
+        script(
+            &bin.join("agy"),
+            &format!("if [ \"$1\" = \"models\" ]; then exit 1; fi\n{STAYS}"),
+        );
+        script(
+            &bin.join("codex"),
+            &format!(
+                "if [ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ]; then exit 1; fi\n{STAYS}"
+            ),
+        );
         let home = dir.join("home");
         fs::create_dir_all(&home).unwrap();
         let thread = thread::spawn(move || {
@@ -418,6 +426,16 @@ impl World {
             fetch_limit: Duration::from_secs(20),
             launch_limit: Duration::from_secs(20),
             settle: Duration::from_millis(400),
+            catalog: rusterm::agent_catalog::Env {
+                path: Some(OsString::from(self.dir.join("bin"))),
+                cache_dir: Some(self.dir.join("home/Library/Application Support/rusterm")),
+                auth_source: None,
+                claude_program: None,
+                timeout: Duration::from_secs(5),
+                ttl: Duration::from_secs(24 * 60 * 60),
+                now: 1_798_675_200,
+                extra_env: Vec::new(),
+            },
         }
     }
 
@@ -1045,9 +1063,12 @@ fn the_tool_takes_the_same_request() {
         .expect("the tool is listed");
     assert_eq!(tool["inputSchema"]["required"], json!(["name"]));
     assert_eq!(
-        tool["inputSchema"]["properties"]["effort"]["enum"],
-        json!(["low", "medium", "high", "xhigh", "max"])
+        tool["inputSchema"]["properties"]["effort"]["type"],
+        "string"
     );
+    assert!(tool["inputSchema"]["properties"]["effort"]
+        .get("enum")
+        .is_none());
 }
 
 fn words(line: &[&str]) -> Vec<String> {
@@ -1761,22 +1782,73 @@ fn codex_without_task_gets_only_no_daemon_and_no_claude_or_agy_args() {
 }
 
 #[test]
-fn codex_refuses_effort_before_making_anything() {
+fn codex_maps_effort_to_config_flag_with_unified_rule() {
     let world = World::new();
+    script(
+        &world.dir.join("bin/codex"),
+        &format!(
+            "if [ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ]; then\n\
+             printf '%s' '{{\"models\":[{{\"slug\":\"gpt-6.3-astra\",\"display_name\":\"Astra\",\"supported_reasoning_levels\":[{{\"effort\":\"low\"}},{{\"effort\":\"medium\"}},{{\"effort\":\"persistent\"}}]}},{{\"slug\":\"gpt-5\",\"display_name\":\"GPT-5\",\"supported_reasoning_levels\":[{{\"effort\":\"low\"}},{{\"effort\":\"high\"}}]}}]}}'\n\
+             exit 0\nfi\n{STAYS}"
+        ),
+    );
+    world.app.set(|s| {
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
     let mut asked = codex("fix");
-    asked.effort = Some("medium".into());
-    let error = world.run(&asked).expect_err("codex has no --effort");
+    asked.model = Some("gpt-6.3-astra".into());
+    asked.effort = Some("persistent".into());
+    let started = world.run(&asked).expect("supported persistent allowed");
+    assert_eq!(
+        world.args(),
+        [
+            "--no-daemon",
+            "--model=gpt-6.3-astra",
+            "-c",
+            "model_reasoning_effort=persistent",
+        ]
+    );
+    assert!(started.warnings.is_empty(), "{:?}", started.warnings);
+
+    // Fresh list refuses unsupported effort and names the program.
+    let mut bad = codex("fix-two");
+    bad.model = Some("gpt-5".into());
+    bad.effort = Some("persistent".into());
+    let error = world
+        .run(&bad)
+        .expect_err("fresh list lacks persistent on gpt-5");
     assert!(
-        error.contains("codex") && error.contains("effort"),
+        error.contains("persistent") && error.contains("low") && error.contains("codex"),
         "{error}"
     );
-    assert!(world.app.methods().is_empty(), "{:?}", world.app.methods());
-    world.nothing_made();
+
+    // Without --model, a valid lowercase effort is allowed with a "not verified" warning.
+    let no_model_world = World::new();
+    no_model_world.app.set(|s| {
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
+    let mut no_model = codex("fix");
+    no_model.effort = Some("persistent".into());
+    let made = no_model_world
+        .run(&no_model)
+        .expect("effort without model allowed with warning");
+    assert!(
+        made.warnings.iter().any(|w| w.contains("not verified")),
+        "{:?}",
+        made.warnings
+    );
+    assert!(
+        !made.text().contains("warning:"),
+        "plain text must not duplicate warnings printed to stderr: {}",
+        made.text()
+    );
 }
 
-/// (B5) `codex --effort` is refused before invoking `git` or any app RPC.
+/// Invalid `codex --effort` is refused before invoking `git` or any app RPC.
 #[test]
-fn codex_refuses_effort_before_calling_git_or_rpc() {
+fn codex_refuses_invalid_effort_before_calling_git_or_rpc() {
     let world = World::new();
     let fake_bin = world.dir.join("fake-git-bin");
     let marker = world.dir.join("git-called");
@@ -1786,20 +1858,17 @@ fn codex_refuses_effort_before_calling_git_or_rpc() {
     );
     let out = program(
         &world,
-        &["wt", "new", "fix", "--agent", "codex", "--effort", "medium"],
+        &["wt", "new", "fix", "--agent", "codex", "--effort", "Medium"],
     )
     .env("PATH", &fake_bin)
     .output()
     .expect("runs");
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("codex") && stderr.contains("effort"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("effort"), "{stderr}");
     assert!(
         !marker.exists(),
-        "git must not be invoked before refusing --effort for codex"
+        "git must not be invoked before refusing invalid --effort for codex"
     );
     assert!(world.app.methods().is_empty(), "{:?}", world.app.methods());
     world.nothing_made();
@@ -1968,7 +2037,7 @@ fn help_wt_exposes_embedded_skill_offline_for_all_agents() {
         "`rusterm help wt` must include the embedded SKILL.md body"
     );
 
-    // Explicit `--agent` examples for all three agents, and codex omits `--effort`.
+    // Explicit `--agent` examples for all three agents, including codex `--effort`.
     assert!(body.contains("--agent claude"), "{body}");
     assert!(body.contains("--agent agy"), "{body}");
     let codex_line = body
@@ -1977,8 +2046,8 @@ fn help_wt_exposes_embedded_skill_offline_for_all_agents() {
         .find(|line| line.starts_with("rusterm wt new ") && line.contains("--agent codex"))
         .expect("SKILL.md must include an explicit `rusterm wt new ... --agent codex` example");
     assert!(
-        !codex_line.contains("--effort"),
-        "codex example must omit --effort: {codex_line}"
+        codex_line.contains("--effort"),
+        "codex example should include --effort: {codex_line}"
     );
     let lower = body.to_lowercase();
     assert!(
@@ -2411,7 +2480,7 @@ fn tab_open_agent_rejects_missing_or_invalid_cwd_and_conflicts_before_rpc() {
         (&["tab", "open", "--cwd", p, "--agent", "other"], "codex"),
         (
             &[
-                "tab", "open", "--cwd", p, "--agent", "codex", "--effort", "medium",
+                "tab", "open", "--cwd", p, "--agent", "codex", "--effort", "Medium",
             ],
             "effort",
         ),
@@ -2592,10 +2661,8 @@ fn mcp_open_tab_with_agent_matches_cli_and_preserves_plain_open_tab() {
     let props = &tool["inputSchema"]["properties"];
     assert_eq!(props["agent"]["enum"], json!(["claude", "agy", "codex"]));
     assert!(props["model"].is_object());
-    assert_eq!(
-        props["effort"]["enum"],
-        json!(["low", "medium", "high", "xhigh", "max"])
-    );
+    assert_eq!(props["effort"]["type"], "string");
+    assert!(props["effort"].get("enum").is_none());
     assert!(props["prompt"].is_object());
 
     let world = World::new();
@@ -2628,8 +2695,8 @@ fn mcp_open_tab_with_agent_matches_cli_and_preserves_plain_open_tab() {
         json!({"cwd": plain, "agent": "codex", "reuse_existing": true}),
         // 3: conflict with cmd -> not_done
         json!({"cwd": plain, "agent": "codex", "cmd": "ls"}),
-        // 4: codex + effort -> not_done
-        json!({"cwd": plain, "agent": "codex", "effort": "medium"}),
+        // 4: codex + invalid non-lowercase effort -> not_done
+        json!({"cwd": plain, "agent": "codex", "effort": "Medium"}),
         // 5: wrong type -> not_done
         json!({"cwd": plain, "agent": 3}),
         // 6: model without agent -> not_done

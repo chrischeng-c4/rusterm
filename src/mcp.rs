@@ -595,8 +595,7 @@ fn open_tab_tool_schema() -> Value {
                 },
                 "effort": {
                     "type": "string",
-                    "enum": crate::effort::LEVELS,
-                    "description": "Optional effort when 'agent' is claude or agy (refused for codex)."
+                    "description": "Optional reasoning effort when 'agent' is set (claude and agy: low, medium, high, xhigh, max; codex: lowercase letters mapped to -c model_reasoning_effort=<level>; checked against a fresh catalog when available, else allowed with a warning)."
                 },
                 "prompt": {
                     "type": "string",
@@ -656,7 +655,7 @@ pub fn tool_definitions() -> Value {
                     "base": {"type": "string", "description": "Start here instead; nothing is fetched."},
                     "agent": {"type": "string", "enum": crate::new_work::AGENTS},
                     "model": {"type": "string"},
-                    "effort": {"type": "string", "enum": crate::effort::LEVELS, "description": "How much the agent thinks (claude and agy; refused for codex)."},
+                    "effort": {"type": "string", "description": "How much the agent thinks (claude and agy: low, medium, high, xhigh, max; codex: lowercase letters mapped to -c model_reasoning_effort=<level>; checked against a fresh catalog when available, else allowed with a warning)."},
                     "session_name": {"type": "string", "description": "Name of the new tab; claude gets it too."},
                     "prompt": {"type": "string", "description": "The first task: goal, files, what done means."},
                     "prompt_file": {"type": "string", "description": "Absolute path of a file with the first task, instead of 'prompt'."},

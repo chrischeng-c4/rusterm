@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -74,10 +74,6 @@ impl Agent {
         }
     }
 
-    const fn supports_effort(self) -> bool {
-        matches!(self, Self::Claude | Self::Agy)
-    }
-
     const fn passes_session_name(self) -> bool {
         matches!(self, Self::Claude)
     }
@@ -108,7 +104,13 @@ impl Agent {
             args.push(format!("--model={model}"));
         }
         if let Some(effort) = effort {
-            args.push(format!("--effort={effort}"));
+            match self {
+                Self::Claude | Self::Agy => args.push(format!("--effort={effort}")),
+                Self::Codex => {
+                    args.push("-c".to_owned());
+                    args.push(format!("model_reasoning_effort={effort}"));
+                }
+            }
         }
         if let Some(prompt) = prompt {
             match self {
@@ -169,6 +171,8 @@ pub struct Env {
     pub launch_limit: Duration,
     /// How long an agent that the app does not report must stay alive.
     pub settle: Duration,
+    /// Model/effort catalog lookup environment (PATH, cache path, timeout).
+    pub catalog: crate::agent_catalog::Env,
 }
 
 impl Env {
@@ -185,6 +189,7 @@ impl Env {
             fetch_limit: Duration::from_secs(60),
             launch_limit: Duration::from_secs(60),
             settle: Duration::from_secs(5),
+            catalog: crate::agent_catalog::Env::current(),
         })
     }
 }
@@ -204,6 +209,8 @@ pub struct Started {
     /// The agent stands at a question of its own, for example whether to
     /// trust the folder. Only `agy` says so.
     pub waits: bool,
+    /// Non-fatal validation warnings (stale/offline catalog, unverified model/effort).
+    pub warnings: Vec<String>,
 }
 
 impl Started {
@@ -248,6 +255,9 @@ impl Started {
         if self.waits {
             made["waits_for_user"] = json!(true);
         }
+        if !self.warnings.is_empty() {
+            made["warnings"] = json!(self.warnings);
+        }
         made
     }
 }
@@ -257,6 +267,7 @@ struct Checked {
     agent: Agent,
     branch: String,
     prompt: Option<String>,
+    warnings: Vec<String>,
 }
 
 /// Pure validation shared by `wt new` and `tab open --agent`.
@@ -267,29 +278,15 @@ fn check_agent_options(
     session_name: Option<&str>,
     prompt: Option<&str>,
     prompt_file: Option<&Path>,
-) -> Result<(Agent, Option<String>), String> {
+    catalog_env: &crate::agent_catalog::Env,
+) -> Result<(Agent, Option<String>, Vec<String>), String> {
     let agent = Agent::parse(agent_name).ok_or_else(|| {
         format!(
             "unknown agent {agent_name:?}. Supported: {}.",
             AGENTS.join(", ")
         )
     })?;
-    if let Some(model) = model {
-        if model.is_empty() || model.starts_with('-') || model.contains(char::is_control) {
-            return Err(format!("{model:?} is not a valid model."));
-        }
-    }
-    if let Some(effort) = effort {
-        if !agent.supports_effort() {
-            return Err(format!("{} does not support --effort.", agent.name()));
-        }
-        if crate::effort::level(effort).is_none() {
-            let levels = crate::effort::LEVELS.join(", ");
-            return Err(format!(
-                "{effort:?} is not an effort. Give one of: {levels}."
-            ));
-        }
-    }
+    let validation = crate::agent_catalog::validate(agent.name(), model, effort, catalog_env)?;
     if let Some(name) = session_name {
         crate::pane_name::checked(name)?;
     }
@@ -302,10 +299,10 @@ fn check_agent_options(
     if let Some(prompt) = &prompt {
         check_prompt(agent, prompt)?;
     }
-    Ok((agent, prompt))
+    Ok((agent, prompt, validation.warnings))
 }
 
-fn check(request: &Request) -> Result<Checked, String> {
+fn check(request: &Request, catalog_env: &crate::agent_catalog::Env) -> Result<Checked, String> {
     let agent_name = request.agent.as_deref().unwrap_or(AGENTS[0]);
     let agent = Agent::parse(agent_name).ok_or_else(|| {
         format!(
@@ -322,13 +319,14 @@ fn check(request: &Request) -> Result<Checked, String> {
     if let Some(base) = &request.base {
         discover::validate_git_ref("base", base)?;
     }
-    let (_, prompt) = check_agent_options(
+    let (_, prompt, warnings) = check_agent_options(
         agent.name(),
         request.model.as_deref(),
         request.effort.as_deref(),
         request.session_name.as_deref(),
         request.prompt.as_deref(),
         request.prompt_file.as_deref(),
+        catalog_env,
     )?;
     let valid = Command::new("git")
         .args(["check-ref-format", &format!("refs/heads/{branch}")])
@@ -341,6 +339,7 @@ fn check(request: &Request) -> Result<Checked, String> {
         agent,
         branch: branch.to_owned(),
         prompt,
+        warnings,
     })
 }
 
@@ -703,7 +702,7 @@ pub(crate) fn start(
     env: &Env,
     patience: &mut Patience,
 ) -> Result<Started, Failed> {
-    let checked = check(request)?;
+    let checked = check(request, &env.catalog)?;
     let workspaces = ask(&env.socket, "workspace.list", json!({}), patience)?;
     let workspace = workspace(&workspaces, request.workspace.as_deref())?;
     let repo = repository(&env.cwd, &workspace, &request.name)?;
@@ -791,24 +790,24 @@ pub(crate) fn start(
         session_name,
         agent: checked.agent.name().to_owned(),
         waits,
+        warnings: checked.warnings,
     })
 }
 
 /// The program that the tab starts for `agent`: for `claude` that of its own
 /// sign-in source, else the one in its `PATH`.
 fn program_of(agent: Agent) -> Option<PathBuf> {
-    let own = std::env::var(var!("AUTH_SOURCE")).is_ok_and(|source| source != "native");
-    let named =
-        std::env::var_os(var!("CLAUDE")).filter(|p| agent == Agent::Claude && own && !p.is_empty());
-    if let Some(program) = named {
-        return Some(program.into());
-    }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join(agent.name()))
-        .find(|path| {
-            fs::metadata(path)
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
+    let path = std::env::var_os("PATH");
+    let auth_source = std::env::var(var!("AUTH_SOURCE")).ok();
+    let claude = std::env::var_os(var!("CLAUDE"))
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    crate::agent_catalog::lookup_program(
+        agent.name(),
+        path.as_deref(),
+        auth_source.as_deref(),
+        claude.as_deref(),
+    )
 }
 
 fn report(dir: &Path, status: &str) {
@@ -978,6 +977,7 @@ pub struct OpenedAgentTab {
     pub workspace: String,
     pub session_name: String,
     pub waits: bool,
+    pub warnings: Vec<String>,
 }
 
 impl OpenedAgentTab {
@@ -1007,6 +1007,9 @@ impl OpenedAgentTab {
             obj.insert("agent".into(), json!(self.agent));
             if self.waits {
                 obj.insert("waits_for_user".into(), json!(true));
+            }
+            if !self.warnings.is_empty() {
+                obj.insert("warnings".into(), json!(self.warnings));
             }
         }
         out
@@ -1057,13 +1060,14 @@ pub(crate) fn start_in_folder(
             return Err("Use native, oauth or api_key".into());
         }
     }
-    let (agent, prompt) = check_agent_options(
+    let (agent, prompt, warnings) = check_agent_options(
         &request.agent,
         request.model.as_deref(),
         request.effort.as_deref(),
         request.session_name.as_deref(),
         request.prompt.as_deref(),
         request.prompt_file.as_deref(),
+        &env.catalog,
     )?;
     if request.cwd.trim().is_empty() {
         return Err("missing or empty --cwd: give an existing directory.".into());
@@ -1161,6 +1165,7 @@ pub(crate) fn start_in_folder(
         workspace,
         session_name,
         waits,
+        warnings,
     })
 }
 

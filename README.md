@@ -233,7 +233,7 @@ Rusterm 在分頁裡的 agent 啟動時提供[啟動提示](docs/agent-context.m
 
 ## 一個指令開始新工作
 
-`rusterm wt new <name> --prompt "…"` 會從最新的 `origin/main` 開新的 worktree 與分支，在裡面開分頁並啟動 Claude Code。加上 `--agent claude|agy|codex` 可切換 agent。資料夾或分支已經存在時會停下，不沿用舊的。`--model` 交給所選 agent，`--effort` 支援 `claude` 與 `agy`（`low`、`medium`、`high`、`xhigh`、`max`）。已有資料夾不建 worktree 時，執行 `rusterm tab open --cwd <dir> --agent <agent>`，MCP 工具為 `rusterm_open_tab`。每個分頁都能用 `--session-name` 取名，之後用 `rusterm tab rename` 修改，詳見[名稱](docs/pane-names.md)。MCP 工具 `rusterm_new_worktree` 與 `wt new` 相同。詳見[新工作](docs/new-work.md)與[統一啟動規格](docs/agent-launch.md)。
+`rusterm wt new <name> --prompt "…"` 會從最新的 `origin/main` 開新的 worktree 與分支，在裡面開分頁並啟動 Claude Code。加上 `--agent claude|agy|codex` 可切換 agent。資料夾或分支已經存在時會停下，不沿用舊的。`--model` 交給所選 agent，`--effort` 支援 `claude`、`agy`（`low`、`medium`、`high`、`xhigh`、`max`）與 `codex`（轉成 `-c model_reasoning_effort=<level>`）；可用 `rusterm agent models` 查看各 agent 的模型與強度清單。已有資料夾不建 worktree 時，執行 `rusterm tab open --cwd <dir> --agent <agent>`，MCP 工具為 `rusterm_open_tab`。每個分頁都能用 `--session-name` 取名，之後用 `rusterm tab rename` 修改，詳見[名稱](docs/pane-names.md)。MCP 工具 `rusterm_new_worktree` 與 `wt new` 相同。詳見[新工作](docs/new-work.md)、[統一啟動規格](docs/agent-launch.md)與[模型與強度清單](docs/agent-catalog.md)。
 
 App 設定的 **Rusterm Skills and Startup Text**（預設 On）讓 Rusterm 分頁裡的 Claude Code 有 `/rusterm:new-wt` skill（需 Claude Code 2.1.280 以上）和關於 Rusterm 分頁的啟動文字，不用手動安裝。Off 就是一般終端機。變更只影響之後開的分頁。
 

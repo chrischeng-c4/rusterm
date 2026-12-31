@@ -7,14 +7,14 @@ argument-hint: "[task]"
 Use this only when authorized or requested by the user for a task that stands on its own and may run beside this session. For a quick question or a small edit, do it here or with a subagent. To start an interactive agent in a folder that already exists (without creating a new worktree), use `rusterm tab open --cwd <dir> --agent claude|agy|codex` instead.
 
 1. Choose a short name, for example `fix-login`. It becomes the worktree and the branch, and both must be new.
-2. Preserve the user's requested `--agent` (`claude`, `agy` or `codex`); pass `--agent` explicitly so you do not start `claude` by mistake when another agent was requested. `--model` and `--effort` are optional — omit them unless the user specified them (Haiku/Sonnet/Opus examples apply to Claude only; `--effort` levels `low`, `medium`, `high`, `xhigh`, `max` apply to `claude` and `agy` only, and `codex` refuses `--effort`).
+2. Preserve the user's requested `--agent` (`claude`, `agy` or `codex`); pass `--agent` explicitly so you do not start `claude` by mistake when another agent was requested. `--model` and `--effort` are optional — omit them unless the user specified them (Haiku/Sonnet/Opus examples apply to Claude only; for `codex`, `--effort` accepts lowercase letters and maps to `-c model_reasoning_effort=<level>`; run `rusterm agent models` to inspect available models and efforts).
 3. Write the first task into a file. The new session sees nothing of this conversation, so give the goal, the files to read, the limits, and what "done" means.
 4. Pick one of the three commands below matching the requested agent (follows the workspace's `worktree_layout`; do not create an agent-private worktree or switch to `--print` mode):
 
 ```sh
 rusterm wt new <name> --agent claude --model <model> --effort <level> --prompt-file <file> --bg
 rusterm wt new <name> --agent agy --model <model> --effort <level> --prompt-file <file> --bg
-rusterm wt new <name> --agent codex --model <model> --prompt-file <file> --bg
+rusterm wt new <name> --agent codex --model <model> --effort <level> --prompt-file <file> --bg
 ```
 
 Add `--ws <ws>` for another workspace, `--base <ref>` to start somewhere else than the latest `origin/main`.

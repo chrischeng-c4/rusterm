@@ -97,10 +97,10 @@ Its arguments are `--no-server`, `--model=<model>` and `--effort=<level>` when g
 
 ### `codex`
 
-Its arguments are `--no-daemon`, `--model=<model>` when given, and `-- <task>` when a task is given. See [agent-launch.md](agent-launch.md) for the shared launch rules and boundaries.
+Its arguments are `--no-daemon`, `--model=<model>` when given, `-c model_reasoning_effort=<level>` when `--effort` is given, and `-- <task>` when a task is given. See [agent-launch.md](agent-launch.md) for the shared launch rules and boundaries.
 
 - `--no-daemon` keeps hooks and shell commands in this tab's environment instead of the shared `app-server` ([codex.md](codex.md#the-shared-server)).
-- `--effort` is refused before anything is made: `codex` has no `--effort` command-line flag.
+- `--effort <level>` is validated against the cached or live model catalog ([agent-catalog.md](agent-catalog.md)) using the single unified rule (refused only when a fresh catalog knows the model and excludes that effort) and passed as `-c model_reasoning_effort=<level>`.
 - `--` separates options from the task, so a task that starts with `-` or is a subcommand word such as `resume` stays one prompt argument, delivered once through `wt exec`.
 - `--session-name` names the pane only; `codex` gets no `--name` flag.
 - Like `agy`, `codex` reports its state: `running` or `done` ends the wait, `failed` ends with an error leaving the worktree, branch and tab in place, and `waiting` (for example a folder trust or permission prompt) returns with `waits_for_user` in `--json`. Rusterm never answers user permissions or passes hook/approval bypass flags.

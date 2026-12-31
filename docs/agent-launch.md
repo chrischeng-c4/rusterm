@@ -19,7 +19,7 @@ Creates a fresh Git worktree and branch from `origin/main` (or `--base`), opens 
 ```sh
 rusterm wt new <name> --agent claude [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
 rusterm wt new <name> --agent agy    [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
-rusterm wt new <name> --agent codex  [--model <model>]                    [--prompt-file <file>] [--bg] [--json]
+rusterm wt new <name> --agent codex  [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
 ```
 
 All agents can read the full offline workflow via `rusterm help wt` (which embeds `plugin/skills/new-wt/SKILL.md` without opening a window or reading agent settings). In Claude Code the same skill is also loaded as `/rusterm:new-wt`. Rusterm does not claim native skill auto-discovery for Codex or `agy`.
@@ -45,7 +45,7 @@ Ordinary `tab open` / `rusterm_open_tab` without `--agent` (including raw `--cmd
 | Isolation flag | None | `--no-server` | `--no-daemon` |
 | Session / pane name | Pane gets `session_name`; `claude` also gets `--name=<name>` when set | Pane only (no `--name` argv) | Pane only (no `--name` argv) |
 | `--model` | `--model=<model>` | `--model=<model>` | `--model=<model>` |
-| `--effort` | `low`, `medium`, `high`, `xhigh`, `max` | Same 5 levels (`none` refused) | Refused before any RPC or `git` call |
+| `--effort` | `low`, `medium`, `high`, `xhigh`, `max` | Same 5 levels (`none` refused) | Validated via [agent-catalog.md](agent-catalog.md) and passed as `-c model_reasoning_effort=<level>` (lowercase letters; refused only when a fresh catalog knows the model and excludes that effort) |
 | First task (`--prompt` / `--prompt-file`, <= 256 KiB, no NUL) | `-- <task>` (single lowercase ASCII word refused) | `--prompt-interactive=<task>` | `-- <task>` (leading `-` and subcommand words like `resume`/`fork` stay one prompt) |
 | Program lookup in `wt exec` | `$RUSTERM_CLAUDE` when `RUSTERM_AUTH_SOURCE != native`, else `PATH` | `PATH` only | `PATH` only |
 | Start brief (`RUSTERM_AGENT_CONTEXT != 0`) | `wt exec` injects `--append-system-prompt` + optional `--settings` and unsets `RUSTERM_START_HOOK` | `wt exec` prepends `launch_args_for` (`--add-dir <data>/agent-start/agy`, deduplicating `--no-server`) | `wt exec` prepends `launch_args_for` (`-c hooks.SessionStart=...`, deduplicating `--no-daemon`) |
@@ -79,7 +79,7 @@ When the integration switch is on, `start_hook::agent_args` emits `RUSTERM_AGENT
 
 ### Rusterm unit and integration suites (`--locked`, headless stand-ins)
 
-- **`tests/new_work.rs`**: CLI/MCP/help/skill parity for `claude`, `agy`, `codex`; `wt new --agent codex` (`--no-daemon`, `--model`, `-- <prompt>`, `--effort` refused before `git` or RPC, waiting/failure/timeout/unknown reporting); `wt exec` once-only consumption, cleanup ordering, `once_flags` deduplication, and `--` task boundary; `rusterm help wt` offline `SKILL.md` consistency; `#494` `tab open --cwd --agent` and `rusterm_open_tab` (plain folder & linked worktree without `git`, integer vs. same-named workspace, single-RPC focus-race avoidance, no-folder `HOME` fallback, `~//tmp`, raw/symlink trailing-whitespace rejection, waiting, immediate exit, timeout without retry, missing binary, `Outcome::Unknown`, and ordinary `tab open` regression).
+- **`tests/new_work.rs`**: CLI/MCP/help/skill parity for `claude`, `agy`, `codex`; `wt new --agent codex` (`--no-daemon`, `--model`, `-c model_reasoning_effort=<level>`, `-- <prompt>`, catalog validation before `git` or RPC, waiting/failure/timeout/unknown reporting); `wt exec` once-only consumption, cleanup ordering, `once_flags` deduplication, and `--` task boundary; `rusterm help wt` offline `SKILL.md` consistency; `#494` `tab open --cwd --agent` and `rusterm_open_tab` (plain folder & linked worktree without `git`, integer vs. same-named workspace, single-RPC focus-race avoidance, no-folder `HOME` fallback, `~//tmp`, raw/symlink trailing-whitespace rejection, waiting, immediate exit, timeout without retry, missing binary, `Outcome::Unknown`, and ordinary `tab open` regression).
 - **`src/start_hook.rs`**: `RUSTERM_AGENT_ARGS` schema and 16 KiB limit for `agy` and `codex`; `once_flags` invariant; real `toml_edit` parsing and `/bin/sh -c` execution of hook paths containing spaces, quotes, backslashes, `$HOME`, and `U+007F`; `launch_args_for` edge cases; `AGENT_BRIEF` guidance checks.
 - **`tests/cli_mcp.rs`**: offline `help agent` and `AGENT_BRIEF` <= 1500 bytes budget, CLI/MCP parsing and socket behavior.
 
