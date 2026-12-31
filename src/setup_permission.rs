@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use crate::names::{var, CLI};
 
-/// Maximum file size read or modified for an agent configuration file (1 MiB).
+/// Maximum file size read or written for an agent configuration file (1 MiB).
 const MAX_FILE_BYTES: u64 = 1 << 20;
 
 const CODEX_HEADER: &str = "# Managed by rusterm setup permission (#546).";
@@ -55,7 +55,7 @@ const AGENT_BINARIES: &[&str] = &["claude", "agy", "antigravity", "codex"];
 /// Known limits stated in both human and JSON output (`docs/setup-permission.md`).
 pub const KNOWN_LIMITS: &[&str] = &[
     "An allowed command of Codex runs outside of its sandbox.",
-    "agy and Codex compare the start of a command, so `git push origin x --force` is not caught.",
+    "agy and Codex compare the start of a command, so trailing flags (`git push origin x --force`), single-tag pushes (`refs/tags/...`, `tag ...`), `--force-with-lease=<value>`, and `cargo +<toolchain> publish` are not caught there.",
     "`rusterm tty` and `rusterm tab open --cmd` can start any program, so an allowed `rusterm` goes around the list. They stay allowed in the first version.",
     "The rules guard against mistakes. They are not a security boundary.",
     "Tabs of agy and Codex have to be started again.",
@@ -273,24 +273,6 @@ const POLICY: &[Rule] = &[
         reason: "Publishing a crate",
     },
     Rule {
-        tokens: &["cargo", "+stable", "publish"],
-        decision: Decision::Ask,
-        claude_extra: &[],
-        reason: "Publishing a crate with the stable toolchain",
-    },
-    Rule {
-        tokens: &["cargo", "+beta", "publish"],
-        decision: Decision::Ask,
-        claude_extra: &[],
-        reason: "Publishing a crate with the beta toolchain",
-    },
-    Rule {
-        tokens: &["cargo", "+nightly", "publish"],
-        decision: Decision::Ask,
-        claude_extra: &[],
-        reason: "Publishing a crate with the nightly toolchain",
-    },
-    Rule {
         tokens: &["rusterm", "update"],
         decision: Decision::Ask,
         claude_extra: &[],
@@ -339,12 +321,6 @@ const POLICY: &[Rule] = &[
         reason: "Deleting an issue",
     },
     Rule {
-        tokens: &["git", "push", "--force"],
-        decision: Decision::Ask,
-        claude_extra: &["git push * --force", "git push * --force *"],
-        reason: "Force-pushing a branch",
-    },
-    Rule {
         tokens: &["git", "push", "--mirror"],
         decision: Decision::Ask,
         claude_extra: &["git push * --mirror", "git push * --mirror *"],
@@ -355,6 +331,12 @@ const POLICY: &[Rule] = &[
         decision: Decision::Ask,
         claude_extra: &["git push * --prune", "git push * --prune *"],
         reason: "Pruning remote branches on push",
+    },
+    Rule {
+        tokens: &["git", "push", "--force"],
+        decision: Decision::Ask,
+        claude_extra: &["git push * --force", "git push * --force *"],
+        reason: "Force-pushing a branch",
     },
     Rule {
         tokens: &["git", "push", "--force-with-lease"],
@@ -432,6 +414,19 @@ impl Agent {
             Self::Codex => env.codex_home.join("rules/rusterm.rules"),
         }
     }
+
+    fn base_dir(self, env: &Env) -> PathBuf {
+        match self {
+            Self::Claude | Self::Agy => env.home.clone(),
+            Self::Codex => {
+                if env.codex_home.starts_with(&env.home) {
+                    env.home.clone()
+                } else {
+                    env.codex_home.clone()
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,12 +473,11 @@ struct Manifest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ManifestEntry {
     path: String,
+    #[serde(default)]
+    base_dir: Option<String>,
     existed: bool,
     #[serde(default)]
     backup_path: Option<String>,
-    #[serde(default)]
-    backup_sha256: Option<String>,
-    written_sha256: String,
     #[serde(default)]
     added_allow: Vec<String>,
     #[serde(default)]
@@ -516,11 +510,8 @@ fn merge_manifest_entry(existing: Option<&ManifestEntry>, fresh: ManifestEntry) 
         return fresh;
     }
     let mut merged = prev.clone();
-    // Intermediate edits may have happened since the first run, so undo must
-    // remove only our recorded entries rather than overwriting with the old backup.
-    merged.backup_path = None;
-    merged.backup_sha256 = None;
-    merged.written_sha256 = fresh.written_sha256;
+    merged.base_dir = prev.base_dir.clone().or(fresh.base_dir);
+    merged.backup_path = prev.backup_path.clone().or(fresh.backup_path);
     merged.added_header |= fresh.added_header;
     merge_vec_unique(&mut merged.added_allow, &fresh.added_allow);
     merge_vec_unique(&mut merged.added_ask, &fresh.added_ask);
@@ -787,13 +778,14 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+fn find_executable(name: &str, path_env: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path_env)
+        .map(|dir| dir.join(name))
+        .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
 fn agent_installed(agent: Agent, path_env: &OsStr) -> bool {
-    let name = agent.as_str();
-    std::env::split_paths(path_env).any(|dir| is_executable_file(&dir.join(name)))
+    find_executable(agent.as_str(), path_env).is_some()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -801,7 +793,18 @@ struct FileSnapshot {
     existed: bool,
     dev: u64,
     ino: u64,
+    mode: u32,
     sha256: Option<String>,
+}
+
+fn missing_snapshot() -> FileSnapshot {
+    FileSnapshot {
+        existed: false,
+        dev: 0,
+        ino: 0,
+        mode: 0,
+        sha256: None,
+    }
 }
 
 enum ExistingFile {
@@ -813,22 +816,16 @@ enum ExistingFile {
     },
 }
 
-fn missing_snapshot() -> FileSnapshot {
-    FileSnapshot {
-        existed: false,
-        dev: 0,
-        ino: 0,
-        sha256: None,
-    }
-}
-
-/// Checks every path component strictly beneath `base` so symlinks in parent
-/// directories inside `HOME`/`CODEX_HOME` are refused while OS-level symlinks
-/// like `/tmp -> /private/tmp` remain valid.
+/// Checks every path component strictly beneath `base`. Refuses if `path` is
+/// not beneath `base` or if any component inside `base` is a symlink.
 fn check_no_symlinks_under(base: &Path, path: &Path) -> Result<(), String> {
-    let Ok(rel) = path.strip_prefix(base) else {
-        return Ok(());
-    };
+    let rel = path.strip_prefix(base).map_err(|_| {
+        format!(
+            "refusing to touch {} outside base directory {}",
+            path.display(),
+            base.display()
+        )
+    })?;
     let mut cur = base.to_path_buf();
     for comp in rel.components() {
         cur.push(comp);
@@ -843,20 +840,6 @@ fn check_no_symlinks_under(base: &Path, path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn check_agent_path_symlinks(agent: Agent, env: &Env, path: &Path) -> Result<(), String> {
-    let base = match agent {
-        Agent::Claude | Agent::Agy => &env.home,
-        Agent::Codex => {
-            if env.codex_home == env.home.join(".codex") {
-                &env.home
-            } else {
-                &env.codex_home
-            }
-        }
-    };
-    check_no_symlinks_under(base, path)
 }
 
 fn read_checked(path: &Path) -> Result<ExistingFile, String> {
@@ -881,7 +864,7 @@ fn read_checked(path: &Path) -> Result<ExistingFile, String> {
             path.display()
         ));
     }
-    let mode = meta.permissions().mode();
+    let mode = meta.permissions().mode() & 0o777;
     if meta.permissions().readonly() || (mode & 0o200 == 0) {
         return Err(format!(
             "refusing to touch read-only file {}",
@@ -915,6 +898,7 @@ fn read_checked(path: &Path) -> Result<ExistingFile, String> {
         existed: true,
         dev: meta.dev(),
         ino: meta.ino(),
+        mode,
         sha256: Some(sha256_hex(&bytes)),
     };
     Ok(ExistingFile::Present {
@@ -922,20 +906,6 @@ fn read_checked(path: &Path) -> Result<ExistingFile, String> {
         mode,
         snapshot,
     })
-}
-
-fn verify_snapshot(path: &Path, expected: &FileSnapshot) -> Result<(), String> {
-    let actual = match read_checked(path)? {
-        ExistingFile::Missing => missing_snapshot(),
-        ExistingFile::Present { snapshot, .. } => snapshot,
-    };
-    if &actual != expected {
-        return Err(format!(
-            "file {} changed while waiting for confirmation; skipped",
-            path.display()
-        ));
-    }
-    Ok(())
 }
 
 fn read_checked_readonly(path: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -977,6 +947,20 @@ fn read_checked_readonly(path: &Path) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes))
 }
 
+fn verify_snapshot(path: &Path, expected: &FileSnapshot) -> Result<(), String> {
+    let actual = match read_checked(path)? {
+        ExistingFile::Missing => missing_snapshot(),
+        ExistingFile::Present { snapshot, .. } => snapshot,
+    };
+    if &actual != expected {
+        return Err(format!(
+            "file {} changed while waiting for confirmation; skipped",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     let Some(parent) = path.parent() else {
         return Err(format!("invalid path {}", path.display()));
@@ -985,15 +969,15 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
         return Ok(());
     }
     if let Ok(meta) = fs::symlink_metadata(parent) {
-        if !meta.file_type().is_dir() && !meta.file_type().is_symlink() {
-            return Err(format!(
-                "parent path is not a directory: {}",
-                parent.display()
-            ));
-        }
         if meta.file_type().is_symlink() {
             return Err(format!(
                 "refusing to write through symlink parent directory: {}",
+                parent.display()
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(format!(
+                "parent path is not a directory: {}",
                 parent.display()
             ));
         }
@@ -1006,7 +990,7 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
         .map_err(|err| format!("cannot create directory {}: {err}", parent.display()))
 }
 
-fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<FileSnapshot, String> {
     ensure_parent_dir(path)?;
     let parent = path
         .parent()
@@ -1045,7 +1029,16 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
             .map_err(|err| format!("cannot set permissions on {}: {err}", tmp_path.display()))?;
         drop(tmp_file);
         fs::rename(&tmp_path, path)
-            .map_err(|err| format!("cannot replace {}: {err}", path.display()))
+            .map_err(|err| format!("cannot replace {}: {err}", path.display()))?;
+        let meta = fs::symlink_metadata(path)
+            .map_err(|err| format!("cannot inspect {}: {err}", path.display()))?;
+        Ok(FileSnapshot {
+            existed: true,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mode: meta.permissions().mode() & 0o777,
+            sha256: Some(sha256_hex(bytes)),
+        })
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp_path);
@@ -1092,7 +1085,6 @@ fn write_backup(path: &Path, bytes: &[u8], now_secs: u64) -> Result<PathBuf, Str
 fn prepare_manifest_dir(env: &Env) -> Result<(), String> {
     let path = manifest_path(env);
     check_no_symlinks_under(&env.home, &path)?;
-    // Verify existing manifest (if any) is writable and not a symlink/hardlink.
     let _ = read_checked(&path)?;
     ensure_parent_dir(&path)?;
     let parent = path
@@ -1115,32 +1107,153 @@ fn prepare_manifest_dir(env: &Env) -> Result<(), String> {
     Ok(())
 }
 
-fn load_manifest(env: &Env) -> Result<Manifest, String> {
+fn load_manifest_with_snapshot(
+    env: &Env,
+    writable: bool,
+) -> Result<(Manifest, FileSnapshot, u32), String> {
     let path = manifest_path(env);
     check_no_symlinks_under(&env.home, &path)?;
-    let Some(bytes) = read_checked_readonly(&path)? else {
-        return Ok(Manifest::default());
-    };
-    let text = String::from_utf8(bytes)
-        .map_err(|_| format!("manifest {} is not valid UTF-8", path.display()))?;
-    serde_json::from_str(&text)
-        .map_err(|err| format!("manifest {} is not valid JSON: {err}", path.display()))
+    if writable {
+        match read_checked(&path)? {
+            ExistingFile::Missing => Ok((Manifest::default(), missing_snapshot(), 0o600)),
+            ExistingFile::Present {
+                bytes,
+                mode,
+                snapshot,
+            } => {
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| format!("manifest {} is not valid UTF-8", path.display()))?;
+                let manifest: Manifest = serde_json::from_str(text).map_err(|err| {
+                    format!("manifest {} is not valid JSON: {err}", path.display())
+                })?;
+                Ok((manifest, snapshot, mode))
+            }
+        }
+    } else {
+        match read_checked_readonly(&path)? {
+            None => Ok((Manifest::default(), missing_snapshot(), 0o600)),
+            Some(bytes) => {
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| format!("manifest {} is not valid UTF-8", path.display()))?;
+                let manifest: Manifest = serde_json::from_str(text).map_err(|err| {
+                    format!("manifest {} is not valid JSON: {err}", path.display())
+                })?;
+                let snap = FileSnapshot {
+                    existed: true,
+                    dev: 0,
+                    ino: 0,
+                    mode: 0o600,
+                    sha256: Some(sha256_hex(&bytes)),
+                };
+                Ok((manifest, snap, 0o600))
+            }
+        }
+    }
 }
 
-fn save_manifest(env: &Env, manifest: &Manifest) -> Result<(), String> {
+fn save_manifest_checked(
+    env: &Env,
+    manifest: &Manifest,
+    expected: &mut FileSnapshot,
+    mode: u32,
+) -> Result<(), String> {
     let path = manifest_path(env);
     check_no_symlinks_under(&env.home, &path)?;
+    verify_snapshot(&path, expected)?;
     if manifest.entries.is_empty() {
-        if path.exists() {
+        if expected.existed {
             fs::remove_file(&path)
                 .map_err(|err| format!("cannot remove manifest {}: {err}", path.display()))?;
+            *expected = missing_snapshot();
         }
         return Ok(());
     }
     let mut bytes = serde_json::to_vec_pretty(manifest)
         .map_err(|err| format!("cannot serialize manifest: {err}"))?;
     bytes.push(b'\n');
-    write_atomic(&path, &bytes, 0o600)
+    let next_snap = write_atomic(&path, &bytes, mode)?;
+    *expected = next_snap;
+    Ok(())
+}
+
+fn check_output_size(bytes: &[u8], path: &Path) -> Result<(), String> {
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(format!(
+            "refusing to write {}: resulting file would exceed {} bytes",
+            path.display(),
+            MAX_FILE_BYTES
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a Codex `.rules` file with the installed `codex` binary itself
+/// using an isolated temporary `HOME` and `CODEX_HOME`.
+fn validate_codex_file(rules_file: &Path, path_env: &OsStr, label: &str) -> Result<(), String> {
+    let Some(codex_bin) = find_executable("codex", path_env) else {
+        return Err(format!(
+            "cannot validate {label}: codex executable not found on PATH"
+        ));
+    };
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "rusterm-codex-check-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder
+        .create(&tmp_dir)
+        .map_err(|err| format!("cannot create temporary directory for codex check: {err}"))?;
+    let out = Command::new(codex_bin)
+        .env("HOME", &tmp_dir)
+        .env("CODEX_HOME", &tmp_dir)
+        .args(["execpolicy", "check", "--rules"])
+        .arg(rules_file)
+        .args(["--", "true"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    match out {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => {
+            let err = String::from_utf8_lossy(&output.stderr);
+            let msg = err.trim();
+            if msg.is_empty() {
+                Err(format!("codex rejected {label} (exit {})", output.status))
+            } else {
+                Err(format!("codex rejected {label}: {msg}"))
+            }
+        }
+        Err(err) => Err(format!("cannot run codex to validate {label}: {err}")),
+    }
+}
+
+fn validate_codex_bytes(bytes: &[u8], path_env: &OsStr, label: &str) -> Result<(), String> {
+    let tmp_file = std::env::temp_dir().join(format!(
+        "rusterm-codex-candidate-{}-{}.rules",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_file)
+        .map_err(|err| format!("cannot create temp rules file for codex check: {err}"))?;
+    let write_res = file
+        .write_all(bytes)
+        .map_err(|err| format!("cannot write temp rules file for codex check: {err}"));
+    drop(file);
+    let res = write_res.and_then(|()| validate_codex_file(&tmp_file, path_env, label));
+    let _ = fs::remove_file(&tmp_file);
+    res
 }
 
 fn parse_json_object(bytes: &[u8], path: &Path) -> Result<Map<String, Value>, String> {
@@ -1184,119 +1297,9 @@ fn validate_string_array<'a>(
     Ok(Some(out))
 }
 
-fn check_output_size(bytes: &[u8], path: &Path) -> Result<(), String> {
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(format!(
-            "refusing to write {}: resulting file would exceed {} bytes",
-            path.display(),
-            MAX_FILE_BYTES
-        ));
-    }
-    Ok(())
-}
-
-/// Validates basic Starlark/Codex `.rules` structure: closed string literals,
-/// balanced `()`/`[]`/`{}`, and complete top-level calls (rejects truncated
-/// `prefix_rule(` or unclosed quotes/brackets without spawning `codex`).
-fn validate_codex_rules(text: &str, path: &Path) -> Result<(), String> {
-    let mut stack: Vec<char> = Vec::new();
-    let mut in_comment = false;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    let mut seen_paren_at_top = false;
-    let mut has_statement_text = false;
-
-    for ch in text.chars() {
-        if in_comment {
-            if ch == '\n' {
-                in_comment = false;
-            }
-            continue;
-        }
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
-            } else if ch == '\n' {
-                return Err(format!(
-                    "{}: unclosed string literal in Codex rules file",
-                    path.display()
-                ));
-            }
-            continue;
-        }
-        match ch {
-            '#' => in_comment = true,
-            '"' | '\'' => {
-                if stack.is_empty() && !ch.is_whitespace() {
-                    has_statement_text = true;
-                }
-                quote = Some(ch);
-            }
-            '(' | '[' | '{' => {
-                if stack.is_empty() && ch == '(' {
-                    seen_paren_at_top = true;
-                }
-                stack.push(ch);
-            }
-            ')' | ']' | '}' => {
-                let expected = match ch {
-                    ')' => '(',
-                    ']' => '[',
-                    '}' => '{',
-                    _ => unreachable!(),
-                };
-                if stack.pop() != Some(expected) {
-                    return Err(format!(
-                        "{}: unmatched '{ch}' in Codex rules file",
-                        path.display()
-                    ));
-                }
-            }
-            '\n' if stack.is_empty() => {
-                if has_statement_text && !seen_paren_at_top {
-                    return Err(format!(
-                        "{}: invalid statement in Codex rules file",
-                        path.display()
-                    ));
-                }
-                has_statement_text = false;
-                seen_paren_at_top = false;
-            }
-            c if !c.is_whitespace() && stack.is_empty() => {
-                has_statement_text = true;
-            }
-            _ => {}
-        }
-    }
-    if quote.is_some() {
-        return Err(format!(
-            "{}: unclosed string literal in Codex rules file",
-            path.display()
-        ));
-    }
-    if !stack.is_empty() {
-        return Err(format!(
-            "{}: unclosed delimiter in Codex rules file",
-            path.display()
-        ));
-    }
-    if has_statement_text && !seen_paren_at_top {
-        return Err(format!(
-            "{}: invalid statement in Codex rules file",
-            path.display()
-        ));
-    }
-    Ok(())
-}
-
 struct JsonPlan {
     agent: Agent,
+    base_dir: PathBuf,
     path: PathBuf,
     existed: bool,
     original_bytes: Option<Vec<u8>>,
@@ -1313,12 +1316,13 @@ struct JsonPlan {
 fn plan_json_apply(
     agent: Agent,
     env: &Env,
-    path: PathBuf,
     allow_want: &[String],
     ask_want: &[String],
     writable: bool,
 ) -> Result<JsonPlan, String> {
-    check_agent_path_symlinks(agent, env, &path)?;
+    let base_dir = agent.base_dir(env);
+    let path = agent.config_path(env);
+    check_no_symlinks_under(&base_dir, &path)?;
     let (existed, original_bytes, mode, snapshot) = if writable {
         match read_checked(&path)? {
             ExistingFile::Missing => (false, None, 0o600, missing_snapshot()),
@@ -1336,6 +1340,7 @@ fn plan_json_apply(
                     existed: true,
                     dev: 0,
                     ino: 0,
+                    mode: 0o600,
                     sha256: Some(sha256_hex(&bytes)),
                 };
                 (true, Some(bytes), 0o600, snap)
@@ -1367,7 +1372,6 @@ fn plan_json_apply(
         .into_iter()
         .map(str::to_owned)
         .collect();
-    // Validate deny without ever modifying it.
     let _ = validate_string_array(perms, "deny", &path)?;
 
     let added_allow: Vec<String> = allow_want
@@ -1414,6 +1418,7 @@ fn plan_json_apply(
 
     Ok(JsonPlan {
         agent,
+        base_dir,
         path,
         existed,
         original_bytes,
@@ -1429,6 +1434,7 @@ fn plan_json_apply(
 }
 
 struct CodexPlan {
+    base_dir: PathBuf,
     path: PathBuf,
     existed: bool,
     original_bytes: Option<Vec<u8>>,
@@ -1439,8 +1445,10 @@ struct CodexPlan {
     added_header: bool,
 }
 
-fn plan_codex_apply(env: &Env, path: PathBuf, writable: bool) -> Result<CodexPlan, String> {
-    check_agent_path_symlinks(Agent::Codex, env, &path)?;
+fn plan_codex_apply(env: &Env, writable: bool) -> Result<CodexPlan, String> {
+    let base_dir = Agent::Codex.base_dir(env);
+    let path = Agent::Codex.config_path(env);
+    check_no_symlinks_under(&base_dir, &path)?;
     let (existed, original_bytes, mode, snapshot) = if writable {
         match read_checked(&path)? {
             ExistingFile::Missing => (false, None, 0o600, missing_snapshot()),
@@ -1458,6 +1466,7 @@ fn plan_codex_apply(env: &Env, path: PathBuf, writable: bool) -> Result<CodexPla
                     existed: true,
                     dev: 0,
                     ino: 0,
+                    mode: 0o600,
                     sha256: Some(sha256_hex(&bytes)),
                 };
                 (true, Some(bytes), 0o600, snap)
@@ -1467,13 +1476,14 @@ fn plan_codex_apply(env: &Env, path: PathBuf, writable: bool) -> Result<CodexPla
 
     let existing_text = match &original_bytes {
         None => String::new(),
-        Some(bytes) => std::str::from_utf8(bytes)
-            .map_err(|_| format!("{} is not valid UTF-8", path.display()))?
-            .to_owned(),
+        Some(bytes) => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| format!("{} is not valid UTF-8", path.display()))?
+                .to_owned();
+            validate_codex_file(&path, &env.path, &path.display().to_string())?;
+            text
+        }
     };
-    if !existing_text.is_empty() {
-        validate_codex_rules(&existing_text, &path)?;
-    }
 
     let existing_lines: BTreeSet<&str> = existing_text.lines().map(str::trim).collect();
     let want_lines = codex_policy_lines();
@@ -1506,9 +1516,11 @@ fn plan_codex_apply(env: &Env, path: PathBuf, writable: bool) -> Result<CodexPla
     let new_bytes = new_text.into_bytes();
     if !added_lines.is_empty() {
         check_output_size(&new_bytes, &path)?;
+        validate_codex_bytes(&new_bytes, &env.path, "new Codex rules")?;
     }
 
     Ok(CodexPlan {
+        base_dir,
         path,
         existed,
         original_bytes,
@@ -1540,9 +1552,6 @@ enum ApplyItem {
 
 enum UndoAction {
     RemoveFile,
-    RestoreBackup {
-        bytes: Vec<u8>,
-    },
     Rewrite {
         bytes: Vec<u8>,
         removed_count: usize,
@@ -1562,9 +1571,11 @@ enum UndoItem {
     },
     Planned {
         agent: Agent,
+        base_dir: PathBuf,
         path: PathBuf,
         mode: u32,
         snapshot: FileSnapshot,
+        backup_path: Option<String>,
         action: UndoAction,
     },
 }
@@ -1623,7 +1634,11 @@ fn plan_json_undo(entry: &ManifestEntry, current: &[u8]) -> Result<UndoAction, S
     })
 }
 
-fn plan_codex_undo(entry: &ManifestEntry, current: &[u8]) -> Result<UndoAction, String> {
+fn plan_codex_undo(
+    entry: &ManifestEntry,
+    current: &[u8],
+    path_env: &OsStr,
+) -> Result<UndoAction, String> {
     let path = Path::new(&entry.path);
     let text = std::str::from_utf8(current)
         .map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
@@ -1631,28 +1646,33 @@ fn plan_codex_undo(entry: &ManifestEntry, current: &[u8]) -> Result<UndoAction, 
     let remove_header = entry.added_header || !entry.existed;
     let mut kept: Vec<&str> = Vec::new();
     let mut removed_count = 0usize;
+    let mut removed_header = false;
     for chunk in text.split_inclusive('\n') {
         let trimmed = chunk.trim();
         if remove.contains(trimmed) {
             removed_count += 1;
         } else if remove_header && trimmed == CODEX_HEADER {
-            // Drop the header we inserted, preserving surrounding line endings.
+            removed_header = true;
         } else {
             kept.push(chunk);
         }
     }
-    let has_user_rules = kept
+    let has_user_text = kept
         .iter()
         .any(|line| !line.trim().is_empty() && line.trim() != CODEX_HEADER);
-    if !entry.existed && !has_user_rules {
+    if !entry.existed && !has_user_text {
         return Ok(UndoAction::RemoveFile);
     }
-    if removed_count == 0 {
+    if removed_count == 0 && !removed_header {
         return Ok(UndoAction::Noop);
     }
     let out: String = kept.concat();
+    let is_empty = out.trim().is_empty();
     let bytes = out.into_bytes();
     check_output_size(&bytes, path)?;
+    if !is_empty {
+        validate_codex_bytes(&bytes, path_env, "updated Codex rules")?;
+    }
     Ok(UndoAction::Rewrite {
         bytes,
         removed_count,
@@ -1728,7 +1748,6 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
             Agent::Claude => plan_json_apply(
                 agent,
                 env,
-                path.clone(),
                 &claude_allow_rules(),
                 &claude_ask_rules(),
                 writable,
@@ -1743,25 +1762,21 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
                     ApplyItem::Json(p)
                 }
             }),
-            Agent::Agy => plan_json_apply(
-                agent,
-                env,
-                path.clone(),
-                &agy_allow_rules(),
-                &agy_ask_rules(),
-                writable,
-            )
-            .map(|p| {
-                if p.added_allow.is_empty() && p.added_ask.is_empty() {
-                    ApplyItem::UpToDate {
-                        agent,
-                        path: p.path,
-                    }
-                } else {
-                    ApplyItem::Json(p)
-                }
-            }),
-            Agent::Codex => plan_codex_apply(env, path.clone(), writable).map(|p| {
+            Agent::Agy => {
+                plan_json_apply(agent, env, &agy_allow_rules(), &agy_ask_rules(), writable).map(
+                    |p| {
+                        if p.added_allow.is_empty() && p.added_ask.is_empty() {
+                            ApplyItem::UpToDate {
+                                agent,
+                                path: p.path,
+                            }
+                        } else {
+                            ApplyItem::Json(p)
+                        }
+                    },
+                )
+            }
+            Agent::Codex => plan_codex_apply(env, writable).map(|p| {
                 if p.added_lines.is_empty() {
                     ApplyItem::UpToDate {
                         agent,
@@ -1895,140 +1910,122 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
         let _ = writeln!(stderr, "{CLI} setup permission: {err}");
         return 1;
     }
-    let mut manifest = match load_manifest(env) {
-        Ok(m) => m,
-        Err(err) => {
-            let _ = writeln!(stderr, "{CLI} setup permission: {err}");
-            return 1;
-        }
-    };
+    let (mut manifest, mut manifest_snap, manifest_mode) =
+        match load_manifest_with_snapshot(env, true) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                let _ = writeln!(stderr, "{CLI} setup permission: {err}");
+                return 1;
+            }
+        };
 
     let mut write_error = has_error;
     for item in &items {
-        match item {
-            ApplyItem::Json(p) => {
-                if let Err(err) = check_agent_path_symlinks(p.agent, env, &p.path)
-                    .and_then(|()| verify_snapshot(&p.path, &p.snapshot))
-                {
-                    let _ = writeln!(stderr, "{}: {err}", p.agent.as_str());
-                    write_error = true;
-                    continue;
-                }
-                let (backup_path, backup_sha256) = match &p.original_bytes {
-                    Some(orig) => match write_backup(&p.path, orig, env.now_secs) {
-                        Ok(bp) => (Some(bp), Some(sha256_hex(orig))),
-                        Err(err) => {
-                            let _ = writeln!(stderr, "{}: {err}", p.agent.as_str());
-                            write_error = true;
-                            continue;
-                        }
+        let (agent, base_dir, path, existed, original_bytes, snapshot, mode, new_bytes, fresh) =
+            match item {
+                ApplyItem::Json(p) => (
+                    p.agent,
+                    &p.base_dir,
+                    &p.path,
+                    p.existed,
+                    &p.original_bytes,
+                    &p.snapshot,
+                    p.mode,
+                    &p.new_bytes,
+                    ManifestEntry {
+                        path: p.path.to_string_lossy().into_owned(),
+                        base_dir: Some(p.base_dir.to_string_lossy().into_owned()),
+                        existed: p.existed,
+                        backup_path: None,
+                        added_allow: p.added_allow.clone(),
+                        added_ask: p.added_ask.clone(),
+                        added_lines: Vec::new(),
+                        added_header: false,
+                        created_permissions_obj: p.created_permissions_obj,
+                        created_allow_arr: p.created_allow_arr,
+                        created_ask_arr: p.created_ask_arr,
                     },
-                    None => (None, None),
-                };
-                if let Err(err) = write_atomic(&p.path, &p.new_bytes, p.mode) {
-                    let _ = writeln!(stderr, "{}: {err}", p.agent.as_str());
+                ),
+                ApplyItem::Codex(p) => (
+                    Agent::Codex,
+                    &p.base_dir,
+                    &p.path,
+                    p.existed,
+                    &p.original_bytes,
+                    &p.snapshot,
+                    p.mode,
+                    &p.new_bytes,
+                    ManifestEntry {
+                        path: p.path.to_string_lossy().into_owned(),
+                        base_dir: Some(p.base_dir.to_string_lossy().into_owned()),
+                        existed: p.existed,
+                        backup_path: None,
+                        added_allow: Vec::new(),
+                        added_ask: Vec::new(),
+                        added_lines: p.added_lines.clone(),
+                        added_header: p.added_header,
+                        created_permissions_obj: false,
+                        created_allow_arr: false,
+                        created_ask_arr: false,
+                    },
+                ),
+                ApplyItem::Skipped { .. }
+                | ApplyItem::Failed { .. }
+                | ApplyItem::UpToDate { .. } => {
+                    continue;
+                }
+            };
+
+        if let Err(err) =
+            check_no_symlinks_under(base_dir, path).and_then(|()| verify_snapshot(path, snapshot))
+        {
+            let _ = writeln!(stderr, "{}: {err}", agent.as_str());
+            write_error = true;
+            continue;
+        }
+
+        let backup_path = match original_bytes {
+            Some(orig) if existed => match write_backup(path, orig, env.now_secs) {
+                Ok(bp) => Some(bp.to_string_lossy().into_owned()),
+                Err(err) => {
+                    let _ = writeln!(stderr, "{}: {err}", agent.as_str());
                     write_error = true;
                     continue;
                 }
-                let fresh = ManifestEntry {
-                    path: p.path.to_string_lossy().into_owned(),
-                    existed: p.existed,
-                    backup_path: backup_path.map(|b| b.to_string_lossy().into_owned()),
-                    backup_sha256,
-                    written_sha256: sha256_hex(&p.new_bytes),
-                    added_allow: p.added_allow.clone(),
-                    added_ask: p.added_ask.clone(),
-                    added_lines: Vec::new(),
-                    added_header: false,
-                    created_permissions_obj: p.created_permissions_obj,
-                    created_allow_arr: p.created_allow_arr,
-                    created_ask_arr: p.created_ask_arr,
-                };
-                let key = p.agent.as_str().to_owned();
-                let prev = manifest.entries.get(&key).cloned();
-                let merged = merge_manifest_entry(prev.as_ref(), fresh);
-                manifest.entries.insert(key.clone(), merged);
-                if let Err(err) = save_manifest(env, &manifest) {
-                    let _ = match (&p.original_bytes, p.existed) {
-                        (Some(orig), true) => write_atomic(&p.path, orig, p.mode),
-                        _ => fs::remove_file(&p.path)
-                            .map_err(|e| format!("cannot remove {}: {e}", p.path.display())),
-                    };
-                    match prev {
-                        Some(old) => {
-                            manifest.entries.insert(key, old);
-                        }
-                        None => {
-                            manifest.entries.remove(&key);
-                        }
-                    }
-                    let _ = writeln!(stderr, "{CLI} setup permission: {err}");
-                    write_error = true;
-                    break;
+            },
+            _ => None,
+        };
+
+        // Write-ahead: save the manifest entry BEFORE changing the settings file,
+        // so a failure in between leaves an entry that `--undo` can clean up.
+        let mut entry = fresh;
+        entry.backup_path = backup_path;
+        let key = agent.as_str().to_owned();
+        let prev = manifest.entries.get(&key).cloned();
+        manifest
+            .entries
+            .insert(key.clone(), merge_manifest_entry(prev.as_ref(), entry));
+        if let Err(err) = save_manifest_checked(env, &manifest, &mut manifest_snap, manifest_mode) {
+            match prev {
+                Some(old) => {
+                    manifest.entries.insert(key, old);
+                }
+                None => {
+                    manifest.entries.remove(&key);
                 }
             }
-            ApplyItem::Codex(p) => {
-                if let Err(err) = check_agent_path_symlinks(Agent::Codex, env, &p.path)
-                    .and_then(|()| verify_snapshot(&p.path, &p.snapshot))
-                {
-                    let _ = writeln!(stderr, "codex: {err}");
-                    write_error = true;
-                    continue;
-                }
-                let (backup_path, backup_sha256) = match &p.original_bytes {
-                    Some(orig) => match write_backup(&p.path, orig, env.now_secs) {
-                        Ok(bp) => (Some(bp), Some(sha256_hex(orig))),
-                        Err(err) => {
-                            let _ = writeln!(stderr, "codex: {err}");
-                            write_error = true;
-                            continue;
-                        }
-                    },
-                    None => (None, None),
-                };
-                if let Err(err) = write_atomic(&p.path, &p.new_bytes, p.mode) {
-                    let _ = writeln!(stderr, "codex: {err}");
-                    write_error = true;
-                    continue;
-                }
-                let fresh = ManifestEntry {
-                    path: p.path.to_string_lossy().into_owned(),
-                    existed: p.existed,
-                    backup_path: backup_path.map(|b| b.to_string_lossy().into_owned()),
-                    backup_sha256,
-                    written_sha256: sha256_hex(&p.new_bytes),
-                    added_allow: Vec::new(),
-                    added_ask: Vec::new(),
-                    added_lines: p.added_lines.clone(),
-                    added_header: p.added_header,
-                    created_permissions_obj: false,
-                    created_allow_arr: false,
-                    created_ask_arr: false,
-                };
-                let key = Agent::Codex.as_str().to_owned();
-                let prev = manifest.entries.get(&key).cloned();
-                let merged = merge_manifest_entry(prev.as_ref(), fresh);
-                manifest.entries.insert(key.clone(), merged);
-                if let Err(err) = save_manifest(env, &manifest) {
-                    let _ = match (&p.original_bytes, p.existed) {
-                        (Some(orig), true) => write_atomic(&p.path, orig, p.mode),
-                        _ => fs::remove_file(&p.path)
-                            .map_err(|e| format!("cannot remove {}: {e}", p.path.display())),
-                    };
-                    match prev {
-                        Some(old) => {
-                            manifest.entries.insert(key, old);
-                        }
-                        None => {
-                            manifest.entries.remove(&key);
-                        }
-                    }
-                    let _ = writeln!(stderr, "{CLI} setup permission: {err}");
-                    write_error = true;
-                    break;
-                }
-            }
-            ApplyItem::Skipped { .. } | ApplyItem::Failed { .. } | ApplyItem::UpToDate { .. } => {}
+            let _ = writeln!(stderr, "{CLI} setup permission: {err}");
+            write_error = true;
+            break;
+        }
+
+        // Re-verify right before atomic rename so content, identity, and mode still match.
+        if let Err(err) = check_no_symlinks_under(base_dir, path)
+            .and_then(|()| verify_snapshot(path, snapshot))
+            .and_then(|()| write_atomic(path, new_bytes, mode).map(|_| ()))
+        {
+            let _ = writeln!(stderr, "{}: {err}", agent.as_str());
+            write_error = true;
         }
     }
 
@@ -2095,15 +2092,16 @@ fn run_undo<R: BufRead, W: Write, E: Write>(
     stdout: &mut W,
     stderr: &mut E,
 ) -> i32 {
-    let mut manifest = match load_manifest(env) {
-        Ok(m) => m,
-        Err(err) => {
-            let _ = writeln!(stderr, "{CLI} setup permission --undo: {err}");
-            return 1;
-        }
-    };
-
     let writable = !options.dry_run;
+    let (mut manifest, mut manifest_snap, manifest_mode) =
+        match load_manifest_with_snapshot(env, writable) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                let _ = writeln!(stderr, "{CLI} setup permission --undo: {err}");
+                return 1;
+            }
+        };
+
     let mut items = Vec::new();
     let mut has_error = false;
     let mut has_changes = false;
@@ -2117,7 +2115,12 @@ fn run_undo<R: BufRead, W: Write, E: Write>(
             continue;
         };
         let path = PathBuf::from(&entry.path);
-        if let Err(error) = check_agent_path_symlinks(agent, env, &path) {
+        let base_dir = entry
+            .base_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| agent.base_dir(env));
+        if let Err(error) = check_no_symlinks_under(&base_dir, &path) {
             has_error = true;
             items.push(UndoItem::Failed { agent, path, error });
             continue;
@@ -2131,6 +2134,7 @@ fn run_undo<R: BufRead, W: Write, E: Write>(
                         existed: true,
                         dev: 0,
                         ino: 0,
+                        mode: 0o600,
                         sha256: Some(sha256_hex(&bytes)),
                     },
                     bytes,
@@ -2143,9 +2147,11 @@ fn run_undo<R: BufRead, W: Write, E: Write>(
             Ok(ExistingFile::Missing) => {
                 items.push(UndoItem::Planned {
                     agent,
+                    base_dir,
                     path,
                     mode: 0o600,
                     snapshot: missing_snapshot(),
+                    backup_path: entry.backup_path.clone(),
                     action: UndoAction::Noop,
                 });
                 continue;
@@ -2162,38 +2168,9 @@ fn run_undo<R: BufRead, W: Write, E: Write>(
             }
         };
 
-        let unchanged = sha256_hex(&bytes) == entry.written_sha256;
-        let action = if unchanged && !entry.existed {
-            Ok(UndoAction::RemoveFile)
-        } else if unchanged && entry.existed {
-            let verified_backup = entry
-                .backup_path
-                .as_deref()
-                .zip(entry.backup_sha256.as_deref())
-                .and_then(|(backup, expected_sha)| {
-                    let orig = read_checked_readonly(Path::new(backup)).ok().flatten()?;
-                    (sha256_hex(&orig) == expected_sha).then_some(orig)
-                });
-            if let Some(orig) = verified_backup {
-                Ok(UndoAction::RestoreBackup { bytes: orig })
-            } else {
-                if entry.backup_path.is_some() {
-                    let _ = writeln!(
-                        stderr,
-                        "{}: backup missing or checksum mismatch; removing only recorded entries instead",
-                        agent.as_str()
-                    );
-                }
-                match agent {
-                    Agent::Claude | Agent::Agy => plan_json_undo(entry, &bytes),
-                    Agent::Codex => plan_codex_undo(entry, &bytes),
-                }
-            }
-        } else {
-            match agent {
-                Agent::Claude | Agent::Agy => plan_json_undo(entry, &bytes),
-                Agent::Codex => plan_codex_undo(entry, &bytes),
-            }
+        let action = match agent {
+            Agent::Claude | Agent::Agy => plan_json_undo(entry, &bytes),
+            Agent::Codex => plan_codex_undo(entry, &bytes, &env.path),
         };
 
         match action {
@@ -2203,9 +2180,11 @@ fn run_undo<R: BufRead, W: Write, E: Write>(
                 }
                 items.push(UndoItem::Planned {
                     agent,
+                    base_dir,
                     path,
                     mode,
                     snapshot,
+                    backup_path: entry.backup_path.clone(),
                     action: act,
                 });
             }
@@ -2228,38 +2207,40 @@ fn run_undo<R: BufRead, W: Write, E: Write>(
                 UndoItem::Planned {
                     agent,
                     path,
+                    backup_path,
                     action,
                     ..
-                } => match action {
-                    UndoAction::RemoveFile => {
-                        let _ =
-                            writeln!(stdout, "{}: will remove {}", agent.as_str(), path.display());
+                } => {
+                    match action {
+                        UndoAction::RemoveFile => {
+                            let _ = writeln!(
+                                stdout,
+                                "{}: will remove {}",
+                                agent.as_str(),
+                                path.display()
+                            );
+                        }
+                        UndoAction::Rewrite { removed_count, .. } => {
+                            let _ = writeln!(
+                                stdout,
+                                "{}: will remove {removed_count} added entry/entries from {}",
+                                agent.as_str(),
+                                path.display()
+                            );
+                        }
+                        UndoAction::Noop => {
+                            let _ = writeln!(
+                                stdout,
+                                "{}: nothing to undo ({})",
+                                agent.as_str(),
+                                path.display()
+                            );
+                        }
                     }
-                    UndoAction::RestoreBackup { .. } => {
-                        let _ = writeln!(
-                            stdout,
-                            "{}: will restore backup to {}",
-                            agent.as_str(),
-                            path.display()
-                        );
+                    if let Some(backup) = backup_path {
+                        let _ = writeln!(stdout, "  backup kept at {backup}");
                     }
-                    UndoAction::Rewrite { removed_count, .. } => {
-                        let _ = writeln!(
-                            stdout,
-                            "{}: will remove {removed_count} added entry/entries from {}",
-                            agent.as_str(),
-                            path.display()
-                        );
-                    }
-                    UndoAction::Noop => {
-                        let _ = writeln!(
-                            stdout,
-                            "{}: nothing to undo ({})",
-                            agent.as_str(),
-                            path.display()
-                        );
-                    }
-                },
+                }
             }
         }
         print_limits(stdout);
@@ -2320,21 +2301,27 @@ fn run_undo<R: BufRead, W: Write, E: Write>(
         let _ = writeln!(stderr, "{CLI} setup permission --undo: {err}");
         return 1;
     }
+    if let Err(err) = verify_snapshot(&manifest_path(env), &manifest_snap) {
+        let _ = writeln!(stderr, "{CLI} setup permission --undo: {err}");
+        return 1;
+    }
 
     let mut write_error = has_error;
     for item in &items {
         let UndoItem::Planned {
             agent,
+            base_dir,
             path,
             mode,
             snapshot,
             action,
+            ..
         } = item
         else {
             continue;
         };
         if !matches!(action, UndoAction::Noop) {
-            if let Err(err) = check_agent_path_symlinks(*agent, env, path)
+            if let Err(err) = check_no_symlinks_under(base_dir, path)
                 .and_then(|()| verify_snapshot(path, snapshot))
             {
                 let _ = writeln!(stderr, "{}: {err}", agent.as_str());
@@ -2345,9 +2332,7 @@ fn run_undo<R: BufRead, W: Write, E: Write>(
         let res = match action {
             UndoAction::RemoveFile => fs::remove_file(path)
                 .map_err(|err| format!("cannot remove {}: {err}", path.display())),
-            UndoAction::RestoreBackup { bytes } | UndoAction::Rewrite { bytes, .. } => {
-                write_atomic(path, bytes, *mode)
-            }
+            UndoAction::Rewrite { bytes, .. } => write_atomic(path, bytes, *mode).map(|_| ()),
             UndoAction::Noop => Ok(()),
         };
         if let Err(err) = res {
@@ -2356,7 +2341,7 @@ fn run_undo<R: BufRead, W: Write, E: Write>(
             continue;
         }
         manifest.entries.remove(agent.as_str());
-        if let Err(err) = save_manifest(env, &manifest) {
+        if let Err(err) = save_manifest_checked(env, &manifest, &mut manifest_snap, manifest_mode) {
             let _ = writeln!(stderr, "{CLI} setup permission --undo: {err}");
             write_error = true;
             break;
@@ -2393,12 +2378,12 @@ fn json_undo_report(mode: &str, items: &[UndoItem], undone: bool, has_error: boo
             UndoItem::Planned {
                 agent,
                 path,
+                backup_path,
                 action,
                 ..
             } => {
                 let status = match action {
                     UndoAction::RemoveFile => "remove",
-                    UndoAction::RestoreBackup { .. } => "restore_backup",
                     UndoAction::Rewrite { .. } => "remove_added",
                     UndoAction::Noop => "noop",
                 };
@@ -2406,6 +2391,7 @@ fn json_undo_report(mode: &str, items: &[UndoItem], undone: bool, has_error: boo
                     "agent": agent.as_str(),
                     "path": path.to_string_lossy(),
                     "status": status,
+                    "backup_kept": backup_path,
                 })
             }
         })
