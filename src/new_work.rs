@@ -875,39 +875,84 @@ pub(crate) fn start(
     env: &Env,
     patience: &mut Patience,
 ) -> Result<Started, Failed> {
-    // Without `--role`, keep exact `origin/main` check order (agent before name/branch/base).
-    if request.role.is_none() {
+    // Without `--role`, keep exact `origin/main` check order:
+    // agent -> worktree name -> branch -> base -> agent_catalog -> session_name -> prompt -> git check-ref-format.
+    let checked = if request.role.is_none() {
         let name = request.agent.as_deref().unwrap_or(AGENTS[0]);
-        Agent::parse(name)
+        let agent = Agent::parse(name)
             .ok_or_else(|| format!("unknown agent {name:?}. Supported: {}.", AGENTS.join(", ")))?;
-    }
-    // Offline checks run before `profile.current`, `git`, or any mutating RPC.
-    discover::validate_worktree_name(&request.name)?;
-    let branch = request.branch.as_deref().unwrap_or(&request.name);
-    if branch.starts_with('-') {
-        return Err(format!("{branch:?} is not a valid branch name.").into());
-    }
-    if let Some(base) = &request.base {
-        discover::validate_git_ref("base", base)?;
-    }
-    let prompt = check_offline_agent_inputs(
-        request.role.as_deref(),
-        request.agent.as_deref(),
-        request.model.as_deref(),
-        request.effort.as_deref(),
-        request.session_name.as_deref(),
-        request.prompt.as_deref(),
-        request.prompt_file.as_deref(),
-    )?;
-    let selection = resolve_selection(
-        request.role.as_deref(),
-        request.agent.as_deref(),
-        request.model.as_deref(),
-        request.effort.as_deref(),
-        env,
-        patience,
-    )?;
-    let checked = check(request, selection, prompt, &env.catalog)?;
+        discover::validate_worktree_name(&request.name)?;
+        let branch = request.branch.as_deref().unwrap_or(&request.name);
+        if branch.starts_with('-') {
+            return Err(format!("{branch:?} is not a valid branch name.").into());
+        }
+        if let Some(base) = &request.base {
+            discover::validate_git_ref("base", base)?;
+        }
+        let validation = crate::agent_catalog::validate(
+            agent.name(),
+            request.model.as_deref(),
+            request.effort.as_deref(),
+            &env.catalog,
+        )?;
+        if let Some(name) = request.session_name.as_deref() {
+            crate::pane_name::checked(name)?;
+        }
+        let prompt = match (request.prompt.as_deref(), request.prompt_file.as_deref()) {
+            (Some(_), Some(_)) => return Err("give --prompt or --prompt-file, not both.".into()),
+            (Some(text), None) => Some(text.to_owned()),
+            (None, Some(file)) => Some(read_prompt(file)?),
+            (None, None) => None,
+        };
+        if let Some(prompt) = &prompt {
+            check_prompt(agent, prompt)?;
+        }
+        let valid = Command::new("git")
+            .args(["check-ref-format", &format!("refs/heads/{branch}")])
+            .status()
+            .map_err(|e| format!("cannot run git: {e}"))?;
+        if !valid.success() {
+            return Err(format!("{branch:?} is not a valid branch name.").into());
+        }
+        Checked {
+            agent,
+            model: request.model.clone(),
+            effort: request.effort.clone(),
+            role: None,
+            pinned_profile_id: None,
+            branch: branch.to_owned(),
+            prompt,
+            warnings: validation.warnings,
+        }
+    } else {
+        // With `--role`, run offline checks before `profile.current`, `git`, or any mutating RPC.
+        discover::validate_worktree_name(&request.name)?;
+        let branch = request.branch.as_deref().unwrap_or(&request.name);
+        if branch.starts_with('-') {
+            return Err(format!("{branch:?} is not a valid branch name.").into());
+        }
+        if let Some(base) = &request.base {
+            discover::validate_git_ref("base", base)?;
+        }
+        let prompt = check_offline_agent_inputs(
+            request.role.as_deref(),
+            request.agent.as_deref(),
+            request.model.as_deref(),
+            request.effort.as_deref(),
+            request.session_name.as_deref(),
+            request.prompt.as_deref(),
+            request.prompt_file.as_deref(),
+        )?;
+        let selection = resolve_selection(
+            request.role.as_deref(),
+            request.agent.as_deref(),
+            request.model.as_deref(),
+            request.effort.as_deref(),
+            env,
+            patience,
+        )?;
+        check(request, selection, prompt, &env.catalog)?
+    };
     let pin = |mut params: Value| {
         if let Some(id) = &checked.pinned_profile_id {
             params["profile_id"] = json!(id);
@@ -1299,6 +1344,25 @@ fn resolve_existing_cwd(raw: &str) -> Result<PathBuf, String> {
     Ok(cwd)
 }
 
+/// Validates `--cwd` and canonicalizes absolute/`~` paths once. Relative paths
+/// stay `None` so `tab.open` resolves them against `workspace.folder.or(HOME)`.
+fn validate_and_resolve_tab_cwd(raw: &str) -> Result<Option<PathBuf>, String> {
+    if raw.trim().is_empty() {
+        return Err("missing or empty --cwd: give an existing directory.".into());
+    }
+    if raw != raw.trim() {
+        return Err(format!(
+            "cwd {raw:?} has leading or trailing whitespace and cannot be passed safely to tab.open."
+        ));
+    }
+    let is_relative = raw != "~" && !raw.starts_with("~/") && !raw.starts_with('/');
+    if is_relative {
+        Ok(None)
+    } else {
+        Ok(Some(resolve_existing_cwd(raw)?))
+    }
+}
+
 /// Starts an interactive agent in an existing folder (#494).
 pub fn open_in_folder(request: &TabOpenRequest, env: &Env) -> Result<OpenedAgentTab, String> {
     start_in_folder(request, env, &mut Patience::default()).map_err(|failed| failed.to_string())
@@ -1318,7 +1382,7 @@ pub(crate) fn start_in_folder(
     }
     // Without `--role`, keep exact `origin/main` order and require `--agent`
     // (never auto-default to `claude`).
-    let (selection, prompt, warnings) = if request.role.is_none() {
+    let (selection, prompt, warnings, local_cwd) = if request.role.is_none() {
         let Some(agent_name) = request.agent.as_deref() else {
             return Err("'agent' or 'role' is required.".into());
         };
@@ -1354,7 +1418,8 @@ pub(crate) fn start_in_folder(
         if let Some(prompt) = &prompt {
             check_prompt(agent, prompt)?;
         }
-        (selection, prompt, validation.warnings)
+        let local_cwd = validate_and_resolve_tab_cwd(&request.cwd)?;
+        (selection, prompt, validation.warnings, local_cwd)
     } else {
         let prompt = check_offline_agent_inputs(
             request.role.as_deref(),
@@ -1365,22 +1430,9 @@ pub(crate) fn start_in_folder(
             request.prompt.as_deref(),
             request.prompt_file.as_deref(),
         )?;
-        // Reject bad cwd before querying `profile.current`.
-        if request.cwd.trim().is_empty() {
-            return Err("missing or empty --cwd: give an existing directory.".into());
-        }
-        if request.cwd != request.cwd.trim() {
-            return Err(format!(
-                "cwd {:?} has leading or trailing whitespace and cannot be passed safely to tab.open.",
-                request.cwd
-            )
-            .into());
-        }
-        let is_relative =
-            request.cwd != "~" && !request.cwd.starts_with("~/") && !request.cwd.starts_with('/');
-        if !is_relative {
-            resolve_existing_cwd(&request.cwd)?;
-        }
+        // Resolve cwd ONCE before querying `profile.current` so a symlink flipped
+        // while waiting cannot redirect the launch to another folder.
+        let local_cwd = validate_and_resolve_tab_cwd(&request.cwd)?;
         let selection = resolve_selection(
             request.role.as_deref(),
             request.agent.as_deref(),
@@ -1395,28 +1447,7 @@ pub(crate) fn start_in_folder(
             prompt.as_deref(),
             &env.catalog,
         )?;
-        (selection, prompt, warnings)
-    };
-    if request.cwd.trim().is_empty() {
-        return Err("missing or empty --cwd: give an existing directory.".into());
-    }
-    if request.cwd != request.cwd.trim() {
-        return Err(format!(
-            "cwd {:?} has leading or trailing whitespace and cannot be passed safely to tab.open.",
-            request.cwd
-        )
-        .into());
-    }
-    // Absolute and `~` paths are validated and canonicalized locally before any
-    // RPC. Relative paths go straight to `tab.open` so the window selects the
-    // workspace once (preserving integer index vs. name and avoiding focus
-    // races) and resolves against `workspace.folder.or(HOME)`.
-    let is_relative =
-        request.cwd != "~" && !request.cwd.starts_with("~/") && !request.cwd.starts_with('/');
-    let local_cwd = if is_relative {
-        None
-    } else {
-        Some(resolve_existing_cwd(&request.cwd)?)
+        (selection, prompt, warnings, local_cwd)
     };
     let agent = selection.agent;
     let args = agent.build_args(
