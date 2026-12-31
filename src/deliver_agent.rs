@@ -89,14 +89,17 @@ pub(crate) fn is_shell_name(name: &[u8]) -> bool {
 /// `agents`.
 fn match_agent(agents: &'static [Agent], group: u32, leader_name: &[u8]) -> Option<&'static Agent> {
     let is = |agent: &&Agent, name: &[u8]| agent.names.contains(&name);
-    agents.iter().find(|agent| is(agent, leader_name)).or_else(|| {
-        let below = |agent: &&Agent| {
-            let wraps = agent.wrappers.contains(&leader_name);
-            let mut names = wraps.then(|| members(group)).into_iter().flatten();
-            names.any(|member| name(member).is_some_and(|name| is(agent, &name)))
-        };
-        agents.iter().find(below)
-    })
+    agents
+        .iter()
+        .find(|agent| is(agent, leader_name))
+        .or_else(|| {
+            let below = |agent: &&Agent| {
+                let wraps = agent.wrappers.contains(&leader_name);
+                let mut names = wraps.then(|| members(group)).into_iter().flatten();
+                names.any(|member| name(member).is_some_and(|name| is(agent, &name)))
+            };
+            agents.iter().find(below)
+        })
 }
 
 /// Classifies the foreground process of `shell`.

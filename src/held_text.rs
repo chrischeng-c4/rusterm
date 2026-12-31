@@ -369,8 +369,7 @@ impl Rusterm {
         // Once the user has dismissed the notice or typed something, it is a
         // plain shell. A report of an earlier Claude does not make it one.
         if let Some(refusal) = self.refusal(tab_id, tab.live) {
-            let used =
-                user_keys > refusal.user_keys_before || notice.is_some_and(|n| n.dismissed);
+            let used = user_keys > refusal.user_keys_before || notice.is_some_and(|n| n.dismissed);
             let fresh = match refusal.old_report {
                 true => has_fresh_agent(tab, &live, refusal.old_job),
                 false => live.reports(),
@@ -1925,7 +1924,10 @@ while (1) {{
         // While awaited, the stale cached lock must not mark the tab Ready or
         // start typing `held(1030)` into the shell.
         state.0.with(|h| {
-            assert!(!h.texts_are_due(&sessions), "stale cached agy lock became due");
+            assert!(
+                !h.texts_are_due(&sessions),
+                "stale cached agy lock became due"
+            );
             assert!(
                 h.awaited.get(&id).unwrap().typing.is_none(),
                 "stale cached agy lock started typing"
@@ -2018,9 +2020,6 @@ while (1) {{
         );
         // One real user keypress must still lift the refusal.
         live.transport().write_user(b"l").unwrap();
-        assert_eq!(
-            state.0.with(|h| h.text_for(&id, &sessions)),
-            TextFor::Goes
-        );
+        assert_eq!(state.0.with(|h| h.text_for(&id, &sessions)), TextFor::Goes);
     }
 }
