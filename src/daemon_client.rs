@@ -1055,7 +1055,7 @@ impl DaemonClient {
         expect_ok(self.request(DaemonRequest::WriteCheckedSteps { id, steps: encoded })?)
     }
 
-    pub fn write_human_command_steps(
+    pub(crate) fn write_human_command_steps(
         &self,
         id: SessionId,
         steps: &[(Duration, Vec<u8>)],
@@ -1828,6 +1828,63 @@ impl SessionTransport for DaemonSessionTransport {
         }
         done(typed && written.is_ok());
         written
+    }
+
+    fn write_human_command_checked(
+        &self,
+        _size: usize,
+        make: MakeSteps,
+        done: SentDone,
+    ) -> io::Result<()> {
+        let screen = match self.client.snapshot(self.id) {
+            Ok(screen) => Arc::new(screen),
+            Err(err) => {
+                done(false);
+                return Err(err);
+            }
+        };
+        let state = match self.client.program_status(self.id) {
+            Ok(state) => state,
+            Err(err) => {
+                done(false);
+                return Err(err);
+            }
+        };
+        let scrolled = screen.scroll_offset > 0;
+        let steps = make(&Now {
+            screen,
+            exit: state.exit,
+            status: state.status,
+            typed: state.user_input_seq,
+        });
+        if steps.is_empty() {
+            done(false);
+            return Ok(());
+        }
+        let info = match self.client.hello(DAEMON_PROTOCOL_VERSION) {
+            Ok(info) => info,
+            Err(err) => {
+                done(false);
+                return Err(err);
+            }
+        };
+        if !info.supports_human_command_steps {
+            done(false);
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "daemon does not support WriteHumanCommandSteps",
+            ));
+        }
+        let result = match self.client.write_human_command_steps(self.id, &steps) {
+            Ok(HumanCommandWriteOutcome::Sent) => Ok(()),
+            Ok(HumanCommandWriteOutcome::RefusedZero(message)) => Err(io::Error::other(message)),
+            Err(err) => Err(err),
+        };
+        if result.is_ok() && scrolled {
+            self.scroll_to_bottom();
+        }
+        done(result.is_ok());
+        result
     }
 
     fn deliver(&self, message: Message) -> Answer {
