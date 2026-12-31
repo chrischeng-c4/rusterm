@@ -120,25 +120,33 @@ Out of scope until the owner decides: local clean-up commands (`git branch -D`,
   schema (`permissions` not an object, or `allow`/`ask`/`deny` containing
   non-strings) are left untouched with a clear error, while the other agents are
   still processed.
-- Codex `.rules` files are validated using the installed `codex` binary itself
+- Codex `--undo` removes only Rusterm's own recorded lines (and the managed
+  header when Rusterm added it and no Rusterm-managed lines remain) and does
+  **not** require `codex` or call `codex execpolicy check`. It deletes the file
+  only if Rusterm created it and nothing else remains in it.
+- Codex apply validates the file using the installed `codex` binary itself
   (`codex execpolicy check --rules <file> -- true` with an isolated temporary
   `HOME` and `CODEX_HOME`), for both the existing file (if present) and the
   candidate output file (before writing). If `codex` rejects a file or cannot
   be asked, the file is left untouched and an error is reported.
+- Switching `CODEX_HOME` and running setup again keeps separate manifest entries
+  (one entry per file path) so earlier paths remain undoable.
 - Before every write or delete — including the manifest file itself — the
   command re-reads the file and compares existence, device, inode, mode, and
   SHA-256 checksum against what was planned. If anything differs, it stops for
   that file and says so.
 - On apply, the manifest entry is saved **before** the settings file is written.
-  If writing the settings file fails afterward, the recorded entry remains so
-  `--undo` can clean up anything that landed, without rollback logic.
+  If writing the settings file fails right after, the command attempts to
+  restore the previous manifest entry so it does not claim rules that were never
+  added. If a crash leaves a stale entry anyway, `--undo` with nothing to remove
+  clears that entry so rules the user adds later are never removed.
 - Writes are atomic (temp file in the same directory, sync, preserve current
   Unix permission bits `0o777`, rename). Special permission bits, ACLs, and
   extended attributes are not copied on rename. JSON object key order is
   normalized when a JSON file is rewritten; rule array order is preserved.
 - Codex `--undo` preserves existing line endings (CRLF/LF and missing trailing
   newline) and removes the managed header line when this command added it and no
-  Rusterm-managed rules remain.
+  Rusterm-managed rules remain. It needs no check by `codex`.
 - An agent whose binary is not found on `PATH` is named and skipped.
 - Already-complete files are left untouched on a second run.
 
