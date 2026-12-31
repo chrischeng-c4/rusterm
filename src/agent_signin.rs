@@ -8,8 +8,30 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
+
+/// Sets its shared cancellation flag to `true` when dropped, so closing a
+/// dialog, removing a profile, or dropping the window cancels running checks.
+pub(crate) struct CancelOnDrop(Arc<AtomicBool>);
+
+impl CancelOnDrop {
+    pub(crate) fn new() -> (Self, Arc<AtomicBool>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        (Self(Arc::clone(&flag)), flag)
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
 
 use crate::agent_catalog::AgentKind;
 use crate::profiles::Binding;
@@ -137,26 +159,86 @@ pub fn find_agent(agent: AgentKind) -> Option<PathBuf> {
     find_agent_in(agent, &default_search_dirs())
 }
 
+const AGY_NOT_SIGNED_IN: &str = "Error: not signed in; run 'agy login' to sign in";
+const CODEX_NOT_SIGNED_IN: &str = "Not logged in";
+
 fn agy_signed_in(text: &str) -> bool {
     text.lines().any(|line| {
         let trimmed = line.trim();
-        trimmed.starts_with("Signed in as ") || trimmed == "Signed in"
+        trimmed
+            .strip_prefix("Signed in as ")
+            .is_some_and(|rest| !rest.is_empty())
+            || trimmed == "Signed in"
     })
 }
 
 fn agy_not_signed_in(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("not signed in") && !lower.contains("could not verify")
+    text.lines().any(|line| line.trim() == AGY_NOT_SIGNED_IN)
+}
+
+fn agy_unclear(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("could not verify")
 }
 
 fn codex_signed_in(text: &str) -> bool {
     text.lines()
-        .any(|line| line.trim().starts_with("Logged in"))
+        .any(|line| line.trim().starts_with("Logged in using "))
 }
 
 fn codex_not_signed_in(text: &str) -> bool {
-    text.lines()
-        .any(|line| line.trim().starts_with("Not logged in"))
+    text.lines().any(|line| line.trim() == CODEX_NOT_SIGNED_IN)
+}
+
+/// Captures `(pid, start_sec, start_usec)` for safe exit polling without PID-reuse confusion.
+pub(crate) fn process_identity(pid: u32) -> Option<(u32, u64, u64)> {
+    let info = bsd_info(pid as libc::c_int)?;
+    if info.pbi_status == libc::SZOMB {
+        return None;
+    }
+    Some((pid, info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
+fn bsd_info(pid: libc::c_int) -> Option<libc::proc_bsdinfo> {
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: zeroed `proc_bsdinfo` is valid and its exact size is passed.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let got = libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            std::ptr::addr_of_mut!(info).cast(),
+            size,
+        );
+        (got == size).then_some(info)
+    }
+}
+
+/// Waits until the process identified by `id` has exited (or becomes a zombie /
+/// is replaced by another PID). Returns `false` if cancelled or `limit` expires.
+pub(crate) fn wait_for_process_exit(
+    id: (u32, u64, u64),
+    limit: Duration,
+    cancel: &AtomicBool,
+) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let still_running = bsd_info(id.0 as libc::c_int).is_some_and(|info| {
+            info.pbi_status != libc::SZOMB
+                && info.pbi_start_tvsec == id.1
+                && info.pbi_start_tvusec == id.2
+        });
+        if !still_running {
+            return true;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
 }
 
 /// Converts a check command's exit status and output into a [`CheckOutcome`].
@@ -189,7 +271,10 @@ pub fn classify_output(
         AgentKind::Agy => {
             let signed_in = agy_signed_in(stdout) || agy_signed_in(stderr);
             let signed_out = agy_not_signed_in(stdout) || agy_not_signed_in(stderr);
-            if exit_ok && signed_in && !signed_out {
+            let unclear = agy_unclear(stdout) || agy_unclear(stderr);
+            if unclear || (signed_in && signed_out) {
+                CheckOutcome::NOT_KNOWN
+            } else if exit_ok && signed_in {
                 CheckOutcome::SIGNED_IN
             } else if !exit_ok && signed_out {
                 CheckOutcome::SIGNED_OUT
@@ -200,7 +285,9 @@ pub fn classify_output(
         AgentKind::Codex => {
             let signed_in = codex_signed_in(stdout) || codex_signed_in(stderr);
             let signed_out = codex_not_signed_in(stdout) || codex_not_signed_in(stderr);
-            if exit_ok && signed_in && !signed_out {
+            if signed_in && signed_out {
+                CheckOutcome::NOT_KNOWN
+            } else if exit_ok && signed_in {
                 CheckOutcome::SIGNED_IN
             } else if !exit_ok && signed_out {
                 CheckOutcome::SIGNED_OUT

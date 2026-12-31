@@ -38,7 +38,7 @@
 | 狀態文字 | 色點 | 意義與按鈕 |
 | --- | --- | --- |
 | `… · Signed in` | 綠 | 結束碼 0 且輸出符合預期。Claude 的 `authMethod` 或 `configDirectory` 不符時改列為 `Not known`。`agy`／Codex 的 **Sign in** 停用。 |
-| `… · Not signed in` | 琥珀 | 只有明確答案才算未登入：`claude` JSON 為 `loggedIn: false`、`agy` 輸出 `not signed in`、`codex` 輸出 `Not logged in`。Claude **Sign out** 停用。兩個以上 Profile 時，`agy`／Codex 下方顯示 `Signs in for all profiles`。 |
+| `… · Not signed in` | 琥珀 | 只有明確的完整實測回答才算未登入：`claude` JSON 為 `loggedIn: false`、`agy` 為 `Error: not signed in; run 'agy login' to sign in`、`codex` 為 `Not logged in`；stdout 與 stderr 互相矛盾時改列為 `Not known`。Claude **Sign out** 停用。兩個以上 Profile 時，`agy`／Codex 下方顯示 `Signs in for all profiles`。 |
 | `… · Program not found` | 紅 | 找不到可執行檔。下方顯示 `Install <cmd> or add it to PATH.`，**Sign in** 停用。 |
 | `… · Not known` | 琥珀 | 逾時、啟動失敗、離線（例如 `agy` 斷網時結束碼也是 1）、無法理解的輸出，或 Claude 驗證方式／資料夾不符。下方顯示 `No clear answer. Check the network.`（不符時顯示 `Authentication differs from this tab.` 並在底部保留完整說明）。**Sign in** 可按但非主按鈕。 |
 | `… · Checking…` | 藍 | 該代理背景檢查中，該列按鈕停用；其他列仍可操作。 |

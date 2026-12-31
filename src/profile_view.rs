@@ -2,7 +2,9 @@
 //! an API key string. A login PTY is never inserted into a workspace.
 use super::*;
 use crate::agent_catalog::AgentKind;
-use crate::agent_signin::{check_agent, login_options, CheckOutcome, SignInEnv, SignInState};
+use crate::agent_signin::{
+    check_agent, login_options, CancelOnDrop, CheckOutcome, SignInEnv, SignInState,
+};
 use crate::auth::Job;
 use crate::hive_view::{button, short};
 use crate::inspector::{fitted, width_of};
@@ -10,7 +12,7 @@ use crate::look::*;
 use crate::names::CLI;
 use crate::view::{group, inline, medium, mono, pad, spacer, text, V};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use surface::{Align, Color, Corners, Insets, Length, Node, Role, Style};
 use surface_app::{CursorStyle, ModalDismissal, Roving, View};
@@ -45,6 +47,7 @@ pub(crate) struct Panel {
     shared_signin: [Option<CheckOutcome>; 2],
     shared_gen: [u64; 2],
     shared_in_flight: [Option<u64>; 2],
+    shared_cancel: [Option<CancelOnDrop>; 2],
     /// Which agents were already checked during this opening of settings.
     fresh_claude: HashSet<String>,
     fresh_shared: [bool; 2],
@@ -95,25 +98,49 @@ const fn agent_display(agent: AgentKind) -> &'static str {
 const MISMATCH_NOTE: &str =
     "Claude authentication differs from this tab. Check managed settings and credentials.";
 
+fn cancel_claude_check(p: &mut ProfileState) {
+    if p.claude_mutating {
+        return;
+    }
+    p.claude_cancel = None;
+    p.claude_gen = p.claude_gen.wrapping_add(1);
+    p.claude_in_flight = None;
+}
+
+fn cancel_shared_check(p: &mut Panel, idx: usize) {
+    p.shared_cancel[idx] = None;
+    p.shared_gen[idx] = p.shared_gen[idx].wrapping_add(1);
+    p.shared_in_flight[idx] = None;
+}
+
+pub(crate) fn cancel_all_checks(h: &mut Rusterm) {
+    for p in &mut h.profiles {
+        cancel_claude_check(p);
+    }
+    for idx in 0..2 {
+        cancel_shared_check(&mut h.panel, idx);
+    }
+}
+
 fn go(h: &mut Rusterm, page: Page) {
-    let p = &mut h.panel;
-    p.page = page;
-    p.removing = None;
-    p.note.clear();
-    p.error = false;
+    h.panel.page = page;
+    h.panel.removing = None;
+    h.panel.note.clear();
+    h.panel.error = false;
     match page {
         Page::Closed => {
-            if p.login.is_none() {
-                p.fresh_claude.clear();
-                p.fresh_shared = [false; 2];
+            if h.panel.login.is_none() {
+                h.panel.fresh_claude.clear();
+                h.panel.fresh_shared = [false; 2];
+                cancel_all_checks(h);
             }
         }
-        Page::New => p.name.clear(),
-        Page::Rename => p.name = h.profiles[h.profile_index].profile.name.clone(),
+        Page::New => h.panel.name.clear(),
+        Page::Rename => h.panel.name = h.profiles[h.profile_index].profile.name.clone(),
         Page::Copy => {
-            p.from = usize::from(h.profile_index == 0);
-            p.selected.clear();
-            p.filter.clear();
+            h.panel.from = usize::from(h.profile_index == 0);
+            h.panel.selected.clear();
+            h.panel.filter.clear();
         }
         Page::Settings => {
             start_checks_on_open(h);
@@ -759,6 +786,8 @@ fn copy_selected(state: Shared, ui: &Ui) -> Action {
         }
     })
 }
+const WAIT_LOGIN_EXIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn start_checks_on_open(h: &mut Rusterm) {
     if h.panel.tx.is_none() {
         return;
@@ -766,22 +795,28 @@ fn start_checks_on_open(h: &mut Rusterm) {
     let id = h.profile.id.clone();
     if !h.panel.fresh_claude.contains(&id) {
         h.panel.fresh_claude.insert(id.clone());
-        if h.claude_in_flight.is_none() {
-            start_check_for(h, id, AgentKind::Claude, false);
-        }
+        start_check_for(h, id, AgentKind::Claude, false);
     }
     for agent in [AgentKind::Agy, AgentKind::Codex] {
         let idx = shared_index(agent);
         if !h.panel.fresh_shared[idx] {
             h.panel.fresh_shared[idx] = true;
-            if h.panel.shared_in_flight[idx].is_none() {
-                start_check_for(h, h.profile.id.clone(), agent, false);
-            }
+            start_check_for(h, h.profile.id.clone(), agent, false);
         }
     }
 }
 
 fn start_check_for(h: &mut Rusterm, profile_id: String, agent: AgentKind, manual: bool) {
+    start_check_after_login(h, profile_id, agent, manual, None);
+}
+
+fn start_check_after_login(
+    h: &mut Rusterm,
+    profile_id: String,
+    agent: AgentKind,
+    manual: bool,
+    wait_for_exit: Option<(u32, u64, u64)>,
+) {
     let Some(tx) = h.panel.tx.clone() else {
         if manual {
             fail(h, "Unavailable in sample mode.");
@@ -790,13 +825,15 @@ fn start_check_for(h: &mut Rusterm, profile_id: String, agent: AgentKind, manual
     };
     let search_dirs = h.panel.sign_in_env.search_dirs.clone();
     let timeout = h.panel.sign_in_env.timeout;
+    let (handle, cancel) = CancelOnDrop::new();
     let (reply_profile, generation, binding) = if agent == AgentKind::Claude {
         let Some(p) = h.profiles.iter_mut().find(|p| p.profile.id == profile_id) else {
             return;
         };
-        p.claude_gen = p.claude_gen.wrapping_add(1);
+        cancel_claude_check(p);
         let gen = p.claude_gen;
         p.claude_in_flight = Some(gen);
+        p.claude_cancel = Some(handle);
         let mut binding = p.profile.binding();
         if !p.profile.native() {
             binding.auth_source = AuthSource::OAuth;
@@ -804,9 +841,10 @@ fn start_check_for(h: &mut Rusterm, profile_id: String, agent: AgentKind, manual
         (Some(profile_id), gen, binding)
     } else {
         let idx = shared_index(agent);
-        h.panel.shared_gen[idx] = h.panel.shared_gen[idx].wrapping_add(1);
+        cancel_shared_check(&mut h.panel, idx);
         let gen = h.panel.shared_gen[idx];
         h.panel.shared_in_flight[idx] = Some(gen);
+        h.panel.shared_cancel[idx] = Some(handle);
         (None, gen, Binding::default())
     };
     if manual {
@@ -817,8 +855,18 @@ fn start_check_for(h: &mut Rusterm, profile_id: String, agent: AgentKind, manual
         h.panel.error = false;
     }
     std::thread::spawn(move || {
-        let cancel = AtomicBool::new(false);
-        let outcome = check_agent(agent, &binding, &search_dirs, timeout, &cancel);
+        let outcome = if let Some(proc_id) = wait_for_exit {
+            if crate::agent_signin::wait_for_process_exit(proc_id, WAIT_LOGIN_EXIT_LIMIT, &cancel) {
+                check_agent(agent, &binding, &search_dirs, timeout, &cancel)
+            } else {
+                CheckOutcome::NOT_KNOWN
+            }
+        } else {
+            check_agent(agent, &binding, &search_dirs, timeout, &cancel)
+        };
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
         tx.send(Reply::Check {
             profile_id: reply_profile,
             agent,
@@ -848,13 +896,15 @@ fn auth_job(h: &mut Rusterm, method: AuthSource, job: Job) {
         h.key_in_flight = Some(h.key_gen);
         h.key_gen
     } else {
-        if h.claude_in_flight.is_some() {
+        if h.claude_mutating {
             return;
         }
-        h.claude_gen = h.claude_gen.wrapping_add(1);
-        h.claude_in_flight = Some(h.claude_gen);
-        h.claude_mutating = removed;
-        h.claude_gen
+        cancel_claude_check(&mut h.profiles[h.profile_index]);
+        let p = &mut h.profiles[h.profile_index];
+        p.claude_gen = p.claude_gen.wrapping_add(1);
+        p.claude_in_flight = Some(p.claude_gen);
+        p.claude_mutating = removed;
+        p.claude_gen
     };
     h.panel.note = "Checking Claude Code…".into();
     h.panel.error = false;
@@ -872,7 +922,7 @@ fn auth_job(h: &mut Rusterm, method: AuthSource, job: Job) {
                     &mut cmd,
                     &[],
                     std::time::Duration::from_secs(12),
-                    &AtomicBool::new(false),
+                    &std::sync::atomic::AtomicBool::new(false),
                     |_, _| {},
                 )?;
                 if data.status.success() {
@@ -918,6 +968,7 @@ pub(crate) fn receive(h: &mut Rusterm, reply: Reply) {
                     return;
                 }
                 p.claude_in_flight = None;
+                p.claude_cancel = None;
                 p.claude_signin = Some(outcome);
                 p.oauth_verified = match outcome.state {
                     SignInState::SignedIn => Some(true),
@@ -938,6 +989,7 @@ pub(crate) fn receive(h: &mut Rusterm, reply: Reply) {
                     return;
                 }
                 h.panel.shared_in_flight[idx] = None;
+                h.panel.shared_cancel[idx] = None;
                 h.panel.shared_signin[idx] = Some(outcome);
                 true
             };
@@ -1033,18 +1085,16 @@ fn login(state: Shared, ui: &Ui, agent: AgentKind) -> Action {
         match login_options(agent, &binding, &dirs).and_then(|o| s.open_tty(o, SessionId::MAX)) {
             Ok(t) => {
                 state.1.update(|h| {
-                    // Invalidate any check that started before this sign-in.
+                    // Cancel and invalidate any check that started before this sign-in.
                     if agent == AgentKind::Claude {
                         if let Some(p) = h.profiles.iter_mut().find(|p| p.profile.id == profile_id)
                         {
-                            p.claude_gen = p.claude_gen.wrapping_add(1);
-                            p.claude_in_flight = None;
+                            cancel_claude_check(p);
                             p.claude_mutating = false;
                         }
                     } else {
                         let idx = shared_index(agent);
-                        h.panel.shared_gen[idx] = h.panel.shared_gen[idx].wrapping_add(1);
-                        h.panel.shared_in_flight[idx] = None;
+                        cancel_shared_check(&mut h.panel, idx);
                     }
                     h.panel.login = t.live;
                     h.panel.login_agent = Some((profile_id, agent));
@@ -1060,6 +1110,13 @@ fn login(state: Shared, ui: &Ui, agent: AgentKind) -> Action {
 
 pub(crate) fn finish_login(state: Shared, s: &Sessions, _success: bool) {
     let id = state.0.with(|h| h.panel.login);
+    let wait_for_exit = id.and_then(|id| {
+        let live = s.live(id)?;
+        if live.exit().is_some() {
+            return None;
+        }
+        crate::agent_signin::process_identity(live.pid()?)
+    });
     if let Some(id) = id {
         s.hard_close(id);
     }
@@ -1068,11 +1125,12 @@ pub(crate) fn finish_login(state: Shared, s: &Sessions, _success: bool) {
         let who = h.panel.login_agent.take();
         go(h, Page::Settings);
         // The follow-up check decides the state, never the exit code of login.
+        // When cancelled, it waits off the UI thread for the login process to exit.
         if let Some((profile_id, agent)) = who {
-            start_check_for(h, profile_id, agent, true);
+            start_check_after_login(h, profile_id, agent, true, wait_for_exit);
         } else {
             let profile_id = h.profile.id.clone();
-            start_check_for(h, profile_id, AgentKind::Claude, true);
+            start_check_after_login(h, profile_id, AgentKind::Claude, true, wait_for_exit);
         }
     });
     s.show(state.0.with(Rusterm::shown_live))

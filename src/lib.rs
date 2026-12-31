@@ -4618,7 +4618,10 @@ fn view_of(
             let end = Instant::now() + resume_look::AT_THE_END;
             sessions.flush();
             resume_look::last_answers((state, set_state), sessions, end);
-            set_state.update(|h| h.tabs_end(true));
+            set_state.update(|h| {
+                profile_view::cancel_all_checks(h);
+                h.tabs_end(true);
+            });
             return CloseDecision::Allow;
         }
         let daemon_connected = sessions.is_daemon_connected();

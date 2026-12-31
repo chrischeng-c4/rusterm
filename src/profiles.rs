@@ -150,6 +150,7 @@ pub struct ProfileState {
     pub(crate) claude_signin: Option<crate::agent_signin::CheckOutcome>,
     pub(crate) claude_gen: u64,
     pub(crate) claude_in_flight: Option<u64>,
+    pub(crate) claude_cancel: Option<crate::agent_signin::CancelOnDrop>,
     pub(crate) claude_mutating: bool,
     pub(crate) key_gen: u64,
     pub(crate) key_in_flight: Option<u64>,

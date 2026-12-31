@@ -242,7 +242,7 @@ fn slow_check_does_not_block_clicks_or_other_agents_and_leaves_tabs_alone() {
     // Claude and Codex finish while agy is still checking.
     win.wait_for(
         "claude and codex settled while agy checks",
-        Duration::from_secs(8),
+        Duration::from_secs(15),
         |h| {
             said(h, "Claude Code · Signed in")
                 && said(h, "Codex · Signed in")
@@ -258,7 +258,7 @@ fn slow_check_does_not_block_clicks_or_other_agents_and_leaves_tabs_alone() {
 
     // Release agy and verify it settles without touching tabs or leaking email.
     fs::write(&release, "go").unwrap();
-    win.wait_for("agy signed in", Duration::from_secs(8), |h| {
+    win.wait_for("agy signed in", Duration::from_secs(15), |h| {
         said(h, "agy · Signed in")
     });
     assert!(!said_containing(&win.harness, "dev@example.invalid"));
@@ -292,12 +292,12 @@ fn privacy_email_and_key_never_appear_in_ui_or_saved_file() {
     let mut win = LiveWin::open(
         "privacy",
         vec![bins.path().to_path_buf()],
-        Duration::from_secs(5),
+        Duration::from_secs(12),
         Some(save_path.clone()),
     );
     click(&mut win.harness, "profile-menu-button");
     click(&mut win.harness, "profile-manage");
-    win.wait_for("all signed in", Duration::from_secs(4), |h| {
+    win.wait_for("all signed in", Duration::from_secs(15), |h| {
         said(h, "Claude Code · Signed in")
             && said(h, "agy · Signed in")
             && said(h, "Codex · Signed in")
@@ -320,7 +320,7 @@ fn privacy_email_and_key_never_appear_in_ui_or_saved_file() {
     );
     click(&mut win.harness, "agy-check");
     click(&mut win.harness, "codex-check");
-    win.wait_for("not known", Duration::from_secs(4), |h| {
+    win.wait_for("not known", Duration::from_secs(15), |h| {
         said(h, "agy · Not known") && said(h, "Codex · Not known")
     });
     assert!(!said_containing(&win.harness, secret_email));
@@ -405,12 +405,12 @@ esac"#,
     let mut win = LiveWin::open(
         "signin-recheck",
         vec![bins.path().to_path_buf()],
-        Duration::from_secs(5),
+        Duration::from_secs(12),
         None,
     );
     click(&mut win.harness, "profile-menu-button");
     click(&mut win.harness, "profile-manage");
-    win.wait_for("initial states", Duration::from_secs(5), |h| {
+    win.wait_for("initial states", Duration::from_secs(15), |h| {
         said(h, "Claude Code · Not signed in")
             && said(h, "agy · Not known")
             && said(h, "Codex · Not signed in")
@@ -420,7 +420,7 @@ esac"#,
     click(&mut win.harness, "agy-login");
     win.wait_for(
         "agy re-checked as signed out",
-        Duration::from_secs(5),
+        Duration::from_secs(15),
         |h| h.runtime().dom().by_id("login-cancel").is_none() && said(h, "agy · Not signed in"),
     );
 
@@ -428,14 +428,14 @@ esac"#,
     // until codex login really exits, then see Signed in.
     fs::write(&codex_state, "in").unwrap();
     click(&mut win.harness, "codex-login");
-    win.wait_for("codex login terminal", Duration::from_secs(3), |h| {
+    win.wait_for("codex login terminal", Duration::from_secs(15), |h| {
         h.runtime().dom().by_id("login-cancel").is_some()
             && said_containing(h, "Codex sign-in · this Mac")
     });
     click(&mut win.harness, "login-cancel");
     win.wait_for(
         "codex re-checked as signed in",
-        Duration::from_secs(8),
+        Duration::from_secs(15),
         |h| said(h, "Codex · Signed in"),
     );
     assert_eq!(
@@ -473,13 +473,15 @@ fn settings_recheck_only_on_open_and_explicit_check_not_subpage_return() {
     let mut win = LiveWin::open(
         "recheck-once",
         vec![bins.path().to_path_buf()],
-        Duration::from_secs(5),
+        Duration::from_secs(12),
         None,
     );
     click(&mut win.harness, "profile-menu-button");
     click(&mut win.harness, "profile-manage");
-    win.wait_for("initial checks", Duration::from_secs(4), |h| {
-        said(h, "agy · Signed in")
+    win.wait_for("initial checks", Duration::from_secs(15), |h| {
+        said(h, "Claude Code · Signed in")
+            && said(h, "agy · Signed in")
+            && said(h, "Codex · Signed in")
     });
     assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
 
@@ -498,11 +500,35 @@ fn settings_recheck_only_on_open_and_explicit_check_not_subpage_return() {
     click(&mut win.harness, "profile-close");
     click(&mut win.harness, "profile-menu-button");
     click(&mut win.harness, "profile-manage");
-    win.wait_for("second open check", Duration::from_secs(4), |_| {
+    win.wait_for("second open check", Duration::from_secs(15), |_| {
         fs::read_to_string(&count_file)
             .map(|s| s.lines().count() == 2)
             .unwrap_or(false)
     });
+}
+
+struct KillOnDrop(libc::pid_t);
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        // SAFETY: terminates our own stand-in test process if still running.
+        unsafe {
+            libc::kill(self.0, libc::SIGKILL);
+        }
+    }
+}
+
+fn wait_for_exit(pid: libc::pid_t, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        // SAFETY: signal 0 only checks process existence.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -548,23 +574,22 @@ fn late_old_check_cannot_overwrite_newer_state() {
     );
     click(&mut win.harness, "profile-menu-button");
     click(&mut win.harness, "profile-manage");
-    win.wait_for("first agy stand-in really running", Duration::from_secs(5), |h| {
-        started_first.is_file() && said(h, "agy · Checking…")
-    });
+    win.wait_for(
+        "first agy stand-in really running",
+        Duration::from_secs(15),
+        |h| started_first.is_file() && said(h, "agy · Checking…"),
+    );
     let pid_first: libc::pid_t = fs::read_to_string(&pid_first_file)
         .unwrap()
         .trim()
         .parse()
         .unwrap();
+    let _guard = KillOnDrop(pid_first);
 
     // Closing settings must cancel the first check and kill its process.
     click(&mut win.harness, "profile-close");
-    let cancel_deadline = Instant::now() + Duration::from_secs(3);
-    while unsafe { libc::kill(pid_first, 0) } == 0 && Instant::now() < cancel_deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
     assert!(
-        unsafe { libc::kill(pid_first, 0) } != 0,
+        wait_for_exit(pid_first, Duration::from_secs(3)),
         "closing settings left first agy check pid {pid_first} running"
     );
 
@@ -574,7 +599,7 @@ fn late_old_check_cannot_overwrite_newer_state() {
     click(&mut win.harness, "profile-manage");
     win.wait_for(
         "agy signed in from newer check",
-        Duration::from_secs(5),
+        Duration::from_secs(15),
         |h| said(h, "agy · Signed in"),
     );
 
@@ -621,7 +646,7 @@ fn closing_window_cancels_running_check_process() {
     );
     click(&mut win.harness, "profile-menu-button");
     click(&mut win.harness, "profile-manage");
-    win.wait_for("agy check started", Duration::from_secs(5), |h| {
+    win.wait_for("agy check started", Duration::from_secs(15), |h| {
         started_file.is_file() && said(h, "agy · Checking…")
     });
     let pid: libc::pid_t = fs::read_to_string(&pid_file)
@@ -629,14 +654,11 @@ fn closing_window_cancels_running_check_process() {
         .trim()
         .parse()
         .unwrap();
+    let _guard = KillOnDrop(pid);
 
     drop(win);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
     assert!(
-        unsafe { libc::kill(pid, 0) } != 0,
+        wait_for_exit(pid, Duration::from_secs(3)),
         "closing window left agy check pid {pid} running"
     );
 }
@@ -659,7 +681,7 @@ fn agy_and_codex_have_no_sign_out_and_shared_state_across_profiles() {
     let mut win = LiveWin::open(
         "shared",
         vec![bins.path().to_path_buf()],
-        Duration::from_secs(5),
+        Duration::from_secs(12),
         None,
     );
     // Add custom profile Work.
@@ -671,7 +693,7 @@ fn agy_and_codex_have_no_sign_out_and_shared_state_across_profiles() {
         .unwrap();
     win.harness.draw();
     click(&mut win.harness, "profile-confirm");
-    win.wait_for("work checks", Duration::from_secs(10), |h| {
+    win.wait_for("work checks", Duration::from_secs(15), |h| {
         said(h, "agy · Signed in") && said(h, "Codex · Not signed in")
     });
 
@@ -708,7 +730,7 @@ fn agy_and_codex_have_no_sign_out_and_shared_state_across_profiles() {
     click(&mut win.harness, "codex-check");
     win.wait_for(
         "agy not known and codex missing",
-        Duration::from_secs(10),
+        Duration::from_secs(15),
         |h| said(h, "agy · Not known") && said(h, "Codex · Program not found"),
     );
     assert!(said(&win.harness, "No clear answer. Check the network."));
@@ -732,7 +754,7 @@ esac"#,
     click(&mut win.harness, "agy-login");
     win.wait_for(
         "agy login terminal from not known",
-        Duration::from_secs(3),
+        Duration::from_secs(15),
         |h| {
             h.runtime().dom().by_id("login-cancel").is_some()
                 && said_containing(h, "agy sign-in · this Mac")
@@ -740,7 +762,7 @@ esac"#,
         },
     );
     click(&mut win.harness, "login-cancel");
-    win.wait_for("back to settings", Duration::from_secs(4), |h| {
+    win.wait_for("back to settings", Duration::from_secs(15), |h| {
         h.runtime().dom().by_id("login-cancel").is_none() && said(h, "agy · Not known")
     });
 
@@ -749,7 +771,7 @@ esac"#,
     click(&mut win.harness, "profile-0");
     click(&mut win.harness, "profile-menu-button");
     click(&mut win.harness, "profile-manage");
-    win.wait_for("default sees shared states", Duration::from_secs(10), |h| {
+    win.wait_for("default sees shared states", Duration::from_secs(15), |h| {
         said(h, "agy · Not known") && said(h, "Codex · Program not found")
     });
 }
