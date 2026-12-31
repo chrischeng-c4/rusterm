@@ -387,6 +387,32 @@ pub enum Agent {
     Codex,
 }
 
+/// Resolves `CODEX_HOME` to an absolute path before use or storage.
+/// Empty or missing values default to `<home>/.codex`; relative paths are
+/// joined against `cwd` so separate projects with `CODEX_HOME=.codex` get
+/// distinct manifest entries.
+pub fn resolve_codex_home(raw: Option<&OsStr>, home: &Path, cwd: &Path) -> PathBuf {
+    let Some(raw) = raw.filter(|v| !v.is_empty()) else {
+        return home.join(".codex");
+    };
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
+}
+
+fn effective_codex_home(env: &Env) -> PathBuf {
+    if env.codex_home.is_absolute() {
+        env.codex_home.clone()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&env.codex_home))
+            .unwrap_or_else(|_| env.codex_home.clone())
+    }
+}
+
 impl Agent {
     pub const ALL: [Agent; 3] = [Agent::Claude, Agent::Agy, Agent::Codex];
 
@@ -411,7 +437,7 @@ impl Agent {
         match self {
             Self::Claude => env.home.join(".claude/settings.json"),
             Self::Agy => env.home.join(".gemini/antigravity-cli/settings.json"),
-            Self::Codex => env.codex_home.join("rules/rusterm.rules"),
+            Self::Codex => effective_codex_home(env).join("rules/rusterm.rules"),
         }
     }
 
@@ -419,10 +445,11 @@ impl Agent {
         match self {
             Self::Claude | Self::Agy => env.home.clone(),
             Self::Codex => {
-                if env.codex_home.starts_with(&env.home) {
+                let codex_home = effective_codex_home(env);
+                if codex_home.starts_with(&env.home) {
                     env.home.clone()
                 } else {
-                    env.codex_home.clone()
+                    codex_home
                 }
             }
         }
@@ -2516,10 +2543,20 @@ pub(crate) fn run_cli<W: Write, E: Write>(
         return 1;
     };
     let home = PathBuf::from(home);
-    let codex_home = std::env::var_os("CODEX_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".codex"));
+    let raw_codex = std::env::var_os("CODEX_HOME");
+    let codex_home = match raw_codex.as_deref().filter(|v| !v.is_empty()) {
+        Some(raw) if Path::new(raw).is_relative() => {
+            let Ok(cwd) = std::env::current_dir() else {
+                let _ = writeln!(
+                    stderr,
+                    "Nothing was changed: CODEX_HOME is relative and current directory is unavailable."
+                );
+                return 1;
+            };
+            resolve_codex_home(Some(raw), &home, &cwd)
+        }
+        other => resolve_codex_home(other, &home, Path::new("")),
+    };
     let vars: Vec<(String, String)> = std::env::vars().collect();
     let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
     let caller = caller_from_env(&vars, terminal, ancestor_programs(), current_tab_program());
