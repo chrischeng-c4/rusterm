@@ -6,7 +6,7 @@ This document specifies the Tab Inspector, the right-hand panel that shows the s
 - **Planned**: no code yet. The text says what will be built.
 - **Open**: the issue and the code disagree, or a decision is still needed. Each open item is also reported to the console session.
 
-Profiles and the sign-in method are left out here. Profiles exist only in the open PR #66; they come after it.
+Profiles and the sign-in method are left out of this original spec; profiles shipped in merged PR #66.
 
 > **Approved.** The owner approved the six new artboards listed in section 10 on 2026-12-19. Condition: the top edge of the panel is at the level of the context row, as in the approved `Main-inspector`, and not lower as in the new artboards. The window code follows that rule.
 >
@@ -18,7 +18,7 @@ The panel part of #63 is in the code (`src/inspector.rs`). Where the sections be
 
 - **Done**: the panel (320 px), the button in the context row, `⌘I`, the close button, the status line with the elapsed time, the task, sub-tasks, changes, resources and Auto-Ask, the saved `inspector_open`, and the hiding below 60 columns. The elapsed time is `Session.status_since`; `Session.reported` says whether there is a report.
 - **Elapsed time after a re-attach**: `rustermd` keeps no time of the state change, so the time counts from the re-attach.
-- **Narrow window**: the panel shows from a window width of 1116 px at the default 13 px font. A cell is counted as 0.6 of the font size. Below that the button is off and `⌘I` does nothing.
+- **Narrow window**: the docked panel shows from a window width of 1116 px at the default 13 px font. A cell is counted as 0.6 of the font size. Below that, `⌘I` and the context row button open a temporary right-side overlay without resizing the PTY (#501, `src/inspector.rs`, `src/view.rs`, `src/lib.rs`).
 - **Context row**: it keeps the path (its start is cut when there is no room), the branch and the button. The program, the session name, the number of active commands, the process totals, the OSC 7501 state, task, progress and sub-tasks, and the Auto-Ask pill are in the panel. "Back to Terminal" is at the top of the telemetry panel. The lifecycle words at the right end are gone: the tab icon and the notices of the terminal area show the same.
 - **Auto-Ask** is in the panel of shell tabs too, because it is the way to the tab settings.
 - **Not done**: the polite live region of the status line (6.4). Surface has no API for it.
@@ -68,7 +68,7 @@ A shell tab changes to the agent content when an agent starts in it (#63, criter
 | **failed** | `State::Error` becomes `Status::Failed` | Red label with the task message | `Main-status-line`, `Main-agents-failed` (now on Archive), `Shell/Failed-agent` (title "Failed agent state") | Today. Inspector content of these two artboards not checked line by line |
 | **idle** | `State::Idle` becomes `Status::Idle` | Status line "Idle", no elapsed time | `Main-status-line` | Today for the state |
 | **no report** | The tab has no OSC 7501 report. Decided: no status line and no invented state. The panel shows the shell content, and a process that ended is shown by the terminal area as today | No status line | `Main-status-line` (state 8) | **Change**: today `shown_state` (`src/lib.rs:165`) gives `Status::Idle`, or `Status::Done` after a successful exit. The code must stop that |
-| **narrow window** | Decided: the terminal would get fewer than 60 columns at the current font size. The panel hides and the terminal keeps the width. No fixed window width is used. At 1280 px with the default font the panel is visible | Panel hidden. Context row with path, branch and the Inspector button, which is shown as not available | `Main-narrow` | Hiding **today** (`MIN_COLUMNS` = 60, `src/inspector.rs:45`). The button state: not checked |
+| **narrow window** | Decided: the terminal would get fewer than 60 columns at the current font size. The docked panel hides and the terminal keeps the width. No fixed window width is used. At 1280 px with the default font the panel is visible | Docked panel hidden; `#501` enables `⌘I` and the context row button to open a temporary right-side overlay without resizing the PTY (`src/inspector.rs`, `src/view.rs`, `src/lib.rs`) | `Main-narrow` (pre-`#501` historical artboard) | Hiding **today** (`MIN_COLUMNS` = 60, `src/inspector.rs:45`). Narrow overlay **today** (`#501`) |
 | **missing tool** | `gh` or `glab` is not installed: `Quiet(ToolMissing)` (#65, criterion 4) | One quiet line in the Overview, in the pull request section: "gh is not installed. Pull request status is unavailable." Not an error color | `Main-pr-line` (card 5) | **Today** (window part of #65) |
 | **offline** | No network, or the host does not answer | One quiet line, the rest of the panel keeps working: "No connection to the host. Pull request status is unavailable." | none new (same line as missing tool) | **Today**. Wording decided (see 3.2) |
 | **signed out** | `gh` or `glab` has no session for the host | One quiet line: "Not signed in to gh. Pull request status is unavailable." (`glab` for GitLab) | none new | **Today**. Wording decided (see 3.2) |
@@ -391,9 +391,9 @@ The file is `~/Library/Application Support/rusterm/workspaces.json` (README). `s
 - `SavedWorkspace` (`src/store.rs:117`): name, folder, tabs, sort, pins.
 - `SavedTab` (`src/store.rs:133`): `tab_id`, folder, pinned, `claude_session_id`, `session_name`, `last_status`, `task_summary`, feature overrides.
 
-### 5.2 Planned
+### 5.2 Other saved fields
 
-- **Inspector open or closed** (#63, criterion 5). Applied by the shared function of section 5.3. A new optional field in `Saved`, `inspector_open: bool`, with `#[serde(default, skip_serializing_if = ...)]`. This follows the pattern of `workspace_sort`. Because the field is optional, the file version does not need to change.
+- **Inspector open or closed** (#63, criterion 5). **Implemented** in `Saved.inspector_open` (`src/store.rs`, `src/lib.rs`) with `#[serde(default, skip_serializing_if = ...)]`. This follows the pattern of `workspace_sort`. Because the field is optional, the file version does not need to change.
 - **Session name** is already saved (`SavedTab.session_name`). The name typed in the field before the start is not saved (decided).
 - **Overview or Processes page** is not saved.
 
@@ -502,7 +502,7 @@ Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exis
 
 ## 8. Out of scope
 
-- Profiles and the sign-in method (PR #66). The Overview bottom row in #63 that holds the profile, the sign-in method and Auto-Ask is left out until #66 is merged.
+- Profiles and the sign-in method (shipped in merged PR #66; left out of this original spec).
 - Reading agent transcripts.
 - Model and context usage of agy. The rows MODEL, CONTEXT and COST of Claude Code are described in [context-usage.md](context-usage.md) (#209).
 - Full diff, the conversation, host-wide CPU or rush statistics.
@@ -531,7 +531,7 @@ Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exis
 - **Process walk**: command text and ports are read only while the page is open. The tree walk may keep running (3.1.2).
 - **Settings**: `Settings.glab_config` goes away. Rusterm asks `glab` whether it knows a host (3.2).
 - **Pull request contract**: the types of the module `src/pull_request.rs`. Cache 60 s, timeout 10 s, at least 2 s between requests, a wake callback, no polling (3.2).
-- **Profiles and sign-in**: out, they come after PR #66 (8).
+- **Profiles and sign-in**: out of this original spec; shipped in merged PR #66 (8).
 
 ### 9.2 Still open
 
@@ -564,5 +564,5 @@ New artboards, **approved by the owner on 2026-12-19** (added to the canvas in t
 - The same with a name that got a number: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Start-claude-numbered
 - Processes page: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-processes
 - Pull request section in the Overview, last, at 320 px, in six states (checks passing, failing, running, no checks, quiet line, and the pending or no-PR empty state): https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-pr-line
-- Narrow window with the panel hidden and the Inspector button shown as not available: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-narrow
+- Narrow window with the panel hidden and the Inspector button shown as not available (pre-`#501` historical artboard; see Folio `design-rusterm-ask-inspector-501` `v1` for the narrow overlay): https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-narrow
 - Status line in all states at 320 px (waiting for permission, reply and sign-in; running; done; failed; idle; no report): https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-status-line

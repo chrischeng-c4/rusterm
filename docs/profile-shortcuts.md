@@ -1,8 +1,8 @@
 # Profile shortcuts
 
-Issue: #218. Planned for 0.9.0 (#248). The keys and the version were decided by the owner on 2026-12-22.
+Issue: #218. Implemented (`src/profile_keys_tests.rs`). The keys and the version were decided by the owner on 2026-12-22.
 
-Design: [Profile switcher with shortcuts](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-profile-shortcuts), approved by the owner on 2026-12-22.
+Design: [Profile switcher with shortcuts](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-profile-shortcuts), approved by the owner on 2026-12-22 (historical Claude Design reference; active UI design now lives in Folio project `Rusterm Design`).
 
 ## Keys
 
