@@ -4,6 +4,11 @@
 //! 1. Opens a real `agy`, creates a conversation, and reads its conversation id from
 //!    `<REAL_HOME>/.gemini/antigravity-cli/presence/*.lock`.
 //! 2. Starts a fresh window whose saved tab holds that `agy` conversation as "Not started".
+//!    To let the test Rusterm find the real conversation without writing any Rusterm config or
+//!    workspace files under `REAL_HOME`, the test sets `HOME` to a temporary `test-home` inside
+//!    `CARGO_TARGET_TMPDIR` (restored on drop) containing symlinks only for
+//!    `.gemini/antigravity-cli/{conversations,presence}`, while the workspace file stays in the
+//!    temporary folder and the child shell explicitly exports `REAL_HOME`.
 //! 3. Sends a message with `msg.send` to that unstarted tab, verifies `"starting"`, waits for
 //!    `msg.history` to settle as `"delivered"`, and confirms `agy` answered with the requested word.
 mod support;
@@ -34,6 +39,42 @@ impl ScratchDir {
 impl Drop for ScratchDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Temporarily overrides `HOME` for this process (`--test-threads=1`) and
+/// restores the previous value on drop.
+struct HomeGuard(Option<std::ffi::OsString>);
+
+impl HomeGuard {
+    fn set(path: &Path) -> Self {
+        let prev = std::env::var_os("HOME");
+        std::env::set_var("HOME", path);
+        Self(prev)
+    }
+}
+
+impl Drop for HomeGuard {
+    fn drop(&mut self) {
+        match &self.0 {
+            Some(prev) => std::env::set_var("HOME", prev),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+}
+
+/// Creates a minimal `test-home` that symlinks only `agy`'s read-only
+/// `conversations` and `presence` directories from `real_home`, keeping Rusterm
+/// config and workspace files completely out of `real_home`.
+fn link_agy_home(test_home: &Path, real_home: &str) {
+    let real_data = Path::new(real_home).join(".gemini/antigravity-cli");
+    let test_data = test_home.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&test_data).expect("test agy data dir");
+    for sub in ["conversations", "presence"] {
+        let src = real_data.join(sub);
+        if src.exists() {
+            std::os::unix::fs::symlink(src, test_data.join(sub)).expect("symlink agy dir");
+        }
     }
 }
 
@@ -181,6 +222,9 @@ fn message_for_unstarted_agy_tab_is_delivered_after_resume() {
 
     // Step 2: start a fresh window with that conversation saved as a "Not started" tab.
     let scratch = ScratchDir::new("held-agy-real");
+    let test_home = scratch.0.join("test-home");
+    link_agy_home(&test_home, &home);
+    let _home = HomeGuard::set(&test_home);
     let saved_file = scratch.0.join("workspaces.json");
     write_saved_agy_tab(&saved_file, &dir, &conv_id);
 
@@ -192,7 +236,7 @@ fn message_for_unstarted_agy_tab_is_delivered_after_resume() {
         move || {
             Ok(rusterm::Launch {
                 options: sh(&format!(
-                    "cd '{d}'; export HOME='{h}' USER='{u}' LOGNAME='{u}' PATH='{p}'; exec /bin/sh -i"
+                    "printf 'ready\\n'; cd '{d}'; export HOME='{h}' USER='{u}' LOGNAME='{u}' PATH='{p}'; exec /bin/sh -i"
                 )),
                 fallback: false,
             })
