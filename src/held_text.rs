@@ -843,4 +843,377 @@ pub(crate) mod tests {
         let typed = format!("a text for the tab {id} may not have been sent: the window has ended");
         assert_eq!(shown.lost_texts(), [typed, waited.clone(), waited]);
     }
+
+    const AGY_ID: &str = "11111111-2222-3333-4444-555555555555";
+
+    fn agy_tab(id: &str) -> crate::Session {
+        let mut session = tab(None, None);
+        session.other_agent = Some(crate::other_agent::AgentSession::agy(id));
+        session
+    }
+
+    fn seed_agy_conversation(home: &Home, id: &str) {
+        let dir = home.root.join(".gemini/antigravity-cli/conversations");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{id}.db"));
+        std::fs::write(&path, "made up").unwrap();
+    }
+
+    /// A stand-in `agy` 1.6.5 that emits OSC 7501 `app=antigravity`, draws the
+    /// measured input box, handles bracketed paste and Enter, and records each
+    /// submitted message to `log`.
+    fn write_fake_agy(bin: &std::path::Path, log: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!(
+            r#"#!/usr/bin/perl
+use strict;
+use warnings;
+$| = 1;
+my $log = '{log}';
+my $bar = "\x{{2500}}" x 80;
+sub draw {{
+    my ($text) = @_;
+    binmode(STDOUT, ':utf8');
+    print "\x1b[2J\x1b[H\x1b[?2004h";
+    if ($text eq '') {{
+        print "$bar\r\n> \r\n$bar\r\n? for shortcuts\r\n";
+    }} else {{
+        my @lines = split(/\n/, $text, -1);
+        print "$bar\r\n";
+        for my $i (0 .. $#lines) {{
+            my $prefix = $i == 0 ? '> ' : '  ';
+            print "$prefix$lines[$i]\r\n";
+        }}
+        print "$bar\r\n";
+    }}
+}}
+system('stty raw -echo 2>/dev/null');
+print "\x1b]7501;app=antigravity:state=idle\x07";
+draw('');
+my $buf = '';
+my $box = '';
+while (1) {{
+    my $chunk = '';
+    my $n = sysread(STDIN, $chunk, 4096);
+    last if !$n;
+    $buf .= $chunk;
+    while (length($buf)) {{
+        if ($buf =~ s/^\x1b\[200~(.*?)\x1b\[201~//s) {{
+            my $pasted = $1;
+            $pasted =~ s/\r\n/\n/g;
+            $pasted =~ s/\r/\n/g;
+            $box .= $pasted;
+            draw($box);
+        }} elsif ($buf =~ /^\x1b\[200~/) {{
+            last;
+        }} elsif ($buf =~ s/^\r//) {{
+            if (length($box)) {{
+                open(my $fh, '>>', $log) or die $!;
+                print $fh "$box\n---END---\n";
+                close($fh);
+                $box = '';
+                print "\x1b]7501;app=antigravity:state=working\x07";
+                draw('');
+                print "\x1b]7501;app=antigravity:state=idle\x07";
+            }}
+        }} elsif ($buf =~ s/^\x03//) {{
+            exit 0;
+        }} elsif ($buf =~ s/^\x7f//) {{
+            chop($box);
+            draw($box);
+        }} elsif ($buf =~ s/^(.)//s) {{
+            $box .= $1;
+            draw($box);
+        }}
+    }}
+}}
+"#,
+            log = log.display()
+        );
+        let path = bin.join("agy");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn open_with_starts(
+        shown: Rusterm,
+        bin: std::path::PathBuf,
+    ) -> (Harness, Shared, std::rc::Rc<Sessions>) {
+        crate::resume_guard::tests::open_with(shown, Some(bin), |cx, state| {
+            let (tx, rx) = cx.channel();
+            cx.receive(rx, move |told| {
+                if let Told::TextIsDone { tab_id, answer } = told {
+                    state.1.update(|h| h.heard_of_text(&tab_id, &answer));
+                }
+            });
+            state.1.update(|h| h.starts.tx = Some(tx));
+        })
+    }
+
+    fn record_msg(id: u64, tab_id: &str, text: &str) -> u64 {
+        let _ = id;
+        keep_message(MsgRecord {
+            profile_id: String::new(),
+            id: 0,
+            from_session_id: None,
+            from_label: "tester".into(),
+            tab_id: tab_id.to_owned(),
+            to_session_id: None,
+            workspace: "home".into(),
+            message: text.to_owned(),
+            status: "starting".into(),
+            reason: None,
+        })
+    }
+
+    fn history_of(id: u64) -> (String, Option<String>) {
+        let hub = crate::msg_hub().lock().unwrap();
+        let rec = hub.history.iter().find(|r| r.id == id).expect("history");
+        (rec.status.clone(), rec.reason.clone())
+    }
+
+    fn pump_until(
+        window: &mut Harness,
+        state: Shared,
+        sessions: &std::rc::Rc<Sessions>,
+        limit: Duration,
+        mut done: impl FnMut() -> bool,
+    ) -> bool {
+        let until = Instant::now() + limit;
+        while Instant::now() < until {
+            let pending = state.0.with(|h| !h.pending_resume.is_empty());
+            if pending {
+                let pending = {
+                    let mut out = Vec::new();
+                    state.1.update(|h| {
+                        out = std::mem::take(&mut h.pending_resume);
+                    });
+                    out
+                };
+                let found = crate::resume_once::look(pending);
+                state.1.update(|h| h.resume_confirmed(found, sessions));
+            }
+            if let Some(live) = state.0.with(|h| h.workspaces[0].sessions[0].live) {
+                sessions.sync_claude(live);
+                crate::apply_claude(state, sessions, live);
+            }
+            state.1.update(|h| h.settle_starts(sessions));
+            if state.0.with(|h| h.texts_are_due(sessions)) {
+                state.1.update(|h| h.move_texts(sessions));
+            }
+            window.take_wake(Duration::from_millis(20));
+            window.draw();
+            if done() {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn a_held_message_for_an_agy_tab_is_delivered_after_agy_reports() {
+        let home = Home::new();
+        seed_agy_conversation(&home, AGY_ID);
+        let bin = home.root.join("bin");
+        let log = home.root.join("agy-got.log");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_fake_agy(&bin, &log);
+        let (mut window, state, sessions) = open_with_starts(rusterm(vec![agy_tab(AGY_ID)]), bin);
+        let tab_id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        let msg_id = record_msg(0, &tab_id, "hello agy");
+        state.1.update(|h| {
+            h.hold_text(
+                &tab_id,
+                Held {
+                    text: "hello agy".into(),
+                    enter: true,
+                    paste: false,
+                    history: History::Has(msg_id),
+                },
+                &sessions,
+            );
+        });
+        let settled = pump_until(&mut window, state, &sessions, Duration::from_secs(20), || {
+            history_of(msg_id).0 != "starting"
+        });
+        let diag = state.0.with(|h| {
+            let tab = &h.workspaces[0].sessions[0];
+            let live = tab.live.and_then(|id| sessions.live(id));
+            let screen = live.as_ref().map(|l| l.transport().tail_lines(20));
+            let status = live.as_ref().and_then(|l| l.status());
+            format!(
+                "program={:?} reported={} runs_agy={} waiting_agy={:?} notice={:?} \
+                 pending={} awaits={} due={} status={:?} screen={:?}",
+                tab.program,
+                tab.reported,
+                tab.runs_agy(),
+                tab.waiting_agy(),
+                h.notice(&tab_id).map(|n| &n.state),
+                h.pending_resume.len(),
+                h.awaited.contains_key(&tab_id),
+                h.texts_are_due(&sessions),
+                status,
+                screen,
+            )
+        });
+        assert!(
+            settled,
+            "message stayed in starting: {:?}; {diag}",
+            history_of(msg_id)
+        );
+        assert_eq!(history_of(msg_id), ("delivered".into(), None));
+        let got = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(got, "hello agy\n---END---\n");
+    }
+
+    #[test]
+    fn two_held_messages_for_an_agy_tab_keep_their_order() {
+        let home = Home::new();
+        seed_agy_conversation(&home, AGY_ID);
+        let bin = home.root.join("bin");
+        let log = home.root.join("agy-order.log");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_fake_agy(&bin, &log);
+        let (mut window, state, sessions) = open_with_starts(rusterm(vec![agy_tab(AGY_ID)]), bin);
+        let tab_id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        let first = record_msg(0, &tab_id, "first");
+        let second = record_msg(0, &tab_id, "second");
+        state.1.update(|h| {
+            for (msg_id, text) in [(first, "first"), (second, "second")] {
+                h.hold_text(
+                    &tab_id,
+                    Held {
+                        text: text.into(),
+                        enter: true,
+                        paste: false,
+                        history: History::Has(msg_id),
+                    },
+                    &sessions,
+                );
+            }
+        });
+        let settled = pump_until(&mut window, state, &sessions, Duration::from_secs(25), || {
+            history_of(first).0 != "starting" && history_of(second).0 != "starting"
+        });
+        assert!(
+            settled,
+            "first={:?} second={:?}",
+            history_of(first),
+            history_of(second)
+        );
+        assert_eq!(history_of(first), ("delivered".into(), None));
+        assert_eq!(history_of(second), ("delivered".into(), None));
+        let got = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(got, "first\n---END---\nsecond\n---END---\n");
+    }
+
+    #[test]
+    fn held_keys_without_enter_for_an_agy_tab_are_delivered() {
+        let home = Home::new();
+        seed_agy_conversation(&home, AGY_ID);
+        let bin = home.root.join("bin");
+        let log = home.root.join("agy-keys.log");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_fake_agy(&bin, &log);
+        let (mut window, state, sessions) = open_with_starts(rusterm(vec![agy_tab(AGY_ID)]), bin);
+        let tab_id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        let msg_id = record_msg(0, &tab_id, "draft");
+        state.1.update(|h| {
+            h.hold_text(
+                &tab_id,
+                Held {
+                    text: "draft".into(),
+                    enter: false,
+                    paste: false,
+                    history: History::Has(msg_id),
+                },
+                &sessions,
+            );
+        });
+        let settled = pump_until(&mut window, state, &sessions, Duration::from_secs(20), || {
+            history_of(msg_id).0 != "starting"
+        });
+        assert!(settled, "keys stayed in starting");
+        assert_eq!(history_of(msg_id), ("delivered".into(), None));
+        // No Enter was pressed, so nothing was submitted.
+        assert!(!log.exists());
+    }
+
+    /// An old `antigravity` `done` report left in the shell must not make the
+    /// tab ready, and once the new `agy` is observed with its lock, it must no
+    /// longer block the new `agy`.
+    #[test]
+    fn an_old_agy_report_does_not_make_a_pressed_tab_ready_or_block_the_new_one() {
+        let home = Home::new();
+        let bin = home.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = "stty raw -echo\n\
+             printf '\\033]7501;state=done:app=antigravity\\033\\\\'\n\
+             printf '\\033]133;A\\007$ \\033]133;B\\007'\n\
+             exec cat > /dev/null\n";
+        std::fs::write(bin.join("prompt.sh"), script).unwrap();
+        let (mut window, state, sessions) = open(rusterm(vec![agy_tab(AGY_ID)]), Some(bin));
+        let id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        state.1.update(|h| {
+            h.start_tab(&id, None, &sessions);
+            let tab = &mut h.workspaces[0].sessions[0];
+            tab.typed_agy();
+        });
+        let until = Instant::now() + Duration::from_secs(30);
+        while !state.0.with(|h| h.workspaces[0].sessions[0].reported) {
+            assert!(Instant::now() < until, "no old report");
+            if let Some(live) = state.0.with(|h| h.workspaces[0].sessions[0].live) {
+                crate::apply_claude(state, &sessions, live);
+            }
+            window.draw();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        state.1.update(|h| {
+            h.await_pressed(&id, &sessions);
+            h.press_typed(&id);
+            h.move_texts(&sessions);
+        });
+        assert_eq!(state.0.with(|h| h.text_for(&id, &sessions)), TextFor::Waits);
+        assert!(!state.0.with(|h| h.texts_are_due(&sessions)));
+        // Once agy_scan sees the resumed agy holding its conversation lock,
+        // the old report no longer holds back the new agy.
+        let live = live_of(state, &sessions);
+        live.agy_slot().lock().unwrap().look =
+            crate::agy_scan::Look::Conversation(AGY_ID.to_owned());
+        state.1.update(|h| {
+            let tab = &mut h.workspaces[0].sessions[0];
+            tab.typed_agy();
+        });
+        assert!(state.0.with(|h| h.texts_are_due(&sessions)));
+    }
+
+    #[test]
+    fn a_timeout_for_an_agy_tab_names_agy() {
+        crate::start_on_show::set_text_wait(Duration::from_millis(300));
+        let home = Home::new();
+        let bin = home.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("prompt.sh"), "exec cat > /dev/null\n").unwrap();
+        let (_window, state, sessions) = open(rusterm(vec![agy_tab(AGY_ID)]), Some(bin));
+        let id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        let msg_id = record_msg(0, &id, "never");
+        state.1.update(|h| {
+            h.start_tab(&id, None, &sessions);
+            h.awaited.get_mut(&id).unwrap().texts.push(Held {
+                text: "never".into(),
+                enter: true,
+                paste: false,
+                history: History::Has(msg_id),
+            });
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        state.1.update(|h| h.move_texts(&sessions));
+        let (status, reason) = history_of(msg_id);
+        assert_eq!(status, "failed");
+        assert_eq!(reason.as_deref(), Some("agy was not ready in time"));
+        assert_eq!(
+            state.0.with(|h| h.text_for(&id, &sessions)),
+            TextFor::Refused("agy has not reported in this tab; look at it first")
+        );
+    }
 }
