@@ -262,6 +262,36 @@ fn the_settings_with_their_tabs_in_pictures() {
     }
 }
 
+/// Profile settings (#518 PR 1) at 420, 570 and 720 px for Default (1 and 2
+/// profiles) and a custom profile, drawn on the GPU with real fonts.
+#[test]
+#[ignore = "draws on a GPU and writes pictures"]
+fn profile_settings_518_in_pictures() {
+    let folder = picture_folder();
+    for height in [420., 570., 720.] {
+        let mut h = sample(1, 2);
+        h.add_profile("Work").unwrap();
+        h.select_profile(1);
+        h.copy_workspaces(0, &[0]);
+        let mut shot = Shot::open((640., height), h);
+        shot.act("profile-menu-button");
+        shot.act("profile-manage");
+        shot.write(&folder, &format!("profile-518-custom-{}", height as u32));
+
+        let mut h = sample(1, 2);
+        h.add_profile("Work").unwrap();
+        h.select_profile(0);
+        let mut shot = Shot::open((640., height), h);
+        shot.act("profile-menu-button");
+        shot.act("profile-manage");
+        shot.write(&folder, &format!("profile-518-default-{}", height as u32));
+    }
+    let mut shot = Shot::open((640., 570.), sample(1, 2));
+    shot.act("profile-menu-button");
+    shot.act("profile-manage");
+    shot.write(&folder, "profile-518-only-570");
+}
+
 /// One terminal screen: Chinese in halves and in full, emoji with a joiner
 /// and a skin tone, bold and italic Chinese, wide characters beside box
 /// lines, and a composed letter.

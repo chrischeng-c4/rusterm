@@ -1,6 +1,6 @@
 # Profile、Workspace 與 Claude Code
 
-核准的設計是 Claude Design canvas [Rusterm Design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) 的 **Current: Profiles** 頁（2026-12-19 核准；2026-12-21 以前叫 Profiles，當時同頁的 daemon、重新啟動和啟動畫面已移到 **Current: App lifecycle**）。實作位於 [profile_view.rs](../src/profile_view.rs)、[view.rs](../src/view.rs)、[dialog.rs](../src/dialog.rs) 和 [daemon_upgrade.rs](../src/daemon_upgrade.rs)。這些互動是 Rusterm 的產品選擇。
+核准的設計是 Claude Design canvas [Rusterm Design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) 的 **Current: Profiles** 頁（2026-12-19 核准；2026-12-21 以前叫 Profiles，當時同頁的 daemon、重新啟動和啟動畫面已移到 **Current: App lifecycle**）。Profile settings 的三個代理登入檢查與新版版面（#518 第 1 個 PR）採用擁有者於 2026-12-31 核准的第 4 版設計（branch `wip/20261231-design-0100`，commit `b465b64`，`design/next-0.10.0/profile-518.html`，SHA-256 `45e87613504da83fb91f3353cdec326f2a9b34f466210d9812673d88f591b317`）；第 4 版尚未放上 Folio，Folio 上仍是第 1 版（`design-rusterm-profile-518`）。實作位於 [agent_signin.rs](../src/agent_signin.rs)、[profile_view.rs](../src/profile_view.rs)、[view.rs](../src/view.rs)、[dialog.rs](../src/dialog.rs) 和 [daemon_upgrade.rs](../src/daemon_upgrade.rs)。這些互動是 Rusterm 的產品選擇。
 
 ## 側欄與導覽
 
@@ -21,24 +21,37 @@
 
 | 選項 | 操作 | 成功與失敗 |
 | --- | --- | --- |
-| 企業或個人 OAuth | 按 **Sign in**，在獨立終端完成 `claude auth login`。可按 **Cancel** 或 `⌘W` 中止。 | CLI 結束後執行 `auth status --json`，回到原 Profile 顯示結果。登入終端不會加入分頁、復原清單、控制介面或磁碟快照。 |
+| Claude Code OAuth | 按 **Sign in**，在獨立終端完成 `claude auth login`。可按 **Cancel** 或 `⌘W` 中止。 | 終端結束或取消後都重新執行 `claude auth status --json`，由新的檢查決定狀態，不看登入程序的結束碼。 |
+| `agy`（全 Mac 共用） | 按 **Sign in**，在獨立終端完成 `agy login`。標題註明 `this Mac`，有兩個以上 Profile 時標示 `For all profiles`。 | 終端結束或取消後重新執行 `agy login --status`，由新的檢查決定狀態。沒有 **Sign out**，已登入時 **Sign in** 停用。 |
+| Codex（全 Mac 共用） | 按 **Sign in**，在獨立終端完成 `codex login`。標題註明 `this Mac`，有兩個以上 Profile 時標示 `For all profiles`。 | 終端結束或取消後重新執行 `codex login status`，由新的檢查決定狀態。沒有 **Sign out**，已登入時 **Sign in** 停用。 |
 | Anthropic API key | **Add or replace…** 開啟 macOS 安全輸入框，再按 **Verify & Save**。 | 以官方 Models API 驗證。成功後存入該 Profile 的鑰匙圈項目。失敗保留舊值。 |
-| 分頁覆寫 | 按 **New tab with…** 或右鍵按分頁列的 `+`，再選 **OAuth** 或 **API Key**。 | 一個分頁只綁定一種來源。預設值改變、復原或重啟時沿用原綁定。來源不符時啟動器會顯示錯誤。 |
+| 分頁覆寫 | **New tabs** 分段按鈕與 **New tab with…** 併成一列（有工作區時顯示）；也可右鍵按分頁列的 `+` 選 **OAuth** 或 **API Key**。 | 一個分頁只綁定一種來源。預設值改變、復原或重啟時沿用原綁定。來源不符時啟動器會顯示錯誤。 |
 
-Default 沿用 `~/.claude`。每個新增的 Profile 使用 `~/.rusterm/profiles/<id>/claude`。同一 Profile 的兩種登入方式共用設定和歷史。要分隔個人與公司歷史，請使用不同 Profile。API key 僅在受管理的 Claude 啟動中透過 `apiKeyHelper` 取用，設定檔不包含 key。切換 Profile 不會停止其他 Profile 的工作。
+登入終端不會加入分頁、復原清單、控制介面或磁碟快照，一次只開一個。Default 沿用 `~/.claude`。每個新增的 Profile 使用 `~/.rusterm/profiles/<id>/claude`。同一 Profile 的兩種 Claude Code 登入方式共用設定和歷史，不再另顯示說明文字。要分隔個人與公司歷史，請使用不同 Profile。`agy` 與 Codex 目前使用這台 Mac 的帳號，由所有 Profile 共用。API key 僅在受管理的 Claude 啟動中透過 `apiKeyHelper` 取用，設定檔不包含 key。切換 Profile 不會停止其他 Profile 的工作。
 
 ## 登入狀態
 
-每種登入方式一列，前面有色點。檢查進行中兩列都保留，按鈕停用。
+對話框寬度上限 `528 px`，高度上限 `570 px`。有兩個以上 Profile 時，`Default` 的 **Copy workspaces…** 移到名稱同一列；只有一個 Profile 時不顯示。打開設定時在背景同時檢查三個代理（各一條執行緒，逾時 12 秒），不阻塞畫面，也不會因重繪或從子頁返回而重複檢查；只有明確關閉重開、按 **Check login**，或登入終端結束／取消後才會重查。較早發出的檢查不會覆寫較新的狀態。
 
-| 文字 | 色點 | 意義 |
+檢查與登入共用同一個程式搜尋順序：`~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin`，再查 App 的 `PATH`。`HOME` 與 `CODEX_HOME` 沿用 App 擁有的環境。檢查輸出（例如 `agy` 的電子郵件或 Codex 的 API key 片段）轉成狀態後立即丟棄，不顯示、不記錄、不存檔。
+
+| 狀態文字 | 色點 | 意義與按鈕 |
 | --- | --- | --- |
-| `OAuth · Signed in`、`API key · Verified` | 綠 | 這個視窗的最後一次檢查通過 |
-| `OAuth · Not signed in` | 琥珀 | 檢查失敗、已登出，或 Profile 還沒設定過。**Sign out** 停用。 |
-| `OAuth`、`API key` | 灰 | 這個視窗還沒檢查過，或沒有 key。確定沒有 key 時 **Remove key** 停用。 |
-| `… · Checking…` | 藍 | 檢查中 |
+| `… · Signed in` | 綠 | 結束碼 0 且輸出符合預期。Claude 的 `authMethod` 或 `configDirectory` 不符時改列為 `Not known`。`agy`／Codex 的 **Sign in** 停用。 |
+| `… · Not signed in` | 琥珀 | 只有明確答案才算未登入：`claude` JSON 為 `loggedIn: false`、`agy` 輸出 `not signed in`、`codex` 輸出 `Not logged in`。Claude **Sign out** 停用。兩個以上 Profile 時，`agy`／Codex 下方顯示 `Signs in for all profiles`。 |
+| `… · Program not found` | 紅 | 找不到可執行檔。下方顯示 `Install <cmd> or add it to PATH.`，**Sign in** 停用。 |
+| `… · Not known` | 琥珀 | 逾時、啟動失敗、離線（例如 `agy` 斷網時結束碼也是 1）、無法理解的輸出，或 Claude 驗證方式／資料夾不符。下方顯示 `No clear answer. Check the network.`（不符時顯示 `Authentication differs from this tab.` 並在底部保留完整說明）。**Sign in** 可按但非主按鈕。 |
+| `… · Checking…` | 藍 | 該代理背景檢查中，該列按鈕停用；其他列仍可操作。 |
+| `API key · Verified`、`API key` | 綠／灰 | 這個視窗已驗證／尚未驗證 key。確定沒有 key 時 **Remove key** 停用。 |
 
-預設方式還不能用時，**New tabs** 顯示琥珀色的 `needs setup`。移除 Profile 的確認按鈕是紅色。登入畫面在視窗控制鈕下方保留空間。
+預設方式還不能用時，**New tabs** 顯示琥珀色的 `needs setup`。移除 Profile 的確認按鈕是紅色。底部的訊息與 **Close** 併成一行。Auto-Ask Nudge 改成單列（右側分段按鈕寬 `226 px`、高 `30 px`），`570 px` 高度下不用捲動即可看到。登入畫面在視窗控制鈕下方保留空間。
+
+## 登入檢查的限制
+
+- 從 Finder 啟動的 App 只看得到系統給它的 `PATH` 與 `CODEX_HOME`。只在使用者 shell 設定檔（例如 `.zshrc`）調整的 `PATH` 或 `CODEX_HOME`，App 與登入檢查不會知道。
+- Claude Code 與 Codex 離線時仍可能回報已登入，所以 `Signed in` 只代表本機存有登入資訊，不保證伺服器仍接受。
+- 檢查範圍為「這台 Mac 現在的帳號」；各 Profile 獨立的 `agy`／Codex 帳號屬於後續工作（#427、#536）。
+- 檢查程式與執行緒的架構說明見 [docs/architecture.md](../docs/architecture.md)。
 
 ## 更新時舊的 rustermd 還在
 
@@ -53,4 +66,4 @@ Default 沿用 `~/.claude`。每個新增的 Profile 使用 `~/.rusterm/profiles
 
 ## 驗收
 
-[介面測試](../tests/profiles.rs) 覆蓋 20、50、100 個 Workspace，視窗高度 420、570、720 px，包含頂底固定、首尾列可達、切換密度和跨 Profile 跳轉。[控制介面測試](../tests/control.rs) 用隔離目錄和測試 CLI 驗證取消、登入、重啟與錯誤處理。真實 OAuth 與鑰匙圈授權提示需要在具備測試帳號的 macOS 互動環境驗收。
+[介面測試](../tests/profiles.rs) 覆蓋 20、50、100 個 Workspace，視窗高度 420、570、720 px，包含頂底固定、首尾列可達、切換密度和跨 Profile 跳轉。[登入檢查測試](../tests/signin_check.rs) 用隔離目錄與替身腳本驗證三個代理的五種狀態、逾時、隱私、並行不阻塞、舊結果丟棄、取消／結束碼 0 後重查、共用品質、高度與 Auto-Ask Nudge 免捲動。[控制介面測試](../tests/control.rs) 用隔離目錄和測試 CLI 驗證取消、登入、重啟與錯誤處理。真實 OAuth 與鑰匙圈授權提示需要在具備測試帳號的 macOS 互動環境驗收。

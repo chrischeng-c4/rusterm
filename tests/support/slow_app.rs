@@ -88,6 +88,7 @@ impl App {
         let control = daemon.socket.with_extension("ctl");
         let (path, ctl) = (daemon.socket.clone(), control.clone());
         let mut harness = Harness::open(1000., 600., move |wake| {
+            rusterm::sign_in_env_of_the_next_window(vec![], Duration::from_secs(1));
             rusterm::live_app_with_daemon_and_control(
                 move || wake.wake(),
                 launch,

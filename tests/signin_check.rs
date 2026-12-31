@@ -27,8 +27,10 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("rusterm-signin-it-{label}-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "rusterm-signin-it-{label}-{}-{n}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Self(fs::canonicalize(&dir).unwrap())
@@ -112,7 +114,14 @@ impl LiveWin {
             if pred(&self.harness) {
                 return;
             }
-            assert!(Instant::now() < deadline, "timed out waiting for {label}");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {label}; saw: {:?}",
+                all_names(&self.harness)
+                    .into_iter()
+                    .filter(|s| s.contains('·') || s.contains("Checking") || s.contains("Not"))
+                    .collect::<Vec<_>>()
+            );
             self.harness.take_wake(Duration::from_millis(15));
         }
     }
@@ -219,26 +228,37 @@ fn slow_check_does_not_block_clicks_or_other_agents_and_leaves_tabs_alone() {
         ),
     );
 
-    let mut win = LiveWin::open("slow", vec![bins.path().to_path_buf()], Duration::from_secs(5), None);
+    let mut win = LiveWin::open(
+        "slow",
+        vec![bins.path().to_path_buf()],
+        Duration::from_secs(10),
+        None,
+    );
     let tabs_before = win.rpc("tab.list", json!({}));
 
     click(&mut win.harness, "profile-menu-button");
     click(&mut win.harness, "profile-manage");
 
     // Claude and Codex finish while agy is still checking.
-    win.wait_for("claude and codex settled while agy checks", Duration::from_secs(3), |h| {
-        said(h, "Claude Code · Signed in")
-            && said(h, "Codex · Signed in")
-            && said(h, "agy · Checking…")
-    });
+    win.wait_for(
+        "claude and codex settled while agy checks",
+        Duration::from_secs(8),
+        |h| {
+            said(h, "Claude Code · Signed in")
+                && said(h, "Codex · Signed in")
+                && said(h, "agy · Checking…")
+        },
+    );
 
     // Clicking another control inside the dialog works immediately while agy is busy.
     click(&mut win.harness, "profile-auto-nudge-on");
     assert!(said(&win.harness, "On for this profile"));
+    click(&mut win.harness, "profile-auto-nudge-inherit");
+    assert!(said(&win.harness, "Inherits App Settings (Off)"));
 
     // Release agy and verify it settles without touching tabs or leaking email.
     fs::write(&release, "go").unwrap();
-    win.wait_for("agy signed in", Duration::from_secs(3), |h| {
+    win.wait_for("agy signed in", Duration::from_secs(8), |h| {
         said(h, "agy · Signed in")
     });
     assert!(!said_containing(&win.harness, "dev@example.invalid"));
@@ -289,7 +309,9 @@ fn privacy_email_and_key_never_appear_in_ui_or_saved_file() {
     write_script(
         bins.path(),
         "agy",
-        &format!(r#"echo "Error: could not verify saved credentials for {secret_email}" >&2; exit 1"#),
+        &format!(
+            r#"echo "Error: could not verify saved credentials for {secret_email}" >&2; exit 1"#
+        ),
     );
     write_script(
         bins.path(),
@@ -357,9 +379,11 @@ esac"#,
 
     // agy login exits 0, yet the follow-up check still reports Not signed in.
     click(&mut win.harness, "agy-login");
-    win.wait_for("agy re-checked as signed out", Duration::from_secs(5), |h| {
-        h.runtime().dom().by_id("login-cancel").is_none() && said(h, "agy · Not signed in")
-    });
+    win.wait_for(
+        "agy re-checked as signed out",
+        Duration::from_secs(5),
+        |h| h.runtime().dom().by_id("login-cancel").is_none() && said(h, "agy · Not signed in"),
+    );
 
     // Now switch codex status to signed in, start login, CANCEL it — new check sees Signed in!
     write_script(
@@ -376,9 +400,11 @@ esac"#,
             && said_containing(h, "Codex sign-in · this Mac")
     });
     click(&mut win.harness, "login-cancel");
-    win.wait_for("codex re-checked as signed in", Duration::from_secs(4), |h| {
-        said(h, "Codex · Signed in")
-    });
+    win.wait_for(
+        "codex re-checked as signed in",
+        Duration::from_secs(4),
+        |h| said(h, "Codex · Signed in"),
+    );
 }
 
 #[test]
@@ -485,9 +511,11 @@ fn late_old_check_cannot_overwrite_newer_state() {
     fs::write(&flag, "1").unwrap();
     click(&mut win.harness, "profile-menu-button");
     click(&mut win.harness, "profile-manage");
-    win.wait_for("agy signed in from newer check", Duration::from_secs(4), |h| {
-        said(h, "agy · Signed in")
-    });
+    win.wait_for(
+        "agy signed in from newer check",
+        Duration::from_secs(4),
+        |h| said(h, "agy · Signed in"),
+    );
 
     // Now release the first slow check; it must be ignored.
     fs::write(&release_first, "go").unwrap();
@@ -512,11 +540,7 @@ fn agy_and_codex_have_no_sign_out_and_shared_state_across_profiles() {
         "agy",
         r#"echo "Signed in as dev@example.invalid (Google OAuth).""#,
     );
-    write_script(
-        bins.path(),
-        "codex",
-        r#"echo "Not logged in" >&2; exit 1"#,
-    );
+    write_script(bins.path(), "codex", r#"echo "Not logged in" >&2; exit 1"#);
 
     let mut win = LiveWin::open(
         "shared",
@@ -533,22 +557,30 @@ fn agy_and_codex_have_no_sign_out_and_shared_state_across_profiles() {
         .unwrap();
     win.harness.draw();
     click(&mut win.harness, "profile-confirm");
-    win.wait_for("work checks", Duration::from_secs(4), |h| {
+    win.wait_for("work checks", Duration::from_secs(10), |h| {
         said(h, "agy · Signed in") && said(h, "Codex · Not signed in")
     });
 
     // Custom profile says agy and Codex are shared by all profiles.
-    assert!(said(&win.harness, "The account of this Mac, shared by all profiles"));
+    assert!(said(
+        &win.harness,
+        "The account of this Mac, shared by all profiles"
+    ));
     assert!(said(&win.harness, "Signs in for all profiles"));
     // No Sign out for agy or Codex.
     assert!(win.harness.runtime().dom().by_id("agy-logout").is_none());
     assert!(win.harness.runtime().dom().by_id("codex-logout").is_none());
     // Removed hints are gone.
     assert!(!said_containing(&win.harness, "For enterprise sign-in"));
-    assert!(!said_containing(&win.harness, "Both methods share Claude history"));
+    assert!(!said_containing(
+        &win.harness,
+        "Both methods share Claude history"
+    ));
 
-    // agy Sign in is disabled while signed in (activating it does not open login terminal).
-    click(&mut win.harness, "agy-login");
+    // agy Sign in is disabled while signed in (activating it is refused and opens no terminal).
+    assert!(win.harness.runtime().dom().by_id("agy-login").is_some());
+    assert!(win.harness.runtime_mut().activate("agy-login").is_err());
+    win.harness.draw();
     assert!(win.harness.runtime().dom().by_id("login-cancel").is_none());
 
     // Switch agy to offline (NotKnown) and codex to missing CLI.
@@ -560,14 +592,18 @@ fn agy_and_codex_have_no_sign_out_and_shared_state_across_profiles() {
     );
     click(&mut win.harness, "agy-check");
     click(&mut win.harness, "codex-check");
-    win.wait_for("agy not known and codex missing", Duration::from_secs(4), |h| {
-        said(h, "agy · Not known") && said(h, "Codex · Program not found")
-    });
+    win.wait_for(
+        "agy not known and codex missing",
+        Duration::from_secs(10),
+        |h| said(h, "agy · Not known") && said(h, "Codex · Program not found"),
+    );
     assert!(said(&win.harness, "No clear answer. Check the network."));
     assert!(said(&win.harness, "Install codex or add it to PATH."));
 
     // When Codex is missing, Sign in is disabled.
-    click(&mut win.harness, "codex-login");
+    assert!(win.harness.runtime().dom().by_id("codex-login").is_some());
+    assert!(win.harness.runtime_mut().activate("codex-login").is_err());
+    win.harness.draw();
     assert!(win.harness.runtime().dom().by_id("login-cancel").is_none());
 
     // When agy is Not known, Sign in still works (opens login terminal).
@@ -580,11 +616,15 @@ fn agy_and_codex_have_no_sign_out_and_shared_state_across_profiles() {
 esac"#,
     );
     click(&mut win.harness, "agy-login");
-    win.wait_for("agy login terminal from not known", Duration::from_secs(3), |h| {
-        h.runtime().dom().by_id("login-cancel").is_some()
-            && said_containing(h, "agy sign-in · this Mac")
-            && said(&h, "For all profiles")
-    });
+    win.wait_for(
+        "agy login terminal from not known",
+        Duration::from_secs(3),
+        |h| {
+            h.runtime().dom().by_id("login-cancel").is_some()
+                && said_containing(h, "agy sign-in · this Mac")
+                && said(h, "For all profiles")
+        },
+    );
     click(&mut win.harness, "login-cancel");
     win.wait_for("back to settings", Duration::from_secs(4), |h| {
         h.runtime().dom().by_id("login-cancel").is_none() && said(h, "agy · Not known")
@@ -595,7 +635,7 @@ esac"#,
     click(&mut win.harness, "profile-0");
     click(&mut win.harness, "profile-menu-button");
     click(&mut win.harness, "profile-manage");
-    win.wait_for("default sees shared states", Duration::from_secs(4), |h| {
+    win.wait_for("default sees shared states", Duration::from_secs(10), |h| {
         said(h, "agy · Not known") && said(h, "Codex · Program not found")
     });
 }

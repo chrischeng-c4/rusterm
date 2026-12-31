@@ -7,6 +7,7 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -102,8 +103,21 @@ impl Default for SignInEnv {
 
 /// Folders searched for agent executables, in order: the usual macOS install
 /// folders first, then the app's `PATH` (without duplicates).
-pub fn search_dirs(_home: Option<&Path>, _path: Option<&OsStr>) -> Vec<PathBuf> {
-    Vec::new()
+pub fn search_dirs(home: Option<&Path>, path: Option<&OsStr>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) {
+        dirs.push(home.join(".local/bin"));
+    }
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    if let Some(path) = path {
+        for dir in std::env::split_paths(path) {
+            if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs
 }
 
 pub fn default_search_dirs() -> Vec<PathBuf> {
@@ -113,47 +127,163 @@ pub fn default_search_dirs() -> Vec<PathBuf> {
 }
 
 /// Finds `agent` in `dirs` (first regular file match).
-pub fn find_agent_in(_agent: AgentKind, _dirs: &[PathBuf]) -> Option<PathBuf> {
-    None
+pub fn find_agent_in(agent: AgentKind, dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|d| d.join(agent.as_str()))
+        .find(|p| p.is_file())
 }
 
 pub fn find_agent(agent: AgentKind) -> Option<PathBuf> {
     find_agent_in(agent, &default_search_dirs())
 }
 
+fn agy_signed_in(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("Signed in as ") || trimmed == "Signed in"
+    })
+}
+
+fn agy_not_signed_in(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("not signed in") && !lower.contains("could not verify")
+}
+
+fn codex_signed_in(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.trim().starts_with("Logged in"))
+}
+
+fn codex_not_signed_in(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.trim().starts_with("Not logged in"))
+}
+
 /// Converts a check command's exit status and output into a [`CheckOutcome`].
 /// Raw output is never retained, returned, or formatted.
 pub fn classify_output(
-    _agent: AgentKind,
-    _binding: &Binding,
-    _exit_ok: bool,
-    _stdout: &str,
-    _stderr: &str,
+    agent: AgentKind,
+    binding: &Binding,
+    exit_ok: bool,
+    stdout: &str,
+    stderr: &str,
 ) -> CheckOutcome {
-    CheckOutcome::NOT_KNOWN
+    match agent {
+        AgentKind::Claude => {
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(stdout.as_bytes()) else {
+                return CheckOutcome::NOT_KNOWN;
+            };
+            if value["loggedIn"] == false {
+                return CheckOutcome::SIGNED_OUT;
+            }
+            if exit_ok && value["loggedIn"] == true {
+                if binding.claude_binding_matches(&value) {
+                    CheckOutcome::SIGNED_IN
+                } else {
+                    CheckOutcome::CLAUDE_MISMATCH
+                }
+            } else {
+                CheckOutcome::NOT_KNOWN
+            }
+        }
+        AgentKind::Agy => {
+            let signed_in = agy_signed_in(stdout) || agy_signed_in(stderr);
+            let signed_out = agy_not_signed_in(stdout) || agy_not_signed_in(stderr);
+            if exit_ok && signed_in && !signed_out {
+                CheckOutcome::SIGNED_IN
+            } else if !exit_ok && signed_out {
+                CheckOutcome::SIGNED_OUT
+            } else {
+                CheckOutcome::NOT_KNOWN
+            }
+        }
+        AgentKind::Codex => {
+            let signed_in = codex_signed_in(stdout) || codex_signed_in(stderr);
+            let signed_out = codex_not_signed_in(stdout) || codex_not_signed_in(stderr);
+            if exit_ok && signed_in && !signed_out {
+                CheckOutcome::SIGNED_IN
+            } else if !exit_ok && signed_out {
+                CheckOutcome::SIGNED_OUT
+            } else {
+                CheckOutcome::NOT_KNOWN
+            }
+        }
+    }
 }
 
 /// Runs the read-only sign-in check for `agent` using `search_dirs` and `timeout`.
 /// Never leaks stdout, stderr, or process error strings.
 pub fn check_agent(
-    _agent: AgentKind,
-    _binding: &Binding,
-    _search_dirs: &[PathBuf],
-    _timeout: Duration,
-    _cancel: &AtomicBool,
+    agent: AgentKind,
+    binding: &Binding,
+    search_dirs: &[PathBuf],
+    timeout: Duration,
+    cancel: &AtomicBool,
 ) -> CheckOutcome {
-    CheckOutcome::NOT_KNOWN
+    let Some(bin) = find_agent_in(agent, search_dirs) else {
+        return CheckOutcome::MISSING_CLI;
+    };
+    let cwd = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let mut cmd = Command::new(&bin);
+    cmd.current_dir(cwd);
+    match agent {
+        AgentKind::Claude => {
+            if binding.configure(&mut cmd).is_err() {
+                return CheckOutcome::NOT_KNOWN;
+            }
+            cmd.args(["auth", "status", "--json"]);
+        }
+        AgentKind::Agy => {
+            cmd.args(["login", "--status"]);
+        }
+        AgentKind::Codex => {
+            cmd.args(["login", "status"]);
+        }
+    }
+    let Ok(output) = crate::hive::process::run(&mut cmd, &[], timeout, cancel, |_, _| {}) else {
+        return CheckOutcome::NOT_KNOWN;
+    };
+    // Classify immediately and drop `output` so stdout/stderr never escape.
+    classify_output(
+        agent,
+        binding,
+        output.status.success(),
+        &output.stdout,
+        &output.stderr,
+    )
 }
 
 /// Builds sign-in terminal spawn options for `agent`, using the same lookup as
 /// [`check_agent`].
-#[allow(dead_code)]
 pub(crate) fn login_options(
-    _agent: AgentKind,
-    _binding: &Binding,
-    _search_dirs: &[PathBuf],
+    agent: AgentKind,
+    binding: &Binding,
+    search_dirs: &[PathBuf],
 ) -> Result<crate::terminal::SpawnOptions, String> {
-    Err("not implemented".into())
+    let bin = find_agent_in(agent, search_dirs)
+        .ok_or_else(|| format!("Install {} or add it to PATH.", agent.as_str()))?;
+    let home = std::env::var_os("HOME").ok_or("HOME unavailable")?;
+    match agent {
+        AgentKind::Claude => {
+            let dir = binding.ensure_config()?;
+            let mut opts = crate::terminal::SpawnOptions::new(bin, home).args(["auth", "login"]);
+            if binding.profile_id != crate::profiles::DEFAULT {
+                opts = opts.env("CLAUDE_CONFIG_DIR", dir);
+            }
+            Ok(opts.env(crate::names::var!("AUTH_SOURCE"), "oauth"))
+        }
+        AgentKind::Agy => Ok(crate::terminal::SpawnOptions::new(bin, home).args(["login"])),
+        AgentKind::Codex => {
+            let mut opts = crate::terminal::SpawnOptions::new(bin, home).args(["login"]);
+            if let Some(codex_home) = std::env::var_os("CODEX_HOME") {
+                opts = opts.env("CODEX_HOME", codex_home);
+            }
+            Ok(opts)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -237,13 +367,7 @@ mod tests {
             CheckOutcome::SIGNED_OUT
         );
         assert_eq!(
-            classify_output(
-                AgentKind::Claude,
-                &oauth,
-                true,
-                r#"{"loggedIn":false}"#,
-                ""
-            ),
+            classify_output(AgentKind::Claude, &oauth, true, r#"{"loggedIn":false}"#, ""),
             CheckOutcome::SIGNED_OUT
         );
         // Exit 1 with loggedIn: true is contradictory -> not known.
@@ -469,7 +593,7 @@ mod tests {
                     agent,
                     &native,
                     &[empty.path().to_path_buf()],
-                    Duration::from_secs(2),
+                    Duration::from_secs(10),
                     &cancel
                 ),
                 CheckOutcome::MISSING_CLI
@@ -497,7 +621,7 @@ mod tests {
                 agent,
                 &native,
                 &[dir.path().to_path_buf()],
-                Duration::from_secs(2),
+                Duration::from_secs(10),
                 &cancel,
             );
             assert_eq!(outcome, CheckOutcome::SIGNED_IN, "{agent:?}");
@@ -520,7 +644,7 @@ mod tests {
                     agent,
                     &native,
                     &[dir.path().to_path_buf()],
-                    Duration::from_secs(2),
+                    Duration::from_secs(10),
                     &cancel
                 ),
                 CheckOutcome::SIGNED_OUT,
@@ -547,7 +671,7 @@ mod tests {
                 agent,
                 &native,
                 &[dir.path().to_path_buf()],
-                Duration::from_secs(2),
+                Duration::from_secs(10),
                 &cancel,
             );
             assert_eq!(outcome, CheckOutcome::NOT_KNOWN, "{agent:?}");

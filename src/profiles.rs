@@ -147,6 +147,12 @@ pub struct ProfileState {
     // Last check in this GUI only. The launcher checks again before every use.
     pub(crate) oauth_verified: Option<bool>,
     pub(crate) key_verified: Option<bool>,
+    pub(crate) claude_signin: Option<crate::agent_signin::CheckOutcome>,
+    pub(crate) claude_gen: u64,
+    pub(crate) claude_in_flight: Option<u64>,
+    pub(crate) claude_mutating: bool,
+    pub(crate) key_gen: u64,
+    pub(crate) key_in_flight: Option<u64>,
     pub workspace_sort: SortOrder,
     pub(crate) closed_tabs: Vec<ClosedTab>,
 }

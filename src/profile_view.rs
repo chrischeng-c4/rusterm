@@ -1,21 +1,22 @@
 //! Profile switcher and local credential setup. This view never receives
 //! an API key string. A login PTY is never inserted into a workspace.
 use super::*;
+use crate::agent_catalog::AgentKind;
+use crate::agent_signin::{check_agent, login_options, CheckOutcome, SignInEnv, SignInState};
 use crate::auth::Job;
 use crate::hive_view::{button, short};
 use crate::inspector::{fitted, width_of};
 use crate::look::*;
 use crate::names::CLI;
 use crate::view::{group, inline, medium, mono, pad, spacer, text, V};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
-use surface::{Align, Color, Insets, Length, Node, Role, Style};
+use surface::{Align, Color, Corners, Insets, Length, Node, Role, Style};
 use surface_app::{CursorStyle, ModalDismissal, Roving, View};
 use surface_material::{MaterialSymbol, OutlinedTextFieldOptions, VectorIcon};
 use weave_desktop::Sender;
-use weave_surface::desktop::{
-    context_menu_custom, MenuAtOptions, SegmentedChoice, SegmentedControl,
-};
+use weave_surface::desktop::{context_menu_custom, MenuAtOptions};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Page {
@@ -40,15 +41,59 @@ pub(crate) struct Panel {
     selected: Vec<usize>,
     note: String,
     error: bool,
-    /// The profile and the sign-in that a running check is about.
-    busy: Option<(String, AuthSource)>,
+    /// Shared Mac-wide sign-in state for `agy` (0) and `codex` (1).
+    shared_signin: [Option<CheckOutcome>; 2],
+    shared_gen: [u64; 2],
+    shared_in_flight: [Option<u64>; 2],
+    /// Which agents were already checked during this opening of settings.
+    fresh_claude: HashSet<String>,
+    fresh_shared: [bool; 2],
+    /// Sign-in search folders and timeout (overridable in tests).
+    pub sign_in_env: SignInEnv,
     pub tx: Option<Sender<Reply>>,
     pub login: Option<SessionId>,
+    /// `(profile_id, agent)` of the active sign-in terminal.
+    pub login_agent: Option<(String, AgentKind)>,
     /// The profile whose removal waits for `rustermd`, and the number of the
     /// question. It is gone when the user leaves the page.
     removing: Option<(String, u64)>,
 }
-pub(crate) struct Reply(String, AuthSource, bool, Result<&'static str, String>);
+
+pub(crate) enum Reply {
+    Check {
+        profile_id: Option<String>,
+        agent: AgentKind,
+        generation: u64,
+        manual: bool,
+        outcome: CheckOutcome,
+    },
+    Credential {
+        profile_id: String,
+        method: AuthSource,
+        generation: Option<u64>,
+        removed: bool,
+        result: Result<&'static str, String>,
+    },
+}
+
+const fn shared_index(agent: AgentKind) -> usize {
+    match agent {
+        AgentKind::Agy => 0,
+        AgentKind::Codex => 1,
+        AgentKind::Claude => unreachable!(),
+    }
+}
+
+const fn agent_display(agent: AgentKind) -> &'static str {
+    match agent {
+        AgentKind::Claude => "Claude Code",
+        AgentKind::Agy => "agy",
+        AgentKind::Codex => "Codex",
+    }
+}
+
+const MISMATCH_NOTE: &str =
+    "Claude authentication differs from this tab. Check managed settings and credentials.";
 
 fn go(h: &mut Rusterm, page: Page) {
     let p = &mut h.panel;
@@ -57,12 +102,21 @@ fn go(h: &mut Rusterm, page: Page) {
     p.note.clear();
     p.error = false;
     match page {
+        Page::Closed => {
+            if p.login.is_none() {
+                p.fresh_claude.clear();
+                p.fresh_shared = [false; 2];
+            }
+        }
         Page::New => p.name.clear(),
         Page::Rename => p.name = h.profiles[h.profile_index].profile.name.clone(),
         Page::Copy => {
             p.from = usize::from(h.profile_index == 0);
             p.selected.clear();
             p.filter.clear();
+        }
+        Page::Settings => {
+            start_checks_on_open(h);
         }
         _ => {}
     }
@@ -441,7 +495,7 @@ fn dot(color: Color) -> V {
         [],
     )
 }
-fn pill(id: &str, label: &str, style: Style, ink: Color) -> V {
+fn pill(id: &str, label: &str, style: Style, ink: Color, enabled: bool) -> V {
     View::new(
         crate::look::focusable(
             Role::Button,
@@ -452,7 +506,8 @@ fn pill(id: &str, label: &str, style: Style, ink: Color) -> V {
                 .align(Align::Center)
                 .foreground(ink),
         )
-        .id(id),
+        .id(id)
+        .disabled(!enabled),
     )
     .children([pad(11.), medium(label, 12., ink), pad(11.)])
 }
@@ -463,12 +518,13 @@ fn disabled(id: &str, label: &str) -> V {
         label,
         Style::row().border(1., OUTLINE),
         ON_SURFACE_VARIANT,
+        false,
     )
 }
 /// The button of a step that removes something.
 fn red(id: &str, label: &str, press: Action) -> V {
     let style = Style::row().background(ERROR).state_layer(SURFACE_LOWEST);
-    pill(id, label, style, SURFACE_LOWEST)
+    pill(id, label, style, SURFACE_LOWEST, true)
         .cursor(CursorStyle::Pointer)
         .on_press(press)
 }
@@ -703,69 +759,296 @@ fn copy_selected(state: Shared, ui: &Ui) -> Action {
         }
     })
 }
+fn start_checks_on_open(h: &mut Rusterm) {
+    if h.panel.tx.is_none() {
+        return;
+    }
+    let id = h.profile.id.clone();
+    if !h.panel.fresh_claude.contains(&id) {
+        h.panel.fresh_claude.insert(id.clone());
+        if h.claude_in_flight.is_none() {
+            start_check_for(h, id, AgentKind::Claude, false);
+        }
+    }
+    for agent in [AgentKind::Agy, AgentKind::Codex] {
+        let idx = shared_index(agent);
+        if !h.panel.fresh_shared[idx] {
+            h.panel.fresh_shared[idx] = true;
+            if h.panel.shared_in_flight[idx].is_none() {
+                start_check_for(h, h.profile.id.clone(), agent, false);
+            }
+        }
+    }
+}
+
+fn start_check_for(h: &mut Rusterm, profile_id: String, agent: AgentKind, manual: bool) {
+    let Some(tx) = h.panel.tx.clone() else {
+        if manual {
+            fail(h, "Unavailable in sample mode.");
+        }
+        return;
+    };
+    let search_dirs = h.panel.sign_in_env.search_dirs.clone();
+    let timeout = h.panel.sign_in_env.timeout;
+    let (reply_profile, generation, binding) = if agent == AgentKind::Claude {
+        let Some(p) = h.profiles.iter_mut().find(|p| p.profile.id == profile_id) else {
+            return;
+        };
+        p.claude_gen = p.claude_gen.wrapping_add(1);
+        let gen = p.claude_gen;
+        p.claude_in_flight = Some(gen);
+        let mut binding = p.profile.binding();
+        if !p.profile.native() {
+            binding.auth_source = AuthSource::OAuth;
+        }
+        (Some(profile_id), gen, binding)
+    } else {
+        let idx = shared_index(agent);
+        h.panel.shared_gen[idx] = h.panel.shared_gen[idx].wrapping_add(1);
+        let gen = h.panel.shared_gen[idx];
+        h.panel.shared_in_flight[idx] = Some(gen);
+        (None, gen, Binding::default())
+    };
+    if manual {
+        h.panel.note = format!("Checking {}…", agent_display(agent));
+        h.panel.error = false;
+    } else if h.panel.note.is_empty() {
+        h.panel.note = "Checking sign-in…".into();
+        h.panel.error = false;
+    }
+    std::thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        let outcome = check_agent(agent, &binding, &search_dirs, timeout, &cancel);
+        tx.send(Reply::Check {
+            profile_id: reply_profile,
+            agent,
+            generation,
+            manual,
+            outcome,
+        });
+    });
+}
+
 fn auth_job(h: &mut Rusterm, method: AuthSource, job: Job) {
     let Some(tx) = h.panel.tx.clone() else {
         fail(h, "Unavailable in sample mode.");
         return;
     };
-    if h.panel.busy.is_some() {
-        return;
-    }
+    let profile_id = h.profile.id.clone();
     let mut binding = h.profile.binding();
     if !h.profile.native() {
-        binding.auth_source = method
+        binding.auth_source = method;
     }
     let removed = matches!(job, Job::Logout | Job::Remove);
-    h.panel.busy = Some((binding.profile_id.clone(), method));
+    let generation = if method == AuthSource::ApiKey {
+        if h.key_in_flight.is_some() {
+            return;
+        }
+        h.key_gen = h.key_gen.wrapping_add(1);
+        h.key_in_flight = Some(h.key_gen);
+        h.key_gen
+    } else {
+        if h.claude_in_flight.is_some() {
+            return;
+        }
+        h.claude_gen = h.claude_gen.wrapping_add(1);
+        h.claude_in_flight = Some(h.claude_gen);
+        h.claude_mutating = removed;
+        h.claude_gen
+    };
     h.panel.note = "Checking Claude Code…".into();
     h.panel.error = false;
+    let search_dirs = h.panel.sign_in_env.search_dirs.clone();
     std::thread::spawn(move || {
-        let result = job.execute(&binding);
-        tx.send(Reply(binding.profile_id, method, removed, result));
+        let result = if matches!(job, Job::Logout) {
+            let bin = crate::agent_signin::find_agent_in(AgentKind::Claude, &search_dirs)
+                .ok_or_else(|| "Install claude or add it to PATH.".to_owned());
+            bin.and_then(|bin| {
+                let home = std::env::var_os("HOME").ok_or("HOME unavailable")?;
+                let mut cmd = std::process::Command::new(bin);
+                binding.configure(&mut cmd)?;
+                cmd.current_dir(home).args(["auth", "logout"]);
+                let data = crate::hive::process::run(
+                    &mut cmd,
+                    &[],
+                    std::time::Duration::from_secs(12),
+                    &AtomicBool::new(false),
+                    |_, _| {},
+                )?;
+                if data.status.success() {
+                    Ok("Signed out of Claude Code")
+                } else {
+                    Err("Claude could not sign out".into())
+                }
+            })
+        } else {
+            job.execute(&binding)
+        };
+        tx.send(Reply::Credential {
+            profile_id,
+            method,
+            generation: Some(generation),
+            removed,
+            result,
+        });
     });
 }
+
+fn any_checking(h: &Rusterm) -> bool {
+    h.claude_in_flight.is_some()
+        || h.key_in_flight.is_some()
+        || h.panel.shared_in_flight.iter().any(Option::is_some)
+}
+
 pub(crate) fn receive(h: &mut Rusterm, reply: Reply) {
-    let Reply(id, method, removed, result) = reply;
-    h.panel.busy = None;
-    let Some(p) = h.profiles.iter_mut().find(|p| p.profile.id == id) else {
-        return;
-    };
-    if result.is_ok() {
-        match method {
-            AuthSource::OAuth => p.oauth_verified = Some(!removed),
-            AuthSource::ApiKey => p.key_verified = Some(!removed),
-            AuthSource::Native => {}
+    match reply {
+        Reply::Check {
+            profile_id,
+            agent,
+            generation,
+            manual,
+            outcome,
+        } => {
+            let visible = if agent == AgentKind::Claude {
+                let Some(id) = profile_id else { return };
+                let Some(p) = h.profiles.iter_mut().find(|p| p.profile.id == id) else {
+                    return;
+                };
+                if generation != p.claude_gen {
+                    return;
+                }
+                p.claude_in_flight = None;
+                p.claude_signin = Some(outcome);
+                p.oauth_verified = match outcome.state {
+                    SignInState::SignedIn => Some(true),
+                    SignInState::SignedOut => Some(false),
+                    _ => None,
+                };
+                if outcome.state == SignInState::SignedIn
+                    && !p.profile.native()
+                    && !p.profile.configured
+                {
+                    p.profile.source = AuthSource::OAuth;
+                    p.profile.configured = true;
+                }
+                h.profile.id == id
+            } else {
+                let idx = shared_index(agent);
+                if generation != h.panel.shared_gen[idx] {
+                    return;
+                }
+                h.panel.shared_in_flight[idx] = None;
+                h.panel.shared_signin[idx] = Some(outcome);
+                true
+            };
+            if visible {
+                if outcome.is_mismatch() {
+                    fail(h, MISMATCH_NOTE);
+                } else if manual {
+                    h.panel.note = format!(
+                        "{}: {}",
+                        agent_display(agent),
+                        outcome.state.label().to_lowercase()
+                    );
+                    h.panel.error = false;
+                } else if !any_checking(h) && !h.panel.error && h.panel.note.starts_with("Checking")
+                {
+                    h.panel.note.clear();
+                }
+            }
         }
-    } else if !removed && method == AuthSource::OAuth {
-        p.oauth_verified = Some(false);
-    }
-    if result.is_ok() && !p.profile.native() && !removed && !p.profile.configured {
-        p.profile.source = method;
-        p.profile.configured = true;
-    }
-    if h.profile.id == id {
-        match result {
-            Err(e) => fail(h, e),
-            Ok(note) => {
-                h.panel.note = note.to_owned();
-                h.panel.error = false;
+        Reply::Credential {
+            profile_id,
+            method,
+            generation,
+            removed,
+            result,
+        } => {
+            let Some(p) = h.profiles.iter_mut().find(|p| p.profile.id == profile_id) else {
+                return;
+            };
+            if let Some(gen) = generation {
+                if method == AuthSource::ApiKey {
+                    if gen != p.key_gen {
+                        return;
+                    }
+                    p.key_in_flight = None;
+                } else {
+                    if gen != p.claude_gen {
+                        return;
+                    }
+                    p.claude_in_flight = None;
+                    p.claude_mutating = false;
+                }
+            }
+            if result.is_ok() {
+                match method {
+                    AuthSource::OAuth => {
+                        p.oauth_verified = Some(!removed);
+                        p.claude_signin = Some(if removed {
+                            CheckOutcome::SIGNED_OUT
+                        } else {
+                            CheckOutcome::SIGNED_IN
+                        });
+                    }
+                    AuthSource::ApiKey => p.key_verified = Some(!removed),
+                    AuthSource::Native => {}
+                }
+            } else if !removed && method == AuthSource::OAuth {
+                p.oauth_verified = None;
+                p.claude_signin = Some(CheckOutcome::NOT_KNOWN);
+            }
+            if result.is_ok() && !p.profile.native() && !removed && !p.profile.configured {
+                p.profile.source = method;
+                p.profile.configured = true;
+            }
+            if h.profile.id == profile_id {
+                match result {
+                    Err(e) => fail(h, e),
+                    Ok(note) => {
+                        h.panel.note = note.to_owned();
+                        h.panel.error = false;
+                    }
+                }
             }
         }
     }
 }
-fn login(state: Shared, ui: &Ui) -> Action {
+
+fn login(state: Shared, ui: &Ui, agent: AgentKind) -> Action {
     let ui = ui.clone();
     action(move || {
         let Some(s) = &ui else { return };
-        let b = state.0.with(|h| h.profile.binding());
-        match b
-            .login_options()
-            .and_then(|o| s.open_tty(o, SessionId::MAX))
-        {
+        let (already_open, binding, profile_id, dirs) = state.0.with(|h| {
+            (
+                h.panel.login.is_some(),
+                h.profile.binding(),
+                h.profile.id.clone(),
+                h.panel.sign_in_env.search_dirs.clone(),
+            )
+        });
+        if already_open {
+            return;
+        }
+        match login_options(agent, &binding, &dirs).and_then(|o| s.open_tty(o, SessionId::MAX)) {
             Ok(t) => {
                 state.1.update(|h| {
-                    go(h, Page::Closed);
+                    // Invalidate any check that started before this sign-in.
+                    if agent == AgentKind::Claude {
+                        if let Some(p) = h.profiles.iter_mut().find(|p| p.profile.id == profile_id)
+                        {
+                            p.claude_gen = p.claude_gen.wrapping_add(1);
+                            p.claude_in_flight = None;
+                            p.claude_mutating = false;
+                        }
+                    } else {
+                        let idx = shared_index(agent);
+                        h.panel.shared_gen[idx] = h.panel.shared_gen[idx].wrapping_add(1);
+                        h.panel.shared_in_flight[idx] = None;
+                    }
                     h.panel.login = t.live;
+                    h.panel.login_agent = Some((profile_id, agent));
+                    go(h, Page::Closed);
                 });
                 s.show(t.live);
                 s.focus(t.live);
@@ -774,21 +1057,22 @@ fn login(state: Shared, ui: &Ui) -> Action {
         }
     })
 }
-pub(crate) fn finish_login(state: Shared, s: &Sessions, success: bool) {
+
+pub(crate) fn finish_login(state: Shared, s: &Sessions, _success: bool) {
     let id = state.0.with(|h| h.panel.login);
     if let Some(id) = id {
         s.hard_close(id);
     }
     state.1.update(|h| {
         h.panel.login = None;
+        let who = h.panel.login_agent.take();
         go(h, Page::Settings);
-        if success {
-            auth_job(h, AuthSource::OAuth, Job::Check)
+        // The follow-up check decides the state, never the exit code of login.
+        if let Some((profile_id, agent)) = who {
+            start_check_for(h, profile_id, agent, true);
         } else {
-            fail(
-                h,
-                "Sign-in cancelled or failed. Your other profiles are unchanged.",
-            )
+            let profile_id = h.profile.id.clone();
+            start_check_for(h, profile_id, AgentKind::Claude, true);
         }
     });
     s.show(state.0.with(Rusterm::shown_live))
@@ -802,30 +1086,250 @@ pub(crate) fn cancel_login(state: Shared, ui: &Ui) -> Action {
     })
 }
 
-fn settings(h: &Rusterm, s: Shared, ui: &Ui) -> Vec<V> {
-    let mut rows = vec![inline(
-        8.,
+fn section_head(kicker: &str, subtitle: &str) -> V {
+    group(
+        "",
+        Style::row().align(Align::Center).gap(8.),
         [
-            medium(&short(&h.profile.name, 22), 16., PRIMARY),
-            spacer(),
-            button(
-                "profile-new",
-                "Add profile…",
-                ON_SURFACE,
-                open(s, Page::New),
-            ),
-            button(
-                "profile-dense",
-                if h.profile.compact {
-                    "✓ Compact"
-                } else {
-                    "Compact"
-                },
-                ON_SURFACE,
-                action(move || s.1.update(|h| h.profile.compact = !h.profile.compact)),
-            ),
+            mono(kicker, 11., ON_SURFACE_VARIANT),
+            text(subtitle, 11., ON_SURFACE_VARIANT),
         ],
+    )
+}
+
+fn slim_segmented(
+    id: &str,
+    label: &str,
+    width: f32,
+    choices: Vec<(&str, &str, bool, Action)>,
+) -> V {
+    let count = choices.len();
+    let items: Vec<V> = choices
+        .into_iter()
+        .enumerate()
+        .map(|(i, (cid, text_label, selected, press))| {
+            let corners = Corners {
+                top_left: if i == 0 { 14. } else { 0. },
+                bottom_left: if i == 0 { 14. } else { 0. },
+                top_right: if i + 1 == count { 14. } else { 0. },
+                bottom_right: if i + 1 == count { 14. } else { 0. },
+            };
+            let mut style = Style::row()
+                .height(Length::Px(28.))
+                .grow(1.)
+                .align(Align::Center)
+                .justify(Align::Center)
+                .corners(corners)
+                .foreground(if selected {
+                    ON_SECONDARY_CONTAINER
+                } else {
+                    ON_SURFACE
+                })
+                .state_layer(ON_SURFACE);
+            if selected {
+                style = style.background(SECONDARY_CONTAINER);
+            }
+            let shown = if selected {
+                format!("✓ {text_label}")
+            } else {
+                text_label.to_owned()
+            };
+            let ink = if selected {
+                ON_SECONDARY_CONTAINER
+            } else {
+                ON_SURFACE
+            };
+            let btn = View::new(
+                crate::look::focusable(Role::Radio, text_label, style)
+                    .id(cid)
+                    .checked(selected),
+            )
+            .children([medium(&shown, 12., ink)])
+            .cursor(CursorStyle::Pointer)
+            .on_press(press);
+            if i > 0 {
+                group(
+                    "",
+                    Style::row().grow(1.).align(Align::Center),
+                    [
+                        group(
+                            "",
+                            Style::default()
+                                .width(Length::Px(1.))
+                                .height(Length::Px(28.))
+                                .background(OUTLINE),
+                            [],
+                        ),
+                        btn,
+                    ],
+                )
+            } else {
+                btn
+            }
+        })
+        .collect();
+    View::new(
+        Node::new(Role::RadioGroup, label).id(id).styled(
+            Style::row()
+                .width(Length::Px(width))
+                .height(Length::Px(30.))
+                .radius(15.)
+                .border(1., OUTLINE),
+        ),
+    )
+    .children(items)
+    .roving_first(Roving::horizontal(false))
+}
+
+fn agent_outcome(h: &Rusterm, agent: AgentKind) -> CheckOutcome {
+    match agent {
+        AgentKind::Claude => {
+            if h.claude_in_flight.is_some() {
+                return CheckOutcome {
+                    state: SignInState::Checking,
+                    reason: None,
+                };
+            }
+            let setup = h.profile.configured || h.profile.native();
+            h.claude_signin.unwrap_or(if !setup {
+                CheckOutcome::SIGNED_OUT
+            } else {
+                CheckOutcome::NOT_KNOWN
+            })
+        }
+        AgentKind::Agy | AgentKind::Codex => {
+            let idx = shared_index(agent);
+            if h.panel.shared_in_flight[idx].is_some() {
+                CheckOutcome {
+                    state: SignInState::Checking,
+                    reason: None,
+                }
+            } else {
+                h.panel.shared_signin[idx].unwrap_or(CheckOutcome::NOT_KNOWN)
+            }
+        }
+    }
+}
+
+fn state_dot_color(state: SignInState) -> Color {
+    match state {
+        SignInState::SignedIn => DONE,
+        SignInState::SignedOut | SignInState::NotKnown => WAITING,
+        SignInState::MissingCli => ERROR,
+        SignInState::Checking => PRIMARY,
+    }
+}
+
+fn agent_row(h: &Rusterm, s: Shared, ui: &Ui, agent: AgentKind, label: &str) -> V {
+    let outcome = agent_outcome(h, agent);
+    let state = outcome.state;
+    let of_mac = agent != AgentKind::Claude;
+    let busy = state == SignInState::Checking;
+    let (login_id, check_id) = match agent {
+        AgentKind::Claude => ("profile-login", "profile-check"),
+        AgentKind::Agy => ("agy-login", "agy-check"),
+        AgentKind::Codex => ("codex-login", "codex-check"),
+    };
+    let sub: Option<String> = match state {
+        SignInState::MissingCli => Some(format!("Install {} or add it to PATH.", agent.as_str())),
+        SignInState::NotKnown => Some(if outcome.is_mismatch() {
+            "Authentication differs from this tab.".into()
+        } else {
+            "No clear answer. Check the network.".into()
+        }),
+        SignInState::SignedOut if of_mac && h.profiles.len() > 1 => {
+            Some("Signs in for all profiles".into())
+        }
+        _ => None,
+    };
+    let mut left_children = vec![medium(
+        &format!("{label} · {}", state.label()),
+        13.,
+        ON_SURFACE,
     )];
+    if let Some(sub_text) = sub {
+        left_children.push(text(&sub_text, 11., ON_SURFACE_VARIANT));
+    }
+    let left = inline(
+        10.,
+        [
+            dot(state_dot_color(state)),
+            group("", Style::column().gap(1.), left_children),
+        ],
+    );
+    let sign_in_enabled =
+        !busy && state != SignInState::MissingCli && !(of_mac && state == SignInState::SignedIn);
+    let sign_in_tint = if state == SignInState::NotKnown {
+        ON_SURFACE
+    } else {
+        PRIMARY
+    };
+    let mut controls = vec![
+        if sign_in_enabled {
+            button(login_id, "Sign in", sign_in_tint, login(s, ui, agent))
+        } else {
+            disabled(login_id, "Sign in")
+        },
+        if !busy {
+            let pid = h.profile.id.clone();
+            button(
+                check_id,
+                "Check login",
+                ON_SURFACE,
+                action(move || {
+                    let pid = pid.clone();
+                    s.1.update(move |h| start_check_for(h, pid, agent, true))
+                }),
+            )
+        } else {
+            disabled(check_id, "Check login")
+        },
+    ];
+    if !of_mac {
+        let can_sign_out = !busy && state == SignInState::SignedIn;
+        controls.push(if can_sign_out {
+            button(
+                "profile-logout",
+                "Sign out",
+                ON_SURFACE,
+                open(s, Page::SignOut),
+            )
+        } else {
+            disabled("profile-logout", "Sign out")
+        });
+    }
+    let mut row_items = vec![left, spacer()];
+    row_items.extend(controls);
+    inline(6., row_items)
+}
+
+fn settings(h: &Rusterm, s: Shared, ui: &Ui) -> Vec<V> {
+    let mut name_items = vec![medium(&short(&h.profile.name, 22), 16., PRIMARY), spacer()];
+    if h.profile.native() && h.profiles.len() > 1 {
+        name_items.push(button(
+            "profile-copy",
+            "Copy workspaces…",
+            ON_SURFACE,
+            open(s, Page::Copy),
+        ));
+    }
+    name_items.push(button(
+        "profile-new",
+        "Add profile…",
+        ON_SURFACE,
+        open(s, Page::New),
+    ));
+    name_items.push(button(
+        "profile-dense",
+        if h.profile.compact {
+            "✓ Compact"
+        } else {
+            "Compact"
+        },
+        ON_SURFACE,
+        action(move || s.1.update(|h| h.profile.compact = !h.profile.compact)),
+    ));
+    let mut rows = vec![inline(6., name_items)];
     if !h.profile.native() {
         rows.push(inline(
             6.,
@@ -850,42 +1354,7 @@ fn settings(h: &Rusterm, s: Shared, ui: &Ui) -> Vec<V> {
                 ),
             ],
         ));
-    } else if h.profiles.len() > 1 {
-        rows.push(button(
-            "profile-copy",
-            "Copy workspaces…",
-            ON_SURFACE,
-            open(s, Page::Copy),
-        ));
     }
-    rows.push(mono("CLAUDE CODE", 11., ON_SURFACE_VARIANT));
-    if h.profile.native() {
-        rows.push(text(
-            "Default uses your existing ~/.claude settings and login.",
-            12.,
-            ON_SURFACE_VARIANT,
-        ));
-    }
-    if !h.profile.native() {
-        rows.push(text(
-            "For enterprise sign-in, choose OAuth and follow Claude Code in your browser.",
-            12.,
-            ON_SURFACE_VARIANT,
-        ));
-    }
-    // While a check runs the rows stay, and their buttons do nothing.
-    let running = h
-        .panel
-        .busy
-        .as_ref()
-        .filter(|(id, _)| *id == h.profile.id)
-        .map(|(_, method)| *method);
-    let idle = h.panel.busy.is_none();
-    let setup = h.profile.configured || h.profile.native();
-    let status = |method, verified| {
-        let (words, color) = sign_in_status(method, verified, setup, running == Some(method));
-        inline(10., [dot(color), medium(words, 13., ON_SURFACE)])
-    };
     let act = |id: &str, label: &str, tint, on: bool, press: Action| {
         if on {
             button(id, label, tint, press)
@@ -893,41 +1362,36 @@ fn settings(h: &Rusterm, s: Shared, ui: &Ui) -> Vec<V> {
             disabled(id, label)
         }
     };
-    let signed_out = h.oauth_verified == Some(false) || (h.oauth_verified.is_none() && !setup);
-    rows.push(inline(
-        6.,
-        [
-            status(AuthSource::OAuth, h.oauth_verified),
-            spacer(),
-            act("profile-login", "Sign in", PRIMARY, idle, login(s, ui)),
-            act(
-                "profile-check",
-                "Check login",
-                ON_SURFACE,
-                idle,
-                action(move || s.1.update(|h| auth_job(h, AuthSource::OAuth, Job::Check))),
-            ),
-            act(
-                "profile-logout",
-                "Sign out",
-                ON_SURFACE,
-                idle && !signed_out,
-                open(s, Page::SignOut),
-            ),
-        ],
-    ));
-    if !h.profile.native() {
+    if h.profile.native() {
+        rows.push(section_head(
+            "SIGN-IN",
+            if h.profiles.len() > 1 {
+                "The accounts of this Mac. All profiles share agy and Codex."
+            } else {
+                "The accounts of this Mac"
+            },
+        ));
+        rows.push(agent_row(h, s, ui, AgentKind::Claude, "Claude Code"));
+        rows.push(agent_row(h, s, ui, AgentKind::Agy, "agy"));
+        rows.push(agent_row(h, s, ui, AgentKind::Codex, "Codex"));
+    } else {
+        rows.push(section_head("CLAUDE CODE", "The account of this profile"));
+        rows.push(agent_row(h, s, ui, AgentKind::Claude, "OAuth"));
+        let setup = h.profile.configured || h.profile.native();
+        let key_busy = h.key_in_flight.is_some();
+        let (key_words, key_color) =
+            sign_in_status(AuthSource::ApiKey, h.key_verified, setup, key_busy);
         let no_key = h.key_verified == Some(false) || (h.key_verified.is_none() && !setup);
         rows.push(inline(
             6.,
             [
-                status(AuthSource::ApiKey, h.key_verified),
+                inline(10., [dot(key_color), medium(key_words, 13., ON_SURFACE)]),
                 spacer(),
                 act(
                     "profile-key",
                     "Add or replace…",
                     ON_SURFACE,
-                    idle,
+                    !key_busy,
                     action(move || {
                         if s.0.with(|h| h.panel.tx.is_some()) {
                             if let Some(key) = crate::auth::prompt_key() {
@@ -941,13 +1405,11 @@ fn settings(h: &Rusterm, s: Shared, ui: &Ui) -> Vec<V> {
                     "profile-key-remove",
                     "Remove key",
                     ON_SURFACE,
-                    idle && !no_key,
+                    !key_busy && !no_key,
                     open(s, Page::RemoveKey),
                 ),
             ],
         ));
-    }
-    if !h.profile.native() {
         let pick = |method| {
             action(move || {
                 s.1.update(|h| {
@@ -966,57 +1428,94 @@ fn settings(h: &Rusterm, s: Shared, ui: &Ui) -> Vec<V> {
         } else {
             ("New tabs", ON_SURFACE)
         };
-        if let Some(segments) =
-            SegmentedControl::new("profile-source", "Default Claude authentication")
-                .width(206.)
-                .single_line_labels(true)
-                .choices([
-                    SegmentedChoice::new("use-oauth", "OAuth", pick(AuthSource::OAuth)),
-                    SegmentedChoice::new("use-key", "API Key", pick(AuthSource::ApiKey)),
-                ])
-                .single(
-                    dialog::theme(),
-                    if h.profile.source == AuthSource::ApiKey {
-                        "use-key"
-                    } else {
-                        "use-oauth"
-                    },
-                )
-        {
-            rows.push(inline(8., [medium(label, 12., color), spacer(), segments]));
-        }
+        let segments = slim_segmented(
+            "profile-source",
+            "Default Claude authentication",
+            190.,
+            vec![
+                (
+                    "use-oauth",
+                    "OAuth",
+                    h.profile.source != AuthSource::ApiKey,
+                    pick(AuthSource::OAuth),
+                ),
+                (
+                    "use-key",
+                    "API Key",
+                    h.profile.source == AuthSource::ApiKey,
+                    pick(AuthSource::ApiKey),
+                ),
+            ],
+        );
+        let mut new_tabs_row = vec![medium(label, 12., color), spacer(), segments];
         if h.current().is_some() {
-            rows.push(inline(
-                6.,
-                [
-                    text(
-                        "Both methods share Claude history.",
-                        12.,
-                        ON_SURFACE_VARIANT,
-                    ),
-                    spacer(),
-                    button("profile-tab", "New tab with…", PRIMARY, open(s, Page::Tab)),
-                ],
-            ));
-        } else {
-            rows.push(text(
-                "Both methods share Claude history within this profile.",
-                12.,
-                ON_SURFACE_VARIANT,
+            new_tabs_row.push(button(
+                "profile-tab",
+                "New tab with…",
+                ON_SURFACE,
+                open(s, Page::Tab),
             ));
         }
+        rows.push(inline(6., new_tabs_row));
+        rows.push(section_head(
+            "AGY, CODEX",
+            "The account of this Mac, shared by all profiles",
+        ));
+        rows.push(agent_row(h, s, ui, AgentKind::Agy, "agy"));
+        rows.push(agent_row(h, s, ui, AgentKind::Codex, "Codex"));
     }
     rows.push(mono("FEATURE FLAGS", 11., ON_SURFACE_VARIANT));
-    rows.push(dialog::feature_flag_row_3(
-        "profile-auto-nudge",
+    let auto_sub = match h.profile.features.auto_nudge {
+        FeatureFlag::Inherit => {
+            if h.features.auto_nudge {
+                "Inherits App Settings (On)"
+            } else {
+                "Inherits App Settings (Off)"
+            }
+        }
+        FeatureFlag::On => "On for this profile",
+        FeatureFlag::Off => "Off for this profile",
+    };
+    let set_nudge = |flag| action(move || s.1.update(|h| h.profile.features.auto_nudge = flag));
+    let nudge_segments = slim_segmented(
+        "profile-auto-nudge-segments",
         "Auto-Ask Nudge",
-        if h.features.auto_nudge {
-            "Inherits App Settings (On)"
-        } else {
-            "Inherits App Settings (Off)"
-        },
-        h.profile.features.auto_nudge,
-        move |flag| action(move || s.1.update(|h| h.profile.features.auto_nudge = flag)),
+        226.,
+        vec![
+            (
+                "profile-auto-nudge-inherit",
+                "Inherit",
+                h.profile.features.auto_nudge == FeatureFlag::Inherit,
+                set_nudge(FeatureFlag::Inherit),
+            ),
+            (
+                "profile-auto-nudge-on",
+                "On",
+                h.profile.features.auto_nudge == FeatureFlag::On,
+                set_nudge(FeatureFlag::On),
+            ),
+            (
+                "profile-auto-nudge-off",
+                "Off",
+                h.profile.features.auto_nudge == FeatureFlag::Off,
+                set_nudge(FeatureFlag::Off),
+            ),
+        ],
+    );
+    rows.push(inline(
+        8.,
+        [
+            group(
+                "",
+                Style::column().gap(1.),
+                [
+                    medium("Auto-Ask Nudge", 13., ON_SURFACE),
+                    text(auto_sub, 11., ON_SURFACE_VARIANT),
+                ],
+            ),
+            spacer(),
+            nudge_segments,
+        ],
     ));
     rows
 }
@@ -1051,7 +1550,8 @@ fn remove_when_idle(state: Shared, ui: &Ui, idle: bool) -> Action {
         }
         let busy = state.0.with(|h| {
             h.profile.native()
-                || h.panel.busy.is_some()
+                || h.claude_mutating
+                || h.key_in_flight.is_some()
                 || h.has_tabs_in_use()
                 || h.closed_tabs
                     .iter()
@@ -1195,7 +1695,7 @@ pub(crate) fn dialog_view(h: &Rusterm, s: Shared, ui: &Ui) -> Option<V> {
     let height = (h.window.1 - 28.).clamp(
         196.,
         match page {
-            Page::Settings => 530.,
+            Page::Settings => 570.,
             Page::Copy => 490.,
             _ => 258.,
         },
@@ -1210,8 +1710,24 @@ pub(crate) fn dialog_view(h: &Rusterm, s: Shared, ui: &Ui) -> Option<V> {
             dismiss()
         }
     };
+    let note_view = View::new(
+        Node::new(Role::Group, "")
+            .styled(
+                Style::row()
+                    .grow(1.)
+                    .height(Length::Px(30.))
+                    .align(Align::Center)
+                    .clip(true),
+            )
+            .shrink_to_fit_width(),
+    )
+    .children([text(
+        &h.panel.note,
+        12.,
+        if h.panel.error { ERROR } else { PRIMARY },
+    )]);
     let mut actions = vec![
-        spacer(),
+        note_view,
         button(
             "profile-close",
             if primary.is_some() { "Cancel" } else { "Close" },
@@ -1226,7 +1742,7 @@ pub(crate) fn dialog_view(h: &Rusterm, s: Shared, ui: &Ui) -> Option<V> {
             .styled(Style::column().height(Length::Px(0.)).grow(1.).clip(true))
             .shrink_to_fit_height(),
     )
-    .children([group("", Style::column().gap(10.).padding(4.), rows)])
+    .children([group("", Style::column().gap(6.).padding(4.), rows)])
     .vertical_touch_scroll()
     .accessibility_scroll_pages();
     let panel = View::new(
@@ -1246,16 +1762,7 @@ pub(crate) fn dialog_view(h: &Rusterm, s: Shared, ui: &Ui) -> Option<V> {
                 }),
         ),
     )
-    .children([
-        medium(title, 19., ON_SURFACE),
-        content,
-        text(
-            &h.panel.note,
-            12.,
-            if h.panel.error { ERROR } else { PRIMARY },
-        ),
-        inline(8., actions),
-    ]);
+    .children([medium(title, 19., ON_SURFACE), content, inline(8., actions)]);
     let bg = Node::new(Role::Group, "").id("profile-backdrop").styled(
         Style::default()
             .background(Color(0, 0, 0, 152))
@@ -1274,7 +1781,29 @@ pub(crate) fn dialog_view(h: &Rusterm, s: Shared, ui: &Ui) -> Option<V> {
 }
 pub(crate) fn login_view(app: &Rusterm, s: Shared, ui: &Ui) -> Option<V> {
     let live = ui.as_ref()?.live(app.panel.login?)?;
-    let title = format!("Claude Code sign-in · {}", app.profile.name);
+    let agent = app
+        .panel
+        .login_agent
+        .as_ref()
+        .map(|(_, a)| *a)
+        .unwrap_or(AgentKind::Claude);
+    let of_mac = agent != AgentKind::Claude;
+    let title = if of_mac {
+        format!("{} sign-in · this Mac", agent_display(agent))
+    } else {
+        format!("Claude Code sign-in · {}", app.profile.name)
+    };
+    let mut header = vec![pad(4.), medium(&title, 16., ON_SURFACE)];
+    if of_mac && app.profiles.len() > 1 {
+        header.push(text("For all profiles", 11., ON_SURFACE_VARIANT));
+    }
+    header.push(spacer());
+    header.push(button(
+        "login-cancel",
+        "Cancel",
+        ON_SURFACE,
+        cancel_login(s, ui),
+    ));
     Some(
         View::new(
             Node::new(Role::Window, &title)
@@ -1284,15 +1813,7 @@ pub(crate) fn login_view(app: &Rusterm, s: Shared, ui: &Ui) -> Option<V> {
         .children([
             // Room for the traffic lights of the window.
             group("", Style::default().height(Length::Px(16.)), []),
-            inline(
-                10.,
-                [
-                    pad(4.),
-                    medium(&title, 16., ON_SURFACE),
-                    spacer(),
-                    button("login-cancel", "Cancel", ON_SURFACE, cancel_login(s, ui)),
-                ],
-            ),
+            inline(10., header),
             crate::live::Live::view(&live, false, || {}),
         ]),
     )
@@ -1367,7 +1888,14 @@ mod tests {
         let mut h = Rusterm::default();
         let work = h.add_profile("Work").unwrap();
         let id = h.profiles[work].profile.id.clone();
-        let verified = |source| Reply(id.clone(), source, false, Ok("verified"));
+        let cred = |profile_id: String, method, removed, result| Reply::Credential {
+            profile_id,
+            method,
+            generation: None,
+            removed,
+            result,
+        };
+        let verified = |source| cred(id.clone(), source, false, Ok("verified"));
         receive(&mut h, verified(AuthSource::ApiKey));
         assert!(h.profile.native());
         assert!(h.panel.note.is_empty());
@@ -1379,14 +1907,14 @@ mod tests {
         assert_eq!(h.profile.source, AuthSource::ApiKey);
         receive(
             &mut h,
-            Reply(id.clone(), AuthSource::ApiKey, true, Ok("removed")),
+            cred(id.clone(), AuthSource::ApiKey, true, Ok("removed")),
         );
         assert_eq!(h.key_verified, Some(false));
         receive(&mut h, verified(AuthSource::OAuth));
         assert_eq!(h.profile.source, AuthSource::ApiKey);
         receive(
             &mut h,
-            Reply(
+            cred(
                 id.clone(),
                 AuthSource::OAuth,
                 false,
@@ -1394,10 +1922,10 @@ mod tests {
             ),
         );
         assert!(h.panel.error);
-        assert_eq!(h.oauth_verified, Some(false));
+        assert_eq!(h.oauth_verified, None);
         receive(
             &mut h,
-            Reply("unknown".into(), AuthSource::OAuth, false, Ok("wrong")),
+            cred("unknown".into(), AuthSource::OAuth, false, Ok("wrong")),
         );
         assert_eq!(h.panel.note, "unavailable");
     }

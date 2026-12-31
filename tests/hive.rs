@@ -1023,6 +1023,7 @@ fn daemon_recovery_keeps_same_named_workspaces_and_live_tab_sources_separate() {
     let open = || {
         let socket = socket.clone();
         let mut h = Harness::open(1050., 680., move |wake| {
+            rusterm::sign_in_env_of_the_next_window(vec![], Duration::from_secs(1));
             rusterm::live_app_with_daemon(
                 move || wake.wake(),
                 || panic!("reattachment should reuse live shells"),

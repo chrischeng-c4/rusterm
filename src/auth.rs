@@ -81,12 +81,8 @@ fn profile_listed(home: &Path, id: &str) -> bool {
 }
 
 pub(crate) fn binary() -> Result<PathBuf, String> {
-    let path = crate::hive::config::Provider::Claude.installed_path();
-    if path.is_file() {
-        Ok(path)
-    } else {
-        Err("Install Claude Code in ~/.local/bin or /opt/homebrew/bin.".into())
-    }
+    crate::agent_signin::find_agent(crate::agent_catalog::AgentKind::Claude)
+        .ok_or_else(|| "Install Claude Code in ~/.local/bin or /opt/homebrew/bin.".into())
 }
 fn private_dir(dir: &Path) -> Result<(), String> {
     // SAFETY: geteuid has no preconditions.
@@ -408,17 +404,13 @@ impl Binding {
         Ok((!settings.is_empty()).then(|| serde_json::Value::Object(settings).to_string()))
     }
 
+    #[cfg(test)]
     pub(crate) fn login_options(&self) -> Result<SpawnOptions, String> {
-        let dir = self.ensure_config()?;
-        let mut opts = SpawnOptions::new(
-            binary()?,
-            std::env::var_os("HOME").ok_or("HOME unavailable")?,
+        crate::agent_signin::login_options(
+            crate::agent_catalog::AgentKind::Claude,
+            self,
+            &crate::agent_signin::default_search_dirs(),
         )
-        .args(["auth", "login"]);
-        if self.profile_id != DEFAULT {
-            opts = opts.env("CLAUDE_CONFIG_DIR", dir);
-        }
-        Ok(opts.env(crate::names::var!("AUTH_SOURCE"), "oauth"))
     }
 
     fn key(&self) -> Result<Zeroizing<Vec<u8>>, String> {
@@ -436,25 +428,27 @@ impl Binding {
         }
         Ok(())
     }
-    pub(crate) fn check_status(&self, bytes: &[u8]) -> Result<(), String> {
-        let value: serde_json::Value =
-            serde_json::from_slice(bytes).map_err(|_| "Claude did not return a login status")?;
-        if value["loggedIn"] != true {
-            return Err("Sign in to Claude Code first.".into());
-        }
+    pub(crate) fn claude_binding_matches(&self, value: &serde_json::Value) -> bool {
         let method = value["authMethod"].as_str();
         let matches = match self.auth_source {
             AuthSource::Native => true,
             AuthSource::OAuth => method == Some("claude.ai"),
             AuthSource::ApiKey => method == Some("api_key_helper"),
         };
-        if !matches
-            || self
+        matches
+            && !self
                 .directory()
                 .as_deref()
                 .zip(value["configDirectory"].as_str())
                 .is_some_and(|(expected, dir)| Path::new(dir) != expected)
-        {
+    }
+    pub(crate) fn check_status(&self, bytes: &[u8]) -> Result<(), String> {
+        let value: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|_| "Claude did not return a login status")?;
+        if value["loggedIn"] != true {
+            return Err("Sign in to Claude Code first.".into());
+        }
+        if !self.claude_binding_matches(&value) {
             return Err("Claude authentication differs from this tab. Check managed settings and credentials.".into());
         }
         Ok(())

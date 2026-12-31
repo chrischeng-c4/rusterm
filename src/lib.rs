@@ -3949,6 +3949,9 @@ fn window(
             h
         };
         rusterm.panel.tx = Some(profile_tx);
+        if let Some(env) = take_next_window_sign_in_env() {
+            rusterm.panel.sign_in_env = env;
+        }
         if let Some(clock) = take_next_window_clock() {
             rusterm.clock = clock;
         }
