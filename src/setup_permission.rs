@@ -102,7 +102,7 @@ const POLICY: &[Rule] = &[
         tokens: &["gh", "pr"],
         decision: Decision::Allow,
         claude_extra: &[],
-        reason: "GitHub pull request commands (ask rule overrides merge)",
+        reason: "GitHub pull request commands (ask rules override merge and close)",
     },
     Rule {
         tokens: &["gh", "issue"],
@@ -307,6 +307,54 @@ const POLICY: &[Rule] = &[
         decision: Decision::Ask,
         claude_extra: &[],
         reason: "Merging a pull request",
+    },
+    Rule {
+        tokens: &["gh", "pr", "close"],
+        decision: Decision::Ask,
+        claude_extra: &[],
+        reason: "Closing a pull request",
+    },
+    Rule {
+        tokens: &["git", "reset", "--hard"],
+        decision: Decision::Ask,
+        claude_extra: &["git reset * --hard", "git reset * --hard *"],
+        reason: "Discarding local commits and working tree changes",
+    },
+    Rule {
+        tokens: &["git", "clean"],
+        decision: Decision::Ask,
+        claude_extra: &[],
+        reason: "Removing untracked files",
+    },
+    Rule {
+        tokens: &["git", "branch", "-D"],
+        decision: Decision::Ask,
+        claude_extra: &["git branch * -D", "git branch * -D *"],
+        reason: "Force-deleting a local branch",
+    },
+    Rule {
+        tokens: &["git", "branch", "--delete", "--force"],
+        decision: Decision::Ask,
+        claude_extra: &[
+            "git branch * --delete * --force",
+            "git branch * --delete * --force *",
+        ],
+        reason: "Force-deleting a local branch",
+    },
+    Rule {
+        tokens: &["git", "branch", "--force", "--delete"],
+        decision: Decision::Ask,
+        claude_extra: &[
+            "git branch * --force * --delete",
+            "git branch * --force * --delete *",
+        ],
+        reason: "Force-deleting a local branch",
+    },
+    Rule {
+        tokens: &["git", "stash", "clear"],
+        decision: Decision::Ask,
+        claude_extra: &[],
+        reason: "Clearing all git stashes",
     },
     Rule {
         tokens: &["gh", "issue", "close"],
