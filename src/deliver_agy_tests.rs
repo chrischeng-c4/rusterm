@@ -1125,3 +1125,132 @@ fn issue_540_matrix_wraps_at_60_80_120() {
         }
     }
 }
+
+#[test]
+fn issue_540_long_single_paragraph_exceeds_old_budget_and_is_accepted() {
+    let holds = super::agy::AGY.holds;
+
+    // 1. At 120 columns, a single wrapped English paragraph with 10 visible rows
+    //    (~1100 visible chars) exceeds the WIP 512-step per-cut budget.
+    let long_en = "the quick brown fox jumps over the lazy dog again ".repeat(40);
+    let cols = 120usize;
+    let width = cols - 2;
+    let rows = wrap_with_shift(&long_en, width, 1);
+    assert!(rows.len() >= 15);
+    let visible_count = 10usize;
+    let hidden = rows.len() - visible_count;
+    let visible_rows: Vec<&str> = rows[hidden..].iter().map(String::as_str).collect();
+    let vis_chars: usize = visible_rows.iter().map(|r| r.chars().count()).sum();
+    assert!(vis_chars > 600, "vis_chars={vis_chars}");
+    let snap = snapshot_from_vt(
+        cols as u16,
+        60,
+        agy_overflow_screen(cols, hidden, &visible_rows).as_bytes(),
+    );
+    assert!(
+        holds(&snap, &long_en),
+        "expected long single English paragraph cut box to match (hidden={hidden}, vis_chars={vis_chars})"
+    );
+
+    let mut tampered: Vec<String> = visible_rows.iter().map(|s| (*s).to_owned()).collect();
+    tampered.last_mut().unwrap().push('x');
+    let t_refs: Vec<&str> = tampered.iter().map(String::as_str).collect();
+    let bad_snap = snapshot_from_vt(
+        cols as u16,
+        60,
+        agy_overflow_screen(cols, hidden, &t_refs).as_bytes(),
+    );
+    assert!(!holds(&bad_snap, &long_en));
+
+    // 2. Repeated CJK character in a single paragraph (> 1000 chars) where many
+    //    positions share the first visible character (exceeds WIP 4096 total budget).
+    let long_cjk = "的".repeat(600) + "結尾內容";
+    let cols = 80usize;
+    let cjk_rows = wrap_with_shift(&long_cjk, cols - 2, 0);
+    assert!(cjk_rows.len() >= 14);
+    let cjk_hidden = cjk_rows.len() - 10;
+    let cjk_vis: Vec<&str> = cjk_rows[cjk_hidden..].iter().map(String::as_str).collect();
+    let cjk_snap = snapshot_from_vt(
+        cols as u16,
+        60,
+        agy_overflow_screen(cols, cjk_hidden, &cjk_vis).as_bytes(),
+    );
+    assert!(
+        holds(&cjk_snap, &long_cjk),
+        "expected repeated-char CJK paragraph to match (hidden={cjk_hidden})"
+    );
+}
+
+#[test]
+fn issue_540_tabs_and_trailing_fullwidth_space_and_hidden_edge_cases() {
+    let holds = super::agy::AGY.holds;
+
+    // 1. Tabs rendered as spaces to 8-col tab stops (matches `agy_box_real::tabs`).
+    let tab_lines: Vec<String> = (1..=20)
+        .map(|n| format!("row {n}\tvalue\t值 {n}"))
+        .collect();
+    let tab_text = tab_lines.join("\n");
+    let expand_tabs = |s: &str| -> String {
+        let mut out = String::new();
+        let mut col = 0usize;
+        for ch in s.chars() {
+            if ch == '\t' {
+                let pad = 8 - (col % 8);
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+                col += pad;
+            } else {
+                out.push(ch);
+                col += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            }
+        }
+        out
+    };
+    let expanded: Vec<String> = tab_lines[10..].iter().map(|s| expand_tabs(s)).collect();
+    let exp_refs: Vec<&str> = expanded.iter().map(String::as_str).collect();
+    let snap = snapshot_from_vt(80, 60, agy_overflow_screen(80, 10, &exp_refs).as_bytes());
+    assert!(
+        holds(&snap, &tab_text),
+        "expected tab-expanded rows to match"
+    );
+
+    // 9 spaces in place of a single tab must still be rejected.
+    let mut too_many_spaces = expanded.clone();
+    too_many_spaces[0] = "row 11         value   值 11".to_owned();
+    let bad_refs: Vec<&str> = too_many_spaces.iter().map(String::as_str).collect();
+    let bad_snap = snapshot_from_vt(80, 60, agy_overflow_screen(80, 10, &bad_refs).as_bytes());
+    assert!(!holds(&bad_snap, &tab_text));
+
+    // 2. Trailing fullwidth space (`\u{3000}`) is trimmed by `input_box::typed()`.
+    let mut fw_lines: Vec<String> = (1..=15).map(|n| format!("line {n}")).collect();
+    fw_lines[12].push('\u{3000}');
+    let fw_text = fw_lines.join("\n");
+    let fw_vis: Vec<&str> = fw_lines[5..].iter().map(|s| s.trim_end()).collect();
+    let fw_snap = snapshot_from_vt(80, 60, agy_overflow_screen(80, 5, &fw_vis).as_bytes());
+    assert!(
+        holds(&fw_snap, &fw_text),
+        "expected trailing fullwidth space to match screen-trimmed row"
+    );
+
+    // 3. Dropped leading symbol on a short single paragraph must not count as a hidden line.
+    let sym_text = format!("🎉{}", "a".repeat(40));
+    let sym_vis = ["a".repeat(40)];
+    let sym_refs: Vec<&str> = sym_vis.iter().map(String::as_str).collect();
+    let sym_snap = snapshot_from_vt(80, 60, agy_overflow_screen(80, 1, &sym_refs).as_bytes());
+    assert!(
+        !holds(&sym_snap, &sym_text),
+        "expected symbol-only mid-paragraph hidden prefix to be rejected"
+    );
+
+    // 4. Space-only mid-paragraph hidden prefix uses its actual line count (160 spaces -> 2..3 lines).
+    let spaces_text = format!("{}{}", " ".repeat(160), "tail content");
+    let spaces_vis = ["tail content"];
+    let sp_snap_2 = snapshot_from_vt(80, 60, agy_overflow_screen(80, 2, &spaces_vis).as_bytes());
+    let sp_snap_1 = snapshot_from_vt(80, 60, agy_overflow_screen(80, 1, &spaces_vis).as_bytes());
+    assert!(holds(&sp_snap_2, &spaces_text));
+    assert!(
+        !holds(&sp_snap_1, &spaces_text),
+        "expected 160 hidden spaces at 80 cols to reject hidden=1"
+    );
+}
