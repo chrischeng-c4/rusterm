@@ -15,12 +15,11 @@ use crate::sessions::{Sessions, Tab};
 use crate::start_on_show::{text_wait, Told};
 use crate::transport::SessionTransport;
 use crate::{control, delivery, keep_message, settle_message, MsgRecord};
-use crate::{Program, Rusterm};
+use crate::{Program, Rusterm, Session};
 
 /// For each tab. Each of them can take some seconds.
 const MOST: usize = 50;
 const TOO_MANY: &str = "50 texts wait for this tab already; look at it first";
-const NOT_REPORTED: &str = "Claude has not reported in this tab; look at it first";
 const NOT_RESUMED: &str = "its conversation was not resumed";
 const REFUSED: &str = "its conversation was not resumed, and the notice in the tab says why; \
     look at it first";
@@ -31,6 +30,108 @@ pub(crate) const TAKEN: &str =
 pub(crate) const NO_PROMPT: &str = "its conversation was not resumed, because its shell shows no \
     empty prompt; run claude --resume in the tab and wait until it is ready";
 const CLOSED: &str = "the tab was closed";
+
+fn not_reported(program: Option<Program>) -> &'static str {
+    match program {
+        Some(Program::Agy) => "agy has not reported in this tab; look at it first",
+        Some(Program::Codex) => "codex has not reported in this tab; look at it first",
+        _ => "Claude has not reported in this tab; look at it first",
+    }
+}
+
+fn ended(program: Option<Program>) -> &'static str {
+    match program {
+        Some(Program::Agy) => "agy has ended",
+        Some(Program::Codex) => "codex has ended",
+        _ => "Claude has ended",
+    }
+}
+
+fn does_not_report(program: Option<Program>) -> &'static str {
+    match program {
+        Some(Program::Agy) => "agy does not report",
+        Some(Program::Codex) => "codex does not report",
+        _ => "Claude does not report",
+    }
+}
+
+fn not_ready_in_time(program: Option<Program>) -> &'static str {
+    match program {
+        Some(Program::Agy) => "agy was not ready in time",
+        Some(Program::Codex) => "codex was not ready in time",
+        _ => "Claude was not ready in time",
+    }
+}
+
+/// The reporting agent that this tab expects to run, if any.
+fn expected_program(tab: &Session) -> Option<Program> {
+    if tab.runs_agy() || (tab.waiting_agy().is_some() && !tab.has_claude_conversation()) {
+        Some(Program::Agy)
+    } else if tab.program == Program::Claude || tab.has_claude_conversation() {
+        Some(Program::Claude)
+    } else if tab.program == Program::Codex {
+        Some(Program::Codex)
+    } else {
+        None
+    }
+}
+
+/// The reporting agent that has started in this tab and may receive held texts.
+fn ready_program(tab: &Session) -> Option<Program> {
+    if tab.program == Program::Claude {
+        Some(Program::Claude)
+    } else if tab.runs_agy() {
+        Some(Program::Agy)
+    } else {
+        None
+    }
+}
+
+/// Whether `live` has a current report for `program`. For non-Claude agents,
+/// a report from an earlier job does not match the foreground job.
+fn reports_current_agent(live: &crate::live::Live, program: Program) -> bool {
+    let Some(status) = live.status() else {
+        return false;
+    };
+    if status.app.is_none() {
+        return false;
+    }
+    if program == Program::Claude {
+        return true;
+    }
+    if let Some(of) = status.job {
+        let front = deliver::agent::front_job(live.transport().pid());
+        if front.is_some_and(|front| front != of) {
+            return false;
+        }
+    }
+    Program::from_app(status.app.as_deref()) == program
+}
+
+/// Whether a new agent is confirmed in `live`, rather than an old report left
+/// behind by an earlier one.
+fn has_fresh_agent(tab: &Session, live: &crate::live::Live, old_job: Option<u32>) -> bool {
+    if live.claude_session().is_some() {
+        return true;
+    }
+    let Some(program) = ready_program(tab).filter(|&p| p != Program::Claude) else {
+        return false;
+    };
+    if program == Program::Agy && matches!(live.agy_look(), crate::agy_scan::Look::Conversation(_))
+    {
+        return true;
+    }
+    let Some(status) = live.status() else {
+        return false;
+    };
+    if Program::from_app(status.app.as_deref()) != program {
+        return false;
+    }
+    let front = deliver::agent::front_job(live.transport().pid());
+    status.job.is_some_and(|job| {
+        job != 0 && old_job.is_some_and(|old| job != old) && front.is_none_or(|f| f == job)
+    })
+}
 
 /// The tabs whose Claude was asked for and has not reported, by tab id. A tab
 /// stays until its last text is typed too, so that texts keep their order.
@@ -47,8 +148,10 @@ pub(crate) struct Awaits {
     pressed: bool,
     /// The line of that press is typed.
     typed: bool,
-    /// The tab had a report when it was pressed: an earlier Claude left it.
+    /// The tab had a report when it was pressed: an earlier agent left it.
     old_report: bool,
+    /// The job that sent that earlier report, when `rustermd` gave one.
+    old_job: Option<u32>,
     /// A thread types the text that was the first one.
     typing: Option<History>,
     /// The shell that it types into, and how it hears that the tab was closed.
@@ -72,6 +175,8 @@ pub(crate) struct Refusal {
     typed_before: u64,
     /// As [`Awaits::old_report`].
     old_report: bool,
+    /// As [`Awaits::old_job`].
+    old_job: Option<u32>,
 }
 
 /// What is to be done with a text for a tab.
@@ -94,6 +199,7 @@ impl Awaits {
             pressed: false,
             typed: false,
             old_report: false,
+            old_job: None,
             typing: None,
             into: None,
             typed_before: 0,
@@ -158,6 +264,10 @@ impl Rusterm {
         let tab = self.place_of(tab_id).map(|place| self.tab_at(place));
         let old_report = tab.is_some_and(|tab| tab.reported);
         let live = tab.and_then(|tab| sessions.live(tab.live?));
+        let old_job = live
+            .as_ref()
+            .and_then(|live| live.status())
+            .and_then(|s| s.job);
         let typed_before = live.map_or(0, |live| live.transport().user_input_seq());
         let awaits = self.awaited.entry(tab_id.to_owned());
         let awaits = awaits.or_insert_with(Awaits::new);
@@ -167,6 +277,7 @@ impl Rusterm {
         awaits.pressed = true;
         awaits.typed = false;
         awaits.old_report = old_report;
+        awaits.old_job = old_job;
         awaits.typed_before = typed_before;
     }
 
@@ -184,6 +295,7 @@ impl Rusterm {
             why,
             typed_before,
             old_report: false,
+            old_job: None,
         };
         self.refusals.insert(tab_id.to_owned(), refusal);
     }
@@ -234,21 +346,31 @@ impl Rusterm {
         // plain shell. A report of an earlier Claude does not make it one.
         if let Some(refusal) = self.refusal(tab_id, tab.live) {
             let used = typed > refusal.typed_before || notice.is_some_and(|n| n.dismissed);
+            let fresh = match refusal.old_report {
+                true => has_fresh_agent(tab, &live, refusal.old_job),
+                false => live.reports(),
+            };
             return match notice {
-                _ if used || (live.reports() && !refusal.old_report) => TextFor::Goes,
+                _ if used || fresh => TextFor::Goes,
                 Some(_) => TextFor::Refused(REFUSED),
                 None => TextFor::Refused(refusal.why),
             };
         }
         if let Some(awaits) = awaits {
-            return match live.reports() && !awaits.old_report {
+            let fresh = match awaits.old_report {
+                true => has_fresh_agent(tab, &live, awaits.old_job),
+                false => live.reports(),
+            };
+            return match fresh {
                 true => TextFor::Goes,
-                false => TextFor::Refused(NOT_REPORTED),
+                false => TextFor::Refused(not_reported(expected_program(tab))),
             };
         }
         let asked = tab.resume_pending && tab.claude_session_id.is_some();
         match notice {
-            None if asked && !live.reports() => TextFor::Refused(NOT_REPORTED),
+            None if asked && !live.reports() => {
+                TextFor::Refused(not_reported(expected_program(tab)))
+            }
             // An earlier window has made the tab. When the user typed is not
             // known.
             Some(notice) if !notice.dismissed && (typed == 0 || (asked && !live.reports())) => {
@@ -306,24 +428,30 @@ impl Rusterm {
         };
         let tab = self.tab_at(place);
         let live = tab.live.and_then(|id| sessions.live(id));
-        let ended = tab.exit.is_some() || live.as_ref().is_some_and(|live| live.exit().is_some());
-        if ended {
+        let shell_ended =
+            tab.exit.is_some() || live.as_ref().is_some_and(|live| live.exit().is_some());
+        if shell_ended {
             return Now::WillNotCome("its shell has ended");
         }
-        let reports = live.as_ref().is_some_and(|live| live.reports());
-        // A report says nothing until the press is answered. An earlier one
-        // stays after it, so then the session file has to show the new Claude.
-        let unanswered = awaits.pressed && !awaits.typed;
-        let runs = live
+        let expected = expected_program(tab);
+        let ready = ready_program(tab);
+        let reports = live
             .as_ref()
-            .is_some_and(|live| live.claude_session().is_some());
-        let not_yet = unanswered || (awaits.old_report && !runs);
-        if !not_yet && tab.reported && (tab.program == Program::Claude || tab.runs_agy()) && reports
-        {
+            .zip(ready)
+            .is_some_and(|(live, program)| reports_current_agent(live, program));
+        // A report says nothing until the press is answered. An earlier one
+        // stays after it, so then the new agent must be confirmed by its
+        // session file, conversation lock, or a different foreground job report.
+        let unanswered = awaits.pressed && !awaits.typed;
+        let fresh = live
+            .as_ref()
+            .is_some_and(|live| has_fresh_agent(tab, live, awaits.old_job));
+        let not_yet = unanswered || (awaits.old_report && !fresh);
+        if !not_yet && tab.reported && ready.is_some() && reports {
             return Now::Ready;
         }
         if awaits.ready {
-            return Now::WillNotCome("Claude has ended");
+            return Now::WillNotCome(ended(expected));
         }
         if tab.starting.is_none() && !awaits.pressed {
             let failed = |id| matches!(sessions.tab(id), Some(Tab::Failed(_)) | None);
@@ -339,9 +467,14 @@ impl Rusterm {
             }
         }
         if Instant::now() >= awaits.until {
-            // One that reports nothing is seen by its session file.
-            if runs && awaits.texts.is_empty() {
-                return Now::WillNotCome("Claude does not report");
+            // One that reports nothing is seen by its session file or lock.
+            let runs_unreported = live.as_ref().is_some_and(|live| {
+                live.claude_session().is_some()
+                    || (tab.runs_agy()
+                        && matches!(live.agy_look(), crate::agy_scan::Look::Conversation(_)))
+            });
+            if runs_unreported && awaits.texts.is_empty() {
+                return Now::WillNotCome(does_not_report(expected));
             }
             return Now::Late;
         }
@@ -394,6 +527,7 @@ impl Rusterm {
                             why,
                             typed_before: awaits.typed_before,
                             old_report: awaits.old_report,
+                            old_job: awaits.old_job,
                         };
                         self.refusals.entry(tab_id.clone()).or_insert(refusal);
                     }
@@ -403,17 +537,16 @@ impl Rusterm {
                 }
                 // The entry stays, so that later texts are refused.
                 Now::Late => {
+                    let program = self
+                        .place_of(&tab_id)
+                        .and_then(|place| expected_program(self.tab_at(place)));
                     let awaits = self.awaited.get_mut(&tab_id);
                     for held in awaits
                         .map(|a| std::mem::take(&mut a.texts))
                         .into_iter()
                         .flatten()
                     {
-                        self.text_is_done(
-                            &tab_id,
-                            held.history,
-                            Some("Claude was not ready in time"),
-                        );
+                        self.text_is_done(&tab_id, held.history, Some(not_ready_in_time(program)));
                     }
                 }
                 Now::Ready => self.type_next(&tab_id, sessions),
@@ -423,7 +556,10 @@ impl Rusterm {
 
     fn type_next(&mut self, tab_id: &str, sessions: &Sessions) {
         let place = self.place_of(tab_id);
-        let into = place.and_then(|place| self.tab_at(place).live);
+        let tab = place.map(|place| self.tab_at(place));
+        let into = tab.and_then(|tab| tab.live);
+        let program = tab.and_then(ready_program);
+        let expected = tab.and_then(expected_program);
         let live = into.and_then(|id| Some((id, sessions.live(id)?)));
         let tx = self.starts.tx.clone();
         let Some(awaits) = self.awaited.get_mut(tab_id) else {
@@ -435,10 +571,19 @@ impl Rusterm {
             return;
         };
         let held = awaits.texts.remove(0);
+        let Some(program) = program else {
+            self.text_is_done(tab_id, held.history, Some(ended(expected)));
+            return;
+        };
         let until = awaits.until;
-        let whom = match held.enter && !held.text.is_empty() {
-            true => For::Claude,
-            false => For::ClaudeKeys { enter: held.enter },
+        let whom = match (program, held.enter && !held.text.is_empty()) {
+            (Program::Claude, true) => For::Claude,
+            (Program::Claude, false) => For::ClaudeKeys { enter: held.enter },
+            (program, true) => For::Agent(program),
+            (program, false) => For::AgentKeys {
+                program,
+                enter: held.enter,
+            },
         };
         let message = Message {
             text: held.text,
@@ -539,7 +684,8 @@ fn type_after(
     let call = &message.call;
     if let Some(before) = before {
         let mut tab = Watched { to, call };
-        if let Err(why) = deliver::outlived(&mut tab, deliver::worked(before), until) {
+        if let Err(why) = deliver::outlived(&mut tab, message.whom, deliver::worked(before), until)
+        {
             return deliver::Answer::Not {
                 why: if call.is_gone() { Why::Gone } else { why },
                 stashed: false,
@@ -726,7 +872,7 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(400));
         state.1.update(|h| h.move_texts(&sessions));
         let text_for = || state.0.with(|h| h.text_for(&id, &sessions));
-        assert_eq!(text_for(), TextFor::Refused(NOT_REPORTED));
+        assert_eq!(text_for(), TextFor::Refused(not_reported(None)));
         claude_runs(&live_of(state, &sessions), true);
         assert_eq!(text_for(), TextFor::Goes);
     }
@@ -845,6 +991,10 @@ pub(crate) mod tests {
     }
 
     const AGY_ID: &str = "11111111-2222-3333-4444-555555555555";
+    const AGY_ID_ORDER: &str = "22222222-2222-3333-4444-555555555555";
+    const AGY_ID_KEYS: &str = "33333333-2222-3333-4444-555555555555";
+    const AGY_ID_OLD: &str = "44444444-2222-3333-4444-555555555555";
+    const AGY_ID_TIMEOUT: &str = "55555555-2222-3333-4444-555555555555";
 
     fn agy_tab(id: &str) -> crate::Session {
         let mut session = tab(None, None);
@@ -876,7 +1026,7 @@ sub draw {{
     binmode(STDOUT, ':utf8');
     print "\x1b[2J\x1b[H\x1b[?2004h";
     if ($text eq '') {{
-        print "$bar\r\n> \r\n$bar\r\n? for shortcuts\r\n";
+        print "$bar\r\n> \r\n$bar\r\n? for shortcuts\x1b[2;3H";
     }} else {{
         my @lines = split(/\n/, $text, -1);
         print "$bar\r\n";
@@ -885,6 +1035,9 @@ sub draw {{
             print "$prefix$lines[$i]\r\n";
         }}
         print "$bar\r\n";
+        my $row = 2 + $#lines;
+        my $col = 3 + length($lines[-1]);
+        print "\x1b[$row;${{col}}H";
     }}
 }}
 system('stty raw -echo 2>/dev/null');
@@ -952,9 +1105,14 @@ while (1) {{
 
     fn record_msg(id: u64, tab_id: &str, text: &str) -> u64 {
         let _ = id;
-        keep_message(MsgRecord {
+        // Stay above the small literal ids used by sibling unit tests in this
+        // process (for example `held(1)`).
+        let mut hub = crate::msg_hub().lock().unwrap();
+        hub.next_id = hub.next_id.max(1000) + 1;
+        let assigned = hub.next_id;
+        hub.history.push_back(MsgRecord {
             profile_id: String::new(),
-            id: 0,
+            id: assigned,
             from_session_id: None,
             from_label: "tester".into(),
             tab_id: tab_id.to_owned(),
@@ -963,7 +1121,8 @@ while (1) {{
             message: text.to_owned(),
             status: "starting".into(),
             reason: None,
-        })
+        });
+        assigned
     }
 
     fn history_of(id: u64) -> (String, Option<String>) {
@@ -1033,9 +1192,13 @@ while (1) {{
                 &sessions,
             );
         });
-        let settled = pump_until(&mut window, state, &sessions, Duration::from_secs(20), || {
-            history_of(msg_id).0 != "starting"
-        });
+        let settled = pump_until(
+            &mut window,
+            state,
+            &sessions,
+            Duration::from_secs(20),
+            || history_of(msg_id).0 != "starting",
+        );
         let diag = state.0.with(|h| {
             let tab = &h.workspaces[0].sessions[0];
             let live = tab.live.and_then(|id| sessions.live(id));
@@ -1069,12 +1232,13 @@ while (1) {{
     #[test]
     fn two_held_messages_for_an_agy_tab_keep_their_order() {
         let home = Home::new();
-        seed_agy_conversation(&home, AGY_ID);
+        seed_agy_conversation(&home, AGY_ID_ORDER);
         let bin = home.root.join("bin");
         let log = home.root.join("agy-order.log");
         std::fs::create_dir_all(&bin).unwrap();
         write_fake_agy(&bin, &log);
-        let (mut window, state, sessions) = open_with_starts(rusterm(vec![agy_tab(AGY_ID)]), bin);
+        let (mut window, state, sessions) =
+            open_with_starts(rusterm(vec![agy_tab(AGY_ID_ORDER)]), bin);
         let tab_id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
         let first = record_msg(0, &tab_id, "first");
         let second = record_msg(0, &tab_id, "second");
@@ -1092,9 +1256,13 @@ while (1) {{
                 );
             }
         });
-        let settled = pump_until(&mut window, state, &sessions, Duration::from_secs(25), || {
-            history_of(first).0 != "starting" && history_of(second).0 != "starting"
-        });
+        let settled = pump_until(
+            &mut window,
+            state,
+            &sessions,
+            Duration::from_secs(25),
+            || history_of(first).0 != "starting" && history_of(second).0 != "starting",
+        );
         assert!(
             settled,
             "first={:?} second={:?}",
@@ -1110,12 +1278,13 @@ while (1) {{
     #[test]
     fn held_keys_without_enter_for_an_agy_tab_are_delivered() {
         let home = Home::new();
-        seed_agy_conversation(&home, AGY_ID);
+        seed_agy_conversation(&home, AGY_ID_KEYS);
         let bin = home.root.join("bin");
         let log = home.root.join("agy-keys.log");
         std::fs::create_dir_all(&bin).unwrap();
         write_fake_agy(&bin, &log);
-        let (mut window, state, sessions) = open_with_starts(rusterm(vec![agy_tab(AGY_ID)]), bin);
+        let (mut window, state, sessions) =
+            open_with_starts(rusterm(vec![agy_tab(AGY_ID_KEYS)]), bin);
         let tab_id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
         let msg_id = record_msg(0, &tab_id, "draft");
         state.1.update(|h| {
@@ -1130,9 +1299,13 @@ while (1) {{
                 &sessions,
             );
         });
-        let settled = pump_until(&mut window, state, &sessions, Duration::from_secs(20), || {
-            history_of(msg_id).0 != "starting"
-        });
+        let settled = pump_until(
+            &mut window,
+            state,
+            &sessions,
+            Duration::from_secs(20),
+            || history_of(msg_id).0 != "starting",
+        );
         assert!(settled, "keys stayed in starting");
         assert_eq!(history_of(msg_id), ("delivered".into(), None));
         // No Enter was pressed, so nothing was submitted.
@@ -1152,7 +1325,7 @@ while (1) {{
              printf '\\033]133;A\\007$ \\033]133;B\\007'\n\
              exec cat > /dev/null\n";
         std::fs::write(bin.join("prompt.sh"), script).unwrap();
-        let (mut window, state, sessions) = open(rusterm(vec![agy_tab(AGY_ID)]), Some(bin));
+        let (mut window, state, sessions) = open(rusterm(vec![agy_tab(AGY_ID_OLD)]), Some(bin));
         let id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
         state.1.update(|h| {
             h.start_tab(&id, None, &sessions);
@@ -1179,7 +1352,7 @@ while (1) {{
         // the old report no longer holds back the new agy.
         let live = live_of(state, &sessions);
         live.agy_slot().lock().unwrap().look =
-            crate::agy_scan::Look::Conversation(AGY_ID.to_owned());
+            crate::agy_scan::Look::Conversation(AGY_ID_OLD.to_owned());
         state.1.update(|h| {
             let tab = &mut h.workspaces[0].sessions[0];
             tab.typed_agy();
@@ -1194,7 +1367,7 @@ while (1) {{
         let bin = home.root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("prompt.sh"), "exec cat > /dev/null\n").unwrap();
-        let (_window, state, sessions) = open(rusterm(vec![agy_tab(AGY_ID)]), Some(bin));
+        let (_window, state, sessions) = open(rusterm(vec![agy_tab(AGY_ID_TIMEOUT)]), Some(bin));
         let id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
         let msg_id = record_msg(0, &id, "never");
         state.1.update(|h| {

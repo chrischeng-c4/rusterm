@@ -5,16 +5,18 @@
 //! Claude Code has a way of its own: a draft is put aside there.
 
 use super::{
-    agy, asks, codex, letters, look, may_arrive, note_work, remember, until_now, Course, Draft,
-    For, Message, Tab, Why, BEFORE_ENTER, ENTER, QUIET, SHOWS,
+    agy, asks, codex, is_several_lines, letters, look, may_arrive, note_work, question, remember,
+    steps, until_now, write_to_submit, Course, Draft, Message, Tab, Why, BEFORE_ENTER, ENTER,
+    QUIET, SHOWS,
 };
 use crate::input;
 use crate::input_box::Content;
 use crate::terminal::Snapshot;
-use crate::transport::Now;
+use crate::transport::{Now, Steps};
 use crate::Program;
 use std::ffi::{c_char, c_int};
 use std::io;
+use std::time::Duration;
 
 /// What the shared way has to know of an agent.
 pub(crate) struct Agent {
@@ -126,6 +128,11 @@ fn read(agent: &Agent, now: &Now) -> Option<Content> {
     (agent.read)(&now.screen)
 }
 
+/// Whether the agent's input box is readable in `now`.
+pub(super) fn has_box(agent: &Agent, now: &Now) -> bool {
+    read(agent, now).is_some()
+}
+
 /// The agent still runs, and it takes a text as a paste.
 fn takes_paste(agent: &Agent, now: &Now) -> bool {
     now.exit.is_none() && agent.reports(now) && now.screen.bracketed_paste
@@ -144,7 +151,7 @@ pub(super) fn attempt(
         .met
         .get()
         .is_some_and(|met| app(first).as_ref() != Some(met));
-    if message.whom != For::Anyone || another {
+    if !message.whom.allows_agent(agent.program) || another {
         return Ok(Err(Why::Ended));
     }
     remember(message, first);
@@ -214,6 +221,67 @@ pub(super) fn attempt(
         return Ok(Err(Why::StillThere));
     }
     tab.keys_are_drawn();
+    Ok(Ok(Draft::None))
+}
+
+/// Keys that waited for a reporting agent (`deliver_agent`). Never typed into
+/// a shell or while a question waits on the user.
+pub(super) fn keys(
+    agent: &Agent,
+    tab: &mut dyn Tab,
+    message: &Message,
+    enter: bool,
+    course: &mut Course,
+) -> io::Result<Result<Draft, Why>> {
+    let writes = |now: &Now| match (message.text.is_empty(), enter) {
+        (true, true) => vec![(Duration::ZERO, ENTER.to_vec())],
+        (true, false) => Steps::new(),
+        _ => {
+            let long = message.text.contains('\n') || message.text.len() > 32;
+            let paste = message.paste || (agent.reports(now) && now.screen.bracketed_paste && long);
+            steps(&message.text, paste, enter, now)
+        }
+    };
+    let (fresh, now) = until_now(tab, SHOWS, |_, _, fresh| fresh)?;
+    if now.exit.is_some() || !agent.reports(&now) || tab.at_prompt() {
+        return Ok(Err(Why::Ended));
+    }
+    let job = tab.front_job();
+    let other = now.status.as_ref().and_then(|status| status.job);
+    if other.is_some_and(|of| job.is_some_and(|job| job != of)) {
+        return Ok(Err(Why::NotReported(agent.program)));
+    }
+    if asks(&now) {
+        return Ok(Err(question(tab, message)));
+    }
+    let Some(found) = read(agent, &now) else {
+        return Ok(Err(if tab.at_prompt() {
+            Why::Ended
+        } else {
+            Why::NoBox
+        }));
+    };
+    let writes = writes(&now);
+    if is_several_lines(&message.text, &writes) {
+        match found {
+            Content::Shell => return Ok(Err(Why::ShellMode)),
+            Content::Draft(_) => return Ok(Err(Why::DraftThere)),
+            Content::Empty => {}
+        }
+    }
+    if !fresh {
+        return Ok(Err(Why::Slow));
+    }
+    if !message.call.begin() {
+        return Ok(Err(Why::Gone));
+    }
+    note_work(message, &now);
+    course.typed = true;
+    for (pause, bytes) in writes {
+        tab.pause(pause)?;
+        write_to_submit(tab, &bytes, course)?;
+        course.written = true;
+    }
     Ok(Ok(Draft::None))
 }
 

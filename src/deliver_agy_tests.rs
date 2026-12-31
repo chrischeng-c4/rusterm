@@ -512,6 +512,118 @@ fn a_message_for_claude_is_not_for_agy() {
 }
 
 #[test]
+fn a_message_for_agy_is_delivered_only_to_a_running_agy() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    let message = Message {
+        whom: For::Agent(Program::Agy),
+        ..tab.message("hi")
+    };
+    assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
+    assert_eq!(tab.agy.sent, ["hi"]);
+
+    // Refused for a different agent.
+    let mut tab = AgyTab::new(FakeAgy::default());
+    let message = Message {
+        whom: For::Agent(Program::Codex),
+        ..tab.message("hi")
+    };
+    refused(&mut tab, &message, Why::Ended);
+
+    // Refused at a shell prompt even if an old antigravity report remains.
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.prompt = true;
+    let message = Message {
+        whom: For::Agent(Program::Agy),
+        ..tab.message("hi")
+    };
+    refused(&mut tab, &message, Why::Ended);
+
+    // Refused if the old report belongs to a different job than the one in front.
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.in_front = true;
+    tab.job = 42;
+    let message = Message {
+        whom: For::Agent(Program::Agy),
+        ..tab.message("hi")
+    };
+    assert_eq!(
+        try_now(&mut tab, &message),
+        not(Why::NotReported(Program::Agy))
+    );
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+}
+
+#[test]
+fn agent_keys_for_agy_deliver_only_to_agy() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    let message = Message {
+        whom: For::AgentKeys {
+            program: Program::Agy,
+            enter: false,
+        },
+        ..tab.message("hello")
+    };
+    assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
+    assert_eq!(tab.agy.text, "hello");
+    assert!(tab.agy.sent.is_empty());
+
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.prompt = true;
+    let message = Message {
+        whom: For::AgentKeys {
+            program: Program::Agy,
+            enter: true,
+        },
+        ..tab.message("hello")
+    };
+    refused(&mut tab, &message, Why::Ended);
+}
+
+#[test]
+fn outlived_for_agy_requires_a_matching_running_agy_and_job() {
+    let mut agy = FakeAgy::default();
+    agy.working = true;
+    let mut tab = AgyTab::new(agy);
+    let until = tab.now() + Duration::from_secs(1);
+    assert_eq!(
+        outlived(&mut tab, For::Agent(Program::Agy), false, until),
+        Ok(())
+    );
+
+    // Still idle for STAYS also confirms it outlived the previous text.
+    let mut tab = AgyTab::new(FakeAgy::default());
+    let until = tab.now() + Duration::from_secs(1);
+    assert_eq!(
+        outlived(&mut tab, For::Agent(Program::Agy), true, until),
+        Ok(())
+    );
+
+    // At a shell prompt, or with a report from an earlier job, it ended.
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.prompt = true;
+    let until = tab.now() + Duration::from_secs(1);
+    assert_eq!(
+        outlived(&mut tab, For::Agent(Program::Agy), false, until),
+        Err(Why::Ended)
+    );
+
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.job = 99;
+    let until = tab.now() + Duration::from_secs(1);
+    assert_eq!(
+        outlived(&mut tab, For::Agent(Program::Agy), false, until),
+        Err(Why::Ended)
+    );
+
+    let mut tab = AgyTab::new(FakeAgy::default());
+    let until = tab.now() + Duration::from_secs(1);
+    assert_eq!(
+        outlived(&mut tab, For::Agent(Program::Codex), false, until),
+        Err(Why::Ended)
+    );
+}
+
+#[test]
 fn a_message_that_met_another_program_is_not_for_agy() {
     let mut tab = AgyTab::new(FakeAgy::default());
     let message = tab.message("hi");

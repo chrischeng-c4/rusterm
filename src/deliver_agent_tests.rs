@@ -448,3 +448,44 @@ fn a_page_over_the_box_gets_nothing() {
     assert_eq!(tab.send("hi"), not(Why::NoBox));
     assert!(tab.writes.is_empty(), "{:?}", tab.writes);
 }
+
+#[test]
+fn a_message_for_codex_reuses_the_shared_agent_target_rule() {
+    let mut tab = CodexTab::new(FakeCodex::default());
+    let message = Message {
+        text: "hi".into(),
+        paste: false,
+        call: Call::default(),
+        came: tab.time,
+        whom: For::Agent(Program::Codex),
+        met: Met::default(),
+    };
+    assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
+    assert_eq!(tab.codex.sent, ["hi"]);
+
+    let mut tab = CodexTab::new(FakeCodex::default());
+    let message = Message {
+        text: "hi".into(),
+        paste: false,
+        call: Call::default(),
+        came: tab.time,
+        whom: For::Agent(Program::Agy),
+        met: Met::default(),
+    };
+    assert_eq!(try_now(&mut tab, &message), not(Why::Ended));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+
+    let mut tab = CodexTab::new(FakeCodex::default());
+    let until = tab.now() + Duration::from_secs(1);
+    assert_eq!(
+        outlived(&mut tab, For::Agent(Program::Codex), true, until),
+        Ok(())
+    );
+    let mut tab = CodexTab::new(FakeCodex::default());
+    tab.job = 77;
+    let until = tab.now() + Duration::from_secs(1);
+    assert_eq!(
+        outlived(&mut tab, For::Agent(Program::Codex), false, until),
+        Err(Why::Ended)
+    );
+}

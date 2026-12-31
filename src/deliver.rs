@@ -156,6 +156,25 @@ pub(crate) enum For {
     Claude,
     /// The same, and the text is typed as keys, with Enter or without.
     ClaudeKeys { enter: bool },
+    /// Nothing is typed unless the named reporting agent (`deliver_agent`) runs.
+    Agent(Program),
+    /// The same, and the text is typed as keys, with Enter or without.
+    AgentKeys { program: Program, enter: bool },
+}
+
+impl For {
+    /// The non-Claude reporting agent this message is restricted to, if any.
+    pub(crate) fn agent(self) -> Option<Program> {
+        match self {
+            Self::Agent(program) | Self::AgentKeys { program, .. } => Some(program),
+            Self::Anyone | Self::Claude | Self::ClaudeKeys { .. } => None,
+        }
+    }
+
+    /// Whether this message may be delivered to the given reporting agent.
+    pub(crate) fn allows_agent(self, program: Program) -> bool {
+        self == Self::Anyone || self == Self::Agent(program)
+    }
 }
 
 /// What became of a draft in the box.
@@ -545,11 +564,18 @@ pub(crate) fn deliver_until_if(
     }
 }
 
-/// Waits until it is clear that Claude Code has outlived the text before: while
-/// it shuts down, its box and its report can stay for a moment. It works since
-/// that text, which `worked` says it did not before; or its box and its report
-/// stay for [`STAYS`]. After `until` it does not wait for a box that is gone.
-pub(crate) fn outlived(tab: &mut dyn Tab, worked: bool, until: Instant) -> Result<(), Why> {
+/// Waits until it is clear that the expected agent has outlived the text
+/// before: while it shuts down, its box and its report can stay for a moment.
+/// It works since that text, which `worked` says it did not before; or its box
+/// and its report stay for [`STAYS`]. After `until` it does not wait for a box
+/// that is gone.
+pub(crate) fn outlived(
+    tab: &mut dyn Tab,
+    whom: For,
+    worked: bool,
+    until: Instant,
+) -> Result<(), Why> {
+    let expected = whom.agent();
     let end = until.max(tab.now() + 2 * STAYS);
     let mut since = None;
     loop {
@@ -557,10 +583,26 @@ pub(crate) fn outlived(tab: &mut dyn Tab, worked: bool, until: Instant) -> Resul
             io::ErrorKind::Interrupted | io::ErrorKind::BrokenPipe => Why::Ended,
             _ => Why::NoAnswer,
         })?;
-        if now.exit.is_some() || !now.is_claude_code() || tab.at_prompt() {
-            return Err(Why::Ended);
-        }
-        let there = now.screen.bracketed_paste && input_box::read(&now.screen).is_some();
+        let there = match expected {
+            None => {
+                if now.exit.is_some() || !now.is_claude_code() || tab.at_prompt() {
+                    return Err(Why::Ended);
+                }
+                now.screen.bracketed_paste && input_box::read(&now.screen).is_some()
+            }
+            Some(program) => {
+                let agent = agent::of(tab.agents(), &now).filter(|agent| agent.program == program);
+                if now.exit.is_some() || agent.is_none() || tab.at_prompt() {
+                    return Err(Why::Ended);
+                }
+                let job = tab.front_job();
+                let other = now.status.as_ref().and_then(|status| status.job);
+                if other.is_some_and(|of| job.is_some_and(|job| job != of)) {
+                    return Err(Why::Ended);
+                }
+                agent.is_some_and(|agent| agent::has_box(agent, &now))
+            }
+        };
         if there && !asks(&now) {
             let since = *since.get_or_insert(tab.now());
             if (works(&now) && !worked) || tab.now() - since >= STAYS {
@@ -650,6 +692,12 @@ fn attempt(
     }
     if let For::ClaudeKeys { enter } = message.whom {
         return keys(tab, message, enter, course);
+    }
+    if let For::AgentKeys { program, enter } = message.whom {
+        let Some(agent) = tab.agents().iter().find(|agent| agent.program == program) else {
+            return Ok(Err(Why::Ended));
+        };
+        return agent::keys(agent, tab, message, enter, course);
     }
     let mut now = tab.look()?;
     let mut missing = false;
@@ -3466,7 +3514,7 @@ mod tests {
     /// How long it was looked at, and what came of it.
     fn outlives(tab: &mut Model, worked: bool) -> (Duration, Result<(), Why>) {
         let start = tab.time;
-        let answer = outlived(tab, worked, start + Duration::from_secs(10));
+        let answer = outlived(tab, For::Claude, worked, start + Duration::from_secs(10));
         assert!(tab.writes.is_empty());
         (tab.time - start, answer)
     }
