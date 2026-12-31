@@ -428,9 +428,9 @@ impl World {
             settle: Duration::from_millis(400),
             catalog: rusterm::agent_catalog::Env {
                 path: Some(OsString::from(self.dir.join("bin"))),
-                cache_path: Some(
+                cache_dir: Some(
                     self.dir
-                        .join("home/Library/Application Support/rusterm/agent-catalog.json"),
+                        .join("home/Library/Application Support/rusterm"),
                 ),
                 auth_source: None,
                 claude_program: None,
@@ -1785,13 +1785,13 @@ fn codex_without_task_gets_only_no_daemon_and_no_claude_or_agy_args() {
 }
 
 #[test]
-fn codex_maps_effort_to_config_flag_and_gates_persistent() {
+fn codex_maps_effort_to_config_flag_with_unified_rule() {
     let world = World::new();
     script(
         &world.dir.join("bin/codex"),
         &format!(
             "if [ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ]; then\n\
-             printf '%s' '{{\"models\":[{{\"slug\":\"gpt-6.3-astra\",\"display_name\":\"Astra\",\"supported_reasoning_levels\":[{{\"effort\":\"low\"}},{{\"effort\":\"medium\"}},{{\"effort\":\"persistent\"}}]}}]}}'\n\
+             printf '%s' '{{\"models\":[{{\"slug\":\"gpt-6.3-astra\",\"display_name\":\"Astra\",\"supported_reasoning_levels\":[{{\"effort\":\"low\"}},{{\"effort\":\"medium\"}},{{\"effort\":\"persistent\"}}]}},{{\"slug\":\"gpt-5\",\"display_name\":\"GPT-5\",\"supported_reasoning_levels\":[{{\"effort\":\"low\"}},{{\"effort\":\"high\"}}]}}]}}'\n\
              exit 0\nfi\n{STAYS}"
         ),
     );
@@ -1802,7 +1802,7 @@ fn codex_maps_effort_to_config_flag_and_gates_persistent() {
     let mut asked = codex("fix");
     asked.model = Some("gpt-6.3-astra".into());
     asked.effort = Some("persistent".into());
-    world.run(&asked).expect("supported persistent allowed");
+    let started = world.run(&asked).expect("supported persistent allowed");
     assert_eq!(
         world.args(),
         [
@@ -1812,20 +1812,41 @@ fn codex_maps_effort_to_config_flag_and_gates_persistent() {
             "model_reasoning_effort=persistent",
         ]
     );
+    assert!(started.warnings.is_empty(), "{:?}", started.warnings);
 
-    let refused = World::new();
-    let mut bad = codex("fix");
+    // Fresh list refuses unsupported effort and names the program.
+    let mut bad = codex("fix-two");
+    bad.model = Some("gpt-5".into());
     bad.effort = Some("persistent".into());
-    let error = refused
+    let error = world
         .run(&bad)
-        .expect_err("persistent needs confirmed model");
-    assert!(error.contains("persistent"), "{error}");
+        .expect_err("fresh list lacks persistent on gpt-5");
     assert!(
-        refused.app.methods().is_empty(),
-        "{:?}",
-        refused.app.methods()
+        error.contains("persistent") && error.contains("low") && error.contains("codex"),
+        "{error}"
     );
-    refused.nothing_made();
+
+    // Without --model, a valid lowercase effort is allowed with a "not verified" warning.
+    let no_model_world = World::new();
+    no_model_world.app.set(|s| {
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
+    let mut no_model = codex("fix");
+    no_model.effort = Some("persistent".into());
+    let made = no_model_world
+        .run(&no_model)
+        .expect("effort without model allowed with warning");
+    assert!(
+        made.warnings.iter().any(|w| w.contains("not verified")),
+        "{:?}",
+        made.warnings
+    );
+    assert!(
+        !made.text().contains("warning:"),
+        "plain text must not duplicate warnings printed to stderr: {}",
+        made.text()
+    );
 }
 
 /// Invalid `codex --effort` is refused before invoking `git` or any app RPC.
@@ -1841,13 +1862,7 @@ fn codex_refuses_invalid_effort_before_calling_git_or_rpc() {
     let out = program(
         &world,
         &[
-            "wt",
-            "new",
-            "fix",
-            "--agent",
-            "codex",
-            "--effort",
-            "persistent",
+            "wt", "new", "fix", "--agent", "codex", "--effort", "Medium",
         ],
     )
     .env("PATH", &fake_bin)
@@ -1855,7 +1870,7 @@ fn codex_refuses_invalid_effort_before_calling_git_or_rpc() {
     .expect("runs");
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("persistent"), "{stderr}");
+    assert!(stderr.contains("effort"), "{stderr}");
     assert!(
         !marker.exists(),
         "git must not be invoked before refusing invalid --effort for codex"
@@ -2470,16 +2485,9 @@ fn tab_open_agent_rejects_missing_or_invalid_cwd_and_conflicts_before_rpc() {
         (&["tab", "open", "--cwd", p, "--agent", "other"], "codex"),
         (
             &[
-                "tab",
-                "open",
-                "--cwd",
-                p,
-                "--agent",
-                "codex",
-                "--effort",
-                "persistent",
+                "tab", "open", "--cwd", p, "--agent", "codex", "--effort", "Medium",
             ],
-            "persistent",
+            "effort",
         ),
         (&["tab", "open", "--cwd", p, "--model", "gpt-5"], "--agent"),
         (&["tab", "open", "--cwd", p, "--effort", "low"], "--agent"),
@@ -2692,8 +2700,8 @@ fn mcp_open_tab_with_agent_matches_cli_and_preserves_plain_open_tab() {
         json!({"cwd": plain, "agent": "codex", "reuse_existing": true}),
         // 3: conflict with cmd -> not_done
         json!({"cwd": plain, "agent": "codex", "cmd": "ls"}),
-        // 4: codex + persistent without model -> not_done
-        json!({"cwd": plain, "agent": "codex", "effort": "persistent"}),
+        // 4: codex + invalid non-lowercase effort -> not_done
+        json!({"cwd": plain, "agent": "codex", "effort": "Medium"}),
         // 5: wrong type -> not_done
         json!({"cwd": plain, "agent": 3}),
         // 6: model without agent -> not_done

@@ -1,6 +1,9 @@
 //! Tests for `agent_catalog` (#516). Uses stand-in scripts and temp dirs only:
 //! no Unix sockets, no real home directory, and no real agent binaries.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -8,11 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusterm::agent_catalog::{
-    self, format_utc_date, lookup_program, parse_agy_models, parse_codex_models, validate,
-    validate_against, AgentCatalog, AgentKind, CatalogSource, Env,
+    self, cache_file_path, format_utc_date, lookup_program, parse_agy_models, parse_codex_models,
+    validate, validate_against, AgentCatalog, AgentKind, CatalogSource, Env,
 };
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -35,7 +38,7 @@ impl Dir {
     fn env(&self, now: u64) -> Env {
         Env {
             path: Some(OsString::from(self.join("bin"))),
-            cache_path: Some(self.join("cache/agent-catalog.json")),
+            cache_dir: Some(self.join("cache")),
             auth_source: None,
             claude_program: None,
             timeout: Duration::from_secs(5),
@@ -100,6 +103,14 @@ const SAMPLE_CODEX: &str = r#"{
       "default_reasoning_level": 999
     },
     {
+      "slug": "gpt-bad-effort-items",
+      "display_name": "Bad Items",
+      "supported_reasoning_levels": [
+        {"effort": 123},
+        "oops"
+      ]
+    },
+    {
       "slug": 12345,
       "display_name": "Bad Slug Type"
     },
@@ -151,7 +162,7 @@ fn parses_agy_models_splitting_known_efforts_and_keeping_unsplit() {
 }
 
 #[test]
-fn agy_parser_sanitizes_control_chars_and_rejects_bad_rows() {
+fn agy_parser_requires_tab_sanitizes_control_chars_and_rejects_bad_rows() {
     let long_id = "a".repeat(200);
     let long_display = "D".repeat(300);
     let raw = format!(
@@ -164,24 +175,23 @@ fn agy_parser_sanitizes_control_chars_and_rejects_bad_rows() {
          bare-low\n\
          Available models:\n"
     );
-    let models = parse_agy_models(&raw).expect("valid rows survive");
-    assert_eq!(models.len(), 2, "{models:?}");
+    let models = parse_agy_models(&raw).expect("valid tab-separated rows survive");
+    assert_eq!(models.len(), 1, "tabless line must be rejected: {models:?}");
     let good = models.iter().find(|m| m.id == "good").unwrap();
     assert!(!good.display_name.contains('\x07'));
     assert!(!good.display_name.contains('\x1b'));
     assert!(good.display_name.chars().count() <= 160);
     assert_eq!(good.efforts, vec!["high"]);
-    let bare = models.iter().find(|m| m.id == "bare").unwrap();
-    assert_eq!(bare.efforts, vec!["low"]);
 
     assert!(parse_agy_models("").is_err());
+    assert!(parse_agy_models("bare-low\n").is_err());
     assert!(parse_agy_models("Available models:\n-bad\tBad\n").is_err());
 }
 
 #[test]
 fn parses_codex_debug_models_tolerating_extra_missing_and_wrong_types() {
     let models = parse_codex_models(SAMPLE_CODEX).expect("valid codex JSON");
-    assert_eq!(models.len(), 3, "{models:?}");
+    assert_eq!(models.len(), 4, "{models:?}");
 
     let astra = models.iter().find(|m| m.id == "gpt-6.3-astra").unwrap();
     assert_eq!(astra.display_name, "GPT-6.3 Astra");
@@ -202,6 +212,16 @@ fn parses_codex_debug_models_tolerating_extra_missing_and_wrong_types() {
     assert!(!weird.efforts_known);
     assert!(weird.efforts.is_empty());
     assert_eq!(weird.default_effort, None);
+
+    let bad_items = models
+        .iter()
+        .find(|m| m.id == "gpt-bad-effort-items")
+        .unwrap();
+    assert!(
+        !bad_items.efforts_known,
+        "all-invalid effort array means unknown, not none"
+    );
+    assert!(bad_items.efforts.is_empty());
 
     assert!(parse_codex_models("not json").is_err());
     assert!(parse_codex_models(r#"{"wrong": []}"#).is_err());
@@ -230,13 +250,13 @@ fn claude_uses_small_builtin_list_without_spawning() {
 }
 
 #[test]
-fn live_query_writes_0600_cache_strips_tab_vars_and_reuses_fresh_cache() {
+fn live_query_writes_per_agent_0600_cache_strips_tab_vars_and_reuses_fresh_cache() {
     let dir = Dir::new();
     let seen_env = dir.join("seen-env");
     let count = dir.join("count");
     let body = format!(
         "echo x >> '{count}'\n\
-         /usr/bin/env > '{seen_env}'\n\
+         printf 'RUSTERM_SESSION_ID=%s\\nRUSTERM_SOCKET=%s\\n' \"${{RUSTERM_SESSION_ID-unset}}\" \"${{RUSTERM_SOCKET-unset}}\" > '{seen_env}'\n\
          /bin/cat <<'EOF'\n\
 {SAMPLE_CODEX}\n\
 EOF",
@@ -248,29 +268,28 @@ EOF",
     let mut env = dir.env(T_BASE);
     env.extra_env
         .push((OsString::from("RUSTERM_SESSION_ID"), OsString::from("42")));
-    // Parent process might have RUSTERM_* variables set; make sure test checks stripping.
+    env.extra_env
+        .push((OsString::from("RUSTERM_SOCKET"), OsString::from("/tmp/x")));
     let cat = agent_catalog::load(AgentKind::Codex, &env, false);
     assert_eq!(cat.source, CatalogSource::Live);
     assert!(!cat.stale);
     assert_eq!(cat.fetched_at, Some(T_BASE));
     assert_eq!(cat.fetched_date.as_deref(), Some("2026-12-31"));
-    assert_eq!(cat.visible_models().len(), 2, "hidden model omitted");
+    assert_eq!(cat.visible_models().len(), 3, "hidden model omitted");
     assert!(cat.find_model("gpt-5-hidden").is_some());
 
-    let mode = fs::metadata(env.cache_path.as_ref().unwrap())
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
+    let codex_cache = cache_file_path(env.cache_dir.as_deref().unwrap(), AgentKind::Codex);
+    assert!(
+        codex_cache.ends_with("agent-catalog-codex.json"),
+        "{}",
+        codex_cache.display()
+    );
+    let mode = fs::metadata(&codex_cache).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "cache must have 0600 permissions");
 
+    // Only checked variables are recorded, never the full environment.
     let env_dump = fs::read_to_string(&seen_env).unwrap();
-    for line in env_dump.lines() {
-        assert!(
-            !line.starts_with("RUSTERM_"),
-            "query process must not inherit tab env: {line}"
-        );
-    }
+    assert_eq!(env_dump, "RUSTERM_SESSION_ID=unset\nRUSTERM_SOCKET=unset\n");
 
     // Second call within TTL uses cache without spawning again.
     env.now = T_BASE + 60;
@@ -279,6 +298,14 @@ EOF",
     assert!(!cached.stale);
     assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 1);
 
+    // Separate agent writes a separate file without touching codex's cache.
+    script(&dir.join("bin/agy"), &format!("printf '%s' '{SAMPLE_AGY}'"));
+    let agy_cat = agent_catalog::load(AgentKind::Agy, &env, false);
+    assert_eq!(agy_cat.source, CatalogSource::Live);
+    let agy_cache = cache_file_path(env.cache_dir.as_deref().unwrap(), AgentKind::Agy);
+    assert!(agy_cache.ends_with("agent-catalog-agy.json"));
+    assert!(codex_cache.exists() && agy_cache.exists());
+
     // Explicit refresh re-queries even within TTL.
     let refreshed = agent_catalog::load(AgentKind::Codex, &env, true);
     assert_eq!(refreshed.source, CatalogSource::Live);
@@ -286,7 +313,82 @@ EOF",
 }
 
 #[test]
-fn timeout_error_and_oversize_fall_back_to_stale_cache_with_date_warning() {
+fn cache_invalidates_on_program_path_mtime_codex_home_or_future_time() {
+    let dir = Dir::new();
+    let count = dir.join("count");
+    let body = format!(
+        "echo x >> '{count}'\n\
+         /bin/cat <<'EOF'\n\
+{SAMPLE_CODEX}\n\
+EOF",
+        count = count.display()
+    );
+    let codex = dir.join("bin/codex");
+    script(&codex, &body);
+
+    let mut env = dir.env(T_BASE);
+    env.extra_env.push((
+        OsString::from("CODEX_HOME"),
+        OsString::from(dir.join("codex-home-1")),
+    ));
+    assert_eq!(
+        agent_catalog::load(AgentKind::Codex, &env, false).source,
+        CatalogSource::Live
+    );
+    assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 1);
+
+    // Same path, mtime, CODEX_HOME, within TTL -> cache hit.
+    env.now = T_BASE + 10;
+    assert_eq!(
+        agent_catalog::load(AgentKind::Codex, &env, false).source,
+        CatalogSource::Cache
+    );
+    assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 1);
+
+    // Future fetched_at counts as stale -> triggers refresh.
+    let mut future_env = env.clone();
+    future_env.now = T_BASE - 60;
+    assert_eq!(
+        agent_catalog::load(AgentKind::Codex, &future_env, false).source,
+        CatalogSource::Live
+    );
+    assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 2);
+
+    // Changing CODEX_HOME marks cache stale -> triggers refresh.
+    let mut other_home = env.clone();
+    other_home.extra_env = vec![(
+        OsString::from("CODEX_HOME"),
+        OsString::from(dir.join("codex-home-2")),
+    )];
+    assert_eq!(
+        agent_catalog::load(AgentKind::Codex, &other_home, false).source,
+        CatalogSource::Live
+    );
+    assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 3);
+
+    // Changing program path marks cache stale -> triggers refresh.
+    let bin2 = dir.join("bin2");
+    script(&bin2.join("codex"), &body);
+    let mut other_path = other_home.clone();
+    other_path.path = Some(OsString::from(&bin2));
+    assert_eq!(
+        agent_catalog::load(AgentKind::Codex, &other_path, false).source,
+        CatalogSource::Live
+    );
+    assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 4);
+
+    // Rewriting the program changes its mtime -> triggers refresh.
+    thread::sleep(Duration::from_millis(20));
+    script(&bin2.join("codex"), &format!("{body}\n# updated"));
+    assert_eq!(
+        agent_catalog::load(AgentKind::Codex, &other_path, false).source,
+        CatalogSource::Live
+    );
+    assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 5);
+}
+
+#[test]
+fn timeout_kills_process_group_and_error_and_oversize_check_reasons() {
     let dir = Dir::new();
     let codex = dir.join("bin/codex");
     script(&codex, &format!("/bin/cat <<'EOF'\n{SAMPLE_CODEX}\nEOF"));
@@ -302,29 +404,56 @@ fn timeout_error_and_oversize_fall_back_to_stale_cache_with_date_warning() {
     env.now = T_BASE + 2 * DAY;
     env.timeout = Duration::from_millis(300);
 
-    // 1. Timeout falls back to cache with date warning.
-    script(&codex, "exec /bin/sleep 10");
+    // 1. Timeout: stand-in spawns a background sleep holding stdout open.
+    // Must end promptly and leave no living child process.
+    let child_pid_file = dir.join("sleep.pid");
+    script(
+        &codex,
+        &format!(
+            "/bin/sleep 30 &\n\
+             echo $! > '{}'\n\
+             wait",
+            child_pid_file.display()
+        ),
+    );
+    let started = Instant::now();
     let timed_out = agent_catalog::load(AgentKind::Codex, &env, false);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "timeout query took too long: {elapsed:?}"
+    );
     assert_eq!(timed_out.source, CatalogSource::Cache);
     assert!(timed_out.stale);
     assert!(
-        timed_out.warnings.iter().any(|w| w.contains("2026-12-31")),
+        timed_out
+            .warnings
+            .iter()
+            .any(|w| w.contains("timed out") && w.contains("2026-12-31")),
         "{:?}",
         timed_out.warnings
     );
+    if let Ok(pid_str) = fs::read_to_string(&child_pid_file) {
+        if let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() {
+            thread::sleep(Duration::from_millis(50));
+            let alive = unsafe { libc::kill(pid, 0) == 0 };
+            assert!(!alive, "grandchild sleep pid {pid} must be killed");
+        }
+    }
 
-    // 2. Non-zero exit falls back to cache.
-    script(&codex, "echo offline >&2; exit 1");
+    // 2. Non-zero exit falls back to cache and strips control chars from stderr.
+    script(&codex, "printf 'offline\\033[31m\\007\\n' >&2; exit 1");
     let failed = agent_catalog::load(AgentKind::Codex, &env, false);
     assert_eq!(failed.source, CatalogSource::Cache);
     assert!(failed.stale);
+    let msg = failed.warnings.join("\n");
     assert!(
-        failed.warnings.iter().any(|w| w.contains("2026-12-31")),
-        "{:?}",
-        failed.warnings
+        msg.contains("offline") && msg.contains("2026-12-31"),
+        "{msg}"
     );
+    assert!(!msg.contains('\x1b') && !msg.contains('\x07'), "{msg:?}");
 
-    // 3. Oversized stdout (> 1 MiB) is rejected and falls back to cache.
+    // 3. Oversized stdout (> 1 MiB) is rejected for size reason and falls back to cache.
     script(
         &codex,
         "/usr/bin/head -c 1200000 /dev/zero | /usr/bin/tr '\\0' 'x'",
@@ -334,30 +463,41 @@ fn timeout_error_and_oversize_fall_back_to_stale_cache_with_date_warning() {
     assert_eq!(huge.source, CatalogSource::Cache);
     assert!(huge.stale);
     assert!(
-        huge.warnings.iter().any(|w| w.contains("2026-12-31")),
+        huge.warnings
+            .iter()
+            .any(|w| w.contains("exceeded") && w.contains("2026-12-31")),
         "{:?}",
         huge.warnings
     );
 }
 
 #[test]
-fn corrupt_cache_is_ignored_and_missing_binary_warns() {
+fn corrupt_cache_is_ignored_cached_display_is_cleaned_and_missing_binary_warns() {
     let dir = Dir::new();
     let env = dir.env(T_BASE);
-    let cache = env.cache_path.as_ref().unwrap();
-    fs::create_dir_all(cache.parent().unwrap()).unwrap();
-    fs::write(cache, "{not valid json!!!").unwrap();
+    let agy_cache = cache_file_path(env.cache_dir.as_deref().unwrap(), AgentKind::Agy);
+    fs::create_dir_all(agy_cache.parent().unwrap()).unwrap();
+    fs::write(&agy_cache, "{not valid json!!!").unwrap();
 
     let missing = agent_catalog::load(AgentKind::Agy, &env, false);
     assert_eq!(missing.source, CatalogSource::Unavailable);
     assert!(!missing.warnings.is_empty());
     assert!(missing.models.is_empty());
 
-    // Live query recovers and overwrites corrupt cache.
+    // Tampered cache with control characters in display_name is sanitized on read.
     script(&dir.join("bin/agy"), &format!("printf '%s' '{SAMPLE_AGY}'"));
-    let live = agent_catalog::load(AgentKind::Agy, &env, false);
-    assert_eq!(live.source, CatalogSource::Live);
-    assert_eq!(live.models.len(), 4);
+    assert_eq!(
+        agent_catalog::load(AgentKind::Agy, &env, false).source,
+        CatalogSource::Live
+    );
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&agy_cache).unwrap()).unwrap();
+    json["models"][0]["display_name"] = serde_json::json!("Evil\x1b[31m\x07Name");
+    fs::write(&agy_cache, serde_json::to_vec(&json).unwrap()).unwrap();
+    let loaded = agent_catalog::load(AgentKind::Agy, &env, false);
+    assert_eq!(loaded.source, CatalogSource::Cache);
+    assert!(!loaded.models[0].display_name.contains('\x1b'));
+    assert!(!loaded.models[0].display_name.contains('\x07'));
 }
 
 #[test]
@@ -392,61 +532,69 @@ fn concurrent_queries_for_same_agent_run_only_once() {
 }
 
 #[test]
-fn validation_rules_reject_bad_pairs_mark_unverified_and_gate_persistent() {
+fn unified_validation_rule_no_persistent_special_case_and_no_query_without_effort() {
     let codex_models = parse_codex_models(SAMPLE_CODEX).unwrap();
-    let codex_cat = AgentCatalog {
+    let fresh_codex = AgentCatalog {
+        agent: AgentKind::Codex,
+        source: CatalogSource::Live,
+        fetched_at: Some(T_BASE),
+        fetched_date: Some("2026-12-31".into()),
+        stale: false,
+        warnings: Vec::new(),
+        program_path: Some("/opt/bin/codex".into()),
+        models: codex_models.clone(),
+    };
+    let stale_codex = AgentCatalog {
         agent: AgentKind::Codex,
         source: CatalogSource::Cache,
         fetched_at: Some(T_BASE),
         fetched_date: Some("2026-12-31".into()),
         stale: true,
         warnings: vec!["using stale cache from 2026-12-31".into()],
+        program_path: Some("/opt/bin/codex".into()),
         models: codex_models,
     };
 
-    // Valid known model + supported effort (including persistent!) passes with stale warning only.
-    let ok = validate_against(&codex_cat, Some("gpt-6.3-astra"), Some("persistent")).unwrap();
+    // Fresh known model + supported effort passes cleanly.
+    let ok = validate_against(&fresh_codex, Some("gpt-6.3-astra"), Some("persistent")).unwrap();
     assert!(ok.model_verified);
     assert!(ok.effort_verified);
-    assert!(ok.warnings.iter().any(|w| w.contains("2026-12-31")));
 
-    // Hidden model IS recognized: valid effort passes, unsupported effort fails listing supported.
-    let hid_ok = validate_against(&codex_cat, Some("gpt-5-hidden"), Some("high")).unwrap();
-    assert!(hid_ok.model_verified);
-    assert!(hid_ok.effort_verified);
+    // Fresh known model + unsupported effort is refused and names the program and supported efforts.
     let hid_err =
-        validate_against(&codex_cat, Some("gpt-5-hidden"), Some("medium")).expect_err("refused");
+        validate_against(&fresh_codex, Some("gpt-5-hidden"), Some("medium")).expect_err("refused");
     assert!(
-        hid_err.contains("low") && hid_err.contains("high"),
+        hid_err.contains("low") && hid_err.contains("high") && hid_err.contains("/opt/bin/codex"),
         "{hid_err}"
     );
-
-    // `persistent` without `--model` or on unlisted model is rejected.
-    let no_model = validate_against(&codex_cat, None, Some("persistent")).expect_err("refused");
-    assert!(no_model.contains("persistent"), "{no_model}");
-    let custom_p = validate_against(&codex_cat, Some("custom-x"), Some("persistent"))
-        .expect_err("persistent requires catalog confirmation");
-    assert!(custom_p.contains("persistent"), "{custom_p}");
-
-    // Unlisted custom model with standard effort is allowed and marked unverified.
-    let custom = validate_against(&codex_cat, Some("custom-x"), Some("medium")).unwrap();
-    assert!(!custom.model_verified);
-    assert!(!custom.effort_verified);
+    let p_err = validate_against(&fresh_codex, Some("gpt-5-hidden"), Some("persistent"))
+        .expect_err("refused on fresh model lacking persistent");
     assert!(
-        custom.warnings.iter().any(|w| w.contains("unverified")),
-        "{:?}",
-        custom.warnings
+        p_err.contains("persistent") && p_err.contains("/opt/bin/codex"),
+        "{p_err}"
     );
 
-    // Invalid model / effort syntax rejected.
-    for bad in ["", "-model", "a\nb", "a\x00b"] {
-        assert!(validate_against(&codex_cat, Some(bad), None).is_err());
-    }
-    for bad in ["", "-low", "low high", "low\r"] {
-        assert!(validate_against(&codex_cat, None, Some(bad)).is_err());
-    }
+    // Stale list allows unsupported effort (including persistent) with "not verified" warning.
+    let stale_ok = validate_against(&stale_codex, Some("gpt-5-hidden"), Some("persistent"))
+        .expect("stale list must not refuse");
+    assert!(!stale_ok.effort_verified);
+    assert!(
+        stale_ok.warnings.iter().any(|w| w.contains("not verified")),
+        "{:?}",
+        stale_ok.warnings
+    );
 
-    // `codex` without catalog still rejects `persistent` even with model name.
+    // No model, unlisted model, or unavailable catalog: allowed with "not verified" warning (even for persistent!).
+    let no_model = validate_against(&fresh_codex, None, Some("persistent"))
+        .expect("no model allows valid lowercase word with warning");
+    assert!(!no_model.effort_verified);
+    assert!(no_model.warnings.iter().any(|w| w.contains("not verified")));
+
+    let custom = validate_against(&fresh_codex, Some("custom-x"), Some("persistent")).unwrap();
+    assert!(!custom.model_verified);
+    assert!(!custom.effort_verified);
+    assert!(custom.warnings.iter().any(|w| w.contains("not verified")));
+
     let empty_cat = AgentCatalog {
         agent: AgentKind::Codex,
         source: CatalogSource::Unavailable,
@@ -454,18 +602,57 @@ fn validation_rules_reject_bad_pairs_mark_unverified_and_gate_persistent() {
         fetched_date: None,
         stale: false,
         warnings: vec!["codex catalog unavailable".into()],
+        program_path: None,
         models: Vec::new(),
     };
-    let err = validate_against(&empty_cat, Some("gpt-6.3-astra"), Some("persistent"))
-        .expect_err("cannot confirm persistent offline without cache");
-    assert!(err.contains("persistent"), "{err}");
+    let offline = validate_against(&empty_cat, Some("gpt-6.3-astra"), Some("persistent"))
+        .expect("unavailable list allows with warning");
+    assert!(!offline.model_verified);
+    assert!(!offline.effort_verified);
+    assert!(offline.warnings.iter().any(|w| w.contains("not verified")));
+
+    // Codex effort must be lowercase ASCII letters only (TOML safety).
+    for bad in [
+        "", "Medium", "123", "low-1", "low_x", "-low", "low high", "low\r", "true=1",
+    ] {
+        assert!(
+            validate_against(&fresh_codex, None, Some(bad)).is_err(),
+            "{bad:?} must be refused for codex"
+        );
+    }
+
+    // Invalid model syntax rejected.
+    for bad in ["", "-model", "a\nb", "a\x00b"] {
+        assert!(validate_against(&fresh_codex, Some(bad), None).is_err());
+    }
+
+    // Without --effort, validate() must NOT invoke the agent binary even when --model is set!
+    let dir = Dir::new();
+    let marker = dir.join("codex-called");
+    script(
+        &dir.join("bin/codex"),
+        &format!("echo called > '{}' && exit 99", marker.display()),
+    );
+    let no_eff = validate("codex", Some("gpt-5"), None, &dir.env(T_BASE)).unwrap();
+    assert!(!marker.exists(), "must not spawn agent without --effort");
+    assert!(!no_eff.model_verified);
 
     // Unknown agent rejected via validate().
-    let dir = Dir::new();
     let err = validate("mystery", None, None, &dir.env(T_BASE)).expect_err("unknown agent");
     assert!(err.contains("claude") && err.contains("agy") && err.contains("codex"));
 
-    // Unsplit agy model allows standard 5 efforts as unverified, rejects `none`/`persistent`.
+    // Claude and agy keep the 5 words, and errors name all 5 (including without model).
+    let claude = agent_catalog::load(AgentKind::Claude, &dir.env(T_BASE), false);
+    for bad in ["", "Medium", "ultracode", "low --x", "persistent"] {
+        let err = validate_against(&claude, None, Some(bad)).expect_err(bad);
+        for level in ["low", "medium", "high", "xhigh", "max"] {
+            assert!(err.contains(level), "{bad:?}: {err}");
+        }
+    }
+    let err = validate_against(&claude, Some("opus"), Some("persistent")).expect_err("refused");
+    assert!(err.contains("low") && err.contains("max"), "{err}");
+
+    // Unsplit agy model allows standard 5 efforts as not verified, refuses none/persistent naming all 5.
     let agy_cat = AgentCatalog {
         agent: AgentKind::Agy,
         source: CatalogSource::Live,
@@ -473,23 +660,21 @@ fn validation_rules_reject_bad_pairs_mark_unverified_and_gate_persistent() {
         fetched_date: Some("2026-12-31".into()),
         stale: false,
         warnings: Vec::new(),
+        program_path: Some("/opt/bin/agy".into()),
         models: parse_agy_models(SAMPLE_AGY).unwrap(),
     };
     let unsplit = validate_against(&agy_cat, Some("claude-opus-4-6-thinking"), Some("high"))
         .expect("unsplit keeps unknown effort flexible");
     assert!(unsplit.model_verified);
     assert!(!unsplit.effort_verified);
-    assert!(validate_against(&agy_cat, Some("claude-opus-4-6-thinking"), Some("none")).is_err());
-    assert!(validate_against(&agy_cat, Some("gemini-helium"), Some("max")).is_err());
-    // Raw unsplit name is NOT silently converted; treated as unlisted/unverified.
+    assert!(unsplit.warnings.iter().any(|w| w.contains("not verified")));
+    let err = validate_against(&agy_cat, Some("claude-opus-4-6-thinking"), Some("none"))
+        .expect_err("agy refuses none");
+    assert!(err.contains("low") && err.contains("max"), "{err}");
+    let err = validate_against(&agy_cat, Some("gemini-helium"), Some("max")).expect_err("refused");
+    assert!(err.contains("/opt/bin/agy") && err.contains("high"), "{err}");
     let raw = validate_against(&agy_cat, Some("gemini-helium-high"), None).unwrap();
     assert!(!raw.model_verified);
-    assert!(raw.warnings.iter().any(|w| w.contains("unverified")));
-
-    // Claude built-in rejects persistent on opus.
-    let claude = agent_catalog::load(AgentKind::Claude, &dir.env(T_BASE), false);
-    let err = validate_against(&claude, Some("opus"), Some("persistent")).expect_err("refused");
-    assert!(err.contains("low") && err.contains("max"), "{err}");
 }
 
 #[test]
@@ -523,8 +708,7 @@ fn cli_agent_models_parses_and_prints_claude_builtin_json() {
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let code =
-        rusterm::cli::run_with_io(&args, Path::new("/nonexistent"), None, &mut out, &mut err);
+    let code = rusterm::cli::run_with_io(&args, Path::new("/nonexistent"), None, &mut out, &mut err);
     assert_eq!(code, Some(0), "{}", String::from_utf8_lossy(&err));
     assert!(err.is_empty());
     let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
