@@ -176,11 +176,8 @@ pub(crate) struct Awaits {
     typing: Option<History>,
     /// The shell that it types into, and how it hears that the tab was closed.
     into: Option<(SessionId, control::Call)>,
-    /// What the user had typed into the shell before Claude was asked for.
-    typed_before: u64,
-    /// How many resume lines Rusterm itself typed into the shell since
-    /// `typed_before`, so they are never mistaken for user input.
-    own_writes: u64,
+    /// Keys typed by the user before Claude was asked for.
+    user_keys_before: u64,
     /// The text before, which knows whether Claude worked already when it was
     /// typed. `None` before the first text.
     before: Option<control::Call>,
@@ -194,8 +191,8 @@ pub(crate) struct Refusal {
     /// Another shell has nothing to do with it.
     live: SessionId,
     why: &'static str,
-    /// What the user had typed when the resume was asked for.
-    typed_before: u64,
+    /// Keys typed by the user when the resume was asked for.
+    user_keys_before: u64,
     /// As [`Awaits::old_report`].
     old_report: bool,
     /// As [`Awaits::old_job`].
@@ -225,8 +222,7 @@ impl Awaits {
             old_job: None,
             typing: None,
             into: None,
-            typed_before: 0,
-            own_writes: 0,
+            user_keys_before: 0,
             before: None,
         }
     }
@@ -296,7 +292,7 @@ impl Rusterm {
             .as_ref()
             .and_then(|live| live.status())
             .and_then(|s| s.job);
-        let typed_before = live.map_or(0, |live| live.transport().user_input_seq());
+        let user_keys_before = live.map_or(0, |live| live.transport().user_keys());
         let awaits = self.awaited.entry(tab_id.to_owned());
         let awaits = awaits.or_insert_with(Awaits::new);
         if awaits.is_idle() {
@@ -306,23 +302,22 @@ impl Rusterm {
         awaits.typed = false;
         awaits.old_report = old_report;
         awaits.old_job = old_job;
-        awaits.typed_before = typed_before;
-        awaits.own_writes = 0;
+        awaits.user_keys_before = user_keys_before;
     }
 
     /// The resume in this shell came to nothing, and no notice says so.
-    /// `typed_before`: what the user had typed when it was asked for.
+    /// `user_keys_before`: keys typed by the user when it was asked for.
     pub(crate) fn refuse_texts(
         &mut self,
         tab_id: &str,
         live: SessionId,
         why: &'static str,
-        typed_before: u64,
+        user_keys_before: u64,
     ) {
         let refusal = Refusal {
             live,
             why,
-            typed_before,
+            user_keys_before,
             old_report: false,
             old_job: None,
         };
@@ -334,18 +329,10 @@ impl Rusterm {
         refusal.filter(|refusal| Some(refusal.live) == live)
     }
 
-    /// Rusterm itself typed a resume line into this tab.
-    pub(crate) fn resume_line_typed(&mut self, tab_id: &str) {
-        if let Some(awaits) = self.awaited.get_mut(tab_id) {
-            awaits.own_writes = awaits.own_writes.saturating_add(1);
-        }
-    }
-
     /// The line of the press is typed.
     pub(crate) fn press_typed(&mut self, tab_id: &str) {
         if let Some(awaits) = self.awaited.get_mut(tab_id) {
             awaits.typed = true;
-            awaits.own_writes = awaits.own_writes.saturating_add(1);
         }
     }
 
@@ -378,11 +365,12 @@ impl Rusterm {
         }
         // The notice of a conversation that the tab gave up changes nothing here.
         let notice = self.notice(tab_id).filter(|notice| !notice.left);
-        let typed = live.transport().user_input_seq();
+        let user_keys = live.transport().user_keys();
         // Once the user has dismissed the notice or typed something, it is a
         // plain shell. A report of an earlier Claude does not make it one.
         if let Some(refusal) = self.refusal(tab_id, tab.live) {
-            let used = typed > refusal.typed_before || notice.is_some_and(|n| n.dismissed);
+            let used =
+                user_keys > refusal.user_keys_before || notice.is_some_and(|n| n.dismissed);
             let fresh = match refusal.old_report {
                 true => has_fresh_agent(tab, &live, refusal.old_job),
                 false => live.reports(),
@@ -393,6 +381,7 @@ impl Rusterm {
                 None => TextFor::Refused(refusal.why),
             };
         }
+        let typed = live.transport().user_input_seq();
         if let Some(awaits) = awaits {
             let fresh = match awaits.old_report {
                 true => has_fresh_agent(tab, &live, awaits.old_job),
@@ -587,7 +576,7 @@ impl Rusterm {
                         let refusal = Refusal {
                             live,
                             why,
-                            typed_before: awaits.typed_before.saturating_add(awaits.own_writes),
+                            user_keys_before: awaits.user_keys_before,
                             old_report: stale_report,
                             old_job: stale_job,
                         };
@@ -1811,8 +1800,9 @@ while (1) {{
     }
 
     /// Review-2 item 6: drives the real `resume_confirmed` -> `agy_is_checked`
-    /// -> `Found::AgySent { typed: true }` path (line 959 of `resume_once.rs`).
-    /// Removing `self.resume_line_typed(&wait.tab_id)` there makes this test fail.
+    /// -> `Found::AgySent { typed: true }` path (`resume_once.rs`). Because user
+    /// keys are counted separately from `user_input_seq`, the typed resume line
+    /// never unlocks the refusal.
     #[test]
     fn a_resume_once_agy_line_does_not_unlock_refusal_for_shell() {
         let agy_id = "34343434-2222-3333-4444-555555555555";
@@ -1840,7 +1830,7 @@ while (1) {{
             std::thread::sleep(Duration::from_millis(20));
         }
         // Run the real resume_once flow so `agy_is_checked` receives
-        // `Found::AgySent { typed: true }` and calls `resume_line_typed`.
+        // `Found::AgySent { typed: true }`, which never increments `user_keys`.
         let mut pending = Vec::new();
         state
             .1
@@ -1953,7 +1943,7 @@ while (1) {{
                 Refusal {
                     live: live_id,
                     why: NOT_RESUMED,
-                    typed_before: 0,
+                    user_keys_before: 0,
                     old_report: true,
                     old_job,
                 },
@@ -1971,9 +1961,10 @@ while (1) {{
         state.0.with(|h| h.workspaces[0].sessions[0].live.unwrap())
     }
 
-    /// Item 4: even if Rusterm's own `type_untouched` callback never calls
-    /// `resume_line_typed` (or runs after `move_texts`), the resume line must
-    /// never count as user input or lift a refusal. A real user key still must.
+    /// Item 4: even when Rusterm's own `type_untouched` runs before
+    /// `move_texts` creates the refusal (without touching `press_typed`), the
+    /// resume line must never count as user input or lift a refusal. A real
+    /// user key still must.
     #[test]
     fn a_resume_line_typed_without_own_writes_does_not_lift_refusal() {
         let agy_id = "78787878-2222-3333-4444-555555555555";
@@ -2011,8 +2002,8 @@ while (1) {{
             }),
         );
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
-        // Intentionally do NOT call `press_typed` or `resume_line_typed` before
-        // `move_texts` creates the refusal.
+        // Intentionally do NOT call `press_typed` before `move_texts` creates
+        // the refusal.
         state.1.update(|h| {
             h.workspaces[0].sessions[0].starting = None;
             h.workspaces[0].sessions[0].other_agent = None;

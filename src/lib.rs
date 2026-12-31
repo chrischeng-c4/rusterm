@@ -5701,6 +5701,7 @@ pub(crate) fn restore_closed_tab(
                         binding: binding.clone(),
                         places: resume_guard::Places::current(),
                         input_seq: live.transport().user_input_seq(),
+                        user_keys: live.transport().user_keys(),
                         seen: s.claude_session_id.clone(),
                         look: resume_once::Look::First {
                             tab: Box::new(s.clone()),

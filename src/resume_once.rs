@@ -26,6 +26,8 @@ pub(crate) struct Pending {
     pub places: Places,
     /// What the user had typed into the shell by then.
     pub input_seq: u64,
+    /// Keys typed by the user in this window by then.
+    pub user_keys: u64,
     /// The saved id of the tab then. Another one later is another Claude.
     pub seen: Option<String>,
     pub look: Look,
@@ -686,7 +688,6 @@ impl Rusterm {
         sessions: &Sessions,
     ) {
         let mut sent = Vec::new();
-        let mut typed_tabs = Vec::new();
         for (wait, found) in found {
             if let Found::Sent {
                 typed: false, end, ..
@@ -838,7 +839,6 @@ impl Rusterm {
                         tab.program = Program::Claude;
                         tab.resume_pending = !running;
                         self.notices.remove(&wait.tab_id);
-                        typed_tabs.push(wait.tab_id.clone());
                         continue;
                     }
                     say_kept(tab, &saved);
@@ -859,14 +859,14 @@ impl Rusterm {
                 // Taken above.
                 Found::Agy { .. } | Found::AgySent { .. } => {}
                 Found::InUse => {
-                    self.refuse_texts(&wait.tab_id, wait.live, NO_PROMPT, wait.input_seq);
+                    self.refuse_texts(&wait.tab_id, wait.live, NO_PROMPT, wait.user_keys);
                 }
                 Found::Left(waiting, end) => {
                     let gave_up = tab.claude_session_id.clone();
                     leave_the_conversation(tab);
                     tab.waiting_claude_session_id = waiting;
                     tab.tidy_waiting();
-                    self.refuse_texts(&wait.tab_id, wait.live, TAKEN, wait.input_seq);
+                    self.refuse_texts(&wait.tab_id, wait.live, TAKEN, wait.user_keys);
                     if let Some(id) = gave_up {
                         self.note_left(&wait.tab_id, &id, &wait.binding);
                         if let Some(end) = end {
@@ -875,9 +875,6 @@ impl Rusterm {
                     }
                 }
             }
-        }
-        for tab_id in typed_tabs {
-            self.resume_line_typed(&tab_id);
         }
         if !sent.is_empty() {
             self.resume_confirmed(sent, sessions);
@@ -956,7 +953,6 @@ impl Rusterm {
                     tab.typed_agy();
                 }
                 self.notices.remove(&wait.tab_id);
-                self.resume_line_typed(&wait.tab_id);
             }
             _ => {
                 taken.release(&key);

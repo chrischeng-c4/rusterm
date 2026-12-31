@@ -1538,7 +1538,16 @@ impl Live {
     /// [`Self::send`] of what depends on the program as it is then.
     fn send_checked(&self, size: usize, make: MakeSteps) -> bool {
         self.transport.acknowledge_status();
-        let sent = self.transport.write_checked(size, make, Box::new(|_| {}));
+        let transport = Arc::clone(&self.transport);
+        let sent = self.transport.write_checked(
+            size,
+            make,
+            Box::new(move |typed| {
+                if typed {
+                    transport.note_user_key();
+                }
+            }),
+        );
         if sent.is_ok() {
             self.typed();
         }
@@ -4114,6 +4123,12 @@ mod tests {
         }
         fn user_input_seq(&self) -> u64 {
             self.inner.user_input_seq()
+        }
+        fn user_keys(&self) -> u64 {
+            self.inner.user_keys()
+        }
+        fn note_user_key(&self) {
+            self.inner.note_user_key();
         }
         fn search(&self, query: &str, done: SearchDone) {
             self.asked.lock().unwrap().push((query.to_owned(), done));

@@ -580,6 +580,7 @@ impl Rusterm {
             binding,
             places: Places::current(),
             input_seq: live.transport().user_input_seq(),
+            user_keys: live.transport().user_keys(),
             seen: tab.claude_session_id.clone(),
             look: Look::First {
                 tab,

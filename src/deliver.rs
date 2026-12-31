@@ -1323,6 +1323,7 @@ fn as_before(
 pub(crate) struct Direct<'a> {
     pub(crate) to: &'a dyn SessionTransport,
     pub(crate) half_written: bool,
+    pub(crate) write: &'a dyn Fn(&[u8]) -> io::Result<()>,
 }
 
 impl Tab for Direct<'_> {
@@ -1339,7 +1340,7 @@ impl Tab for Direct<'_> {
     }
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.to.write_user(bytes)
+        (self.write)(bytes)
     }
 
     fn pause(&mut self, pause: Duration) -> io::Result<()> {

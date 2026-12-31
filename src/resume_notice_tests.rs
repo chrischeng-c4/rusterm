@@ -1306,6 +1306,7 @@ fn a_copy_that_fails_gives_no_command() {
         binding: binding(PROFILE),
         places: home.places(),
         input_seq: 0,
+        user_keys: 0,
         seen: None,
         look: Look::First {
             tab: Box::new(first(&shown).clone()),
@@ -1396,7 +1397,7 @@ fn a_conversation_that_is_still_written_names_its_end() {
 }
 
 /// Review-2 item 5: a stale `Outcome::Typed` reply from an earlier shell must
-/// not increment `own_writes` on the tab's new shell, so the user's first
+/// not affect user key tracking on the tab's new shell, so the user's first
 /// keypress in the new shell still lifts the refusal.
 #[test]
 fn stale_press_typed_reply_does_not_offset_user_key_in_new_shell() {
