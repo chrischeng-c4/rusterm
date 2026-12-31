@@ -4495,6 +4495,11 @@ fn wt_new_and_tab_open_role_planner_launch_claude_opus_high_and_report_read_only
         "{}",
         started.text()
     );
+    assert!(
+        !started.text().contains("515"),
+        "planner output must not mention #515: {}",
+        started.text()
+    );
     let wt_args = wt_world.args();
     assert!(wt_args.iter().any(|a| a == "--model=opus"), "{wt_args:?}");
     assert!(wt_args.iter().any(|a| a == "--effort=high"), "{wt_args:?}");
@@ -4521,6 +4526,11 @@ fn wt_new_and_tab_open_role_planner_launch_claude_opus_high_and_report_read_only
     assert!(
         opened.text().contains("read_only: false"),
         "{}",
+        opened.text()
+    );
+    assert!(
+        !opened.text().contains("515"),
+        "planner output must not mention #515: {}",
         opened.text()
     );
     let tab_args = tab_world.args();
@@ -4595,6 +4605,10 @@ fn wt_new_and_tab_open_role_planner_launch_claude_opus_high_and_report_read_only
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stderr.contains("read_only: false"), "{stderr}");
+    assert!(
+        !stderr.contains("515"),
+        "planner failure must not mention #515: {stderr}"
+    );
     let err_json: Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("expected JSON on stdout for planner failure ({e}): {stdout}"));
     assert_eq!(err_json["read_only"], false, "{err_json}");

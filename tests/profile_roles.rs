@@ -1026,6 +1026,7 @@ fn every_role_appears_in_help_errors_and_mcp_schemas() {
             "tab open usage",
             parse_err(&["tab", "open", "--bogus-flag"], None),
         ),
+        ("wt new missing name", parse_err(&["wt", "new"], None)),
         (
             "wt new unknown role",
             new_work::run(
@@ -1097,7 +1098,98 @@ fn every_role_appears_in_help_errors_and_mcp_schemas() {
                     .unwrap();
                 assert!(
                     desc.contains(name),
-                    "read-only-pending role {name:?} missing from {tool_name} role description: {desc}"
+                    "writable read_only:false role {name:?} missing from {tool_name} role description: {desc}"
+                );
+                if role == AgentRole::Reviewer {
+                    assert!(
+                        desc.contains("until #515"),
+                        "reviewer must still mention until #515 in {tool_name}: {desc}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn planner_output_and_mcp_text_do_not_say_until_515() {
+    assert_eq!(AgentRole::Planner.read_only_flag(), Some(false));
+    assert_eq!(AgentRole::Reviewer.read_only_flag(), Some(false));
+
+    let started = new_work::Started {
+        repository: PathBuf::from("/repo"),
+        worktree: PathBuf::from("/repo-wt/plan"),
+        branch: "plan".into(),
+        base: "origin/main".into(),
+        base_commit: "abcdef1234567".into(),
+        workspace: "ws".into(),
+        session_id: 1,
+        session_name: "ws:plan".into(),
+        agent: "claude".into(),
+        role: Some(AgentRole::Planner),
+        waits: false,
+        warnings: Vec::new(),
+    };
+    let started_text = started.text();
+    assert!(started_text.contains("read_only: false"), "{started_text}");
+    assert!(
+        !started_text.contains("515"),
+        "planner Started::text must not mention #515: {started_text}"
+    );
+    assert_eq!(started.json()["read_only"], false);
+
+    let opened = new_work::OpenedAgentTab {
+        tab: json!({"session_id": 1}),
+        agent: "claude".into(),
+        role: Some(AgentRole::Planner),
+        cwd: PathBuf::from("/repo"),
+        session_id: 1,
+        workspace: "ws".into(),
+        session_name: "ws:plan".into(),
+        waits: false,
+        warnings: Vec::new(),
+    };
+    let opened_text = opened.text();
+    assert!(opened_text.contains("read_only: false"), "{opened_text}");
+    assert!(
+        !opened_text.contains("515"),
+        "planner OpenedAgentTab::text must not mention #515: {opened_text}"
+    );
+    assert_eq!(opened.json()["read_only"], false);
+
+    // Reviewer keeps "until #515" in its text output.
+    let mut rev_started = started;
+    rev_started.role = Some(AgentRole::Reviewer);
+    assert!(
+        rev_started.text().contains("until #515"),
+        "{}",
+        rev_started.text()
+    );
+    let mut rev_opened = opened;
+    rev_opened.role = Some(AgentRole::Reviewer);
+    assert!(
+        rev_opened.text().contains("until #515"),
+        "{}",
+        rev_opened.text()
+    );
+
+    // MCP role descriptions must not attach "until #515" to planner; only reviewer.
+    let tools = rusterm::mcp::tool_definitions();
+    let list = tools.as_array().unwrap();
+    for tool_name in [new_work::TOOL, "rusterm_open_tab"] {
+        let tool = list.iter().find(|t| t["name"] == tool_name).unwrap();
+        let desc = tool["inputSchema"]["properties"]["role"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(desc.contains("reviewer"), "{tool_name}: {desc}");
+        assert!(desc.contains("planner"), "{tool_name}: {desc}");
+        assert!(desc.contains("read_only: false"), "{tool_name}: {desc}");
+        assert!(desc.contains("until #515"), "{tool_name}: {desc}");
+        for clause in desc.split([',', ';', '.']) {
+            if clause.contains("planner") {
+                assert!(
+                    !clause.contains("515"),
+                    "{tool_name} must not tie planner to #515: {clause:?} (full: {desc})"
                 );
             }
         }
