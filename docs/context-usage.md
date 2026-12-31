@@ -4,7 +4,7 @@ Issue: #209, part of the 0.8.0 epic #214. Decided by the owner on 2026-12-22. Th
 
 The Inspector shows the model, how full the context of a Claude Code session is, and what the conversation cost. The tab list marks a tab whose context is nearly full. The data comes from the status line of Claude Code. A fallback reads the token counts from the conversation file.
 
-**What 0.8.0 shows, and what it does not.** The status line reaches Rusterm only when Rush passes `RUSTERM_CLAUDE_SETTINGS` to Claude (section 2.2), and rush 0.8.0 is released without that. The owner decided on 2026-12-22:
+**What 0.8.0 showed (historical note).** The status line reaches Rusterm only when Rush passes `RUSTERM_CLAUDE_SETTINGS` to Claude (section 2.2), and rush 0.8.0 shipped without that. Check `rush.pair` for the current paired Rush tag; the bullets below describe the original 0.8.0 rollout:
 
 - **Rusterm 0.8.0** shows the fallback: the model, the effort, the tokens in the context and TOKENS USED. It does **not** show the percentage, the bar, "Nearly full", the cost or the mark in the tab list yet. The code for them is there and has no data. The one exception is a `claude` that `rusterm wt new` starts, because Rusterm itself adds the argument there.
 - **Rusterm 0.8.1 with rush 0.8.1** adds them.
@@ -75,7 +75,7 @@ All runs used Claude Code 2.1.354 in a pseudo terminal with a temporary `HOME`, 
 ### 2.2 Decision: `--settings` with a wrapper that chains the user's command
 
 - Rusterm adds `--settings <json>` to a Claude launch. The JSON has one key: `statusLine` with `type: "command"` and the command `rusterm statusline-tap`. No file in `~/.claude` or in a project is written or changed.
-- **Rush adds the argument.** Rusterm puts the JSON in the environment variable `RUSTERM_CLAUDE_SETTINGS` of the tab, and Rush gives it to Claude as one `--settings` argument, unchanged. This is [rush#211](https://github.com/chrischeng-c4/rush/issues/211), planned for rush 0.8.1 and not started on 2026-12-22. Until then nothing is connected, and the fallback still works. The rules of Rush:
+- **Rush adds the argument.** Rusterm puts the JSON in the environment variable `RUSTERM_CLAUDE_SETTINGS` of the tab, and Rush gives it to Claude as one `--settings` argument, unchanged. This is [rush#211](https://github.com/chrischeng-c4/rush/issues/211) (originally planned for rush 0.8.1; see `rush.pair` for the current paired Rush tag). The rules of Rush:
   - It takes the value when an interactive Rush starts, and only when `RUSTERM_SESSION_ID` and `RUSTERM_SOCKET` are set. A later change in the shell has no effect. It has only this name.
   - Standard input and output are terminals, and the line has only the options that Rush knows for the brief. So nothing is added with `-p`, `--append-system-prompt`, `--system-prompt` or an unknown option, and nothing with `RUSTERM_AGENT_CONTEXT=0`.
   - The one difference from the brief: it is also added when the line has a task. An argument that is not an option counts as a task when it has a character other than ASCII letters, digits, `-` and `_`. There may be only one argument that is not an option, so a command with arguments (`claude mcp add name /path`) stays as it is. One plain word (`claude task`) cannot be told from a command (`claude mcp`), so that tab shows the fallback.
@@ -199,7 +199,7 @@ Artboards on the canvas "Rusterm Design" (https://claude.ai/artifact/1hWafRMdBVZ
 
 Decided by the owner on 2026-12-22: the limit of 80 % (section 6), the fallback with the switch Off (2.3), only a real percentage marks a tab, and the cost is shown, with the tokens as an addition. The last one changes #209, which listed the cost as not in scope.
 
-Still open: the change in Rush that passes `RUSTERM_CLAUDE_SETTINGS` as `--settings` (2.2). Until Rush has it, no tab is connected, so every tab shows the fallback: no percentage, no cost and no mark. A tab with a `--settings` argument of the user, or with a shell that is not Rush, stays with the fallback also then.
+Check `rush.pair` for the current paired Rush tag (the `RUSTERM_CLAUDE_SETTINGS` handoff is tracked in [rush#211](https://github.com/chrischeng-c4/rush/issues/211)). A tab with a `--settings` argument of the user, or with a shell that is not Rush, stays with the fallback.
 
 ## 9. Not in scope
 

@@ -13,9 +13,7 @@ plain terminal there.
 
 Decided by the owner on 2026-12-27: the messages of part 3 (#414) are built now,
 so that agents of different kinds can write to each other through
-`rusterm msg send`. Part 1 (#412) changes the same files as the fixes of
-[#376](https://github.com/chrischeng-c4/rusterm/issues/376), [#125](https://github.com/chrischeng-c4/rusterm/issues/125), [#289](https://github.com/chrischeng-c4/rusterm/issues/289), [#281](https://github.com/chrischeng-c4/rusterm/issues/281), so its code starts when they are merged.
-Parts 4 and 5 follow.
+`rusterm msg send`. Part 1 (#412) is implemented in `src/agy_resume.rs` (the issue remains open); #415 and #416 remain open.
 
 | Part | What the user gets | Visible |
 |---|---|---|
@@ -219,7 +217,7 @@ resumed." below "Starting this tab…", and it takes no keys. When both Claude C
 and `agy` were in the tab, neither line is shown until it is known which of the
 two is resumed.
 
-The notices are those of the [approved design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-agy-notices).
+The notices are those of the [approved design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-agy-notices) (historical Claude Design reference; active UI design now lives in Folio project `Rusterm Design`).
 "Resume" of the notice that could not check types the command all the same: the
 user has read that it could not be told. When both Claude Code and `agy` were in
 a tab, the one whose conversation was written last is resumed and the other waits

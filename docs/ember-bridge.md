@@ -1,3 +1,5 @@
+> Historical proposal (0.7.0 era, unimplemented). Kept as written; do not treat as current behavior.
+
 # Ember bridge: design
 
 **Status: Approved by the user on 2026-12-20, with two rules added at approval: an agent takes no next task until the earlier session has stopped, and Rusterm releases the task only after it has stopped (section 7.4). No code implements it yet. Implementation is planned after 0.7.0.** The screens need the user's confirmation before they are built (section 13).

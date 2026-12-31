@@ -10,7 +10,7 @@ Each request reuses the existing `ask.user` request token (`_ask`) and held call
 
 Each workspace has at most one designated console tab:
 
-- **Tab menu**: a tab's context menu offers **Set as workspace console** and **Unset workspace console**. All user-facing copy stays in plain language and never displays internal identifiers such as `tab_id`, UUIDs, or IPC/RPC error codes.
+- **Tab menu**: a tab's context menu offers **Set as console** and **Unset console** (`src/view.rs`). All user-facing copy stays in plain language and never displays internal identifiers such as `tab_id`, UUIDs, or IPC/RPC error codes.
 - **Stable storage**: persisted per workspace in `workspaces.json` as an optional `console_tab_id` (the tab's UUID `tab_id`, ignored by older versions). Renaming the tab (`tab rename`, `/rename`) or reopening/restarting the window keeps the designation valid.
 - **Default when unset**: when `console_tab_id` is unset, Rusterm resolves the **unique live tab** named `<workspace>:console` in that same workspace and same profile.
 
@@ -99,10 +99,10 @@ Moving or returning a question preserves:
 
 ## Implementation order
 
-Work starts on top of `main` after #498 merges:
+`#498` is merged; console designation and menu labels are implemented in `src/view.rs` (issue `#499` remains open):
 
 1. **Failing tests (TDD)**: write and commit failing tests covering the acceptance criteria below before implementation code.
-2. **Workspace console storage and resolver**: add optional `console_tab_id` to workspace persistence (`workspaces.json`), resolve designated `tab_id` or unique `<workspace>:console`, and expose **Set as workspace console** / **Unset workspace console** in the tab menu.
+2. **Workspace console storage and resolver**: add optional `console_tab_id` to workspace persistence (`workspaces.json`), resolve designated `tab_id` or unique `<workspace>:console`, and expose **Set as console** / **Unset console** in the tab menu (`src/view.rs`).
 3. **Request ownership and centralized queue**: split `origin` and `answering` in the window question store while reusing the existing `_ask` token and held reply connection; enforce per-origin (4) and window (64) limits; implement atomic console close, switch, unset, dismiss-one, and cancel-one transitions with generation / 500 ms replacement guards.
 4. **Entry points**: support automatic routing for CLI `rusterm ask`, MCP `rusterm_ask_user`, and the Claude Code hook, plus console-only explicit `--to` / `to` validation on CLI, MCP, and `ask.user` RPC.
 5. **UI on top of #498**: add console queue counter, source badge, next-source preview, **Close** button, origin compact waiting strip, console-only **Forward to console** confirmation, safe cancellation notice lock with `⌘J` escape, `← →` shortcut hint on multi-question single-choice steps, and console-close focus preservation.

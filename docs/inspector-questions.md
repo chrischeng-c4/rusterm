@@ -16,7 +16,7 @@ Agent questions move into the **320 px right-hand Tab Inspector** (`Questions` p
 
 ## 2. Right-hand Inspector page bar
 
-Order (decided 2026-12-29): **`Overview` · `Processes` · `Questions` · `Loops`** (`概覽` · `程序` · `問答` · `排程`).
+Order (decided 2026-12-29): **`Overview` · `Processes` · `Questions` · `Loops`** (`概覽` · `程序` · `問答` · `排程`). `InspectorPage` in `src/process_page.rs` currently contains `Overview`, `Processes`, and `Questions`; `Loops` (#400) is not added yet.
 
 | Order | Page ID | Tab visibility | Behavior & resource gating |
 |---|---|---|---|
@@ -65,15 +65,14 @@ When a caller cancels, only that request is removed and the next queued request 
 - **Path A — focus was already inside the cancelled question**: lock focus onto the notice and swallow `Tab`, `Shift+Tab`, single/repeated `Enter`, `Space`, digits `1–4`, and arrows until `⌘J` (unlocks and jumps to next waiting question with a 220 ms `Enter` guard) or `Esc` / **Dismiss notice** (returns focus to terminal, closing narrow overlay if open).
 - **Path B — focus was in the terminal or any other control**: never steal focus, switch tabs, open a collapsed Inspector, or switch pages (same rule for forwarding, queueing, and console-close return). The notice remains visible on `Questions` with passive indicator and the next request stays paused; switching back to `Questions` safely focuses the notice and blocks stray/repeated keys until `⌘J`, `Esc`, or **Dismiss notice**.
 
-## 7. Staged implementation plan (TDD)
+## 7. Implementation status (TDD)
 
-- **Stage 1 (conflict-free while #500 finishes)**:
-  - `src/process_page.rs`: add `InspectorPage::Questions` in order `Overview` · `Processes` · `Questions`, muted empty agent tab styling, waiting dot, shell tab visibility only while `session.asking`, automatic resource gating on `Questions`.
+- **Stage 1 (landed):**
+  - `src/process_page.rs`: `InspectorPage::Questions` in order `Overview` · `Processes` · `Questions`, muted empty agent tab styling, waiting dot, shell tab visibility only while `session.asking`, automatic resource gating on `Questions`.
   - `src/inspector.rs`: `panel_width` clamping (`min(320, window - 24)` when narrow), narrow overlay header `Return` button (`inspector-return-btn`), `questions_page` view shell, and `inspector-waiting-dot` on `toggle_button` when `asking` and `Questions` is not visible.
   - Headless tests in `src/inspector_tests.rs` and `tests/inspector_questions_entry.rs`.
-- **Stage 2 (after #500 merges into `main`)**:
-  - Wire live answering panel, origin waiting card, and two-path cancellation notice from `src/ask/` into `InspectorPage::Questions`; remove bottom-of-terminal `ask::panel::view` from `src/view.rs`.
-  - Mount narrow overlay in `src/view.rs` and enable `⌘I` + 4-level `Esc` priority + `⌘J` entry in `src/lib.rs` and `src/ask/window.rs`.
-  - Update `Rusterm::counted_folder()` in `src/lib.rs` so a shell tab with `session.asking == true` on `Questions` also pauses `ChangesWorker` git counts (returning to `Overview` resumes normal counting).
-  - Add end-to-end headless tests for two-tab console round trip, fallback, Path A/B cancellation, held keys/IME, narrow overlay non-resize, and wide↔narrow draft preservation.
-  - Integrate `#400` `Loops` tab entry once `#400` lands.
+- **Stage 2 (landed; `#400` pending):**
+  - Live answering panel, origin waiting card, and two-path cancellation notice from `src/ask/` are mounted inside `InspectorPage::Questions` (`src/inspector.rs`, `src/ask/panel.rs`).
+  - Narrow overlay is mounted in `src/view.rs`, with `⌘I`, 4-level `Esc` priority, and `⌘J` entry in `src/lib.rs` and `src/ask/window.rs`.
+  - `Rusterm::counted_folder()` in `src/lib.rs` pauses `ChangesWorker` git counts on `Questions`.
+  - `#400` `Loops` is not yet in `InspectorPage` (`src/process_page.rs`); issue #400 and #501 remain open.

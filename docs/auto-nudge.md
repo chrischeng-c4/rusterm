@@ -97,7 +97,7 @@ Legacy v1 workspaces migrate to Default with profile overrides set to Inherit. R
 
 ## 6. UI & Design References
 
-Design canvas: **Rusterm Design** (Claude Design): https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy
+Historical design references (active UI design now lives in Folio project **Rusterm Design**): Claude Design canvas **Rusterm Design**: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy
 The screens were ported from the Stitch project `projects/1243902359836146073`. That project is a reference only and is not updated any more.
 
 - **App Settings Dialog (`⌘,` / sidebar `Settings`)**: `Feature flags` section + scalable flag list; each flag has a 2-segment (`Off | On`) control with sensible out-of-the-box defaults.
@@ -123,7 +123,7 @@ The screens were ported from the Stitch project `projects/1243902359836146073`. 
   - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-Tab-settings (ported from Stitch screen `46a99edcc08c43b6a79539a6b09f7a21`)
   - Exported previews: `design/tab-settings-dialog.html`, `design/tab-settings-dialog.png`
 - **Quit Choice Dialog (`rustermd` Detach vs Quit all)**:
-  - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-Quit-hangar (ported from Stitch screen `073bfff5bcbd4f44ab3ab98813656974`). It is archived: it was never built in this form. The dialog on `main` is https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Restart-quit-dialog
+  - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Dialogs-Quit-hangar (ported from Stitch screen `073bfff5bcbd4f44ab3ab98813656974`). It is archived: it was never built in this form. The dialog on `main` is https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Restart-quit-dialog (active UI design now lives in Folio project `Rusterm Design`).
   - Exported previews: `design/quit-choice-dialog.html`, `design/quit-choice-dialog.png`
 
 ## 7. A model judges before Auto-Ask (#468)
@@ -172,7 +172,7 @@ Only a message in which the rules see a sign of a question causes a call.
 
 | Result | What Rusterm does |
 |---|---|
-| You are needed | What Auto-Ask did before: it asks Claude Code to use `AskUserQuestion`. The question panel of #466 takes this place later |
+| You are needed | What Auto-Ask did before: it asks Claude Code to use `AskUserQuestion`. The question panel of #466 is implemented in `src/ask/panel.rs` (issue #466 remains open) |
 | Decide alone, *Tell it to decide* | Writes one line to the agent. The notice in the tab says so, with the short question, and has **Show the question** |
 | Decide alone, *Leave it to me* | Nothing |
 | No question | Nothing |

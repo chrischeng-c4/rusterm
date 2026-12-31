@@ -103,7 +103,7 @@ Preview: `rusterm-preview restart` uses the Preview control socket, its folder, 
 - If the new window fails after `started` (for example rustermd cannot be reached), the old window is already gone, and the tabs stay in rustermd. The window says why, and the user can start Rusterm again. This is the only case where the user needs to act after a failed restart.
 - The control socket (`/tmp/rusterm-ctl-<uid>.sock`) is held by the old window until `started`. The new window binds it only after the old pid is gone.
 
-## Tests (step 4, not yet written)
+## Tests (implemented in `src/restart.rs`, `src/restart_window.rs`, and `src/restart_ui_tests.rs`)
 
 Stub `open` (a script on a temporary `PATH`), temporary sockets and folders, a fake rustermd. No real Rusterm, rustermd or rush is started. Tests will cover each acceptance criterion of #125, the marker states, the pid-reuse check, cancel changing nothing, the install checks 1 to 4, and the exit codes.
 
@@ -155,7 +155,7 @@ The notices are one line in the content column, between the tab strip and the te
 - Unknown protocol shows the "all tabs must stop" notice (`#artboard-Restart-notice-stop-all`), with the text *Rusterm X needs a newer rustermd. All N tabs must stop before it can update.* Nothing stops until the user confirms in the existing *Stop all and update…* dialog. This is the same flow as a known protocol change.
 - Tests: `version_query_tests` in `build_info.rs` (JSON field, skipped rush not started, stuck rush not waited for when skipped); `restart_probe_tests` (variable passed by the probe, probe returns within 2 s with a stuck rush, old build gives version and sha with protocol unknown).
 
-## Flows as implemented (src/restart.rs, not yet wired into the window)
+## Flows as implemented (`src/restart.rs`, wired via `src/restart_window.rs`)
 
 The old window calls `request_restart` with injected dependencies: `confirm` (the question, only when `needs_confirm`), `stop` (rustermd, only when `stops_rustermd`), and `open(token)` (in production `open -n <bundle> --args --restart <token>`; in tests a stub). Order: already waiting? → confirm → stop → write `requested` → open → wait for `started`.
 
@@ -173,7 +173,7 @@ A new window that is closed before it had its tabs, on [the page of the wait](wi
 
 The old window's `Saver` stays alive until `started` (see section 1). A `failed` or `not_started` marker never blocks the next restart.
 
-Not wired yet: `lib.rs`, `daemon_upgrade.rs` (`relaunch`), `control.rs` (`app.restart`), the ⌘Q third row and the App settings button in `dialog.rs`. They wait for the security fixes to merge.
+Wired via `src/restart_window.rs`, `src/lib.rs`, `src/dialog.rs`, and `src/control.rs` (see [As wired](#as-wired-2026-12-20) below).
 
 ## Wiring order (after the security fixes merge; no build until then)
 
