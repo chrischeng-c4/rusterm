@@ -16,7 +16,26 @@ use rusterm::daemon::SpawnSessionRequest;
 use serde_json::json;
 use support::sh;
 use support::slow_app::{App, ECHO};
+use support::Window;
 use surface_platform::Clipboard;
+
+/// Deletes the temporary directory created by a test even when an assertion fails.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(name: &str) -> Self {
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("scratch");
+        Self(path)
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn screen(app: &App, sid: u64) -> String {
     app.direct.tail_lines(sid, 400).expect("tail").join("\n")
@@ -57,39 +76,65 @@ fn lock_ids(home: &str) -> HashSet<String> {
 
 fn write_saved_agy_tab(path: &Path, dir: &str, conv_id: &str) {
     let saved = json!({
-        "active": {
-            "filter": "",
-            "selected": 0,
-            "workspaces": [
-                {
-                    "name": "w",
-                    "selected": 0,
-                    "pinned": false,
-                    "tabs": [
-                        {
-                            "tab_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
-                            "folder": dir,
-                            "pinned": true,
-                            "session_name": "sender"
-                        },
-                        {
-                            "tab_id": "11111111-2222-4333-8444-555555555555",
-                            "folder": dir,
-                            "pinned": false,
-                            "session_name": "target-agy",
-                            "other_agent": {
-                                "kind": "agy",
-                                "session_id": conv_id,
-                                "waits": true,
-                                "asked": false
-                            }
+        "version": 2,
+        "selected": 0,
+        "workspaces": [
+            {
+                "name": "w",
+                "folder": dir,
+                "selected": 0,
+                "pinned": false,
+                "tabs": [
+                    {
+                        "tab_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+                        "folder": dir,
+                        "pinned": true,
+                        "session_name": "sender"
+                    },
+                    {
+                        "tab_id": "11111111-2222-4333-8444-555555555555",
+                        "folder": dir,
+                        "pinned": false,
+                        "session_name": "target-agy",
+                        "other_agent": {
+                            "kind": "agy",
+                            "session_id": conv_id,
+                            "waits": true,
+                            "asked": false
                         }
-                    ]
-                }
-            ]
-        }
+                    }
+                ]
+            }
+        ]
     });
     std::fs::write(path, serde_json::to_vec_pretty(&saved).expect("json")).expect("save");
+}
+
+#[test]
+fn saved_agy_tab_loads_as_not_started() {
+    let scratch = ScratchDir::new("held-agy-save-check");
+    let saved_file = scratch.0.join("workspaces.json");
+    let dir = scratch.0.to_string_lossy().into_owned();
+    let conv_id = "22222222-3333-4444-5555-666666666666";
+    write_saved_agy_tab(&saved_file, &dir, conv_id);
+
+    let mut window = Window::keeping(
+        || {
+            Ok(rusterm::Launch {
+                options: sh(ECHO),
+                fallback: false,
+            })
+        },
+        saved_file,
+    );
+    window.wait("the first tab", |w| {
+        w.has("session-0") && w.has("session-1")
+    });
+    assert_eq!(window.name("session-1"), "target-agy, agy, Not started");
+    drop(window);
+    let saved_path = scratch.0.clone();
+    drop(scratch);
+    assert!(!saved_path.exists());
 }
 
 #[test]
@@ -135,10 +180,8 @@ fn message_for_unstarted_agy_tab_is_delivered_after_resume() {
     drop(seed);
 
     // Step 2: start a fresh window with that conversation saved as a "Not started" tab.
-    let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("held-agy-real-{}", std::process::id()));
-    std::fs::create_dir_all(&scratch).expect("scratch");
-    let saved_file = scratch.join("workspaces.json");
+    let scratch = ScratchDir::new("held-agy-real");
+    let saved_file = scratch.0.join("workspaces.json");
     write_saved_agy_tab(&saved_file, &dir, &conv_id);
 
     let (h, d, p, u) = (home.clone(), dir.clone(), path.clone(), user.clone());
@@ -198,5 +241,6 @@ fn message_for_unstarted_agy_tab_is_delivered_after_resume() {
         "{}",
         screen(&app, target_sid)
     );
-    let _ = std::fs::remove_dir_all(&scratch);
+    drop(app);
+    drop(scratch);
 }
