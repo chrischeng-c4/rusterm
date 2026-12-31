@@ -659,10 +659,24 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
         &["rusterm", "update"],
         &["./scripts/bundle-app.sh"],
         &["gh", "pr", "merge"],
+        &["gh", "pr", "close"],
         &["gh", "issue", "close"],
         &["gh", "issue", "delete"],
+        &["git", "reset", "--hard"],
+        &["git", "clean"],
+        &["git", "branch", "-D"],
+        &["git", "branch", "--delete", "--force"],
+        &["git", "branch", "--force", "--delete"],
+        &["git", "stash", "clear"],
     ] {
         assert!(has(ask, Decision::Ask), "missing ask rule {ask:?}");
+    }
+    // Owner explicitly left cargo yank and rusterm tab close untouched.
+    for left_out in [&["cargo", "yank"][..], &["rusterm", "tab", "close"]] {
+        assert!(
+            !has(left_out, Decision::Ask),
+            "should leave {left_out:?} untouched"
+        );
     }
     // Point 5: do not enumerate endless cargo +<toolchain> publish forms.
     for extra in [
@@ -692,6 +706,14 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
         "Bash(git push * --force-with-lease=*)",
         "Bash(cargo +* publish)",
         "Bash(cargo +* publish *)",
+        "Bash(git reset * --hard)",
+        "Bash(git reset * --hard *)",
+        "Bash(git branch * -D)",
+        "Bash(git branch * -D *)",
+        "Bash(git branch * --delete * --force)",
+        "Bash(git branch * --delete * --force *)",
+        "Bash(git branch * --force * --delete)",
+        "Bash(git branch * --force * --delete *)",
     ] {
         assert!(
             claude_ask.iter().any(|r| r == expected),
@@ -767,6 +789,20 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
         (&["gh", "run", "cancel", "1"][..], None),
         (&["gh", "pr", "view", "1"][..], Some("allow")),
         (&["gh", "pr", "merge", "1"][..], Some("prompt")),
+        (&["gh", "pr", "close", "1"][..], Some("prompt")),
+        (&["git", "reset", "--hard", "HEAD~1"][..], Some("prompt")),
+        (&["git", "clean", "-fd"][..], Some("prompt")),
+        (&["git", "clean", "-n"][..], Some("prompt")),
+        (&["git", "branch", "-D", "topic"][..], Some("prompt")),
+        (
+            &["git", "branch", "--delete", "--force", "topic"][..],
+            Some("prompt"),
+        ),
+        (
+            &["git", "branch", "--force", "--delete", "topic"][..],
+            Some("prompt"),
+        ),
+        (&["git", "stash", "clear"][..], Some("prompt")),
         (&["rusterm", "tab", "list"][..], Some("allow")),
         (&["rusterm", "update"][..], Some("prompt")),
     ] {
