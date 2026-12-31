@@ -59,7 +59,7 @@ Not written yet (listed without links to avoid broken references):
 - [agent-guide.md](agent-guide.md) — `embedded` (`read_by_code`) — Full agent CLI/MCP guide and exit codes (`rusterm help agent`).
 - [private-tty.md](private-tty.md) — `active` (`zh-Hant`) — Short overview of `rusterm tty -- PROGRAM`.
 - [worktree-layout.md](worktree-layout.md) — `active` — `<repo>/main` and parallel git worktree conventions.
-- [new-work.md](new-work.md) — `partial` (#522) — `rusterm wt new` and `/rusterm:new-wt` workflow.
+- [new-work.md](new-work.md) — `active` — `rusterm wt new` and `/rusterm:new-wt` workflow.
 - [agent-launch.md](agent-launch.md) — `active` — Unified interactive agent launch specification.
 - [agent-catalog.md](agent-catalog.md) — `active` — Agent model/effort catalog queries, per-agent caching, and unified validation (#516).
 - [start-hook.md](start-hook.md) — `active` — Delivering agent startup context via `SessionStart` hooks.
@@ -67,7 +67,7 @@ Not written yet (listed without links to avoid broken references):
 ### Messaging, questions, and auto-nudge
 
 - [message-and-draft.md](message-and-draft.md) — `active` — Delivering messages without destroying user drafts.
-- [message-queue.md](message-queue.md) — `partial` (#522) — Message queue and steer design (#510).
+- [message-queue.md](message-queue.md) — `active` — Message queue and steer design (#510).
 - [ask-user.md](ask-user.md) — `active` — `ask.user` request validation and hook specification.
 - [question-forwarding.md](question-forwarding.md) — `active` — Forwarding worker questions to the workspace console (#499).
 - [auto-nudge.md](auto-nudge.md) — `active` — Auto-Ask Nudge and Judge specification.
@@ -75,7 +75,7 @@ Not written yet (listed without links to avoid broken references):
 ### Agents, terminal, and UI
 
 - [agy.md](agy.md) — `active` — Antigravity CLI (`agy`) tab integration design and measurements.
-- [codex.md](codex.md) — `partial` (#522) — Codex CLI (`codex`) tab integration design and measurements.
+- [codex.md](codex.md) — `active` — Codex CLI (`codex`) tab integration design and measurements.
 - [context-usage.md](context-usage.md) — `active` — Claude Code context usage via `statusline-tap`.
 - [terminal-input-and-rendering.md](terminal-input-and-rendering.md) — `active` — Mouse, selection, IME, `!` paste, and font rendering.
 - [pane-names.md](pane-names.md) — `active` — Tab and sender naming rules (#471).
@@ -83,13 +83,13 @@ Not written yet (listed without links to avoid broken references):
 - [inspector-questions.md](inspector-questions.md) — `active` — Questions page inside the Tab Inspector (#501).
 - [pull-request-lookup.md](pull-request-lookup.md) — `active` — Background pull request lookup via `gh`/`glab`.
 - [md3-adoption.md](md3-adoption.md) — `active` — Material Design 3 component adoption boundaries.
-- [design-versions.md](design-versions.md) — `partial` (#522) — Design versioning workflow and `design/v*/` snapshots.
+- [design-versions.md](design-versions.md) — `active` — Design versioning workflow and `design/v*/` snapshots.
 
 ### Rush, packaging, updates, and Hive
 
 - [rush-runtime.md](rush-runtime.md) — `active` (`zh-Hant`) — Rush runtime directories, repair, and fallback behavior.
 - [rush-upgrade.md](rush-upgrade.md) — `active` (`zh-Hant`) — Rusterm and Rush pairing and upgrade steps.
-- [bundled-rush.md](bundled-rush.md) — `partial` (#522, `zh-Hant`) — Bundled Rush layout, signing, and licensing.
+- [bundled-rush.md](bundled-rush.md) — `active` (`zh-Hant`) — Bundled Rush layout, signing, and licensing.
 - [update.md](update.md) — `active` (`zh-Hant`) — `rusterm update` installation and verification flow.
 - [release-dmg.md](release-dmg.md) — `active` (`zh-Hant`) — GitHub Actions DMG packaging workflow.
 - [hive.md](hive.md) — `active` (`zh-Hant`) — Local Hive workflow preview (disabled by default).

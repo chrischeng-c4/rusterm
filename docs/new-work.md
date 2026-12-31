@@ -14,7 +14,7 @@ rusterm wt new <name> [--ws <ws>] [--branch <br>] [--base <ref>]
 
 The MCP tool `rusterm_new_worktree` does the same, with `name`, `workspace`, `branch`, `base`, `role`, `agent`, `model`, `effort`, `session_name`, `prompt`, `prompt_file` and `background`. See [profile-roles.md](profile-roles.md) for role defaults, precedence, and the writable `reviewer` note (`read_only: false` until #515).
 
-The name of the command and of the skill may still change. The words of the command are constants in `src/new_work.rs`; the name of the skill is its folder in `plugin/skills/`.
+The command (`rusterm wt new`) and skill (`new-wt`) have shipped; the command words are constants in `src/new_work.rs` and the skill lives in `plugin/skills/new-wt/`.
 
 ## Which repository
 
@@ -142,4 +142,4 @@ Decided by the owner on 2026-12-22: **one switch** controls both the Rusterm ski
 
 ## Not in this
 
-Removing worktrees, and a button in the app (#75). To start an agent in an existing directory without a new worktree, run `rusterm tab open --cwd <dir> --agent <agent>`. In a new integrated Rush 0.9.4 tab, typing `agy` or `codex` adds the isolation flags and start hooks automatically via [rush#366](https://github.com/chrischeng-c4/rush/issues/366). Already-open tabs keep their original environment. See [agent-launch.md](agent-launch.md).
+Removing worktrees, and a button in the app (#75). To start an agent in an existing directory without a new worktree, run `rusterm tab open --cwd <dir> --agent <agent>`. In a new integrated Rush tab (paired `v0.9.5` in `rush.pair`), typing `agy` or `codex` adds the isolation flags and start hooks automatically via [rush#366](https://github.com/chrischeng-c4/rush/issues/366). Already-open tabs keep their original environment. See [agent-launch.md](agent-launch.md).

@@ -23,8 +23,8 @@ Fixed by the owner and `rusterm:claude:console` (authorized by the owner on 2026
 
 Updated 2026-12-30 by the owner ("do not interrupt while busy" and the queue ship first, without waiting for `#507`):
 
-1. **Part 1 (now)**: extend `src/held_text.rs` / `rpc_msg_send` so messages sent to a busy or waiting agent are queued (`queued` + `id`, exit `0`) and handed over one by one via `src/deliver.rs`. Add `msg queue`, `msg next`, `msg withdraw <id>`, window-restart `0600` handoff keyed by `tab_id`, and `msg history` states (`queued`, `delivered`, `taken`, `withdrawn`, `failed`).
-2. **Part 2 (right after)**: `待送訊息` section in the Tab Inspector `Overview` and the quiet blue-grey count, without the steer button.
+1. **Part 1 (shipped, `src/msg_queue.rs`)**: extends `src/held_text.rs` / `rpc_msg_send` so messages sent to a busy or waiting agent are queued (`queued` + `id`, exit `0`) and handed over one by one via `src/deliver.rs`. Adds `msg queue`, `msg next`, `msg withdraw <id>`, window-restart `0600` handoff keyed by `tab_id`, and `msg history` states (`queued`, `delivered`, `taken`, `withdrawn`, `failed`).
+2. **Part 2 (shipped, `src/msg_queue_view.rs`, wired in `src/inspector.rs`)**: `待送訊息` section in the Tab Inspector `Overview` and the quiet blue-grey count, without the steer button.
 3. **Part 3 (later)**: steer button and reliable detection of persistent-mode Codex waiting.
 
 Parts 1 and 2 ship in the same release so no queued message sits unseen. The gate of `#507` can replace the delivery check later.
@@ -43,7 +43,7 @@ Two locations were compared for the 320 px panel (content width 288 px, existing
 - **FIFO order**: new messages append at the end. A steered message leaves the queue when handed over; remaining messages keep their order.
 - **Sender API**: `msg send` returns `queued` with an id right away (exit code `0`) when the agent is `Running` or `Waiting` (or when earlier messages wait ahead). Idle agent tabs (`Idle`, `Done`) with no queue ahead deliver immediately as today. `msg history` tracks `queued` → `delivered`, `taken`, `withdrawn`, or `failed`. `--when-idle` stays valid and means the default.
 - **Self-inspect vs. claim**: `rusterm msg queue` lists waiting messages for the caller's own tab (**read-only** — removes nothing). `rusterm msg next` outputs the first waiting message on stdout and removes it from the queue (**not read-only** — sets history status to `taken`). Only the tab itself can inspect or take its own messages; only the sender can withdraw via `rusterm msg withdraw <id>` (sets history status to `withdrawn`).
-- **Post-delivery start gap**: after handing over one message from the queue, the queue waits to observe the agent report `Running` (or `Waiting`) and then return to `Idle` or `Done` before handing over the next message. If the agent does not report starting before the gap deadline (`START_GAP_LIMIT`), the gap times out with a recorded log/outcome (without resending the first message).
+- **Post-delivery start gap**: after handing over one message from the queue, the queue waits to observe the agent report `Running` (or `Waiting`) and then return to `Idle` or `Done` before handing over the next message. If the agent does not report starting before the gap deadline (`START_GAP_LIMIT`, 30 s in `src/msg_queue.rs`), the gap times out with a recorded log/outcome (without resending the first message).
 - **Limits**: at most `50` waiting messages per tab and `64 KiB` per message; exceeding either returns a clear error before queuing.
 - **No idle polling**: when all queues are empty, no timer thread or extra wake-up runs.
 - **Shell and non-reporting programs**: unchanged (immediate delivery as today).
@@ -59,7 +59,7 @@ Two locations were compared for the 320 px panel (content width 288 px, existing
 
 ## 4. Integration with PR `#507` (read-only analysis)
 
-Based on PR **`#507`** (`feat/loop-delivery-397`, head commit **`02e0492b1ca568067900d02169f8828e7ee4ffc9`**) and `#502` (`feat/mailbox-502`, commit **`c89eda4c`**), read without touching their worktrees.
+Based on PR **`#507`** (`feat/loop-delivery-397`, still open, head commit **`02e0492b1ca568067900d02169f8828e7ee4ffc9`**) and `#502` (`feat/mailbox-502`, commit **`c89eda4c`**), read without touching their worktrees. `src/msg_queue.rs` and `src/msg_queue_view.rs` ship independently of `#507`.
 
 > **Important note on `#507`:** commit `02e0492b` adds `src/loops/mod.rs` (1,759 lines), `src/loops/store.rs` (220 lines), `docs/loops.md`, 1 line in `src/lib.rs`, and 4 test files (`tests/loops_*.rs`). It defines the **pure model, unified safety gate, attempt ledger, and file store**; daemon-side PTY wiring in `src/daemon.rs` and `src/transport.rs` is not in `02e0492b` yet.
 

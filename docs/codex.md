@@ -9,17 +9,15 @@ once ([agy.md](agy.md), [agent-launch.md](agent-launch.md)).
 
 ## Order of work
 
-Each part is useful alone. Code starts after
-[#428](https://github.com/chrischeng-c4/rusterm/pull/428) and
-[#422](https://github.com/chrischeng-c4/rusterm/issues/422) are in `main`.
+Each part is useful alone. `#428` and `#422` are in `main`.
 
 | Part | What the user gets |
 |---|---|
-| 1. New work ([#440](https://github.com/chrischeng-c4/rusterm/issues/440)) and existing directory ([#494](https://github.com/chrischeng-c4/rusterm/issues/494)) | `rusterm wt new --agent codex` and `rusterm tab open --cwd <dir> --agent codex`. See [agent-launch.md](agent-launch.md) and [new-work.md](new-work.md#codex) |
-| 2. Typed `codex` ([#441](https://github.com/chrischeng-c4/rusterm/issues/441), [rush#366](https://github.com/chrischeng-c4/rush/issues/366)) | Typing `codex` in a new integrated Rush 0.9.4 tab adds `--no-daemon` so it skips the shared server. Already-open tabs keep their original environment |
-| 3. State and messages ([#442](https://github.com/chrischeng-c4/rusterm/issues/442), after [#438](https://github.com/chrischeng-c4/rusterm/issues/438)) | Messages between tabs work |
-| 4. Resume ([#443](https://github.com/chrischeng-c4/rusterm/issues/443), with [#412](https://github.com/chrischeng-c4/rusterm/issues/412)) | A tab comes back to its conversation |
-| 5. Start text and skills ([#444](https://github.com/chrischeng-c4/rusterm/issues/444), [rush#366](https://github.com/chrischeng-c4/rush/issues/366)) | Codex gets the start text in `wt new`, `tab open --cwd <dir> --agent codex`, and typed `codex` in a new integrated Rush 0.9.4 tab |
+| 1. New work ([#440](https://github.com/chrischeng-c4/rusterm/issues/440)) and existing directory ([#494](https://github.com/chrischeng-c4/rusterm/issues/494)) | Shipped (`src/new_work.rs`). `rusterm wt new --agent codex` and `rusterm tab open --cwd <dir> --agent codex`. See [agent-launch.md](agent-launch.md) and [new-work.md](new-work.md#codex) |
+| 2. Typed `codex` ([#441](https://github.com/chrischeng-c4/rusterm/issues/441), [rush#366](https://github.com/chrischeng-c4/rush/issues/366)) | Typing `codex` in a new integrated Rush tab (paired `v0.9.5` in `rush.pair`) adds `--no-daemon` so it skips the shared server (`src/start_hook.rs`). Already-open tabs keep their original environment |
+| 3. State and messages ([#442](https://github.com/chrischeng-c4/rusterm/issues/442), after [#438](https://github.com/chrischeng-c4/rusterm/issues/438)) | Shipped (`src/deliver_codex.rs`). Messages between tabs work |
+| 4. Resume ([#443](https://github.com/chrischeng-c4/rusterm/issues/443), with [#412](https://github.com/chrischeng-c4/rusterm/issues/412)) | A tab comes back to its conversation (not implemented yet) |
+| 5. Start text and skills ([#444](https://github.com/chrischeng-c4/rusterm/issues/444), [rush#366](https://github.com/chrischeng-c4/rush/issues/366)) | Shipped for `wt new`, `tab open --cwd <dir> --agent codex`, and typed `codex` in a new integrated Rush tab (`rush.pair` `v0.9.5`, `src/start_hook.rs`, `src/new_work.rs`) |
 
 Nothing here has a new screen. If a part gets one, it goes to Claude Design first.
 
@@ -134,8 +132,9 @@ model.
 Decided by the owner on 2026-12-27, for Claude Code, `agy` and Codex together:
 the start hook is brought in when the agent starts, and Rusterm writes to no
 settings of an agent ([#422](https://github.com/chrischeng-c4/rusterm/issues/422)).
-For Codex this is `--no-daemon` with `-c 'hooks.SessionStart=[…]'`. How the
-arguments are added is decided there, together with `rush`; Codex takes it over.
+For Codex this is `--no-daemon` with `-c 'hooks.SessionStart=[…]'`,
+emitted via `RUSTERM_AGENT_ARGS` in `src/start_hook.rs` and consumed by
+`wt exec` (`src/new_work.rs`) and Rush.
 
 - Codex asks the user once to approve the hook and writes that to `config.toml`
   of `CODEX_HOME`. The user presses it. Rusterm never skips it, neither with
