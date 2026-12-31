@@ -33,7 +33,8 @@ pub const MAX_MODELS: usize = 512;
 pub const MAX_EFFORTS: usize = 32;
 const CACHE_VERSION: u32 = 1;
 const CLAUDE_BUILTIN_MODELS: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
-const READER_JOIN_GRACE: Duration = Duration::from_millis(200);
+const READER_JOIN_GRACE: Duration = Duration::from_secs(1);
+const READER_KILL_GRACE: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -793,14 +794,17 @@ fn query_live(
     Ok((models, Some(program_str)))
 }
 
-fn kill_process_group(child: &mut Child) {
-    let pid = child.id() as libc::pid_t;
-    if pid > 0 {
+fn kill_pgid(pgid: libc::pid_t) {
+    if pgid > 0 {
         // SAFETY: negative pid targets the child's dedicated process group created via `process_group(0)`.
         unsafe {
-            libc::kill(-pid, libc::SIGKILL);
+            libc::kill(-pgid, libc::SIGKILL);
         }
     }
+}
+
+fn kill_process_group(child: &mut Child) {
+    kill_pgid(child.id() as libc::pid_t);
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -840,18 +844,25 @@ fn run_with_limits(
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("cannot start {}: {err}", program.display()))?;
+    let pgid = child.id() as libc::pid_t;
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
 
     let overflow = Arc::new(AtomicBool::new(false));
     let overflow_out = Arc::clone(&overflow);
+    let out_buf = Arc::new(Mutex::new(Vec::new()));
+    let err_buf = Arc::new(Mutex::new(Vec::new()));
+    let out_buf_w = Arc::clone(&out_buf);
+    let err_buf_w = Arc::clone(&err_buf);
     let (out_tx, out_rx) = mpsc::channel();
     let (err_tx, err_rx) = mpsc::channel();
     thread::spawn(move || {
-        let _ = out_tx.send(read_capped(stdout, MAX_OUTPUT_BYTES, Some(overflow_out)));
+        read_capped(stdout, MAX_OUTPUT_BYTES, Some(overflow_out), out_buf_w);
+        let _ = out_tx.send(());
     });
     thread::spawn(move || {
-        let _ = err_tx.send(read_capped(stderr, MAX_STDERR_BYTES, None));
+        read_capped(stderr, MAX_STDERR_BYTES, None, err_buf_w);
+        let _ = err_tx.send(());
     });
 
     let deadline = Instant::now() + env.timeout;
@@ -884,8 +895,37 @@ fn run_with_limits(
         }
     };
 
-    let out_bytes = out_rx.recv_timeout(READER_JOIN_GRACE).unwrap_or_default();
-    let err_bytes = err_rx.recv_timeout(READER_JOIN_GRACE).unwrap_or_default();
+    // Wait up to READER_JOIN_GRACE for pipes to reach EOF; if a background child
+    // still holds a pipe open after the leader exited, kill the process group and
+    // keep whatever bytes were already read.
+    let reader_deadline = Instant::now() + READER_JOIN_GRACE;
+    let out_done = out_rx
+        .recv_timeout(reader_deadline.saturating_duration_since(Instant::now()))
+        .is_ok();
+    let err_done = err_rx
+        .recv_timeout(reader_deadline.saturating_duration_since(Instant::now()))
+        .is_ok();
+    if !out_done || !err_done {
+        kill_pgid(pgid);
+        let kill_deadline = Instant::now() + READER_KILL_GRACE;
+        let out_finished = out_done
+            || out_rx
+                .recv_timeout(kill_deadline.saturating_duration_since(Instant::now()))
+                .is_ok();
+        let _ = err_done
+            || err_rx
+                .recv_timeout(kill_deadline.saturating_duration_since(Instant::now()))
+                .is_ok();
+        if !out_finished && out_buf.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return Err(format!(
+                "{} output reader timed out after process exited.",
+                program.display()
+            ));
+        }
+    }
+
+    let out_bytes = out_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let err_bytes = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if overflow.load(Ordering::Relaxed) {
         return Err(format!(
             "{} output exceeded {} bytes.",
@@ -900,13 +940,14 @@ fn read_capped(
     mut reader: impl Read,
     limit: usize,
     overflow_flag: Option<Arc<AtomicBool>>,
-) -> Vec<u8> {
-    let mut buf = Vec::new();
+    out: Arc<Mutex<Vec<u8>>>,
+) {
     let mut chunk = [0u8; 8192];
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
+                let mut buf = out.lock().unwrap_or_else(|e| e.into_inner());
                 let remaining = limit.saturating_sub(buf.len());
                 if n > remaining {
                     buf.extend_from_slice(&chunk[..remaining]);
@@ -923,7 +964,6 @@ fn read_capped(
             Err(_) => break,
         }
     }
-    buf
 }
 
 fn cache_is_stale(
