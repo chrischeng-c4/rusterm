@@ -266,11 +266,58 @@ of the Rush shell were there, so no command ran. They are in `~/.<channel>/rush`
 now ([rush-runtime.md](rush-runtime.md),
 [#456](https://github.com/chrischeng-c4/rusterm/issues/456)).
 
-**An `agy` tab that was opened before the update has to be opened again.** Its
-environment names the old folder.
+**An `agy` tab that was opened before the update has to be opened again** to
+pick up the new folder path (reopening only brings in the new path and does
+**not** guarantee resolving the shell denial noted below). Its environment names
+the old folder.
 The folder is chosen by `rustermd`: while the one from before the update runs
 (“Restart Rusterm” replaces only the window), new tabs get the old folder too.
 Quit with “Stop all” once.
+
+### Post-`#476` observation in interactive tabs (`Rusterm 0.9.4` + `agy` `1.6.4`)
+
+This records a **prior observation from interactive tabs (2026-12-29 Taiwan,
+not rerun in this round)** running `Rusterm 0.9.4` with `agy` `1.6.4`. It does
+not claim IDE or print-mode behavior was verified in this round, and it is
+separate from folder/workspace trust
+([#493](https://github.com/chrischeng-c4/rusterm/issues/493)):
+
+- Earlier `#476` testing only proved that, under a **synthetic** `sandbox-exec`
+  rule denying reads of `~/Library/Application Support`, a stand-in command
+  succeeded at the new path (`~/.<channel>/rush`); it did **not** prove that
+  real `agy` succeeded there.
+- In three interactive tabs (`2026-12-29 Taiwan`, prior observation, not rerun
+  in this round; still valid for `1.6.4`), **native read/write tools worked**,
+  while shell execution failed immediately when `sandbox-exec` attempted to
+  start the Rush `zsh` shim (exit `71`, `Operation not permitted`), even though
+  the target existed, was executable, and matched the bundled binary.
+- The specific sandbox rule or cause behind the denial at the new shim path is
+  not yet confirmed. Newer and older Rush copies can share the same shim
+  entrypoint ([bundled-rush.md](bundled-rush.md)), which could mix versions,
+  but there is **no evidence** that version mixing causes this denial.
+- **`agy` `1.6.5` single print-mode check (not acceptance):** one print-mode
+  run in a private empty directory with original protections kept requested a
+  side-effect-free fixed output. A shell request event occurred, the output
+  included a denial notice, and **no successful tool result was observed**.
+  Because that record did not distinguish tool output from model text, it cannot
+  identify which path or sandbox rule denied execution, and it must **not** be
+  treated as a formal fix verification.
+- Do not treat a started `agy` session (or working native read/write tools) as
+  proof that shell commands are usable. Folder/workspace trust
+  ([#493](https://github.com/chrischeng-c4/rusterm/issues/493)) and OS execution
+  denial ([#456](https://github.com/chrischeng-c4/rusterm/issues/456)) are two
+  separate things; folder trust does **not** solve OS sandbox denials (see the
+  official [Antigravity sandbox documentation](https://antigravity.google/docs/sandbox/)).
+
+**What to do when you hit this:**
+
+1. Keep the sandbox enabled and keep your drafts and uncommitted work intact.
+2. Do **not** auto-retry, change permissions, or pick a bypass path.
+3. Check **which stage** stopped you: folder/workspace trust (`#493`),
+   sign-in/auth, native file tools, or the shell command layer (`#456`).
+4. You may continue native file work in the session; hand off shell checks to
+   another authorized verifier in an isolated environment, and never answer
+   prompts on someone else's behalf or report unrun checks as passed.
 
 ## Sign-in report at the start
 
