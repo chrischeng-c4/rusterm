@@ -2397,16 +2397,14 @@ while (1) {{
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    fn run_after_not_shown(
-        agy_id: &str,
-        second_text: &str,
-        second_enter: bool,
-    ) -> (
-        (String, Option<String>),
-        (String, Option<String>),
-        bool,
-        String,
-    ) {
+    struct NotShownRun {
+        first: (String, Option<String>),
+        second: (String, Option<String>),
+        submitted: bool,
+        screen: String,
+    }
+
+    fn run_after_not_shown(agy_id: &str, second_text: &str, second_enter: bool) -> NotShownRun {
         let home = Home::new();
         seed_agy_conversation(&home, agy_id);
         let bin = home.root.join("bin");
@@ -2463,13 +2461,18 @@ while (1) {{
                 .tail_lines(20)
                 .join("\n")
         });
-        (history_of(first), history_of(second), log.exists(), screen)
+        NotShownRun {
+            first: history_of(first),
+            second: history_of(second),
+            submitted: log.exists(),
+            screen,
+        }
     }
 
     #[test]
     fn after_not_shown_held_enter_is_not_typed_and_draft_is_not_sent() {
-        let (first, second, submitted, _screen) =
-            run_after_not_shown("93939393-2222-3333-4444-555555555555", "", true);
+        let run = run_after_not_shown("93939393-2222-3333-4444-555555555555", "", true);
+        let (first, second, submitted) = (run.first, run.second, run.submitted);
         assert_eq!(first.0, "failed");
         assert!(
             first
@@ -2487,8 +2490,8 @@ while (1) {{
 
     #[test]
     fn after_not_shown_held_short_text_is_not_typed_into_draft() {
-        let (first, second, submitted, screen) =
-            run_after_not_shown("94949494-2222-3333-4444-555555555555", "ok", false);
+        let run = run_after_not_shown("94949494-2222-3333-4444-555555555555", "ok", false);
+        let (first, second, submitted, screen) = (run.first, run.second, run.submitted, run.screen);
         assert_eq!(first.0, "failed");
         assert!(
             first
