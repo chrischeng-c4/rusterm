@@ -1,5 +1,7 @@
 # Preview 版本並存
 
+> This doc has moved to [lifecycle-and-state.md](lifecycle-and-state.md#release-vs-preview-channel-isolation).
+
 正式版與 Preview 可以同時安裝和執行。
 
 | | 正式版 | Preview |
