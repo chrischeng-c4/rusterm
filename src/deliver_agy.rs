@@ -76,12 +76,13 @@ fn is_symbol(c: char) -> bool {
 }
 
 /// Normalizes text to composed Unicode and drops control / zero-width chars,
-/// keeping ASCII spaces and fullwidth spaces so internal spacing stays strict.
+/// keeping tabs (`\t`), ASCII spaces, and fullwidth spaces so internal spacing
+/// stays strict while tab expansion on screen can still match.
 fn normalize_chars(text: &str) -> Vec<char> {
     let text = objc2_foundation::NSString::from_str(text).precomposedStringWithCanonicalMapping();
     let text = text.to_string();
     text.chars()
-        .filter(|&c| !c.is_control() && !is_no_width(c))
+        .filter(|&c| (c == '\t' || !c.is_control()) && !is_no_width(c))
         .collect()
 }
 
@@ -97,12 +98,16 @@ fn normalize_chars(text: &str) -> Vec<char> {
 ///      `visible` (no merged paragraphs, no added/missing blank lines, and
 ///      trailing `\n` matches a trailing empty row).
 ///    - Within each paragraph, joining its visible rows (allowing ASCII `' '`
-///      to be dropped/trimmed only at soft-wrap boundaries between rows of the
-///      same paragraph; preserving internal spaces and `\u{3000}`) equals the
-///      full paragraph — or a suffix of the first visible paragraph when the
-///      cut falls mid-paragraph.
+///      or `\t` to be omitted only at soft-wrap boundaries between rows of the
+///      same paragraph; preserving internal spaces and `\u{3000}`; allowing
+///      `\t` to match 0..=8 ASCII spaces) equals the full paragraph — or a
+///      suffix of the first visible paragraph when the cut falls mid-paragraph.
+///    - Trailing Unicode whitespace on a paragraph is ignored to match what
+///      `input_box::typed()` trims.
 ///    - Emoji/symbols in `visible` must match symbols present in that same
-///      visible paragraph slice (never borrowed from the hidden prefix).
+///      visible paragraph slice (never borrowed from the hidden prefix), and a
+///      mid-paragraph cut must hide at least one non-symbol character (or a
+///      whitespace run at least `width_lo` wide).
 /// 3. **Tight hidden-prefix line-count bound**:
 ///    - For the exact missing prefix `text[..cut]`, compute `[min_h, max_h]`
 ///      paragraph-by-paragraph:
@@ -110,8 +115,9 @@ fn normalize_chars(text: &str) -> Vec<char> {
 ///      - `width_lo = max(cols - 4, max_visible_row_width).min(width_hi)`.
 ///      - Empty paragraph: `[1, 1]`.
 ///      - Non-empty paragraph: `min` is greedy char-wrap at `width_hi` dropping
-///        ASCII space runs at wrap breaks; `max` is `max(wrap_char, wrap_word)`
-///        at `width_lo`.
+///        ASCII space runs at wrap breaks (treating `\t` as width 0); `max` is
+///        `max(wrap_char, wrap_word)` at `width_lo` (treating `\t` as advancing
+///        to the next 8-column stop).
 ///    - `text[..cut]` must be non-empty and `hidden` must lie within
 ///      `[min_h, max_h]`.
 ///
@@ -179,15 +185,13 @@ fn match_tail(
         return false;
     }
     let p_idx = para_end - 1;
-    let para = trim_end_ascii_space(&paras[p_idx]);
+    let para = trim_end_ws(&paras[p_idx]);
 
     // Case 1: This paragraph is completely visible (`rows[start..row_end]`),
     // and we continue matching earlier paragraphs (or stop if `start == 0`).
     for start in (0..row_end).rev() {
         let group = &rows[start..row_end];
         if !para_matches_rows(para, group) {
-            // Adding an empty row can never fix a mismatch, and for a non-empty
-            // paragraph we can keep checking fewer/more rows (e.g. wrapped rows).
             continue;
         }
         if start == 0 {
@@ -203,10 +207,14 @@ fn match_tail(
     // Case 2: The cut lands INSIDE this paragraph (`rows[0..row_end]` matches a
     // suffix of `para`, and the non-empty prefix before the cut is hidden).
     let group = &rows[..row_end];
-    if !para.is_empty() && group.iter().any(|r| !r.is_empty()) {
-        for cut in suffix_cuts_matching_rows(para, group) {
-            let hidden_prefix = trim_end_ascii_space(&para[..cut]);
-            let valid_hidden_prefix = !hidden_prefix.is_empty() || cut >= width_lo;
+    if !para.is_empty() && group.iter().all(|r| !r.is_empty()) {
+        for cut in matching_prefix_cuts(para, group) {
+            if cut == 0 {
+                continue;
+            }
+            let hidden_prefix = trim_end_ws(&para[..cut]);
+            let valid_hidden_prefix =
+                hidden_prefix.iter().any(|&c| !is_symbol(c)) || cut >= width_lo;
             if valid_hidden_prefix
                 && hidden_range_matches(
                     &paras[..p_idx],
@@ -223,18 +231,18 @@ fn match_tail(
     false
 }
 
-fn trim_end_ascii_space(chars: &[char]) -> &[char] {
+/// Trims trailing Unicode whitespace to stay consistent with `input_box::typed()`.
+/// Internal spaces and internal `\u{3000}` remain intact and are strictly matched.
+fn trim_end_ws(chars: &[char]) -> &[char] {
     let end = chars
         .iter()
-        .rposition(|&c| c != ' ')
+        .rposition(|&c| !c.is_whitespace())
         .map_or(0, |idx| idx + 1);
     &chars[..end]
 }
 
-/// Returns whether `para` (already trailing-space trimmed) matches `rows`
-/// completely, allowing ASCII `' '` to be omitted only at wrap boundaries
-/// between consecutive rows in `rows`. Symbols in `para` are optional; symbols
-/// in `rows` must match symbols in `para` in order.
+/// Returns whether `para` (already trailing-whitespace trimmed) matches `rows`
+/// completely (allowing leading dropped symbols).
 fn para_matches_rows(para: &[char], rows: &[Vec<char>]) -> bool {
     if rows.is_empty() {
         return false;
@@ -245,91 +253,95 @@ fn para_matches_rows(para: &[char], rows: &[Vec<char>]) -> bool {
     if rows.iter().any(Vec::is_empty) {
         return false;
     }
-    let mut budget = 2048usize;
-    match_rows_from(para, 0, rows, 0, 0, &mut budget)
+    matching_prefix_cuts(para, rows)
+        .into_iter()
+        .any(|cut| para[..cut].iter().all(|&c| is_symbol(c)))
 }
 
-/// Returns candidate byte/char cut indices `cut > 0` in `para` such that
-/// `para[cut..]` matches all of `rows` (with optional ASCII spaces skipped
-/// right before `cut` as wrap whitespace).
-fn suffix_cuts_matching_rows(para: &[char], rows: &[Vec<char>]) -> Vec<usize> {
-    if rows.is_empty() || rows.iter().any(Vec::is_empty) {
+/// Iteratively matches `rows` from the end of `para` backward and returns all
+/// `cut` positions in `0..=para.len()` such that `para[cut..]` matches `rows`.
+///
+/// Anchoring at the end avoids per-cut rescans, removes recursion/stack-depth
+/// risk, and has no fixed character-count cutoff on long wrapped paragraphs.
+fn matching_prefix_cuts(para: &[char], rows: &[Vec<char>]) -> Vec<usize> {
+    if para.is_empty() || rows.is_empty() || rows.iter().any(Vec::is_empty) {
         return Vec::new();
     }
+    let row_chars: usize = rows.iter().map(Vec::len).sum();
+    let para_tabs = para.iter().filter(|&&c| c == '\t').count();
+    if row_chars > para.len() + para_tabs * 7 {
+        return Vec::new();
+    }
+
+    let last_row = rows.len() - 1;
+    let last_len = rows[last_row].len();
+    let mut stack: Vec<(usize, usize, usize)> = Vec::new();
+    let mut visited = std::collections::HashSet::new();
     let mut cuts = Vec::new();
-    let mut budget = 4096usize;
-    let first_non_sym = rows[0].iter().find(|&&c| !is_symbol(c)).copied();
-    for cut in (1..para.len()).rev() {
-        if budget == 0 {
+
+    // Allow skipping trailing symbols that the terminal may drop at line end.
+    let mut end = para.len();
+    loop {
+        if visited.insert((end, last_row, last_len)) {
+            stack.push((end, last_row, last_len));
+        }
+        if end > 0 && is_symbol(para[end - 1]) {
+            end -= 1;
+        } else {
             break;
         }
-        // Fast filter: if the first visible row starts with a non-symbol char,
-        // `para[cut]` must equal it (or be a symbol that the terminal dropped).
-        if let Some(target) = first_non_sym {
-            let ch = para[cut];
-            if ch != target && !is_symbol(ch) {
+    }
+
+    while let Some((p, r, c)) = stack.pop() {
+        if c == 0 {
+            if r == 0 {
+                cuts.push(p);
                 continue;
             }
-        }
-        let mut step_budget = 512usize;
-        if match_rows_from(para, cut, rows, 0, 0, &mut step_budget) {
-            cuts.push(cut);
-        }
-        budget = budget.saturating_sub(512 - step_budget + 1);
-    }
-    cuts
-}
-
-fn match_rows_from(
-    para: &[char],
-    p_pos: usize,
-    rows: &[Vec<char>],
-    r_idx: usize,
-    c_pos: usize,
-    budget: &mut usize,
-) -> bool {
-    if *budget == 0 {
-        return false;
-    }
-    *budget -= 1;
-
-    let row = &rows[r_idx];
-    if c_pos == row.len() {
-        if r_idx + 1 == rows.len() {
-            // End of last row: remaining chars in `para` may only be skipped
-            // symbols (or trailing spaces, already trimmed by callers).
-            return para[p_pos..]
-                .iter()
-                .all(|&c| is_symbol(c) || c == ' ');
-        }
-        // Soft-wrap boundary between `rows[r_idx]` and `rows[r_idx + 1]`:
-        // allow skipping zero or more ASCII spaces (and optional dropped symbols).
-        let mut next_p = p_pos;
-        while next_p < para.len() && para[next_p] == ' ' {
-            if match_rows_from(para, next_p, rows, r_idx + 1, 0, budget) {
-                return true;
+            let prev_len = rows[r - 1].len();
+            // Soft-wrap boundary between `rows[r - 1]` and `rows[r]`:
+            // allow skipping zero or more ASCII spaces or tabs in `para`.
+            let mut np = p;
+            loop {
+                if visited.insert((np, r - 1, prev_len)) {
+                    stack.push((np, r - 1, prev_len));
+                }
+                if np > 0 && matches!(para[np - 1], ' ' | '\t') {
+                    np -= 1;
+                } else {
+                    break;
+                }
             }
-            next_p += 1;
+            continue;
         }
-        return match_rows_from(para, next_p, rows, r_idx + 1, 0, budget);
+
+        if p == 0 {
+            continue;
+        }
+
+        let want = rows[r][c - 1];
+        let have = para[p - 1];
+        if have == want && visited.insert((p - 1, r, c - 1)) {
+            stack.push((p - 1, r, c - 1));
+        }
+        // Symbols (emoji) may be partially dropped by the terminal.
+        if is_symbol(have) && visited.insert((p - 1, r, c)) {
+            stack.push((p - 1, r, c));
+        }
+        // A tab may expand to 0..=8 ASCII spaces on screen.
+        if have == '\t' {
+            for k in 0..=8.min(c) {
+                if k > 0 && rows[r][c - k] != ' ' {
+                    break;
+                }
+                if visited.insert((p - 1, r, c - k)) {
+                    stack.push((p - 1, r, c - k));
+                }
+            }
+        }
     }
 
-    if p_pos >= para.len() {
-        return false;
-    }
-
-    let want = row[c_pos];
-    let have = para[p_pos];
-    if have == want {
-        if match_rows_from(para, p_pos + 1, rows, r_idx, c_pos + 1, budget) {
-            return true;
-        }
-    }
-    // Symbols (emoji) may be partially dropped by the terminal.
-    if is_symbol(have) {
-        return match_rows_from(para, p_pos + 1, rows, r_idx, c_pos, budget);
-    }
-    false
+    cuts
 }
 
 /// Verifies `hidden` against the tight `[min_lines, max_lines]` range computed
@@ -352,16 +364,19 @@ fn hidden_range_matches(
         max_total += hi;
     }
     if let Some(partial) = hidden_partial_para {
-        let trimmed = trim_end_ascii_space(partial);
+        let trimmed = trim_end_ws(partial);
         if trimmed.is_empty() {
-            // Only spaces preceded the cut: allow 1 hidden line only if there
-            // were at least `width_lo` spaces.
-            if partial.len() < width_lo {
+            // Only whitespace preceded the cut: require at least `width_lo`
+            // columns and bound lines by the actual hidden width (allowing
+            // trailing wrap whitespace right before the cut to be dropped).
+            let partial_w = ws_width(partial);
+            if partial_w < width_lo {
                 return false;
             }
-            let (lo, hi) = para_line_bounds(partial, width_lo, width_hi);
-            min_total += lo;
-            max_total += hi;
+            let min_lines = (partial_w / width_hi).max(1);
+            let max_lines = wrap_char_count(partial, width_lo).max(min_lines);
+            min_total += min_lines;
+            max_total += max_lines;
         } else {
             let (lo, hi) = para_line_bounds(trimmed, width_lo, width_hi);
             min_total += lo;
@@ -371,8 +386,20 @@ fn hidden_range_matches(
     min_total > 0 && (min_total..=max_total).contains(&hidden)
 }
 
+fn ws_width(chars: &[char]) -> usize {
+    let mut used = 0usize;
+    for &ch in chars {
+        used += if ch == '\t' {
+            8 - (used % 8)
+        } else {
+            char_width(ch)
+        };
+    }
+    used
+}
+
 fn para_line_bounds(para: &[char], width_lo: usize, width_hi: usize) -> (usize, usize) {
-    let trimmed = trim_end_ascii_space(para);
+    let trimmed = trim_end_ws(para);
     if trimmed.is_empty() {
         return (1, 1);
     }
@@ -383,19 +410,19 @@ fn para_line_bounds(para: &[char], width_lo: usize, width_hi: usize) -> (usize, 
     (min_lines, max_lines)
 }
 
-/// Greedy character-wrap line count that drops ASCII space runs at wrap breaks,
-/// yielding a sound lower bound on the number of rendered lines at `width`.
+/// Greedy character-wrap line count that drops ASCII space/tab runs at wrap
+/// breaks and treats `\t` as width 0, yielding a sound lower bound at `width`.
 fn wrap_char_drop_ws_count(para: &[char], width: usize) -> usize {
     let mut lines = 1usize;
     let mut used = 0usize;
     let mut i = 0usize;
     while i < para.len() {
         let ch = para[i];
-        let cw = char_width(ch);
+        let cw = if ch == '\t' { 0 } else { char_width(ch) };
         if used > 0 && used + cw > width {
             lines += 1;
             used = 0;
-            while i < para.len() && para[i] == ' ' {
+            while i < para.len() && matches!(para[i], ' ' | '\t') {
                 i += 1;
             }
             continue;
@@ -406,16 +433,24 @@ fn wrap_char_drop_ws_count(para: &[char], width: usize) -> usize {
     lines
 }
 
+fn tab_or_char_width(ch: char, used: usize) -> usize {
+    if ch == '\t' {
+        8 - (used % 8)
+    } else {
+        char_width(ch)
+    }
+}
+
 fn wrap_char_count(para: &[char], width: usize) -> usize {
     let mut lines = 1usize;
     let mut used = 0usize;
     for &ch in para {
-        let cw = char_width(ch);
+        let cw = tab_or_char_width(ch, used);
         if used > 0 && used + cw > width {
             lines += 1;
             used = 0;
         }
-        used += cw;
+        used += tab_or_char_width(ch, used);
     }
     lines
 }
@@ -446,7 +481,13 @@ fn wrap_word_count(para: &[char], width: usize) -> usize {
         if word.is_empty() {
             break;
         }
-        let word_w: usize = word.iter().map(|&c| char_width(c)).sum();
+        let mut word_w = 0usize;
+        let mut col = used + ws_len;
+        for &ch in word {
+            let cw = tab_or_char_width(ch, col);
+            word_w += cw;
+            col += cw;
+        }
         if used == 0 {
             if word_w <= width {
                 used = word_w;
@@ -470,11 +511,11 @@ fn wrap_word_count(para: &[char], width: usize) -> usize {
 
 fn push_long_word_count(word: &[char], width: usize, used: &mut usize, lines: &mut usize) {
     for &ch in word {
-        let cw = char_width(ch);
+        let cw = tab_or_char_width(ch, *used);
         if *used > 0 && *used + cw > width {
             *lines += 1;
             *used = 0;
         }
-        *used += cw;
+        *used += tab_or_char_width(ch, *used);
     }
 }

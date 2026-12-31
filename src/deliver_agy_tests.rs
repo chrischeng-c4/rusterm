@@ -794,13 +794,11 @@ fn agy_overflow_screen(cols: usize, hidden: usize, visible_rows: &[&str]) -> Str
     for row in visible_rows {
         lines.push(format!("  {row}"));
     }
-    let last_w: usize = visible_rows
-        .last()
-        .map_or(0, |r| {
-            r.chars()
-                .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
-                .sum()
-        });
+    let last_w: usize = visible_rows.last().map_or(0, |r| {
+        r.chars()
+            .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
+            .sum()
+    });
     let cursor = (lines.len(), 3 + last_w);
     lines.push(edge);
     lines.push(format!("{GREY}esc to cancel\x1b[m"));
@@ -880,7 +878,8 @@ fn issue_540_long_chinese_message_with_different_agy_wraps_is_sent() {
     tab.during = Some(|tab, _| {
         if tab.writes.len() == 1 {
             let prefix_a = "請先確認本機服務已經啟動完成並回報目前狀態直到準備好都顯示 ok";
-            let prefix_b = "接著執行完整測試流程確認所有項目都通過之後再印出摘要結果並驗證 shell 收到";
+            let prefix_b =
+                "接著執行完整測試流程確認所有項目都通過之後再印出摘要結果並驗證 shell 收到";
             let visible = [
                 prefix_a,
                 "ready（例如沿用 ECHO）。",
@@ -1039,7 +1038,7 @@ fn wrap_with_shift(para: &str, width: usize, shift: usize) -> Vec<String> {
             cur.clear();
             used = 0;
             line_idx += 1;
-            target = if line_idx % 2 == 0 {
+            target = if line_idx.is_multiple_of(2) {
                 width.saturating_sub(shift).max(4)
             } else {
                 width
@@ -1060,14 +1059,27 @@ fn issue_540_matrix_wraps_at_60_80_120() {
     let pure_en = "This is a long pure English paragraph with several words of varying lengths so wrapping rules differ across terminals and CLI versions cleanly";
     let mixed = "請先確認本機服務 ready（例如沿用 ECHO）。接著驗證 shell 收到 0 個字、新檔案與舊紀錄都保持不變，並回報 cargoq test --lib --locked 的結果";
     let long_word = "https://example.invalid/".to_owned() + &"abcdefghij0123456789".repeat(10);
-    let fullwidth_punct = "甲，乙。丙、丁；戊：己（「庚」『辛』）！壬？癸，子。丑、寅；卯：辰（「巳」『午』）！未？";
+    let fullwidth_punct =
+        "甲，乙。丙、丁；戊：己（「庚」『辛』）！壬？癸，子。丑、寅；卯：辰（「巳」『午』）！未？";
 
     let cases: [(&str, String); 6] = [
-        ("pure_chinese", format!("前導\n{pure_cjk}\n中段\n{pure_cjk}\n結尾")),
-        ("pure_english", format!("Intro\n{pure_en}\nMiddle\n{pure_en}\nOutro")),
+        (
+            "pure_chinese",
+            format!("前導\n{pure_cjk}\n中段\n{pure_cjk}\n結尾"),
+        ),
+        (
+            "pure_english",
+            format!("Intro\n{pure_en}\nMiddle\n{pure_en}\nOutro"),
+        ),
         ("mixed", format!("標題\n{mixed}\n\n{mixed}\n完成")),
-        ("long_word", format!("URL:\n{long_word}\nDone\n{long_word}\nEnd")),
-        ("blank_lines", format!("一\n\n{pure_cjk}\n\n\n{mixed}\n\n尾\n")),
+        (
+            "long_word",
+            format!("URL:\n{long_word}\nDone\n{long_word}\nEnd"),
+        ),
+        (
+            "blank_lines",
+            format!("一\n\n{pure_cjk}\n\n\n{mixed}\n\n尾\n"),
+        ),
         (
             "fullwidth_punct",
             format!("開始\n{fullwidth_punct}\n繼續\n{fullwidth_punct}\n結束"),
@@ -1090,7 +1102,7 @@ fn issue_540_matrix_wraps_at_60_80_120() {
                 }
             }
             // Ensure at least 1 hidden row and at least 2 visible content rows.
-            let visible_count = rendered.len().min(4).max(2);
+            let visible_count = rendered.len().clamp(2, 4);
             let hidden = rendered.len().saturating_sub(visible_count).max(1);
             let visible_rows: Vec<&str> = rendered[rendered.len() - (rendered.len() - hidden)..]
                 .iter()

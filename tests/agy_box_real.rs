@@ -234,12 +234,19 @@ fn background_task() {
 #[ignore = "starts the real Antigravity CLI"]
 fn issue_540_wrap_matrix_60_80_120() {
     let mut app = start("ragy540");
-    let pure_cjk = "這是一段沒有空格的純中文長訊息，用來測量真實終端在各種寬度下的折行行為與輸入框捲動計數。".repeat(8);
+    let pure_cjk =
+        "這是一段沒有空格的純中文長訊息，用來測量真實終端在各種寬度下的折行行為與輸入框捲動計數。"
+            .repeat(8);
     let pure_en = "The quick brown fox jumps over the lazy dog while verifying paragraph wrapping across multiple widths in a real interactive session. ".repeat(8);
     let mixed = "請先確認本機服務 ready（例如沿用 ECHO）。接著驗證 shell 收到 0 個字、新檔案與舊紀錄都保持不變，並回報目前狀態。".repeat(8);
-    let long_word = format!("URL:\nhttps://example.invalid/{}", "abcdefghij0123456789".repeat(12));
+    let long_word = format!(
+        "URL:\nhttps://example.invalid/{}",
+        "abcdefghij0123456789".repeat(12)
+    );
     let blank_lines = format!("開頭第一行\n\n{pure_cjk}\n\n\n{mixed}\n\n結尾");
-    let fullwidth_punct = "甲，乙。丙、丁；戊：己（「庚」『辛』）！壬？癸，子。丑、寅；卯：辰（「巳」『午』）！未？".repeat(8);
+    let fullwidth_punct =
+        "甲，乙。丙、丁；戊：己（「庚」『辛』）！壬？癸，子。丑、寅；卯：辰（「巳」『午』）！未？"
+            .repeat(8);
 
     let cases: [(&str, &str, &str); 6] = [
         ("cjk", &pure_cjk, "papaya"),
