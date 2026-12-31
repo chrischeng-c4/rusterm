@@ -13,9 +13,112 @@
 //!    `msg.history` to settle as `"delivered"`, and confirms `agy` answered with the requested word.
 mod support;
 
-use std::collections::HashSet;
+use std::ffi::{CStr, CString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+const PROC_ALL_PIDS: u32 = 1;
+
+#[link(name = "proc")]
+extern "C" {
+    fn proc_listpidspath(
+        kind: u32,
+        info: u32,
+        path: *const libc::c_char,
+        flags: u32,
+        buffer: *mut libc::c_void,
+        size: libc::c_int,
+    ) -> libc::c_int;
+}
+
+fn process_ppid(pid: u32) -> Option<u32> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: zeroed `proc_bsdinfo` is valid and `size` matches its size.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let read = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size);
+        (read == size).then_some(info.pbi_ppid)
+    }
+}
+
+/// True only when `pid` is `root` or a direct/indirect child of `root`.
+fn is_descendant_of(mut pid: u32, root: u32) -> bool {
+    for _ in 0..32 {
+        if pid == root {
+            return true;
+        }
+        let Some(ppid) = process_ppid(pid) else {
+            return false;
+        };
+        if ppid == 0 || ppid == pid {
+            return false;
+        }
+        pid = ppid;
+    }
+    false
+}
+
+/// Returns the PIDs currently holding `path` open, or `None` if undetermined.
+fn lock_holders(path: &Path) -> Option<Vec<u32>> {
+    let path = std::fs::canonicalize(path).ok()?;
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut pids = [0 as libc::pid_t; 32];
+    // SAFETY: `path` is NUL-terminated and `size` matches `pids`.
+    let got = unsafe {
+        proc_listpidspath(
+            PROC_ALL_PIDS,
+            0,
+            CStr::as_ptr(&path),
+            0,
+            pids.as_mut_ptr().cast(),
+            std::mem::size_of_val(&pids) as libc::c_int,
+        )
+    };
+    if got < 0 {
+        return None;
+    }
+    let count = (got as usize) / std::mem::size_of::<libc::pid_t>();
+    let count = count.min(pids.len());
+    Some(
+        pids[..count]
+            .iter()
+            .filter_map(|&pid| u32::try_from(pid).ok())
+            .filter(|&pid| pid != 0)
+            .collect(),
+    )
+}
+
+/// Finds the unique `agy` conversation id whose presence lock is held by
+/// `owner_pid` or one of its descendants. Fails closed if ambiguous or unknown.
+fn owned_lock_id(home: &str, owner_pid: u32) -> String {
+    let dir = Path::new(home).join(".gemini/antigravity-cli/presence");
+    let entries = std::fs::read_dir(dir).expect("presence dir");
+    let mut matches = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_suffix(".lock") else {
+            continue;
+        };
+        let path = entry.path();
+        let Some(holders) = lock_holders(&path) else {
+            panic!("cannot determine holder of {name}");
+        };
+        if holders
+            .into_iter()
+            .any(|pid| is_descendant_of(pid, owner_pid))
+        {
+            matches.push(id.to_owned());
+        }
+    }
+    assert_eq!(
+        matches.len(),
+        1,
+        "expected exactly one agy lock owned by pid {owner_pid}, found {matches:?}"
+    );
+    matches.remove(0)
+}
 
 use rusterm::daemon::SpawnSessionRequest;
 use serde_json::json;
@@ -101,20 +204,6 @@ fn rest(now: &str) -> bool {
     now == "idle" || now == "done"
 }
 
-fn lock_ids(home: &str) -> HashSet<String> {
-    let dir = Path::new(home).join(".gemini/antigravity-cli/presence");
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return HashSet::new();
-    };
-    entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            name.strip_suffix(".lock").map(str::to_owned)
-        })
-        .collect()
-}
-
 fn write_saved_agy_tab(path: &Path, dir: &str, conv_id: &str) {
     let saved = json!({
         "version": 2,
@@ -184,7 +273,6 @@ fn message_for_unstarted_agy_tab_is_delivered_after_resume() {
     let var = |name: &str| std::env::var(name).unwrap();
     let (home, dir) = (var("REAL_HOME"), var("REAL_DIR"));
     let (path, user) = (var("REAL_PATH"), var("REAL_USER"));
-    let before = lock_ids(&home);
 
     // Step 1: start a real agy once to obtain a resumable conversation id.
     let mut seed = App::with("ragyheld-seed", Clipboard::memory(), |client| {
@@ -212,10 +300,13 @@ fn message_for_unstarted_agy_tab_is_delivered_after_resume() {
         "{}",
         screen(&seed, 1)
     );
-    let conv_id = lock_ids(&home)
-        .into_iter()
-        .find(|id| !before.contains(id))
-        .expect("new agy presence lock");
+    let seed_pid = seed
+        .direct
+        .program_status(1)
+        .expect("seed status")
+        .pid
+        .expect("seed agy pid");
+    let conv_id = owned_lock_id(&home, seed_pid);
     seed.direct.write_user(1, b"/exit\r").expect("exit agy");
     seed.serve(Duration::from_secs(2));
     drop(seed);
