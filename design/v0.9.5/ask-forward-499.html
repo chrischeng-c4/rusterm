@@ -1,0 +1,3967 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rusterm #499 互動樣稿 — 工作區主控收題</title>
+<style>
+  :root {
+    --stage-bg: #070d11;
+    --surface-lowest: #091115;
+    --surface-low: #0f1d23;
+    --surface-panel: #17262f;
+    --surface-card: #1d2e38;
+    --surface-card-hover: #223743;
+    --secondary-container: #1a3748;
+    --on-secondary-container: #d2ebf8;
+    --on-surface: #e3ebef;
+    --on-surface-variant: #95a7b2;
+    --on-surface-muted: #708592;
+    --outline: #445a66;
+    --outline-subtle: #283c47;
+    --primary: #38bdf8;
+    --primary-bright: #7dd3fc;
+    --on-primary: #04212e;
+    --focus-ring: rgba(56, 189, 248, 0.32);
+    --status-waiting: #ffb95f;
+    --status-done: #4ee6aa;
+    --status-error: #ffb4ab;
+    --term-green: #7ddba3;
+    --term-cyan: #7fd8dc;
+    --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "Hiragino Sans CNS", "Microsoft JhengHei", system-ui, sans-serif;
+    --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+  }
+
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: var(--stage-bg);
+    color: var(--on-surface);
+    font-family: var(--font-ui);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 20px 20px 28px;
+    gap: 14px;
+  }
+
+  button, input {
+    font-family: inherit;
+    color: inherit;
+  }
+
+  button {
+    cursor: pointer;
+    border: 0;
+    background: transparent;
+    padding: 0;
+    text-align: inherit;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  /* Primary focus: authentic Rusterm window close-up */
+  .rusterm-window {
+    width: 100%;
+    max-width: 1060px;
+    background: var(--surface-low);
+    border: 1px solid var(--outline-subtle);
+    border-radius: 14px;
+    box-shadow: 0 22px 56px rgba(0, 0, 0, 0.52), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .window-bar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 46px;
+    padding: 6px 14px;
+    background: var(--surface-low);
+    border-bottom: 1px solid rgba(68, 90, 102, 0.28);
+  }
+
+  .traffic-lights {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-shrink: 0;
+  }
+
+  .traffic-dot {
+    width: 11px;
+    height: 11px;
+    border-radius: 9999px;
+    display: inline-block;
+  }
+
+  .traffic-dot.close { background: #ff5f56; }
+  .traffic-dot.min { background: #ffbd2e; }
+  .traffic-dot.max { background: #27c93f; }
+
+  .tab-strip {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    flex: 1;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 1px;
+  }
+
+  .tab-strip::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tab-chip {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 34px;
+    padding: 0 11px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    line-height: 16px;
+    white-space: nowrap;
+    color: var(--on-surface-variant);
+    flex-shrink: 0;
+    border: 1px solid transparent;
+    transition: background-color 130ms ease, color 130ms ease, border-color 130ms ease;
+  }
+
+  .tab-chip:hover {
+    background: rgba(26, 47, 56, 0.7);
+    color: var(--on-surface);
+  }
+
+  .tab-chip:focus-visible {
+    outline: 2px solid var(--primary-bright);
+    outline-offset: -2px;
+  }
+
+  .tab-chip.active {
+    background: #1a2f38;
+    color: var(--on-surface);
+    border-color: rgba(68, 90, 102, 0.45);
+  }
+
+  .tab-chip.active::after {
+    content: "";
+    position: absolute;
+    left: 11px;
+    right: 11px;
+    bottom: 0;
+    height: 2.5px;
+    border-radius: 9999px;
+    background: var(--primary);
+  }
+
+  .tab-name {
+    font-weight: 600;
+  }
+
+  .tab-disambig {
+    font-size: 11px;
+    font-family: var(--font-mono);
+    color: var(--on-surface-muted);
+  }
+
+  .tab-badge {
+    font-size: 10.5px;
+    line-height: 14px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 9999px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tab-badge.console {
+    background: rgba(56, 189, 248, 0.14);
+    color: var(--primary-bright);
+    border: 1px solid rgba(56, 189, 248, 0.36);
+  }
+
+  .tab-badge.waiting {
+    background: rgba(255, 185, 95, 0.16);
+    color: var(--status-waiting);
+    border: 1px solid rgba(255, 185, 95, 0.42);
+  }
+
+  .tab-badge.forwarded {
+    background: rgba(149, 167, 178, 0.12);
+    color: var(--on-surface-variant);
+    border: 1px solid rgba(149, 167, 178, 0.3);
+  }
+
+  .tab-badge.done {
+    background: rgba(78, 230, 170, 0.14);
+    color: var(--status-done);
+    border: 1px solid rgba(78, 230, 170, 0.35);
+  }
+
+  .tab-badge.dismissed {
+    background: rgba(149, 167, 178, 0.12);
+    color: var(--on-surface-muted);
+    border: 1px solid rgba(149, 167, 178, 0.28);
+  }
+
+  .window-trial-tools {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .workspace-tag {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 16px;
+    color: var(--on-surface-muted);
+    white-space: nowrap;
+  }
+
+  .trial-badge {
+    font-size: 11px;
+    line-height: 16px;
+    font-weight: 500;
+    color: var(--on-surface-variant);
+    background: rgba(29, 46, 56, 0.72);
+    border: 1px solid rgba(68, 90, 102, 0.52);
+    border-radius: 9999px;
+    padding: 2px 9px;
+    white-space: nowrap;
+  }
+
+  .window-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 10px 12px 10px;
+  }
+
+  /* Compact simulated terminal pane */
+  .terminal-pane {
+    background: var(--surface-lowest);
+    border: 1px solid rgba(68, 90, 102, 0.34);
+    border-radius: 12px;
+    padding: 10px 14px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    outline: none;
+    transition: border-color 140ms ease, box-shadow 140ms ease;
+  }
+
+  .terminal-pane:focus {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px var(--focus-ring);
+  }
+
+  .terminal-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-height: 22px;
+    flex-wrap: wrap;
+  }
+
+  .terminal-meta-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .terminal-path {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--on-surface-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .console-pill {
+    font-size: 11px;
+    line-height: 16px;
+    font-weight: 500;
+    padding: 1px 8px;
+    border-radius: 9999px;
+    color: var(--primary-bright);
+    background: rgba(56, 189, 248, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.32);
+    white-space: nowrap;
+  }
+
+  .set-console-btn {
+    height: 22px;
+    padding: 0 9px;
+    border-radius: 9999px;
+    font-size: 11px;
+    line-height: 16px;
+    font-weight: 500;
+    color: var(--on-surface-variant);
+    background: rgba(23, 38, 47, 0.85);
+    border: 1px solid rgba(68, 90, 102, 0.55);
+    white-space: nowrap;
+    transition: background-color 130ms ease, color 130ms ease, border-color 130ms ease;
+  }
+
+  .set-console-btn:hover {
+    background: var(--secondary-container);
+    color: var(--primary-bright);
+    border-color: rgba(56, 189, 248, 0.45);
+  }
+
+  .set-console-btn:focus-visible {
+    outline: 2px solid var(--primary-bright);
+    outline-offset: 2px;
+  }
+
+  .terminal-meta-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .focus-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    line-height: 16px;
+    color: var(--on-surface-variant);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .focus-pill-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 9999px;
+    background: var(--status-waiting);
+  }
+
+  .terminal-pane.is-focused .focus-pill {
+    color: var(--primary-bright);
+  }
+
+  .terminal-pane.is-focused .focus-pill-dot {
+    background: var(--primary);
+  }
+
+  .return-question-btn {
+    display: none;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 9999px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--on-secondary-container);
+    background: var(--secondary-container);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+  }
+
+  .terminal-pane.is-focused .return-question-btn.is-available {
+    display: inline-flex;
+  }
+
+  .terminal-lines {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 18px;
+    color: var(--on-surface);
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    overflow: hidden;
+  }
+
+  .term-line {
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .term-prompt { color: var(--term-cyan); }
+  .term-muted { color: var(--on-surface-variant); }
+  .term-ok { color: var(--term-green); }
+  .term-wait { color: var(--status-waiting); }
+  .term-err { color: var(--status-error); }
+
+  .term-cursor {
+    display: inline-block;
+    width: 7px;
+    height: 12px;
+    vertical-align: -2px;
+    margin-left: 4px;
+    background: rgba(149, 167, 178, 0.35);
+    border-radius: 1px;
+  }
+
+  .terminal-pane.is-focused .term-cursor {
+    background: var(--primary);
+    animation: cursor-blink 1.1s steps(1, end) infinite;
+  }
+
+  @keyframes cursor-blink {
+    0%, 55% { opacity: 1; }
+    56%, 100% { opacity: 0.2; }
+  }
+
+  /* Notice banners */
+  .system-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    font-size: 12.5px;
+    line-height: 18px;
+    outline: none;
+  }
+
+  .system-notice:focus-visible,
+  .system-notice:focus {
+    outline: 2px solid var(--primary-bright);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 4px var(--focus-ring);
+  }
+
+  .system-notice.is-return {
+    background: rgba(255, 185, 95, 0.1);
+    border: 1px solid rgba(255, 185, 95, 0.38);
+    color: var(--status-waiting);
+  }
+
+  .system-notice.is-cancel {
+    background: rgba(255, 180, 171, 0.1);
+    border: 1px solid rgba(255, 180, 171, 0.42);
+    color: var(--status-error);
+  }
+
+  .system-notice.is-info {
+    background: rgba(56, 189, 248, 0.1);
+    border: 1px solid rgba(56, 189, 248, 0.36);
+    color: var(--on-secondary-container);
+  }
+
+  .system-notice-body {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .system-notice-sub {
+    display: block;
+    font-size: 11.5px;
+    color: var(--on-surface-variant);
+    margin-top: 2px;
+  }
+
+  .notice-dismiss-btn {
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 9999px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--on-surface);
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .notice-dismiss-btn:hover {
+    background: rgba(255, 255, 255, 0.12);
+  }
+
+  /* Compact read-only Origin Waiting Card */
+  .origin-waiting-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    background: var(--surface-panel);
+    border: 1px solid rgba(56, 189, 248, 0.42);
+    border-radius: 14px;
+    padding: 14px 16px;
+  }
+
+  .origin-waiting-main {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .origin-waiting-icon {
+    color: var(--primary-bright);
+    margin-top: 2px;
+    flex-shrink: 0;
+    display: inline-flex;
+  }
+
+  .origin-waiting-title {
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 600;
+    color: var(--on-surface);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .origin-waiting-sub {
+    font-size: 12px;
+    line-height: 17px;
+    color: var(--on-surface-variant);
+    margin-top: 3px;
+  }
+
+  .origin-pill {
+    font-size: 11px;
+    line-height: 16px;
+    font-weight: 600;
+    padding: 1px 8px;
+    border-radius: 9999px;
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.36);
+    color: var(--primary-bright);
+    white-space: nowrap;
+  }
+
+  /* Done / received / dismissed cards */
+  .received-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    background: rgba(78, 230, 170, 0.08);
+    border: 1px solid rgba(78, 230, 170, 0.34);
+    border-radius: 14px;
+    padding: 13px 16px;
+  }
+
+  .received-card.is-dismissed {
+    background: rgba(149, 167, 178, 0.08);
+    border-color: rgba(149, 167, 178, 0.34);
+  }
+
+  .received-title {
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 600;
+    color: var(--on-surface);
+  }
+
+  .received-sub {
+    font-size: 12px;
+    line-height: 17px;
+    color: var(--on-surface-variant);
+    margin-top: 2px;
+  }
+
+  .idle-panel {
+    background: rgba(23, 38, 47, 0.42);
+    border: 1px dashed rgba(68, 90, 102, 0.5);
+    border-radius: 14px;
+    padding: 18px 16px;
+    text-align: center;
+    font-size: 12.5px;
+    line-height: 18px;
+    color: var(--on-surface-muted);
+  }
+
+  /* Hero Question Panel */
+  .question-panel {
+    background: var(--surface-panel);
+    border: 1px solid #485e6a;
+    border-radius: 16px;
+    padding: 15px 18px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    transition: border-color 140ms ease, box-shadow 140ms ease, opacity 140ms ease;
+  }
+
+  .question-panel.is-panel-focused {
+    border-color: #5b7888;
+    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.14);
+  }
+
+  .question-panel.is-locked {
+    opacity: 0.62;
+    border-color: rgba(255, 180, 171, 0.32);
+  }
+
+  /* Combined clean top bar inside panel */
+  .panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding-bottom: 10px;
+    border-bottom: 1px solid rgba(68, 90, 102, 0.3);
+    min-height: 30px;
+  }
+
+  .panel-header-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .source-icon {
+    color: var(--status-waiting);
+    flex-shrink: 0;
+    display: inline-flex;
+  }
+
+  .queue-count-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: 9999px;
+    font-size: 11.5px;
+    line-height: 16px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    background: rgba(255, 185, 95, 0.16);
+    border: 1px solid rgba(255, 185, 95, 0.45);
+    color: var(--status-waiting);
+    white-space: nowrap;
+  }
+
+  .source-origin-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: 9999px;
+    font-size: 11.5px;
+    line-height: 16px;
+    font-weight: 600;
+    color: var(--primary-bright);
+    background: rgba(56, 189, 248, 0.15);
+    border: 1px solid rgba(56, 189, 248, 0.42);
+    white-space: nowrap;
+  }
+
+  .source-title {
+    font-size: 13.5px;
+    line-height: 18px;
+    font-weight: 600;
+    color: var(--on-surface);
+  }
+
+  .queue-next-preview {
+    font-size: 11.5px;
+    line-height: 16px;
+    color: var(--on-surface-muted);
+    white-space: nowrap;
+  }
+
+  .queue-last-toast {
+    font-size: 11.5px;
+    line-height: 16px;
+    color: var(--status-done);
+    white-space: nowrap;
+  }
+
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-left: auto;
+  }
+
+  .forward-console-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 27px;
+    padding: 0 11px;
+    border-radius: 9999px;
+    font-size: 12px;
+    line-height: 16px;
+    font-weight: 600;
+    color: var(--on-secondary-container);
+    background: var(--secondary-container);
+    border: 1px solid rgba(56, 189, 248, 0.44);
+    white-space: nowrap;
+  }
+
+  .forward-console-btn:hover {
+    background: #22485d;
+    border-color: var(--primary-bright);
+  }
+
+  .dismiss-question-btn {
+    display: inline-flex;
+    align-items: center;
+    height: 27px;
+    padding: 0 10px;
+    border-radius: 9999px;
+    font-size: 12px;
+    line-height: 16px;
+    font-weight: 500;
+    color: var(--on-surface-variant);
+    background: transparent;
+    border: 1px solid rgba(68, 90, 102, 0.5);
+    white-space: nowrap;
+  }
+
+  .dismiss-question-btn:hover {
+    color: var(--status-error);
+    border-color: rgba(255, 180, 171, 0.48);
+    background: rgba(255, 180, 171, 0.08);
+  }
+
+  .dismiss-question-btn:focus-visible {
+    outline: 2px solid var(--primary-bright);
+    outline-offset: 2px;
+  }
+
+  /* Step pills row */
+  .step-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .progress-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .step-progress-text {
+    font-size: 12px;
+    line-height: 16px;
+    color: var(--on-surface-muted);
+    font-variant-numeric: tabular-nums;
+    margin-right: 2px;
+  }
+
+  .step-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .step-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 9999px;
+    font-size: 12px;
+    line-height: 16px;
+    font-weight: 500;
+    color: var(--on-surface-variant);
+    background: transparent;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+
+  .step-pill:hover:not(:disabled) {
+    background: rgba(29, 46, 56, 0.9);
+    color: var(--on-surface);
+  }
+
+  .step-pill:disabled:not(.is-current) {
+    opacity: 0.36;
+  }
+
+  .step-pill.is-current {
+    background: var(--secondary-container);
+    color: var(--on-secondary-container);
+    border-color: rgba(56, 189, 248, 0.45);
+  }
+
+  .step-pill.is-answered:not(.is-current) {
+    color: var(--on-surface);
+  }
+
+  .step-num {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--on-surface-muted);
+  }
+
+  .step-pill.is-current .step-num {
+    color: var(--primary-bright);
+  }
+
+  .step-check {
+    color: var(--status-done);
+    display: inline-flex;
+    align-items: center;
+  }
+
+  /* Console-only manual forward confirmation box */
+  .forward-confirm-box {
+    background: #112028;
+    border: 1px solid rgba(56, 189, 248, 0.48);
+    border-radius: 12px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    outline: none;
+  }
+
+  .forward-confirm-title {
+    font-size: 13px;
+    line-height: 18px;
+    font-weight: 600;
+    color: var(--on-surface);
+  }
+
+  .forward-confirm-target {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+    color: var(--on-surface-variant);
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: var(--surface-card);
+    border: 1px solid rgba(68, 90, 102, 0.52);
+  }
+
+  .forward-confirm-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .forward-confirm-note {
+    font-size: 11.5px;
+    color: var(--on-surface-muted);
+  }
+
+  /* Stage body */
+  .panel-stage {
+    min-height: 204px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .question-heading {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .question-title {
+    margin: 0;
+    font-size: 15px;
+    line-height: 22px;
+    font-weight: 600;
+    color: var(--on-surface);
+    letter-spacing: -0.01em;
+  }
+
+  .question-hint {
+    font-size: 12px;
+    line-height: 17px;
+    color: var(--on-surface-variant);
+  }
+
+  .inline-notice {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.5px;
+    line-height: 18px;
+    color: var(--status-waiting);
+    background: rgba(255, 185, 95, 0.1);
+    border: 1px solid rgba(255, 185, 95, 0.34);
+    border-radius: 10px;
+    padding: 7px 11px;
+  }
+
+  /* Vertical single-column option cards */
+  .options-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .option-card {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 44px;
+    padding: 9px 12px;
+    border-radius: 11px;
+    border: 1px solid var(--outline);
+    background: var(--surface-card);
+    color: var(--on-surface);
+    text-align: left;
+    outline: none;
+    transition: background-color 130ms ease, border-color 130ms ease, box-shadow 130ms ease;
+  }
+
+  .option-card:hover {
+    background: var(--surface-card-hover);
+    border-color: #627e8d;
+  }
+
+  .option-card.is-selected {
+    background: var(--secondary-container);
+    border-color: var(--primary);
+    box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.25);
+  }
+
+  .option-card:focus-visible,
+  .option-card.is-kbd-focused {
+    outline: 2.5px solid var(--primary-bright);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 5px var(--focus-ring);
+    border-color: var(--primary-bright);
+  }
+
+  .option-kbd {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 18px;
+    min-width: 22px;
+    height: 22px;
+    padding: 0 6px;
+    border-radius: 6px;
+    background: var(--surface-panel);
+    border: 1px solid rgba(68, 90, 102, 0.6);
+    color: var(--on-surface-variant);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .option-card.is-selected .option-kbd {
+    background: rgba(9, 17, 21, 0.55);
+    border-color: rgba(56, 189, 248, 0.45);
+    color: var(--on-secondary-container);
+  }
+
+  .option-card:focus-visible .option-kbd,
+  .option-card.is-kbd-focused .option-kbd {
+    border-color: var(--primary-bright);
+    color: var(--primary-bright);
+  }
+
+  .option-content {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .option-top {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .option-label {
+    font-size: 13px;
+    line-height: 18px;
+    font-weight: 600;
+    color: var(--on-surface);
+  }
+
+  .badge-recommended {
+    font-size: 11px;
+    line-height: 16px;
+    font-weight: 500;
+    padding: 1px 7px;
+    border-radius: 9999px;
+    background: rgba(15, 29, 35, 0.9);
+    border: 1px solid #3c5d70;
+    color: #9fd8f5;
+    white-space: nowrap;
+  }
+
+  .badge-selected-tag {
+    font-size: 11px;
+    line-height: 16px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 9999px;
+    background: rgba(56, 189, 248, 0.2);
+    color: var(--primary-bright);
+    white-space: nowrap;
+  }
+
+  .option-desc {
+    font-size: 12px;
+    line-height: 17px;
+    color: var(--on-surface-variant);
+    min-width: 0;
+    flex: 1;
+  }
+
+  .option-card.is-selected .option-desc {
+    color: var(--on-secondary-container);
+  }
+
+  .option-trail {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .enter-cue {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 18px;
+    height: 23px;
+    min-width: 26px;
+    padding: 0 6px;
+    border-radius: 6px;
+    background: rgba(56, 189, 248, 0.22);
+    border: 1px solid var(--primary-bright);
+    color: var(--primary-bright);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .option-card:focus-visible .enter-cue,
+  .option-card.is-kbd-focused .enter-cue {
+    opacity: 1;
+  }
+
+  .option-check-icon {
+    color: var(--primary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .option-check-icon.unchecked {
+    color: var(--on-surface-muted);
+  }
+
+  /* Review list */
+  .review-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .review-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    background: var(--surface-card);
+    border: 1px solid rgba(68, 90, 102, 0.65);
+    color: var(--on-surface);
+    text-align: left;
+    outline: none;
+  }
+
+  .review-row:hover {
+    background: var(--surface-card-hover);
+    border-color: #627e8d;
+  }
+
+  .review-row:focus-visible {
+    outline: 2px solid var(--primary-bright);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 5px var(--focus-ring);
+  }
+
+  .review-q {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .review-q-name {
+    font-size: 11.5px;
+    line-height: 16px;
+    color: var(--on-surface-muted);
+    font-weight: 500;
+  }
+
+  .review-q-text {
+    font-size: 12px;
+    line-height: 17px;
+    color: var(--on-surface-variant);
+  }
+
+  .review-a-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+    max-width: 55%;
+  }
+
+  .review-a {
+    font-size: 13px;
+    line-height: 18px;
+    font-weight: 600;
+    color: var(--on-surface);
+    text-align: right;
+    overflow-wrap: anywhere;
+  }
+
+  .review-a.is-missing {
+    color: var(--status-error);
+  }
+
+  .review-edit-cue {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--on-surface-variant);
+    flex-shrink: 0;
+  }
+
+  /* Bottom action row */
+  .panel-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 36px;
+  }
+
+  .custom-input-wrap {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+  }
+
+  .custom-input {
+    width: 100%;
+    height: 36px;
+    border-radius: 9999px;
+    border: 1px solid var(--outline);
+    background: var(--surface-lowest);
+    color: var(--on-surface);
+    padding: 0 14px;
+    font-size: 13px;
+    line-height: 18px;
+    outline: none;
+  }
+
+  .custom-input.has-value {
+    padding-right: 76px;
+  }
+
+  .custom-input::placeholder {
+    color: var(--on-surface-muted);
+  }
+
+  .custom-input:focus {
+    border-color: var(--primary-bright);
+    box-shadow: 0 0 0 3px var(--focus-ring);
+  }
+
+  .custom-inline-submit {
+    position: absolute;
+    right: 4px;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 9999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--primary);
+    color: var(--on-primary);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .custom-inline-submit[hidden] {
+    display: none;
+  }
+
+  .btn-ghost {
+    height: 34px;
+    padding: 0 12px;
+    border-radius: 9999px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--primary-bright);
+    background: transparent;
+    white-space: nowrap;
+  }
+
+  .btn-ghost:hover {
+    background: rgba(56, 189, 248, 0.12);
+  }
+
+  .btn-secondary {
+    height: 32px;
+    padding: 0 13px;
+    border-radius: 9999px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--on-secondary-container);
+    background: var(--secondary-container);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .btn-secondary:hover {
+    background: #22475c;
+  }
+
+  .btn-primary {
+    height: 34px;
+    padding: 0 15px;
+    border-radius: 9999px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--on-primary);
+    background: var(--primary);
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .btn-primary:hover:not(:disabled) {
+    filter: brightness(1.08);
+  }
+
+  .btn-primary:disabled {
+    background: #243540;
+    color: var(--on-surface-muted);
+  }
+
+  .btn-primary:focus-visible {
+    outline: 2px solid #ffffff;
+    outline-offset: 2px;
+    box-shadow: 0 0 0 5px rgba(56, 189, 248, 0.45);
+  }
+
+  .btn-kbd-hint {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    opacity: 0.85;
+  }
+
+  .action-meta {
+    font-size: 12px;
+    color: var(--on-surface-variant);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .spacer {
+    flex: 1;
+  }
+
+  /* Bottom shortcut bar */
+  .shortcut-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 6px 14px 10px;
+    font-size: 11.5px;
+    color: var(--on-surface-muted);
+    flex-wrap: wrap;
+    border-top: 1px solid rgba(68, 90, 102, 0.22);
+  }
+
+  .shortcut-group {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    flex-wrap: wrap;
+  }
+
+  .shortcut-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+  }
+
+  .shortcut-item kbd {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 16px;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: #1b2c36;
+    border: 1px solid rgba(68, 90, 102, 0.45);
+    color: var(--on-surface);
+  }
+
+  .status-summary {
+    font-size: 11.5px;
+    color: var(--on-surface-muted);
+    white-space: nowrap;
+  }
+
+  /* Discreet offline scenario dock BELOW the Rusterm window */
+  .scenario-dock {
+    width: 100%;
+    max-width: 1060px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    border-radius: 12px;
+    background: rgba(12, 23, 28, 0.72);
+    border: 1px solid rgba(68, 90, 102, 0.26);
+  }
+
+  .scenario-dock-label {
+    font-size: 11.5px;
+    line-height: 16px;
+    color: var(--on-surface-muted);
+    white-space: nowrap;
+  }
+
+  .scenario-dock-buttons {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .sim-btn {
+    display: inline-flex;
+    align-items: center;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 9999px;
+    font-size: 11.5px;
+    line-height: 16px;
+    font-weight: 500;
+    color: var(--on-surface-variant);
+    background: rgba(23, 38, 47, 0.6);
+    border: 1px solid rgba(68, 90, 102, 0.42);
+    white-space: nowrap;
+    transition: background-color 130ms ease, color 130ms ease, border-color 130ms ease;
+  }
+
+  .sim-btn:hover:not(:disabled) {
+    background: #1d323e;
+    color: var(--on-surface);
+    border-color: var(--outline);
+  }
+
+  .sim-btn:disabled {
+    opacity: 0.36;
+  }
+
+  .sim-btn:focus-visible {
+    outline: 2px solid var(--primary-bright);
+    outline-offset: 2px;
+  }
+
+  .sim-btn.warn:hover:not(:disabled) {
+    border-color: rgba(255, 185, 95, 0.5);
+    color: var(--status-waiting);
+  }
+
+  .sim-btn.danger:hover:not(:disabled) {
+    border-color: rgba(255, 180, 171, 0.5);
+    color: var(--status-error);
+  }
+
+  /* Responsive: narrow */
+  @media (max-width: 640px) {
+    .option-card {
+      align-items: flex-start;
+      padding: 10px 12px;
+    }
+
+    .option-kbd,
+    .option-trail {
+      margin-top: 1px;
+    }
+
+    .option-content {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 3px;
+    }
+
+    .option-top {
+      flex-wrap: wrap;
+    }
+  }
+
+  @media (max-width: 560px) {
+    body {
+      padding: 0 0 18px;
+      gap: 10px;
+    }
+
+    .rusterm-window {
+      border-radius: 0;
+      border-left: 0;
+      border-right: 0;
+      border-top: 0;
+      box-shadow: none;
+    }
+
+    .window-bar {
+      padding: 8px 10px;
+      gap: 8px;
+    }
+
+    .traffic-lights,
+    .workspace-tag,
+    .trial-badge,
+    .status-summary {
+      display: none;
+    }
+
+    .tab-chip {
+      height: 30px;
+      padding: 0 9px;
+      font-size: 12px;
+    }
+
+    .window-body {
+      padding: 8px 10px 10px;
+      gap: 8px;
+    }
+
+    .question-panel {
+      padding: 12px;
+      border-radius: 14px;
+    }
+
+    .header-right {
+      width: 100%;
+      margin-left: 0;
+      justify-content: flex-end;
+    }
+
+    .review-row {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 6px;
+    }
+
+    .review-a-wrap {
+      width: 100%;
+      max-width: 100%;
+      justify-content: space-between;
+    }
+
+    .review-a {
+      text-align: left;
+    }
+
+    .panel-actions {
+      flex-wrap: wrap;
+    }
+
+    .custom-input-wrap {
+      order: -1;
+      flex: 1 1 100%;
+    }
+
+    .scenario-dock {
+      border-radius: 0;
+      border-left: 0;
+      border-right: 0;
+      padding: 10px;
+    }
+  }
+</style>
+</head>
+<body>
+  <div class="rusterm-window" id="rusterm-window">
+    <header class="window-bar" aria-label="Rusterm 視窗列">
+      <div class="traffic-lights" aria-hidden="true">
+        <span class="traffic-dot close"></span>
+        <span class="traffic-dot min"></span>
+        <span class="traffic-dot max"></span>
+      </div>
+
+      <nav class="tab-strip" id="tab-strip" aria-label="工作區分頁"></nav>
+
+      <div class="window-trial-tools">
+        <span class="workspace-tag">core-app</span>
+        <span class="trial-badge">設計樣稿</span>
+      </div>
+    </header>
+
+    <main class="window-body">
+      <div class="terminal-pane" id="terminal-pane" tabindex="0" role="region" aria-label="模擬終端輸出">
+        <div class="terminal-meta">
+          <div class="terminal-meta-left">
+            <span class="terminal-path" id="terminal-path"></span>
+            <span id="console-meta-slot"></span>
+          </div>
+          <div class="terminal-meta-right">
+            <span class="focus-pill" id="focus-pill">
+              <span class="focus-pill-dot" aria-hidden="true"></span>
+              <span id="focus-pill-text">正在回答</span>
+            </span>
+            <button type="button" class="return-question-btn" id="return-question-btn">
+              <span>⌘J 回問題</span>
+            </button>
+          </div>
+        </div>
+        <div class="terminal-lines" id="terminal-lines"></div>
+      </div>
+
+      <div id="notice-area"></div>
+      <div id="main-area"></div>
+    </main>
+
+    <footer class="shortcut-bar" aria-label="鍵盤操作提示">
+      <div class="shortcut-group" id="shortcut-group"></div>
+      <span class="status-summary" id="status-summary" aria-live="polite"></span>
+    </footer>
+  </div>
+
+  <!-- Discreet offline scenario switcher placed BELOW the Rusterm window -->
+  <aside class="scenario-dock" aria-label="離線情境切換">
+    <span class="scenario-dock-label">離線情境（不觸及真實分頁）</span>
+    <div class="scenario-dock-buttons">
+      <button type="button" class="sim-btn" id="sim-reset-default-btn">雙來源主控（預設）</button>
+      <button type="button" class="sim-btn" id="sim-no-console-btn">無主控模式</button>
+      <button type="button" class="sim-btn" id="sim-ambiguous-btn">同名 console 衝突</button>
+      <button type="button" class="sim-btn" id="sim-console-self-btn">主控自己發問</button>
+      <button type="button" class="sim-btn" id="sim-rename-console-btn">主控改名測試</button>
+      <button type="button" class="sim-btn warn" id="sim-close-console-btn">模擬主控關閉退回</button>
+      <button type="button" class="sim-btn danger" id="sim-cancel-auth-btn">取消登入工作頁請求</button>
+      <button type="button" class="sim-btn" id="sim-invalid-to-btn">測試無效 --to</button>
+    </div>
+  </aside>
+
+  <div class="sr-only" aria-live="polite" id="sr-announcer"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  const WORKSPACE_NAME = "core-app";
+  const REPLACEMENT_CLICK_GUARD_MS = 500;
+  const ENTER_GUARD_MS = 220;
+  const DOUBLE_CLICK_MS = 380;
+  const DOUBLE_CLICK_PX = 28;
+  const MAX_CUSTOM_LEN = 2000;
+
+  function makeBaseTabs() {
+    return [
+      {
+        id: "tab-console",
+        internalKey: "console-primary",
+        name: "主控分頁",
+        workspace: WORKSPACE_NAME,
+        branch: "main",
+        path: "~/workspace/core-app",
+        program: "codex",
+        closed: false,
+        terminalLines: [
+          { cls: "term-prompt", prefix: "$", text: " codex" }
+        ]
+      },
+      {
+        id: "tab-auth",
+        internalKey: "worker-auth",
+        name: "登入工作頁",
+        workspace: WORKSPACE_NAME,
+        branch: "feat/oauth-refresh",
+        path: "~/workspace/core-app/oauth-refresh",
+        program: "agy",
+        closed: false,
+        terminalLines: [
+          { cls: "term-prompt", prefix: "$", text: " agy \"調整登入更新與失效處理\"" }
+        ]
+      },
+      {
+        id: "tab-billing",
+        internalKey: "worker-billing",
+        name: "帳單工作頁",
+        workspace: WORKSPACE_NAME,
+        branch: "feat/invoice-export",
+        path: "~/workspace/core-app/invoice-export",
+        program: "agy",
+        closed: false,
+        terminalLines: [
+          { cls: "term-prompt", prefix: "$", text: " agy \"加入月結帳單匯出與通知\"" }
+        ]
+      },
+      {
+        id: "tab-docs",
+        internalKey: "worker-docs",
+        name: "文件工作頁",
+        workspace: WORKSPACE_NAME,
+        branch: "docs/api-notes",
+        path: "~/workspace/core-app/api-notes",
+        program: "agy",
+        closed: false,
+        terminalLines: [
+          { cls: "term-prompt", prefix: "$", text: " agy" }
+        ]
+      }
+    ];
+  }
+
+  function createAuthRequest(originId, answeringId) {
+    return {
+      id: "req-auth",
+      originTabId: originId,
+      answeringTabId: answeringId,
+      generation: 1,
+      status: "active", // active | answered | dismissed | cancelled
+      delivered: false,
+      deliveryCount: 0,
+      resultSummary: null,
+      questions: [
+        {
+          id: "auth_method",
+          name: "登入方式",
+          question: "新版登入流程要優先支援哪一種驗證？",
+          multiple: false,
+          options: [
+            { id: "passkey_google", label: "Passkey 與 Google", description: "減少密碼保存，支援裝置快速登入。", recommended: true },
+            { id: "email_otp", label: "電子郵件驗證碼", description: "免密碼但需要寄信額度與防濫用限制。", recommended: false },
+            { id: "password", label: "維持原本密碼登入", description: "改動最小，保留既有帳號流程。", recommended: false }
+          ]
+        },
+        {
+          id: "sec_checks",
+          name: "安全檢查",
+          question: "上線前需要啟用哪些防護機制？",
+          multiple: true,
+          options: [
+            { id: "device_log", label: "登入裝置紀錄", description: "列出最近使用的裝置並支援單筆登出。", recommended: false },
+            { id: "anomaly_alert", label: "異常地點提醒", description: "偵測新環境登入時寄送通知。", recommended: false },
+            { id: "short_token", label: "短效權杖自動輪換", description: "降低單一權杖外洩的影響範圍。", recommended: false }
+          ]
+        },
+        {
+          id: "expiry",
+          name: "失效處理",
+          question: "權杖過期且無法更新時怎麼處理？",
+          multiple: false,
+          options: [
+            { id: "keep_draft", label: "保留草稿並重新登入", description: "完成驗證後直接回到原本作業位置。", recommended: true },
+            { id: "redirect_login", label: "直接導回登入頁", description: "流程最單純，適合無表單頁面。", recommended: false },
+            { id: "readonly", label: "顯示離線唯讀提示", description: "先讓使用者檢視資料，再自行重登。", recommended: false }
+          ]
+        }
+      ],
+      step: 0,
+      returnToReview: false,
+      editBackup: null,
+      answers: [
+        { selected: [], custom: "" },
+        { selected: [], custom: "" },
+        { selected: [], custom: "" }
+      ],
+      focusedOptionByStep: [0, 0, 0],
+      notice: ""
+    };
+  }
+
+  function createBillingRequest(originId, answeringId) {
+    return {
+      id: "req-billing",
+      originTabId: originId,
+      answeringTabId: answeringId,
+      generation: 1,
+      status: "active",
+      delivered: false,
+      deliveryCount: 0,
+      resultSummary: null,
+      questions: [
+        {
+          id: "invoice_fmt",
+          name: "帳單格式",
+          question: "匯出的月結帳單要預設提供哪種格式？",
+          multiple: false,
+          options: [
+            { id: "pdf_csv", label: "PDF 與 CSV", description: "兼顧財務歸檔與試算表核對。", recommended: true },
+            { id: "pdf_only", label: "僅 PDF 摘要", description: "版面固定，適合直接寄給窗口。", recommended: false },
+            { id: "json_detail", label: "JSON 明細", description: "方便內部系統自動匯入對帳。", recommended: false }
+          ]
+        },
+        {
+          id: "recipients",
+          name: "寄送對象",
+          question: "帳單產生後要通知哪些聯絡人？",
+          multiple: true,
+          options: [
+            { id: "finance_mail", label: "帳務信箱", description: "自動寄送給設定的月結收件人。", recommended: false },
+            { id: "ws_admin", label: "工作區管理員", description: "同步送一份匯出完成提醒。", recommended: false },
+            { id: "ui_only", label: "僅於後台顯示不寄信", description: "由管理員手動確認後再下載。", recommended: false }
+          ]
+        }
+      ],
+      step: 0,
+      returnToReview: false,
+      editBackup: null,
+      answers: [
+        { selected: [], custom: "" },
+        { selected: [], custom: "" }
+      ],
+      focusedOptionByStep: [0, 0],
+      notice: ""
+    };
+  }
+
+  function createConsoleSelfRequest(consoleTabId) {
+    return {
+      id: "req-console-self",
+      originTabId: consoleTabId,
+      answeringTabId: consoleTabId,
+      generation: 1,
+      status: "active",
+      delivered: false,
+      deliveryCount: 0,
+      resultSummary: null,
+      questions: [
+        {
+          id: "release_note",
+          name: "發版摘要",
+          question: "要採用哪種方式產生本週變更摘要？",
+          multiple: false,
+          options: [
+            { id: "grouped", label: "依功能分組", description: "把登入、帳務與文件各自整理成段落。", recommended: true },
+            { id: "chronological", label: "依時間排序", description: "按完成先後條列所有項目。", recommended: false },
+            { id: "short_list", label: "精簡重點", description: "只列影響使用者的主要變更。", recommended: false }
+          ]
+        }
+      ],
+      step: 0,
+      returnToReview: false,
+      editBackup: null,
+      answers: [{ selected: [], custom: "" }],
+      focusedOptionByStep: [0],
+      notice: ""
+    };
+  }
+
+  let state;
+
+  function makeScenarioDefault() {
+    const tabs = makeBaseTabs().map((t) => ({
+      ...t,
+      terminalLines: t.terminalLines.map((l) => ({ ...l })),
+      queue: [],
+      notices: [],
+      safeFocusNoticeId: null,
+      outcomeBanner: null // { kind: "answered"|"dismissed", fromName, wasRouted, summaryLines }
+    }));
+
+    const authReq = createAuthRequest("tab-auth", "tab-console");
+    const billingReq = createBillingRequest("tab-billing", "tab-console");
+    tabs[0].queue.push(authReq.id, billingReq.id);
+
+    return {
+      scenario: "default",
+      tabs,
+      requests: {
+        [authReq.id]: authReq,
+        [billingReq.id]: billingReq
+      },
+      workspaceConsoleKey: "console-primary",
+      activeTabId: "tab-console",
+      focusTarget: "panel", // "panel" | "terminal" | "confirm" | "notice"
+      confirmForwardOpen: false,
+      confirmError: "",
+      confirmForReqId: null,
+      confirmForGeneration: 0,
+      consoleLastToast: "",
+      handledHistory: [], // { originName, kind, summary }
+      enterGuardUntil: 0,
+      replacementGuardUntil: 0,
+      lastTransitionClick: null,
+      imeComposing: false,
+      imeEndedAt: 0
+    };
+  }
+
+  function makeScenarioNoConsole() {
+    const tabs = makeBaseTabs()
+      .filter((t) => t.id !== "tab-console")
+      .map((t) => ({
+        ...t,
+        terminalLines: t.terminalLines.map((l) => ({ ...l })),
+        queue: [],
+        notices: [],
+        safeFocusNoticeId: null,
+        outcomeBanner: null
+      }));
+
+    const authReq = createAuthRequest("tab-auth", "tab-auth");
+    tabs[0].queue.push(authReq.id);
+    tabs[0].notices.push({
+      id: "no-console-info",
+      kind: "info",
+      title: "這個工作區目前沒有主控分頁，提問留在原地作答。",
+      sub: "不會自動開啟新分頁或切換工作區。若稍後指定了主控分頁，可再按「轉交至主控」。"
+    });
+
+    return {
+      scenario: "no-console",
+      tabs,
+      requests: { [authReq.id]: authReq },
+      workspaceConsoleKey: null,
+      activeTabId: "tab-auth",
+      focusTarget: "panel",
+      confirmForwardOpen: false,
+      confirmError: "",
+      confirmForReqId: null,
+      confirmForGeneration: 0,
+      consoleLastToast: "",
+      handledHistory: [],
+      enterGuardUntil: 0,
+      replacementGuardUntil: 0,
+      lastTransitionClick: null,
+      imeComposing: false,
+      imeEndedAt: 0
+    };
+  }
+
+  function makeScenarioAmbiguous() {
+    const tabs = [
+      {
+        id: "tab-auth",
+        internalKey: "worker-auth",
+        name: "登入工作頁",
+        workspace: WORKSPACE_NAME,
+        branch: "feat/oauth-refresh",
+        path: "~/workspace/core-app/oauth-refresh",
+        program: "agy",
+        closed: false,
+        terminalLines: [{ cls: "term-prompt", prefix: "$", text: " agy \"調整登入更新與失效處理\"" }],
+        queue: [],
+        notices: [{
+          id: "ambiguous-console",
+          kind: "return",
+          title: "未指定工作區主控，而且有 2 個同名「console」分頁。",
+          sub: "為了避免送錯對象，這份提問先留在原地。請在其中一個分頁按「設為工作區主控」。"
+        }],
+        safeFocusNoticeId: null,
+        outcomeBanner: null
+      },
+      {
+        id: "tab-console-a",
+        internalKey: "dup-a",
+        name: "console",
+        workspace: WORKSPACE_NAME,
+        branch: "main",
+        path: "~/workspace/core-app",
+        program: "codex",
+        closed: false,
+        terminalLines: [{ cls: "term-prompt", prefix: "$", text: " codex" }],
+        queue: [],
+        notices: [],
+        safeFocusNoticeId: null,
+        outcomeBanner: null
+      },
+      {
+        id: "tab-console-b",
+        internalKey: "dup-b",
+        name: "console",
+        workspace: WORKSPACE_NAME,
+        branch: "ops/release",
+        path: "~/workspace/core-app/release",
+        program: "codex",
+        closed: false,
+        terminalLines: [{ cls: "term-prompt", prefix: "$", text: " codex" }],
+        queue: [],
+        notices: [],
+        safeFocusNoticeId: null,
+        outcomeBanner: null
+      }
+    ];
+
+    const authReq = createAuthRequest("tab-auth", "tab-auth");
+    tabs[0].queue.push(authReq.id);
+
+    return {
+      scenario: "ambiguous",
+      tabs,
+      requests: { [authReq.id]: authReq },
+      workspaceConsoleKey: null,
+      activeTabId: "tab-auth",
+      focusTarget: "panel",
+      confirmForwardOpen: false,
+      confirmError: "",
+      confirmForReqId: null,
+      confirmForGeneration: 0,
+      consoleLastToast: "",
+      handledHistory: [],
+      enterGuardUntil: 0,
+      replacementGuardUntil: 0,
+      lastTransitionClick: null,
+      imeComposing: false,
+      imeEndedAt: 0
+    };
+  }
+
+  function makeScenarioConsoleSelf() {
+    const s = makeScenarioDefault();
+    s.scenario = "console-self";
+    const selfReq = createConsoleSelfRequest("tab-console");
+    s.requests = { [selfReq.id]: selfReq };
+    s.tabs.forEach((t) => {
+      t.queue = [];
+      t.notices = [];
+    });
+    s.tabs[0].queue.push(selfReq.id);
+    s.activeTabId = "tab-console";
+    return s;
+  }
+
+  // DOM refs
+  const elTabStrip = document.getElementById("tab-strip");
+  const elTerminal = document.getElementById("terminal-pane");
+  const elTerminalPath = document.getElementById("terminal-path");
+  const elConsoleMetaSlot = document.getElementById("console-meta-slot");
+  const elTerminalLines = document.getElementById("terminal-lines");
+  const elFocusPillText = document.getElementById("focus-pill-text");
+  const elReturnQuestionBtn = document.getElementById("return-question-btn");
+  const elNoticeArea = document.getElementById("notice-area");
+  const elMainArea = document.getElementById("main-area");
+  const elShortcutGroup = document.getElementById("shortcut-group");
+  const elStatusSummary = document.getElementById("status-summary");
+  const elAnnouncer = document.getElementById("sr-announcer");
+
+  const elSimResetDefaultBtn = document.getElementById("sim-reset-default-btn");
+  const elSimNoConsoleBtn = document.getElementById("sim-no-console-btn");
+  const elSimAmbiguousBtn = document.getElementById("sim-ambiguous-btn");
+  const elSimConsoleSelfBtn = document.getElementById("sim-console-self-btn");
+  const elSimRenameConsoleBtn = document.getElementById("sim-rename-console-btn");
+  const elSimCloseConsoleBtn = document.getElementById("sim-close-console-btn");
+  const elSimCancelAuthBtn = document.getElementById("sim-cancel-auth-btn");
+  const elSimInvalidToBtn = document.getElementById("sim-invalid-to-btn");
+
+  function announce(text) {
+    elAnnouncer.textContent = "";
+    window.requestAnimationFrame(() => {
+      elAnnouncer.textContent = text;
+    });
+  }
+
+  function getTab(id) {
+    return state.tabs.find((t) => t.id === id) || null;
+  }
+
+  function getActiveTab() {
+    return getTab(state.activeTabId);
+  }
+
+  function resolveWorkspaceConsole() {
+    const live = state.tabs.filter((t) => !t.closed);
+    if (state.workspaceConsoleKey) {
+      const explicit = live.find((t) => t.internalKey === state.workspaceConsoleKey);
+      if (explicit) return { tab: explicit, reason: "designated" };
+      return { tab: null, reason: "designated_closed" };
+    }
+    const named = live.filter((t) => t.name === "console");
+    if (named.length === 1) return { tab: named[0], reason: "default_unique" };
+    if (named.length > 1) return { tab: null, reason: "ambiguous", matches: named };
+    return { tab: null, reason: "none" };
+  }
+
+  function isConsoleTab(tab) {
+    const res = resolveWorkspaceConsole();
+    return Boolean(tab && res.tab && res.tab.id === tab.id);
+  }
+
+  function getDuplicateNamesSet() {
+    const counts = {};
+    state.tabs.filter((t) => !t.closed).forEach((t) => {
+      counts[t.name] = (counts[t.name] || 0) + 1;
+    });
+    const set = new Set();
+    Object.keys(counts).forEach((k) => {
+      if (counts[k] > 1) set.add(k);
+    });
+    return set;
+  }
+
+  function getActiveRequest(tab) {
+    if (!tab || tab.queue.length === 0) return null;
+    const req = state.requests[tab.queue[0]];
+    if (!req || req.status !== "active") return null;
+    return req;
+  }
+
+  function getOriginWaitingRequest(tab) {
+    if (!tab) return null;
+    return Object.values(state.requests).find(
+      (r) => r.status === "active" && r.originTabId === tab.id && r.answeringTabId !== tab.id
+    ) || null;
+  }
+
+  function isActionStale(reqId, generation) {
+    const req = state.requests[reqId];
+    if (!req || req.status !== "active") return true;
+    return req.generation !== generation;
+  }
+
+  function isBlockedClick(e) {
+    const now = performance.now();
+    if (state.replacementGuardUntil > now) return true;
+    if (!state.lastTransitionClick) return false;
+    if (e.detail === 0 && e.clientX === 0 && e.clientY === 0) return false;
+    if (now - state.lastTransitionClick.time > DOUBLE_CLICK_MS) return false;
+    return Math.hypot(e.clientX - state.lastTransitionClick.x, e.clientY - state.lastTransitionClick.y) <= DOUBLE_CLICK_PX;
+  }
+
+  function recordTransitionClick(e) {
+    if (e && typeof e.clientX === "number" && (e.clientX !== 0 || e.clientY !== 0)) {
+      state.lastTransitionClick = { x: e.clientX, y: e.clientY, time: performance.now() };
+    } else {
+      state.lastTransitionClick = null;
+    }
+  }
+
+  function isEnterGuarded() {
+    return state.enterGuardUntil > 0 && performance.now() < state.enterGuardUntil;
+  }
+
+  function clearEnterGuard() {
+    state.enterGuardUntil = 0;
+  }
+
+  function isQuestionAnswered(req, idx) {
+    const ans = req.answers[idx];
+    return ans.selected.length > 0 || ans.custom.trim().length > 0;
+  }
+
+  function firstUnansweredIndex(req) {
+    for (let i = 0; i < req.questions.length; i++) {
+      if (!isQuestionAnswered(req, i)) return i;
+    }
+    return -1;
+  }
+
+  function formatAnswerSummary(req, idx) {
+    const q = req.questions[idx];
+    const ans = req.answers[idx];
+    const custom = ans.custom.trim();
+    const labels = q.options.filter((o) => ans.selected.includes(o.id)).map((o) => o.label);
+    if (!q.multiple) return custom || labels[0] || "";
+    const parts = labels.slice();
+    if (custom) parts.push(custom);
+    return parts.join("、");
+  }
+
+  function countMultiAnswers(req, idx) {
+    const ans = req.answers[idx];
+    return ans.selected.length + (ans.custom.trim() ? 1 : 0);
+  }
+
+  function createSvgEl(html) {
+    const span = document.createElement("span");
+    span.innerHTML = html;
+    return span.firstElementChild;
+  }
+
+  function svgCheck(size) {
+    return '<svg width="' + size + '" height="' + size + '" viewBox="0 0 20 20" fill="none" aria-hidden="true">' +
+      '<path d="M5 10.4l3.3 3.3L15.2 6.8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  }
+
+  function svgCheckbox(checked) {
+    if (checked) {
+      return '<svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">' +
+        '<rect x="2.5" y="2.5" width="15" height="15" rx="4" fill="#38bdf8"/>' +
+        '<path d="M6.2 10.3l2.6 2.6 5-5.3" stroke="#04212e" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
+    return '<svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">' +
+      '<rect x="2.5" y="2.5" width="15" height="15" rx="4" stroke="currentColor" stroke-width="1.6"/></svg>';
+  }
+
+  function svgHelp() {
+    return '<svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">' +
+      '<circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.6"/>' +
+      '<path d="M7.8 7.8a2.2 2.2 0 1 1 3.5 1.8c-.7.5-1.3 1-1.3 1.9v.3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>' +
+      '<circle cx="10" cy="14.3" r="0.9" fill="currentColor"/></svg>';
+  }
+
+  function svgForward() {
+    return '<svg width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true">' +
+      '<path d="M4 10h11M11 6l4 4-4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  }
+
+  function svgWarn() {
+    return '<svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true" style="flex-shrink:0">' +
+      '<circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.6"/>' +
+      '<path d="M10 6.3v4.4M10 13.5v.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>';
+  }
+
+  function svgEdit() {
+    return '<svg width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true">' +
+      '<path d="M13.8 3.8l2.4 2.4-9.1 9.1-3.1.7.7-3.1 9.1-9.1z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>';
+  }
+
+  function setFocusMode(target) {
+    state.focusTarget = target;
+    const isTerm = target === "terminal";
+    elTerminal.classList.toggle("is-focused", isTerm);
+    const tab = getActiveTab();
+    const panel = document.getElementById("question-panel");
+    if (panel) {
+      panel.classList.toggle("is-panel-focused", target === "panel" || target === "confirm");
+      panel.classList.toggle("is-locked", Boolean(tab && tab.safeFocusNoticeId));
+    }
+    const hasPanel = Boolean(getActiveRequest(tab));
+    elReturnQuestionBtn.classList.toggle("is-available", hasPanel);
+
+    if (isTerm) {
+      elFocusPillText.textContent = "焦點在終端";
+    } else if (target === "confirm") {
+      elFocusPillText.textContent = "確認轉交 · Esc 取消";
+    } else if (target === "notice") {
+      elFocusPillText.textContent = "焦點已鎖在通知區 · ⌘J 到下一件";
+    } else if (hasPanel) {
+      elFocusPillText.textContent = "正在回答";
+    } else {
+      elFocusPillText.textContent = "待命";
+    }
+  }
+
+  function focusTerminal() {
+    const tab = getActiveTab();
+    if (tab && tab.safeFocusNoticeId) {
+      tab.safeFocusNoticeId = null;
+    }
+    setFocusMode("terminal");
+    elTerminal.focus({ preventScroll: true });
+    render();
+    elTerminal.focus({ preventScroll: true });
+    announce("焦點已回到模擬終端");
+  }
+
+  function focusActivePanelTarget(opts) {
+    const options = opts || {};
+    const tab = getActiveTab();
+    if (!tab) return;
+    if (tab.safeFocusNoticeId && !options.unlockNotice) {
+      const noticeEl = document.getElementById("safe-cancel-notice");
+      if (noticeEl) {
+        setFocusMode("notice");
+        noticeEl.focus({ preventScroll: true });
+        return;
+      }
+    }
+    const req = getActiveRequest(tab);
+    if (!req) {
+      setFocusMode("terminal");
+      elTerminal.focus({ preventScroll: true });
+      return;
+    }
+    setFocusMode("panel");
+    if (typeof req.step === "number") {
+      const idx = req.focusedOptionByStep[req.step] || 0;
+      const cards = elMainArea.querySelectorAll(".option-card");
+      cards.forEach((c) => c.classList.remove("is-kbd-focused"));
+      const btn = elMainArea.querySelector('.option-card[data-opt-index="' + idx + '"]');
+      if (btn) {
+        btn.classList.add("is-kbd-focused");
+        btn.focus({ preventScroll: true });
+      }
+    } else if (req.step === "review") {
+      const submitBtn = document.getElementById("submit-answers-btn");
+      if (submitBtn) submitBtn.focus({ preventScroll: true });
+    }
+  }
+
+  // ⌘J: ALWAYS unlocks a safe cancel notice and jumps DIRECTLY to the next waiting answering panel
+  // (current tab's next queued question if one exists, else the next tab with a waiting panel).
+  function jumpToNextWaitingPanel() {
+    const currentTab = getActiveTab();
+    state.confirmForwardOpen = false;
+    state.confirmError = "";
+
+    // If current tab is locked on a safe cancellation notice, release lock and move straight to its next queued panel!
+    if (currentTab && currentTab.safeFocusNoticeId) {
+      currentTab.safeFocusNoticeId = null;
+      state.enterGuardUntil = performance.now() + ENTER_GUARD_MS;
+      if (getActiveRequest(currentTab)) {
+        render();
+        focusActivePanelTarget({ unlockNotice: true });
+        announce("已前往下一件待答問題");
+        return;
+      }
+    }
+
+    const liveTabs = state.tabs.filter((t) => !t.closed);
+    if (liveTabs.length === 0) return;
+    const startIdx = liveTabs.findIndex((t) => t.id === state.activeTabId);
+    for (let offset = 1; offset <= liveTabs.length; offset++) {
+      const candidate = liveTabs[(startIdx + offset) % liveTabs.length];
+      if (getActiveRequest(candidate)) {
+        candidate.safeFocusNoticeId = null;
+        state.activeTabId = candidate.id;
+        state.enterGuardUntil = performance.now() + ENTER_GUARD_MS;
+        render();
+        focusActivePanelTarget({ unlockNotice: true });
+        announce("已切換至 " + candidate.name + " 作答");
+        return;
+      }
+    }
+    if (currentTab && getActiveRequest(currentTab)) {
+      state.enterGuardUntil = performance.now() + ENTER_GUARD_MS;
+      render();
+      focusActivePanelTarget({ unlockNotice: true });
+    }
+  }
+
+  function designateConsole(tab) {
+    if (!tab || tab.closed) return;
+    state.workspaceConsoleKey = tab.internalKey;
+    tab.notices = [{
+      id: "designated-" + Date.now(),
+      kind: "info",
+      title: "已將「" + tab.name + "」設為這個工作區的主控分頁。",
+      sub: "之後就算改名或重新開啟視窗，系統仍會認得這個分頁。"
+    }];
+    state.tabs.forEach((t) => {
+      if (t.id !== tab.id) {
+        t.notices = t.notices.filter((n) => n.id !== "ambiguous-console");
+      }
+    });
+    render();
+    announce("已將 " + tab.name + " 設為工作區主控");
+  }
+
+  function openForwardConfirm(req) {
+    if (!req || req.status !== "active") return;
+    const res = resolveWorkspaceConsole();
+    state.confirmForwardOpen = true;
+    state.confirmForReqId = req.id;
+    state.confirmForGeneration = req.generation;
+    if (!res.tab) {
+      state.confirmError = res.reason === "ambiguous"
+        ? "這個工作區有兩個同名「console」分頁，請先指定其中一個為主控。"
+        : "目前工作區沒有可用的主控分頁，提問與草稿留在原地。";
+    } else {
+      state.confirmError = "";
+    }
+    render();
+    const box = document.getElementById("forward-confirm-box");
+    if (box) {
+      setFocusMode("confirm");
+      box.focus({ preventScroll: true });
+    }
+  }
+
+  function closeForwardConfirm(restorePanelFocus) {
+    state.confirmForwardOpen = false;
+    state.confirmError = "";
+    state.confirmForReqId = null;
+    render();
+    if (restorePanelFocus) {
+      focusActivePanelTarget();
+      announce("已取消轉交，保留問題與草稿");
+    }
+  }
+
+  function confirmForwardToConsole() {
+    if (isActionStale(state.confirmForReqId, state.confirmForGeneration)) {
+      closeForwardConfirm(false);
+      return;
+    }
+    const res = resolveWorkspaceConsole();
+    if (!res.tab) {
+      state.confirmError = "目前工作區沒有可用的主控分頁，未送出任何答案。";
+      render();
+      return;
+    }
+    const req = state.requests[state.confirmForReqId];
+    const fromTab = getTab(req.answeringTabId);
+    const consoleTab = res.tab;
+    if (fromTab && fromTab.id === consoleTab.id) {
+      closeForwardConfirm(true);
+      return;
+    }
+
+    if (fromTab) {
+      fromTab.queue = fromTab.queue.filter((id) => id !== req.id);
+      fromTab.notices = fromTab.notices.filter((n) => n.kind !== "return" && n.id !== "no-console-info");
+    }
+    req.answeringTabId = consoleTab.id;
+    req.generation += 1;
+    if (!consoleTab.queue.includes(req.id)) {
+      consoleTab.queue.push(req.id);
+    }
+
+    state.confirmForwardOpen = false;
+    state.confirmError = "";
+    state.confirmForReqId = null;
+    state.replacementGuardUntil = 0;
+    render();
+    announce("已將問題與草稿轉交至主控分頁 " + consoleTab.name);
+  }
+
+  function renameConsoleDemo() {
+    const res = resolveWorkspaceConsole();
+    if (!res.tab) return;
+    res.tab.name = res.tab.name === "主控分頁" ? "ops-console" : "主控分頁";
+    res.tab.notices = [{
+      id: "renamed-" + Date.now(),
+      kind: "info",
+      title: "主控分頁已改名為「" + res.tab.name + "」，仍是這個工作區的主控。",
+      sub: "排隊中的待答提問與原回覆都不受影響。"
+    }];
+    state.activeTabId = res.tab.id;
+    render();
+    announce("主控已改名為 " + res.tab.name + "，設定仍有效");
+  }
+
+  // Closing the console returns every unanswered question and draft (including custom text) to its origin.
+  // If the user is currently working in another still-open tab, KEEP that tab and its terminal focus!
+  function simulateCloseConsole() {
+    const res = resolveWorkspaceConsole();
+    if (!res.tab) return;
+    const consoleTab = res.tab;
+    const consoleName = consoleTab.name;
+    const pendingIds = consoleTab.queue.slice();
+
+    const wasViewingConsole = state.activeTabId === consoleTab.id;
+    const wasFocusedInTerminal = state.focusTarget === "terminal" ||
+      Boolean(document.activeElement && elTerminal.contains(document.activeElement));
+
+    consoleTab.closed = true;
+    consoleTab.queue = [];
+
+    let firstReturnedOriginId = null;
+    pendingIds.forEach((reqId) => {
+      const req = state.requests[reqId];
+      if (!req || req.status !== "active") return;
+      const originTab = getTab(req.originTabId);
+      if (!originTab || originTab.closed || originTab.id === consoleTab.id) {
+        req.status = "cancelled";
+        return;
+      }
+      req.answeringTabId = originTab.id;
+      req.generation += 1;
+      if (!originTab.queue.includes(req.id)) {
+        originTab.queue.push(req.id);
+      }
+      originTab.notices = [{
+        id: "return-" + req.id + "-" + Date.now(),
+        kind: "return",
+        title: (consoleName === "主控分頁" ? "主控分頁" : "主控「" + consoleName + "」") + "已關閉，這份提問與草稿已退回本分頁。",
+        sub: "已完成步驟、勾選項目與自訂文字皆已保留，未送出任何答案。"
+      }];
+      if (!firstReturnedOriginId) firstReturnedOriginId = originTab.id;
+    });
+
+    state.confirmForwardOpen = false;
+    state.replacementGuardUntil = performance.now() + REPLACEMENT_CLICK_GUARD_MS;
+
+    if (wasViewingConsole) {
+      if (firstReturnedOriginId) {
+        state.activeTabId = firstReturnedOriginId;
+      } else {
+        const nextLive = state.tabs.find((t) => !t.closed);
+        if (nextLive) state.activeTabId = nextLive.id;
+      }
+    }
+    // Otherwise: STAY on the user's current still-open tab!
+
+    render();
+
+    if (wasFocusedInTerminal) {
+      setFocusMode("terminal");
+      elTerminal.focus({ preventScroll: true });
+    } else if (wasViewingConsole) {
+      focusActivePanelTarget();
+    }
+    announce("主控已關閉，未答提問與草稿已各自退回原分頁");
+  }
+
+  function simulateCancelAuthRequest() {
+    const req = state.requests["req-auth"];
+    if (!req || req.status !== "active") return;
+
+    const consoleTab = getTab(req.answeringTabId);
+    const originTab = getTab(req.originTabId);
+    const wasShowing = consoleTab && getActiveRequest(consoleTab) && getActiveRequest(consoleTab).id === req.id;
+
+    req.status = "cancelled";
+    req.generation += 1;
+    state.tabs.forEach((t) => {
+      t.queue = t.queue.filter((id) => id !== req.id);
+    });
+    state.confirmForwardOpen = false;
+
+    const noticeId = "cancel-auth-" + Date.now();
+    if (consoleTab) {
+      consoleTab.notices = [{
+        id: noticeId,
+        kind: "cancel",
+        title: "來源「登入工作頁」已不再等待回答，未送出任何內容。",
+        sub: wasShowing
+          ? "焦點已暫時鎖在這裡，連按 Enter、空白鍵或 Tab 都不會誤答下一件。按 ⌘J 前往下一件待答，或按 Esc 回終端。"
+          : "已移除這份提問，其他來源不受影響。",
+        focusHold: true
+      }];
+      consoleTab.safeFocusNoticeId = noticeId;
+    }
+    if (originTab && originTab.id !== (consoleTab ? consoleTab.id : null)) {
+      originTab.notices = [{
+        id: "origin-cancel-" + Date.now(),
+        kind: "cancel",
+        title: "這份提問已取消，已從主控分頁同步移除。",
+        sub: "未送出任何答案，其他來源的提問不受影響。"
+      }];
+    }
+
+    state.replacementGuardUntil = performance.now() + REPLACEMENT_CLICK_GUARD_MS;
+    render();
+    if (consoleTab && state.activeTabId === consoleTab.id) {
+      const noticeEl = document.getElementById("safe-cancel-notice");
+      if (noticeEl) {
+        setFocusMode("notice");
+        noticeEl.focus({ preventScroll: true });
+      }
+    }
+    announce("已取消登入工作頁的提問，焦點鎖在安全通知區");
+  }
+
+  function simulateInvalidTo() {
+    const tab = getActiveTab();
+    if (!tab) return;
+    tab.notices = [{
+      id: "invalid-to-" + Date.now(),
+      kind: "cancel",
+      title: "無法轉交至「文件工作頁」：這不是目前工作區的主控分頁。",
+      sub: "指定轉交目標只能是同一個工作區的主控分頁。不會跨區送出、不會開新分頁，也未送出任何答案。"
+    }];
+    render();
+    announce("已拒絕非主控目標，未更動面板");
+  }
+
+  // Dismiss an entire question: sends "dismissed" ONLY to that request's caller, keeps remaining queue intact.
+  function dismissRequest(req, triggerEvent) {
+    if (!req || req.status !== "active") return;
+    const answeringTab = getTab(req.answeringTabId);
+    const originTab = getTab(req.originTabId);
+    const wasRouted = answeringTab && originTab && answeringTab.id !== originTab.id;
+
+    req.status = "dismissed";
+    req.delivered = true;
+    req.deliveryCount = 1;
+    req.generation += 1;
+
+    state.tabs.forEach((t) => {
+      t.queue = t.queue.filter((id) => id !== req.id);
+    });
+
+    if (originTab) {
+      originTab.notices = originTab.notices.filter((n) => n.kind !== "return");
+      originTab.outcomeBanner = {
+        kind: "dismissed",
+        fromName: wasRouted && answeringTab ? answeringTab.name : originTab.name,
+        wasRouted,
+        summaryLines: []
+      };
+    }
+
+    if (wasRouted && originTab) {
+      state.consoleLastToast = "已關閉「" + originTab.name + "」的提問";
+      state.handledHistory.push({
+        originName: originTab.name,
+        kind: "dismissed",
+        summary: "已關閉，未送出答案"
+      });
+    }
+
+    state.confirmForwardOpen = false;
+    state.replacementGuardUntil = performance.now() + REPLACEMENT_CLICK_GUARD_MS;
+    state.enterGuardUntil = performance.now() + ENTER_GUARD_MS;
+    recordTransitionClick(triggerEvent);
+    render();
+    if (answeringTab && getActiveRequest(answeringTab)) {
+      focusActivePanelTarget();
+    }
+    announce(wasRouted && originTab ? "已關閉 " + originTab.name + " 的提問，其餘保留" : "已關閉這份提問，未送出答案");
+  }
+
+  function dismissNotice(tab, noticeId) {
+    tab.notices = tab.notices.filter((n) => n.id !== noticeId);
+    if (tab.safeFocusNoticeId === noticeId) {
+      tab.safeFocusNoticeId = null;
+      render();
+      setFocusMode("terminal");
+      elTerminal.focus({ preventScroll: true });
+      return;
+    }
+    render();
+  }
+
+  function beginEditFromReview(req, qIdx, triggerEvent) {
+    req.editBackup = {
+      qIdx,
+      selected: req.answers[qIdx].selected.slice(),
+      custom: req.answers[qIdx].custom
+    };
+    goToStep(req, qIdx, { returnToReview: true, triggerEvent });
+  }
+
+  function cancelEditFromReview(req, triggerEvent) {
+    if (req.editBackup) {
+      const b = req.editBackup;
+      req.answers[b.qIdx] = { selected: b.selected.slice(), custom: b.custom };
+      req.editBackup = null;
+    }
+    goToStep(req, "review", { returnToReview: false, triggerEvent });
+    announce("已取消修改並還原原回答");
+  }
+
+  function goToStep(req, nextStep, opts) {
+    const options = opts || {};
+    req.step = nextStep;
+    if (typeof options.returnToReview === "boolean") {
+      req.returnToReview = options.returnToReview;
+      if (!options.returnToReview) req.editBackup = null;
+    }
+    req.notice = options.notice || "";
+    state.enterGuardUntil = (options.armEnterGuard || nextStep === "review")
+      ? performance.now() + ENTER_GUARD_MS
+      : 0;
+    recordTransitionClick(options.triggerEvent);
+    render();
+    if (options.focus !== false) {
+      focusActivePanelTarget();
+    }
+  }
+
+  function advanceFromQuestion(req, currentIdx, triggerEvent, armEnterGuard) {
+    if (req.questions.length === 1) {
+      if (!isQuestionAnswered(req, 0)) {
+        req.notice = "請先選擇一項或輸入自訂答案。";
+        render();
+        return;
+      }
+      submitRequest(req, triggerEvent);
+      return;
+    }
+    if (req.returnToReview) {
+      const missing = firstUnansweredIndex(req);
+      if (missing !== -1) {
+        goToStep(req, missing, {
+          returnToReview: false,
+          triggerEvent,
+          armEnterGuard,
+          notice: "請先完成「" + req.questions[missing].name + "」再送出。"
+        });
+        return;
+      }
+      req.editBackup = null;
+      goToStep(req, "review", { returnToReview: false, triggerEvent, armEnterGuard: true });
+      return;
+    }
+    if (currentIdx < req.questions.length - 1) {
+      goToStep(req, currentIdx + 1, { triggerEvent, armEnterGuard });
+      return;
+    }
+    const missing = firstUnansweredIndex(req);
+    if (missing !== -1) {
+      goToStep(req, missing, {
+        returnToReview: false,
+        triggerEvent,
+        armEnterGuard,
+        notice: "還有題目未作答，已跳回「" + req.questions[missing].name + "」。"
+      });
+      return;
+    }
+    goToStep(req, "review", { returnToReview: false, triggerEvent, armEnterGuard: true });
+  }
+
+  function activateSingleOption(req, qIdx, optIdx, triggerEvent, armEnterGuard) {
+    const q = req.questions[qIdx];
+    const opt = q.options[optIdx];
+    if (!opt) return;
+    req.focusedOptionByStep[qIdx] = optIdx;
+    req.answers[qIdx].selected = [opt.id];
+    req.answers[qIdx].custom = "";
+    announce("已選擇 " + opt.label);
+    advanceFromQuestion(req, qIdx, triggerEvent, armEnterGuard);
+  }
+
+  function toggleMultiOption(req, qIdx, optIdx) {
+    const q = req.questions[qIdx];
+    const opt = q.options[optIdx];
+    if (!opt) return;
+    req.focusedOptionByStep[qIdx] = optIdx;
+    const list = req.answers[qIdx].selected;
+    const pos = list.indexOf(opt.id);
+    if (pos === -1) {
+      list.push(opt.id);
+      announce("已勾選 " + opt.label);
+    } else {
+      list.splice(pos, 1);
+      announce("已取消勾選 " + opt.label);
+    }
+    req.notice = "";
+    render();
+    const btn = elMainArea.querySelector('.option-card[data-opt-index="' + optIdx + '"]');
+    if (btn) {
+      btn.classList.add("is-kbd-focused");
+      btn.focus({ preventScroll: true });
+    }
+  }
+
+  function tryAdvanceMulti(req, qIdx, triggerEvent, includeOptIdx, armEnterGuard) {
+    if (typeof includeOptIdx === "number") {
+      const opt = req.questions[qIdx].options[includeOptIdx];
+      if (opt && !req.answers[qIdx].selected.includes(opt.id)) {
+        req.answers[qIdx].selected.push(opt.id);
+      }
+      req.focusedOptionByStep[qIdx] = includeOptIdx;
+    }
+    if (!isQuestionAnswered(req, qIdx)) {
+      req.notice = "請至少勾選一項，或輸入自訂答案。";
+      render();
+      const idx = req.focusedOptionByStep[qIdx] || 0;
+      const btn = elMainArea.querySelector('.option-card[data-opt-index="' + idx + '"]');
+      if (btn) {
+        btn.classList.add("is-kbd-focused");
+        btn.focus({ preventScroll: true });
+      }
+      return;
+    }
+    advanceFromQuestion(req, qIdx, triggerEvent, armEnterGuard);
+  }
+
+  function trySubmitCustom(req, qIdx, triggerEvent, armEnterGuard) {
+    const q = req.questions[qIdx];
+    const trimmed = req.answers[qIdx].custom.trim();
+    if (!q.multiple) {
+      if (!trimmed) return;
+      req.answers[qIdx].selected = [];
+      advanceFromQuestion(req, qIdx, triggerEvent, armEnterGuard);
+    } else {
+      tryAdvanceMulti(req, qIdx, triggerEvent, undefined, armEnterGuard);
+    }
+  }
+
+  function submitRequest(req, triggerEvent) {
+    if (!req || req.status !== "active" || req.delivered) return;
+    const missing = firstUnansweredIndex(req);
+    if (missing !== -1) {
+      beginEditFromReview(req, missing, triggerEvent);
+      req.notice = "「" + req.questions[missing].name + "」尚未作答，請補答後送出。";
+      render();
+      focusActivePanelTarget();
+      return;
+    }
+
+    req.delivered = true;
+    req.deliveryCount = 1;
+    req.status = "answered";
+    req.generation += 1;
+
+    const summaryLines = req.questions.map((q, idx) => ({
+      name: q.name,
+      value: formatAnswerSummary(req, idx)
+    }));
+    req.resultSummary = summaryLines;
+
+    const answeringTab = getTab(req.answeringTabId);
+    const originTab = getTab(req.originTabId);
+    const wasRouted = answeringTab && originTab && answeringTab.id !== originTab.id;
+
+    if (answeringTab) {
+      answeringTab.queue = answeringTab.queue.filter((id) => id !== req.id);
+    }
+    if (originTab) {
+      originTab.queue = originTab.queue.filter((id) => id !== req.id);
+      originTab.notices = originTab.notices.filter((n) => n.kind !== "return");
+      originTab.outcomeBanner = {
+        kind: "answered",
+        fromName: wasRouted && answeringTab ? answeringTab.name : originTab.name,
+        wasRouted,
+        summaryLines
+      };
+    }
+
+    if (wasRouted && originTab) {
+      state.consoleLastToast = "已送回「" + originTab.name + "」";
+      state.handledHistory.push({
+        originName: originTab.name,
+        kind: "answered",
+        summary: summaryLines.map((s) => s.name + "：" + s.value).join(" · ")
+      });
+    }
+
+    state.confirmForwardOpen = false;
+    state.replacementGuardUntil = performance.now() + REPLACEMENT_CLICK_GUARD_MS;
+    state.enterGuardUntil = performance.now() + ENTER_GUARD_MS;
+    recordTransitionClick(triggerEvent);
+
+    render();
+    if (answeringTab && getActiveRequest(answeringTab)) {
+      focusActivePanelTarget();
+    }
+    announce(wasRouted && originTab
+      ? "已將答案送回 " + originTab.name + "，並繼續下一件"
+      : "已完成作答並送回原分頁");
+  }
+
+  function renderTabs() {
+    elTabStrip.textContent = "";
+    const liveTabs = state.tabs.filter((t) => !t.closed);
+    const dupNames = getDuplicateNamesSet();
+
+    liveTabs.forEach((tab) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tab-chip" + (tab.id === state.activeTabId ? " active" : "");
+      btn.dataset.tabId = tab.id;
+      btn.setAttribute("aria-current", tab.id === state.activeTabId ? "page" : "false");
+
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "tab-name";
+      nameSpan.textContent = tab.name;
+      btn.appendChild(nameSpan);
+
+      // Show branch only when two tabs share the exact same name
+      if (dupNames.has(tab.name)) {
+        const dis = document.createElement("span");
+        dis.className = "tab-disambig";
+        dis.textContent = tab.branch;
+        btn.appendChild(dis);
+      }
+
+      if (isConsoleTab(tab)) {
+        const cBadge = document.createElement("span");
+        cBadge.className = "tab-badge console";
+        cBadge.textContent = "主控";
+        btn.appendChild(cBadge);
+      }
+
+      const waitingOriginReq = getOriginWaitingRequest(tab);
+      if (tab.queue.length > 0) {
+        const badge = document.createElement("span");
+        badge.className = "tab-badge waiting";
+        badge.textContent = tab.queue.length > 1 ? "待答 " + tab.queue.length : "待答";
+        btn.appendChild(badge);
+      } else if (waitingOriginReq) {
+        const badge = document.createElement("span");
+        badge.className = "tab-badge forwarded";
+        badge.textContent = "等待主控";
+        btn.appendChild(badge);
+      } else if (tab.outcomeBanner) {
+        const badge = document.createElement("span");
+        badge.className = "tab-badge " + (tab.outcomeBanner.kind === "dismissed" ? "dismissed" : "done");
+        badge.textContent = tab.outcomeBanner.kind === "dismissed" ? "已關閉" : "已回覆";
+        btn.appendChild(badge);
+      }
+
+      btn.addEventListener("click", () => {
+        if (state.activeTabId === tab.id) return;
+        state.confirmForwardOpen = false;
+        state.confirmError = "";
+        state.activeTabId = tab.id;
+        render();
+        if (tab.safeFocusNoticeId) {
+          focusActivePanelTarget();
+        } else if (getActiveRequest(tab) && state.focusTarget !== "terminal") {
+          focusActivePanelTarget();
+        }
+      });
+
+      elTabStrip.appendChild(btn);
+    });
+  }
+
+  function renderStatusSummary() {
+    const labelMap = {
+      active: "等待中",
+      answered: "已回覆",
+      dismissed: "已關閉",
+      cancelled: "已取消"
+    };
+    const parts = [];
+    const auth = state.requests["req-auth"];
+    const billing = state.requests["req-billing"];
+    if (auth) parts.push("登入工作頁：" + labelMap[auth.status]);
+    if (billing) parts.push("帳單工作頁：" + labelMap[billing.status]);
+    elStatusSummary.textContent = parts.join(" · ");
+  }
+
+  function renderSimButtonStates() {
+    const consoleRes = resolveWorkspaceConsole();
+    elSimRenameConsoleBtn.disabled = !consoleRes.tab;
+    elSimCloseConsoleBtn.disabled = !consoleRes.tab;
+    const auth = state.requests["req-auth"];
+    elSimCancelAuthBtn.disabled = !(auth && auth.status === "active");
+  }
+
+  function renderTerminal(tab) {
+    elTerminalPath.textContent = tab.path + " · " + tab.branch + " · " + tab.program;
+    elConsoleMetaSlot.textContent = "";
+
+    if (isConsoleTab(tab)) {
+      const pill = document.createElement("span");
+      pill.className = "console-pill";
+      pill.id = "console-pill";
+      pill.textContent = "工作區主控";
+      elConsoleMetaSlot.appendChild(pill);
+    } else {
+      const setBtn = document.createElement("button");
+      setBtn.type = "button";
+      setBtn.className = "set-console-btn";
+      setBtn.id = "set-console-btn";
+      setBtn.textContent = "設為工作區主控";
+      setBtn.addEventListener("click", () => designateConsole(tab));
+      elConsoleMetaSlot.appendChild(setBtn);
+    }
+
+    elTerminalLines.textContent = "";
+    tab.terminalLines.forEach((line) => {
+      const div = document.createElement("div");
+      div.className = "term-line";
+      const p = document.createElement("span");
+      p.className = line.cls;
+      p.textContent = line.prefix;
+      div.appendChild(p);
+      div.appendChild(document.createTextNode(line.text));
+      elTerminalLines.appendChild(div);
+    });
+
+    const statusLine = document.createElement("div");
+    const waitingOut = getOriginWaitingRequest(tab);
+    const activeReq = getActiveRequest(tab);
+
+    if (waitingOut) {
+      const dest = getTab(waitingOut.answeringTabId);
+      statusLine.className = "term-line term-muted";
+      statusLine.appendChild(document.createTextNode("  已在「" + (dest ? dest.name : "主控分頁") + "」等待回答…"));
+    } else if (tab.outcomeBanner) {
+      statusLine.className = tab.outcomeBanner.kind === "dismissed" ? "term-line term-muted" : "term-line term-ok";
+      statusLine.appendChild(document.createTextNode(
+        tab.outcomeBanner.kind === "dismissed" ? "  提問已關閉，未送出答案" : "✓ 已收到回答"
+      ));
+    } else if (activeReq) {
+      statusLine.className = "term-line term-wait";
+      statusLine.appendChild(document.createTextNode(
+        tab.queue.length > 1 ? "  下方有 " + tab.queue.length + " 件待答提問…" : "  等待在下方作答…"
+      ));
+    } else {
+      statusLine.className = "term-line term-muted";
+      statusLine.appendChild(document.createTextNode("  終端運作中"));
+    }
+
+    const cursor = document.createElement("span");
+    cursor.className = "term-cursor";
+    cursor.setAttribute("aria-hidden", "true");
+    statusLine.appendChild(cursor);
+    elTerminalLines.appendChild(statusLine);
+  }
+
+  function renderNotices(tab) {
+    elNoticeArea.textContent = "";
+    tab.notices.forEach((n) => {
+      const box = document.createElement("div");
+      box.className = "system-notice is-" + n.kind;
+      box.setAttribute("role", n.kind === "cancel" ? "alert" : "status");
+      if (n.focusHold) {
+        box.id = "safe-cancel-notice";
+        box.tabIndex = 0;
+        box.addEventListener("keydown", (e) => {
+          // Allow ⌘J / Ctrl+J to escape to next waiting panel, and Esc to return to terminal.
+          if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "j") {
+            return;
+          }
+          if (e.key === "Escape") {
+            return;
+          }
+          // Trap Tab, Enter (single or repeated), Space, digits, arrows while safe notice holds focus.
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.key === "Tab" || e.key === "Enter" || e.key === " ") {
+            announce("來源已取消，請按 Command 加 J 前往下一件，或按 Esc 回到終端");
+          }
+        });
+      } else if (n.kind === "return") {
+        box.id = "return-notice";
+      }
+
+      const body = document.createElement("div");
+      body.className = "system-notice-body";
+      body.appendChild(createSvgEl(svgWarn()));
+      const textWrap = document.createElement("div");
+      const titleEl = document.createElement("strong");
+      titleEl.textContent = n.title;
+      textWrap.appendChild(titleEl);
+      if (n.sub) {
+        const subEl = document.createElement("span");
+        subEl.className = "system-notice-sub";
+        subEl.textContent = n.sub;
+        textWrap.appendChild(subEl);
+      }
+      body.appendChild(textWrap);
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "notice-dismiss-btn";
+      closeBtn.textContent = "關閉通知";
+      closeBtn.addEventListener("click", () => dismissNotice(tab, n.id));
+
+      box.appendChild(body);
+      box.appendChild(closeBtn);
+      elNoticeArea.appendChild(box);
+    });
+  }
+
+  function renderMainArea(tab) {
+    elMainArea.textContent = "";
+    const waitingOut = getOriginWaitingRequest(tab);
+    const activeReq = getActiveRequest(tab);
+
+    // Compact read-only waiting card on origin tab
+    if (waitingOut && !activeReq) {
+      const destTab = getTab(waitingOut.answeringTabId);
+      const qPos = destTab ? destTab.queue.indexOf(waitingOut.id) + 1 : 1;
+      const qTotal = destTab ? destTab.queue.length : 1;
+
+      const card = document.createElement("section");
+      card.className = "origin-waiting-card";
+      card.id = "origin-waiting-card";
+      card.setAttribute("aria-label", "提問已送至主控分頁");
+
+      const main = document.createElement("div");
+      main.className = "origin-waiting-main";
+      const icon = document.createElement("span");
+      icon.className = "origin-waiting-icon";
+      icon.innerHTML = svgForward();
+
+      const textWrap = document.createElement("div");
+      const title = document.createElement("div");
+      title.className = "origin-waiting-title";
+      const titleTxt = document.createElement("span");
+      titleTxt.textContent = "已送至「" + (destTab ? destTab.name : "主控分頁") + "」等待回答";
+      title.appendChild(titleTxt);
+
+      const posPill = document.createElement("span");
+      posPill.className = "origin-pill";
+      posPill.textContent = qTotal > 1 ? "第 " + qPos + " / " + qTotal + " 件" : "第 1 件";
+      title.appendChild(posPill);
+
+      const sub = document.createElement("div");
+      sub.className = "origin-waiting-sub";
+      sub.textContent = "完成後只會回傳給這個分頁；若主控關閉，提問與草稿會退回這裡。";
+      textWrap.appendChild(title);
+      textWrap.appendChild(sub);
+      main.appendChild(icon);
+      main.appendChild(textWrap);
+
+      const jumpBtn = document.createElement("button");
+      jumpBtn.type = "button";
+      jumpBtn.className = "btn-secondary";
+      jumpBtn.id = "jump-console-btn";
+      jumpBtn.textContent = "前往主控作答";
+      jumpBtn.addEventListener("click", () => {
+        if (destTab && !destTab.closed) {
+          state.activeTabId = destTab.id;
+          render();
+          focusActivePanelTarget();
+        }
+      });
+
+      card.appendChild(main);
+      card.appendChild(jumpBtn);
+      elMainArea.appendChild(card);
+      return;
+    }
+
+    // No active question on this tab
+    if (!activeReq) {
+      if (isConsoleTab(tab) && state.handledHistory.length > 0) {
+        const wrap = document.createElement("section");
+        wrap.className = "received-card";
+        wrap.id = "console-all-done";
+        const left = document.createElement("div");
+        const title = document.createElement("div");
+        title.className = "received-title";
+        title.textContent = "待答已清空 — 已處理 " + state.handledHistory.length + " 件提問";
+        const sub = document.createElement("div");
+        sub.className = "received-sub";
+        sub.textContent = state.handledHistory.map((h) => h.originName + "（" + h.summary + "）").join("  ｜  ");
+        left.appendChild(title);
+        left.appendChild(sub);
+        wrap.appendChild(left);
+        elMainArea.appendChild(wrap);
+        return;
+      }
+
+      if (tab.outcomeBanner) {
+        const b = tab.outcomeBanner;
+        const wrap = document.createElement("section");
+        wrap.className = "received-card" + (b.kind === "dismissed" ? " is-dismissed" : "");
+        const left = document.createElement("div");
+        const title = document.createElement("div");
+        title.className = "received-title";
+        title.textContent = b.kind === "dismissed"
+          ? "這份提問已被關閉，未送出答案"
+          : (b.wasRouted ? "已收到來自「" + b.fromName + "」的回答" : "已完成作答");
+        left.appendChild(title);
+        if (b.summaryLines && b.summaryLines.length > 0) {
+          const sub = document.createElement("div");
+          sub.className = "received-sub";
+          sub.textContent = b.summaryLines.map((s) => s.name + "：" + s.value).join(" · ");
+          left.appendChild(sub);
+        }
+        wrap.appendChild(left);
+        elMainArea.appendChild(wrap);
+        return;
+      }
+
+      const idle = document.createElement("div");
+      idle.className = "idle-panel";
+      idle.textContent = isConsoleTab(tab)
+        ? "目前沒有待答提問。其他工作分頁發問時會自動排進這裡。"
+        : "目前沒有待答提問。按 ⌘J 可前往下一個待答面板。";
+      elMainArea.appendChild(idle);
+      return;
+    }
+
+    // Active question panel
+    const originTab = getTab(activeReq.originTabId);
+    const isRoutedHere = originTab && originTab.id !== tab.id;
+    const isHereConsole = isConsoleTab(tab);
+
+    const panel = document.createElement("section");
+    panel.className = "question-panel" +
+      ((state.focusTarget === "panel" || state.focusTarget === "confirm") ? " is-panel-focused" : "") +
+      (tab.safeFocusNoticeId ? " is-locked" : "");
+    panel.id = "question-panel";
+    panel.setAttribute("aria-label", isRoutedHere ? "主控集中作答面板" : "分頁提問面板");
+
+    // Clean single header row (zero redundant title lines, NO re-forward in console)
+    const header = document.createElement("div");
+    header.className = "panel-header";
+
+    const headerLeft = document.createElement("div");
+    headerLeft.className = "panel-header-left";
+    const icon = document.createElement("span");
+    icon.className = "source-icon";
+    icon.innerHTML = svgHelp();
+    headerLeft.appendChild(icon);
+
+    if (isRoutedHere || (isHereConsole && tab.queue.length > 1)) {
+      const countBadge = document.createElement("span");
+      countBadge.className = "queue-count-badge";
+      countBadge.id = "queue-count-badge";
+      countBadge.textContent = "待答 1 / " + tab.queue.length;
+      headerLeft.appendChild(countBadge);
+    }
+
+    if (isRoutedHere) {
+      const srcBadge = document.createElement("span");
+      srcBadge.className = "source-origin-badge";
+      srcBadge.id = "source-origin-badge";
+      srcBadge.textContent = "來自 " + originTab.name;
+      headerLeft.appendChild(srcBadge);
+
+      if (tab.queue.length > 1) {
+        const nextReq = state.requests[tab.queue[1]];
+        const nextOrigin = nextReq ? getTab(nextReq.originTabId) : null;
+        if (nextOrigin) {
+          const nextPrev = document.createElement("span");
+          nextPrev.className = "queue-next-preview";
+          nextPrev.id = "queue-next-preview";
+          nextPrev.textContent = "下一件：" + nextOrigin.name;
+          headerLeft.appendChild(nextPrev);
+        }
+      } else if (state.consoleLastToast) {
+        const toast = document.createElement("span");
+        toast.className = "queue-last-toast";
+        toast.textContent = "✓ " + state.consoleLastToast;
+        headerLeft.appendChild(toast);
+      }
+    } else {
+      const sTitle = document.createElement("span");
+      sTitle.className = "source-title";
+      sTitle.textContent = tab.name + " 提問";
+      headerLeft.appendChild(sTitle);
+    }
+
+    const headerRight = document.createElement("div");
+    headerRight.className = "header-right";
+
+    const consoleRes = resolveWorkspaceConsole();
+    if (!isHereConsole && !isRoutedHere && consoleRes.tab) {
+      const fwdBtn = document.createElement("button");
+      fwdBtn.type = "button";
+      fwdBtn.className = "forward-console-btn";
+      fwdBtn.id = "forward-console-btn";
+      fwdBtn.appendChild(createSvgEl(svgForward()));
+      const lbl = document.createElement("span");
+      lbl.textContent = "轉交至主控";
+      fwdBtn.appendChild(lbl);
+      fwdBtn.addEventListener("click", () => {
+        if (tab.safeFocusNoticeId) return;
+        if (state.confirmForwardOpen) closeForwardConfirm(true);
+        else openForwardConfirm(activeReq);
+      });
+      headerRight.appendChild(fwdBtn);
+    }
+
+    const dismissBtn = document.createElement("button");
+    dismissBtn.type = "button";
+    dismissBtn.className = "dismiss-question-btn";
+    dismissBtn.id = "dismiss-question-btn";
+    dismissBtn.setAttribute("aria-label", "關閉這份問題");
+    dismissBtn.textContent = "關閉";
+    dismissBtn.addEventListener("click", (e) => {
+      if (tab.safeFocusNoticeId || isBlockedClick(e)) return;
+      dismissRequest(activeReq, e);
+    });
+    headerRight.appendChild(dismissBtn);
+
+    header.appendChild(headerLeft);
+    header.appendChild(headerRight);
+    panel.appendChild(header);
+
+    // Console-only manual forward confirmation box
+    if (state.confirmForwardOpen && state.confirmForReqId === activeReq.id) {
+      const box = document.createElement("div");
+      box.className = "forward-confirm-box";
+      box.id = "forward-confirm-box";
+      box.tabIndex = 0;
+      box.setAttribute("role", "dialog");
+      box.setAttribute("aria-label", "確認轉交至工作區主控");
+
+      const title = document.createElement("div");
+      title.className = "forward-confirm-title";
+      title.textContent = "將這份提問與草稿轉交到這個工作區的主控分頁？";
+      box.appendChild(title);
+
+      if (state.confirmError) {
+        const err = document.createElement("div");
+        err.className = "inline-notice";
+        err.textContent = state.confirmError;
+        box.appendChild(err);
+      } else if (consoleRes.tab) {
+        const targetInfo = document.createElement("div");
+        targetInfo.className = "forward-confirm-target";
+        targetInfo.textContent = WORKSPACE_NAME + " · " + consoleRes.tab.name + "（" + consoleRes.tab.branch + "）";
+        box.appendChild(targetInfo);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "forward-confirm-actions";
+      const note = document.createElement("span");
+      note.className = "forward-confirm-note";
+      note.textContent = "Enter 確認轉交 · Esc 取消並保留草稿";
+      const btnGroup = document.createElement("div");
+      btnGroup.style.display = "flex";
+      btnGroup.style.gap = "6px";
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn-ghost";
+      cancelBtn.style.height = "30px";
+      cancelBtn.textContent = "取消";
+      cancelBtn.addEventListener("click", () => closeForwardConfirm(true));
+
+      const okBtn = document.createElement("button");
+      okBtn.type = "button";
+      okBtn.className = "btn-primary";
+      okBtn.id = "confirm-forward-btn";
+      okBtn.style.height = "30px";
+      okBtn.disabled = Boolean(state.confirmError);
+      okBtn.textContent = "確認轉交至主控";
+      okBtn.addEventListener("click", confirmForwardToConsole);
+
+      btnGroup.appendChild(cancelBtn);
+      btnGroup.appendChild(okBtn);
+      actions.appendChild(note);
+      actions.appendChild(btnGroup);
+      box.appendChild(actions);
+
+      box.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          closeForwardConfirm(true);
+        } else if (e.key === "Enter" && !state.confirmError) {
+          e.preventDefault();
+          e.stopPropagation();
+          confirmForwardToConsole();
+        }
+      });
+
+      panel.appendChild(box);
+    }
+
+    // Step pills row for multi-question flows
+    if (activeReq.questions.length > 1) {
+      const stepBar = document.createElement("div");
+      stepBar.className = "step-bar";
+      const progressWrap = document.createElement("div");
+      progressWrap.className = "progress-wrap";
+      const progressText = document.createElement("span");
+      progressText.className = "step-progress-text";
+      progressText.textContent = typeof activeReq.step === "number"
+        ? (activeReq.step + 1) + " / " + activeReq.questions.length
+        : "檢查";
+      progressWrap.appendChild(progressText);
+
+      const stepTabs = document.createElement("nav");
+      stepTabs.className = "step-tabs";
+      stepTabs.id = "step-tabs";
+      stepTabs.setAttribute("aria-label", "題目步驟");
+
+      activeReq.questions.forEach((q, idx) => {
+        const pill = document.createElement("button");
+        pill.type = "button";
+        pill.className = "step-pill";
+        const isCurrent = activeReq.step === idx;
+        const isAnswered = isQuestionAnswered(activeReq, idx);
+        if (isCurrent) pill.classList.add("is-current");
+        if (isAnswered) pill.classList.add("is-answered");
+        pill.dataset.stepIndex = String(idx);
+        pill.setAttribute("aria-current", isCurrent ? "step" : "false");
+
+        if (isAnswered && !isCurrent) {
+          const chk = document.createElement("span");
+          chk.className = "step-check";
+          chk.innerHTML = svgCheck(13);
+          pill.appendChild(chk);
+        } else {
+          const num = document.createElement("span");
+          num.className = "step-num";
+          num.textContent = String(idx + 1);
+          pill.appendChild(num);
+        }
+        const nSpan = document.createElement("span");
+        nSpan.textContent = q.name;
+        pill.appendChild(nSpan);
+
+        pill.disabled = activeReq.returnToReview && !isCurrent;
+        pill.addEventListener("click", (e) => {
+          if (tab.safeFocusNoticeId || isBlockedClick(e) || activeReq.returnToReview) return;
+          if (activeReq.step === "review") beginEditFromReview(activeReq, idx, e);
+          else goToStep(activeReq, idx, { returnToReview: false, triggerEvent: e });
+        });
+        stepTabs.appendChild(pill);
+      });
+
+      progressWrap.appendChild(stepTabs);
+      stepBar.appendChild(progressWrap);
+      panel.appendChild(stepBar);
+    }
+
+    const stage = document.createElement("div");
+    stage.className = "panel-stage";
+    stage.id = "panel-stage";
+    if (typeof activeReq.step === "number") {
+      renderQuestionStage(stage, tab, activeReq, activeReq.step);
+    } else if (activeReq.step === "review") {
+      renderReviewStage(stage, tab, activeReq);
+    }
+    panel.appendChild(stage);
+    elMainArea.appendChild(panel);
+  }
+
+  function unlockNoticeByIntentionalClick(tab) {
+    if (tab.safeFocusNoticeId && performance.now() >= state.replacementGuardUntil) {
+      tab.safeFocusNoticeId = null;
+      return true;
+    }
+    return false;
+  }
+
+  function renderQuestionStage(stage, tab, req, qIdx) {
+    const q = req.questions[qIdx];
+    const ans = req.answers[qIdx];
+    const hasCustom = ans.custom.trim().length > 0;
+    const isSingle = !q.multiple;
+    const isLastQ = qIdx === req.questions.length - 1;
+    const capturedGen = req.generation;
+
+    const topBlock = document.createElement("div");
+    topBlock.style.display = "flex";
+    topBlock.style.flexDirection = "column";
+    topBlock.style.gap = "11px";
+
+    const heading = document.createElement("div");
+    heading.className = "question-heading";
+    const h2 = document.createElement("h2");
+    h2.className = "question-title";
+    h2.textContent = q.question;
+    const hint = document.createElement("div");
+    hint.className = "question-hint";
+    if (isSingle) {
+      if (req.questions.length === 1) hint.textContent = "點選或按 Enter 立即回覆";
+      else if (req.returnToReview) hint.textContent = "點選或按 Enter 修改並回到檢查";
+      else if (isLastQ) hint.textContent = "點選或按 Enter 選取並前往檢查";
+      else hint.textContent = "點選或按 Enter 選取並前往下一題";
+    } else {
+      hint.textContent = req.returnToReview
+        ? "按空白鍵或點選可複選，Enter 選取並回到檢查"
+        : "按空白鍵或點選可複選，Enter 選取並前往下一題";
+    }
+    heading.appendChild(h2);
+    heading.appendChild(hint);
+    topBlock.appendChild(heading);
+
+    if (req.notice) {
+      const noticeEl = document.createElement("div");
+      noticeEl.className = "inline-notice";
+      noticeEl.setAttribute("role", "status");
+      noticeEl.appendChild(createSvgEl(svgWarn()));
+      const noticeTxt = document.createElement("span");
+      noticeTxt.textContent = req.notice;
+      noticeEl.appendChild(noticeTxt);
+      topBlock.appendChild(noticeEl);
+    }
+
+    const grid = document.createElement("div");
+    grid.className = "options-grid";
+    grid.setAttribute("role", isSingle ? "radiogroup" : "group");
+    grid.setAttribute("aria-label", q.question);
+
+    q.options.forEach((opt, optIdx) => {
+      const isSelected = ans.selected.includes(opt.id) && (q.multiple || !hasCustom);
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "option-card" + (isSelected ? " is-selected" : "");
+      card.setAttribute("role", isSingle ? "radio" : "checkbox");
+      card.setAttribute("aria-checked", isSelected ? "true" : "false");
+      card.dataset.optIndex = String(optIdx);
+
+      const kbdEl = document.createElement("kbd");
+      kbdEl.className = "option-kbd";
+      kbdEl.setAttribute("aria-hidden", "true");
+      kbdEl.textContent = String(optIdx + 1);
+      card.appendChild(kbdEl);
+
+      const contentEl = document.createElement("span");
+      contentEl.className = "option-content";
+      const topEl = document.createElement("span");
+      topEl.className = "option-top";
+      const labelEl = document.createElement("span");
+      labelEl.className = "option-label";
+      labelEl.textContent = opt.label;
+      topEl.appendChild(labelEl);
+
+      if (opt.recommended) {
+        const rec = document.createElement("span");
+        rec.className = "badge-recommended";
+        rec.textContent = "建議";
+        topEl.appendChild(rec);
+      }
+      if (isSingle && isSelected) {
+        const selTag = document.createElement("span");
+        selTag.className = "badge-selected-tag";
+        selTag.textContent = "已選";
+        topEl.appendChild(selTag);
+      }
+
+      const descEl = document.createElement("span");
+      descEl.className = "option-desc";
+      descEl.textContent = opt.description;
+      contentEl.appendChild(topEl);
+      contentEl.appendChild(descEl);
+      card.appendChild(contentEl);
+
+      const trailEl = document.createElement("span");
+      trailEl.className = "option-trail";
+      if (isSingle) {
+        if (isSelected) {
+          const chk = document.createElement("span");
+          chk.className = "option-check-icon";
+          chk.innerHTML = svgCheck(15);
+          trailEl.appendChild(chk);
+        }
+        const cue = document.createElement("span");
+        cue.className = "enter-cue";
+        cue.setAttribute("aria-hidden", "true");
+        cue.textContent = "↵";
+        trailEl.appendChild(cue);
+      } else {
+        const chk = document.createElement("span");
+        chk.className = "option-check-icon" + (isSelected ? "" : " unchecked");
+        chk.innerHTML = svgCheckbox(isSelected);
+        trailEl.appendChild(chk);
+      }
+      card.appendChild(trailEl);
+
+      card.addEventListener("focus", () => {
+        if (state.confirmForwardOpen || tab.safeFocusNoticeId) return;
+        req.focusedOptionByStep[qIdx] = optIdx;
+        setFocusMode("panel");
+        grid.querySelectorAll(".option-card").forEach((c) => {
+          c.classList.toggle("is-kbd-focused", c === card);
+        });
+      });
+
+      card.addEventListener("blur", () => card.classList.remove("is-kbd-focused"));
+
+      card.addEventListener("keydown", (e) => {
+        if (tab.safeFocusNoticeId || isActionStale(req.id, capturedGen)) {
+          e.preventDefault();
+          return;
+        }
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          clearEnterGuard();
+          const nextBtn = grid.querySelector('.option-card[data-opt-index="' + ((optIdx + 1) % q.options.length) + '"]');
+          if (nextBtn) nextBtn.focus();
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          clearEnterGuard();
+          const prevBtn = grid.querySelector('.option-card[data-opt-index="' + ((optIdx - 1 + q.options.length) % q.options.length) + '"]');
+          if (prevBtn) prevBtn.focus();
+          return;
+        }
+        if (e.key === " ") {
+          e.preventDefault();
+          if (e.repeat) return;
+          if (isSingle) {
+            if (!isEnterGuarded()) activateSingleOption(req, qIdx, optIdx, null, true);
+          } else {
+            clearEnterGuard();
+            toggleMultiOption(req, qIdx, optIdx);
+          }
+          return;
+        }
+        if (e.key === "Enter") {
+          e.preventDefault();
+          if (e.repeat || isEnterGuarded()) return;
+          if (isSingle) activateSingleOption(req, qIdx, optIdx, null, true);
+          else tryAdvanceMulti(req, qIdx, null, optIdx, true);
+        }
+      });
+
+      card.addEventListener("click", (e) => {
+        if (tab.safeFocusNoticeId) {
+          if (unlockNoticeByIntentionalClick(tab)) {
+            render();
+            focusActivePanelTarget({ unlockNotice: true });
+          }
+          return;
+        }
+        if (isActionStale(req.id, capturedGen) || isBlockedClick(e)) return;
+        setFocusMode("panel");
+        if (isSingle) activateSingleOption(req, qIdx, optIdx, e, false);
+        else toggleMultiOption(req, qIdx, optIdx);
+      });
+
+      grid.appendChild(card);
+    });
+
+    topBlock.appendChild(grid);
+    stage.appendChild(topBlock);
+
+    const actions = document.createElement("div");
+    actions.className = "panel-actions";
+
+    if (qIdx > 0 && !req.returnToReview) {
+      const backBtn = document.createElement("button");
+      backBtn.type = "button";
+      backBtn.className = "btn-ghost";
+      backBtn.textContent = "上一題";
+      backBtn.addEventListener("click", (e) => {
+        if (!tab.safeFocusNoticeId && !isActionStale(req.id, capturedGen)) goToStep(req, qIdx - 1, { triggerEvent: e });
+      });
+      actions.appendChild(backBtn);
+    } else if (req.returnToReview) {
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn-ghost";
+      cancelBtn.textContent = "取消修改";
+      cancelBtn.addEventListener("click", (e) => {
+        if (!tab.safeFocusNoticeId && !isActionStale(req.id, capturedGen)) cancelEditFromReview(req, e);
+      });
+      actions.appendChild(cancelBtn);
+    }
+
+    const inputWrap = document.createElement("div");
+    inputWrap.className = "custom-input-wrap";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "custom-input" + (isSingle && hasCustom ? " has-value" : "");
+    input.id = "custom-answer-input";
+    input.maxLength = MAX_CUSTOM_LEN;
+    input.value = ans.custom;
+    input.setAttribute("aria-label", isSingle ? "自訂答案（替代單選）" : "補充自訂答案（與多選併用）");
+    input.placeholder = isSingle ? "或輸入自訂答案（替代選項）" : "或補充自訂答案";
+
+    let inlineSubmitBtn = null;
+    if (isSingle) {
+      inlineSubmitBtn = document.createElement("button");
+      inlineSubmitBtn.type = "button";
+      inlineSubmitBtn.className = "custom-inline-submit";
+      const lbl = document.createElement("span");
+      lbl.textContent = "使用";
+      const kbd = document.createElement("span");
+      kbd.className = "btn-kbd-hint";
+      kbd.textContent = "↵";
+      inlineSubmitBtn.appendChild(lbl);
+      inlineSubmitBtn.appendChild(kbd);
+      inlineSubmitBtn.hidden = !hasCustom;
+      inlineSubmitBtn.addEventListener("click", (e) => {
+        if (!tab.safeFocusNoticeId && !isActionStale(req.id, capturedGen) && !isBlockedClick(e)) {
+          trySubmitCustom(req, qIdx, e, false);
+        }
+      });
+    }
+
+    input.addEventListener("compositionstart", () => { state.imeComposing = true; });
+    input.addEventListener("compositionend", () => {
+      state.imeComposing = false;
+      state.imeEndedAt = performance.now();
+    });
+    input.addEventListener("input", () => {
+      if (tab.safeFocusNoticeId || isActionStale(req.id, capturedGen)) return;
+      if (input.value.length > MAX_CUSTOM_LEN) input.value = input.value.slice(0, MAX_CUSTOM_LEN);
+      req.answers[qIdx].custom = input.value;
+      const trimmed = input.value.trim();
+      if (isSingle) {
+        if (trimmed && req.answers[qIdx].selected.length > 0) {
+          req.answers[qIdx].selected = [];
+          grid.querySelectorAll(".option-card").forEach((c) => {
+            c.classList.remove("is-selected");
+            c.setAttribute("aria-checked", "false");
+            const tag = c.querySelector(".badge-selected-tag");
+            if (tag) tag.remove();
+            const chk = c.querySelector(".option-check-icon");
+            if (chk) chk.remove();
+          });
+        }
+        if (inlineSubmitBtn) {
+          inlineSubmitBtn.hidden = !trimmed;
+          input.classList.toggle("has-value", Boolean(trimmed));
+        }
+      } else {
+        const count = countMultiAnswers(req, qIdx);
+        const countEl = document.getElementById("multi-count-text");
+        const nextBtn = document.getElementById("multi-next-btn");
+        if (countEl) countEl.textContent = count > 0 ? "已選 " + count + " 項" : "尚未選擇";
+        if (nextBtn) nextBtn.disabled = count === 0;
+      }
+    });
+    input.addEventListener("keydown", (e) => {
+      if (tab.safeFocusNoticeId || isActionStale(req.id, capturedGen)) {
+        e.preventDefault();
+        return;
+      }
+      if (e.key === "Enter") {
+        if (e.isComposing || state.imeComposing || e.keyCode === 229 || (performance.now() - state.imeEndedAt < 60)) return;
+        e.preventDefault();
+        if (!e.repeat && !isEnterGuarded()) trySubmitCustom(req, qIdx, null, true);
+      }
+    });
+
+    inputWrap.appendChild(input);
+    if (inlineSubmitBtn) inputWrap.appendChild(inlineSubmitBtn);
+    actions.appendChild(inputWrap);
+
+    if (!isSingle) {
+      const count = countMultiAnswers(req, qIdx);
+      const countEl = document.createElement("span");
+      countEl.className = "action-meta";
+      countEl.id = "multi-count-text";
+      countEl.textContent = count > 0 ? "已選 " + count + " 項" : "尚未選擇";
+      actions.appendChild(countEl);
+
+      const nextBtn = document.createElement("button");
+      nextBtn.type = "button";
+      nextBtn.className = "btn-primary";
+      nextBtn.id = "multi-next-btn";
+      nextBtn.disabled = count === 0;
+      const nextLbl = document.createElement("span");
+      nextLbl.textContent = req.returnToReview ? "回到檢查" : (isLastQ ? "前往檢查" : "下一題");
+      const nextKbd = document.createElement("span");
+      nextKbd.className = "btn-kbd-hint";
+      nextKbd.textContent = "↵";
+      nextBtn.appendChild(nextLbl);
+      nextBtn.appendChild(nextKbd);
+      nextBtn.addEventListener("click", (e) => {
+        if (!tab.safeFocusNoticeId && !isActionStale(req.id, capturedGen) && !isBlockedClick(e)) {
+          tryAdvanceMulti(req, qIdx, e, undefined, false);
+        }
+      });
+      actions.appendChild(nextBtn);
+    }
+
+    stage.appendChild(actions);
+  }
+
+  function renderReviewStage(stage, tab, req) {
+    const capturedGen = req.generation;
+    const originTab = getTab(req.originTabId);
+    const isRouted = originTab && originTab.id !== req.answeringTabId;
+
+    const topBlock = document.createElement("div");
+    topBlock.style.display = "flex";
+    topBlock.style.flexDirection = "column";
+    topBlock.style.gap = "11px";
+
+    const heading = document.createElement("div");
+    heading.className = "question-heading";
+    const h2 = document.createElement("h2");
+    h2.className = "question-title";
+    h2.textContent = isRouted
+      ? "送回「" + originTab.name + "」這 " + req.questions.length + " 題的回答？"
+      : "送出這 " + req.questions.length + " 題的回答？";
+    const hint = document.createElement("div");
+    hint.className = "question-hint";
+    hint.textContent = "點任一列可修改；送出後只會回覆原分頁一次";
+    heading.appendChild(h2);
+    heading.appendChild(hint);
+    topBlock.appendChild(heading);
+
+    const list = document.createElement("div");
+    list.className = "review-list";
+    list.setAttribute("aria-label", "回答總覽");
+
+    req.questions.forEach((q, idx) => {
+      const summary = formatAnswerSummary(req, idx);
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "review-row";
+      row.dataset.reviewIndex = String(idx);
+
+      const qWrap = document.createElement("span");
+      qWrap.className = "review-q";
+      const qName = document.createElement("span");
+      qName.className = "review-q-name";
+      qName.textContent = (idx + 1) + ". " + q.name;
+      const qText = document.createElement("span");
+      qText.className = "review-q-text";
+      qText.textContent = q.question;
+      qWrap.appendChild(qName);
+      qWrap.appendChild(qText);
+
+      const aWrap = document.createElement("span");
+      aWrap.className = "review-a-wrap";
+      const aVal = document.createElement("span");
+      aVal.className = "review-a" + (summary ? "" : " is-missing");
+      aVal.textContent = summary || "尚未作答";
+      const editCue = document.createElement("span");
+      editCue.className = "review-edit-cue";
+      editCue.appendChild(createSvgEl(svgEdit()));
+      const editTxt = document.createElement("span");
+      editTxt.textContent = "修改";
+      editCue.appendChild(editTxt);
+      aWrap.appendChild(aVal);
+      aWrap.appendChild(editCue);
+
+      row.appendChild(qWrap);
+      row.appendChild(aWrap);
+      row.addEventListener("click", (e) => {
+        if (!tab.safeFocusNoticeId && !isActionStale(req.id, capturedGen) && !isBlockedClick(e)) {
+          beginEditFromReview(req, idx, e);
+        }
+      });
+      list.appendChild(row);
+    });
+
+    topBlock.appendChild(list);
+    stage.appendChild(topBlock);
+
+    const actions = document.createElement("div");
+    actions.className = "panel-actions";
+    const backBtn = document.createElement("button");
+    backBtn.type = "button";
+    backBtn.className = "btn-ghost";
+    backBtn.textContent = "上一題";
+    backBtn.addEventListener("click", (e) => {
+      if (!tab.safeFocusNoticeId && !isActionStale(req.id, capturedGen)) {
+        goToStep(req, req.questions.length - 1, { returnToReview: false, triggerEvent: e });
+      }
+    });
+
+    const spacer = document.createElement("span");
+    spacer.className = "spacer";
+
+    const submitBtn = document.createElement("button");
+    submitBtn.type = "button";
+    submitBtn.className = "btn-primary";
+    submitBtn.id = "submit-answers-btn";
+    const subLbl = document.createElement("span");
+    subLbl.textContent = isRouted ? "送回 " + originTab.name : "送出答案";
+    const subKbd = document.createElement("span");
+    subKbd.className = "btn-kbd-hint";
+    subKbd.textContent = "↵";
+    submitBtn.appendChild(subLbl);
+    submitBtn.appendChild(subKbd);
+    submitBtn.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        if (!tab.safeFocusNoticeId && !e.repeat && !isEnterGuarded() && !isActionStale(req.id, capturedGen)) {
+          submitRequest(req, null);
+        }
+      }
+    });
+    submitBtn.addEventListener("click", (e) => {
+      if (!tab.safeFocusNoticeId && !isActionStale(req.id, capturedGen) && !isBlockedClick(e)) {
+        submitRequest(req, e);
+      }
+    });
+
+    actions.appendChild(backBtn);
+    actions.appendChild(spacer);
+    actions.appendChild(submitBtn);
+    stage.appendChild(actions);
+  }
+
+  function renderShortcuts(tab) {
+    elShortcutGroup.textContent = "";
+    const req = getActiveRequest(tab);
+    let items;
+    if (state.confirmForwardOpen) {
+      items = [
+        { keys: ["Enter"], text: "確認轉交至主控" },
+        { keys: ["Esc"], text: "取消並保留草稿" }
+      ];
+    } else if (tab.safeFocusNoticeId) {
+      items = [
+        { keys: ["⌘J"], text: "前往下一件" },
+        { keys: ["Esc"], text: "回終端" }
+      ];
+    } else if (req && typeof req.step === "number") {
+      const q = req.questions[req.step];
+      const canSwitchStep = req.questions.length > 1 && !req.returnToReview;
+      items = q.multiple
+        ? [
+            { keys: ["↑", "↓"], text: "選項" },
+            { keys: ["Space"], text: "勾選" },
+            { keys: ["Enter"], text: "前進" },
+            ...(canSwitchStep ? [{ keys: ["←", "→"], text: "切題" }] : []),
+            { keys: ["Esc"], text: "終端" },
+            { keys: ["⌘J"], text: "待答面板" }
+          ]
+        : [
+            { keys: ["↑", "↓"], text: "選項" },
+            { keys: ["1", "3"], dash: true, text: "定位" },
+            { keys: ["Enter"], text: req.questions.length === 1 ? "回覆" : "選取並前進" },
+            ...(canSwitchStep ? [{ keys: ["←", "→"], text: "切題" }] : []),
+            { keys: ["Esc"], text: "終端" },
+            { keys: ["⌘J"], text: "待答面板" }
+          ];
+    } else {
+      items = [
+        { keys: ["⌘J"], text: "跳到待答分頁" },
+        { keys: ["Esc"], text: "終端" }
+      ];
+    }
+
+    items.forEach((item) => {
+      const span = document.createElement("span");
+      span.className = "shortcut-item";
+      item.keys.forEach((k, i) => {
+        if (i > 0 && item.dash) span.appendChild(document.createTextNode("–"));
+        const kbd = document.createElement("kbd");
+        kbd.textContent = k;
+        span.appendChild(kbd);
+      });
+      const lbl = document.createElement("span");
+      lbl.textContent = item.text;
+      span.appendChild(lbl);
+      elShortcutGroup.appendChild(span);
+    });
+  }
+
+  function render() {
+    const tab = getActiveTab();
+    if (!tab) return;
+    renderTabs();
+    renderSimButtonStates();
+    renderStatusSummary();
+    renderTerminal(tab);
+    renderNotices(tab);
+    renderMainArea(tab);
+    renderShortcuts(tab);
+    setFocusMode(state.focusTarget);
+  }
+
+  function loadScenario(factory) {
+    state = factory();
+    render();
+    focusActivePanelTarget();
+  }
+
+  elTerminal.addEventListener("focusin", () => setFocusMode("terminal"));
+  elTerminal.addEventListener("mousedown", (e) => {
+    if (!e.target.closest("#return-question-btn") && !e.target.closest("#set-console-btn")) {
+      setFocusMode("terminal");
+    }
+  });
+  elReturnQuestionBtn.addEventListener("click", () => focusActivePanelTarget({ unlockNotice: true }));
+
+  elSimResetDefaultBtn.addEventListener("click", () => loadScenario(makeScenarioDefault));
+  elSimNoConsoleBtn.addEventListener("click", () => loadScenario(makeScenarioNoConsole));
+  elSimAmbiguousBtn.addEventListener("click", () => loadScenario(makeScenarioAmbiguous));
+  elSimConsoleSelfBtn.addEventListener("click", () => loadScenario(makeScenarioConsoleSelf));
+  elSimRenameConsoleBtn.addEventListener("click", renameConsoleDemo);
+  elSimCloseConsoleBtn.addEventListener("click", simulateCloseConsole);
+  elSimCancelAuthBtn.addEventListener("click", simulateCancelAuthRequest);
+  elSimInvalidToBtn.addEventListener("click", simulateInvalidTo);
+
+  document.addEventListener("keydown", (e) => {
+    // ⌘J always unlocks safe cancel notice and jumps straight to the next waiting answering panel
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "j") {
+      e.preventDefault();
+      jumpToNextWaitingPanel();
+      return;
+    }
+
+    const active = document.activeElement;
+    if (active && elTerminal.contains(active)) return;
+
+    const tab = getActiveTab();
+    if (!tab) return;
+
+    if (e.key === "Escape") {
+      if (e.isComposing || state.imeComposing) return;
+      if (state.confirmForwardOpen) {
+        e.preventDefault();
+        closeForwardConfirm(true);
+        return;
+      }
+      e.preventDefault();
+      focusTerminal();
+      return;
+    }
+
+    // Strict notice focus lock: trap Tab and swallow Enter (even repeated), Space, digits, arrows
+    if (tab.safeFocusNoticeId) {
+      e.preventDefault();
+      e.stopPropagation();
+      const noticeEl = document.getElementById("safe-cancel-notice");
+      if (noticeEl && document.activeElement !== noticeEl) {
+        noticeEl.focus({ preventScroll: true });
+      }
+      return;
+    }
+
+    if (state.confirmForwardOpen) return;
+    const req = getActiveRequest(tab);
+    if (!req) return;
+
+    const isInput = active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA");
+    if (!isInput && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (e.key === "ArrowLeft" && !e.repeat && !req.returnToReview) {
+        e.preventDefault();
+        if (typeof req.step === "number" && req.step > 0) goToStep(req, req.step - 1);
+        else if (req.step === "review") goToStep(req, req.questions.length - 1);
+        return;
+      }
+      if (e.key === "ArrowRight" && !e.repeat && !req.returnToReview) {
+        e.preventDefault();
+        if (typeof req.step === "number" && req.step < req.questions.length - 1) goToStep(req, req.step + 1);
+        return;
+      }
+      if (typeof req.step === "number" && (e.key === "1" || e.key === "2" || e.key === "3")) {
+        e.preventDefault();
+        if (e.repeat) return;
+        const optIdx = Number(e.key) - 1;
+        const q = req.questions[req.step];
+        if (!q.options[optIdx]) return;
+        if (q.multiple) {
+          clearEnterGuard();
+          toggleMultiOption(req, req.step, optIdx);
+        } else {
+          clearEnterGuard();
+          const card = elMainArea.querySelector('.option-card[data-opt-index="' + optIdx + '"]');
+          if (card) {
+            req.focusedOptionByStep[req.step] = optIdx;
+            card.focus();
+          }
+        }
+      }
+    }
+  });
+
+  state = makeScenarioDefault();
+  render();
+  focusActivePanelTarget();
+})();
+</script>
+</body>
+</html>

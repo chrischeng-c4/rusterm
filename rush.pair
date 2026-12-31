@@ -5,5 +5,5 @@
 #         Before 0.7.0 it names the rush tag explicitly.
 # commit: the full commit id that the tag points to. The commit is compared,
 #         not the tag object, so annotated and lightweight tags both work.
-tag=v0.9.4
-commit=aba32d7cb8bc9ece6a256b253914de065d1e711e
+tag=v0.9.5
+commit=4fd18c28280a3f126e282be28c9363116a54c9ba

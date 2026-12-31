@@ -1,0 +1,3887 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rusterm #501 互動樣稿 — Inspector 內作答</title>
+<style>
+  :root {
+    --stage-bg: #070d11;
+    --surface-lowest: #091115;
+    --surface: #0f1d23;
+    --dialog: #14252c;
+    --surface-high: #1a2f38;
+    --surface-hover: #213a45;
+    --secondary-container: #1e3a4a;
+    --on-secondary-container: #cde7f5;
+    --on-surface: #e1e8ec;
+    --on-surface-variant: #8b9da7;
+    --outline: #52646e;
+    --outline-subtle: #243842;
+    --primary: #38bdf8;
+    --primary-bright: #7dd3fc;
+    --primary-container: #123548;
+    --on-primary: #091115;
+    --waiting: #ffb95f;
+    --warning-container: #3a2a12;
+    --running: #38bdf8;
+    --done: #4ee6aa;
+    --done-container: #12302a;
+    --error: #ffb4ab;
+    --error-container: #4a181c;
+    --focus-ring: rgba(56, 189, 248, 0.34);
+    --font-ui: "Roboto Flex", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "Hiragino Sans CNS", "Microsoft JhengHei", system-ui, sans-serif;
+    --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+    --inspector-w: 320px;
+    --sidebar-w: 212px;
+  }
+
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: var(--stage-bg);
+    color: var(--on-surface);
+    font-family: var(--font-ui);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 16px 16px 24px;
+    gap: 12px;
+  }
+
+  button, input {
+    font-family: inherit;
+    color: inherit;
+  }
+
+  button {
+    cursor: pointer;
+    border: 0;
+    background: transparent;
+    padding: 0;
+    text-align: inherit;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+
+  /* Main Rusterm window frame */
+  .rusterm-window {
+    width: 1280px;
+    max-width: 100%;
+    height: 760px;
+    background: var(--surface);
+    border: 1px solid var(--outline-subtle);
+    border-radius: 14px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.54), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    position: relative;
+    transition: width 160ms ease;
+  }
+
+  .rusterm-window.is-narrow {
+    width: 860px;
+    --sidebar-w: 0px;
+  }
+
+  /* Short viewport support (e.g. 640px headless test) */
+  body.is-short .rusterm-window {
+    height: 580px;
+  }
+
+  /* Top bar (48px) */
+  .top-bar {
+    height: 46px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 14px;
+    border-bottom: 1px solid rgba(82, 100, 110, 0.24);
+    background: var(--surface);
+  }
+
+  .traffic-lights {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-shrink: 0;
+  }
+
+  .traffic-dot {
+    width: 11px;
+    height: 11px;
+    border-radius: 999px;
+  }
+  .traffic-dot.close { background: #ff5f56; }
+  .traffic-dot.min { background: #ffbd2e; }
+  .traffic-dot.max { background: #27c93f; }
+
+  .ws-heading {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--on-surface);
+    min-width: 0;
+    white-space: nowrap;
+  }
+
+  .daemon-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 999px;
+    background: var(--surface-high);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--done);
+  }
+
+  .daemon-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--done);
+  }
+
+  .top-spacer { flex: 1; }
+
+  .top-chips {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .status-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 14px;
+    background: var(--surface-high);
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--on-surface);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .status-chip.is-waiting {
+    background: var(--warning-container);
+    color: var(--waiting);
+  }
+
+  .status-chip .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+  }
+  .status-chip.is-waiting .dot { background: var(--waiting); }
+  .status-chip.is-running .dot { background: var(--running); }
+  .status-chip.is-done .dot { background: var(--done); }
+
+  .proto-tag {
+    font-size: 10.5px;
+    color: var(--on-surface-variant);
+    border: 1px solid rgba(82, 100, 110, 0.45);
+    border-radius: 999px;
+    padding: 2px 8px;
+    white-space: nowrap;
+  }
+
+  .is-narrow .daemon-pill,
+  .is-narrow .proto-tag {
+    display: none;
+  }
+
+  /* Window body: sidebar + main area */
+  .window-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+    position: relative;
+  }
+
+  /* Sidebar */
+  .sidebar {
+    width: var(--sidebar-w);
+    flex-shrink: 0;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    border-right: 1px solid rgba(82, 100, 110, 0.2);
+    overflow: hidden;
+  }
+
+  .is-narrow .sidebar {
+    display: none;
+  }
+
+  .sidebar-search {
+    height: 32px;
+    border-radius: 16px;
+    background: var(--surface-high);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 10px;
+    font-size: 11.5px;
+    color: var(--on-surface-variant);
+    border: 1px solid transparent;
+  }
+  .sidebar-search:focus-within {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 2px var(--focus-ring);
+  }
+  .sidebar-search-input {
+    width: 100%;
+    background: transparent;
+    border: 0;
+    outline: none;
+    font-size: 11.5px;
+    color: var(--on-surface);
+  }
+  .sidebar-search-input::placeholder {
+    color: var(--on-surface-variant);
+  }
+
+  .ws-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 16px;
+    color: var(--on-surface);
+  }
+
+  .ws-row.is-selected {
+    background: var(--secondary-container);
+    color: var(--on-secondary-container);
+  }
+
+  .ws-row-info {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .ws-row-name {
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ws-row-sub {
+    font-size: 10.5px;
+    color: var(--on-surface-variant);
+  }
+  .ws-row.is-selected .ws-row-sub {
+    color: var(--on-secondary-container);
+    opacity: 0.85;
+  }
+
+  .ws-row-count {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--waiting);
+    font-variant-numeric: tabular-nums;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .sidebar-spacer { flex: 1; }
+
+  .sidebar-footer-btn {
+    height: 32px;
+    border-radius: 10px;
+    padding: 0 8px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11.5px;
+    color: var(--on-surface-variant);
+  }
+  .sidebar-footer-btn .kbd {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+  }
+
+  /* Main area */
+  .main-area {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 0 8px 0 0;
+  }
+
+  .is-narrow .main-area {
+    padding: 0 8px;
+  }
+
+  /* Tab strip (40px) */
+  .tab-bar {
+    height: 40px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 4px 0 8px;
+  }
+
+  .tab-strip {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .tab-strip::-webkit-scrollbar { display: none; }
+
+  .tab-chip {
+    position: relative;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--on-surface-variant);
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background 120ms ease, color 120ms ease;
+  }
+
+  .tab-chip:hover {
+    background: rgba(26, 47, 56, 0.72);
+    color: var(--on-surface);
+  }
+
+  .tab-chip:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: -2px;
+  }
+
+  .tab-chip.active {
+    background: var(--surface-high);
+    color: var(--on-surface);
+  }
+
+  .tab-chip.active::after {
+    content: "";
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    bottom: 0;
+    height: 3px;
+    border-radius: 1.5px;
+    background: var(--primary);
+  }
+
+  .tab-status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+  .tab-status-dot.waiting { background: var(--waiting); }
+  .tab-status-dot.running { background: var(--running); }
+  .tab-status-dot.done { background: var(--done); }
+  .tab-status-dot.idle { background: var(--outline); }
+
+  .tab-agent-mark {
+    font-size: 11px;
+    line-height: 1;
+    flex-shrink: 0;
+  }
+  .tab-agent-mark.codex { color: #52d18a; }
+  .tab-agent-mark.agy { color: #a88bfa; }
+  .tab-agent-mark.claude { color: #e8916c; }
+
+  .tab-badge {
+    font-size: 10px;
+    line-height: 14px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tab-badge.console {
+    background: rgba(56, 189, 248, 0.14);
+    color: var(--primary-bright);
+    border: 1px solid rgba(56, 189, 248, 0.34);
+  }
+
+  .tab-badge.waiting {
+    background: var(--warning-container);
+    color: var(--waiting);
+    border: 1px solid rgba(255, 185, 95, 0.42);
+  }
+
+  .tab-badge.forwarded {
+    background: rgba(139, 157, 167, 0.12);
+    color: var(--on-surface-variant);
+    border: 1px solid rgba(139, 157, 167, 0.28);
+  }
+
+  .tab-badge.done {
+    background: var(--done-container);
+    color: var(--done);
+    border: 1px solid rgba(78, 230, 170, 0.35);
+  }
+
+  .tab-count-btn {
+    height: 28px;
+    min-width: 44px;
+    padding: 0 8px;
+    border-radius: 14px;
+    background: var(--surface-high);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    font-size: 11px;
+    color: var(--on-surface);
+    flex-shrink: 0;
+  }
+
+  /* Split row: left = context row + full-height terminal; right = 320px Inspector */
+  .workspace-split {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    gap: 8px;
+    position: relative;
+    padding-bottom: 4px;
+  }
+
+  .left-column {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding-left: 8px;
+  }
+
+  .is-narrow .left-column {
+    padding-left: 0;
+  }
+
+  /* Context row (36px) - top edge aligns with Inspector */
+  .context-row {
+    height: 36px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 4px 0 4px;
+    min-width: 0;
+  }
+
+  .ctx-path {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--on-surface-variant);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+
+  .ctx-chip {
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 7px;
+    background: var(--surface-high);
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--on-surface);
+    display: inline-flex;
+    align-items: center;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .ctx-chip.is-console {
+    background: var(--primary-container);
+    color: var(--primary-bright);
+    border: 1px solid rgba(56, 189, 248, 0.34);
+  }
+
+  .ctx-spacer { flex: 1; min-width: 4px; }
+
+  /* Passive waiting badge in context row */
+  .ctx-waiting-badge {
+    height: 26px;
+    padding: 0 9px;
+    border-radius: 13px;
+    background: var(--warning-container);
+    border: 1px solid rgba(255, 185, 95, 0.5);
+    color: var(--waiting);
+    font-size: 11px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .ctx-waiting-badge:hover {
+    background: #4b3516;
+  }
+
+  .ctx-waiting-badge:focus-visible {
+    outline: 2px solid var(--waiting);
+    outline-offset: 2px;
+  }
+
+  .ctx-inspector-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: 15px;
+    background: var(--surface);
+    color: var(--on-surface-variant);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid rgba(82, 100, 110, 0.32);
+    flex-shrink: 0;
+    position: relative;
+  }
+
+  .ctx-inspector-btn:hover {
+    background: var(--surface-high);
+    color: var(--on-surface);
+  }
+
+  .ctx-inspector-btn.is-open {
+    background: var(--secondary-container);
+    color: var(--on-secondary-container);
+    border-color: rgba(56, 189, 248, 0.45);
+  }
+
+  .ctx-inspector-btn:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+
+  .ctx-btn-dot {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--waiting);
+    box-shadow: 0 0 0 2px var(--surface);
+  }
+
+  /* Full-height terminal pane */
+  .terminal-pane {
+    flex: 1;
+    min-height: 0;
+    background: var(--surface-lowest);
+    border-radius: 14px;
+    border: 1px solid rgba(82, 100, 110, 0.28);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    line-height: 18px;
+    outline: none;
+    overflow: hidden;
+    position: relative;
+    transition: border-color 120ms ease, box-shadow 120ms ease;
+  }
+
+  .terminal-pane.is-focused {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.22);
+  }
+
+  .term-head-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 8px;
+    margin-bottom: 8px;
+    border-bottom: 1px solid rgba(82, 100, 110, 0.18);
+    font-family: var(--font-ui);
+    font-size: 11px;
+    color: var(--on-surface-variant);
+    flex-shrink: 0;
+  }
+
+  .focus-indicator {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .focus-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--waiting);
+  }
+  .terminal-pane.is-focused .focus-dot { background: var(--primary); }
+  .terminal-pane.is-focused .focus-indicator { color: var(--primary-bright); }
+
+  .term-lines {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    color: var(--on-surface);
+  }
+
+  .term-line {
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .term-prompt { color: #7fd8dc; }
+  .term-muted { color: var(--on-surface-variant); }
+  .term-ok { color: var(--done); }
+  .term-wait { color: var(--waiting); }
+  .term-err { color: var(--error); }
+
+  .term-input-row {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    margin-top: 6px;
+    color: var(--on-surface);
+    flex-shrink: 0;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+
+  .term-cursor {
+    display: inline-block;
+    width: 7px;
+    height: 14px;
+    background: rgba(139, 157, 167, 0.35);
+    vertical-align: -2px;
+    margin-left: 2px;
+  }
+  .terminal-pane.is-focused .term-cursor {
+    background: var(--primary);
+    animation: blink 1.1s steps(1, end) infinite;
+  }
+  @keyframes blink {
+    0%, 55% { opacity: 1; }
+    56%, 100% { opacity: 0.2; }
+  }
+
+  .term-height-note {
+    margin-top: auto;
+    padding-top: 8px;
+    font-size: 11px;
+    color: var(--outline);
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  /* Overlay scrim for narrow mode */
+  .overlay-scrim {
+    position: absolute;
+    inset: 0;
+    background: rgba(4, 9, 12, 0.52);
+    z-index: 20;
+    border-radius: 10px;
+  }
+
+  /* 320px Right-hand Tab Inspector */
+  .inspector-pane {
+    width: var(--inspector-w);
+    max-width: calc(100% - 24px);
+    flex-shrink: 0;
+    min-height: 0;
+    background: var(--dialog);
+    border-radius: 16px;
+    border: 1px solid rgba(82, 100, 110, 0.34);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    position: relative;
+  }
+
+  .inspector-pane[hidden],
+  .overlay-scrim[hidden] {
+    display: none;
+  }
+
+  .inspector-pane.is-overlay {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 4px;
+    z-index: 30;
+    border-color: rgba(56, 189, 248, 0.38);
+    box-shadow: -12px 0 36px rgba(0, 0, 0, 0.62);
+  }
+
+  /* Fixed Inspector Header */
+  .inspector-header {
+    padding: 12px 12px 8px 14px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .insp-avatar {
+    width: 30px;
+    height: 30px;
+    border-radius: 15px;
+    background: var(--surface-high);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    flex-shrink: 0;
+  }
+  .insp-avatar.codex { color: #52d18a; }
+  .insp-avatar.agy { color: #a88bfa; }
+
+  .insp-title-col {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .insp-title {
+    font-size: 13.5px;
+    line-height: 18px;
+    font-weight: 500;
+    color: var(--on-surface);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .insp-subtitle {
+    font-size: 10.5px;
+    line-height: 14px;
+    color: var(--on-surface-variant);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .insp-return-btn {
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 12px;
+    background: var(--secondary-container);
+    color: var(--on-secondary-container);
+    border: 1px solid rgba(56, 189, 248, 0.42);
+    font-size: 10.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .insp-return-btn:hover { background: #26485b; }
+  .insp-return-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+  .insp-close-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--on-surface-variant);
+    flex-shrink: 0;
+  }
+  .insp-close-btn:hover { background: var(--surface-high); color: var(--on-surface); }
+  .insp-close-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+  /* Fixed Page Bar: 問答 / 概覽 / 程序 / 排程 */
+  .insp-page-bar {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--surface-high);
+    flex-shrink: 0;
+  }
+
+  .insp-page-tab {
+    position: relative;
+    height: 32px;
+    padding: 0 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    line-height: 16px;
+    color: var(--on-surface-variant);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .insp-page-tab:hover {
+    color: var(--on-surface);
+  }
+
+  .insp-page-tab.is-muted {
+    color: var(--outline);
+  }
+  .insp-page-tab.is-muted:hover {
+    color: var(--on-surface-variant);
+  }
+  .insp-page-tab.active {
+    color: var(--on-surface);
+    font-weight: 500;
+  }
+
+  .insp-page-tab.active::after {
+    content: "";
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    bottom: 0;
+    height: 3px;
+    border-radius: 1.5px;
+    background: var(--primary);
+  }
+
+  .insp-page-tab:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: -2px;
+    border-radius: 6px;
+  }
+
+  .insp-tab-badge {
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: 8px;
+    background: var(--warning-container);
+    color: var(--waiting);
+    font-size: 10px;
+    line-height: 16px;
+    font-weight: 600;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .insp-tab-sub {
+    font-size: 9.5px;
+    color: var(--outline);
+    font-family: var(--font-mono);
+  }
+
+  /* Questions Page Layout: Fixed meta header + scrollable body + pinned footer */
+  .q-page {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .q-meta-fixed {
+    padding: 10px 14px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    border-bottom: 1px solid rgba(82, 100, 110, 0.25);
+    flex-shrink: 0;
+    background: var(--dialog);
+  }
+
+  .q-queue-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .q-queue-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--warning-container);
+    border: 1px solid rgba(255, 185, 95, 0.45);
+    color: var(--waiting);
+    font-size: 10.5px;
+    line-height: 16px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .q-source-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--primary-container);
+    border: 1px solid rgba(56, 189, 248, 0.38);
+    color: var(--primary-bright);
+    font-size: 10.5px;
+    line-height: 16px;
+    font-weight: 500;
+    white-space: nowrap;
+    max-width: 150px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .q-queue-actions {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .q-mini-btn {
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 11px;
+    font-size: 10.5px;
+    line-height: 16px;
+    color: var(--on-surface-variant);
+    border: 1px solid rgba(82, 100, 110, 0.48);
+    white-space: nowrap;
+  }
+  .q-mini-btn:hover { color: var(--on-surface); background: var(--surface-high); }
+  .q-mini-btn.danger:hover { color: var(--error); border-color: rgba(255, 180, 171, 0.45); background: var(--error-container); }
+  .q-mini-btn.primary {
+    color: var(--on-secondary-container);
+    background: var(--secondary-container);
+    border-color: rgba(56, 189, 248, 0.42);
+  }
+  .q-mini-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+
+  .q-next-line {
+    font-size: 10.5px;
+    line-height: 14px;
+    color: var(--on-surface-variant);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .q-step-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .q-step-label {
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--on-surface-variant);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .q-step-pills {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .step-pill {
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 11px;
+    font-size: 10.5px;
+    color: var(--on-surface-variant);
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+  .step-pill:hover:not(:disabled) { background: var(--surface-high); color: var(--on-surface); }
+  .step-pill.is-current {
+    background: var(--secondary-container);
+    color: var(--on-secondary-container);
+    border-color: rgba(56, 189, 248, 0.42);
+  }
+  .step-pill.is-done:not(.is-current) { color: var(--on-surface); }
+  .step-pill:disabled:not(.is-current) { opacity: 0.35; }
+  .step-pill .chk { color: var(--done); font-weight: 700; }
+
+  /* Scrollable body inside 320px */
+  .q-scroll-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(139, 157, 167, 0.45) transparent;
+  }
+
+  .q-scroll-body::-webkit-scrollbar { width: 6px; }
+  .q-scroll-body::-webkit-scrollbar-thumb {
+    background: rgba(139, 157, 167, 0.42);
+    border-radius: 3px;
+  }
+
+  .q-prompt {
+    margin: 0;
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 500;
+    color: var(--on-surface);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .q-hint {
+    font-size: 11px;
+    line-height: 15px;
+    color: var(--on-surface-variant);
+    overflow-wrap: anywhere;
+  }
+
+  .q-inline-warn {
+    font-size: 11px;
+    line-height: 15px;
+    color: var(--waiting);
+    background: var(--warning-container);
+    border: 1px solid rgba(255, 185, 95, 0.36);
+    border-radius: 10px;
+    padding: 6px 9px;
+    overflow-wrap: anywhere;
+  }
+
+  /* Notices inside Inspector */
+  .insp-notice {
+    border-radius: 11px;
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 11.5px;
+    line-height: 16px;
+    outline: none;
+    overflow-wrap: anywhere;
+  }
+
+  .insp-notice.is-cancel {
+    background: var(--error-container);
+    border: 1px solid rgba(255, 180, 171, 0.46);
+    color: var(--error);
+  }
+
+  .insp-notice.is-cancel:focus,
+  .insp-notice.is-cancel:focus-visible {
+    outline: 2px solid var(--primary-bright);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 4px var(--focus-ring);
+  }
+
+  .insp-notice.is-return {
+    background: var(--warning-container);
+    border: 1px solid rgba(255, 185, 95, 0.42);
+    color: var(--waiting);
+  }
+
+  .insp-notice.is-info {
+    background: var(--primary-container);
+    border: 1px solid rgba(56, 189, 248, 0.38);
+    color: var(--on-secondary-container);
+  }
+
+  .insp-notice-title { font-weight: 600; }
+  .insp-notice-sub { color: var(--on-surface-variant); font-size: 11px; line-height: 15px; }
+  .insp-notice-actions { display: flex; gap: 6px; margin-top: 2px; flex-wrap: wrap; }
+
+  .locked-dim {
+    opacity: 0.42;
+    pointer-events: none;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  /* Vertical option cards sized for 288px inner width */
+  .options-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .opt-card {
+    width: 100%;
+    min-height: 42px;
+    padding: 8px 10px;
+    border-radius: 11px;
+    background: var(--surface-high);
+    border: 1px solid var(--outline);
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    text-align: left;
+    outline: none;
+    min-width: 0;
+    transition: background 110ms ease, border-color 110ms ease;
+  }
+
+  .opt-card:hover { background: var(--surface-hover); border-color: #6b8491; }
+  .opt-card.is-selected {
+    background: var(--secondary-container);
+    border-color: var(--primary);
+  }
+  .opt-card:focus-visible,
+  .opt-card.is-kbd-focused {
+    border-color: var(--primary-bright);
+    box-shadow: 0 0 0 2px var(--focus-ring);
+  }
+
+  .opt-num {
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    background: var(--dialog);
+    border: 1px solid rgba(82, 100, 110, 0.65);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--on-surface-variant);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+  .opt-card.is-selected .opt-num {
+    color: var(--on-secondary-container);
+    border-color: rgba(56, 189, 248, 0.5);
+  }
+
+  .opt-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .opt-title-line {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .opt-label {
+    font-size: 12.5px;
+    line-height: 17px;
+    font-weight: 500;
+    color: var(--on-surface);
+    overflow-wrap: anywhere;
+  }
+
+  .opt-chip {
+    font-size: 9.5px;
+    line-height: 14px;
+    padding: 0 5px;
+    border-radius: 7px;
+    background: var(--primary-container);
+    color: var(--on-secondary-container);
+    white-space: nowrap;
+  }
+  .opt-chip.is-sel {
+    background: rgba(56, 189, 248, 0.22);
+    color: var(--primary-bright);
+    font-weight: 600;
+  }
+
+  .opt-desc {
+    font-size: 11.5px;
+    line-height: 16px;
+    color: var(--on-surface-variant);
+    overflow-wrap: anywhere;
+  }
+  .opt-card.is-selected .opt-desc { color: var(--on-secondary-container); opacity: 0.92; }
+
+  .opt-trail {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    margin-top: 2px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--on-surface-variant);
+  }
+
+  .opt-checkbox {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1.5px solid var(--on-surface-variant);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    color: var(--on-primary);
+  }
+  .opt-card.is-selected .opt-checkbox {
+    border-color: var(--primary);
+    background: var(--primary);
+    font-weight: 700;
+  }
+
+  /* Review rows */
+  .review-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .review-row {
+    width: 100%;
+    padding: 9px 10px;
+    border-radius: 11px;
+    background: var(--surface-high);
+    border: 1px solid rgba(82, 100, 110, 0.55);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    text-align: left;
+    min-width: 0;
+  }
+  .review-row:hover { background: var(--surface-hover); }
+  .review-row:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+  .review-row-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 10.5px;
+    color: var(--on-surface-variant);
+  }
+
+  .review-row-val {
+    font-size: 12.5px;
+    line-height: 17px;
+    font-weight: 500;
+    color: var(--on-surface);
+    overflow-wrap: anywhere;
+  }
+  .review-row-val.missing { color: var(--error); }
+
+  /* Pinned Footer */
+  .q-footer-fixed {
+    padding: 9px 14px 10px;
+    border-top: 1px solid rgba(82, 100, 110, 0.28);
+    background: var(--dialog);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    flex-shrink: 0;
+  }
+
+  .custom-input-wrap {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    height: 34px;
+    padding: 0 10px;
+    border-radius: 17px;
+    border: 1px solid var(--outline);
+    background: var(--surface-lowest);
+  }
+  .custom-input-wrap:focus-within {
+    border-color: var(--primary-bright);
+    box-shadow: 0 0 0 2px var(--focus-ring);
+  }
+  .custom-input-wrap.is-ime {
+    border-color: var(--waiting);
+  }
+
+  .custom-input {
+    flex: 1;
+    min-width: 0;
+    background: transparent;
+    border: 0;
+    outline: none;
+    font-size: 12px;
+    color: var(--on-surface);
+  }
+  .custom-input::placeholder { color: var(--on-surface-variant); opacity: 0.78; }
+
+  .ime-pill {
+    font-size: 9.5px;
+    padding: 1px 5px;
+    border-radius: 6px;
+    background: var(--warning-container);
+    color: var(--waiting);
+    white-space: nowrap;
+  }
+
+  .q-action-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 30px;
+  }
+
+  .q-action-spacer { flex: 1; }
+
+  .btn-ghost {
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 14px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--primary-bright);
+    white-space: nowrap;
+  }
+  .btn-ghost:hover { background: rgba(56, 189, 248, 0.12); }
+
+  .btn-primary {
+    height: 30px;
+    padding: 0 13px;
+    border-radius: 15px;
+    background: var(--primary);
+    color: var(--on-primary);
+    font-size: 12px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  .btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
+  .btn-primary:disabled {
+    background: var(--surface-high);
+    color: var(--on-surface-variant);
+    opacity: 0.7;
+  }
+  .btn-primary:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
+
+  .q-count-meta {
+    font-size: 10.5px;
+    color: var(--on-surface-variant);
+    white-space: nowrap;
+  }
+
+  .q-shortcut-line {
+    font-size: 10px;
+    line-height: 14px;
+    color: var(--on-surface-variant);
+    overflow-wrap: anywhere;
+  }
+
+  /* Forward confirm box */
+  .fwd-confirm {
+    background: var(--surface-lowest);
+    border: 1px solid rgba(56, 189, 248, 0.48);
+    border-radius: 11px;
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 11.5px;
+    outline: none;
+  }
+
+  /* Origin waiting card / empty / outcome */
+  .insp-card {
+    background: var(--surface-high);
+    border: 1px solid rgba(82, 100, 110, 0.36);
+    border-radius: 12px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    overflow-wrap: anywhere;
+  }
+  .insp-card.is-origin { border-color: rgba(56, 189, 248, 0.44); }
+  .insp-card.is-done { background: var(--done-container); border-color: rgba(78, 230, 170, 0.36); }
+  .insp-card.is-dismissed { background: rgba(139, 157, 167, 0.08); }
+
+  .insp-card-title { font-size: 13px; font-weight: 500; color: var(--on-surface); }
+  .insp-card-sub { font-size: 11.5px; line-height: 16px; color: var(--on-surface-variant); }
+
+  /* Overview / Processes / Loops sections */
+  .insp-scroll-generic {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .insp-status-pill {
+    padding: 10px 12px;
+    border-radius: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+  .insp-status-pill.waiting { background: var(--warning-container); color: var(--waiting); }
+  .insp-status-pill.running { background: var(--secondary-container); color: var(--running); }
+  .insp-status-pill.done { background: var(--done-container); color: var(--done); }
+  .insp-status-pill.idle { background: var(--surface-high); color: var(--on-surface-variant); }
+
+  .insp-status-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .insp-status-time { font-size: 10.5px; font-weight: 400; }
+
+  .insp-section { display: flex; flex-direction: column; gap: 5px; }
+  .insp-sec-head { font-size: 10.5px; font-weight: 500; letter-spacing: 0.04em; color: var(--on-surface-variant); }
+  .insp-sec-val { font-size: 12.5px; color: var(--on-surface); line-height: 17px; }
+  .insp-sec-muted { font-size: 11.5px; color: var(--on-surface-variant); line-height: 16px; }
+
+  .insp-bar-track {
+    height: 6px;
+    border-radius: 3px;
+    background: var(--surface-high);
+    overflow: hidden;
+    flex: 1;
+  }
+  .insp-bar-fill {
+    height: 100%;
+    background: var(--running);
+    border-radius: 3px;
+  }
+
+  .insp-wait-link {
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--warning-container);
+    border: 1px solid rgba(255, 185, 95, 0.36);
+    color: var(--waiting);
+    font-size: 11.5px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .insp-wait-link:hover { background: #493416; }
+
+  .proc-row {
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--surface-high);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .proc-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .proc-cmd { font-family: var(--font-mono); font-size: 11.5px; color: var(--on-surface); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .proc-tag { font-size: 10px; color: #7fd8dc; white-space: nowrap; }
+  .proc-meta { font-size: 10.5px; color: var(--on-surface-variant); }
+
+  .auto-ask-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 12px;
+    background: var(--secondary-container);
+    color: var(--on-secondary-container);
+    font-size: 10.5px;
+    font-weight: 500;
+    align-self: flex-start;
+  }
+
+  /* Bottom shortcut bar (32px) */
+  .shortcut-bar {
+    height: 30px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 0 12px;
+    border-top: 1px solid rgba(82, 100, 110, 0.2);
+    font-size: 10.5px;
+    color: var(--on-surface-variant);
+    background: var(--surface);
+  }
+  .sc-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+  .sc-item kbd {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--surface-high);
+    color: var(--on-surface);
+  }
+  .sc-spacer { flex: 1; }
+  .term-size-readout {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--on-surface-variant);
+    white-space: nowrap;
+  }
+  .is-narrow .sc-hide-narrow { display: none; }
+
+  /* Offline scenario dock with toggle switches BELOW the Rusterm window */
+  .scenario-dock {
+    width: 1280px;
+    max-width: 100%;
+    background: #0c171c;
+    border: 1px solid rgba(82, 100, 110, 0.3);
+    border-radius: 12px;
+    padding: 10px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  body.is-narrow-dock .scenario-dock { width: 860px; }
+
+  .dock-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .dock-label {
+    font-size: 11px;
+    color: var(--on-surface-variant);
+    font-weight: 500;
+    margin-right: 2px;
+    white-space: nowrap;
+  }
+
+  .toggle-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid rgba(82, 100, 110, 0.42);
+    font-size: 11px;
+    color: var(--on-surface);
+    white-space: nowrap;
+  }
+  .toggle-wrap:hover { border-color: var(--outline); }
+
+  .switch-track {
+    width: 28px;
+    height: 16px;
+    border-radius: 8px;
+    background: #243944;
+    position: relative;
+    transition: background 130ms ease;
+    flex-shrink: 0;
+  }
+  .switch-thumb {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 12px;
+    height: 12px;
+    border-radius: 6px;
+    background: var(--on-surface-variant);
+    transition: transform 130ms ease, background 130ms ease;
+  }
+  .toggle-wrap[aria-checked="true"] .switch-track {
+    background: rgba(56, 189, 248, 0.34);
+  }
+  .toggle-wrap[aria-checked="true"] .switch-thumb {
+    transform: translateX(12px);
+    background: var(--primary);
+  }
+
+  .dock-btn {
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 13px;
+    background: var(--surface-high);
+    border: 1px solid rgba(82, 100, 110, 0.45);
+    font-size: 11px;
+    color: var(--on-surface);
+    white-space: nowrap;
+  }
+  .dock-btn:hover:not(:disabled) { background: var(--surface-hover); }
+  .dock-btn.warn:hover:not(:disabled) { border-color: var(--waiting); color: var(--waiting); }
+  .dock-btn.danger:hover:not(:disabled) { border-color: var(--error); color: var(--error); }
+  .dock-btn:disabled { opacity: 0.38; }
+
+  .diag-strip {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    padding-top: 6px;
+    border-top: 1px solid rgba(82, 100, 110, 0.18);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--on-surface-variant);
+  }
+  .diag-strip strong { color: var(--on-surface); font-weight: 500; }
+</style>
+</head>
+<body>
+  <div class="rusterm-window" id="rusterm-window">
+    <header class="top-bar" aria-label="Rusterm 視窗列">
+      <div class="traffic-lights" aria-hidden="true">
+        <span class="traffic-dot close"></span>
+        <span class="traffic-dot min"></span>
+        <span class="traffic-dot max"></span>
+      </div>
+      <div class="ws-heading">
+        <span>core-app</span>
+        <span class="daemon-pill"><span class="daemon-dot"></span>rustermd • live</span>
+      </div>
+      <div class="top-spacer"></div>
+      <div class="top-chips" id="top-chips"></div>
+      <span class="proto-tag">#501 互動樣稿（假資料）</span>
+    </header>
+
+    <div class="window-body">
+      <aside class="sidebar" aria-label="工作區">
+        <div class="sidebar-search">
+          <input type="text" id="workspace-filter" class="sidebar-search-input" placeholder="Filter workspaces" aria-label="篩選工作區">
+        </div>
+        <div class="ws-row is-selected">
+          <div class="ws-row-info">
+            <span class="ws-row-name">core-app</span>
+            <span class="ws-row-sub" id="sidebar-sessions-label">4 sessions</span>
+          </div>
+          <span class="ws-row-count" id="sidebar-waiting-count"></span>
+        </div>
+        <div class="ws-row">
+          <div class="ws-row-info">
+            <span class="ws-row-name">rusterm</span>
+            <span class="ws-row-sub">2 sessions</span>
+          </div>
+          <span class="ws-row-sub">idle</span>
+        </div>
+        <div class="sidebar-spacer"></div>
+        <div class="sidebar-footer-btn">Settings <span class="kbd">⌘,</span></div>
+      </aside>
+
+      <main class="main-area">
+        <div class="tab-bar">
+          <nav class="tab-strip" id="tab-strip" aria-label="工作區分頁"></nav>
+          <span class="tab-count-btn" id="tab-count-btn">4 ▾</span>
+        </div>
+
+        <div class="workspace-split" id="workspace-split">
+          <div class="left-column">
+            <div class="context-row" id="context-row"></div>
+            <div class="terminal-pane" id="terminal-pane" tabindex="0" role="region" aria-label="模擬終端">
+              <div class="term-head-meta">
+                <span id="term-meta-left"></span>
+                <span class="focus-indicator"><span class="focus-dot"></span><span id="focus-label">焦點在問答面板</span></span>
+              </div>
+              <div class="term-lines" id="term-lines"></div>
+              <div class="term-input-row" id="term-input-row"></div>
+              <div class="term-height-note">
+                <span>終端保留完整列高（下方無重複問答面板）</span>
+                <span id="term-dims-inline"></span>
+              </div>
+            </div>
+          </div>
+
+          <div class="overlay-scrim" id="overlay-scrim" hidden></div>
+          <aside class="inspector-pane" id="inspector-pane" aria-label="Tab Inspector" hidden></aside>
+        </div>
+      </main>
+    </div>
+
+    <footer class="shortcut-bar" id="shortcut-bar" aria-label="快捷鍵列"></footer>
+  </div>
+
+  <!-- Offline scenario dock (toggle switches + events) -->
+  <aside class="scenario-dock" aria-label="離線情境控制">
+    <div class="dock-row">
+      <span class="dock-label">情境開關</span>
+      <button type="button" class="toggle-wrap" role="switch" id="toggle-console" aria-checked="true">
+        <span class="switch-track"><span class="switch-thumb"></span></span>
+        <span>工作區主控</span>
+      </button>
+      <button type="button" class="toggle-wrap" role="switch" id="toggle-inspector" aria-checked="true">
+        <span class="switch-track"><span class="switch-thumb"></span></span>
+        <span>展開 Inspector (⌘I)</span>
+      </button>
+      <button type="button" class="toggle-wrap" role="switch" id="toggle-narrow" aria-checked="false">
+        <span class="switch-track"><span class="switch-thumb"></span></span>
+        <span>窄版視窗 (&lt;60 欄)</span>
+      </button>
+      <button type="button" class="toggle-wrap" role="switch" id="toggle-long-prompt" aria-checked="false">
+        <span class="switch-track"><span class="switch-thumb"></span></span>
+        <span>長題＋自訂草稿</span>
+      </button>
+      <button type="button" class="toggle-wrap" role="switch" id="toggle-ime" aria-checked="false">
+        <span class="switch-track"><span class="switch-thumb"></span></span>
+        <span>模擬 IME 組字中</span>
+      </button>
+    </div>
+    <div class="dock-row">
+      <span class="dock-label">事件觸發</span>
+      <button type="button" class="dock-btn" id="btn-arrive-bg">新提問到達（不搶焦點）</button>
+      <button type="button" class="dock-btn danger" id="btn-cancel-auth">觸發取消安全通知</button>
+      <button type="button" class="dock-btn warn" id="btn-close-console">模擬主控關閉退回</button>
+      <button type="button" class="dock-btn" id="btn-single-q">切換單題確認示範</button>
+      <button type="button" class="dock-btn" id="btn-reset">重置預設</button>
+    </div>
+    <div class="diag-strip" id="diag-strip"></div>
+  </aside>
+
+  <div class="sr-only" aria-live="polite" id="sr-announcer"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  const WORKSPACE_NAME = "core-app";
+  const REPLACEMENT_GUARD_MS = 500;
+  const ENTER_GUARD_MS = 220;
+  const DOUBLE_CLICK_MS = 380;
+  const DOUBLE_CLICK_PX = 28;
+  const MAX_CUSTOM_LEN = 2000;
+
+  function makeTabs(withConsole) {
+    const base = [];
+    if (withConsole) {
+      base.push({
+        id: "tab-console",
+        internalKey: "console-primary",
+        name: "主控分頁",
+        branch: "main",
+        path: "~/workspace/core-app",
+        program: "codex",
+        closed: false,
+        termInput: "",
+        termLog: [
+          { cls: "term-prompt", text: "$ codex" },
+          { cls: "term-muted", text: "  工作區主控已啟動，等待任務與背景狀態回報…" },
+          { cls: "term-ok", text: "✓ 2 個來源分頁執行中（登入工作頁、帳單工作頁）" }
+        ],
+        queue: [],
+        notices: [],
+        safeNoticeId: null,
+        outcome: null
+      });
+    }
+    base.push(
+      {
+        id: "tab-auth",
+        internalKey: "worker-auth",
+        name: "登入工作頁",
+        branch: "feat/oauth-refresh",
+        path: "~/workspace/core-app/oauth-refresh",
+        program: "agy",
+        closed: false,
+        termInput: "",
+        termLog: [
+          { cls: "term-prompt", text: "$ agy \"調整登入更新與失效處理\"" },
+          { cls: "term-muted", text: "  已完成 OAuth token 掃描，等待使用者決定驗證方式…" }
+        ],
+        queue: [],
+        notices: [],
+        safeNoticeId: null,
+        outcome: null
+      },
+      {
+        id: "tab-billing",
+        internalKey: "worker-billing",
+        name: "帳單工作頁",
+        branch: "feat/invoice-export",
+        path: "~/workspace/core-app/invoice-export",
+        program: "agy",
+        closed: false,
+        termInput: "",
+        termLog: [
+          { cls: "term-prompt", text: "$ agy \"加入月結帳單匯出與通知\"" },
+          { cls: "term-muted", text: "  匯出模組草稿已備妥，等待確認格式與通知對象…" }
+        ],
+        queue: [],
+        notices: [],
+        safeNoticeId: null,
+        outcome: null
+      },
+      {
+        id: "tab-docs",
+        internalKey: "worker-docs",
+        name: "文件工作頁",
+        branch: "docs/api-notes",
+        path: "~/workspace/core-app/api-notes",
+        program: "agy",
+        closed: false,
+        termInput: "",
+        termLog: [
+          { cls: "term-prompt", text: "$ agy \"更新 API 說明文件\"" },
+          { cls: "term-muted", text: "  正在整理錯誤代碼與範例回應…" }
+        ],
+        queue: [],
+        notices: [],
+        safeNoticeId: null,
+        outcome: null
+      }
+    );
+    return base;
+  }
+
+  function makeAuthReq(originId, answeringId) {
+    return {
+      id: "req-auth",
+      originTabId: originId,
+      answeringTabId: answeringId,
+      generation: 1,
+      status: "active",
+      delivered: false,
+      deliveryCount: 0,
+      questions: [
+        {
+          id: "auth_method",
+          name: "登入方式",
+          question: "新版登入流程要優先支援哪一種驗證？",
+          multiple: false,
+          options: [
+            { id: "passkey", label: "Passkey 與 Google", description: "減少密碼保存，支援裝置快速登入。", recommended: true },
+            { id: "email_otp", label: "電子郵件驗證碼", description: "免密碼但需要寄信額度與防濫用限制。", recommended: false },
+            { id: "password", label: "維持原本密碼登入", description: "改動最小，保留既有帳號流程。", recommended: false }
+          ]
+        },
+        {
+          id: "sec_checks",
+          name: "安全檢查",
+          question: "上線前需要啟用哪些防護機制？",
+          multiple: true,
+          options: [
+            { id: "device_log", label: "登入裝置紀錄", description: "列出最近使用的裝置並支援單筆登出。", recommended: false },
+            { id: "anomaly_alert", label: "異常地點提醒", description: "偵測新環境登入時寄送通知。", recommended: false },
+            { id: "short_token", label: "短效權杖自動輪換", description: "降低單一權杖外洩的影響範圍。", recommended: false }
+          ]
+        },
+        {
+          id: "expiry",
+          name: "失效處理",
+          question: "權杖過期且無法更新時怎麼處理？",
+          multiple: false,
+          options: [
+            { id: "keep_draft", label: "保留草稿並重新登入", description: "完成驗證後直接回到原本作業位置。", recommended: true },
+            { id: "redirect_login", label: "直接導回登入頁", description: "流程最單純，適合無表單頁面。", recommended: false },
+            { id: "readonly", label: "顯示離線唯讀提示", description: "先讓使用者檢視資料，再自行重登。", recommended: false }
+          ]
+        }
+      ],
+      step: 0,
+      returnToReview: false,
+      editBackup: null,
+      answers: [
+        { selected: [], custom: "" },
+        { selected: [], custom: "" },
+        { selected: [], custom: "" }
+      ],
+      focusedOpt: [0, 0, 0],
+      notice: ""
+    };
+  }
+
+  function makeBillingReq(originId, answeringId) {
+    return {
+      id: "req-billing",
+      originTabId: originId,
+      answeringTabId: answeringId,
+      generation: 1,
+      status: "active",
+      delivered: false,
+      deliveryCount: 0,
+      questions: [
+        {
+          id: "invoice_fmt",
+          name: "帳單格式",
+          question: "匯出的月結帳單要預設提供哪種格式？",
+          multiple: false,
+          options: [
+            { id: "pdf_csv", label: "PDF 與 CSV", description: "兼顧財務歸檔與試算表核對。", recommended: true },
+            { id: "pdf_only", label: "僅 PDF 摘要", description: "版面固定，適合直接寄給窗口。", recommended: false },
+            { id: "json_detail", label: "JSON 明細", description: "方便內部系統自動匯入對帳。", recommended: false }
+          ]
+        },
+        {
+          id: "recipients",
+          name: "寄送對象",
+          question: "帳單產生後要通知哪些聯絡人？",
+          multiple: true,
+          options: [
+            { id: "finance_mail", label: "帳務信箱", description: "自動寄送給設定的月結收件人。", recommended: false },
+            { id: "ws_admin", label: "工作區管理員", description: "同步送一份匯出完成提醒。", recommended: false },
+            { id: "ui_only", label: "僅於後台顯示不寄信", description: "由管理員手動確認後再下載。", recommended: false }
+          ]
+        }
+      ],
+      step: 0,
+      returnToReview: false,
+      editBackup: null,
+      answers: [
+        { selected: [], custom: "" },
+        { selected: [], custom: "" }
+      ],
+      focusedOpt: [0, 0],
+      notice: ""
+    };
+  }
+
+  function makeDocsReq(originId, answeringId) {
+    return {
+      id: "req-docs-" + Date.now(),
+      originTabId: originId,
+      answeringTabId: answeringId,
+      generation: 1,
+      status: "active",
+      delivered: false,
+      deliveryCount: 0,
+      questions: [
+        {
+          id: "docs_lang",
+          name: "文件語系",
+          question: "這次 API 說明文件要同時更新哪一份版本？",
+          multiple: false,
+          options: [
+            { id: "zh_only", label: "僅繁體中文", description: "優先對齊本次介面改動。", recommended: true },
+            { id: "zh_en", label: "繁中與英文雙語", description: "維持兩版欄位說明同步。", recommended: false }
+          ]
+        }
+      ],
+      step: 0,
+      returnToReview: false,
+      editBackup: null,
+      answers: [{ selected: [], custom: "" }],
+      focusedOpt: [0],
+      notice: ""
+    };
+  }
+
+  function makeSingleConfirmReq(originId, answeringId) {
+    return {
+      id: "req-single-confirm",
+      originTabId: originId,
+      answeringTabId: answeringId,
+      generation: 1,
+      status: "active",
+      delivered: false,
+      deliveryCount: 0,
+      questions: [
+        {
+          id: "cache_mode",
+          name: "快取策略",
+          question: "切換分頁時，要如何處理這份暫存索引？",
+          multiple: false,
+          options: [
+            { id: "keep_mem", label: "保留於記憶體", description: "切回時可立即恢復，不額外寫檔。", recommended: true },
+            { id: "rebuild", label: "每次重新建立", description: "佔用最少記憶體，但切回較慢。", recommended: false },
+            { id: "lazy", label: "閒置 5 分鐘後釋放", description: "折衷方案，避免長時間佔用。", recommended: false }
+          ]
+        }
+      ],
+      step: 0,
+      returnToReview: false,
+      editBackup: null,
+      answers: [{ selected: [], custom: "" }],
+      focusedOpt: [0],
+      notice: ""
+    };
+  }
+
+  const LONG_PROMPT_TEXT = "【翻譯自工具提問】在將代理人提問移入右側 320px Inspector 面板之後，當使用者同時開啟工作區主控與多個背景工作分頁，且視窗高度低於 640px 或字級放大到 15px 時，長題目與跨行說明必須完整換行顯示、不得出現水平捲動條，也不能擠壓終端機列高。請決定在「已選取單選選項、但使用者同時在下方自訂欄位輸入補充文字」的情境下，要採用哪一種草稿保留與送出驗證策略？如果涉及多個工作區切換，請同步考慮未送出答案的狀態邊界與復原方式。";
+  const LONG_OPT_DESCS = [
+    "當自訂欄位只要有非空白字元，立即清空原本單選選項並以自訂文字取代，同時於固定底欄顯示「使用 ↵」按鈕；若使用者把自訂文字刪空，不自動還原先前單選，避免誤送舊選擇。",
+    "保留單選選項的勾選視覺作為參考，但在檢視步驟明確標示「將以自訂文字送出」，並允許按 Cancel 一鍵回到編輯前的備份狀態（包含原選項與原自訂文字）。",
+    "在窄版 320px 欄寬中將單選與自訂文字分開顯示為獨立步驟，若發生衝突就停留在檢查頁要求使用者確認後才能送出，確保所有條件都能在固定按鈕上方捲動檢視。"
+  ];
+  const LONG_CUSTOM_DRAFT = "補充說明：若使用者仍在輸入法組字中，按 Enter 不可提前送出或切換到下一題；切換到概覽、程序或排程 (#400) 後再切回問答，必須完整保留這段草稿與目前焦點選項。";
+
+  let state;
+
+  function initState(opts) {
+    const withConsole = opts ? opts.withConsole : true;
+    const tabs = makeTabs(withConsole);
+    const consoleTab = withConsole ? tabs[0] : null;
+    const authTab = tabs.find((t) => t.id === "tab-auth");
+    const billingTab = tabs.find((t) => t.id === "tab-billing");
+
+    const authReq = makeAuthReq("tab-auth", consoleTab ? consoleTab.id : "tab-auth");
+    const billingReq = makeBillingReq("tab-billing", consoleTab ? consoleTab.id : "tab-billing");
+
+    if (consoleTab) {
+      consoleTab.queue.push(authReq.id, billingReq.id);
+    } else {
+      authTab.queue.push(authReq.id);
+      authTab.notices.push({
+        id: "no-console-info",
+        kind: "info",
+        title: "目前無工作區主控，提問留在原分頁作答。",
+        sub: "不會自動開啟新分頁；若稍後啟用主控，可由標題列「轉交主控」。"
+      });
+      billingTab.queue.push(billingReq.id);
+    }
+
+    state = {
+      withConsole,
+      workspaceConsoleKey: withConsole ? "console-primary" : null,
+      inspectorOpen: true,
+      wideInspectorOpen: true,
+      narrow: false,
+      longPrompt: false,
+      simIme: false,
+      inspectorPage: "questions", // overview | processes | questions | loops
+      activeTabId: consoleTab ? consoleTab.id : authTab.id,
+      focusTarget: "panel", // panel | terminal | notice | confirm | inspector-other | other
+      tabs,
+      requests: {
+        [authReq.id]: authReq,
+        [billingReq.id]: billingReq
+      },
+      origAuthSnapshot: null,
+      confirmForwardOpen: false,
+      confirmForReqId: null,
+      confirmForGen: 0,
+      lastToast: "",
+      handled: [],
+      enterGuardUntil: 0,
+      replacementGuardUntil: 0,
+      lastTransitionClick: null,
+      imeComposing: false,
+      imeEndedAt: 0,
+      lastKeyToTerm: "（無）",
+      lastEscHandledBy: "（無）",
+      termBlockedEvents: 0
+    };
+  }
+
+  // DOM refs
+  const elWin = document.getElementById("rusterm-window");
+  const elTopChips = document.getElementById("top-chips");
+  const elSidebarSessions = document.getElementById("sidebar-sessions-label");
+  const elSidebarWaiting = document.getElementById("sidebar-waiting-count");
+  const elTabStrip = document.getElementById("tab-strip");
+  const elTabCount = document.getElementById("tab-count-btn");
+  const elContextRow = document.getElementById("context-row");
+  const elTerminal = document.getElementById("terminal-pane");
+  const elTermMetaLeft = document.getElementById("term-meta-left");
+  const elFocusLabel = document.getElementById("focus-label");
+  const elTermLines = document.getElementById("term-lines");
+  const elTermInputRow = document.getElementById("term-input-row");
+  const elTermDimsInline = document.getElementById("term-dims-inline");
+  const elInspector = document.getElementById("inspector-pane");
+  const elScrim = document.getElementById("overlay-scrim");
+  const elShortcutBar = document.getElementById("shortcut-bar");
+  const elDiag = document.getElementById("diag-strip");
+  const elAnnouncer = document.getElementById("sr-announcer");
+
+  const swConsole = document.getElementById("toggle-console");
+  const swInspector = document.getElementById("toggle-inspector");
+  const swNarrow = document.getElementById("toggle-narrow");
+  const swLong = document.getElementById("toggle-long-prompt");
+  const swIme = document.getElementById("toggle-ime");
+
+  const btnArriveBg = document.getElementById("btn-arrive-bg");
+  const btnCancelAuth = document.getElementById("btn-cancel-auth");
+  const btnCloseConsole = document.getElementById("btn-close-console");
+  const btnSingleQ = document.getElementById("btn-single-q");
+  const btnReset = document.getElementById("btn-reset");
+
+  function announce(msg) {
+    elAnnouncer.textContent = "";
+    requestAnimationFrame(() => { elAnnouncer.textContent = msg; });
+  }
+
+  function getTab(id) {
+    return state.tabs.find((t) => t.id === id) || null;
+  }
+
+  function getActiveTab() {
+    return getTab(state.activeTabId);
+  }
+
+  function resolveConsole() {
+    const live = state.tabs.filter((t) => !t.closed);
+    if (!state.workspaceConsoleKey) return null;
+    return live.find((t) => t.internalKey === state.workspaceConsoleKey) || null;
+  }
+
+  function isConsoleTab(tab) {
+    const c = resolveConsole();
+    return Boolean(tab && c && tab.id === c.id);
+  }
+
+  function getActiveReq(tab) {
+    if (!tab || tab.queue.length === 0) return null;
+    const req = state.requests[tab.queue[0]];
+    return req && req.status === "active" ? req : null;
+  }
+
+  function getOriginWaitingReq(tab) {
+    if (!tab) return null;
+    return Object.values(state.requests).find(
+      (r) => r.status === "active" && r.originTabId === tab.id && r.answeringTabId !== tab.id
+    ) || null;
+  }
+
+  function actionableWaitingCount() {
+    return state.tabs.filter((t) => !t.closed && t.queue.length > 0).length;
+  }
+
+  // Exact cols/rows simulation showing terminal row count never changes with questions,
+  // and narrow overlay never compresses terminal columns.
+  function computeTerminalSize() {
+    const rows = document.body.classList.contains("is-short") ? 24 : 32;
+    if (state.narrow) {
+      // Narrow overlay floats above terminal -> cols stay identical closed or open!
+      return { cols: 102, rows };
+    }
+    // Wide window: 1280 - 212 sidebar - 24 pad = 1044px; docked 320px+8px reduces cols once
+    const cols = state.inspectorOpen ? 88 : 128;
+    return { cols, rows };
+  }
+
+  function isQuestionAnswered(req, idx) {
+    const a = req.answers[idx];
+    return a.selected.length > 0 || a.custom.trim().length > 0;
+  }
+
+  function firstUnanswered(req) {
+    for (let i = 0; i < req.questions.length; i++) {
+      if (!isQuestionAnswered(req, i)) return i;
+    }
+    return -1;
+  }
+
+  function formatSummary(req, idx) {
+    const q = req.questions[idx];
+    const a = req.answers[idx];
+    const custom = a.custom.trim();
+    const labels = q.options.filter((o) => a.selected.includes(o.id)).map((o) => o.label);
+    if (!q.multiple) return custom || labels[0] || "";
+    const parts = labels.slice();
+    if (custom) parts.push(custom);
+    return parts.join("、");
+  }
+
+  function isEnterGuarded() {
+    return state.enterGuardUntil > 0 && performance.now() < state.enterGuardUntil;
+  }
+
+  function isBlockedClick(e) {
+    const now = performance.now();
+    if (state.replacementGuardUntil > now) return true;
+    if (!state.lastTransitionClick) return false;
+    if (e.detail === 0 && e.clientX === 0 && e.clientY === 0) return false;
+    if (now - state.lastTransitionClick.time > DOUBLE_CLICK_MS) return false;
+    return Math.hypot(e.clientX - state.lastTransitionClick.x, e.clientY - state.lastTransitionClick.y) <= DOUBLE_CLICK_PX;
+  }
+
+  function recordClick(e) {
+    if (e && (e.clientX !== 0 || e.clientY !== 0)) {
+      state.lastTransitionClick = { x: e.clientX, y: e.clientY, time: performance.now() };
+    } else {
+      state.lastTransitionClick = null;
+    }
+  }
+
+  function isImeActive(e) {
+    return Boolean(
+      state.simIme ||
+      state.imeComposing ||
+      (e && (e.isComposing || e.keyCode === 229)) ||
+      performance.now() - state.imeEndedAt < 60
+    );
+  }
+
+  function isQuestionInteractive() {
+    const tab = getActiveTab();
+    if (!tab || !state.inspectorOpen || state.inspectorPage !== "questions") return false;
+    if (tab.safeNoticeId) return false;
+    return Boolean(getActiveReq(tab));
+  }
+
+  function focusTerminal(closeOverlayIfNarrow) {
+    if (closeOverlayIfNarrow && state.narrow && state.inspectorOpen) {
+      state.inspectorOpen = false;
+    }
+    state.focusTarget = "terminal";
+    render();
+    elTerminal.focus({ preventScroll: true });
+  }
+
+  function focusActiveQuestionTarget(unlockNotice) {
+    const tab = getActiveTab();
+    if (!tab || !state.inspectorOpen || state.inspectorPage !== "questions") return;
+    if (tab.safeNoticeId && !unlockNotice) {
+      const notice = document.getElementById("safe-cancel-notice");
+      if (notice) {
+        state.focusTarget = "notice";
+        notice.focus({ preventScroll: true });
+        return;
+      }
+    }
+    const req = getActiveReq(tab);
+    if (!req) return;
+    state.focusTarget = "panel";
+    if (typeof req.step === "number") {
+      const idx = req.focusedOpt[req.step] || 0;
+      const cards = elInspector.querySelectorAll(".opt-card");
+      cards.forEach((c) => c.classList.remove("is-kbd-focused"));
+      const btn = elInspector.querySelector('.opt-card[data-opt-index="' + idx + '"]');
+      if (btn) {
+        btn.classList.add("is-kbd-focused");
+        btn.focus({ preventScroll: false });
+        btn.scrollIntoView({ block: "nearest" });
+      }
+    } else if (req.step === "review") {
+      const sendBtn = document.getElementById("ask-send-btn");
+      if (sendBtn) sendBtn.focus({ preventScroll: true });
+    }
+  }
+
+  // ⌘J: Open Inspector (docked or overlay), switch to Questions, unlock safe notice, focus waiting question.
+  function jumpToNextWaiting() {
+    const current = getActiveTab();
+    state.confirmForwardOpen = false;
+    if (current && current.safeNoticeId) {
+      const heldId = current.safeNoticeId;
+      current.safeNoticeId = null;
+      current.notices = current.notices.filter((n) => n.id !== heldId && !n.focusHold);
+      state.enterGuardUntil = performance.now() + ENTER_GUARD_MS;
+      if (getActiveReq(current)) {
+        state.inspectorOpen = true;
+        state.inspectorPage = "questions";
+        render();
+        focusActiveQuestionTarget(true);
+        announce("已解除安全通知鎖定並前往下一件待答");
+        return;
+      }
+    }
+    const live = state.tabs.filter((t) => !t.closed);
+    if (current && getActiveReq(current) && (!state.inspectorOpen || state.inspectorPage !== "questions" || state.focusTarget === "terminal")) {
+      state.inspectorOpen = true;
+      state.inspectorPage = "questions";
+      state.enterGuardUntil = performance.now() + ENTER_GUARD_MS;
+      render();
+      focusActiveQuestionTarget(true);
+      announce("已開啟 Inspector 問答");
+      return;
+    }
+    const startIdx = live.findIndex((t) => t.id === state.activeTabId);
+    for (let offset = 1; offset <= live.length; offset++) {
+      const cand = live[(startIdx + offset) % live.length];
+      if (getActiveReq(cand)) {
+        const heldId = cand.safeNoticeId;
+        cand.safeNoticeId = null;
+        if (heldId) cand.notices = cand.notices.filter((n) => n.id !== heldId && !n.focusHold);
+        state.activeTabId = cand.id;
+        state.inspectorOpen = true;
+        state.inspectorPage = "questions";
+        state.enterGuardUntil = performance.now() + ENTER_GUARD_MS;
+        render();
+        focusActiveQuestionTarget(true);
+        announce("已跳至 " + cand.name + " 的 Inspector 問答");
+        return;
+      }
+    }
+  }
+
+  function toggleInspector() {
+    const wasOpen = state.inspectorOpen;
+    state.inspectorOpen = !wasOpen;
+    state.confirmForwardOpen = false;
+    if (!state.inspectorOpen) {
+      state.focusTarget = "terminal";
+      render();
+      elTerminal.focus({ preventScroll: true });
+      announce("已收合 Inspector，焦點回到終端");
+    } else if (state.narrow) {
+      // Narrow overlay is opened explicitly by the user: focus overlay so Esc/Return work immediately
+      state.focusTarget = "panel";
+      render();
+      if (state.inspectorPage === "questions" && getActiveReq(getActiveTab())) {
+        focusActiveQuestionTarget(false);
+      } else {
+        const retBtn = document.getElementById("overlay-return-btn");
+        if (retBtn) retBtn.focus({ preventScroll: true });
+      }
+      announce("已開啟右側暫時覆蓋 Inspector（不壓縮終端）");
+    } else {
+      // Opening docked via ⌘I keeps keyboard focus in terminal unless user opened via ⌘J or waiting badge.
+      render();
+      if (state.focusTarget === "terminal") {
+        elTerminal.focus({ preventScroll: true });
+      }
+      announce("已展開 Inspector");
+    }
+  }
+
+  function openWaitingFromBadge() {
+    const tab = getActiveTab();
+    if (tab && getActiveReq(tab)) {
+      state.inspectorOpen = true;
+      state.inspectorPage = "questions";
+      state.enterGuardUntil = performance.now() + ENTER_GUARD_MS;
+      render();
+      focusActiveQuestionTarget(true);
+    } else {
+      jumpToNextWaiting();
+    }
+  }
+
+  function applyLongPrompt(enable) {
+    state.longPrompt = enable;
+    const req = state.requests["req-auth"];
+    if (!req || req.status !== "active") return;
+    if (enable) {
+      if (!state.origAuthSnapshot) {
+        state.origAuthSnapshot = JSON.parse(JSON.stringify(req.questions[0]));
+      }
+      req.step = 0;
+      req.questions[0].question = LONG_PROMPT_TEXT;
+      req.questions[0].options.forEach((o, i) => {
+        if (LONG_OPT_DESCS[i]) o.description = LONG_OPT_DESCS[i];
+      });
+      if (!req.answers[0].custom) {
+        req.answers[0].custom = LONG_CUSTOM_DRAFT;
+      }
+      const owner = getTab(req.answeringTabId);
+      if (owner && !owner.closed) state.activeTabId = owner.id;
+      state.inspectorOpen = true;
+      state.inspectorPage = "questions";
+    } else if (state.origAuthSnapshot) {
+      req.questions[0] = JSON.parse(JSON.stringify(state.origAuthSnapshot));
+      if (req.answers[0].custom === LONG_CUSTOM_DRAFT) req.answers[0].custom = "";
+      state.origAuthSnapshot = null;
+    }
+    render();
+  }
+
+  function isFocusInsideQuestionPanel() {
+    if (!state.inspectorOpen || state.inspectorPage !== "questions") return false;
+    const active = document.activeElement;
+    if (active && (active.id === "terminal-pane" || elTerminal.contains(active) || active.id === "workspace-filter")) {
+      return false;
+    }
+    const qPage = document.getElementById("q-page");
+    if (active && qPage && qPage.contains(active)) return true;
+    return state.focusTarget === "panel" || state.focusTarget === "confirm";
+  }
+
+  function restoreFocusById(id, fallbackSelection) {
+    if (!id) return false;
+    const node = document.getElementById(id);
+    if (!node || typeof node.focus !== "function") return false;
+    node.focus({ preventScroll: true });
+    if (fallbackSelection && typeof node.setSelectionRange === "function") {
+      try { node.setSelectionRange(fallbackSelection.start, fallbackSelection.end); } catch (_) {}
+    }
+    return true;
+  }
+
+  function simulateBackgroundArrival() {
+    const docsTab = getTab("tab-docs");
+    if (!docsTab) return;
+    const prevEl = document.activeElement;
+    const prevId = prevEl ? prevEl.id : null;
+    const prevSel = prevEl && prevEl.tagName === "INPUT" ? { start: prevEl.selectionStart, end: prevEl.selectionEnd } : null;
+    const consoleTab = resolveConsole();
+    const target = consoleTab || docsTab;
+    const req = makeDocsReq("tab-docs", target.id);
+    state.requests[req.id] = req;
+    target.queue.push(req.id);
+    // Strict non-intrusive arrival: never change activeTabId, focusTarget, inspectorOpen, or inspectorPage!
+    render();
+    if (prevId && !restoreFocusById(prevId, prevSel) && state.focusTarget === "terminal") {
+      elTerminal.focus({ preventScroll: true });
+    }
+    announce("新提問已到達（未切換分頁、未搶焦點、未展開 Inspector）");
+  }
+
+  function simulateCancelAuth() {
+    const req = state.requests["req-auth"];
+    if (!req || req.status !== "active") return;
+    const answeringTab = getTab(req.answeringTabId);
+    const originTab = getTab(req.originTabId);
+    const prevEl = document.activeElement;
+    const prevId = prevEl ? prevEl.id : null;
+    const prevSel = prevEl && prevEl.tagName === "INPUT" ? { start: prevEl.selectionStart, end: prevEl.selectionEnd } : null;
+
+    // Two-path rule: lock focus onto safe notice ONLY when focus was already inside the cancelled question.
+    const wasInCancelledQ = Boolean(
+      answeringTab &&
+      state.activeTabId === answeringTab.id &&
+      answeringTab.queue[0] === req.id &&
+      isFocusInsideQuestionPanel()
+    );
+
+    req.status = "cancelled";
+    req.generation += 1;
+    state.tabs.forEach((t) => { t.queue = t.queue.filter((id) => id !== req.id); });
+    if (wasInCancelledQ) state.confirmForwardOpen = false;
+    const nid = "cancel-" + Date.now();
+    if (answeringTab) {
+      answeringTab.notices = [{
+        id: nid,
+        kind: "cancel",
+        focusHold: true,
+        title: "來源「登入工作頁」已不再等待回答，未送出任何內容。",
+        sub: wasInCancelledQ
+          ? "焦點已鎖定在這裡，連按 Enter、空白鍵或 Tab 都不會誤答下一件。按 ⌘J 前往下一件待答，或按 Esc 回終端。"
+          : "未搶走你目前的焦點；下一件待答已暫停在此通知後方，切回「問答」時也不會誤答。按 ⌘J 前往下一件或按關閉通知。"
+      }];
+      answeringTab.safeNoticeId = nid;
+    }
+    if (originTab && (!answeringTab || originTab.id !== answeringTab.id)) {
+      originTab.notices = [{
+        id: "orig-cancel-" + Date.now(),
+        kind: "cancel",
+        title: "這份提問已取消，已從主控分頁移除。",
+        sub: "未送出任何答案，其他來源不受影響。"
+      }];
+    }
+    state.replacementGuardUntil = performance.now() + REPLACEMENT_GUARD_MS;
+    render();
+
+    if (wasInCancelledQ) {
+      // Path A: lock focus on safe cancel notice
+      const noticeEl = document.getElementById("safe-cancel-notice");
+      if (noticeEl) {
+        state.focusTarget = "notice";
+        noticeEl.focus({ preventScroll: true });
+      }
+      announce("來源已取消，焦點鎖定在安全通知");
+    } else {
+      // Path B: NEVER steal focus, NEVER switch tab, page, or Inspector visibility
+      if (prevId) restoreFocusById(prevId, prevSel);
+      announce("來源已取消；已保留目前焦點與視圖，安全通知待你切回問答後確認");
+    }
+  }
+
+  function simulateCloseConsole() {
+    const c = resolveConsole();
+    if (!c) return;
+    const prevEl = document.activeElement;
+    const prevId = prevEl ? prevEl.id : null;
+    const prevSel = prevEl && prevEl.tagName === "INPUT" ? { start: prevEl.selectionStart, end: prevEl.selectionEnd } : null;
+    const pending = c.queue.slice();
+    const wasOnConsole = state.activeTabId === c.id;
+    const wasInTerm = state.focusTarget === "terminal" || (prevId === "terminal-pane");
+    const wasInOtherControl = Boolean(prevId && prevId !== "terminal-pane" && !isFocusInsideQuestionPanel());
+    c.closed = true;
+    c.queue = [];
+    let firstOrigin = null;
+    pending.forEach((rid) => {
+      const req = state.requests[rid];
+      if (!req || req.status !== "active") return;
+      const orig = getTab(req.originTabId);
+      if (!orig || orig.closed || orig.id === c.id) {
+        req.status = "cancelled";
+        return;
+      }
+      req.answeringTabId = orig.id;
+      req.generation += 1;
+      if (!orig.queue.includes(rid)) orig.queue.push(rid);
+      orig.notices = [{
+        id: "ret-" + rid,
+        kind: "return",
+        title: "主控分頁已關閉，這份提問與草稿已退回本分頁。",
+        sub: "已完成步驟、勾選項目與自訂文字皆保留，未送出任何答案。"
+      }];
+      if (!firstOrigin) firstOrigin = orig.id;
+    });
+    state.workspaceConsoleKey = null;
+    state.withConsole = false;
+    state.replacementGuardUntil = performance.now() + REPLACEMENT_GUARD_MS;
+    if (wasOnConsole && firstOrigin) state.activeTabId = firstOrigin;
+    render();
+    if (wasInTerm) {
+      elTerminal.focus({ preventScroll: true });
+    } else if (wasInOtherControl && prevId) {
+      restoreFocusById(prevId, prevSel);
+    } else if (wasOnConsole) {
+      focusActiveQuestionTarget(false);
+    }
+    announce("主控已關閉，未答提問與草稿已退回原分頁");
+  }
+
+  function loadSingleQuestionDemo() {
+    const tab = getActiveTab();
+    if (!tab) return;
+    const req = makeSingleConfirmReq(tab.id, tab.id);
+    state.requests[req.id] = req;
+    tab.queue.unshift(req.id);
+    tab.safeNoticeId = null;
+    state.inspectorOpen = true;
+    state.inspectorPage = "questions";
+    render();
+    focusActiveQuestionTarget(true);
+    announce("已載入單題確認示範：選取選項後會移焦到「回答」，不會立刻送出");
+  }
+
+  function goToStep(req, nextStep, opts) {
+    const o = opts || {};
+    req.step = nextStep;
+    if (typeof o.returnToReview === "boolean") {
+      req.returnToReview = o.returnToReview;
+      if (!o.returnToReview) req.editBackup = null;
+    }
+    req.notice = o.notice || "";
+    state.enterGuardUntil = (o.armGuard || nextStep === "review") ? performance.now() + ENTER_GUARD_MS : 0;
+    recordClick(o.e);
+    render();
+    if (o.focus !== false) focusActiveQuestionTarget(false);
+  }
+
+  function beginEditFromReview(req, idx, e) {
+    req.editBackup = {
+      idx,
+      selected: req.answers[idx].selected.slice(),
+      custom: req.answers[idx].custom
+    };
+    goToStep(req, idx, { returnToReview: true, e });
+  }
+
+  function cancelEditFromReview(req, e) {
+    if (req.editBackup) {
+      const b = req.editBackup;
+      req.answers[b.idx] = { selected: b.selected.slice(), custom: b.custom };
+      req.editBackup = null;
+    }
+    goToStep(req, "review", { returnToReview: false, e, armGuard: true });
+  }
+
+  function advanceFrom(req, idx, e, armGuard) {
+    if (req.questions.length === 1) {
+      // #498 single-question rule: do NOT submit automatically on option pick; focus Answer button!
+      render();
+      const sendBtn = document.getElementById("ask-send-btn");
+      if (sendBtn && !sendBtn.disabled) {
+        sendBtn.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (req.returnToReview) {
+      const miss = firstUnanswered(req);
+      if (miss !== -1) {
+        goToStep(req, miss, { returnToReview: false, e, armGuard, notice: "請先完成「" + req.questions[miss].name + "」。" });
+        return;
+      }
+      req.editBackup = null;
+      goToStep(req, "review", { returnToReview: false, e, armGuard: true });
+      return;
+    }
+    if (idx < req.questions.length - 1) {
+      goToStep(req, idx + 1, { e, armGuard });
+      return;
+    }
+    const miss = firstUnanswered(req);
+    if (miss !== -1) {
+      goToStep(req, miss, { returnToReview: false, e, armGuard, notice: "尚有未答題目，已跳回「" + req.questions[miss].name + "」。" });
+      return;
+    }
+    goToStep(req, "review", { returnToReview: false, e, armGuard: true });
+  }
+
+  function activateSingle(req, qIdx, optIdx, e, armGuard) {
+    const q = req.questions[qIdx];
+    const opt = q.options[optIdx];
+    if (!opt) return;
+    req.focusedOpt[qIdx] = optIdx;
+    req.answers[qIdx].selected = [opt.id];
+    req.answers[qIdx].custom = "";
+    advanceFrom(req, qIdx, e, armGuard);
+  }
+
+  function toggleMulti(req, qIdx, optIdx) {
+    const q = req.questions[qIdx];
+    const opt = q.options[optIdx];
+    if (!opt) return;
+    req.focusedOpt[qIdx] = optIdx;
+    const sel = req.answers[qIdx].selected;
+    const pos = sel.indexOf(opt.id);
+    if (pos === -1) sel.push(opt.id);
+    else sel.splice(pos, 1);
+    req.notice = "";
+    render();
+    const card = elInspector.querySelector('.opt-card[data-opt-index="' + optIdx + '"]');
+    if (card) {
+      card.classList.add("is-kbd-focused");
+      card.focus({ preventScroll: false });
+      card.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function submitReq(req, e) {
+    if (!req || req.status !== "active" || req.delivered) return;
+    const miss = firstUnanswered(req);
+    if (miss !== -1) {
+      goToStep(req, miss, { returnToReview: false, e, notice: "請先完成「" + req.questions[miss].name + "」。" });
+      return;
+    }
+    req.delivered = true;
+    req.deliveryCount = 1;
+    req.status = "answered";
+    req.generation += 1;
+
+    const summary = req.questions.map((q, i) => ({ name: q.name, value: formatSummary(req, i) }));
+    const ansTab = getTab(req.answeringTabId);
+    const origTab = getTab(req.originTabId);
+    const routed = ansTab && origTab && ansTab.id !== origTab.id;
+
+    state.tabs.forEach((t) => { t.queue = t.queue.filter((id) => id !== req.id); });
+    if (origTab) {
+      origTab.notices = origTab.notices.filter((n) => n.kind !== "return");
+      origTab.outcome = { kind: "answered", fromName: ansTab ? ansTab.name : origTab.name, routed, summary };
+      origTab.termLog.push({ cls: "term-ok", text: "✓ 已收到回答（" + summary.map((s) => s.name + "：" + s.value).join(" / ") + "）" });
+    }
+    if (routed && origTab) {
+      state.lastToast = "已送回「" + origTab.name + "」";
+      state.handled.push({ originName: origTab.name, summary });
+    }
+    state.replacementGuardUntil = performance.now() + REPLACEMENT_GUARD_MS;
+    state.enterGuardUntil = performance.now() + ENTER_GUARD_MS;
+    recordClick(e);
+    render();
+    if (ansTab && getActiveReq(ansTab)) focusActiveQuestionTarget(false);
+    announce(routed && origTab ? "已送回 " + origTab.name : "已完成作答");
+  }
+
+  function dismissReq(req, e) {
+    if (!req || req.status !== "active") return;
+    const ansTab = getTab(req.answeringTabId);
+    const origTab = getTab(req.originTabId);
+    const routed = ansTab && origTab && ansTab.id !== origTab.id;
+    req.status = "dismissed";
+    req.delivered = true;
+    req.deliveryCount = 1;
+    req.generation += 1;
+    state.tabs.forEach((t) => { t.queue = t.queue.filter((id) => id !== req.id); });
+    if (origTab) {
+      origTab.outcome = { kind: "dismissed", fromName: ansTab ? ansTab.name : origTab.name, routed, summary: [] };
+    }
+    if (routed && origTab) state.lastToast = "已關閉「" + origTab.name + "」的提問";
+    state.confirmForwardOpen = false;
+    state.replacementGuardUntil = performance.now() + REPLACEMENT_GUARD_MS;
+    state.enterGuardUntil = performance.now() + ENTER_GUARD_MS;
+    recordClick(e);
+    render();
+  }
+
+  function forwardToConsole(req) {
+    const c = resolveConsole();
+    if (!c || !req || req.status !== "active") return;
+    const prevEl = document.activeElement;
+    const prevId = prevEl ? prevEl.id : null;
+    const prevInTermOrOther = prevId === "terminal-pane" || prevId === "workspace-filter";
+    const from = getTab(req.answeringTabId);
+    if (from) from.queue = from.queue.filter((id) => id !== req.id);
+    req.answeringTabId = c.id;
+    req.generation += 1;
+    if (!c.queue.includes(req.id)) c.queue.push(req.id);
+    state.confirmForwardOpen = false;
+    render();
+    if (prevInTermOrOther && prevId) restoreFocusById(prevId);
+    announce("已轉交至主控分頁（未搶走焦點）");
+  }
+
+  // Rendering helpers
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function renderTopChips() {
+    elTopChips.textContent = "";
+    const w = actionableWaitingCount();
+    const waitChip = el("span", "status-chip is-waiting");
+    waitChip.id = "top-waiting-chip";
+    waitChip.appendChild(el("span", "dot"));
+    waitChip.appendChild(document.createTextNode(w + " waiting"));
+    const runChip = el("span", "status-chip is-running");
+    runChip.appendChild(el("span", "dot"));
+    runChip.appendChild(document.createTextNode("2 running"));
+    const doneChip = el("span", "status-chip is-done");
+    doneChip.appendChild(el("span", "dot"));
+    doneChip.appendChild(document.createTextNode(state.handled.length + " done"));
+    elTopChips.append(waitChip, runChip, doneChip);
+
+    elSidebarSessions.textContent = state.tabs.filter((t) => !t.closed).length + " sessions";
+    elSidebarWaiting.textContent = w > 0 ? "⏳ " + w : "";
+  }
+
+  function renderTabs() {
+    elTabStrip.textContent = "";
+    const live = state.tabs.filter((t) => !t.closed);
+    elTabCount.textContent = live.length + " ▾";
+    live.forEach((tab) => {
+      const btn = el("button", "tab-chip" + (tab.id === state.activeTabId ? " active" : ""));
+      btn.type = "button";
+      btn.dataset.tabId = tab.id;
+      const dot = el("span", "tab-status-dot " + (
+        tab.queue.length > 0 ? "waiting" : (getOriginWaitingReq(tab) ? "waiting" : (tab.outcome ? "done" : "running"))
+      ));
+      const agent = el("span", "tab-agent-mark " + tab.program, tab.program === "codex" ? "⌘" : "⚡");
+      btn.append(dot, agent, el("span", "", tab.name));
+      if (isConsoleTab(tab)) btn.appendChild(el("span", "tab-badge console", "主控"));
+      if (tab.queue.length > 0) {
+        btn.appendChild(el("span", "tab-badge waiting", tab.queue.length > 1 ? "待答 " + tab.queue.length : "待答"));
+      } else if (getOriginWaitingReq(tab)) {
+        btn.appendChild(el("span", "tab-badge forwarded", "等待主控"));
+      } else if (tab.outcome) {
+        btn.appendChild(el("span", "tab-badge done", tab.outcome.kind === "dismissed" ? "已關閉" : "已回覆"));
+      }
+      btn.addEventListener("click", () => {
+        if (state.activeTabId === tab.id) return;
+        state.activeTabId = tab.id;
+        state.confirmForwardOpen = false;
+        render();
+        if (tab.safeNoticeId && state.inspectorOpen && state.inspectorPage === "questions") {
+          focusActiveQuestionTarget(false);
+        }
+      });
+      elTabStrip.appendChild(btn);
+    });
+  }
+
+  function renderContextRow(tab) {
+    elContextRow.textContent = "";
+    elContextRow.appendChild(el("span", "ctx-path", tab.path));
+    elContextRow.appendChild(el("span", "ctx-chip", tab.branch));
+    if (isConsoleTab(tab)) {
+      elContextRow.appendChild(el("span", "ctx-chip is-console", "工作區主控"));
+    }
+    elContextRow.appendChild(el("span", "ctx-spacer"));
+
+    const waitCount = tab.queue.length;
+    const hasNotice = Boolean(tab.safeNoticeId);
+    if ((waitCount > 0 || hasNotice) && (!state.inspectorOpen || state.inspectorPage !== "questions")) {
+      const badgeText = hasNotice
+        ? (waitCount > 0 ? "通知 · 待答 " + waitCount + " · ⌘J" : "取消通知 · ⌘J")
+        : ("待答 " + waitCount + " · ⌘J");
+      const badge = el("button", "ctx-waiting-badge", badgeText);
+      badge.type = "button";
+      badge.id = "ctx-waiting-badge";
+      badge.setAttribute("aria-label", "開啟 Inspector 問答");
+      badge.addEventListener("click", openWaitingFromBadge);
+      elContextRow.appendChild(badge);
+    }
+
+    const toggle = el("button", "ctx-inspector-btn" + (state.inspectorOpen ? " is-open" : ""));
+    toggle.type = "button";
+    toggle.id = "inspector-toggle-btn";
+    toggle.title = state.inspectorOpen ? "收合 Inspector (⌘I)" : "展開 Inspector (⌘I)";
+    toggle.setAttribute("aria-label", toggle.title);
+    toggle.setAttribute("aria-expanded", String(state.inspectorOpen));
+    toggle.textContent = "▤";
+    if (waitCount > 0 && !state.inspectorOpen) {
+      toggle.appendChild(el("span", "ctx-btn-dot"));
+    }
+    toggle.addEventListener("click", toggleInspector);
+    elContextRow.appendChild(toggle);
+  }
+
+  function renderTerminal(tab) {
+    const dims = computeTerminalSize();
+    const isTermFocus = state.focusTarget === "terminal";
+    elTerminal.classList.toggle("is-focused", isTermFocus);
+    elTermMetaLeft.textContent = tab.program + " · " + tab.name + (isConsoleTab(tab) ? "（主控）" : "");
+    const focusMap = {
+      terminal: "焦點在終端（輸入直達終端）",
+      panel: "焦點在 Inspector 問答",
+      notice: "焦點鎖在安全通知（⌘J 下一件 / Esc 終端）",
+      confirm: "確認轉交（Enter 確認 / Esc 取消）",
+      "inspector-other": "瀏覽 Inspector 其他分頁"
+    };
+    elFocusLabel.textContent = focusMap[state.focusTarget] || "待命";
+
+    elTermLines.textContent = "";
+    tab.termLog.forEach((l) => {
+      elTermLines.appendChild(el("div", "term-line " + l.cls, l.text));
+    });
+    const active = getActiveReq(tab);
+    const out = getOriginWaitingReq(tab);
+    if (out) {
+      const dest = getTab(out.answeringTabId);
+      elTermLines.appendChild(el("div", "term-line term-muted", "  提問已在「" + (dest ? dest.name : "主控") + "」的 Inspector 等待回答…"));
+    } else if (active && !state.inspectorOpen) {
+      elTermLines.appendChild(el("div", "term-line term-wait", "  [提示] 有 " + tab.queue.length + " 件提問等待中 — 按 ⌘J 或點上方徽章作答"));
+    }
+
+    elTermInputRow.textContent = "";
+    elTermInputRow.appendChild(el("span", "term-prompt", "❯ "));
+    elTermInputRow.appendChild(document.createTextNode(tab.termInput));
+    elTermInputRow.appendChild(el("span", "term-cursor"));
+
+    elTermDimsInline.textContent = dims.cols + " × " + dims.rows;
+  }
+
+  function renderInspector(tab) {
+    elScrim.hidden = !(state.narrow && state.inspectorOpen);
+    elInspector.hidden = !state.inspectorOpen;
+    elInspector.classList.toggle("is-overlay", state.narrow && state.inspectorOpen);
+    if (!state.inspectorOpen) return;
+
+    elInspector.textContent = "";
+
+    // 1) Fixed Inspector Header
+    const head = el("div", "inspector-header");
+    const av = el("div", "insp-avatar " + tab.program, tab.program === "codex" ? "⌘" : "⚡");
+    const tcol = el("div", "insp-title-col");
+    tcol.appendChild(el("div", "insp-title", tab.name));
+    tcol.appendChild(el("div", "insp-subtitle", tab.program === "codex" ? "Codex · Workspace Console" : "agy · Worker tab"));
+    head.append(av, tcol);
+
+    if (state.narrow) {
+      const retBtn = el("button", "insp-return-btn", "返回終端");
+      retBtn.type = "button";
+      retBtn.id = "overlay-return-btn";
+      retBtn.addEventListener("click", () => focusTerminal(true));
+      head.appendChild(retBtn);
+    }
+
+    const closeBtn = el("button", "insp-close-btn", "✕");
+    closeBtn.type = "button";
+    closeBtn.id = "inspector-close-btn";
+    closeBtn.setAttribute("aria-label", state.narrow ? "關閉覆蓋面板" : "關閉 Inspector");
+    closeBtn.addEventListener("click", () => {
+      state.inspectorOpen = false;
+      focusTerminal(false);
+    });
+    head.appendChild(closeBtn);
+    elInspector.appendChild(head);
+
+    // 2) Fixed Page Bar — Decided order: 概覽 · 程序 · 問答 · 排程
+    const pageBar = el("div", "insp-page-bar");
+    pageBar.setAttribute("role", "tablist");
+    pageBar.setAttribute("aria-label", "Inspector 分頁");
+    const qHasActivity = Boolean(
+      tab.queue.length > 0 ||
+      getOriginWaitingReq(tab) ||
+      tab.notices.length > 0 ||
+      tab.safeNoticeId ||
+      tab.outcome
+    );
+    const pages = [
+      { id: "overview", label: "概覽" },
+      { id: "processes", label: "程序" },
+      {
+        id: "questions",
+        label: "問答",
+        badge: tab.queue.length || (tab.safeNoticeId ? "!" : (getOriginWaitingReq(tab) ? "•" : 0)),
+        muted: !qHasActivity
+      },
+      { id: "loops", label: "排程", sub: "#400" }
+    ];
+    pages.forEach((p) => {
+      const b = el("button", "insp-page-tab" + (state.inspectorPage === p.id ? " active" : "") + (p.muted ? " is-muted" : ""));
+      b.type = "button";
+      b.id = "inspector-tab-" + p.id;
+      b.setAttribute("role", "tab");
+      b.setAttribute("aria-selected", String(state.inspectorPage === p.id));
+      b.appendChild(el("span", "", p.label));
+      if (p.badge) b.appendChild(el("span", "insp-tab-badge", String(p.badge)));
+      if (p.sub) b.appendChild(el("span", "insp-tab-sub", p.sub));
+      b.addEventListener("click", () => {
+        state.inspectorPage = p.id;
+        if (p.id !== "questions") state.focusTarget = "inspector-other";
+        render();
+        if (p.id === "questions") {
+          if (tab.safeNoticeId) focusActiveQuestionTarget(false);
+          else if (getActiveReq(tab)) focusActiveQuestionTarget(false);
+        }
+      });
+      pageBar.appendChild(b);
+    });
+    elInspector.appendChild(pageBar);
+
+    // 3) Active Page Content
+    if (state.inspectorPage === "questions") renderQuestionsPage(tab);
+    else if (state.inspectorPage === "overview") renderOverviewPage(tab);
+    else if (state.inspectorPage === "processes") renderProcessesPage(tab);
+    else renderLoopsPage(tab);
+  }
+
+  function renderQuestionsPage(tab) {
+    const page = el("div", "q-page");
+    page.id = "q-page";
+    const req = getActiveReq(tab);
+    const waitOut = getOriginWaitingReq(tab);
+
+    // Origin tab read-only waiting view
+    if (waitOut && !req) {
+      const dest = getTab(waitOut.answeringTabId);
+      const pos = dest ? dest.queue.indexOf(waitOut.id) + 1 : 1;
+      const tot = dest ? dest.queue.length : 1;
+      const scroll = el("div", "q-scroll-body");
+      renderNoticesInside(scroll, tab);
+      const card = el("div", "insp-card is-origin");
+      card.id = "origin-waiting-card";
+      card.appendChild(el("div", "insp-card-title", "已送至「" + (dest ? dest.name : "主控分頁") + "」等待回答"));
+      card.appendChild(el("div", "insp-card-sub", "佇列位置：第 " + pos + " / " + tot + " 件請求。此分頁僅顯示唯讀狀態，不會重複提供作答控制項；主控關閉時會連同草稿退回這裡。"));
+      const jump = el("button", "btn-primary", "前往主控作答");
+      jump.type = "button";
+      jump.id = "origin-jump-btn";
+      jump.style.alignSelf = "flex-start";
+      jump.style.marginTop = "4px";
+      jump.addEventListener("click", () => {
+        if (dest && !dest.closed) {
+          state.activeTabId = dest.id;
+          state.inspectorOpen = true;
+          state.inspectorPage = "questions";
+          render();
+          focusActiveQuestionTarget(true);
+        }
+      });
+      card.appendChild(jump);
+      scroll.appendChild(card);
+      page.appendChild(scroll);
+      elInspector.appendChild(page);
+      return;
+    }
+
+    // No active request
+    if (!req) {
+      const scroll = el("div", "q-scroll-body");
+      renderNoticesInside(scroll, tab);
+      if (isConsoleTab(tab) && state.handled.length > 0) {
+        const card = el("div", "insp-card is-done");
+        card.appendChild(el("div", "insp-card-title", "待答佇列已清空"));
+        card.appendChild(el("div", "insp-card-sub", "已送回 " + state.handled.length + " 件原始提問。終端列高全程未變動。"));
+        scroll.appendChild(card);
+      } else if (tab.outcome) {
+        const card = el("div", "insp-card " + (tab.outcome.kind === "dismissed" ? "is-dismissed" : "is-done"));
+        card.appendChild(el("div", "insp-card-title", tab.outcome.kind === "dismissed" ? "已關閉提問（未送出答案）" : (tab.outcome.routed ? "已收到來自「" + tab.outcome.fromName + "」的回答" : "已完成作答")));
+        if (tab.outcome.summary.length > 0) {
+          card.appendChild(el("div", "insp-card-sub", tab.outcome.summary.map((s) => s.name + "：" + s.value).join(" · ")));
+        }
+        scroll.appendChild(card);
+      } else {
+        const card = el("div", "insp-card");
+        card.appendChild(el("div", "insp-card-title", "目前沒有待答提問"));
+        card.appendChild(el("div", "insp-card-sub", isConsoleTab(tab) ? "其他工作分頁發問時，會依 FIFO 排入這裡的 Inspector。" : "可用下方情境開關測試提問到達、長題或無主控模式。"));
+        scroll.appendChild(card);
+      }
+      page.appendChild(scroll);
+      elInspector.appendChild(page);
+      return;
+    }
+
+    const origin = getTab(req.originTabId);
+    const routed = origin && origin.id !== tab.id;
+    const isConsole = isConsoleTab(tab);
+    const capturedGen = req.generation;
+
+    // Fixed Question Meta Header (separates queue position from question step!)
+    const meta = el("div", "q-meta-fixed");
+    meta.id = "q-meta-fixed";
+
+    const qRow = el("div", "q-queue-row");
+    if (routed || tab.queue.length > 1) {
+      const qb = el("span", "q-queue-badge", "第 1 / " + tab.queue.length + " 件請求");
+      qb.id = "q-queue-badge";
+      qRow.appendChild(qb);
+    }
+    const srcBadge = el("span", "q-source-badge", routed ? "來自 " + origin.name : "本分頁提問");
+    srcBadge.id = "q-source-badge";
+    qRow.appendChild(srcBadge);
+
+    const actionsRight = el("div", "q-queue-actions");
+    const consoleTab = resolveConsole();
+    if (!isConsole && !routed && consoleTab) {
+      const fwd = el("button", "q-mini-btn primary", "轉交主控");
+      fwd.type = "button";
+      fwd.id = "q-forward-btn";
+      fwd.addEventListener("click", () => {
+        if (tab.safeNoticeId) return;
+        state.confirmForwardOpen = !state.confirmForwardOpen;
+        state.confirmForReqId = req.id;
+        state.confirmForGen = req.generation;
+        render();
+      });
+      actionsRight.appendChild(fwd);
+    }
+    const closeQ = el("button", "q-mini-btn danger", "關閉");
+    closeQ.type = "button";
+    closeQ.id = "q-dismiss-btn";
+    closeQ.addEventListener("click", (e) => {
+      if (tab.safeNoticeId || isBlockedClick(e)) return;
+      dismissReq(req, e);
+    });
+    actionsRight.appendChild(closeQ);
+    qRow.appendChild(actionsRight);
+    meta.appendChild(qRow);
+
+    if (tab.queue.length > 1) {
+      const nextReq = state.requests[tab.queue[1]];
+      const nextOrig = nextReq ? getTab(nextReq.originTabId) : null;
+      const nLine = el("div", "q-next-line");
+      nLine.appendChild(el("span", "", "下一件：" + (nextOrig ? nextOrig.name : "待答提問")));
+      if (state.lastToast) nLine.appendChild(el("span", "", "· ✓ " + state.lastToast));
+      meta.appendChild(nLine);
+    } else if (state.lastToast && routed) {
+      meta.appendChild(el("div", "q-next-line", "✓ " + state.lastToast));
+    }
+
+    // Question step row (distinct from request queue position)
+    if (req.questions.length > 1) {
+      const sRow = el("div", "q-step-row");
+      const sl = el("span", "q-step-label", typeof req.step === "number" ? "題序 " + (req.step + 1) + " / " + req.questions.length : "檢查總覽");
+      sl.id = "q-step-label";
+      sRow.appendChild(sl);
+      const pills = el("div", "q-step-pills");
+      req.questions.forEach((q, idx) => {
+        const isCurr = req.step === idx;
+        const done = isQuestionAnswered(req, idx);
+        const pill = el("button", "step-pill" + (isCurr ? " is-current" : "") + (done ? " is-done" : ""));
+        pill.type = "button";
+        pill.disabled = req.returnToReview && !isCurr;
+        if (done && !isCurr) pill.appendChild(el("span", "chk", "✓"));
+        else pill.appendChild(el("span", "", String(idx + 1)));
+        pill.appendChild(el("span", "", q.name));
+        pill.addEventListener("click", (e) => {
+          if (tab.safeNoticeId || isBlockedClick(e) || req.returnToReview) return;
+          if (req.step === "review") beginEditFromReview(req, idx, e);
+          else goToStep(req, idx, { returnToReview: false, e });
+        });
+        pills.appendChild(pill);
+      });
+      sRow.appendChild(pills);
+      meta.appendChild(sRow);
+    } else {
+      const sl = el("div", "q-step-label", "題序 1 / 1（單題確認）");
+      sl.id = "q-step-label";
+      meta.appendChild(sl);
+    }
+
+    // Note: allow opening confirm box on non-console worker tab for manual forward; also allow test verification helper when needed
+    if (state.confirmForwardOpen && state.confirmForReqId === req.id && consoleTab) {
+      const box = el("div", "fwd-confirm");
+      box.id = "fwd-confirm-box";
+      box.tabIndex = 0;
+      box.appendChild(el("div", "", "將這份提問與草稿轉交至「" + consoleTab.name + "」？"));
+      const row = el("div", "q-action-row");
+      const cBtn = el("button", "btn-ghost", "取消");
+      cBtn.type = "button";
+      cBtn.addEventListener("click", () => { state.confirmForwardOpen = false; render(); focusActiveQuestionTarget(false); });
+      const ok = el("button", "btn-primary", "確認轉交");
+      ok.type = "button";
+      ok.addEventListener("click", () => forwardToConsole(req));
+      row.append(cBtn, el("span", "q-action-spacer"), ok);
+      box.appendChild(row);
+      meta.appendChild(box);
+    }
+    page.appendChild(meta);
+
+    // Scrollable Body
+    const scroll = el("div", "q-scroll-body");
+    scroll.id = "q-scroll-body";
+    renderNoticesInside(scroll, tab);
+
+    const contentWrap = tab.safeNoticeId ? el("div", "locked-dim") : scroll;
+    if (typeof req.step === "number") renderQuestionBody(contentWrap, tab, req, req.step, capturedGen);
+    else renderReviewBody(contentWrap, tab, req, capturedGen);
+    if (tab.safeNoticeId) scroll.appendChild(contentWrap);
+    page.appendChild(scroll);
+
+    // Fixed Footer
+    const footer = el("div", "q-footer-fixed");
+    footer.id = "q-footer-fixed";
+    if (typeof req.step === "number") renderQuestionFooter(footer, tab, req, req.step, capturedGen);
+    else renderReviewFooter(footer, tab, req, capturedGen);
+    page.appendChild(footer);
+
+    elInspector.appendChild(page);
+  }
+
+  function renderNoticesInside(container, tab) {
+    tab.notices.forEach((n) => {
+      const box = el("div", "insp-notice is-" + n.kind);
+      box.setAttribute("role", n.kind === "cancel" ? "alert" : "status");
+      if (n.focusHold) {
+        box.id = "safe-cancel-notice";
+        box.tabIndex = 0;
+        box.addEventListener("keydown", (e) => {
+          if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "j") return;
+          if (e.key === "Escape") return;
+          e.preventDefault();
+          e.stopPropagation();
+          state.termBlockedEvents += 1;
+          renderDiag();
+        });
+      }
+      box.appendChild(el("div", "insp-notice-title", n.title));
+      if (n.sub) box.appendChild(el("div", "insp-notice-sub", n.sub));
+      const act = el("div", "insp-notice-actions");
+      if (n.focusHold) {
+        const jBtn = el("button", "q-mini-btn primary", "⌘J 下一件");
+        jBtn.type = "button";
+        jBtn.addEventListener("click", jumpToNextWaiting);
+        act.appendChild(jBtn);
+      }
+      const dBtn = el("button", "q-mini-btn", "關閉通知");
+      dBtn.type = "button";
+      dBtn.addEventListener("click", () => {
+        tab.notices = tab.notices.filter((x) => x.id !== n.id);
+        if (tab.safeNoticeId === n.id) {
+          tab.safeNoticeId = null;
+          focusTerminal(state.narrow);
+          return;
+        }
+        render();
+      });
+      act.appendChild(dBtn);
+      box.appendChild(act);
+      container.appendChild(box);
+    });
+  }
+
+  function renderQuestionBody(container, tab, req, qIdx, capturedGen) {
+    const q = req.questions[qIdx];
+    const ans = req.answers[qIdx];
+    const hasCustom = ans.custom.trim().length > 0;
+    const isSingle = !q.multiple;
+
+    container.appendChild(el("h2", "q-prompt", q.question));
+    const hintText = isSingle
+      ? (req.questions.length === 1 ? "點選或按 Enter 選取，再按「回答」確認。" : (req.returnToReview ? "點選或按 Enter 更新並回到檢查。" : "點選或按 Enter 選取並前往下一題。"))
+      : "空白鍵或點選可複選；Enter 加入並前進。";
+    container.appendChild(el("div", "q-hint", hintText));
+
+    if (req.notice) container.appendChild(el("div", "q-inline-warn", req.notice));
+
+    const stack = el("div", "options-stack");
+    stack.setAttribute("role", isSingle ? "radiogroup" : "group");
+
+    q.options.forEach((opt, optIdx) => {
+      const selected = ans.selected.includes(opt.id) && (q.multiple || !hasCustom);
+      const card = el("button", "opt-card" + (selected ? " is-selected" : ""));
+      card.type = "button";
+      card.dataset.optIndex = String(optIdx);
+      card.setAttribute("role", isSingle ? "radio" : "checkbox");
+      card.setAttribute("aria-checked", String(selected));
+
+      card.appendChild(el("span", "opt-num", String(optIdx + 1)));
+      const body = el("span", "opt-body");
+      const titleLine = el("span", "opt-title-line");
+      titleLine.appendChild(el("span", "opt-label", opt.label));
+      if (opt.recommended) titleLine.appendChild(el("span", "opt-chip", "建議"));
+      if (isSingle && selected) titleLine.appendChild(el("span", "opt-chip is-sel", "已選"));
+      body.appendChild(titleLine);
+      if (opt.description) body.appendChild(el("span", "opt-desc", opt.description));
+      card.appendChild(body);
+
+      const trail = el("span", "opt-trail");
+      if (isSingle) {
+        if (selected) trail.appendChild(el("span", "", "✓"));
+        trail.appendChild(el("span", "", "↵"));
+      } else {
+        trail.appendChild(el("span", "opt-checkbox", selected ? "✓" : ""));
+      }
+      card.appendChild(trail);
+
+      card.addEventListener("focus", () => {
+        if (tab.safeNoticeId) return;
+        req.focusedOpt[qIdx] = optIdx;
+        state.focusTarget = "panel";
+        stack.querySelectorAll(".opt-card").forEach((c) => c.classList.toggle("is-kbd-focused", c === card));
+        renderDiag();
+      });
+
+      card.addEventListener("keydown", (e) => {
+        if (tab.safeNoticeId || req.generation !== capturedGen || req.status !== "active") {
+          e.preventDefault();
+          return;
+        }
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          state.enterGuardUntil = 0;
+          const next = e.key === "ArrowDown" ? (optIdx + 1) % q.options.length : (optIdx - 1 + q.options.length) % q.options.length;
+          req.focusedOpt[qIdx] = next;
+          const target = stack.querySelector('.opt-card[data-opt-index="' + next + '"]');
+          if (target) { target.focus(); target.scrollIntoView({ block: "nearest" }); }
+          return;
+        }
+        if (e.key === " ") {
+          e.preventDefault();
+          if (e.repeat) return;
+          if (isSingle) { if (!isEnterGuarded()) activateSingle(req, qIdx, optIdx, null, true); }
+          else { state.enterGuardUntil = 0; toggleMulti(req, qIdx, optIdx); }
+          return;
+        }
+        if (e.key === "Enter") {
+          e.preventDefault();
+          if (e.repeat || isEnterGuarded()) return;
+          if (isSingle) activateSingle(req, qIdx, optIdx, null, true);
+          else {
+            if (!req.answers[qIdx].selected.includes(opt.id)) req.answers[qIdx].selected.push(opt.id);
+            advanceFrom(req, qIdx, null, true);
+          }
+        }
+      });
+
+      card.addEventListener("click", (e) => {
+        if (tab.safeNoticeId || req.generation !== capturedGen || req.status !== "active" || isBlockedClick(e)) return;
+        state.focusTarget = "panel";
+        if (isSingle) activateSingle(req, qIdx, optIdx, e, false);
+        else toggleMulti(req, qIdx, optIdx);
+      });
+
+      stack.appendChild(card);
+    });
+    container.appendChild(stack);
+  }
+
+  function renderQuestionFooter(footer, tab, req, qIdx, capturedGen) {
+    const q = req.questions[qIdx];
+    const ans = req.answers[qIdx];
+    const isSingle = !q.multiple;
+    const isLast = qIdx === req.questions.length - 1;
+    const hasCustom = ans.custom.trim().length > 0;
+
+    const wrap = el("div", "custom-input-wrap" + (state.simIme ? " is-ime" : ""));
+    const input = el("input", "custom-input");
+    input.type = "text";
+    input.id = "ask-own-input";
+    input.maxLength = MAX_CUSTOM_LEN;
+    input.value = ans.custom;
+    input.disabled = Boolean(tab.safeNoticeId);
+    input.placeholder = isSingle ? "或輸入自訂答案（替代單選）" : "或補充自訂答案";
+    input.setAttribute("aria-label", input.placeholder);
+
+    input.addEventListener("compositionstart", () => { state.imeComposing = true; });
+    input.addEventListener("compositionend", () => { state.imeComposing = false; state.imeEndedAt = performance.now(); });
+    input.addEventListener("focus", () => { state.focusTarget = "panel"; renderDiag(); });
+    input.addEventListener("input", () => {
+      if (tab.safeNoticeId || req.generation !== capturedGen) return;
+      req.answers[qIdx].custom = input.value.slice(0, MAX_CUSTOM_LEN);
+      if (isSingle && input.value.trim()) req.answers[qIdx].selected = [];
+      const sendBtn = document.getElementById("ask-send-btn");
+      if (sendBtn) sendBtn.disabled = !isQuestionAnswered(req, qIdx);
+      renderDiag();
+    });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        if (isImeActive(e)) {
+          e.preventDefault();
+          e.stopPropagation();
+          state.termBlockedEvents += 1;
+          renderDiag();
+          return;
+        }
+        e.preventDefault();
+        if (e.repeat || isEnterGuarded()) return;
+        const trimmed = req.answers[qIdx].custom.trim();
+        if (isSingle) {
+          if (!trimmed) return;
+          req.answers[qIdx].selected = [];
+          advanceFrom(req, qIdx, null, true);
+        } else if (isQuestionAnswered(req, qIdx)) {
+          advanceFrom(req, qIdx, null, true);
+        }
+      }
+    });
+    wrap.appendChild(input);
+    if (state.simIme) wrap.appendChild(el("span", "ime-pill", "IME 組字中"));
+    footer.appendChild(wrap);
+
+    const row = el("div", "q-action-row");
+    if (req.returnToReview) {
+      const cBtn = el("button", "btn-ghost", "取消修改");
+      cBtn.type = "button";
+      cBtn.addEventListener("click", (e) => !tab.safeNoticeId && cancelEditFromReview(req, e));
+      row.appendChild(cBtn);
+    } else if (qIdx > 0) {
+      const bBtn = el("button", "btn-ghost", "上一題");
+      bBtn.type = "button";
+      bBtn.addEventListener("click", (e) => !tab.safeNoticeId && goToStep(req, qIdx - 1, { e }));
+      row.appendChild(bBtn);
+    }
+
+    row.appendChild(el("span", "q-action-spacer"));
+
+    if (q.multiple) {
+      const cnt = ans.selected.length + (hasCustom ? 1 : 0);
+      row.appendChild(el("span", "q-count-meta", "已選 " + cnt + " 項"));
+    }
+
+    const showPrimary = req.questions.length === 1 || q.multiple || hasCustom;
+    if (showPrimary) {
+      const lbl = req.questions.length === 1 ? "回答" : (req.returnToReview ? "回到檢查" : (isLast ? "前往檢查" : (hasCustom && isSingle ? "使用" : "下一題")));
+      const send = el("button", "btn-primary", lbl + " ↵");
+      send.type = "button";
+      send.id = "ask-send-btn";
+      send.disabled = Boolean(tab.safeNoticeId) || !isQuestionAnswered(req, qIdx);
+      send.addEventListener("click", (e) => {
+        if (tab.safeNoticeId || isBlockedClick(e) || !isQuestionAnswered(req, qIdx)) return;
+        if (req.questions.length === 1) submitReq(req, e);
+        else advanceFrom(req, qIdx, e, false);
+      });
+      send.addEventListener("keydown", (e) => {
+        if ((e.key === "Enter" || e.key === " ") && !e.repeat && !isEnterGuarded()) {
+          e.preventDefault();
+          if (req.questions.length === 1) submitReq(req, null);
+          else advanceFrom(req, qIdx, null, true);
+        }
+      });
+      row.appendChild(send);
+    }
+    footer.appendChild(row);
+
+    const sc = q.multiple
+      ? "↑↓ 選項 · Space 勾選 · 1–" + q.options.length + " 切換 · Enter 前進 · Esc 終端"
+      : (req.questions.length > 1 && !req.returnToReview
+        ? "↑↓ 選項 · ←→ 切題 · 1–" + q.options.length + " 定位 · Enter 選取 · Esc 終端"
+        : "↑↓ 選項 · 1–" + q.options.length + " 定位 · Enter 確認 · Esc 終端");
+    footer.appendChild(el("div", "q-shortcut-line", sc));
+  }
+
+  function renderReviewBody(container, tab, req, capturedGen) {
+    const origin = getTab(req.originTabId);
+    const routed = origin && origin.id !== tab.id;
+    container.appendChild(el("h2", "q-prompt", routed ? "送回「" + origin.name + "」這 " + req.questions.length + " 題的回答？" : "送出這 " + req.questions.length + " 題的回答？"));
+    container.appendChild(el("div", "q-hint", "點任一列可修改；送出後只會回覆原分頁一次。"));
+    const list = el("div", "review-stack");
+    req.questions.forEach((q, idx) => {
+      const val = formatSummary(req, idx);
+      const row = el("button", "review-row");
+      row.type = "button";
+      const top = el("div", "review-row-top");
+      top.append(el("span", "", (idx + 1) + ". " + q.name), el("span", "", "修改"));
+      row.append(top, el("div", "review-row-val" + (val ? "" : " missing"), val || "尚未作答"));
+      row.addEventListener("click", (e) => {
+        if (!tab.safeNoticeId && req.generation === capturedGen && !isBlockedClick(e)) beginEditFromReview(req, idx, e);
+      });
+      list.appendChild(row);
+    });
+    container.appendChild(list);
+  }
+
+  function renderReviewFooter(footer, tab, req) {
+    const origin = getTab(req.originTabId);
+    const routed = origin && origin.id !== tab.id;
+    const row = el("div", "q-action-row");
+    const back = el("button", "btn-ghost", "上一題");
+    back.type = "button";
+    back.addEventListener("click", (e) => !tab.safeNoticeId && goToStep(req, req.questions.length - 1, { returnToReview: false, e }));
+    row.append(back, el("span", "q-action-spacer"));
+    const send = el("button", "btn-primary", routed ? "送回 " + origin.name + " ↵" : "送出答案 ↵");
+    send.type = "button";
+    send.id = "ask-send-btn";
+    send.disabled = Boolean(tab.safeNoticeId) || !req.questions.every((_, i) => isQuestionAnswered(req, i));
+    send.addEventListener("click", (e) => { if (!tab.safeNoticeId && !isBlockedClick(e)) submitReq(req, e); });
+    send.addEventListener("keydown", (e) => {
+      if ((e.key === "Enter" || e.key === " ") && !e.repeat && !isEnterGuarded()) {
+        e.preventDefault();
+        submitReq(req, null);
+      }
+    });
+    row.appendChild(send);
+    footer.appendChild(row);
+    footer.appendChild(el("div", "q-shortcut-line", "← 返回最後一題 · Enter 送出 · Esc 終端"));
+  }
+
+  function renderOverviewPage(tab) {
+    const s = el("div", "insp-scroll-generic");
+    const isWait = tab.queue.length > 0 || Boolean(getOriginWaitingReq(tab));
+    const pill = el("div", "insp-status-pill " + (isWait ? "waiting" : "running"));
+    const top = el("div", "insp-status-top");
+    top.append(el("span", "", isWait ? "Waiting for your answer" : "Running"), el("span", "insp-status-time", isWait ? "2 min" : "6 min"));
+    pill.appendChild(top);
+    s.appendChild(pill);
+
+    if (tab.queue.length > 0) {
+      const link = el("button", "insp-wait-link");
+      link.type = "button";
+      link.append(el("span", "", "本分頁有 " + tab.queue.length + " 件待答提問"), el("span", "", "開啟問答 →"));
+      link.addEventListener("click", () => { state.inspectorPage = "questions"; render(); focusActiveQuestionTarget(false); });
+      s.appendChild(link);
+    } else if (getOriginWaitingReq(tab)) {
+      const link = el("button", "insp-wait-link");
+      link.type = "button";
+      link.append(el("span", "", "提問已送至主控等待回答"), el("span", "", "查看狀態 →"));
+      link.addEventListener("click", () => { state.inspectorPage = "questions"; render(); });
+      s.appendChild(link);
+    }
+
+    const secTask = el("div", "insp-section");
+    secTask.append(el("div", "insp-sec-head", "TASK"), el("div", "insp-sec-val", "Inspector 內作答互動設計與規格核對"));
+    const barRow = el("div", "");
+    barRow.style.cssText = "display:flex;align-items:center;gap:8px;";
+    const track = el("div", "insp-bar-track");
+    const fill = el("div", "insp-bar-fill");
+    fill.style.width = "64%";
+    track.appendChild(fill);
+    barRow.append(track, el("span", "insp-sec-muted", "64%"));
+    secTask.appendChild(barRow);
+    s.appendChild(secTask);
+
+    const secChanges = el("div", "insp-section");
+    secChanges.append(el("div", "insp-sec-head", "CHANGES"), el("div", "insp-sec-val", "5 files  +120  -34"));
+    s.appendChild(secChanges);
+
+    const secRes = el("div", "insp-section");
+    secRes.append(el("div", "insp-sec-head", "RESOURCES"), el("div", "insp-sec-muted", "4 processes, 12% CPU, 240 MB"));
+    s.appendChild(secRes);
+
+    const secPr = el("div", "insp-section");
+    secPr.append(el("div", "insp-sec-head", "PULL REQUEST"), el("div", "insp-sec-val", "#501 Inspector questions spec"), el("div", "insp-sec-muted", "Checks passing · Review required"));
+    s.appendChild(secPr);
+
+    s.appendChild(el("span", "auto-ask-pill", "⚡ Auto-Ask · Profile (ON)"));
+    elInspector.appendChild(s);
+  }
+
+  function renderProcessesPage() {
+    const s = el("div", "insp-scroll-generic");
+    s.appendChild(el("div", "insp-sec-muted", "3 processes · 12% CPU · 240 MB"));
+    s.appendChild(el("div", "insp-sec-head", "IN THIS TAB"));
+    [
+      { cmd: "rush -l", tag: "", meta: "18:42 · 0.2% CPU · 14 MB" },
+      { cmd: "codex --workspace core-app", tag: "run by rush", meta: "12:15 · 8.4% CPU · 182 MB" },
+      { cmd: "node mock-server.js", tag: ":4120 listening", meta: "04:08 · 3.4% CPU · 44 MB" }
+    ].forEach((p) => {
+      const row = el("div", "proc-row");
+      const top = el("div", "proc-top");
+      top.appendChild(el("span", "proc-cmd", p.cmd));
+      if (p.tag) top.appendChild(el("span", "proc-tag", p.tag));
+      row.append(top, el("div", "proc-meta", p.meta));
+      s.appendChild(row);
+    });
+    s.appendChild(el("div", "insp-sec-muted", "切換至「問答」時會停止收集程序參數與連接埠。"));
+    elInspector.appendChild(s);
+  }
+
+  function renderLoopsPage(tab) {
+    const s = el("div", "insp-scroll-generic");
+    const notice = el("div", "insp-notice is-info");
+    notice.appendChild(el("div", "insp-notice-title", "排程（#400 尚在設計中）"));
+    notice.appendChild(el("div", "insp-notice-sub", "#400 由 loop 工作者另外設計與實作，目前尚未完成。此處僅保留右欄頁籤入口，用來確認切換到此頁不會清掉「問答」中的待答提問與草稿。"));
+    s.appendChild(notice);
+
+    if (tab.queue.length > 0 || tab.safeNoticeId) {
+      const card = el("div", "insp-card");
+      card.appendChild(el("div", "insp-card-title", "共存狀態示意"));
+      card.appendChild(el("div", "insp-card-sub", tab.safeNoticeId
+        ? "「問答」內有一則取消安全通知，切回前不會搶走目前焦點。"
+        : "「問答」目前有 " + tab.queue.length + " 件待答提問，草稿與步驟完整保留。"));
+      const btn = el("button", "q-mini-btn primary", "回到問答（草稿已保留）");
+      btn.type = "button";
+      btn.style.alignSelf = "flex-start";
+      btn.addEventListener("click", () => { state.inspectorPage = "questions"; render(); focusActiveQuestionTarget(false); });
+      card.appendChild(btn);
+      s.appendChild(card);
+    }
+    elInspector.appendChild(s);
+  }
+
+  function renderShortcutBar() {
+    const dims = computeTerminalSize();
+    elShortcutBar.textContent = "";
+    const pairs = [
+      ["⌘T", "New tab", true],
+      ["⌘P", "Go to tab", true],
+      ["⌘J", "待答問答", false],
+      ["⌘I", state.narrow ? "覆蓋 Inspector" : "Inspector", false],
+      ["Esc", state.narrow && state.inspectorOpen ? "關閉覆蓋回終端" : "終端", false]
+    ];
+    pairs.forEach(([k, lbl, hide]) => {
+      const s = el("span", "sc-item" + (hide ? " sc-hide-narrow" : ""));
+      s.append(el("kbd", "", k), el("span", "", lbl));
+      elShortcutBar.appendChild(s);
+    });
+    elShortcutBar.appendChild(el("span", "sc-spacer"));
+    elShortcutBar.appendChild(el("span", "term-size-readout", dims.cols + " × " + dims.rows));
+  }
+
+  function renderDockAndDiag() {
+    swConsole.setAttribute("aria-checked", String(state.withConsole));
+    swInspector.setAttribute("aria-checked", String(state.inspectorOpen));
+    swNarrow.setAttribute("aria-checked", String(state.narrow));
+    swLong.setAttribute("aria-checked", String(state.longPrompt));
+    swIme.setAttribute("aria-checked", String(state.simIme));
+
+    elWin.classList.toggle("is-narrow", state.narrow);
+    document.body.classList.toggle("is-narrow-dock", state.narrow);
+
+    const auth = state.requests["req-auth"];
+    btnCancelAuth.disabled = !(auth && auth.status === "active");
+    btnCloseConsole.disabled = !resolveConsole();
+    renderDiag();
+  }
+
+  function renderDiag() {
+    const dims = computeTerminalSize();
+    const auth = state.requests["req-auth"];
+    const draft = auth && auth.status === "active"
+      ? ("步驟 " + (typeof auth.step === "number" ? auth.step + 1 : "檢查") + " · 選項 " + (auth.answers[0].selected.length) + " · 自訂 " + auth.answers[0].custom.length + " 字")
+      : (auth ? auth.status : "無");
+    elDiag.textContent = "";
+    [
+      ["焦點", state.focusTarget],
+      ["終端尺寸", dims.cols + "×" + dims.rows + (state.narrow && state.inspectorOpen ? " (覆蓋未壓縮)" : "")],
+      ["終端最後按鍵", state.lastKeyToTerm],
+      ["已攔截誤觸", String(state.termBlockedEvents)],
+      ["登入草稿", draft]
+    ].forEach(([k, v]) => {
+      const span = el("span", "");
+      span.append(document.createTextNode(k + ": "), el("strong", "", v));
+      elDiag.appendChild(span);
+    });
+  }
+
+  function render() {
+    const tab = getActiveTab();
+    if (!tab) return;
+    renderDockAndDiag();
+    renderTopChips();
+    renderTabs();
+    renderContextRow(tab);
+    renderTerminal(tab);
+    renderInspector(tab);
+    renderShortcutBar();
+  }
+
+  // Events: terminal input captures keys ONLY when terminal is focused (hidden questions never consume them)
+  elTerminal.addEventListener("mousedown", () => { state.focusTarget = "terminal"; renderDiag(); renderTerminal(getActiveTab()); });
+  elTerminal.addEventListener("focus", () => { state.focusTarget = "terminal"; renderDiag(); });
+  elTerminal.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && ["j", "i"].includes(e.key.toLowerCase())) return;
+    const tab = getActiveTab();
+    if (!tab) return;
+    if (e.key === "Backspace") {
+      tab.termInput = tab.termInput.slice(0, -1);
+      state.lastKeyToTerm = "Backspace";
+    } else if (e.key === "Enter") {
+      tab.termLog.push({ cls: "term-prompt", text: "❯ " + tab.termInput });
+      tab.termInput = "";
+      state.lastKeyToTerm = "Enter";
+    } else if (e.key === "Escape") {
+      state.lastKeyToTerm = "Escape";
+    } else if (e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      tab.termInput += e.key;
+      state.lastKeyToTerm = e.key;
+    } else {
+      return;
+    }
+    e.preventDefault();
+    renderTerminal(tab);
+    renderDiag();
+  });
+
+  elScrim.addEventListener("click", () => focusTerminal(true));
+
+  // Ensure clicking non-input area inside narrow overlay keeps focus off the terminal
+  elInspector.addEventListener("mousedown", (e) => {
+    if (e.target.closest("button, input")) return;
+    state.focusTarget = state.inspectorPage === "questions" ? "panel" : "inspector-other";
+    renderDiag();
+  });
+
+  const elWsFilter = document.getElementById("workspace-filter");
+  if (elWsFilter) {
+    elWsFilter.addEventListener("focus", () => { state.focusTarget = "other"; renderDiag(); });
+    elWsFilter.addEventListener("mousedown", () => { state.focusTarget = "other"; renderDiag(); });
+  }
+
+  // Prevent offline simulation dock buttons/switches from stealing DOM focus before handler runs
+  document.querySelectorAll(".dock-btn, .toggle-wrap").forEach((b) => {
+    b.addEventListener("mousedown", (e) => e.preventDefault());
+  });
+
+  // Also ensure narrow overlay Esc works when triggered on Inspector container itself
+  elInspector.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.narrow && state.inspectorOpen && !isImeActive(e)) {
+      const tab = getActiveTab();
+      if (tab && tab.safeNoticeId && !state.confirmForwardOpen && document.activeElement?.tagName !== "INPUT") {
+        e.preventDefault();
+        e.stopPropagation();
+        tab.safeNoticeId = null;
+        state.lastEscHandledBy = "close-overlay";
+        focusTerminal(true);
+        return;
+      }
+    }
+  });
+
+  // Global keyboard shortcuts
+  document.addEventListener("keydown", (e) => {
+    const key = e.key.toLowerCase();
+    // ⌘I / Ctrl+I always toggles Inspector (including narrow overlay!)
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && key === "i") {
+      e.preventDefault();
+      toggleInspector();
+      return;
+    }
+    // ⌘J / Ctrl+J always opens Inspector Questions, unlocks safe notice, and jumps to waiting question
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && key === "j") {
+      e.preventDefault();
+      jumpToNextWaiting();
+      return;
+    }
+
+    const active = document.activeElement;
+    if (active && elTerminal.contains(active)) return;
+    if (active && active.id === "workspace-filter") return;
+
+    // Outside terminal: ignore if Inspector closed
+    if (!state.inspectorOpen) return;
+
+    const tab = getActiveTab();
+    if (!tab) return;
+
+    if (e.key === "Escape") {
+      // Strict Esc priority: 1) IME composition > 2) confirmation dialog > 3) text editing > 4) close overlay / return to terminal
+      if (isImeActive(e)) {
+        state.lastEscHandledBy = "ime";
+        renderDiag();
+        return;
+      }
+      if (state.confirmForwardOpen) {
+        e.preventDefault();
+        state.confirmForwardOpen = false;
+        state.lastEscHandledBy = "confirm";
+        render();
+        focusActiveQuestionTarget(false);
+        return;
+      }
+      if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA") && elInspector.contains(active)) {
+        e.preventDefault();
+        if (state.narrow) {
+          state.lastEscHandledBy = "text-edit";
+          active.blur();
+          focusActiveQuestionTarget(false);
+          if (state.inspectorPage !== "questions" || !getActiveReq(tab)) {
+            const ret = document.getElementById("overlay-return-btn");
+            if (ret) ret.focus({ preventScroll: true });
+          }
+          renderDiag();
+        } else {
+          state.lastEscHandledBy = "to-terminal";
+          focusTerminal(false);
+        }
+        return;
+      }
+      e.preventDefault();
+      state.termBlockedEvents += 1;
+      if (tab.safeNoticeId && state.inspectorPage === "questions") {
+        tab.safeNoticeId = null;
+      }
+      state.lastEscHandledBy = state.narrow ? "close-overlay" : "to-terminal";
+      focusTerminal(state.narrow);
+      return;
+    }
+
+    // Strict safe notice lock inside Inspector (only when user is inside Questions!)
+    if (tab.safeNoticeId && state.inspectorPage === "questions") {
+      e.preventDefault();
+      e.stopPropagation();
+      state.termBlockedEvents += 1;
+      const noticeEl = document.getElementById("safe-cancel-notice");
+      if (noticeEl) noticeEl.focus({ preventScroll: true });
+      renderDiag();
+      return;
+    }
+
+    if (!isQuestionInteractive()) return;
+    const req = getActiveReq(tab);
+    const isInput = active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA");
+    if (isInput || e.metaKey || e.ctrlKey || e.altKey) return;
+
+    if (e.key === "ArrowLeft" && !e.repeat && !req.returnToReview) {
+      e.preventDefault();
+      if (typeof req.step === "number" && req.step > 0) goToStep(req, req.step - 1);
+      else if (req.step === "review") goToStep(req, req.questions.length - 1);
+      return;
+    }
+    if (e.key === "ArrowRight" && !e.repeat && !req.returnToReview) {
+      e.preventDefault();
+      if (typeof req.step === "number" && req.step < req.questions.length - 1) goToStep(req, req.step + 1);
+      return;
+    }
+    if (typeof req.step === "number" && /^[1-4]$/.test(e.key)) {
+      e.preventDefault();
+      if (e.repeat) { state.termBlockedEvents += 1; renderDiag(); return; }
+      const idx = Number(e.key) - 1;
+      const q = req.questions[req.step];
+      if (!q.options[idx]) return;
+      state.enterGuardUntil = 0;
+      if (q.multiple) {
+        toggleMulti(req, req.step, idx);
+      } else {
+        req.focusedOpt[req.step] = idx;
+        const card = elInspector.querySelector('.opt-card[data-opt-index="' + idx + '"]');
+        if (card) { card.focus(); card.scrollIntoView({ block: "nearest" }); }
+      }
+    }
+  });
+
+  // Dock toggle switches & buttons
+  swConsole.addEventListener("click", () => {
+    const keepLong = state.longPrompt;
+    const keepNarrow = state.narrow;
+    initState({ withConsole: !state.withConsole });
+    state.narrow = keepNarrow;
+    if (keepNarrow) state.inspectorOpen = false;
+    render();
+    if (keepLong) applyLongPrompt(true);
+    focusActiveQuestionTarget(false);
+  });
+
+  swInspector.addEventListener("click", toggleInspector);
+
+  swNarrow.addEventListener("click", () => {
+    const prevEl = document.activeElement;
+    const prevId = prevEl ? prevEl.id : null;
+    const wasInInspector = Boolean(prevEl && elInspector.contains(prevEl));
+    if (!state.narrow) {
+      // Wide -> Narrow: save wide preference, auto-collapse overlay, preserve drafts & page
+      state.wideInspectorOpen = state.inspectorOpen;
+      state.narrow = true;
+      state.inspectorOpen = false;
+      if (wasInInspector) {
+        state.focusTarget = "terminal";
+        render();
+        elTerminal.focus({ preventScroll: true });
+      } else {
+        render();
+        if (prevId) restoreFocusById(prevId);
+      }
+    } else {
+      // Narrow -> Wide: restore docked preference, preserve drafts & page & focus if outside Inspector
+      state.narrow = false;
+      state.inspectorOpen = state.inspectorOpen || state.wideInspectorOpen;
+      render();
+      if (prevId && !wasInInspector) restoreFocusById(prevId);
+    }
+  });
+
+  swLong.addEventListener("click", () => applyLongPrompt(!state.longPrompt));
+
+  swIme.addEventListener("click", () => {
+    state.simIme = !state.simIme;
+    render();
+    const inp = document.getElementById("ask-own-input");
+    if (inp && !inp.disabled) inp.focus({ preventScroll: true });
+  });
+
+  btnArriveBg.addEventListener("click", simulateBackgroundArrival);
+  btnCancelAuth.addEventListener("click", simulateCancelAuth);
+  btnCloseConsole.addEventListener("click", simulateCloseConsole);
+  btnSingleQ.addEventListener("click", loadSingleQuestionDemo);
+  btnReset.addEventListener("click", () => {
+    initState({ withConsole: true });
+    render();
+    focusActiveQuestionTarget(true);
+  });
+
+  // Expose minimal read-only helper for headless automated checks
+  window.__rusterm501 = {
+    getState: () => ({
+      activeTabId: state.activeTabId,
+      activeElementId: document.activeElement ? document.activeElement.id : null,
+      activeElementTag: document.activeElement ? document.activeElement.tagName : null,
+      inspectorOpen: state.inspectorOpen,
+      wideInspectorOpen: state.wideInspectorOpen,
+      inspectorPage: state.inspectorPage,
+      narrow: state.narrow,
+      focusTarget: state.focusTarget,
+      termSize: computeTerminalSize(),
+      termInput: (getActiveTab() || { termInput: "" }).termInput,
+      lastKeyToTerm: state.lastKeyToTerm,
+      lastEscHandledBy: state.lastEscHandledBy,
+      termBlockedEvents: state.termBlockedEvents,
+      consoleSafeNotice: Boolean((getTab("tab-console") || {}).safeNoticeId),
+      authStatus: state.requests["req-auth"] ? state.requests["req-auth"].status : null,
+      authStep: state.requests["req-auth"] ? state.requests["req-auth"].step : null,
+      authCustom: state.requests["req-auth"] ? state.requests["req-auth"].answers[0].custom : null,
+      authSelected: state.requests["req-auth"] ? state.requests["req-auth"].answers[0].selected : null,
+      billingStatus: state.requests["req-billing"] ? state.requests["req-billing"].status : null,
+      billingStep: state.requests["req-billing"] ? state.requests["req-billing"].step : null,
+      consoleQueueLen: (getTab("tab-console") || { queue: [] }).queue.length,
+      waitingCount: actionableWaitingCount()
+    }),
+    openForwardConfirmForTest: () => {
+      const tab = getActiveTab();
+      const req = getActiveReq(tab);
+      if (req) {
+        state.confirmForwardOpen = true;
+        state.confirmForReqId = req.id;
+        state.confirmForGen = req.generation;
+        render();
+        const box = document.getElementById("fwd-confirm-box");
+        if (box) box.focus({ preventScroll: true });
+      }
+    }
+  };
+
+  initState({ withConsole: true });
+  render();
+  focusActiveQuestionTarget(false);
+})();
+</script>
+</body>
+</html>
