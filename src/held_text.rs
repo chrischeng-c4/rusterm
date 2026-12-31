@@ -566,13 +566,26 @@ impl Rusterm {
                     let dropped = self.awaited.remove(&tab_id);
                     let place = self.place_of(&tab_id);
                     let live = place.and_then(|place| self.tab_at(place).live);
-                    if let (Now::NotResumed(_), Some(awaits), Some(live)) = (&now, &dropped, live) {
+                    let shell_alive = place.is_some_and(|place| {
+                        let tab = self.tab_at(place);
+                        tab.exit.is_none()
+                            && live.is_some_and(|id| {
+                                sessions.live(id).is_some_and(|l| l.exit().is_none())
+                            })
+                    });
+                    if let (Some(awaits), Some(live)) = (&dropped, live.filter(|_| shell_alive)) {
+                        let live_ref = sessions.live(live);
+                        let stale_report =
+                            awaits.old_report || live_ref.as_ref().is_some_and(|l| l.reports());
+                        let stale_job = awaits
+                            .old_job
+                            .or_else(|| live_ref.and_then(|l| l.status()).and_then(|s| s.job));
                         let refusal = Refusal {
                             live,
                             why,
                             typed_before: awaits.typed_before.saturating_add(awaits.own_writes),
-                            old_report: awaits.old_report,
-                            old_job: awaits.old_job,
+                            old_report: stale_report,
+                            old_job: stale_job,
                         };
                         self.refusals.entry(tab_id.clone()).or_insert(refusal);
                     }
@@ -1377,38 +1390,34 @@ while (1) {{
     fn an_old_agy_report_does_not_make_a_pressed_tab_ready_or_block_the_new_one() {
         let home = Home::new();
         let bin = home.root.join("bin");
-        let shell_log = home.root.join("old-shell.log");
         let agy_log = home.root.join("old-new-agy.log");
         std::fs::create_dir_all(&bin).unwrap();
         write_fake_agy(&bin, &agy_log);
-        let script = format!(
-            "exec /usr/bin/perl -e '\n\
-             use strict; use warnings;\n\
-             $| = 1;\n\
-             system(\"stty raw -echo 2>/dev/null\");\n\
-             print \"\\x1b]7501;state=done:app=antigravity\\x1b\\\\\";\n\
-             print \"\\x1b]133;A\\x07\\$ \\x1b]133;B\\x07\";\n\
-             while (1) {{\n\
-                 my $ch = \"\";\n\
-                 my $n = sysread(STDIN, $ch, 1);\n\
-                 last if !$n;\n\
-                 if ($ch eq \"r\") {{ exec \"{}/agy\"; }}\n\
-                 open(my $fh, \">>\", \"{}\") or die $!;\n\
-                 print $fh $ch;\n\
-                 close($fh);\n\
-             }}\n'\n",
-            bin.display(),
-            shell_log.display()
-        );
-        std::fs::write(bin.join("prompt.sh"), script).unwrap();
+        // No `prompt.sh`, so `/bin/sh` runs interactively with real job
+        // control: `old_report` exits leaving a stale report, and `agy` later
+        // runs in its own foreground job (`pgid != 0`).
+        let old_report = bin.join("old_report");
+        std::fs::write(
+            &old_report,
+            "#!/bin/sh\nprintf '\\033]7501;state=done:app=antigravity\\007'\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&old_report, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let (mut window, state, sessions) =
             open_with_starts(rusterm(vec![agy_tab(AGY_ID_OLD)]), bin);
         let id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
         state.1.update(|h| {
             h.start_tab(&id, None, &sessions);
+            h.pending_resume.clear();
             let tab = &mut h.workspaces[0].sessions[0];
+            tab.starting = None;
             tab.typed_agy();
         });
+        let live = live_of(state, &sessions);
+        live.transport().write_user(b"old_report\r").unwrap();
         let until = Instant::now() + Duration::from_secs(30);
         while !state.0.with(|h| h.workspaces[0].sessions[0].reported) {
             assert!(Instant::now() < until, "no old report");
@@ -1433,11 +1442,25 @@ while (1) {{
         });
         assert_eq!(state.0.with(|h| h.text_for(&id, &sessions)), TextFor::Waits);
         assert!(!state.0.with(|h| h.texts_are_due(&sessions)));
-        assert_eq!(std::fs::read_to_string(&shell_log).unwrap_or_default(), "");
+        let before_screen = live.transport().tail_lines(20).join("\n");
+        assert!(
+            !before_screen.contains("after old report"),
+            "shell got held text: {before_screen:?}"
+        );
 
-        // Now start the new fake agy in this shell and report its conversation lock.
-        let live = live_of(state, &sessions);
-        live.transport().write_user(b"r\r").unwrap();
+        // Now start the new fake agy in its own foreground job and wait until
+        // it emits its own idle report before marking its lock observed.
+        live.transport().write_user(b"agy\r").unwrap();
+        let wait_new = Instant::now() + Duration::from_secs(10);
+        while !live
+            .transport()
+            .program_status()
+            .1
+            .is_some_and(|s| s.state == crate::terminal::State::Idle)
+        {
+            assert!(Instant::now() < wait_new, "new agy never reported idle");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         live.agy_slot().lock().unwrap().look =
             crate::agy_scan::Look::Conversation(AGY_ID_OLD.to_owned());
         state.1.update(|h| {
@@ -1457,11 +1480,10 @@ while (1) {{
             let screen = live.as_ref().map(|l| l.transport().tail_lines(20));
             let status = live.as_ref().and_then(|l| l.status());
             let prompt = live.as_ref().map(|l| l.transport().prompt());
-            let shell = std::fs::read_to_string(&shell_log).unwrap_or_default();
             let agy = std::fs::read_to_string(&agy_log).unwrap_or_default();
             format!(
                 "program={:?} reported={} awaits={} due={} status={status:?} prompt={prompt:?} \
-                 shell={shell:?} agy={agy:?} screen={screen:?}",
+                 agy={agy:?} screen={screen:?}",
                 tab.program,
                 tab.reported,
                 h.awaited.contains_key(&id),
@@ -1474,7 +1496,6 @@ while (1) {{
             history_of(msg_id)
         );
         assert_eq!(history_of(msg_id), ("delivered".into(), None));
-        assert_eq!(std::fs::read_to_string(&shell_log).unwrap_or_default(), "");
         assert_eq!(
             std::fs::read_to_string(&agy_log).unwrap_or_default(),
             "after old report\n---END---\n"
@@ -1719,5 +1740,142 @@ while (1) {{
             "unexpected reason: {reason:?}"
         );
         assert!(!log.exists(), "agy got Claude message");
+    }
+
+    /// Review-2 item 1: after `agy` reports `blocked/auth` (so `type_next` sets
+    /// `awaits.ready = true`) and then exits back to the shell without anyone
+    /// typing, `WillNotCome` must still leave a refusal so message B never goes
+    /// into the shell.
+    #[test]
+    fn will_not_come_after_blocked_auth_leaves_refusal() {
+        let home = Home::new();
+        let bin = home.root.join("bin");
+        let shell_log = home.root.join("auth-shell.log");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = format!(
+            "stty raw -echo\n\
+             printf '\\033]7501;state=blocked:kind=auth:app=antigravity\\033\\\\'\n\
+             exec cat >> '{}'\n",
+            shell_log.display()
+        );
+        std::fs::write(bin.join("prompt.sh"), script).unwrap();
+        let (mut window, state, sessions) = open_with_starts(
+            rusterm(vec![agy_tab("12121212-2222-3333-4444-555555555555")]),
+            bin,
+        );
+        let id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        state.1.update(|h| {
+            h.start_tab(&id, None, &sessions);
+            h.pending_resume.clear();
+            let tab = &mut h.workspaces[0].sessions[0];
+            tab.starting = None;
+            tab.typed_agy();
+        });
+        let until = Instant::now() + Duration::from_secs(10);
+        while !state.0.with(|h| h.workspaces[0].sessions[0].reported) {
+            if Instant::now() >= until {
+                let live = live_of(state, &sessions);
+                panic!(
+                    "no auth report: cached={:?} transport={:?} screen={:?}",
+                    live.status(),
+                    live.transport().program_status(),
+                    live.transport().tail_lines(10)
+                );
+            }
+            if let Some(live) = state.0.with(|h| h.workspaces[0].sessions[0].live) {
+                crate::apply_claude(state, &sessions, live);
+            }
+            window.draw();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Mark `awaits.ready = true` (as after `type_next` ran on blocked/auth)
+        // and simulate agy ending back to the plain shell.
+        state.1.update(|h| {
+            let awaits = h.awaited.get_mut(&id).unwrap();
+            awaits.ready = true;
+            let tab = &mut h.workspaces[0].sessions[0];
+            tab.program = Program::Shell;
+            tab.other_agent = None;
+            h.move_texts(&sessions);
+        });
+        let fate = state.0.with(|h| h.text_for(&id, &sessions));
+        assert!(
+            matches!(fate, TextFor::Refused(_)),
+            "expected Refused after WillNotCome, got {fate:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&shell_log).unwrap_or_default(), "");
+    }
+
+    /// Review-2 item 6: drives the real `resume_confirmed` -> `agy_is_checked`
+    /// -> `Found::AgySent { typed: true }` path (line 959 of `resume_once.rs`).
+    /// Removing `self.resume_line_typed(&wait.tab_id)` there makes this test fail.
+    #[test]
+    fn a_resume_once_agy_line_does_not_unlock_refusal_for_shell() {
+        let agy_id = "34343434-2222-3333-4444-555555555555";
+        let home = Home::new();
+        seed_agy_conversation(&home, agy_id);
+        let bin = home.root.join("bin");
+        let shell_log = home.root.join("ro-shell.log");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = format!(
+            "stty raw -echo\n\
+             printf '\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'\n\
+             exec cat >> '{}'\n",
+            shell_log.display()
+        );
+        std::fs::write(bin.join("prompt.sh"), script).unwrap();
+        let (_window, state, sessions) = open(rusterm(vec![agy_tab(agy_id)]), Some(bin));
+        let id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        state.1.update(|h| {
+            h.start_tab(&id, None, &sessions);
+        });
+        let live = live_of(state, &sessions);
+        let until = Instant::now() + Duration::from_secs(10);
+        while live.transport().prompt() != crate::terminal::Prompt::Ready {
+            assert!(Instant::now() < until, "no ready prompt");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Run the real resume_once flow so `agy_is_checked` receives
+        // `Found::AgySent { typed: true }` and calls `resume_line_typed`.
+        let mut pending = Vec::new();
+        state
+            .1
+            .update(|h| pending = std::mem::take(&mut h.pending_resume));
+        let found = crate::resume_once::look(pending);
+        state.1.update(|h| h.resume_confirmed(found, &sessions));
+        let expected_line = format!("agy --no-server --conversation {agy_id}");
+        let wait_log = Instant::now() + Duration::from_secs(5);
+        let mut before = String::new();
+        while Instant::now() < wait_log {
+            before = std::fs::read_to_string(&shell_log).unwrap_or_default();
+            if before.contains(&expected_line) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(before.contains(&expected_line), "{before:?}");
+        // Wait for the typed callback (`Found::AgySent { typed: true }`) to run.
+        let wait_seq = Instant::now() + Duration::from_secs(5);
+        while live.transport().user_input_seq() == 0 {
+            assert!(
+                Instant::now() < wait_seq,
+                "user_input_seq never incremented"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        state.1.update(|h| {
+            let tab = &mut h.workspaces[0].sessions[0];
+            tab.starting = None;
+            tab.other_agent = None;
+            h.awaited.get_mut(&id).unwrap().texts.push(held(1020));
+            h.move_texts(&sessions);
+        });
+        let fate = state.0.with(|h| h.text_for(&id, &sessions));
+        assert!(
+            matches!(fate, TextFor::Refused(_)),
+            "expected Refused after resume_once typed agy line, got {fate:?}"
+        );
+        let after = std::fs::read_to_string(&shell_log).unwrap_or_default();
+        assert_eq!(after, before, "shell got unexpected bytes after refusal");
     }
 }
