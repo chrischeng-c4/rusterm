@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use crate::deliver::{half_written_after, try_now, Answer, Direct, Message};
 use crate::input;
 use crate::terminal::{
-    ExitStatus, LogicalLine, Position, ProgramStatus, Prompt, SearchMatch, Snapshot, State,
-    Terminal,
+    ExitStatus, GuardWriteOutcome, LogicalLine, Position, ProgramStatus, Prompt, SearchMatch,
+    Snapshot, State, Terminal,
 };
 
 /// Delay between pasting control-plane input and sending the trailing `\r`
@@ -198,6 +198,27 @@ pub trait SessionTransport: Send + Sync {
     /// session closes first. `size` is about how many bytes it will be.
     fn write_checked(&self, size: usize, make: MakeSteps, done: SentDone) -> io::Result<()>;
 
+    /// Human-originated counterpart of [`Self::write_checked`]: re-checks live
+    /// terminal modes via `look`/`make`, then writes each step through the real
+    /// human input channel (`WriteUser`) so `user_input_seq`, `half_written`,
+    /// and held-lock FIFO replay apply identically.
+    fn write_user_checked(&self, size: usize, make: MakeSteps, done: SentDone) -> io::Result<()> {
+        self.write_checked(size, make, done)
+    }
+
+    /// Explicit human-clicked command execution (`Live::run_shown`) sent as one
+    /// atomic guard-protected batch on daemon transports (`WriteHumanCommandSteps`).
+    /// Never buffers behind a busy loop delivery lock and never falls back to
+    /// step-by-step `WriteUser` after dispatch.
+    fn write_human_command_checked(
+        &self,
+        size: usize,
+        make: MakeSteps,
+        done: SentDone,
+    ) -> io::Result<()> {
+        self.write_user_checked(size, make, done)
+    }
+
     /// Types a message next to a draft of the user, never into it. Tries once,
     /// and waits for the end, so the thread that draws does not call it.
     fn deliver(&self, message: Message) -> Answer;
@@ -232,6 +253,38 @@ pub trait SessionTransport: Send + Sync {
     /// False while the screen is one from before the session was hidden, and
     /// changed since. A click must not act on it.
     fn is_current(&self) -> bool;
+
+    /// Controlled two-phase loop paste (bracketed paste only; no 35 ms blind
+    /// Enter, no `Ctrl+S` draft stashing, no Backspace clearing of whitespace).
+    /// Fails closed with `Unsupported` until implemented.
+    fn loop_paste_only(&self, _text: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "two-phase loop paste not implemented",
+        ))
+    }
+
+    /// Submits one `\r` only after the caller has re-verified foreground
+    /// identity, verbatim paste, and input state under the per-tab lock.
+    /// Fails closed with `Unsupported` until implemented.
+    fn loop_submit_enter_if_locked(&self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "two-phase loop enter not implemented",
+        ))
+    }
+
+    /// Sends programmatic delivery bytes (e.g. `msg.send` / `deliver::Direct`)
+    /// under the shared per-tab delivery lock, never buffering as human
+    /// `WriteUser` or bumping `user_input_seq` / `half_written`.
+    fn write_delivery_bytes(&self, bytes: &[u8]) -> io::Result<()> {
+        self.write_user(bytes)
+    }
+
+    /// Whether the user's last keystroke left a half-written line (fail-closed `true`).
+    fn user_half_written(&self) -> bool {
+        true
+    }
 }
 
 /// In-process [`SessionTransport`] backed directly by a local [`Terminal`].
@@ -243,8 +296,12 @@ pub struct InProcessTransport {
     half_written: Arc<AtomicBool>,
     /// The input behind a [`SessionTransport::hold_input`] that goes on.
     held: Arc<Mutex<Option<VecDeque<Later>>>>,
+    #[cfg(test)]
+    after_control_paste_hook: Arc<Mutex<Option<AfterControlPasteHook>>>,
 }
 
+#[cfg(test)]
+type AfterControlPasteHook = Box<dyn FnOnce() + Send>;
 type Later = Box<dyn FnOnce(&InProcessTransport) -> io::Result<()> + Send>;
 
 impl InProcessTransport {
@@ -258,11 +315,79 @@ impl InProcessTransport {
             user_input_seq: Arc::default(),
             half_written: Arc::default(),
             held: Arc::default(),
+            #[cfg(test)]
+            after_control_paste_hook: Arc::default(),
         }
     }
 
     pub fn terminal(&self) -> &Arc<Terminal> {
         &self.terminal
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_after_control_paste_hook(&self, hook: Option<Box<dyn FnOnce() + Send>>) {
+        *self
+            .after_control_paste_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    /// Controlled two-phase loop paste guarded at the actual `master.write()`
+    /// boundary against `expected_job = (pgid, leader_born_us)` and an optional
+    /// lock-free scheduler stop token.
+    pub fn loop_paste_guarded_with_stop(
+        &self,
+        text: &str,
+        expected_job: (i32, u64),
+        timeout: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
+    ) -> io::Result<GuardWriteOutcome> {
+        self.loop_paste_guarded_with_auth(text, expected_job, timeout, stop_flag, None)
+    }
+
+    pub fn loop_paste_guarded_with_auth(
+        &self,
+        text: &str,
+        expected_job: (i32, u64),
+        timeout: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
+        auth_guard: Option<crate::terminal::AuthEpochGuard>,
+    ) -> io::Result<GuardWriteOutcome> {
+        if text.is_empty() {
+            return Ok(GuardWriteOutcome::Complete);
+        }
+        if !self.terminal.bracketed_paste_enabled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "bracketed paste mode is disabled",
+            ));
+        }
+        let bytes = input::paste(text, true);
+        self.terminal
+            .write_loop_guarded(&bytes, expected_job, timeout, stop_flag, auth_guard)
+    }
+
+    /// Submits one `\r` guarded at the actual `master.write()` boundary against
+    /// `expected_job = (pgid, leader_born_us)` and an optional lock-free
+    /// scheduler stop token.
+    pub fn loop_submit_enter_guarded_with_stop(
+        &self,
+        expected_job: (i32, u64),
+        timeout: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
+    ) -> io::Result<GuardWriteOutcome> {
+        self.loop_submit_enter_guarded_with_auth(expected_job, timeout, stop_flag, None)
+    }
+
+    pub fn loop_submit_enter_guarded_with_auth(
+        &self,
+        expected_job: (i32, u64),
+        timeout: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
+        auth_guard: Option<crate::terminal::AuthEpochGuard>,
+    ) -> io::Result<GuardWriteOutcome> {
+        self.terminal
+            .write_loop_guarded(b"\r", expected_job, timeout, stop_flag, auth_guard)
     }
 }
 
@@ -283,6 +408,40 @@ impl InProcessTransport {
             }
         }
         later(self)
+    }
+
+    /// Records one accepted non-empty human `WriteUser` request immediately
+    /// when buffered under the per-tab loop delivery lock, keeping
+    /// `user_input_seq` contracts accurate before lock release.
+    pub(crate) fn record_buffered_user_input_seq(&self) {
+        self.user_input_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Replays one previously buffered (already `user_input_seq`-counted)
+    /// human input batch into the PTY FIFO (using its bounded `EVFILT_WRITE`
+    /// replay reserve on temporary `WouldBlock`) while preserving per-batch
+    /// `half_written` tracking and avoiding duplicate sequence increments.
+    pub(crate) fn write_buffered_user_replay(&self, bytes: &[u8]) -> io::Result<()> {
+        self.terminal.write_reserved_replay_user(bytes)?;
+        let status = self.terminal.program_status();
+        if status.is_none_or(|status| status.state != State::Blocked) {
+            let half = half_written_after(self.half_written.load(Ordering::Acquire), bytes);
+            self.half_written.store(half, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn write_user_now(&self, bytes: &[u8]) -> io::Result<()> {
+        self.terminal.write_user(bytes)?;
+        let status = self.terminal.program_status();
+        if status.is_none_or(|status| status.state != State::Blocked) {
+            let half = half_written_after(self.half_written.load(Ordering::Acquire), bytes);
+            self.half_written.store(half, Ordering::Release);
+        }
+        if !bytes.is_empty() {
+            self.user_input_seq.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
     }
 
     fn write_now(&self, bytes: &[u8]) -> io::Result<()> {
@@ -347,7 +506,7 @@ impl InProcessTransport {
 impl SessionTransport for InProcessTransport {
     fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
         let bytes = bytes.to_vec();
-        self.in_turn(Box::new(move |to| to.write_now(&bytes)))
+        self.in_turn(Box::new(move |to| to.write_user_now(&bytes)))
     }
 
     fn write_wheel(&self, bytes: &[u8]) -> io::Result<()> {
@@ -370,6 +529,17 @@ impl SessionTransport for InProcessTransport {
         let bracketed = self.terminal.bracketed_paste_enabled();
         let bytes = input::paste(text, bracketed);
         self.terminal.write(&bytes)?;
+        #[cfg(test)]
+        {
+            let hook = self
+                .after_control_paste_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         if submit {
             let weak = Arc::downgrade(&self.terminal);
             let _ = std::thread::Builder::new()
@@ -541,5 +711,107 @@ impl SessionTransport for InProcessTransport {
 
     fn is_current(&self) -> bool {
         true
+    }
+
+    fn loop_paste_only(&self, text: &str) -> io::Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if !self.terminal.bracketed_paste_enabled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "bracketed paste mode is disabled",
+            ));
+        }
+        let bytes = input::paste(text, true);
+        self.terminal.write(&bytes)
+    }
+
+    fn loop_submit_enter_if_locked(&self) -> io::Result<()> {
+        self.terminal.write(b"\r")
+    }
+
+    fn write_delivery_bytes(&self, bytes: &[u8]) -> io::Result<()> {
+        self.terminal.write(bytes)
+    }
+
+    fn user_half_written(&self) -> bool {
+        self.half_written.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::home::Alone;
+    use crate::terminal::SpawnOptions;
+
+    fn spawn_cat_transport() -> InProcessTransport {
+        let mut opts = SpawnOptions::new("/bin/cat", "/tmp");
+        opts.alone();
+        let terminal = Terminal::spawn(opts, || {}).expect("spawn isolated /bin/cat");
+        InProcessTransport::new(terminal)
+    }
+
+    fn spawn_bracketed_cat_transport() -> InProcessTransport {
+        let mut opts = SpawnOptions::new("/bin/sh", "/tmp")
+            .args(["-c", "printf '\\033[?2004h'; exec /bin/cat"]);
+        opts.alone();
+        let terminal = Terminal::spawn(opts, || {}).expect("spawn bracketed /bin/cat");
+        let transport = InProcessTransport::new(terminal);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !transport.terminal().bracketed_paste_enabled() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            transport.terminal().bracketed_paste_enabled(),
+            "test fixture must enable bracketed paste mode"
+        );
+        transport
+    }
+
+    #[test]
+    fn in_process_two_phase_loop_paste_and_enter_do_not_blind_submit_or_bump_user_seq() {
+        let transport = spawn_bracketed_cat_transport();
+        let seq_before = transport.user_input_seq();
+
+        transport
+            .loop_paste_only("hello loop")
+            .expect("loop_paste_only implemented");
+        assert_eq!(
+            transport.user_input_seq(),
+            seq_before,
+            "loop_paste_only must not increment user_input_seq"
+        );
+
+        transport
+            .loop_submit_enter_if_locked()
+            .expect("loop_submit_enter_if_locked implemented");
+        assert_eq!(
+            transport.user_input_seq(),
+            seq_before,
+            "loop_submit_enter_if_locked must not increment user_input_seq"
+        );
+        transport.terminate();
+    }
+
+    #[test]
+    fn in_process_user_half_written_tracks_incomplete_and_submitted_lines() {
+        let transport = spawn_cat_transport();
+        assert!(
+            !transport.user_half_written(),
+            "fresh terminal must not report half_written"
+        );
+
+        transport.write_user(b"abc").expect("write partial");
+        assert!(transport.user_half_written());
+
+        // Whitespace-only input must remain untouched (never auto-cleared) and tracked.
+        transport.write_user(b"\r").expect("submit");
+        assert!(!transport.user_half_written());
+
+        transport.write_user(b"   ").expect("whitespace draft");
+        assert!(transport.user_half_written());
+        transport.terminate();
     }
 }

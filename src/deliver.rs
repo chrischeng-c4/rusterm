@@ -102,6 +102,12 @@ pub(crate) trait Tab {
     fn front_job(&mut self) -> Option<u32> {
         None
     }
+    /// Authorizes the first irreversible write for `call`.
+    /// Daemon-side adapters override this to run a single bounded
+    /// same-connection authorization handshake after all read-only checks.
+    fn begin_write(&mut self, call: &Call) -> bool {
+        call.begin()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -741,7 +747,7 @@ fn attempt(
         (Content::Empty, _) => {}
         (Content::Draft(_), false) if found.menu => return Ok(Err(Why::Menu)),
         (Content::Draft(_), false) => {
-            if !message.call.begin() {
+            if !tab.begin_write(&message.call) {
                 return Ok(Err(Why::Gone));
             }
             course.stashed = true;
@@ -766,7 +772,7 @@ fn attempt(
         }
     }
 
-    if !course.stashed && !message.call.begin() {
+    if !course.stashed && !tab.begin_write(&message.call) {
         return Ok(Err(Why::Gone));
     }
     // That it put a draft aside shows the same. Before blanks a `/command` is
@@ -1190,7 +1196,7 @@ fn keys(
     if !fresh {
         return Ok(Err(Why::Slow));
     }
-    if !message.call.begin() {
+    if !tab.begin_write(&message.call) {
         return Ok(Err(Why::Gone));
     }
     if let Some(blanks) = blanks.filter(|_| sign) {
@@ -1226,7 +1232,7 @@ fn as_before(
     if message.whom != For::Anyone || another {
         return Ok(Err(Why::Ended));
     }
-    if !message.call.begin() {
+    if !tab.begin_write(&message.call) {
         return Ok(Err(Why::Gone));
     }
     course.typed = true;
@@ -1261,7 +1267,7 @@ impl Tab for Direct<'_> {
     }
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.to.write_user(bytes)
+        self.to.write_delivery_bytes(bytes)
     }
 
     fn pause(&mut self, pause: Duration) -> io::Result<()> {

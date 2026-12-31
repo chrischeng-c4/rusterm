@@ -92,6 +92,7 @@ mod link_files;
 pub(crate) mod links;
 mod live;
 mod look;
+pub mod loops;
 pub mod mcp;
 pub mod move_in;
 pub mod move_view;

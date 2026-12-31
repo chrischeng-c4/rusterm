@@ -917,6 +917,21 @@ impl SessionTransport for WindowTransport {
         self.take_input(size, Change::Checked { bytes, make, done })
     }
 
+    fn write_user_checked(&self, size: usize, make: MakeSteps, done: SentDone) -> io::Result<()> {
+        let bytes = size;
+        self.take_input(size, Change::UserChecked { bytes, make, done })
+    }
+
+    fn write_human_command_checked(
+        &self,
+        size: usize,
+        make: MakeSteps,
+        done: SentDone,
+    ) -> io::Result<()> {
+        let bytes = size;
+        self.take_input(size, Change::HumanCommand { bytes, make, done })
+    }
+
     fn deliver(&self, message: Message) -> Answer {
         let (reply, answer) = sync_channel(1);
         let size = message.text.len();
@@ -1086,6 +1101,17 @@ impl SessionTransport for WindowTransport {
 
     fn is_current(&self) -> bool {
         !self.mirror.old.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+impl WindowTransport {
+    pub(crate) fn half_written_for_test(&self) -> bool {
+        self.input.half_written()
+    }
+
+    pub(crate) fn last_keys_drawn_for_test(&self, before: &str) -> crate::last_keys::Drawn {
+        self.input.last_keys_drawn_for_test(before)
     }
 }
 
@@ -1863,5 +1889,963 @@ mod tests {
         readers.mark(tab.id);
         until("the key of another", || tab.user_input_seq() == start + 1);
         server.shutdown();
+    }
+
+    struct PrivateSockDir {
+        dir: PathBuf,
+        socket: PathBuf,
+    }
+
+    impl PrivateSockDir {
+        fn new(label: &str) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = (0..64)
+                .find_map(|_| {
+                    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                    let d =
+                        PathBuf::from(format!("/tmp/rt-wt-hi-{}-{label}-{n}", std::process::id()));
+                    match std::fs::DirBuilder::new().mode(0o700).create(&d) {
+                        Ok(()) => Some(d),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                        Err(e) => panic!("create 0700 test dir failed: {e}"),
+                    }
+                })
+                .expect("allocate unique 0700 /tmp dir within 64 attempts");
+            let socket = dir.join("pty.sock");
+            Self { dir, socket }
+        }
+    }
+
+    impl Drop for PrivateSockDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn attached_capture(
+        label: &str,
+        init_seq: &str,
+    ) -> (
+        PrivateSockDir,
+        PathBuf,
+        DaemonServer,
+        Arc<DaemonClient>,
+        Arc<Readers>,
+        WindowTransport,
+    ) {
+        let priv_dir = PrivateSockDir::new(label);
+        let capture = priv_dir.dir.join("got.bin");
+        let ready = priv_dir.dir.join("ready");
+        let script =
+            format!("stty raw -echo; printf '{init_seq}'; printf R > \"$2\"; exec cat > \"$1\"");
+        let mut options = SpawnOptions::new("/bin/sh", &priv_dir.dir).args([
+            "-c",
+            &script,
+            "_",
+            capture.to_str().expect("utf8 capture path"),
+            ready.to_str().expect("utf8 ready path"),
+        ]);
+        crate::home::Alone::alone(&mut options);
+        options
+            .env
+            .push(("HOME".into(), priv_dir.dir.clone().into()));
+        options
+            .env
+            .push(("TMPDIR".into(), priv_dir.dir.clone().into()));
+        options.env.push(("PATH".into(), "/usr/bin:/bin".into()));
+        let server = DaemonServer::start(&priv_dir.socket).unwrap();
+        let client = Arc::new(DaemonClient::connect(&priv_dir.socket).unwrap());
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
+        let info = client.spawn_session(request).unwrap();
+        until("capture child ready", || ready.exists());
+        let readers = Readers::start(&client, || {}, |_| {}).unwrap();
+        let tab = WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
+        (priv_dir, capture, server, client, readers, tab)
+    }
+
+    #[test]
+    fn live_paste_text_updates_user_input_seq_and_respects_bracketed_mode() {
+        let (_priv_dir, capture, server, client, readers, tab) =
+            attached_capture("live-paste", "\\033[?2004h");
+        let id = tab.id;
+        tab.set_shown(true);
+        until("bracketed paste mode visible", || {
+            tab.is_current() && is_quiet(&readers, id) && tab.snapshot().bracketed_paste
+        });
+        let tab = Arc::new(tab);
+        let live = crate::live::Live::from_transport(
+            id,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::clone(&tab) as Arc<dyn SessionTransport>,
+            surface_platform::Clipboard::memory(),
+        );
+        let seq_before = client.program_status(id).unwrap().user_input_seq;
+
+        live.paste_text(Some("hi".into()), None);
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+        until("captured bracketed paste", || {
+            std::fs::read(&capture).is_ok_and(|b| !b.is_empty())
+        });
+
+        let got = std::fs::read(&capture).unwrap();
+        let seq_after = client.program_status(id).unwrap().user_input_seq;
+        let win_half_before_enter = tab.input.half_written();
+        let daemon_half_before_enter = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+
+        tab.write_user(b"\r").unwrap();
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+        let win_half_after_enter = tab.input.half_written();
+        let daemon_half_after_enter = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+        server.shutdown();
+
+        assert_eq!(
+            got, b"\x1b[200~hi\x1b[201~",
+            "Live::paste_text must deliver exact bracketed paste bytes once (got {got:?})"
+        );
+        assert_eq!(
+            seq_after,
+            seq_before + 1,
+            "human Live::paste_text must increment user_input_seq (before={seq_before}, after={seq_after})"
+        );
+        assert!(
+            win_half_before_enter && daemon_half_before_enter,
+            "human paste without Enter must mark half_written true on window ({win_half_before_enter}) and daemon ({daemon_half_before_enter})"
+        );
+        assert!(
+            !win_half_after_enter && !daemon_half_after_enter,
+            "human Enter after paste must clear half_written on window ({win_half_after_enter}) and daemon ({daemon_half_after_enter})"
+        );
+    }
+
+    #[test]
+    fn live_key_on_stale_mirror_encodes_app_cursor_and_updates_seq() {
+        let (_priv_dir, capture, server, client, readers, tab) =
+            attached_capture("stale-key", "\\033[?1h");
+        let id = tab.id;
+        tab.set_shown(true);
+        until("initial current screen with app cursor", || {
+            tab.is_current()
+                && is_quiet(&readers, id)
+                && client.snapshot(id).unwrap().application_cursor
+        });
+        waits_long(&tab);
+        let tab = Arc::new(tab);
+        let seq_before = client.program_status(id).unwrap().user_input_seq;
+
+        // Mutate mirror to stale application_cursor=false BEFORE constructing
+        // Live so Live::shown does not retain the old Arc's true value.
+        let screen = lock(&tab.mirror.screen);
+        let mut stale_snap = (**screen).clone();
+        stale_snap.application_cursor = false;
+        drop(screen);
+        *lock(&tab.mirror.screen) = Arc::new(stale_snap);
+        tab.mirror.old.store(true, Ordering::Release);
+        assert!(
+            !tab.snapshot().application_cursor && client.snapshot(id).unwrap().application_cursor,
+            "mirror application_cursor (false) must differ from daemon (true)"
+        );
+        assert!(!tab.is_current(), "mirror must be stale before sending key");
+
+        let live = crate::live::Live::from_transport(
+            id,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::clone(&tab) as Arc<dyn SessionTransport>,
+            surface_platform::Clipboard::memory(),
+        );
+        let screen = lock(&tab.mirror.screen);
+        tab.mirror.old.store(true, Ordering::Release);
+        assert!(!tab.is_current(), "mirror must stay stale when sending key");
+        let press = surface_app::KeyPress::new(
+            surface_app::Key::ArrowUp,
+            surface_app::Modifiers::default(),
+        );
+        let send = live.key(&press).expect("ArrowUp must produce a key action");
+        send();
+        drop(screen);
+
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut got = Vec::new();
+        while Instant::now() < deadline {
+            got = std::fs::read(&capture).unwrap_or_default();
+            if !got.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let seq_after = client.program_status(id).unwrap().user_input_seq;
+        server.shutdown();
+
+        assert_eq!(
+            got, b"\x1bOA",
+            "stale-mirror ArrowUp must re-check terminal mode and send SS3 A once (got {got:?})"
+        );
+        assert_eq!(
+            seq_after,
+            seq_before + 1,
+            "human stale-mirror key must increment user_input_seq (before={seq_before}, after={seq_after})"
+        );
+    }
+
+    #[test]
+    fn human_mixed_inputs_while_loop_holds_lock_replay_once_in_order_and_track_half_written() {
+        let (_priv_dir, capture, server, client, readers, tab) =
+            attached_capture("held-mixed", "\\033[?2004h\\033[?1h");
+        let id = tab.id;
+        tab.set_shown(true);
+        until("bracketed paste and app cursor ready", || {
+            tab.is_current()
+                && is_quiet(&readers, id)
+                && tab.snapshot().bracketed_paste
+                && client.snapshot(id).unwrap().application_cursor
+        });
+        waits_long(&tab);
+        let tab = Arc::new(tab);
+        let seq_before = client.program_status(id).unwrap().user_input_seq;
+
+        // Mutate mirror to stale application_cursor=false BEFORE constructing
+        // Live so Live::shown does not retain the old Arc's true value.
+        {
+            let mut screen = lock(&tab.mirror.screen);
+            Arc::make_mut(&mut *screen).application_cursor = false;
+            tab.mirror.old.store(true, Ordering::Release);
+        }
+        assert!(
+            !tab.snapshot().application_cursor && client.snapshot(id).unwrap().application_cursor,
+            "mirror application_cursor (false) must differ from daemon (true)"
+        );
+        assert!(
+            !tab.is_current(),
+            "mirror must be stale before creating Live"
+        );
+
+        let live = crate::live::Live::from_transport(
+            id,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::clone(&tab) as Arc<dyn SessionTransport>,
+            surface_platform::Clipboard::memory(),
+        );
+
+        let held = server
+            .state()
+            .try_acquire_loop_delivery_lock(id)
+            .expect("acquire loop delivery lock");
+
+        // 1. Normal human key H
+        tab.write_user(b"H").unwrap();
+        // 2. Human paste_text
+        live.paste_text(Some("hi".into()), None);
+        // 3. Stale-mirror ArrowUp while mirror remains stale with application_cursor=false
+        {
+            let screen = lock(&tab.mirror.screen);
+            tab.mirror.old.store(true, Ordering::Release);
+            assert!(!tab.is_current(), "mirror must be stale before ArrowUp");
+            let press = surface_app::KeyPress::new(
+                surface_app::Key::ArrowUp,
+                surface_app::Modifiers::default(),
+            );
+            let send = live.key(&press).expect("ArrowUp must produce a key action");
+            send();
+            drop(screen);
+        }
+        // 4. Normal human key T
+        tab.write_user(b"T").unwrap();
+
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+        let during_bytes = std::fs::read(&capture).unwrap_or_default();
+        let seq_during = client.program_status(id).unwrap().user_input_seq;
+
+        // Release loop delivery lock -> buffered human inputs must replay in order once.
+        drop(held);
+
+        let expected = b"H\x1b[200~hi\x1b[201~\x1bOAT";
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut got = Vec::new();
+        while Instant::now() < deadline {
+            got = std::fs::read(&capture).unwrap_or_default();
+            if got.len() >= expected.len() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let win_half_before_enter = tab.input.half_written();
+        let daemon_half_before_enter = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+
+        tab.write_user(b"\r").unwrap();
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+        let win_half_after_enter = tab.input.half_written();
+        let daemon_half_after_enter = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+        server.shutdown();
+
+        assert!(
+            during_bytes.is_empty(),
+            "no human bytes may reach PTY while loop holds delivery lock (got {during_bytes:?})"
+        );
+        assert_eq!(
+            seq_during,
+            seq_before + 4,
+            "all 4 human inputs must bump user_input_seq while buffered (before={seq_before}, during={seq_during})"
+        );
+        assert_eq!(
+            got, expected,
+            "buffered human inputs must replay exactly once and in exact order after unlock (got {got:?})"
+        );
+        assert!(
+            win_half_before_enter && daemon_half_before_enter,
+            "half_written must be true on both window ({win_half_before_enter}) and daemon ({daemon_half_before_enter}) before Enter"
+        );
+        assert!(
+            !win_half_after_enter && !daemon_half_after_enter,
+            "half_written must be false on both window ({win_half_after_enter}) and daemon ({daemon_half_after_enter}) after Enter"
+        );
+    }
+
+    #[test]
+    fn stale_mirror_key_while_blocked_keeps_half_written_false() {
+        let (_priv_dir, capture, server, client, readers, tab) = attached_capture(
+            "blk-key-f",
+            "\\033[?1h\\033]7501;app=claude-code:state=blocked:kind=permission\\007",
+        );
+        let id = tab.id;
+        tab.set_shown(true);
+        until("blocked status and app cursor ready", || {
+            tab.is_current()
+                && is_quiet(&readers, id)
+                && client.snapshot(id).unwrap().application_cursor
+                && tab
+                    .program_status()
+                    .1
+                    .is_some_and(|s| s.state == crate::terminal::State::Blocked)
+        });
+        waits_long(&tab);
+        let tab = Arc::new(tab);
+        let win_half_before = tab.input.half_written();
+        let daemon_half_before = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+
+        // Force stale mirror with application_cursor=false BEFORE creating Live.
+        {
+            let mut screen = lock(&tab.mirror.screen);
+            Arc::make_mut(&mut *screen).application_cursor = false;
+            tab.mirror.old.store(true, Ordering::Release);
+        }
+        assert!(
+            !tab.snapshot().application_cursor && client.snapshot(id).unwrap().application_cursor
+        );
+        assert!(!tab.is_current());
+
+        let live = crate::live::Live::from_transport(
+            id,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::clone(&tab) as Arc<dyn SessionTransport>,
+            surface_platform::Clipboard::memory(),
+        );
+        let press = surface_app::KeyPress::new(
+            surface_app::Key::ArrowUp,
+            surface_app::Modifiers::default(),
+        );
+        let send = live.key(&press).expect("ArrowUp must produce a key action");
+        send();
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut got = Vec::new();
+        while Instant::now() < deadline {
+            got = std::fs::read(&capture).unwrap_or_default();
+            if !got.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let win_half_after = tab.input.half_written();
+        let daemon_half_after = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+        server.shutdown();
+
+        assert_eq!(got, b"\x1bOA", "must deliver SS3 A once (got {got:?})");
+        assert!(
+            !win_half_before && !daemon_half_before,
+            "precondition: half_written must start false (win={win_half_before}, daemon={daemon_half_before})"
+        );
+        assert!(
+            !win_half_after && !daemon_half_after,
+            "stale-mirror key while OSC Blocked must keep half_written false (win={win_half_after}, daemon={daemon_half_after})"
+        );
+    }
+
+    #[test]
+    fn stale_mirror_enter_while_blocked_preserves_existing_half_written_true() {
+        let priv_dir = PrivateSockDir::new("blk-key-t");
+        let capture = priv_dir.dir.join("got.bin");
+        let ready = priv_dir.dir.join("ready");
+        let script = "stty raw -echo; printf '\\033[?1h'; printf R > \"$2\"; IFS= read -r -n 1 byte; printf '%s' \"$byte\" > \"$1\"; printf '\\033]7501;app=claude-code:state=blocked:kind=permission\\007'; exec /bin/cat >> \"$1\"";
+        let mut options = SpawnOptions::new("/bin/bash", &priv_dir.dir).args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            script,
+            "_",
+            capture.to_str().expect("utf8 capture path"),
+            ready.to_str().expect("utf8 ready path"),
+        ]);
+        crate::home::Alone::alone(&mut options);
+        options
+            .env
+            .push(("HOME".into(), priv_dir.dir.clone().into()));
+        options
+            .env
+            .push(("TMPDIR".into(), priv_dir.dir.clone().into()));
+        options.env.push(("PATH".into(), "/usr/bin:/bin".into()));
+        let server = DaemonServer::start(&priv_dir.socket).unwrap();
+        let client = Arc::new(DaemonClient::connect(&priv_dir.socket).unwrap());
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
+        let info = client.spawn_session(request).unwrap();
+        let readers = Readers::start(&client, || {}, |_| {}).unwrap();
+        let tab = WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
+        let id = tab.id;
+        tab.set_shown(true);
+
+        let diag = |stage: &str, tab: &WindowTransport| {
+            let cap = std::fs::read(&capture).unwrap_or_default();
+            let d_stat = client.program_status(id).ok().and_then(|s| s.status);
+            let w_stat = tab.program_status().1;
+            let quiet = is_quiet(&readers, id);
+            let w_half = tab.input.half_written();
+            let d_half = server
+                .state()
+                .get_transport(id)
+                .map(|t| t.user_half_written());
+            format!(
+                "stage={stage}: capture={cap:?}, daemon={d_stat:?}, window={w_stat:?}, quiet={quiet}, win_half={w_half}, daemon_half={d_half:?}"
+            )
+        };
+
+        let ready_dl = Instant::now() + Duration::from_secs(3);
+        while !ready.exists() && Instant::now() < ready_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "{}", diag("ready", &tab));
+
+        let init_dl = Instant::now() + Duration::from_secs(3);
+        while !(tab.is_current()
+            && is_quiet(&readers, id)
+            && client.snapshot(id).unwrap().application_cursor)
+            && Instant::now() < init_dl
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            tab.is_current()
+                && is_quiet(&readers, id)
+                && client.snapshot(id).unwrap().application_cursor,
+            "{}",
+            diag("init_app_cursor", &tab)
+        );
+
+        // Stage 1: send single real byte `x` and prove capture == b"x".
+        tab.write_user(b"x").unwrap();
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+        let x_dl = Instant::now() + Duration::from_secs(3);
+        while std::fs::read(&capture).unwrap_or_default() != b"x" && Instant::now() < x_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read(&capture).unwrap_or_default(),
+            b"x",
+            "{}",
+            diag("captured_x", &tab)
+        );
+
+        // Stage 2: confirm real OSC Blocked on daemon, then sync window mirror.
+        let d_blk_dl = Instant::now() + Duration::from_secs(3);
+        while !client
+            .program_status(id)
+            .unwrap()
+            .status
+            .is_some_and(|s| s.state == crate::terminal::State::Blocked)
+            && Instant::now() < d_blk_dl
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            client
+                .program_status(id)
+                .unwrap()
+                .status
+                .is_some_and(|s| s.state == crate::terminal::State::Blocked),
+            "{}",
+            diag("daemon_blocked", &tab)
+        );
+        tab.sync_state().unwrap();
+        assert!(
+            tab.program_status()
+                .1
+                .is_some_and(|s| s.state == crate::terminal::State::Blocked),
+            "{}",
+            diag("window_blocked", &tab)
+        );
+        let q_dl = Instant::now() + Duration::from_secs(3);
+        while !is_quiet(&readers, id) && Instant::now() < q_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(is_quiet(&readers, id), "{}", diag("window_quiet", &tab));
+
+        waits_long(&tab);
+        let tab = Arc::new(tab);
+        let win_half_before = tab.input.half_written();
+        let daemon_half_before = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+
+        // Force stale mirror with application_cursor=false BEFORE creating Live.
+        {
+            let mut screen = lock(&tab.mirror.screen);
+            Arc::make_mut(&mut *screen).application_cursor = false;
+            tab.mirror.old.store(true, Ordering::Release);
+            assert!(
+                !screen.application_cursor && client.snapshot(id).unwrap().application_cursor,
+                "{}",
+                diag("mirror_mismatch", &tab)
+            );
+            assert!(!tab.is_current(), "{}", diag("mirror_stale", &tab));
+        }
+
+        let live = crate::live::Live::from_transport(
+            id,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::clone(&tab) as Arc<dyn SessionTransport>,
+            surface_platform::Clipboard::memory(),
+        );
+        // Hold screen lock across old=true, !is_current(), live.key(), and send()
+        // so background reader cannot clear old=false in between.
+        {
+            let screen = lock(&tab.mirror.screen);
+            tab.mirror.old.store(true, Ordering::Release);
+            assert!(!tab.is_current(), "{}", diag("mirror_stale_send", &tab));
+            let press = surface_app::KeyPress::new(
+                surface_app::Key::Enter,
+                surface_app::Modifiers::default(),
+            );
+            let send = live.key(&press).expect("Enter must produce a key action");
+            send();
+            drop(screen);
+        }
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut got = Vec::new();
+        while Instant::now() < deadline {
+            got = std::fs::read(&capture).unwrap_or_default();
+            if got.len() >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let win_half_after = tab.input.half_written();
+        let daemon_half_after = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+        server.shutdown();
+
+        assert_eq!(got, b"x\r", "must deliver x then Enter once (got {got:?})");
+        assert!(
+            win_half_before && daemon_half_before,
+            "precondition: half_written must start true (win={win_half_before}, daemon={daemon_half_before})"
+        );
+        assert!(
+            win_half_after && daemon_half_after,
+            "answering OSC Blocked with stale-mirror Enter must NOT clear existing half_written (win={win_half_after}, daemon={daemon_half_after})"
+        );
+    }
+
+    #[test]
+    fn normal_enter_after_leaving_blocked_clears_half_written() {
+        let priv_dir = PrivateSockDir::new("blk-leave");
+        let capture = priv_dir.dir.join("got.bin");
+        let ready = priv_dir.dir.join("ready");
+        let gate = priv_dir.dir.join("idle-gate");
+        let script = "stty raw -echo; printf '\\033[?1h'; printf R > \"$2\"; IFS= read -r -n 1 byte; printf '%s' \"$byte\" > \"$1\"; printf '\\033]7501;app=claude-code:state=blocked:kind=permission\\007'; i=0; while [ ! -f \"$3\" ] && [ \"$i\" -lt 1000 ]; do i=$((i+1)); sleep 0.01; done; printf '\\033]7501;app=claude-code:state=idle\\007'; exec /bin/cat >> \"$1\"";
+        let mut options = SpawnOptions::new("/bin/bash", &priv_dir.dir).args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            script,
+            "_",
+            capture.to_str().expect("utf8 capture path"),
+            ready.to_str().expect("utf8 ready path"),
+            gate.to_str().expect("utf8 gate path"),
+        ]);
+        crate::home::Alone::alone(&mut options);
+        options
+            .env
+            .push(("HOME".into(), priv_dir.dir.clone().into()));
+        options
+            .env
+            .push(("TMPDIR".into(), priv_dir.dir.clone().into()));
+        options.env.push(("PATH".into(), "/usr/bin:/bin".into()));
+        let server = DaemonServer::start(&priv_dir.socket).unwrap();
+        let client = Arc::new(DaemonClient::connect(&priv_dir.socket).unwrap());
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
+        let info = client.spawn_session(request).unwrap();
+        let readers = Readers::start(&client, || {}, |_| {}).unwrap();
+        let tab = WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
+        let id = tab.id;
+        tab.set_shown(true);
+
+        let diag = |stage: &str, tab: &WindowTransport| {
+            let cap = std::fs::read(&capture).unwrap_or_default();
+            let d_stat = client.program_status(id).ok().and_then(|s| s.status);
+            let w_stat = tab.program_status().1;
+            let quiet = is_quiet(&readers, id);
+            let w_half = tab.input.half_written();
+            let d_half = server
+                .state()
+                .get_transport(id)
+                .map(|t| t.user_half_written());
+            format!(
+                "stage={stage}: capture={cap:?}, daemon={d_stat:?}, window={w_stat:?}, quiet={quiet}, win_half={w_half}, daemon_half={d_half:?}"
+            )
+        };
+
+        let ready_dl = Instant::now() + Duration::from_secs(3);
+        while !ready.exists() && Instant::now() < ready_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "{}", diag("ready", &tab));
+
+        let init_dl = Instant::now() + Duration::from_secs(3);
+        while !(tab.is_current() && is_quiet(&readers, id)) && Instant::now() < init_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            tab.is_current() && is_quiet(&readers, id),
+            "{}",
+            diag("init", &tab)
+        );
+
+        // Stage 1: send `x` and prove capture == b"x".
+        tab.write_user(b"x").unwrap();
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+        let x_dl = Instant::now() + Duration::from_secs(3);
+        while std::fs::read(&capture).unwrap_or_default() != b"x" && Instant::now() < x_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read(&capture).unwrap_or_default(),
+            b"x",
+            "{}",
+            diag("captured_x", &tab)
+        );
+
+        // Stage 2: confirm real OSC Blocked on daemon AND synced to window, with both half_written == true.
+        let d_blk_dl = Instant::now() + Duration::from_secs(3);
+        while !client
+            .program_status(id)
+            .unwrap()
+            .status
+            .is_some_and(|s| s.state == crate::terminal::State::Blocked)
+            && Instant::now() < d_blk_dl
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            client
+                .program_status(id)
+                .unwrap()
+                .status
+                .is_some_and(|s| s.state == crate::terminal::State::Blocked),
+            "{}",
+            diag("daemon_blocked", &tab)
+        );
+        tab.sync_state().unwrap();
+        assert!(
+            tab.program_status()
+                .1
+                .is_some_and(|s| s.state == crate::terminal::State::Blocked),
+            "{}",
+            diag("window_blocked", &tab)
+        );
+        let win_half_blocked = tab.input.half_written();
+        let daemon_half_blocked = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+        assert!(
+            win_half_blocked && daemon_half_blocked,
+            "{}",
+            diag("half_during_blocked", &tab)
+        );
+
+        // Stage 3: trigger real OSC Blocked -> Idle transition via private gate file.
+        std::fs::write(&gate, b"go").unwrap();
+        let d_idle_dl = Instant::now() + Duration::from_secs(3);
+        while !client
+            .program_status(id)
+            .unwrap()
+            .status
+            .is_some_and(|s| s.state == crate::terminal::State::Idle)
+            && Instant::now() < d_idle_dl
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            client
+                .program_status(id)
+                .unwrap()
+                .status
+                .is_some_and(|s| s.state == crate::terminal::State::Idle),
+            "{}",
+            diag("daemon_idle", &tab)
+        );
+        tab.sync_state().unwrap();
+        assert!(
+            tab.program_status()
+                .1
+                .is_some_and(|s| s.state == crate::terminal::State::Idle),
+            "{}",
+            diag("window_idle", &tab)
+        );
+
+        tab.write_user(b"\r").unwrap();
+        assert!(tab.flush(Instant::now() + Duration::from_secs(5)));
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut got = Vec::new();
+        while Instant::now() < deadline {
+            got = std::fs::read(&capture).unwrap_or_default();
+            if got.len() >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let win_half_after = tab.input.half_written();
+        let daemon_half_after = server
+            .state()
+            .get_transport(id)
+            .unwrap()
+            .user_half_written();
+        server.shutdown();
+
+        assert_eq!(got, b"x\r");
+        assert!(
+            !win_half_after && !daemon_half_after,
+            "normal Enter after leaving Blocked must clear half_written (win={win_half_after}, daemon={daemon_half_after})"
+        );
+    }
+
+    fn spawn_cat_private(label: &str) -> (PrivateSockDir, DaemonServer, Arc<DaemonClient>, u64) {
+        let priv_dir = PrivateSockDir::new(label);
+        let server = DaemonServer::start(&priv_dir.socket).unwrap();
+        let client = Arc::new(DaemonClient::connect(&priv_dir.socket).unwrap());
+        let mut options = SpawnOptions::new("/bin/cat", &priv_dir.dir);
+        crate::home::Alone::alone(&mut options);
+        options
+            .env
+            .push(("HOME".into(), priv_dir.dir.clone().into()));
+        options
+            .env
+            .push(("TMPDIR".into(), priv_dir.dir.clone().into()));
+        options.env.push(("PATH".into(), "/usr/bin:/bin".into()));
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
+        let id = client.spawn_session(request).unwrap().id;
+        (priv_dir, server, client, id)
+    }
+
+    #[test]
+    fn write_checked_steps_multi_step_bumps_wire_seq_per_nonempty_step() {
+        let (_priv_dir, server, client, id) = spawn_cat_private("wcs-seq");
+        let steps = vec![
+            (Duration::ZERO, b"AB".to_vec()),
+            (Duration::ZERO, Vec::new()),
+            (Duration::ZERO, b"CD".to_vec()),
+        ];
+        client.write_checked_steps(id, &steps).unwrap();
+        let status_seq = client.program_status(id).unwrap().user_input_seq;
+        let info_seq = server.state().get_session_info(id).unwrap().user_input_seq;
+        server.shutdown();
+
+        assert_eq!(
+            status_seq, 2,
+            "ProgramStatusReply.user_input_seq must count each non-empty WriteCheckedSteps write (got {status_seq})"
+        );
+        assert_eq!(
+            info_seq, 2,
+            "SessionInfo.user_input_seq must match ProgramStatusReply (got {info_seq})"
+        );
+    }
+
+    #[test]
+    fn write_checked_steps_dual_wire_vs_internal_seq() {
+        let (_priv_dir, capture, server, client, _readers, tab) = attached_capture("wcs-dual", "");
+        let id = tab.id;
+        let status_before = client.program_status(id).unwrap().user_input_seq;
+        let session_before = client
+            .status()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.id == id)
+            .unwrap()
+            .user_input_seq;
+        let internal_before = server.state().get_transport(id).unwrap().user_input_seq();
+
+        let steps = vec![
+            (Duration::ZERO, b"AB".to_vec()),
+            (Duration::ZERO, Vec::new()),
+            (Duration::ZERO, b"CD".to_vec()),
+        ];
+        client.write_checked_steps(id, &steps).unwrap();
+
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut got = Vec::new();
+        while Instant::now() < deadline {
+            got = std::fs::read(&capture).unwrap_or_default();
+            if got.len() >= 4 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let status_after = client.program_status(id).unwrap().user_input_seq;
+        let session_after = client
+            .status()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.id == id)
+            .unwrap()
+            .user_input_seq;
+        let internal_after = server.state().get_transport(id).unwrap().user_input_seq();
+        server.shutdown();
+
+        assert_eq!(got, b"ABCD", "PTY must receive exact b\"ABCD\" once");
+        assert_eq!(
+            status_after,
+            status_before + 2,
+            "ProgramStatusReply.user_input_seq must advance +2 (before={status_before}, after={status_after})"
+        );
+        assert_eq!(
+            session_after,
+            session_before + 2,
+            "SessionInfo.user_input_seq from status() must advance +2 (before={session_before}, after={session_after})"
+        );
+        assert_eq!(
+            internal_after, internal_before,
+            "internal transport user_input_seq must stay +0 (before={internal_before}, after={internal_after})"
+        );
+    }
+
+    #[test]
+    fn send_control_input_never_bumps_wire_seq() {
+        let (_priv_dir, server, client, id) = spawn_cat_private("ctl-seq");
+        client.send_control_input(id, "loop-ctl", true).unwrap();
+        let status_seq = client.program_status(id).unwrap().user_input_seq;
+        let info_seq = server.state().get_session_info(id).unwrap().user_input_seq;
+        server.shutdown();
+
+        assert_eq!(
+            status_seq, 0,
+            "SendControlInput must NEVER bump ProgramStatusReply.user_input_seq"
+        );
+        assert_eq!(
+            info_seq, 0,
+            "SendControlInput must NEVER bump SessionInfo.user_input_seq"
+        );
+    }
+
+    #[test]
+    fn write_checked_steps_busy_never_bumps_wire_seq() {
+        let (_priv_dir, server, client, id) = spawn_cat_private("wcs-busy-seq");
+        let held = server
+            .state()
+            .try_acquire_loop_delivery_lock(id)
+            .expect("acquire loop delivery lock");
+        let res = client.write_checked_steps(id, &[(Duration::ZERO, b"XY".to_vec())]);
+        let status_seq = client.program_status(id).unwrap().user_input_seq;
+        let info_seq = server.state().get_session_info(id).unwrap().user_input_seq;
+        drop(held);
+        server.shutdown();
+
+        assert!(res.is_err(), "busy WriteCheckedSteps must be rejected");
+        assert_eq!(status_seq, 0, "busy rejection must not bump wire seq");
+        assert_eq!(info_seq, 0, "busy rejection must not bump SessionInfo seq");
+    }
+
+    #[test]
+    fn deliver_message_stale_met_returns_ended_not_nobox_and_zero_seq() {
+        let (_priv_dir, server, client, id) = spawn_cat_private("stale-met");
+        let met = Met::default();
+        met.set("claude-code".into()).unwrap();
+        let msg = Message {
+            text: "hello".into(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now(),
+            whom: crate::deliver::For::Anyone,
+            met,
+        };
+        let reply = client
+            .deliver_message_checked(id, &msg, Some(0))
+            .expect("deliver_message_checked RPC");
+        let status_seq = client.program_status(id).unwrap().user_input_seq;
+        let info_seq = server.state().get_session_info(id).unwrap().user_input_seq;
+        server.shutdown();
+
+        assert!(!reply.sent, "stale met must never send");
+        assert_eq!(
+            status_seq, 0,
+            "rejected stale met must not bump ProgramStatusReply.user_input_seq"
+        );
+        assert_eq!(
+            info_seq, 0,
+            "rejected stale met must not bump SessionInfo.user_input_seq"
+        );
+        let ans = crate::daemon_client::answer_from_delivery_reply(reply);
+        assert!(
+            matches!(
+                ans,
+                Answer::Not {
+                    why: Why::Ended,
+                    stashed: false
+                }
+            ),
+            "stale met on plain session must return Why::Ended, NOT NoBox (got {ans:?})"
+        );
     }
 }

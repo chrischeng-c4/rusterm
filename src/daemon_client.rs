@@ -487,6 +487,14 @@ pub struct DaemonClient {
     search_failure_noted: AtomicBool,
 }
 
+/// Structured outcome of a single `WriteHumanCommandSteps` RPC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HumanCommandWriteOutcome {
+    Sent,
+    /// Explicitly rejected before any step was written.
+    RefusedZero(String),
+}
+
 impl DaemonClient {
     /// Connects to an existing `rustermd` at `socket_path` and validates the
     /// protocol version handshake.
@@ -649,6 +657,9 @@ impl DaemonClient {
                 | DaemonRequest::Shutdown
                 | DaemonRequest::TypeAtPrompt { .. }
                 | DaemonRequest::Pipeline { .. }
+                | DaemonRequest::WriteCheckedSteps { .. }
+                | DaemonRequest::WriteHumanCommandSteps { .. }
+                | DaemonRequest::DeliverMessage { .. }
         ) {
             return Err(first_err);
         }
@@ -1025,6 +1036,113 @@ impl DaemonClient {
         }
         *taken += 1;
         Ok(Turn(&self.patient))
+    }
+
+    pub fn write_checked_steps(
+        &self,
+        id: SessionId,
+        steps: &[(Duration, Vec<u8>)],
+    ) -> io::Result<()> {
+        let encoded = steps
+            .iter()
+            .map(|(pause, bytes)| {
+                (
+                    pause.as_millis().min(u64::MAX as u128) as u64,
+                    BASE64.encode(bytes),
+                )
+            })
+            .collect();
+        expect_ok(self.request(DaemonRequest::WriteCheckedSteps { id, steps: encoded })?)
+    }
+
+    pub(crate) fn write_human_command_steps(
+        &self,
+        id: SessionId,
+        steps: &[(Duration, Vec<u8>)],
+    ) -> io::Result<HumanCommandWriteOutcome> {
+        let encoded = steps
+            .iter()
+            .map(|(pause, bytes)| {
+                (
+                    pause.as_millis().min(u64::MAX as u128) as u64,
+                    BASE64.encode(bytes),
+                )
+            })
+            .collect();
+        match self.request(DaemonRequest::WriteHumanCommandSteps { id, steps: encoded })? {
+            DaemonResponse::Ok => Ok(HumanCommandWriteOutcome::Sent),
+            DaemonResponse::Error { message } => Ok(HumanCommandWriteOutcome::RefusedZero(message)),
+            DaemonResponse::HumanCommandPartialError { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected write_human_command_steps response: {other:?}"),
+            )),
+        }
+    }
+
+    pub fn deliver_message(
+        &self,
+        id: SessionId,
+        message: &Message,
+    ) -> io::Result<crate::daemon::DeliveryReply> {
+        self.deliver_message_checked(id, message, None)
+    }
+
+    pub fn deliver_message_checked(
+        &self,
+        id: SessionId,
+        message: &Message,
+        expected_user_input_seq: Option<u64>,
+    ) -> io::Result<crate::daemon::DeliveryReply> {
+        let whom = match message.whom {
+            crate::deliver::For::Anyone => crate::daemon::DeliveryFor::Anyone,
+            crate::deliver::For::Claude => crate::daemon::DeliveryFor::Claude,
+            crate::deliver::For::ClaudeKeys { enter } => {
+                crate::daemon::DeliveryFor::ClaudeKeys { enter }
+            }
+        };
+        let came_age_ms = Some(
+            Instant::now()
+                .saturating_duration_since(message.came)
+                .as_millis()
+                .min(u64::MAX as u128) as u64,
+        );
+        let req = DaemonRequest::DeliverMessage {
+            id,
+            text: message.text.clone(),
+            paste: message.paste,
+            whom,
+            met: message.met.get().cloned(),
+            require_auth: true,
+            came_age_ms,
+            expected_user_input_seq,
+        };
+        // Dedicated non-pooled connection so no other request can interleave
+        // or misread the single-use DeliveryReady -> DeliveryDecision exchange.
+        note_request(&req);
+        let mut conn = RpcConn::connect(&self.socket_path)?;
+        conn.set_limit(CLIENT_IO_TIMEOUT)?;
+        self.check(&mut conn, &req, RpcConn::call)?;
+        match conn.call(&req)? {
+            DaemonResponse::Delivery(reply) => Ok(reply),
+            DaemonResponse::DeliveryReady => {
+                // Authorize exactly once against the original Call::begin().
+                let proceed = message.call.begin();
+                match conn.call(&DaemonRequest::DeliveryDecision { proceed })? {
+                    DaemonResponse::Delivery(reply) => Ok(reply),
+                    DaemonResponse::Error { message } => Err(io::Error::other(message)),
+                    other => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected delivery final response: {other:?}"),
+                    )),
+                }
+            }
+            DaemonResponse::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected delivery response: {other:?}"),
+            )),
+        }
     }
 
     pub fn send_control_input(&self, id: SessionId, text: &str, submit: bool) -> io::Result<()> {
@@ -1716,12 +1834,99 @@ impl SessionTransport for DaemonSessionTransport {
         written
     }
 
-    fn deliver(&self, message: Message) -> Answer {
-        let mut tab = Direct {
-            to: self,
-            half_written: false,
+    fn write_human_command_checked(
+        &self,
+        _size: usize,
+        make: MakeSteps,
+        done: SentDone,
+    ) -> io::Result<()> {
+        let screen = match self.client.snapshot(self.id) {
+            Ok(screen) => Arc::new(screen),
+            Err(err) => {
+                done(false);
+                return Err(err);
+            }
         };
-        try_now(&mut tab, &message)
+        let state = match self.client.program_status(self.id) {
+            Ok(state) => state,
+            Err(err) => {
+                done(false);
+                return Err(err);
+            }
+        };
+        let scrolled = screen.scroll_offset > 0;
+        let steps = make(&Now {
+            screen,
+            exit: state.exit,
+            status: state.status,
+            typed: state.user_input_seq,
+        });
+        if steps.is_empty() {
+            done(false);
+            return Ok(());
+        }
+        let info = match self.client.hello(DAEMON_PROTOCOL_VERSION) {
+            Ok(info) => info,
+            Err(err) => {
+                done(false);
+                return Err(err);
+            }
+        };
+        if !info.supports_human_command_steps {
+            done(false);
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "daemon does not support WriteHumanCommandSteps",
+            ));
+        }
+        let result = match self.client.write_human_command_steps(self.id, &steps) {
+            Ok(HumanCommandWriteOutcome::Sent) => Ok(()),
+            Ok(HumanCommandWriteOutcome::RefusedZero(message)) => Err(io::Error::other(message)),
+            Err(err) => Err(err),
+        };
+        if result.is_ok() && scrolled {
+            self.scroll_to_bottom();
+        }
+        done(result.is_ok());
+        result
+    }
+
+    fn deliver(&self, message: Message) -> Answer {
+        let info = match self.client.hello(DAEMON_PROTOCOL_VERSION) {
+            Ok(info) => info,
+            // Never treat I/O, disconnect, or protocol errors as an older daemon.
+            Err(_) => {
+                return Answer::Not {
+                    why: crate::deliver::Why::NoAnswer,
+                    stashed: false,
+                };
+            }
+        };
+        match (info.supports_atomic_delivery, info.supports_delivery_auth) {
+            (true, true) => match self.client.deliver_message(self.id, &message) {
+                Ok(reply) => answer_from_delivery_reply(reply),
+                Err(_) => Answer::Not {
+                    why: crate::deliver::Why::Unknown,
+                    stashed: false,
+                },
+            },
+            (false, false) => {
+                // Legacy daemon without `supports_atomic_delivery` or
+                // `supports_delivery_auth`: keep old `msg` path.
+                let mut tab = Direct {
+                    to: self,
+                    half_written: false,
+                };
+                try_now(&mut tab, &message)
+            }
+            // Mixed/incompatible daemon version (e.g. atomic true without explicit
+            // auth capability): fail closed — never send `require_auth: true`
+            // blindly and never fall back to unauthenticated writes.
+            _ => Answer::Not {
+                why: crate::deliver::Why::NoAnswer,
+                stashed: false,
+            },
+        }
     }
 
     fn hold_input(&self, until: Hold) {
@@ -1755,6 +1960,74 @@ impl SessionTransport for DaemonSessionTransport {
 
     fn is_current(&self) -> bool {
         true
+    }
+}
+
+/// Shared conversion from [`crate::daemon::DeliveryReply`] back to
+/// [`Answer`], preserving draft outcome, busy state, stashed flag, and `Why`.
+pub(crate) fn answer_from_delivery_reply(reply: crate::daemon::DeliveryReply) -> Answer {
+    use crate::deliver::{Draft, Why};
+
+    if reply.sent {
+        let draft = match reply.draft.as_deref() {
+            Some("restored") => Draft::Restored,
+            Some("stashed") => Draft::Stashed,
+            Some("unknown") => Draft::Unknown,
+            _ => Draft::None,
+        };
+        return Answer::Sent(draft);
+    }
+    if reply.busy {
+        return Answer::Not {
+            why: Why::Slow,
+            stashed: reply.stashed,
+        };
+    }
+    let why = match reply.reason.as_deref() {
+        Some("Question") => Why::Question,
+        Some("TwoDrafts") => Why::TwoDrafts,
+        Some("ShellMode") => Why::ShellMode,
+        Some("NoBox") => Why::NoBox,
+        Some("HalfWritten") => Why::HalfWritten,
+        Some("Menu") => Why::Menu,
+        Some("Typing") => Why::Typing,
+        Some("NotDrawn") => Why::NotDrawn,
+        Some("Full") => Why::Full,
+        Some("HasDraft") => Why::HasDraft,
+        Some("DraftThere") => Why::DraftThere,
+        Some("NotShown") => Why::NotShown,
+        Some("NotRead") => Why::NotRead,
+        Some("NotReady") => Why::NotReady,
+        Some("QuestionCame") => Why::QuestionCame,
+        Some("QuestionBehind") => Why::QuestionBehind,
+        Some("ShellBehind") => Why::ShellBehind,
+        Some("MenuBehind") => Why::MenuBehind,
+        Some("NotReported(Claude)") => Why::NotReported(crate::Program::Claude),
+        Some("NotReported(Codex)") => Why::NotReported(crate::Program::Codex),
+        Some("NotReported(Agy)") => Why::NotReported(crate::Program::Agy),
+        Some("UnknownJob") => Why::UnknownJob,
+        Some("CommandLines") => Why::CommandLines,
+        Some("OtherInput") => Why::OtherInput,
+        Some("TypedBehind") => Why::TypedBehind,
+        Some("StillThere") => Why::StillThere,
+        Some("Ended") => Why::Ended,
+        Some("EndedTyped") => Why::EndedTyped,
+        Some("EndedBlank") => Why::EndedBlank,
+        Some("Gone") => Why::Gone,
+        Some("Unknown") => Why::Unknown,
+        Some("Slow") => Why::Slow,
+        Some("NoText") => Why::NoText,
+        Some("NoStash") => Why::NoStash,
+        Some("TakesNothing") => Why::TakesNothing,
+        Some("KeepsBlank") => Why::KeepsBlank,
+        Some("LostFirst") => Why::LostFirst,
+        Some("QuestionFirst") => Why::QuestionFirst,
+        Some("OtherFirst") => Why::OtherFirst,
+        _ => Why::NoAnswer,
+    };
+    Answer::Not {
+        why,
+        stashed: reply.stashed,
     }
 }
 
@@ -1970,6 +2243,10 @@ mod tests {
                             daemon_pid: 7,
                             session_count: 0,
                             uptime_secs: 0,
+                            supports_atomic_delivery: false,
+                            supports_delivery_auth: false,
+                            supports_loop_gate: false,
+                            supports_human_command_steps: false,
                         });
                         let mut answer = serde_json::to_vec(&hello).expect("json");
                         answer.push(b'\n');
@@ -2061,6 +2338,10 @@ mod tests {
                                         daemon_pid: 42,
                                         uptime_secs: 1,
                                         session_count: 0,
+                                        supports_atomic_delivery: false,
+                                        supports_delivery_auth: false,
+                                        supports_loop_gate: false,
+                                        supports_human_command_steps: false,
                                     })
                                 }
                                 // Mode 2: return wrong variant (`Ok` for typed ops, `Hello` for ok ops).

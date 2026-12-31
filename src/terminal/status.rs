@@ -66,6 +66,37 @@ impl BlockKind {
     }
 }
 
+/// Raw OSC 7501 snapshot for loop delivery gates (never derived from acked UI state).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoopStatusSnapshot {
+    pub report_seq: u64,
+    pub state: Option<State>,
+    pub from_ack: bool,
+    pub any_working_or_blocked: bool,
+    /// Process group (`sender`) and leader start timestamp (`born_us`) when known.
+    pub job_id: Option<u32>,
+    pub job_generation: Option<u64>,
+}
+
+impl LoopStatusSnapshot {
+    /// Canonical deliverable-status predicate shared by daemon loop gates and
+    /// the PTY I/O guarded-write boundary.
+    pub fn check_deliverable(&self) -> Result<(), &'static str> {
+        if self.from_ack {
+            return Err("ack-synthesized idle is not deliverable");
+        }
+        if self.any_working_or_blocked {
+            return Err("agent or subtask is working or blocked");
+        }
+        match self.state {
+            Some(State::Done | State::Idle) => Ok(()),
+            Some(State::Working | State::Blocked | State::Error) | None => {
+                Err("raw OSC 7501 state is not deliverable")
+            }
+        }
+    }
+}
+
 /// The most urgent record of a terminal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramStatus {
@@ -343,6 +374,11 @@ fn parse_decimal_usize(bytes: &[u8]) -> Option<usize> {
 /// The report in `body`, or `None` when it is to be ignored: it breaks a
 /// limit, its text is not readable, or it names no state or a bad id.
 ///
+#[cfg(test)]
+pub(super) fn parse_for_test(body: &[u8]) -> Option<Report> {
+    parse(body)
+}
+
 /// A limit holds for each pair, as the limits of the spec say: one that
 /// breaks it drops the report, also when a later pair has the same key.
 /// All else is judged on the last value of a key, which is the one it has.
@@ -537,6 +573,11 @@ struct Record {
     /// The job that sent the report. `None` for the shell itself.
     sender: Option<i32>,
     updated: u64,
+    /// True when `state` was converted from `Done`/`Error` to `Idle` by `seen()`.
+    from_ack: bool,
+    /// Start timestamp (`born_us`) of the PGID leader (`pid == sender`), kept
+    /// separately from terminal-holder `processes` so non-holder leaders stay verifiable.
+    leader_born: Option<u64>,
     /// The processes of the job that hold the terminal, by id and start, at
     /// the first look after the report. All of the job when none holds it.
     processes: Option<Vec<(i32, u64)>>,
@@ -554,6 +595,29 @@ impl Record {
     }
 }
 
+/// Fixed-size state machine tracking a true human command submission across
+/// raw root OSC 7501 reports (never unlocked by subtasks, ACK-synthesized
+/// `Idle`, stale `Done`, or another job/generation).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum HumanTurnPhase {
+    #[default]
+    Clear,
+    AwaitingWorking {
+        job: Option<(i32, u64)>,
+        base_seq: u64,
+    },
+    SawWorking {
+        job: (i32, u64),
+        working_seq: u64,
+    },
+    /// Completion report observed after `Working`; awaits `jobs()` verifying
+    /// the root record's real `leader_born` matches `job.1` before clearing.
+    PendingVerifyClear {
+        job: (i32, u64),
+        base_seq: u64,
+    },
+}
+
 /// The records of one terminal.
 #[derive(Default)]
 pub(super) struct Records {
@@ -562,6 +626,8 @@ pub(super) struct Records {
     /// shown again when a job that was only stopped has it again (#375).
     kept: Vec<Record>,
     reports: u64,
+    human_turn: HumanTurnPhase,
+    human_turn_cleared_notice: bool,
 }
 
 impl Records {
@@ -601,6 +667,7 @@ impl Records {
             return;
         };
         self.reports += 1;
+        let is_root = id.is_empty();
         let record = Record {
             id,
             state,
@@ -611,10 +678,15 @@ impl Records {
             progress,
             sender,
             updated: self.reports,
+            from_ack: false,
+            leader_born: None,
             processes: None,
             stopped: false,
             left: false,
         };
+        if is_root {
+            self.advance_human_turn(sender, record.updated, state);
+        }
         if let Some(old) = self.list.iter_mut().find(|old| old.id == record.id) {
             *old = record;
             return;
@@ -677,6 +749,7 @@ impl Records {
         for record in self.list.iter_mut().chain(&mut self.kept) {
             if record.state.is_a_result() {
                 record.state = State::Idle;
+                record.from_ack = true;
             }
         }
     }
@@ -697,6 +770,110 @@ impl Records {
 
     pub fn keeps_any(&self) -> bool {
         !self.kept.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_root_leader_born_for_test(&mut self, born: u64) {
+        if let Some(root) = self.list.iter_mut().find(|r| r.id.is_empty()) {
+            root.leader_born = Some(born);
+        }
+    }
+
+    /// Returns the raw loop-gate status snapshot for the **root** foreground
+    /// record (`id == ""`), failing closed (`None`) when no root report exists
+    /// or when `expected_job` does not match the recorded `(PGID, leader born_us)`.
+    /// Subtask-only `Done` reports never masquerade as root completion.
+    pub fn loop_status_snapshot(
+        &self,
+        expected_job: Option<(i32, u64)>,
+    ) -> Option<LoopStatusSnapshot> {
+        let root = self.list.iter().find(|record| record.id.is_empty())?;
+        let any_working_or_blocked = self
+            .list
+            .iter()
+            .any(|r| matches!(r.state, State::Working | State::Blocked));
+        let job_id = root.sender.map(|job| job.unsigned_abs());
+        let job_generation = match expected_job {
+            Some((exp_pid, exp_born)) => {
+                if root.sender != Some(exp_pid) || root.leader_born != Some(exp_born) {
+                    return None;
+                }
+                Some(exp_born)
+            }
+            None => root.leader_born,
+        };
+        Some(LoopStatusSnapshot {
+            report_seq: root.updated,
+            state: Some(root.state),
+            from_ack: root.from_ack,
+            any_working_or_blocked,
+            job_id,
+            job_generation,
+        })
+    }
+
+    /// Records that a true human command submit boundary was written to the PTY.
+    /// Resets any prior `Working` evidence.
+    pub(crate) fn begin_human_turn(&mut self, job: Option<(i32, u64)>, base_seq: u64) {
+        self.human_turn = HumanTurnPhase::AwaitingWorking { job, base_seq };
+    }
+
+    pub(crate) fn human_turn_blocking(&self) -> bool {
+        !matches!(self.human_turn, HumanTurnPhase::Clear)
+    }
+
+    pub(crate) fn take_human_turn_cleared_notice(&mut self) -> bool {
+        std::mem::take(&mut self.human_turn_cleared_notice)
+    }
+
+    fn advance_human_turn(&mut self, sender: Option<i32>, report_seq: u64, state: State) {
+        let Some(pgid) = sender else {
+            return;
+        };
+        match self.human_turn {
+            HumanTurnPhase::Clear | HumanTurnPhase::PendingVerifyClear { .. } => {}
+            HumanTurnPhase::AwaitingWorking {
+                job: Some(job),
+                base_seq,
+            } => {
+                if pgid == job.0 && report_seq > base_seq && state == State::Working {
+                    self.human_turn = HumanTurnPhase::SawWorking {
+                        job,
+                        working_seq: report_seq,
+                    };
+                }
+            }
+            HumanTurnPhase::AwaitingWorking { job: None, .. } => {}
+            HumanTurnPhase::SawWorking { job, working_seq } => {
+                if pgid == job.0
+                    && report_seq > working_seq
+                    && matches!(state, State::Done | State::Idle)
+                {
+                    self.human_turn = HumanTurnPhase::PendingVerifyClear {
+                        job,
+                        base_seq: working_seq,
+                    };
+                }
+            }
+        }
+    }
+
+    fn resolve_pending_human_turn_clear(&mut self) {
+        let HumanTurnPhase::PendingVerifyClear { job, base_seq } = self.human_turn else {
+            return;
+        };
+        let Some(root) = self.list.iter().find(|r| r.id.is_empty()) else {
+            return;
+        };
+        if root.sender == Some(job.0) && root.leader_born == Some(job.1) {
+            self.human_turn = HumanTurnPhase::Clear;
+            self.human_turn_cleared_notice = true;
+        } else if root.sender == Some(job.0) && root.leader_born.is_some() {
+            self.human_turn = HumanTurnPhase::AwaitingWorking {
+                job: Some(job),
+                base_seq,
+            };
+        }
     }
 
     /// Whether something of the job `job` is kept.
@@ -735,7 +912,11 @@ impl Records {
         };
         let settled = self.kept.is_empty() && self.list.iter().all(settled);
         // It can have ended with the terminal still its own.
-        if group != shell && settled && look.there(group) {
+        if group != shell
+            && settled
+            && look.there(group)
+            && !matches!(self.human_turn, HumanTurnPhase::PendingVerifyClear { .. })
+        {
             return Some(group);
         }
         let seen = RefCell::new(Vec::<(i32, Vec<Member>)>::new());
@@ -760,6 +941,7 @@ impl Records {
             };
             if record.processes.is_none() {
                 let all = members(job);
+                record.leader_born = all.iter().find(|m| m.pid == job).map(|m| m.born);
                 let mut known: Vec<&Member> =
                     all.iter().filter(|m| look.holds_terminal(m.pid)).collect();
                 if known.is_empty() {
@@ -805,6 +987,7 @@ impl Records {
                 None => {}
             }
         }
+        self.resolve_pending_human_turn_clear();
         front
     }
 
@@ -1520,5 +1703,182 @@ mod tests {
         let long_csi = format!("\x1b[>{}u", "1".repeat(CSI_LIMIT + 8));
         assert!(scan_all(long_csi.as_bytes()).is_empty());
         assert!(scan_all(b"\x1b[1\x01u").is_empty());
+    }
+
+    #[test]
+    fn loop_status_snapshot_tracks_raw_seq_and_blocks_post_ack_idle() {
+        let mut all = Records::default();
+        all.apply(parsed("state=working:app=agy").unwrap(), Some(42));
+        all.apply(parsed("state=done:app=agy").unwrap(), Some(42));
+
+        let done = all
+            .loop_status_snapshot(None)
+            .expect("loop_status_snapshot implemented");
+        assert_eq!(done.report_seq, 2);
+        assert_eq!(done.state, Some(State::Done));
+        assert!(!done.from_ack);
+
+        // Once seen() converts Done -> Idle, loops MUST see from_ack == true.
+        all.seen();
+        let acked = all
+            .loop_status_snapshot(None)
+            .expect("loop_status_snapshot after seen");
+        assert_eq!(acked.report_seq, 2);
+        assert_eq!(acked.state, Some(State::Idle));
+        assert!(acked.from_ack);
+
+        // A genuinely new Working -> Idle report clears from_ack and advances report_seq.
+        all.apply(parsed("state=working:app=agy").unwrap(), Some(42));
+        all.apply(parsed("state=idle:app=agy").unwrap(), Some(42));
+        let fresh_idle = all
+            .loop_status_snapshot(None)
+            .expect("loop_status_snapshot after fresh idle");
+        assert_eq!(fresh_idle.report_seq, 4);
+        assert_eq!(fresh_idle.state, Some(State::Idle));
+        assert!(!fresh_idle.from_ack);
+    }
+
+    #[test]
+    fn loop_status_snapshot_flags_any_working_or_blocked_subtask() {
+        let all_working = records(&["state=done:app=agy", "id=sub1:state=working"]);
+        let snap_working = all_working
+            .loop_status_snapshot(None)
+            .expect("loop_status_snapshot implemented");
+        assert!(snap_working.any_working_or_blocked);
+
+        let all_blocked = records(&["state=done:app=agy", "id=sub2:state=blocked:kind=question"]);
+        let snap_blocked = all_blocked
+            .loop_status_snapshot(None)
+            .expect("loop_status_snapshot implemented");
+        assert!(snap_blocked.any_working_or_blocked);
+    }
+
+    #[test]
+    fn loop_status_snapshot_detects_pid_reuse_with_different_born_generation() {
+        // job_reports uses PGID/sender 7, so the leader member must also be 7.
+        let all = job_reports("state=done:app=agy", &[runs(7, 1_000)]);
+        let matching = all
+            .loop_status_snapshot(Some((7, 1_000)))
+            .expect("loop_status_snapshot matching group leader");
+        assert_eq!(matching.job_id, Some(7));
+        assert_eq!(matching.job_generation, Some(1_000));
+
+        // Same PGID 7 with a different start timestamp (2_000) MUST NOT match.
+        assert!(
+            all.loop_status_snapshot(Some((7, 2_000))).is_none(),
+            "same PGID with different born timestamp must be rejected"
+        );
+        // Different group (8) MUST NOT match group 7.
+        assert!(
+            all.loop_status_snapshot(Some((8, 1_000))).is_none(),
+            "cross-group lookup must be rejected"
+        );
+    }
+
+    #[test]
+    fn loop_status_snapshot_retains_non_holder_leader_and_rejects_missing_leader() {
+        struct LeaderAndHolder {
+            group: i32,
+            members: Vec<Member>,
+            holder_pid: i32,
+        }
+        impl Look for LeaderAndHolder {
+            fn group(&self) -> i32 {
+                self.group
+            }
+            fn there(&self, job: i32) -> bool {
+                job == self.group
+            }
+            fn members(&self, job: i32) -> Vec<Member> {
+                if job == self.group {
+                    self.members.clone()
+                } else {
+                    Vec::new()
+                }
+            }
+            fn holds_terminal(&self, pid: i32) -> bool {
+                pid == self.holder_pid
+            }
+        }
+
+        // Leader 7 (born 1_000) does NOT hold the terminal; holder 42 (born 2_000) does.
+        let mut with_leader = Records::default();
+        with_leader.apply(parsed("state=done:app=agy").unwrap(), Some(7));
+        with_leader.jobs(
+            SHELL,
+            &LeaderAndHolder {
+                group: 7,
+                members: vec![runs(7, 1_000), runs(42, 2_000)],
+                holder_pid: 42,
+            },
+        );
+        let snap = with_leader
+            .loop_status_snapshot(Some((7, 1_000)))
+            .expect("must retain leader (7, 1_000) even when only holder 42 holds the terminal");
+        assert_eq!(snap.job_id, Some(7));
+        assert_eq!(snap.job_generation, Some(1_000));
+        assert!(with_leader.loop_status_snapshot(Some((7, 9_999))).is_none());
+        assert!(with_leader.loop_status_snapshot(Some((8, 1_000))).is_none());
+
+        // Missing leader info (only holder 42 present) must fail closed for (7, 1_000).
+        let mut missing_leader = Records::default();
+        missing_leader.apply(parsed("state=done:app=agy").unwrap(), Some(7));
+        missing_leader.jobs(
+            SHELL,
+            &LeaderAndHolder {
+                group: 7,
+                members: vec![runs(42, 2_000)],
+                holder_pid: 42,
+            },
+        );
+        assert!(
+            missing_leader
+                .loop_status_snapshot(Some((7, 1_000)))
+                .is_none(),
+            "missing leader identity must fail closed"
+        );
+    }
+
+    #[test]
+    fn loop_status_snapshot_report_seq_tracks_selected_record_not_unrelated_subtask() {
+        let mut all = Records::default();
+        all.apply(parsed("state=working:app=agy").unwrap(), Some(7));
+        all.apply(parsed("state=done:app=agy").unwrap(), Some(7));
+        let done_snap = all
+            .loop_status_snapshot(None)
+            .expect("loop_status_snapshot implemented");
+        assert_eq!(done_snap.state, Some(State::Done));
+        let done_seq = done_snap.report_seq;
+
+        // An unrelated subtask report advances global `self.reports`,
+        // but must NOT advance the selected Done record's own report_seq.
+        all.apply(parsed("id=other:state=idle").unwrap(), Some(7));
+        let after_other = all
+            .loop_status_snapshot(None)
+            .expect("loop_status_snapshot after unrelated report");
+        assert_eq!(after_other.state, Some(State::Done));
+        assert_eq!(
+            after_other.report_seq, done_seq,
+            "unrelated record report must not make stale Done appear newer"
+        );
+    }
+
+    #[test]
+    fn loop_status_snapshot_rejects_subtask_only_done_without_root_record() {
+        let mut all = Records::default();
+        all.apply(parsed("id=sub1:state=done:app=agy").unwrap(), Some(7));
+        all.jobs(
+            SHELL,
+            &Seen {
+                group: 7,
+                processes: vec![runs(7, 1_000)],
+            },
+        );
+
+        assert!(
+            all.loop_status_snapshot(Some((7, 1_000)))
+                .is_none_or(|s| s.state != Some(State::Done)),
+            "subtask-only Done without a root foreground record must not release loops"
+        );
     }
 }

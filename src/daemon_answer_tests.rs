@@ -239,6 +239,10 @@ fn every_kind() -> Vec<DaemonResponse> {
             daemon_pid: 42,
             uptime_secs: 1,
             session_count: 1,
+            supports_atomic_delivery: false,
+            supports_delivery_auth: false,
+            supports_loop_gate: false,
+            supports_human_command_steps: false,
         }),
         DaemonResponse::Status(DaemonStatus {
             protocol_version: DAEMON_PROTOCOL_VERSION,
@@ -688,6 +692,10 @@ fn serving(socket: &Path, line: &Arc<Mutex<String>>) {
                             daemon_pid: 1,
                             uptime_secs: 1,
                             session_count: 1,
+                            supports_atomic_delivery: false,
+                            supports_delivery_auth: false,
+                            supports_loop_gate: false,
+                            supports_human_command_steps: false,
                         })),
                         _ => line_of(&DaemonResponse::TailLines {
                             lines: vec!["a line".into()],

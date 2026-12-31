@@ -291,6 +291,13 @@ impl Call {
     }
 }
 
+#[cfg(test)]
+impl Call {
+    pub(crate) fn test_cancel(&self) {
+        let _ = self.give_up();
+    }
+}
+
 thread_local! {
     static NO_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

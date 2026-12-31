@@ -38,10 +38,10 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::sync::FairMutex;
 
@@ -52,7 +52,7 @@ pub use snapshot::{
     Cell, CellFlags, Color, Cursor, CursorShape, DefaultColors, ExitStatus, KeyboardFlags,
     LineSpan, LinkRun, LogicalLine, MouseMode, Position, SearchMatch, Size, Snapshot,
 };
-pub use status::{BlockKind, ProgramStatus, State};
+pub use status::{BlockKind, LoopStatusSnapshot, ProgramStatus, State};
 
 /// Input waiting for the program to read it. [`Terminal::write`] takes no
 /// more than this.
@@ -166,8 +166,164 @@ fn clamp(columns: u16, rows: u16) -> Size {
     }
 }
 
+/// Bounded reserve inside [`Input`] for already-accepted human keystrokes that
+/// hit temporary `WouldBlock` during loop-delivery replay; flushed in FIFO
+/// order by `Io::write` on `EVFILT_WRITE` / `queue.wake()`.
+const REPLAY_RESERVE_LIMIT: usize = 64 * 1024;
+
+/// Outcome of a guarded loop write carried all the way to `master.write`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardWriteOutcome {
+    /// Every byte of the guarded span was written while the expected kernel
+    /// foreground job matched.
+    Complete,
+    /// Zero bytes were written before foreground mismatch, expiry, or close.
+    RejectedZero,
+    /// At least one byte was written, then the remainder was dropped because
+    /// foreground changed, deadline expired, or the PTY closed/errored.
+    PartialUnknown,
+}
+
+struct GuardSpan {
+    id: u64,
+    /// Enqueue sequence shared with ordinary writes so late guarded bytes
+    /// never overwrite `ends_line` of a newer recorded write.
+    order: u64,
+    /// Whether the complete original guarded payload ends a line (`prompt::ends_line`).
+    /// Applied only once the entire span is written; partial writes always set `false`.
+    ends_line: bool,
+    /// Whether `Input::seq` has already been incremented once for accepted bytes.
+    recorded_write: bool,
+    /// Byte offset from the front of `Input::bytes` where this span starts.
+    offset: usize,
+    /// Remaining bytes belonging to this span (always `> 0` while queued).
+    remaining: usize,
+    /// Expected kernel foreground `(pgid, leader_born_us)`.
+    expected_job: (i32, u64),
+    /// Hard wall-clock deadline; once reached, remaining bytes are dropped.
+    deadline: Instant,
+    /// Optional one-way scheduler stop token checked lock-free before every
+    /// `master.write()` covering this span (never blocks ordinary/human writes).
+    stop_flag: Option<Arc<AtomicBool>>,
+    /// Optional lock-free authorization epoch (e.g. trusted question-clear
+    /// epoch) checked before every `master.write()` covering this span.
+    auth_guard: Option<AuthEpochGuard>,
+    /// True for Loop paste/Enter spans: re-verifies the canonical raw
+    /// `LoopStatusSnapshot::check_deliverable()` predicate under the existing
+    /// `Screen -> Input` lock order immediately before every `master.write()`.
+    require_deliverable_status: bool,
+    /// Bytes already handed to `master.write`.
+    written: usize,
+    /// Result channel waited on without holding `input`/`screen`/`session` locks.
+    result: mpsc::SyncSender<GuardWriteOutcome>,
+}
+
+/// Lock-free monotonic authorization epoch checked immediately before each
+/// guarded `master.write()`. Any mismatch means the authorization was revoked
+/// (including `OpenHere -> None` ABA) since the span was authorized.
+#[derive(Clone)]
+pub struct AuthEpochGuard {
+    pub(crate) epoch: Arc<AtomicU64>,
+    pub(crate) expected: u64,
+}
+
+impl AuthEpochGuard {
+    pub fn is_valid(&self) -> bool {
+        self.epoch.load(Ordering::Acquire) == self.expected
+    }
+}
+
+/// Tiny fixed-size streaming state machine detecting true human command submit
+/// boundaries across arbitrarily split chunks (never buffers any human text).
+/// Recognizes Enter (`\r`, including non-tail `x\ry`) and Kitty Enter
+/// (`ESC[13u`), while ignoring `Ctrl+C`, `Alt+Enter`, `ESC[99;5u`, and any `\r`
+/// inside bracketed paste (`ESC[200~ ... ESC[201~`, even when delimiters are
+/// split across separate writes).
+#[derive(Default)]
+struct HumanSubmitParser {
+    in_paste: bool,
+    delim_match: u8,
+    kitty_match: u8,
+    prev_esc: bool,
+}
+
+impl HumanSubmitParser {
+    fn feed(&mut self, bytes: &[u8]) -> Option<usize> {
+        const PASTE_START: &[u8] = b"\x1b[200~";
+        const PASTE_END: &[u8] = b"\x1b[201~";
+        const KITTY_ENTER: &[u8] = b"\x1b[13u";
+
+        // `prev_esc` tracks same-batch Alt+Enter (`ESC CR`) only; an
+        // independent `WriteUser(ESC)` followed by `WriteUser(CR)` must treat
+        // the second call as a real human Enter.
+        self.prev_esc = false;
+        let mut last_submit_end: Option<usize> = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            if self.in_paste {
+                let expected = PASTE_END[self.delim_match as usize];
+                if b == expected {
+                    self.delim_match += 1;
+                    if self.delim_match as usize == PASTE_END.len() {
+                        self.in_paste = false;
+                        self.delim_match = 0;
+                        self.kitty_match = 0;
+                        self.prev_esc = false;
+                    }
+                } else {
+                    self.delim_match = u8::from(b == 0x1b);
+                }
+                continue;
+            }
+
+            // Track bracketed paste start across split chunks.
+            let expected_start = PASTE_START[self.delim_match as usize];
+            if b == expected_start {
+                self.delim_match += 1;
+                if self.delim_match as usize == PASTE_START.len() {
+                    self.in_paste = true;
+                    self.delim_match = 0;
+                    self.kitty_match = 0;
+                    self.prev_esc = false;
+                    continue;
+                }
+            } else {
+                self.delim_match = u8::from(b == 0x1b);
+            }
+
+            // Track Kitty Enter (`ESC[13u`) across split chunks.
+            let expected_kitty = KITTY_ENTER[self.kitty_match as usize];
+            if b == expected_kitty {
+                self.kitty_match += 1;
+                if self.kitty_match as usize == KITTY_ENTER.len() {
+                    last_submit_end = Some(i + 1);
+                    self.kitty_match = 0;
+                    self.prev_esc = false;
+                    continue;
+                }
+            } else {
+                self.kitty_match = u8::from(b == 0x1b);
+            }
+
+            // Detect plain Enter (`\r`) outside paste, excluding Alt+Enter (`\x1b\r`).
+            if b == b'\r' && !self.prev_esc {
+                last_submit_end = Some(i + 1);
+            }
+            self.prev_esc = b == 0x1b;
+        }
+        last_submit_end
+    }
+}
+
 struct Input {
     bytes: VecDeque<u8>,
+    deferred_replay: VecDeque<u8>,
+    human_parser: HumanSubmitParser,
+    human_submit_offsets: VecDeque<usize>,
+    deferred_submit_offsets: VecDeque<usize>,
+    guard_spans: VecDeque<GuardSpan>,
+    next_span_id: u64,
+    order: u64,
+    ends_line_order: u64,
     closed: bool,
     /// How many writes there were.
     seq: u64,
@@ -179,6 +335,14 @@ impl Default for Input {
     fn default() -> Self {
         Self {
             bytes: VecDeque::new(),
+            deferred_replay: VecDeque::new(),
+            human_parser: HumanSubmitParser::default(),
+            human_submit_offsets: VecDeque::new(),
+            deferred_submit_offsets: VecDeque::new(),
+            guard_spans: VecDeque::new(),
+            next_span_id: 1,
+            order: 0,
+            ends_line_order: 0,
             closed: false,
             seq: 0,
             // Nothing typed yet.
@@ -188,6 +352,29 @@ impl Default for Input {
 }
 
 impl Input {
+    fn record_write(&mut self, bytes: &[u8]) {
+        self.order = self.order.wrapping_add(1);
+        self.ends_line_order = self.order;
+        self.seq += 1;
+        self.ends_line = prompt::ends_line(bytes);
+    }
+
+    fn record_guarded_write(&mut self, span_index: usize, finished: bool) {
+        let (order, first, span_ends_line) = {
+            let span = &mut self.guard_spans[span_index];
+            let first = !span.recorded_write;
+            span.recorded_write = true;
+            (span.order, first, span.ends_line)
+        };
+        if first {
+            self.seq += 1;
+        }
+        if order >= self.ends_line_order {
+            self.ends_line = if finished { span_ends_line } else { false };
+            self.ends_line_order = order;
+        }
+    }
+
     /// Queues bytes that a user or a program on their behalf sends. The
     /// answers to terminal queries do not count.
     fn take(&mut self, bytes: &[u8]) {
@@ -195,8 +382,85 @@ impl Input {
             return;
         }
         self.bytes.extend(bytes);
-        self.seq += 1;
-        self.ends_line = prompt::ends_line(bytes);
+        self.record_write(bytes);
+    }
+
+    /// Queues an already-accepted human replay batch into the bounded reserve
+    /// using the exact same `seq`/`ends_line` update as [`Self::take`].
+    /// `Io::write` moves raw bytes out without calling `record_write` again.
+    fn take_deferred_replay(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.deferred_replay.extend(bytes);
+        self.record_write(bytes);
+    }
+
+    fn take_human(&mut self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let base = self.bytes.len();
+        self.take(bytes);
+        if let Some(end) = self.human_parser.feed(bytes) {
+            self.human_submit_offsets.push_back(base + end);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_deferred_replay_human(&mut self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let base = self.deferred_replay.len();
+        self.take_deferred_replay(bytes);
+        if let Some(end) = self.human_parser.feed(bytes) {
+            self.deferred_submit_offsets.push_back(base + end);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes only the bytes belonging to `guard_spans[index]`, preserving
+    /// every byte before and after it and shifting later span offsets down.
+    fn remove_span_bytes(&mut self, index: usize) -> Option<GuardSpan> {
+        let span = self.guard_spans.remove(index)?;
+        let end = span
+            .offset
+            .saturating_add(span.remaining)
+            .min(self.bytes.len());
+        let start = span.offset.min(end);
+        let removed = end - start;
+        self.bytes.drain(start..end);
+        for later in self.guard_spans.iter_mut().skip(index) {
+            later.offset = later.offset.saturating_sub(removed);
+        }
+        for off in &mut self.human_submit_offsets {
+            if *off >= end {
+                *off = off.saturating_sub(removed);
+            }
+        }
+        Some(span)
+    }
+
+    /// Finishes and removes all remaining guard spans with their conservative
+    /// outcome (`PartialUnknown` if any byte was written, else `RejectedZero`).
+    fn fail_all_spans(&mut self) -> Vec<(mpsc::SyncSender<GuardWriteOutcome>, GuardWriteOutcome)> {
+        let spans = std::mem::take(&mut self.guard_spans);
+        spans
+            .into_iter()
+            .map(|span| {
+                let outcome = if span.written > 0 {
+                    GuardWriteOutcome::PartialUnknown
+                } else {
+                    GuardWriteOutcome::RejectedZero
+                };
+                (span.result, outcome)
+            })
+            .collect()
     }
 }
 
@@ -222,6 +486,39 @@ struct Shared {
     /// Another thread changed the status. The I/O thread calls `status` for
     /// it.
     untold: AtomicBool,
+    /// Number of queued/unwritten human command submit boundaries (Enter /
+    /// Kitty-13u outside bracketed paste). Decremented only after
+    /// `Records::begin_human_turn` is recorded under the `screen` lock.
+    human_submit_pending: AtomicU64,
+    #[cfg(test)]
+    force_would_block: AtomicBool,
+    #[cfg(test)]
+    suppress_auto_jobs: AtomicBool,
+    #[cfg(test)]
+    before_master_write_hook: Mutex<Option<BeforeMasterWriteHook>>,
+    #[cfg(test)]
+    before_human_submit_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    after_human_submit_recorded_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    after_read_advance_hook: Mutex<Option<ReadAdvanceAuditHook>>,
+    #[cfg(test)]
+    guarded_write_cap: Mutex<Option<GuardedWriteCap>>,
+}
+
+#[cfg(test)]
+pub(crate) type BeforeMasterWriteHook = Box<dyn FnOnce(&[u8]) + Send>;
+
+#[cfg(test)]
+pub(crate) type ReadAdvanceAuditHook = Box<dyn Fn(u64, u64, bool, bool) + Send>;
+
+#[cfg(test)]
+pub(crate) type AfterPartialGuardedWriteHook = Box<dyn FnOnce(usize) + Send>;
+
+#[cfg(test)]
+pub(crate) struct GuardedWriteCap {
+    pub(crate) max_bytes: usize,
+    pub(crate) after_first_chunk: AfterPartialGuardedWriteHook,
 }
 
 impl Shared {
@@ -242,8 +539,13 @@ impl Shared {
     }
 
     fn report_status(&self) {
-        let changed = self.screen.lock().status_changed();
-        if changed {
+        let (status_changed, human_turn_cleared) = {
+            let mut screen = self.screen.lock();
+            let status_changed = screen.status_changed();
+            let human_turn_cleared = screen.records.take_human_turn_cleared_notice();
+            (status_changed, human_turn_cleared)
+        };
+        if status_changed || human_turn_cleared {
             (self.status)();
         }
     }
@@ -261,6 +563,138 @@ impl Shared {
         let mut input = self.input();
         input.closed = true;
         input.bytes = VecDeque::new();
+        input.deferred_replay = VecDeque::new();
+        let cleared =
+            input.human_submit_offsets.len() as u64 + input.deferred_submit_offsets.len() as u64;
+        input.human_submit_offsets.clear();
+        input.deferred_submit_offsets.clear();
+        if cleared > 0 {
+            self.human_submit_pending
+                .fetch_sub(cleared, Ordering::Release);
+        }
+        let notify = input.fail_all_spans();
+        drop(input);
+        for (tx, outcome) in notify {
+            let _ = tx.try_send(outcome);
+        }
+    }
+
+    #[cfg(test)]
+    fn write_guarded(
+        &self,
+        bytes: &[u8],
+        expected_job: (i32, u64),
+        timeout: Duration,
+    ) -> std::io::Result<GuardWriteOutcome> {
+        self.write_guarded_with_stop(bytes, expected_job, timeout, None)
+    }
+
+    fn write_guarded_with_stop(
+        &self,
+        bytes: &[u8],
+        expected_job: (i32, u64),
+        timeout: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
+    ) -> std::io::Result<GuardWriteOutcome> {
+        self.write_guarded_with_guards(bytes, expected_job, timeout, stop_flag, None, false)
+    }
+
+    fn write_guarded_with_guards(
+        &self,
+        bytes: &[u8],
+        expected_job: (i32, u64),
+        timeout: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
+        auth_guard: Option<AuthEpochGuard>,
+        require_deliverable_status: bool,
+    ) -> std::io::Result<GuardWriteOutcome> {
+        if bytes.is_empty() {
+            return Ok(GuardWriteOutcome::Complete);
+        }
+        if expected_job.0 <= 1 {
+            return Ok(GuardWriteOutcome::RejectedZero);
+        }
+        if stop_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+            || auth_guard.as_ref().is_some_and(|guard| !guard.is_valid())
+        {
+            return Ok(GuardWriteOutcome::RejectedZero);
+        }
+        let deadline = Instant::now() + timeout;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let span_id = {
+            let mut input = self.input();
+            if input.closed {
+                return Ok(GuardWriteOutcome::RejectedZero);
+            }
+            if stop_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+                || auth_guard.as_ref().is_some_and(|guard| !guard.is_valid())
+            {
+                return Ok(GuardWriteOutcome::RejectedZero);
+            }
+            #[cfg(test)]
+            if self.force_would_block.load(Ordering::Acquire) {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            if !input.deferred_replay.is_empty() || input.bytes.len() + bytes.len() > INPUT_LIMIT {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            let offset = input.bytes.len();
+            let id = input.next_span_id;
+            input.next_span_id = input.next_span_id.wrapping_add(1).max(1);
+            input.order = input.order.wrapping_add(1);
+            let order = input.order;
+            // Do NOT call `input.take(bytes)` here: guarded bytes must not bump
+            // `Input::seq` or overwrite `Input::ends_line` before `master.write`
+            // actually accepts them.
+            input.bytes.extend(bytes);
+            input.guard_spans.push_back(GuardSpan {
+                id,
+                order,
+                ends_line: prompt::ends_line(bytes),
+                recorded_write: false,
+                offset,
+                remaining: bytes.len(),
+                expected_job,
+                deadline,
+                stop_flag,
+                auth_guard,
+                require_deliverable_status,
+                written: 0,
+                result: tx,
+            });
+            id
+        };
+        self.queue.wake();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(outcome) => Ok(outcome),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Cancel the queued span if the I/O thread has not finished it yet,
+                // preventing any late write after the caller timed out.
+                let removed = {
+                    let mut input = self.input();
+                    input
+                        .guard_spans
+                        .iter()
+                        .position(|span| span.id == span_id)
+                        .and_then(|idx| input.remove_span_bytes(idx))
+                };
+                if let Some(span) = removed {
+                    Ok(if span.written > 0 {
+                        GuardWriteOutcome::PartialUnknown
+                    } else {
+                        GuardWriteOutcome::RejectedZero
+                    })
+                } else {
+                    Ok(rx.try_recv().unwrap_or(GuardWriteOutcome::PartialUnknown))
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(GuardWriteOutcome::PartialUnknown),
+        }
     }
 
     fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
@@ -268,10 +702,65 @@ impl Shared {
         if input.closed {
             return Err(std::io::ErrorKind::BrokenPipe.into());
         }
-        if input.bytes.len() + bytes.len() > INPUT_LIMIT {
+        #[cfg(test)]
+        if self.force_would_block.load(Ordering::Acquire) {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        if !input.deferred_replay.is_empty() || input.bytes.len() + bytes.len() > INPUT_LIMIT {
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
         input.take(bytes);
+        drop(input);
+        self.queue.wake();
+        Ok(())
+    }
+
+    fn write_human(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut input = self.input();
+        if input.closed {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        #[cfg(test)]
+        if self.force_would_block.load(Ordering::Acquire) {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        if !input.deferred_replay.is_empty() || input.bytes.len() + bytes.len() > INPUT_LIMIT {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        if input.take_human(bytes) {
+            self.human_submit_pending.fetch_add(1, Ordering::Release);
+        }
+        drop(input);
+        self.queue.wake();
+        Ok(())
+    }
+
+    fn write_reserved_replay_human(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut input = self.input();
+        if input.closed {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        #[cfg(test)]
+        let blocked = self.force_would_block.load(Ordering::Acquire);
+        #[cfg(not(test))]
+        let blocked = false;
+        if !blocked
+            && input.deferred_replay.is_empty()
+            && input.bytes.len() + bytes.len() <= INPUT_LIMIT
+        {
+            if input.take_human(bytes) {
+                self.human_submit_pending.fetch_add(1, Ordering::Release);
+            }
+            drop(input);
+            self.queue.wake();
+            return Ok(());
+        }
+        if input.deferred_replay.len().saturating_add(bytes.len()) > REPLAY_RESERVE_LIMIT {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        if input.take_deferred_replay_human(bytes) {
+            self.human_submit_pending.fetch_add(1, Ordering::Release);
+        }
         drop(input);
         self.queue.wake();
         Ok(())
@@ -354,7 +843,22 @@ impl Terminal {
             output: Box::new(output),
             exited: Box::new(exited),
             untold: AtomicBool::new(false),
+            human_submit_pending: AtomicU64::new(0),
             status: Box::new(status),
+            #[cfg(test)]
+            force_would_block: AtomicBool::new(false),
+            #[cfg(test)]
+            suppress_auto_jobs: AtomicBool::new(false),
+            #[cfg(test)]
+            before_master_write_hook: Mutex::new(None),
+            #[cfg(test)]
+            before_human_submit_snapshot_hook: Mutex::new(None),
+            #[cfg(test)]
+            after_human_submit_recorded_hook: Mutex::new(None),
+            #[cfg(test)]
+            after_read_advance_hook: Mutex::new(None),
+            #[cfg(test)]
+            guarded_write_cap: Mutex::new(None),
         });
         let hangup_grace = options.hangup_grace;
         let thread = std::thread::Builder::new()
@@ -414,6 +918,153 @@ impl Terminal {
     /// has left 16 MiB unread.
     pub fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
         self.shared.write(bytes)
+    }
+
+    /// Whether the program side of the PTY input stream is permanently closed.
+    pub(crate) fn input_closed(&self) -> bool {
+        self.shared.input().closed
+    }
+
+    /// Whether previously accepted human replay bytes are still waiting in the
+    /// bounded `EVFILT_WRITE` reserve.
+    pub(crate) fn has_deferred_replay(&self) -> bool {
+        !self.shared.input().deferred_replay.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_force_would_block(&self, blocked: bool) {
+        self.shared
+            .force_would_block
+            .store(blocked, Ordering::Release);
+        if !blocked {
+            self.shared.queue.wake();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_deferred_replay_bytes(&self) -> Vec<u8> {
+        self.shared
+            .input()
+            .deferred_replay
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_input_typed(&self) -> (u64, bool) {
+        self.shared.typed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_close_input(&self) {
+        self.shared.close_input();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_apply_osc_status(&self, body: &str, sender_pgid: Option<i32>) {
+        let report = status::parse_for_test(body.as_bytes()).expect("valid test OSC 7501 body");
+        let jobs = pty::Jobs {
+            master: &self.shared.master,
+            session: self.pid as libc::pid_t,
+        };
+        let mut screen = self.shared.screen.lock();
+        screen.records.apply(report, sender_pgid);
+        screen.records.jobs(self.pid as libc::pid_t, &jobs);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_apply_osc_status_without_jobs(&self, body: &str, sender_pgid: Option<i32>) {
+        let report = status::parse_for_test(body.as_bytes()).expect("valid test OSC 7501 body");
+        let mut screen = self.shared.screen.lock();
+        screen.records.apply(report, sender_pgid);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_refresh_jobs(&self) {
+        let jobs = pty::Jobs {
+            master: &self.shared.master,
+            session: self.pid as libc::pid_t,
+        };
+        let mut screen = self.shared.screen.lock();
+        screen.records.jobs(self.pid as libc::pid_t, &jobs);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_root_leader_born(&self, born: u64) {
+        let mut screen = self.shared.screen.lock();
+        screen.records.set_root_leader_born_for_test(born);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_suppress_auto_jobs(&self, suppress: bool) {
+        self.shared
+            .suppress_auto_jobs
+            .store(suppress, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_before_master_write_hook(&self, hook: Option<BeforeMasterWriteHook>) {
+        *self
+            .shared
+            .before_master_write_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_before_human_submit_snapshot_hook(
+        &self,
+        hook: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        *self
+            .shared
+            .before_human_submit_snapshot_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_after_human_submit_recorded_hook(
+        &self,
+        hook: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        *self
+            .shared
+            .after_human_submit_recorded_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_after_read_advance_hook(&self, hook: Option<ReadAdvanceAuditHook>) {
+        *self
+            .shared
+            .after_read_advance_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_guarded_write_cap(&self, cap: Option<GuardedWriteCap>) {
+        *self
+            .shared
+            .guarded_write_cap
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = cap;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_guard_span_count(&self) -> usize {
+        self.shared.input().guard_spans.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_kernel_fg_pgid(&self) -> Option<i32> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: read-only query on the open PTY master descriptor owned by this terminal.
+        let pgid = unsafe { libc::tcgetpgrp(self.shared.master.as_raw_fd()) };
+        (pgid > 0).then_some(pgid)
     }
 
     /// Returns a lightweight cloneable writer handle for asynchronous PTY writes.
@@ -526,6 +1177,10 @@ impl Terminal {
     /// A job that was stopped and has the terminal again gets its records back
     /// with its next output. One that writes nothing gets them here.
     fn bring_back(&self) {
+        #[cfg(test)]
+        if self.shared.suppress_auto_jobs.load(Ordering::Acquire) {
+            return;
+        }
         let jobs = pty::Jobs {
             master: &self.shared.master,
             session: self.pid as libc::pid_t,
@@ -551,6 +1206,127 @@ impl Terminal {
     pub fn acknowledge_status(&self) {
         self.shared.screen.lock().records.seen();
         self.shared.report_status();
+    }
+
+    /// Raw OSC 7501 snapshot for loop delivery gates (fails closed when no
+    /// report exists or when `expected_job` does not match `(PGID, leader_born_us)`).
+    pub fn loop_status_snapshot(
+        &self,
+        expected_job: Option<(i32, u64)>,
+    ) -> Option<LoopStatusSnapshot> {
+        self.shared
+            .screen
+            .lock()
+            .records
+            .loop_status_snapshot(expected_job)
+    }
+
+    /// Verifies that the live kernel foreground process group of this terminal
+    /// currently matches `(pgid, leader_born_us)` and is alive and non-stopped.
+    pub fn verify_live_foreground_job(&self, expected_job: (i32, u64)) -> bool {
+        let jobs = pty::Jobs {
+            master: &self.shared.master,
+            session: self.pid as libc::pid_t,
+        };
+        jobs.verify_foreground_job(expected_job)
+    }
+
+    /// Queries the live kernel foreground process group `(pgid, leader_born_us)`
+    /// for this terminal, returning `None` if unavailable, stopped, or unreadable.
+    pub fn live_foreground_job(&self) -> Option<(i32, u64)> {
+        let jobs = pty::Jobs {
+            master: &self.shared.master,
+            session: self.pid as libc::pid_t,
+        };
+        jobs.live_foreground_job()
+    }
+
+    /// Queues `bytes` as a guarded span verified against `expected_job` right
+    /// before every `master.write()` call (including partial, `EINTR`, and
+    /// `WouldBlock` retries) and waits boundedly for completion without holding
+    /// terminal locks.
+    pub fn write_guarded(
+        &self,
+        bytes: &[u8],
+        expected_job: (i32, u64),
+        timeout: Duration,
+    ) -> std::io::Result<GuardWriteOutcome> {
+        self.shared
+            .write_guarded_with_stop(bytes, expected_job, timeout, None)
+    }
+
+    /// Same as [`Self::write_guarded`], additionally checking a lock-free
+    /// one-way `stop_flag` right before every `master.write()` call covering
+    /// this span. Never blocks or removes non-guarded/human bytes.
+    pub fn write_guarded_with_stop(
+        &self,
+        bytes: &[u8],
+        expected_job: (i32, u64),
+        timeout: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
+    ) -> std::io::Result<GuardWriteOutcome> {
+        self.shared
+            .write_guarded_with_stop(bytes, expected_job, timeout, stop_flag)
+    }
+
+    /// Queues ordinary human input bytes and tracks true human command submit
+    /// boundaries (Enter / Kitty-13u outside bracketed paste).
+    pub fn write_user(&self, bytes: &[u8]) -> std::io::Result<()> {
+        self.shared.write_human(bytes)
+    }
+
+    /// Replays buffered human input bytes through the bounded reserve while
+    /// preserving human command submit boundary tracking.
+    pub fn write_reserved_replay_user(&self, bytes: &[u8]) -> std::io::Result<()> {
+        self.shared.write_reserved_replay_human(bytes)
+    }
+
+    /// Returns true while a human command submission is queued, partially
+    /// written, or awaiting fresh same-job `Working -> Done/Idle` completion.
+    pub fn is_human_turn_blocking(&self) -> bool {
+        self.shared.human_submit_pending.load(Ordering::Acquire) > 0
+            || self.shared.screen.lock().records.human_turn_blocking()
+    }
+
+    /// Same as [`Self::write_guarded_with_stop`], additionally verifying a
+    /// lock-free [`AuthEpochGuard`] immediately before every `master.write()`.
+    pub fn write_guarded_with_guards(
+        &self,
+        bytes: &[u8],
+        expected_job: (i32, u64),
+        timeout: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
+        auth_guard: Option<AuthEpochGuard>,
+    ) -> std::io::Result<GuardWriteOutcome> {
+        self.shared.write_guarded_with_guards(
+            bytes,
+            expected_job,
+            timeout,
+            stop_flag,
+            auth_guard,
+            false,
+        )
+    }
+
+    /// Loop paste/Enter guarded write: additionally re-verifies the canonical
+    /// raw `LoopStatusSnapshot::check_deliverable()` predicate for
+    /// `expected_job` under `Screen -> Input` lock order before every write.
+    pub fn write_loop_guarded(
+        &self,
+        bytes: &[u8],
+        expected_job: (i32, u64),
+        timeout: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
+        auth_guard: Option<AuthEpochGuard>,
+    ) -> std::io::Result<GuardWriteOutcome> {
+        self.shared.write_guarded_with_guards(
+            bytes,
+            expected_job,
+            timeout,
+            stop_flag,
+            auth_guard,
+            true,
+        )
     }
 
     /// `None` while the program runs.
@@ -804,5 +1580,398 @@ mod tests {
         assert_eq!(logical.end_line, first_line + 2);
         assert_eq!(logical.text, "0123456789abcdefghijKLMNO");
         assert_eq!(logical.cells.len(), logical.text.len());
+    }
+
+    struct PrivateCaptureDir {
+        path: PathBuf,
+    }
+
+    impl PrivateCaptureDir {
+        fn new(label: &str) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "rusterm-fg-span-{label}-{}-{nonce}",
+                std::process::id()
+            ));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .expect("create private 0700 capture dir");
+            Self { path }
+        }
+
+        fn capture_path(&self) -> PathBuf {
+            self.path.join("capture.bin")
+        }
+    }
+
+    impl Drop for PrivateCaptureDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct CaptureTerm {
+        dir: PrivateCaptureDir,
+        term: Terminal,
+    }
+
+    impl std::ops::Deref for CaptureTerm {
+        type Target = Terminal;
+
+        fn deref(&self) -> &Self::Target {
+            &self.term
+        }
+    }
+
+    impl Drop for CaptureTerm {
+        fn drop(&mut self) {
+            self.term.terminate();
+            self.term.wait();
+        }
+    }
+
+    fn spawn_capture_terminal(label: &str) -> (CaptureTerm, (i32, u64)) {
+        use std::ffi::OsStr;
+        let dir = PrivateCaptureDir::new(label);
+        let capture = dir.capture_path();
+        let mut opts = SpawnOptions::new("/bin/sh", &dir.path)
+            .args([
+                OsStr::new("-c"),
+                OsStr::new("stty raw -echo && exec /bin/cat > \"$1\""),
+                OsStr::new("--"),
+                capture.as_os_str(),
+            ])
+            .env("PATH", "/usr/bin:/bin")
+            .size(80, 24);
+        opts.alone();
+        let term = Terminal::spawn(opts, || {}).expect("spawn private capture terminal");
+        let term = CaptureTerm { dir, term };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !capture.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for capture file creation after stty raw -echo"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let fg_job = loop {
+            if let Some(job) = term.live_foreground_job() {
+                break job;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for live_foreground_job"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        (term, fg_job)
+    }
+
+    fn wait_capture_bytes(
+        path: &std::path::Path,
+        expected_len: usize,
+        timeout: Duration,
+    ) -> Vec<u8> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let data = std::fs::read(path).unwrap_or_default();
+            if data.len() >= expected_len || Instant::now() >= deadline {
+                return data;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn partial_guarded_paste_cut_at_embedded_cr_reports_partial_unknown_and_ends_line_false() {
+        let (term, fg_job) = spawn_capture_terminal("partial-cr");
+        let capture = term.dir.capture_path();
+        let full = b"\x1b[200~MSG\rTAIL\x1b[201~";
+        let prefix = b"\x1b[200~MSG\r";
+        let (seq_before, ends_before) = term.test_input_typed();
+        assert!(ends_before, "fresh terminal starts with ends_line=true");
+
+        let capture_cb = capture.clone();
+        let seen_prefix = Arc::new(AtomicBool::new(false));
+        let seen_prefix_cb = Arc::clone(&seen_prefix);
+        term.set_test_guarded_write_cap(Some(GuardedWriteCap {
+            max_bytes: prefix.len(),
+            after_first_chunk: Box::new(move |written| {
+                assert_eq!(written, prefix.len(), "cap must cut exactly at embedded CR");
+                let got = wait_capture_bytes(&capture_cb, prefix.len(), Duration::from_secs(2));
+                assert_eq!(
+                    got, prefix,
+                    "child must actually receive exact partial prefix"
+                );
+                assert!(got.ends_with(b"\r"), "prefix must end on embedded CR");
+                seen_prefix_cb.store(true, Ordering::Release);
+                // Expire the guarded write deadline outside `input` lock so the
+                // remainder (`TAIL\x1b[201~`) is dropped by deadline expiry
+                // (not a foreground switch) while keeping the PTY alive.
+                std::thread::sleep(Duration::from_millis(250));
+            }),
+        }));
+
+        let outcome = term
+            .write_guarded(full, fg_job, Duration::from_millis(180))
+            .expect("write_guarded must return outcome");
+        assert!(seen_prefix.load(Ordering::Acquire));
+        assert_eq!(outcome, GuardWriteOutcome::PartialUnknown);
+
+        let (seq_after, ends_after) = term.test_input_typed();
+        assert_eq!(
+            seq_after,
+            seq_before + 1,
+            "partial write must bump seq once"
+        );
+        let got = wait_capture_bytes(&capture, full.len(), Duration::from_millis(150));
+        assert_eq!(
+            got, prefix,
+            "remainder after embedded CR must never be delivered"
+        );
+        assert!(
+            !ends_after,
+            "partial guarded paste cut at embedded CR must leave ends_line=false"
+        );
+
+        // Control: a complete Enter after the partial drop marks ends_line=true.
+        term.write(b"\r").expect("control Enter write");
+        assert!(term.test_input_typed().1);
+        term.terminate();
+        term.wait();
+    }
+
+    #[test]
+    fn rejected_zero_guarded_write_preserves_seq_and_ends_line() {
+        let (term, fg_job) = spawn_capture_terminal("rejected-zero");
+        let capture = term.dir.capture_path();
+        let wrong_job = (fg_job.0, fg_job.1.wrapping_add(1));
+        let (seq0, ends0) = term.test_input_typed();
+        assert!(ends0);
+
+        let outcome = term
+            .write_guarded(b"\x1b[200~NOPE\x1b[201~", wrong_job, Duration::from_secs(1))
+            .expect("write_guarded");
+        assert_eq!(outcome, GuardWriteOutcome::RejectedZero);
+        assert_eq!(term.test_input_typed(), (seq0, true));
+        assert!(wait_capture_bytes(&capture, 1, Duration::from_millis(120)).is_empty());
+
+        // With an existing partial human write, RejectedZero preserves ends_line=false.
+        term.write(b"abc").expect("human partial write");
+        let (seq1, ends1) = term.test_input_typed();
+        assert_eq!(seq1, seq0 + 1);
+        assert!(!ends1);
+
+        let outcome2 = term
+            .write_guarded(
+                b"\x1b[200~NOPE2\r\x1b[201~",
+                wrong_job,
+                Duration::from_secs(1),
+            )
+            .expect("write_guarded 2");
+        assert_eq!(outcome2, GuardWriteOutcome::RejectedZero);
+        assert_eq!(term.test_input_typed(), (seq1, false));
+        let got = wait_capture_bytes(&capture, 3, Duration::from_secs(1));
+        assert_eq!(got, b"abc");
+        term.terminate();
+        term.wait();
+    }
+
+    #[test]
+    fn guard_span_boundaries_preserve_prefix_suffix_and_later_human_ends_line() {
+        let (term, fg_job) = spawn_capture_terminal("boundaries");
+        let capture = term.dir.capture_path();
+        let wrong_job = (fg_job.0, fg_job.1.wrapping_add(1));
+        let (seq0, _) = term.test_input_typed();
+
+        let (hold_tx, hold_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        term.set_test_before_master_write_hook(Some(Box::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = hold_rx.recv_timeout(Duration::from_secs(3));
+        })));
+
+        // Trigger the hook with the ordinary prefix.
+        term.write(b"PRE:").expect("prefix write");
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("io thread must enter before_master_write_hook");
+
+        let t1_shared = Arc::clone(&term.shared);
+        let h1 = std::thread::spawn(move || {
+            t1_shared
+                .write_guarded(
+                    b"\x1b[200~DROP1\x1b[201~",
+                    wrong_job,
+                    Duration::from_secs(2),
+                )
+                .expect("span 1")
+        });
+        let wait_span = |want: usize| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while term.test_guard_span_count() < want {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {want} spans"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_span(1);
+
+        term.write(b"MID:").expect("middle human write");
+
+        let t2_shared = Arc::clone(&term.shared);
+        let h2 = std::thread::spawn(move || {
+            t2_shared
+                .write_guarded(b"OK2", fg_job, Duration::from_secs(2))
+                .expect("span 2")
+        });
+        wait_span(2);
+
+        term.write(b"END\r").expect("late human Enter write");
+
+        // Release Io::write to drain everything in order.
+        let _ = hold_tx.send(());
+        let o1 = h1.join().expect("join span 1");
+        let o2 = h2.join().expect("join span 2");
+        assert_eq!(o1, GuardWriteOutcome::RejectedZero);
+        assert_eq!(o2, GuardWriteOutcome::Complete);
+
+        let expected = b"PRE:MID:OK2END\r";
+        let got = wait_capture_bytes(&capture, expected.len(), Duration::from_secs(2));
+        assert_eq!(got, expected);
+        assert_eq!(
+            term.test_input_typed(),
+            (seq0 + 4, true),
+            "PRE/MID/OK2/END must count 4 (DROP1 excluded) and END\\r decides ends_line=true"
+        );
+        term.terminate();
+        term.wait();
+    }
+
+    #[test]
+    fn guarded_write_deadline_and_close_never_late_write() {
+        // Subcase A: deadline expiry while queued cancels before write.
+        let (term, fg_job) = spawn_capture_terminal("deadline");
+        let capture = term.dir.capture_path();
+        let (hold_tx, hold_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        term.set_test_before_master_write_hook(Some(Box::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = hold_rx.recv_timeout(Duration::from_secs(3));
+        })));
+        term.write(b"A:").expect("trigger hook");
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hook entered");
+
+        let outcome = term
+            .write_guarded(b"LATE", fg_job, Duration::from_millis(80))
+            .expect("expired guarded write");
+        assert_eq!(outcome, GuardWriteOutcome::RejectedZero);
+
+        let _ = hold_tx.send(());
+        term.write(b"OK\r").expect("sentinel");
+        let got = wait_capture_bytes(&capture, b"A:OK\r".len(), Duration::from_secs(2));
+        assert_eq!(got, b"A:OK\r", "expired span must never late-write");
+        term.terminate();
+        term.wait();
+
+        // Subcase B: close_input while pending rejects with zero bytes written.
+        let (term2, fg_job2) = spawn_capture_terminal("close");
+        let capture2 = term2.dir.capture_path();
+        let (hold2_tx, hold2_rx) = mpsc::channel();
+        let (entered2_tx, entered2_rx) = mpsc::channel();
+        term2.set_test_before_master_write_hook(Some(Box::new(move |_| {
+            let _ = entered2_tx.send(());
+            let _ = hold2_rx.recv_timeout(Duration::from_secs(3));
+        })));
+        term2.write(b"B:").expect("trigger hook 2");
+        entered2_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hook 2 entered");
+
+        let shared2 = Arc::clone(&term2.shared);
+        let h2 = std::thread::spawn(move || {
+            shared2
+                .write_guarded(b"CLOSED", fg_job2, Duration::from_secs(2))
+                .expect("closed guarded write")
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while term2.test_guard_span_count() < 1 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for close span"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        term2.test_close_input();
+        let _ = hold2_tx.send(());
+        assert_eq!(
+            h2.join().expect("join close span"),
+            GuardWriteOutcome::RejectedZero
+        );
+        let got2 = wait_capture_bytes(&capture2, b"B:".len() + 6, Duration::from_millis(150));
+        assert!(
+            !got2.windows(6).any(|w| w == b"CLOSED"),
+            "closed span must never be written: {got2:?}"
+        );
+        assert!(
+            b"B:".starts_with(&got2),
+            "closed capture may only contain prefix of B:: {got2:?}"
+        );
+        term2.terminate();
+        term2.wait();
+
+        // Subcase C: real terminate() while hook is blocked rejects with zero bytes written.
+        let (term3, fg_job3) = spawn_capture_terminal("terminate");
+        let capture3 = term3.dir.capture_path();
+        let (hold3_tx, hold3_rx) = mpsc::channel();
+        let (entered3_tx, entered3_rx) = mpsc::channel();
+        term3.set_test_before_master_write_hook(Some(Box::new(move |_| {
+            let _ = entered3_tx.send(());
+            let _ = hold3_rx.recv_timeout(Duration::from_secs(3));
+        })));
+        term3.write(b"C:").expect("trigger hook 3");
+        entered3_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hook 3 entered");
+
+        let shared3 = Arc::clone(&term3.shared);
+        let h3 = std::thread::spawn(move || {
+            shared3
+                .write_guarded(b"TERMD", fg_job3, Duration::from_secs(2))
+                .expect("terminated guarded write")
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while term3.test_guard_span_count() < 1 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for terminate span"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        term3.terminate();
+        let _ = hold3_tx.send(());
+        assert_eq!(
+            h3.join().expect("join terminate span"),
+            GuardWriteOutcome::RejectedZero
+        );
+        term3.wait();
+        let got3 = wait_capture_bytes(&capture3, b"C:".len() + 5, Duration::from_millis(150));
+        assert!(
+            !got3.windows(5).any(|w| w == b"TERMD"),
+            "terminated span must never be written: {got3:?}"
+        );
+        assert!(
+            b"C:".starts_with(&got3),
+            "terminated capture may only contain prefix of C:: {got3:?}"
+        );
     }
 }

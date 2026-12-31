@@ -167,7 +167,7 @@ pub(super) fn attempt(
         Some(Content::Draft(_)) => return Ok(Err(Why::DraftThere)),
         Some(Content::Empty) => {}
     }
-    if !message.call.begin() {
+    if !tab.begin_write(&message.call) {
         return Ok(Err(Why::Gone));
     }
     course.typed = true;
