@@ -2,7 +2,10 @@
 
 檔案：[profile-518.html](./profile-518.html)  
 對象：Rusterm 0.10.0（對話框寬 `528 px`，高度 `420 / 570 / 720 px`）  
-狀態：**第 4 版，尚未放上 Folio，等待擁有者核准**（version 4, not yet in Folio, waits for approval）。第 3 版沒有核准。Folio 上仍是第 1 版。核准前不寫測試與程式碼。
+狀態：**第 4 版，擁有者已於 2026-12-31 核准**（version 4, approved by the owner）。核准的檔案是 commit `b465b64` 的 `profile-518.html`，SHA-256 `45e87613504da83fb91f3353cdec326f2a9b34f466210d9812673d88f591b317`。  
+Folio：**第 4 版尚未放上 Folio**，Folio 上仍是第 1 版（`design-rusterm-profile-518`）。
+
+核准後沒有再改 `profile-518.html`，所以頁面上方仍寫著「待核准」，頁面下方仍寫著高度尚未決定。以這份說明為準。
 
 產品畫面全部是英文，和現在的 app 一樣。畫面外的說明是中文；「中文對照」按鈕列出英文的意思。
 
@@ -86,8 +89,10 @@
 3. New tabs 與 New tab with… 併成一列；「Both methods share Claude history.」與企業登入的說明不再顯示。
 4. `Default` 的 Copy workspaces… 移到名稱那一列。
 
-## 需要擁有者決定的事
+## 擁有者的決定（2026-12-31）
 
-1. **對話框最大高度維持 `530 px`，還是放寬到 `570 px`？** 尚未決定。**建議** `570 px`；`530 px` 時，自訂 Profile 只完整看得到 Console，`Default` 的 Reviewer 要捲動。Auto-Ask 仍看得到。
-2. **agy／Codex 不提供 Sign out，已登入時 Sign in 不能按，可以嗎？** **建議**可以。
-3. **Planner 要不要也標「can still write files」？** **建議**不標；實際權限由 [#515](https://github.com/chrischeng-c4/rusterm/issues/515) 決定。
+1. 對話框最大高度放寬到 `570 px`。
+2. agy 與 Codex 不提供 Sign out，已登入時 Sign in 不能按。
+3. Planner 那一列照設計稿，不標「can still write files」。Planner 會寫檔案；[#515](https://github.com/chrischeng-c4/rusterm/issues/515) 只管 Reviewer。
+4. 登入檢查是 [#518](https://github.com/chrischeng-c4/rusterm/issues/518) 的第一個 PR，職位是第二個，不另開 issue。
+5. 各 Profile 自己的帳號（#536、#427）排在 0.10.0 最後，#493 排在它們前面。
