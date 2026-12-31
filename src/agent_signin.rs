@@ -214,6 +214,16 @@ fn bsd_info(pid: libc::c_int) -> Option<libc::proc_bsdinfo> {
     }
 }
 
+/// Returns `true` if the exact process identified by `id` is still alive
+/// (neither exited nor a zombie nor replaced by a reused PID).
+pub(crate) fn is_same_process_alive(id: (u32, u64, u64)) -> bool {
+    bsd_info(id.0 as libc::c_int).is_some_and(|info| {
+        info.pbi_status != libc::SZOMB
+            && info.pbi_start_tvsec == id.1
+            && info.pbi_start_tvusec == id.2
+    })
+}
+
 /// Waits until the process identified by `id` has exited (or becomes a zombie /
 /// is replaced by another PID). Returns `false` if cancelled or `limit` expires.
 pub(crate) fn wait_for_process_exit(
@@ -226,12 +236,7 @@ pub(crate) fn wait_for_process_exit(
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             return false;
         }
-        let still_running = bsd_info(id.0 as libc::c_int).is_some_and(|info| {
-            info.pbi_status != libc::SZOMB
-                && info.pbi_start_tvsec == id.1
-                && info.pbi_start_tvusec == id.2
-        });
-        if !still_running {
+        if !is_same_process_alive(id) {
             return true;
         }
         if start.elapsed() >= limit {

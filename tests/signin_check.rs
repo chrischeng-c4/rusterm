@@ -507,12 +507,47 @@ fn settings_recheck_only_on_open_and_explicit_check_not_subpage_return() {
     });
 }
 
-struct KillOnDrop(libc::pid_t);
+fn proc_identity(pid: libc::pid_t) -> Option<(libc::pid_t, u64, u64)> {
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: zeroed `proc_bsdinfo` is valid and its exact size is passed.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let got = libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            std::ptr::addr_of_mut!(info).cast(),
+            size,
+        );
+        (got == size && info.pbi_status != libc::SZOMB).then_some((
+            pid,
+            info.pbi_start_tvsec,
+            info.pbi_start_tvusec,
+        ))
+    }
+}
+
+struct KillOnDrop(Option<(libc::pid_t, u64, u64)>);
+
+impl KillOnDrop {
+    fn new(pid: libc::pid_t) -> Self {
+        Self(proc_identity(pid))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
-        // SAFETY: terminates our own stand-in test process if still running.
-        unsafe {
-            libc::kill(self.0, libc::SIGKILL);
+        if let Some(expected) = self.0.take() {
+            if proc_identity(expected.0) == Some(expected) {
+                // SAFETY: verified same pid + start time as our stand-in process.
+                unsafe {
+                    libc::kill(expected.0, libc::SIGKILL);
+                }
+            }
         }
     }
 }
@@ -584,12 +619,16 @@ fn late_old_check_cannot_overwrite_newer_state() {
         .trim()
         .parse()
         .unwrap();
-    let _guard = KillOnDrop(pid_first);
+    let mut guard = KillOnDrop::new(pid_first);
 
     // Closing settings must cancel the first check and kill its process.
     click(&mut win.harness, "profile-close");
+    let exited = wait_for_exit(pid_first, Duration::from_secs(3));
+    if exited {
+        guard.disarm();
+    }
     assert!(
-        wait_for_exit(pid_first, Duration::from_secs(3)),
+        exited,
         "closing settings left first agy check pid {pid_first} running"
     );
 
@@ -654,13 +693,14 @@ fn closing_window_cancels_running_check_process() {
         .trim()
         .parse()
         .unwrap();
-    let _guard = KillOnDrop(pid);
+    let mut guard = KillOnDrop(proc_identity(pid));
 
     drop(win);
-    assert!(
-        wait_for_exit(pid, Duration::from_secs(3)),
-        "closing window left agy check pid {pid} running"
-    );
+    let exited = wait_for_exit(pid, Duration::from_secs(3));
+    if exited {
+        guard.disarm();
+    }
+    assert!(exited, "closing window left agy check pid {pid} running");
 }
 
 #[test]
@@ -734,11 +774,15 @@ esac"#,
     click(&mut win.harness, "profile-close");
     click(&mut win.harness, "profile-menu-button");
     click(&mut win.harness, "profile-manage");
-    win.wait_for("agy and codex rechecked while logout still running", Duration::from_secs(15), |h| {
-        said(h, "agy · Signed in")
-            && said(h, "Codex · Signed in")
-            && said(h, "Claude Code · Checking…")
-    });
+    win.wait_for(
+        "agy and codex rechecked while logout still running",
+        Duration::from_secs(15),
+        |h| {
+            said(h, "agy · Signed in")
+                && said(h, "Codex · Signed in")
+                && said(h, "Claude Code · Checking…")
+        },
+    );
     assert!(
         !status_during_logout.is_file(),
         "a Claude status check ran while sign-out was still running"
@@ -746,9 +790,11 @@ esac"#,
 
     // Release sign-out and verify Claude settles as Not signed in (logout won).
     fs::write(&release_logout, "go").unwrap();
-    win.wait_for("claude signed out after logout", Duration::from_secs(15), |h| {
-        said(h, "Claude Code · Not signed in")
-    });
+    win.wait_for(
+        "claude signed out after logout",
+        Duration::from_secs(15),
+        |h| said(h, "Claude Code · Not signed in"),
+    );
 }
 
 #[test]
@@ -818,9 +864,11 @@ esac"#,
     click(&mut win.harness, "profile-menu-button");
     click(&mut win.harness, "profile-manage");
 
-    win.wait_for("codex signed in after reopen", Duration::from_secs(15), |h| {
-        said(h, "Codex · Signed in")
-    });
+    win.wait_for(
+        "codex signed in after reopen",
+        Duration::from_secs(15),
+        |h| said(h, "Codex · Signed in"),
+    );
     let seen = fs::read_to_string(&codex_saw_exited).unwrap_or_default();
     assert!(
         !seen.is_empty() && seen.lines().all(|l| l.trim() == "yes"),

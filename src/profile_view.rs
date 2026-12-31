@@ -48,6 +48,8 @@ pub(crate) struct Panel {
     shared_gen: [u64; 2],
     shared_in_flight: [Option<u64>; 2],
     shared_cancel: [Option<CancelOnDrop>; 2],
+    /// Process identity of a cancelled shared sign-in that may still be exiting.
+    shared_wait_exit: [Option<(u32, u64, u64)>; 2],
     /// Which agents were already checked during this opening of settings.
     fresh_claude: HashSet<String>,
     fresh_shared: [bool; 2],
@@ -99,6 +101,7 @@ const MISMATCH_NOTE: &str =
     "Claude authentication differs from this tab. Check managed settings and credentials.";
 
 fn cancel_claude_check(p: &mut ProfileState) {
+    p.claude_pending_check = false;
     if p.claude_mutating {
         return;
     }
@@ -826,10 +829,22 @@ fn start_check_after_login(
     let search_dirs = h.panel.sign_in_env.search_dirs.clone();
     let timeout = h.panel.sign_in_env.timeout;
     let (handle, cancel) = CancelOnDrop::new();
-    let (reply_profile, generation, binding) = if agent == AgentKind::Claude {
+    let (reply_profile, generation, binding, wait_proc) = if agent == AgentKind::Claude {
         let Some(p) = h.profiles.iter_mut().find(|p| p.profile.id == profile_id) else {
             return;
         };
+        if wait_for_exit.is_some() {
+            p.claude_wait_exit = wait_for_exit;
+        }
+        // Keep a running sign-out undisturbed; queue a check to run once it ends.
+        if p.claude_mutating {
+            p.claude_pending_check = true;
+            return;
+        }
+        let wait = p
+            .claude_wait_exit
+            .filter(|id| crate::agent_signin::is_same_process_alive(*id));
+        p.claude_wait_exit = wait;
         cancel_claude_check(p);
         let gen = p.claude_gen;
         p.claude_in_flight = Some(gen);
@@ -838,14 +853,20 @@ fn start_check_after_login(
         if !p.profile.native() {
             binding.auth_source = AuthSource::OAuth;
         }
-        (Some(profile_id), gen, binding)
+        (Some(profile_id), gen, binding, wait)
     } else {
         let idx = shared_index(agent);
+        if wait_for_exit.is_some() {
+            h.panel.shared_wait_exit[idx] = wait_for_exit;
+        }
+        let wait = h.panel.shared_wait_exit[idx]
+            .filter(|id| crate::agent_signin::is_same_process_alive(*id));
+        h.panel.shared_wait_exit[idx] = wait;
         cancel_shared_check(&mut h.panel, idx);
         let gen = h.panel.shared_gen[idx];
         h.panel.shared_in_flight[idx] = Some(gen);
         h.panel.shared_cancel[idx] = Some(handle);
-        (None, gen, Binding::default())
+        (None, gen, Binding::default(), wait)
     };
     if manual {
         h.panel.note = format!("Checking {}…", agent_display(agent));
@@ -855,7 +876,7 @@ fn start_check_after_login(
         h.panel.error = false;
     }
     std::thread::spawn(move || {
-        let outcome = if let Some(proc_id) = wait_for_exit {
+        let outcome = if let Some(proc_id) = wait_proc {
             if crate::agent_signin::wait_for_process_exit(proc_id, WAIT_LOGIN_EXIT_LIMIT, &cancel) {
                 check_agent(agent, &binding, &search_dirs, timeout, &cancel)
             } else {
@@ -1019,6 +1040,7 @@ pub(crate) fn receive(h: &mut Rusterm, reply: Reply) {
             let Some(p) = h.profiles.iter_mut().find(|p| p.profile.id == profile_id) else {
                 return;
             };
+            let mut ended_signout_and_pending = false;
             if let Some(gen) = generation {
                 if method == AuthSource::ApiKey {
                     if gen != p.key_gen {
@@ -1030,7 +1052,12 @@ pub(crate) fn receive(h: &mut Rusterm, reply: Reply) {
                         return;
                     }
                     p.claude_in_flight = None;
-                    p.claude_mutating = false;
+                    p.claude_cancel = None;
+                    if std::mem::replace(&mut p.claude_mutating, false) {
+                        // Ending sign-out gets its own generation so no older check can win.
+                        p.claude_gen = p.claude_gen.wrapping_add(1);
+                        ended_signout_and_pending = std::mem::take(&mut p.claude_pending_check);
+                    }
                 }
             }
             if result.is_ok() {
@@ -1063,6 +1090,9 @@ pub(crate) fn receive(h: &mut Rusterm, reply: Reply) {
                     }
                 }
             }
+            if ended_signout_and_pending && h.panel.page == Page::Settings {
+                start_check_for(h, profile_id, AgentKind::Claude, false);
+            }
         }
     }
 }
@@ -1091,10 +1121,12 @@ fn login(state: Shared, ui: &Ui, agent: AgentKind) -> Action {
                         {
                             cancel_claude_check(p);
                             p.claude_mutating = false;
+                            p.claude_wait_exit = None;
                         }
                     } else {
                         let idx = shared_index(agent);
                         cancel_shared_check(&mut h.panel, idx);
+                        h.panel.shared_wait_exit[idx] = None;
                     }
                     h.panel.login = t.live;
                     h.panel.login_agent = Some((profile_id, agent));
