@@ -267,7 +267,7 @@ pub fn format_utc_date(unix_secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-fn is_executable(path: &Path) -> bool {
+pub fn is_executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
@@ -1125,6 +1125,17 @@ fn check_effort_syntax(agent: AgentKind, effort: &str) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// Checks effort syntax that must hold for every supported agent (lowercase
+/// ASCII letters only) before the concrete agent is resolved from a Profile.
+pub fn check_effort_syntax_any(effort: &str) -> Result<(), String> {
+    if !valid_effort_token(effort) {
+        return Err(format!(
+            "{effort:?} is not a valid effort (use lowercase ASCII letters only)."
+        ));
+    }
+    Ok(())
 }
 
 /// Checks model name syntax without needing an agent name or catalog query.

@@ -334,8 +334,13 @@ fn check_offline_agent_inputs(
         };
     if let Some(agent) = known_agent {
         crate::agent_catalog::check_syntax(agent.name(), flag_model, flag_effort)?;
-    } else if let Some(model) = flag_model {
-        crate::agent_catalog::check_model_syntax(model)?;
+    } else {
+        if let Some(model) = flag_model {
+            crate::agent_catalog::check_model_syntax(model)?;
+        }
+        if let Some(effort) = flag_effort {
+            crate::agent_catalog::check_effort_syntax_any(effort)?;
+        }
     }
     if let Some(name) = session_name {
         crate::pane_name::checked(name)?;
@@ -346,8 +351,11 @@ fn check_offline_agent_inputs(
         (None, Some(file)) => Some(read_prompt(file)?),
         (None, None) => None,
     };
-    if let (Some(agent), Some(prompt)) = (known_agent, &prompt) {
-        check_prompt(agent, prompt)?;
+    if let Some(prompt) = &prompt {
+        match known_agent {
+            Some(agent) => check_prompt(agent, prompt)?,
+            None => check_prompt_common(prompt)?,
+        }
     }
     Ok(prompt)
 }
@@ -446,7 +454,10 @@ fn check_agent_options(
             ));
         }
         if agent == Agent::Claude && auth_source.is_some_and(|s| s != "native") {
-            crate::auth::binary()?;
+            let real = crate::auth::binary()?;
+            if !crate::agent_catalog::is_executable(&real) {
+                return Err(format!("{} is not executable.", real.display()));
+            }
         }
     }
     if let Some(prompt) = prompt {
@@ -511,7 +522,7 @@ fn too_long() -> String {
     format!("the task is longer than {} KiB.", PROMPT_LIMIT / 1024)
 }
 
-fn check_prompt(agent: Agent, prompt: &str) -> Result<(), String> {
+fn check_prompt_common(prompt: &str) -> Result<(), String> {
     if prompt.trim().is_empty() {
         return Err("the task is empty.".into());
     }
@@ -521,6 +532,11 @@ fn check_prompt(agent: Agent, prompt: &str) -> Result<(), String> {
     if prompt.len() > PROMPT_LIMIT {
         return Err(too_long());
     }
+    Ok(())
+}
+
+fn check_prompt(agent: Agent, prompt: &str) -> Result<(), String> {
+    check_prompt_common(prompt)?;
     // `claude -- mcp` still runs its command `mcp`. `agy` gets the task as the
     // value of a flag, and `codex` separates options with `--`.
     if agent.refuses_single_word_prompt()
@@ -859,6 +875,12 @@ pub(crate) fn start(
     env: &Env,
     patience: &mut Patience,
 ) -> Result<Started, Failed> {
+    // Without `--role`, keep exact `origin/main` check order (agent before name/branch/base).
+    if request.role.is_none() {
+        let name = request.agent.as_deref().unwrap_or(AGENTS[0]);
+        Agent::parse(name)
+            .ok_or_else(|| format!("unknown agent {name:?}. Supported: {}.", AGENTS.join(", ")))?;
+    }
     // Offline checks run before `profile.current`, `git`, or any mutating RPC.
     discover::validate_worktree_name(&request.name)?;
     let branch = request.branch.as_deref().unwrap_or(&request.name);
@@ -1294,17 +1316,87 @@ pub(crate) fn start_in_folder(
             return Err("Use native, oauth or api_key".into());
         }
     }
-    // Without `--role`, check agent/prompt options before `cwd` to match `main`.
-    // With `--role`, run every offline check (including `cwd`) before `profile.current`.
-    let prompt = check_offline_agent_inputs(
-        request.role.as_deref(),
-        request.agent.as_deref(),
-        request.model.as_deref(),
-        request.effort.as_deref(),
-        request.session_name.as_deref(),
-        request.prompt.as_deref(),
-        request.prompt_file.as_deref(),
-    )?;
+    // Without `--role`, keep exact `origin/main` order and require `--agent`
+    // (never auto-default to `claude`).
+    let (selection, prompt, warnings) = if request.role.is_none() {
+        let Some(agent_name) = request.agent.as_deref() else {
+            return Err("'agent' or 'role' is required.".into());
+        };
+        let agent = Agent::parse(agent_name).ok_or_else(|| {
+            format!(
+                "unknown agent {agent_name:?}. Supported: {}.",
+                AGENTS.join(", ")
+            )
+        })?;
+        let selection = LaunchSelection {
+            agent,
+            model: request.model.clone(),
+            effort: request.effort.clone(),
+            role: None,
+            pinned_profile_id: None,
+            profile_auth_source: None,
+        };
+        let validation = crate::agent_catalog::validate(
+            agent.name(),
+            selection.model.as_deref(),
+            selection.effort.as_deref(),
+            &env.catalog,
+        )?;
+        if let Some(name) = request.session_name.as_deref() {
+            crate::pane_name::checked(name)?;
+        }
+        let prompt = match (request.prompt.as_deref(), request.prompt_file.as_deref()) {
+            (Some(_), Some(_)) => return Err("give --prompt or --prompt-file, not both.".into()),
+            (Some(text), None) => Some(text.to_owned()),
+            (None, Some(file)) => Some(read_prompt(file)?),
+            (None, None) => None,
+        };
+        if let Some(prompt) = &prompt {
+            check_prompt(agent, prompt)?;
+        }
+        (selection, prompt, validation.warnings)
+    } else {
+        let prompt = check_offline_agent_inputs(
+            request.role.as_deref(),
+            request.agent.as_deref(),
+            request.model.as_deref(),
+            request.effort.as_deref(),
+            request.session_name.as_deref(),
+            request.prompt.as_deref(),
+            request.prompt_file.as_deref(),
+        )?;
+        // Reject bad cwd before querying `profile.current`.
+        if request.cwd.trim().is_empty() {
+            return Err("missing or empty --cwd: give an existing directory.".into());
+        }
+        if request.cwd != request.cwd.trim() {
+            return Err(format!(
+                "cwd {:?} has leading or trailing whitespace and cannot be passed safely to tab.open.",
+                request.cwd
+            )
+            .into());
+        }
+        let is_relative =
+            request.cwd != "~" && !request.cwd.starts_with("~/") && !request.cwd.starts_with('/');
+        if !is_relative {
+            resolve_existing_cwd(&request.cwd)?;
+        }
+        let selection = resolve_selection(
+            request.role.as_deref(),
+            request.agent.as_deref(),
+            request.model.as_deref(),
+            request.effort.as_deref(),
+            env,
+            patience,
+        )?;
+        let warnings = check_agent_options(
+            &selection,
+            request.auth_source.as_deref(),
+            prompt.as_deref(),
+            &env.catalog,
+        )?;
+        (selection, prompt, warnings)
+    };
     if request.cwd.trim().is_empty() {
         return Err("missing or empty --cwd: give an existing directory.".into());
     }
@@ -1326,20 +1418,6 @@ pub(crate) fn start_in_folder(
     } else {
         Some(resolve_existing_cwd(&request.cwd)?)
     };
-    let selection = resolve_selection(
-        request.role.as_deref(),
-        request.agent.as_deref(),
-        request.model.as_deref(),
-        request.effort.as_deref(),
-        env,
-        patience,
-    )?;
-    let warnings = check_agent_options(
-        &selection,
-        request.auth_source.as_deref(),
-        prompt.as_deref(),
-        &env.catalog,
-    )?;
     let agent = selection.agent;
     let args = agent.build_args(
         request.session_name.as_deref(),
