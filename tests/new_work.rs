@@ -119,6 +119,8 @@ struct AppState {
     /// If set, calling `workspace.list` flips selection to this workspace index
     /// (exposes any TOCTOU race between `workspace.list` and `tab.open`).
     select_after_list: Option<usize>,
+    /// Optional reply for `profile.current`.
+    profile: Option<Value>,
     children: Vec<Arc<Mutex<Child>>>,
 }
 
@@ -180,6 +182,19 @@ impl App {
                 state.requests.push(request.clone());
                 let params = &request["params"];
                 let reply = match request["method"].as_str().unwrap() {
+                    "profile.current" => {
+                        let profile = state.profile.clone().unwrap_or_else(|| {
+                            json!({
+                                "profile_id": "default",
+                                "name": "Default",
+                                "auth_source": "native",
+                                "workspace_count": state.workspaces.len(),
+                                "waiting": 0,
+                                "auto_nudge": "inherit",
+                            })
+                        });
+                        json!({"id": request["id"], "ok": true, "result": profile})
+                    }
                     "workspace.list" => {
                         let listed = json!({ "workspaces": state.workspaces });
                         if let Some(next) = state.select_after_list {
@@ -1031,6 +1046,7 @@ fn the_tool_takes_the_same_request() {
         branch: Some("b".into()),
         base: Some("main".into()),
         agent: Some("claude".into()),
+        role: None,
         model: Some("haiku".into()),
         effort: Some("low".into()),
         session_name: Some("n".into()),
@@ -2523,7 +2539,7 @@ fn tab_open_agent_reports_waiting_failure_missing_bin_and_unknown() {
     env.settle = Duration::from_millis(600);
     let req = new_work::TabOpenRequest {
         cwd: plain.to_str().unwrap().into(),
-        agent: "codex".into(),
+        agent: Some("codex".into()),
         ..new_work::TabOpenRequest::default()
     };
     let made = new_work::open_in_folder(&req, &env).expect("started");
@@ -2549,7 +2565,7 @@ fn tab_open_agent_reports_waiting_failure_missing_bin_and_unknown() {
     env.launch_limit = Duration::from_millis(500);
     let req = new_work::TabOpenRequest {
         cwd: plain.to_str().unwrap().into(),
-        agent: "codex".into(),
+        agent: Some("codex".into()),
         ..new_work::TabOpenRequest::default()
     };
     let err = new_work::open_in_folder(&req, &env).expect_err("timed out");
@@ -3192,7 +3208,7 @@ fn tab_open_agent_timeout_does_not_retry_and_cleans_launch_dir() {
     env.launch_limit = Duration::from_millis(500);
     let req = new_work::TabOpenRequest {
         cwd: plain.to_str().unwrap().into(),
-        agent: "codex".into(),
+        agent: Some("codex".into()),
         ..new_work::TabOpenRequest::default()
     };
     let err = new_work::open_in_folder(&req, &env).expect_err("timed out");
@@ -3375,4 +3391,1082 @@ printf '%s' "${SHELL-unset}" > "$OUT/shell""#,
         expected_stripped.to_string_lossy()
     );
     assert_eq!(fs::read_to_string(out.join("shell")).unwrap(), "/bin/bash");
+}
+
+// ---- Profile role defaults & --role launch (#519) ----
+// Socket tests: compiled with `cargoq test --tests --no-run`, run outside sandbox.
+
+#[test]
+fn wt_new_role_worker_resolves_profile_without_touching_console_tab_id() {
+    let world = World::new();
+    world.app.set(|s| {
+        s.workspaces[0]["console_tab_id"] = json!("console-uuid-keep");
+        s.program = "agy".into();
+        s.states = vec!["running"];
+        s.profile = Some(json!({
+            "profile_id": "default",
+            "name": "Default",
+            "auth_source": "native",
+            "roles": {
+                "worker": {
+                    "agent": "agy",
+                    "model": "gemini-4-neon",
+                    "effort": "medium",
+                    "source": "profile"
+                }
+            }
+        }));
+    });
+    script(
+        &world.dir.join("bin/agy"),
+        &format!(
+            "if [ \"$1\" = \"models\" ]; then\n\
+               printf 'gemini-4-neon-medium\\tGemini 4 Neon (Medium)\\n'\n\
+               exit 0\n\
+             fi\n\
+             {STAYS}"
+        ),
+    );
+    let req = Request {
+        name: "role-worker".into(),
+        role: Some("worker".into()),
+        ..Request::default()
+    };
+    let started = world.run(&req).expect("role worker starts");
+    assert_eq!(started.agent, "agy");
+    assert_eq!(started.role, Some(rusterm::roles::AgentRole::Worker));
+    let json = started.json();
+    assert_eq!(json["role"], "worker");
+    assert!(json.get("read_only").is_none());
+    let args = world.args();
+    assert!(
+        args.iter().any(|a| a == "--model=gemini-4-neon"),
+        "{args:?}"
+    );
+    assert!(args.iter().any(|a| a == "--effort=medium"), "{args:?}");
+    // Verify console_tab_id was never touched and no console mutation RPC occurred.
+    assert!(world.app.methods().iter().all(|m| m != "workspace.update"));
+}
+
+#[test]
+fn tab_open_role_console_resolves_profile_and_reviewer_reports_read_only_false() {
+    let world = World::new();
+    let plain = world.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    world.app.set(|s| {
+        s.workspaces[0]["console_tab_id"] = json!("console-uuid-keep");
+        s.program = "claude".into();
+        s.states = vec!["running"];
+        s.profile = Some(json!({
+            "profile_id": "default",
+            "name": "Default",
+            "auth_source": "native",
+            "roles": {
+                "console": {
+                    "agent": "claude",
+                    "model": "sonnet",
+                    "effort": "high",
+                    "source": "profile"
+                }
+            }
+        }));
+    });
+    let req = new_work::TabOpenRequest {
+        cwd: plain.to_str().unwrap().into(),
+        role: Some("console".into()),
+        ..new_work::TabOpenRequest::default()
+    };
+    let opened = new_work::open_in_folder(&req, &world.env()).expect("role console opens");
+    assert_eq!(opened.agent, "claude");
+    assert_eq!(opened.role, Some(rusterm::roles::AgentRole::Console));
+    assert_eq!(opened.json()["role"], "console");
+    let args = world.args();
+    assert!(args.iter().any(|a| a == "--model=sonnet"), "{args:?}");
+    assert!(args.iter().any(|a| a == "--effort=high"), "{args:?}");
+
+    // Reviewer role reports read_only: false in both text and JSON, and warns about persistent.
+    let rev_world = World::new();
+    let rev_dir = rev_world.dir.join("rev");
+    fs::create_dir_all(&rev_dir).unwrap();
+    rev_world.app.set(|s| {
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
+    script(
+        &rev_world.dir.join("bin/codex"),
+        &format!(
+            "if [ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ]; then\n\
+               printf '%s' '{{\"models\":[{{\"slug\":\"gpt-6.3-astra\",\"display_name\":\"Astra\",\"supported_reasoning_levels\":[{{\"effort\":\"low\"}},{{\"effort\":\"persistent\"}}]}}]}}'\n\
+               exit 0\n\
+             fi\n\
+             {STAYS}"
+        ),
+    );
+    let rev_req = new_work::TabOpenRequest {
+        cwd: rev_dir.to_str().unwrap().into(),
+        role: Some("reviewer".into()),
+        ..new_work::TabOpenRequest::default()
+    };
+    let rev_opened =
+        new_work::open_in_folder(&rev_req, &rev_world.env()).expect("role reviewer opens");
+    assert_eq!(rev_opened.agent, "codex");
+    assert_eq!(rev_opened.json()["role"], "reviewer");
+    assert_eq!(rev_opened.json()["read_only"], false);
+    assert!(
+        rev_opened.text().contains("read_only: false"),
+        "{}",
+        rev_opened.text()
+    );
+    assert!(
+        rev_opened
+            .warnings
+            .iter()
+            .any(|w| w.contains("persistent") && w.contains("queue")),
+        "{:?}",
+        rev_opened.warnings
+    );
+    let codex_args = rev_world.args();
+    assert!(
+        codex_args.iter().any(|a| a == "--model=gpt-6.3-astra"),
+        "{codex_args:?}"
+    );
+    assert!(
+        codex_args
+            .iter()
+            .any(|a| a == "model_reasoning_effort=persistent"),
+        "{codex_args:?}"
+    );
+}
+
+#[test]
+fn wt_new_role_agent_override_drops_model_effort_and_missing_cli_stops_before_git() {
+    let world = World::new();
+    world.app.set(|s| {
+        s.program = "claude".into();
+        s.states = vec!["running"];
+        s.profile = Some(json!({
+            "profile_id": "default",
+            "name": "Default",
+            "auth_source": "native",
+            "roles": {
+                "worker": {
+                    "agent": "agy",
+                    "model": "gemini-helium",
+                    "effort": "high",
+                    "source": "profile"
+                }
+            }
+        }));
+    });
+    let req = Request {
+        name: "override-agent".into(),
+        role: Some("worker".into()),
+        agent: Some("claude".into()),
+        ..Request::default()
+    };
+    let started = world.run(&req).expect("override agent starts");
+    assert_eq!(started.agent, "claude");
+    let args = world.args();
+    assert!(
+        !args.iter().any(|a| a.contains("gemini-helium")),
+        "{args:?}"
+    );
+    assert!(!args.iter().any(|a| a.starts_with("--effort=")), "{args:?}");
+
+    // Missing CLI stops before creating any worktree or calling tab.open.
+    let missing = World::new();
+    fs::remove_file(missing.dir.join("bin/agy")).unwrap();
+    let req = Request {
+        name: "missing-agy".into(),
+        role: Some("worker".into()),
+        ..Request::default()
+    };
+    let err = missing.run(&req).expect_err("missing binary must stop");
+    assert!(err.contains("agy is not installed"), "{err}");
+    assert!(
+        !missing.app.methods().iter().any(|m| m == "tab.open"),
+        "{:?}",
+        missing.app.methods()
+    );
+    assert!(!missing.dir.join("repo/main-wt/missing-agy").exists());
+
+    // Invalid saved agent stops before creating any worktree or calling tab.open.
+    let invalid = World::new();
+    invalid.app.set(|s| {
+        s.profile = Some(json!({
+            "profile_id": "default",
+            "name": "Default",
+            "auth_source": "native",
+            "roles": {
+                "console": {
+                    "agent": "not-an-agent",
+                    "model": "m",
+                    "effort": "e",
+                    "source": "profile"
+                }
+            }
+        }));
+    });
+    let req = Request {
+        name: "bad-role".into(),
+        role: Some("console".into()),
+        ..Request::default()
+    };
+    let err = invalid.run(&req).expect_err("invalid agent must stop");
+    assert!(err.contains("not-an-agent"), "{err}");
+    assert!(
+        !invalid.app.methods().iter().any(|m| m == "tab.open"),
+        "{:?}",
+        invalid.app.methods()
+    );
+}
+
+#[test]
+fn wt_new_without_role_never_calls_profile_current() {
+    let world = World::new();
+    let req = Request {
+        name: "no-role".into(),
+        ..Request::default()
+    };
+    let started = world.run(&req).expect("no-role starts");
+    assert!(started.role.is_none());
+    assert!(started.json().get("role").is_none());
+    assert!(started.json().get("read_only").is_none());
+    assert!(
+        !world.app.methods().iter().any(|m| m == "profile.current"),
+        "{:?}",
+        world.app.methods()
+    );
+}
+
+#[test]
+fn review_point_1_role_launch_pins_profile_id_across_rpcs() {
+    let world = World::new();
+    world.app.set(|s| {
+        s.program = "agy".into();
+        s.states = vec!["running"];
+        s.profile = Some(json!({
+            "profile_id": "profile-aaa",
+            "name": "Work",
+            "auth_source": "native",
+            "roles": {
+                "worker": {
+                    "agent": "agy",
+                    "model": "gemini-4-neon",
+                    "effort": "medium",
+                    "source": "profile"
+                }
+            }
+        }));
+    });
+    script(
+        &world.dir.join("bin/agy"),
+        &format!(
+            "if [ \"$1\" = \"models\" ]; then\n\
+               printf 'gemini-4-neon-medium\\tGemini 4 Neon (Medium)\\n'\n\
+               exit 0\n\
+             fi\n\
+             {STAYS}"
+        ),
+    );
+    let req = Request {
+        name: "pinned-wt".into(),
+        role: Some("worker".into()),
+        ..Request::default()
+    };
+    world.run(&req).expect("pinned wt new starts");
+    let requests = world.app.state.lock().unwrap().requests.clone();
+    for method in ["workspace.list", "tab.list", "tab.open"] {
+        let req = requests
+            .iter()
+            .find(|r| r["method"] == method)
+            .unwrap_or_else(|| panic!("missing {method}"));
+        assert_eq!(
+            req["params"]["profile_id"], "profile-aaa",
+            "{method} must pin profile_id: {req}"
+        );
+    }
+
+    // Same pin on `tab open --cwd --role`.
+    let tab_world = World::new();
+    let plain = tab_world.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    tab_world.app.set(|s| {
+        s.program = "claude".into();
+        s.states = vec!["running"];
+        s.profile = Some(json!({
+            "profile_id": "profile-bbb",
+            "name": "Personal",
+            "auth_source": "native"
+        }));
+    });
+    let tab_req = new_work::TabOpenRequest {
+        cwd: plain.to_str().unwrap().into(),
+        role: Some("console".into()),
+        ..new_work::TabOpenRequest::default()
+    };
+    new_work::open_in_folder(&tab_req, &tab_world.env()).expect("pinned tab open starts");
+    let opened = tab_world
+        .app
+        .state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .find(|r| r["method"] == "tab.open")
+        .cloned()
+        .unwrap();
+    assert_eq!(opened["params"]["profile_id"], "profile-bbb", "{opened}");
+}
+
+#[test]
+fn review_point_3_missing_executable_never_calls_git_or_creates_worktree() {
+    let world = World::new();
+    let git_log = world.dir.join("out/git.log");
+    let real_git = Command::new("/usr/bin/which")
+        .arg("git")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|| "/usr/bin/git".to_owned());
+    let spy_dir = world.dir.join("spy");
+    script(
+        &spy_dir.join("git"),
+        &format!(
+            "printf '%s\\n' \"$*\" >> {}\nexec {} \"$@\"",
+            git_log.display(),
+            real_git
+        ),
+    );
+    // Run `rusterm wt new --role worker` with PATH containing only spy `git` and NO `agy`.
+    let out = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .args(["wt", "new", "no-git-call", "--role", "worker"])
+        .current_dir(&world.main)
+        .alone()
+        .env("RUSTERM_SOCKET", &world.app.socket)
+        .env("PATH", format!("{}:/usr/bin:/bin", spy_dir.display()))
+        .env("HOME", world.dir.join("home"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("agy is not installed"), "{stderr}");
+    assert!(!world.dir.join("repo/main-wt/no-git-call").exists());
+    assert!(!world.app.methods().iter().any(|m| m == "tab.open"));
+    assert!(
+        !git_log.exists(),
+        "git should not have been called: {:?}",
+        fs::read_to_string(&git_log)
+    );
+
+    // Non-native profile with missing RUSTERM_CLAUDE also stops before git/tab.open.
+    let custom_world = World::new();
+    let custom_git_log = custom_world.dir.join("out/git.log");
+    let custom_spy = custom_world.dir.join("spy");
+    script(
+        &custom_spy.join("git"),
+        &format!(
+            "printf '%s\\n' \"$*\" >> {}\nexec {} \"$@\"",
+            custom_git_log.display(),
+            real_git
+        ),
+    );
+    custom_world.app.set(|s| {
+        s.profile = Some(json!({
+            "profile_id": "profile-oauth",
+            "name": "Work",
+            "auth_source": "oauth"
+        }));
+    });
+    let out = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .args(["wt", "new", "missing-profile-claude", "--role", "console"])
+        .current_dir(&custom_world.main)
+        .alone()
+        .env("RUSTERM_SOCKET", &custom_world.app.socket)
+        .env("PATH", format!("{}:/usr/bin:/bin", custom_spy.display()))
+        .env("HOME", custom_world.dir.join("home"))
+        .env(
+            "RUSTERM_CLAUDE",
+            custom_world.dir.join("own/missing-claude"),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("claude is not installed"), "{stderr}");
+    assert!(!custom_world.app.methods().iter().any(|m| m == "tab.open"));
+    assert!(!custom_world
+        .dir
+        .join("repo/main-wt/missing-profile-claude")
+        .exists());
+    assert!(
+        !custom_git_log.exists(),
+        "git should not have been called for missing RUSTERM_CLAUDE: {:?}",
+        fs::read_to_string(&custom_git_log)
+    );
+}
+
+#[test]
+fn review_point_8_and_10_reviewer_failure_and_mcp_report_read_only_false() {
+    // 1. CLI --json and text report read_only: false when reviewer tab opens then fails.
+    let fail_world = World::new();
+    let plain = fail_world.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    fail_world.app.set(|s| {
+        s.program = "codex".into();
+        s.states = vec!["failed"];
+    });
+    script(
+        &fail_world.dir.join("bin/codex"),
+        &format!(
+            "if [ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ]; then\n\
+               printf '%s' '{{\"models\":[{{\"slug\":\"gpt-6.3-astra\",\"display_name\":\"Astra\",\"supported_reasoning_levels\":[{{\"effort\":\"persistent\"}}]}}]}}'\n\
+               exit 0\n\
+             fi\n\
+             {STAYS}"
+        ),
+    );
+    let out = program(
+        &fail_world,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            plain.to_str().unwrap(),
+            "--role",
+            "reviewer",
+            "--json",
+        ],
+    )
+    .env(
+        "PATH",
+        format!("{}:/usr/bin:/bin", fail_world.dir.join("bin").display()),
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stderr.contains("read_only: false"), "{stderr}");
+    let err_json: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("expected JSON on stdout for reviewer failure ({e}): {stdout}"));
+    assert_eq!(err_json["read_only"], false, "{err_json}");
+    assert_eq!(err_json["role"], "reviewer", "{err_json}");
+
+    // 2. Real `rusterm mcp` `tools/call` for `rusterm_open_tab` with `role: "reviewer"`
+    // returns `read_only: false` on failure AND on success.
+    let call_mcp = |world: &World, cwd: &Path| -> Value {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+            .arg("mcp")
+            .alone()
+            .env("RUSTERM_SOCKET", &world.app.socket)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", world.dir.join("bin").display()),
+            )
+            .env("HOME", world.dir.join("home"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "rusterm_open_tab",
+                "arguments": {
+                    "cwd": cwd.to_str().unwrap(),
+                    "role": "reviewer"
+                }
+            }
+        });
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            writeln!(stdin, "{req}").unwrap();
+            stdin.flush().unwrap();
+        }
+        drop(child.stdin.take());
+        let mut line = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let _ = child.wait();
+        serde_json::from_str(&line).expect("MCP JSON reply")
+    };
+
+    // Failure case via MCP.
+    let mcp_fail = call_mcp(&fail_world, &plain);
+    assert_eq!(mcp_fail["result"]["isError"], true, "{mcp_fail}");
+    assert_eq!(
+        mcp_fail["result"]["structuredContent"]["read_only"], false,
+        "{mcp_fail}"
+    );
+    assert!(
+        mcp_fail["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("read_only: false"),
+        "{mcp_fail}"
+    );
+
+    // Success case via MCP.
+    let ok_world = World::new();
+    let ok_dir = ok_world.dir.join("ok");
+    fs::create_dir_all(&ok_dir).unwrap();
+    ok_world.app.set(|s| {
+        s.program = "codex".into();
+        s.states = vec!["running"];
+    });
+    script(
+        &ok_world.dir.join("bin/codex"),
+        &format!(
+            "if [ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ]; then\n\
+               printf '%s' '{{\"models\":[{{\"slug\":\"gpt-6.3-astra\",\"display_name\":\"Astra\",\"supported_reasoning_levels\":[{{\"effort\":\"persistent\"}}]}}]}}'\n\
+               exit 0\n\
+             fi\n\
+             {STAYS}"
+        ),
+    );
+    let mcp_ok = call_mcp(&ok_world, &ok_dir);
+    assert_eq!(mcp_ok["result"]["isError"], false, "{mcp_ok}");
+    let body: Value =
+        serde_json::from_str(mcp_ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["role"], "reviewer", "{body}");
+    assert_eq!(body["read_only"], false, "{body}");
+}
+
+#[test]
+fn review_point_9_offline_checks_run_before_profile_current() {
+    // Bad --agent on wt new stops before calling profile.current.
+    let world = World::new();
+    let req = Request {
+        name: "bad-agent".into(),
+        role: Some("worker".into()),
+        agent: Some("bogus".into()),
+        ..Request::default()
+    };
+    let err = world.run(&req).expect_err("bad --agent must fail");
+    assert!(err.contains("unknown agent"), "{err}");
+    assert!(
+        !world.app.methods().iter().any(|m| m == "profile.current"),
+        "{:?}",
+        world.app.methods()
+    );
+
+    // Non-existent --cwd on tab open --role stops before calling profile.current.
+    let tab_world = World::new();
+    let missing = tab_world.dir.join("does-not-exist");
+    let tab_req = new_work::TabOpenRequest {
+        cwd: missing.to_str().unwrap().into(),
+        role: Some("console".into()),
+        ..new_work::TabOpenRequest::default()
+    };
+    assert!(new_work::open_in_folder(&tab_req, &tab_world.env()).is_err());
+    assert!(
+        !tab_world
+            .app
+            .methods()
+            .iter()
+            .any(|m| m == "profile.current"),
+        "{:?}",
+        tab_world.app.methods()
+    );
+}
+
+#[test]
+fn round2_point_1_without_role_bare_rusterm_claude_uses_path_like_main() {
+    let world = World::new();
+    let custom = world.dir.join("bin/my-claude");
+    script(&custom, STAYS);
+    world.app.set(|s| {
+        s.program = "claude".into();
+        s.states = vec!["running"];
+        s.tab_env = vec![
+            ("RUSTERM_AUTH_SOURCE".into(), "oauth".into()),
+            ("RUSTERM_CLAUDE".into(), "my-claude".into()),
+        ];
+    });
+    let req = Request {
+        name: "bare-claude".into(),
+        ..Request::default()
+    };
+    let started = world
+        .run(&req)
+        .expect("bare RUSTERM_CLAUDE launches via PATH");
+    assert_eq!(started.agent, "claude");
+    let args = world.args();
+    assert!(!args.is_empty());
+    assert_eq!(
+        fs::canonicalize(fs::read_to_string(world.dir.join("out/program")).unwrap()).unwrap(),
+        fs::canonicalize(&custom).unwrap()
+    );
+}
+
+#[test]
+fn round2_point_2_custom_profile_launcher_checks_real_claude_binary() {
+    // Place a non-executable (0644) file at HOME/.local/bin/claude so
+    // `auth::binary()` always selects it first on every machine (regardless of
+    // /opt/homebrew/bin/claude), and verify `--role console` stops before git
+    // and tab.open. Removing the real-binary check must make this test fail.
+    let world = World::new();
+    let launcher = world.dir.join("own/launcher");
+    script(&launcher, "exit 0");
+    let non_exec_claude = world.dir.join("home/.local/bin/claude");
+    fs::create_dir_all(non_exec_claude.parent().unwrap()).unwrap();
+    fs::write(&non_exec_claude, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&non_exec_claude, fs::Permissions::from_mode(0o644)).unwrap();
+
+    world.app.set(|s| {
+        s.profile = Some(json!({
+            "profile_id": "profile-oauth",
+            "name": "Work",
+            "auth_source": "oauth"
+        }));
+    });
+    let spy_dir = world.dir.join("spy");
+    let git_log = world.dir.join("out/git.log");
+    let real_git = Command::new("/usr/bin/which")
+        .arg("git")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|| "/usr/bin/git".to_owned());
+    script(
+        &spy_dir.join("git"),
+        &format!(
+            "printf '%s\\n' \"$*\" >> {}\nexec {} \"$@\"",
+            git_log.display(),
+            real_git
+        ),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .args(["wt", "new", "no-real-claude", "--role", "console"])
+        .current_dir(&world.main)
+        .alone()
+        .env("RUSTERM_SOCKET", &world.app.socket)
+        .env("PATH", format!("{}:/usr/bin:/bin", spy_dir.display()))
+        .env("HOME", world.dir.join("home"))
+        .env("RUSTERM_CLAUDE", &launcher)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not executable"), "{stderr}");
+    assert!(!world.app.methods().iter().any(|m| m == "tab.open"));
+    assert!(!git_log.exists(), "git should not have been called");
+}
+
+#[test]
+fn round2_point_3_wait_for_agent_pins_profile_id_on_tab_status() {
+    let world = World::new();
+    world.app.set(|s| {
+        s.program = "agy".into();
+        s.states = vec!["running"];
+        s.profile = Some(json!({
+            "profile_id": "profile-pin-status",
+            "name": "Work",
+            "auth_source": "native"
+        }));
+    });
+    script(
+        &world.dir.join("bin/agy"),
+        &format!(
+            "if [ \"$1\" = \"models\" ]; then\n\
+               printf 'gemini-helium-high\\tGemini Helium (High)\\n'\n\
+               exit 0\n\
+             fi\n\
+             {STAYS}"
+        ),
+    );
+    let req = Request {
+        name: "pin-status".into(),
+        role: Some("worker".into()),
+        ..Request::default()
+    };
+    world.run(&req).expect("role worker starts");
+    let status_reqs: Vec<_> = world
+        .app
+        .state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|r| r["method"] == "tab.status")
+        .cloned()
+        .collect();
+    assert!(!status_reqs.is_empty(), "expected at least one tab.status");
+    for req in status_reqs {
+        assert_eq!(
+            req["params"]["profile_id"], "profile-pin-status",
+            "tab.status must pin profile_id: {req}"
+        );
+    }
+}
+
+#[test]
+fn round2_point_5_model_flag_checked_offline_and_no_role_preserves_error_order() {
+    // `--role worker --model=-x` rejects offline before calling `profile.current`.
+    let world = World::new();
+    let req = Request {
+        name: "bad-model".into(),
+        role: Some("worker".into()),
+        model: Some("-x".into()),
+        ..Request::default()
+    };
+    let err = world.run(&req).expect_err("bad --model must fail");
+    assert!(err.contains("not a valid model"), "{err}");
+    assert!(
+        !world.app.methods().iter().any(|m| m == "profile.current"),
+        "{:?}",
+        world.app.methods()
+    );
+
+    // Without `--role`, bad cwd + bad agent reports `unknown agent` first (matching main).
+    let tab_world = World::new();
+    let missing = tab_world.dir.join("does-not-exist");
+    let tab_req = new_work::TabOpenRequest {
+        cwd: missing.to_str().unwrap().into(),
+        agent: Some("bogus".into()),
+        ..new_work::TabOpenRequest::default()
+    };
+    let err = new_work::open_in_folder(&tab_req, &tab_world.env())
+        .expect_err("bad agent must fail before cwd");
+    assert!(err.contains("unknown agent"), "{err}");
+}
+
+#[test]
+fn round2_point_6_reviewer_lost_tab_open_reply_reports_read_only_false() {
+    let world = World::new();
+    let plain = world.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    world.app.set(|s| {
+        s.lost = true;
+    });
+    script(
+        &world.dir.join("bin/codex"),
+        &format!(
+            "if [ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ]; then\n\
+               printf '%s' '{{\"models\":[{{\"slug\":\"gpt-6.3-astra\",\"display_name\":\"Astra\",\"supported_reasoning_levels\":[{{\"effort\":\"persistent\"}}]}}]}}'\n\
+               exit 0\n\
+             fi\n\
+             {STAYS}"
+        ),
+    );
+    let out = program(
+        &world,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            plain.to_str().unwrap(),
+            "--role",
+            "reviewer",
+            "--json",
+        ],
+    )
+    .env(
+        "PATH",
+        format!("{}:/usr/bin:/bin", world.dir.join("bin").display()),
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stderr.contains("read_only: false"), "{stderr}");
+    let err_json: Value = serde_json::from_str(&stdout).expect("JSON on stdout");
+    assert_eq!(err_json["outcome"], "unknown", "{err_json}");
+    assert_eq!(err_json["read_only"], false, "{err_json}");
+    assert_eq!(err_json["role"], "reviewer", "{err_json}");
+}
+
+#[test]
+fn round3_point_4_without_role_preserves_main_error_order() {
+    // `wt new a/b --agent bad` reports unknown agent before worktree name error.
+    let world = World::new();
+    let req = Request {
+        name: "a/b".into(),
+        agent: Some("bad".into()),
+        ..Request::default()
+    };
+    let err = world.run(&req).expect_err("must fail");
+    assert!(err.contains("unknown agent"), "{err}");
+
+    // `tab open --cwd /nonexistent --agent codex --model gpt-5 --effort persistent`
+    // reports unsupported effort before missing cwd (CLI and MCP).
+    let tab_world = World::new();
+    script(
+        &tab_world.dir.join("bin/codex"),
+        "if [ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ]; then\n\
+           printf '%s' '{\"models\":[{\"slug\":\"gpt-5\",\"display_name\":\"GPT-5\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"high\"}]}]}'\n\
+           exit 0\n\
+         fi\nexit 0",
+    );
+    let missing = tab_world.dir.join("does-not-exist");
+    let tab_req = new_work::TabOpenRequest {
+        cwd: missing.to_str().unwrap().into(),
+        agent: Some("codex".into()),
+        model: Some("gpt-5".into()),
+        effort: Some("persistent".into()),
+        ..new_work::TabOpenRequest::default()
+    };
+    let err = new_work::open_in_folder(&tab_req, &tab_world.env()).expect_err("must fail");
+    assert!(
+        err.contains("persistent") && err.contains("not supported"),
+        "{err}"
+    );
+
+    // Same order via `rusterm mcp`.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .arg("mcp")
+        .alone()
+        .env("RUSTERM_SOCKET", &tab_world.app.socket)
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", tab_world.dir.join("bin").display()),
+        )
+        .env("HOME", tab_world.dir.join("home"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "rusterm_open_tab",
+            "arguments": {
+                "cwd": missing.to_str().unwrap(),
+                "agent": "codex",
+                "model": "gpt-5",
+                "effort": "persistent"
+            }
+        }
+    });
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+    }
+    drop(child.stdin.take());
+    let mut line = String::new();
+    BufReader::new(child.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let _ = child.wait();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("persistent") && text.contains("not supported"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn round3_point_5_role_rejects_empty_prompt_and_bad_effort_before_profile_current() {
+    let world = World::new();
+    let req = Request {
+        name: "empty-prompt".into(),
+        role: Some("worker".into()),
+        prompt: Some(String::new()),
+        ..Request::default()
+    };
+    let err = world.run(&req).expect_err("empty prompt must fail");
+    assert!(err.contains("empty"), "{err}");
+    assert!(
+        !world.app.methods().iter().any(|m| m == "profile.current"),
+        "{:?}",
+        world.app.methods()
+    );
+
+    let req = Request {
+        name: "bad-effort".into(),
+        role: Some("worker".into()),
+        effort: Some("123".into()),
+        ..Request::default()
+    };
+    let err = world.run(&req).expect_err("bad effort must fail");
+    assert!(err.contains("effort"), "{err}");
+    assert!(
+        !world.app.methods().iter().any(|m| m == "profile.current"),
+        "{:?}",
+        world.app.methods()
+    );
+}
+
+#[test]
+fn round4_point_1_tab_open_role_resolves_symlink_cwd_once() {
+    let dir = Dir::new();
+    let dir_a = dir.join("dir-a");
+    let dir_b = dir.join("dir-b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    let link = dir.join("target-link");
+    symlink(&dir_a, &link).unwrap();
+
+    let bin = dir.join("bin");
+    script(
+        &bin.join("codex"),
+        "if [ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ]; then\n\
+           printf '%s' '{\"models\":[{\"slug\":\"gpt-6.3-astra\",\"display_name\":\"Astra\",\"supported_reasoning_levels\":[{\"effort\":\"persistent\"}]}]}'\n\
+           exit 0\n\
+         fi\n\
+         exit 0",
+    );
+
+    let socket = dir.join("flip.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let link_bg = link.clone();
+    let dir_b_bg = dir_b.clone();
+    let server = thread::spawn(move || {
+        let mut opened_cwd = None;
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let reply = match req["method"].as_str().unwrap() {
+                "profile.current" => {
+                    // Flip the symlink while `profile.current` is in flight.
+                    let _ = fs::remove_file(&link_bg);
+                    symlink(&dir_b_bg, &link_bg).unwrap();
+                    json!({
+                        "id": req["id"],
+                        "ok": true,
+                        "result": {
+                            "profile_id": "default",
+                            "name": "Default",
+                            "auth_source": "native"
+                        }
+                    })
+                }
+                "tab.open" => {
+                    opened_cwd = req["params"]["cwd"].as_str().map(str::to_owned);
+                    json!({
+                        "id": req["id"],
+                        "ok": false,
+                        "error": "stop-after-capture",
+                        "outcome": "not_done"
+                    })
+                }
+                other => panic!("unexpected RPC {other}"),
+            };
+            writeln!(stream, "{reply}").unwrap();
+        }
+        opened_cwd
+    });
+
+    let env = Env {
+        socket,
+        cwd: dir.0.clone(),
+        exe: PathBuf::from(env!("CARGO_BIN_EXE_rusterm")),
+        temp: dir.0.clone(),
+        git_env: Vec::new(),
+        fetch_limit: Duration::from_secs(5),
+        launch_limit: Duration::from_secs(5),
+        settle: Duration::from_millis(200),
+        catalog: rusterm::agent_catalog::Env {
+            path: Some(OsString::from(&bin)),
+            cache_dir: Some(dir.join("cache")),
+            auth_source: None,
+            claude_program: None,
+            timeout: Duration::from_secs(5),
+            ttl: Duration::from_secs(24 * 60 * 60),
+            now: 1_798_675_200,
+            extra_env: Vec::new(),
+        },
+    };
+    let req = new_work::TabOpenRequest {
+        cwd: link.to_str().unwrap().into(),
+        role: Some("reviewer".into()),
+        ..new_work::TabOpenRequest::default()
+    };
+    let _ = new_work::open_in_folder(&req, &env);
+    let opened_cwd = server.join().unwrap().expect("tab.open called");
+    assert_eq!(
+        PathBuf::from(opened_cwd),
+        fs::canonicalize(&dir_a).unwrap(),
+        "tab.open must use the directory resolved before profile.current"
+    );
+}
+
+#[test]
+fn round4_point_3_wt_new_without_role_reports_effort_before_empty_prompt() {
+    let world = World::new();
+    script(
+        &world.dir.join("bin/codex"),
+        "if [ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ]; then\n\
+           printf '%s' '{\"models\":[{\"slug\":\"gpt-5\",\"display_name\":\"GPT-5\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"high\"}]}]}'\n\
+           exit 0\n\
+         fi\nexit 0",
+    );
+    let req = Request {
+        name: "fix".into(),
+        agent: Some("codex".into()),
+        model: Some("gpt-5".into()),
+        effort: Some("persistent".into()),
+        prompt: Some(String::new()),
+        ..Request::default()
+    };
+    let err = world.run(&req).expect_err("must fail");
+    assert!(
+        err.contains("persistent") && err.contains("not supported"),
+        "{err}"
+    );
+
+    // Same order via `rusterm mcp` `rusterm_new_worktree`.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .arg("mcp")
+        .alone()
+        .env("RUSTERM_SOCKET", &world.app.socket)
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", world.dir.join("bin").display()),
+        )
+        .env("HOME", world.dir.join("home"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let rpc = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "rusterm_new_worktree",
+            "arguments": {
+                "name": "fix",
+                "agent": "codex",
+                "model": "gpt-5",
+                "effort": "persistent",
+                "prompt": ""
+            }
+        }
+    });
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{rpc}").unwrap();
+        stdin.flush().unwrap();
+    }
+    drop(child.stdin.take());
+    let mut line = String::new();
+    BufReader::new(child.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let _ = child.wait();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("persistent") && text.contains("not supported"),
+        "{reply}"
+    );
 }

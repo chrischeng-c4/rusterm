@@ -98,6 +98,9 @@ pub struct Profile {
     /// A default was explicitly selected or set on first successful setup.
     /// Removing credentials cannot change this preference or billing source.
     pub configured: bool,
+    /// Optional per-role agent/model/effort defaults (`workspaces.json` v2, #519).
+    #[serde(default, skip_serializing_if = "crate::roles::RoleDefaults::is_empty")]
+    pub roles: crate::roles::RoleDefaults,
 }
 impl Default for Profile {
     fn default() -> Self {
@@ -108,6 +111,7 @@ impl Default for Profile {
             compact: false,
             source: AuthSource::Native,
             configured: true,
+            roles: Default::default(),
         }
     }
 }

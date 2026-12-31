@@ -7,6 +7,7 @@
 - 分頁記住建立時的登入方式。改預設值只影響新分頁。
 - 每個分頁各自保存自己的 `claude_session_id`，重啟後在自己的 Profile 裡續接。
 - `workspaces.json` 版本 2 保存所有 Profile。升級與降版見[升級到含 Profile 的版本](upgrading-to-profiles.md)。
+- 每個 Profile 也可保存 `console`、`worker`、`reviewer` 三個職位的預設代理、模型與強度，見 [profile-roles.md](profile-roles.md)。
 
 ## 限制
 
