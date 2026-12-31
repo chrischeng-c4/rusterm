@@ -47,6 +47,16 @@ fn ended(program: Option<Program>) -> &'static str {
     }
 }
 
+fn not_running_or_unconfirmed(program: Program) -> &'static str {
+    match program {
+        Program::Agy => "agy has ended or could not be confirmed in front, or the tab was closed",
+        Program::Codex => {
+            "codex has ended or could not be confirmed in front, or the tab was closed"
+        }
+        Program::Claude | Program::Shell => "the program has ended, or the tab was closed",
+    }
+}
+
 fn does_not_report(program: Option<Program>) -> &'static str {
     match program {
         Some(Program::Agy) => "agy does not report",
@@ -263,6 +273,8 @@ enum Now {
     Waits,
     Ready,
     WillNotCome(&'static str),
+    AgentEnded(Option<Program>),
+    AgentDoesNotReport(Option<Program>),
     /// The same, and its shell runs on. So later texts are refused too.
     NotResumed(&'static str),
     /// The time is over. It can still come.
@@ -512,7 +524,7 @@ impl Rusterm {
             return Now::Ready;
         }
         if awaits.ready {
-            return Now::WillNotCome(ended(expected));
+            return Now::AgentEnded(expected);
         }
         if tab.starting.is_none() && !awaits.pressed {
             let failed = |id| matches!(sessions.tab(id), Some(Tab::Failed(_)) | None);
@@ -535,7 +547,7 @@ impl Rusterm {
                         && matches!(live.agy_look(), crate::agy_scan::Look::Conversation(_)))
             });
             if runs_unreported && awaits.texts.is_empty() {
-                return Now::WillNotCome(does_not_report(expected));
+                return Now::AgentDoesNotReport(expected);
             }
             return Now::Late;
         }
@@ -558,7 +570,11 @@ impl Rusterm {
                     && match self.look_for_claude(tab, awaits, sessions) {
                         Now::Waits => false,
                         Now::Late => !awaits.texts.is_empty(),
-                        Now::Ready | Now::WillNotCome(_) | Now::NotResumed(_) => true,
+                        Now::Ready
+                        | Now::WillNotCome(_)
+                        | Now::AgentEnded(_)
+                        | Now::AgentDoesNotReport(_)
+                        | Now::NotResumed(_) => true,
                     }
         })
     }
@@ -578,7 +594,25 @@ impl Rusterm {
         for (tab_id, now) in looks {
             match now {
                 Now::Waits => {}
-                Now::WillNotCome(why) | Now::NotResumed(why) => {
+                Now::WillNotCome(why)
+                | Now::AgentEnded(_)
+                | Now::AgentDoesNotReport(_)
+                | Now::NotResumed(why) => {
+                    let per_text: fn(Option<Program>) -> &'static str = match now {
+                        Now::AgentEnded(_) => ended,
+                        Now::AgentDoesNotReport(_) => does_not_report,
+                        _ => |_| why,
+                    };
+                    let fallback = match now {
+                        Now::AgentEnded(p) | Now::AgentDoesNotReport(p) => p,
+                        _ => None,
+                    };
+                    let refusal_why = match now {
+                        Now::AgentEnded(p) => ended(p),
+                        Now::AgentDoesNotReport(p) => does_not_report(p),
+                        Now::WillNotCome(w) | Now::NotResumed(w) => w,
+                        _ => why,
+                    };
                     let dropped = self.awaited.remove(&tab_id);
                     let place = self.place_of(&tab_id);
                     let live = place.and_then(|place| self.tab_at(place).live);
@@ -598,7 +632,7 @@ impl Rusterm {
                             .or_else(|| live_ref.and_then(|l| l.status()).and_then(|s| s.job));
                         let refusal = Refusal {
                             live,
-                            why,
+                            why: refusal_why,
                             user_keys_before: awaits.user_keys_before,
                             old_report: stale_report,
                             old_job: stale_job,
@@ -606,7 +640,13 @@ impl Rusterm {
                         self.refusals.entry(tab_id.clone()).or_insert(refusal);
                     }
                     for held in dropped.into_iter().flat_map(|awaits| awaits.texts) {
-                        self.text_is_done(&tab_id, held.history, Some(why));
+                        let text_why = match now {
+                            Now::AgentEnded(_) | Now::AgentDoesNotReport(_) => {
+                                per_text(held.target.or(fallback))
+                            }
+                            _ => refusal_why,
+                        };
+                        self.text_is_done(&tab_id, held.history, Some(text_why));
                     }
                 }
                 // The entry stays, so that later texts are refused.
@@ -696,7 +736,10 @@ impl Rusterm {
                 deliver::Answer::Not {
                     why: Why::Ended, ..
                 } => match message.whom.agent() {
-                    Some(program) => Err((ended(Some(program)).to_owned(), Outcome::NotDone)),
+                    Some(program) => Err((
+                        not_running_or_unconfirmed(program).to_owned(),
+                        Outcome::NotDone,
+                    )),
                     None => Ok(Some(answer)),
                 },
                 answer => Ok(Some(answer)),
