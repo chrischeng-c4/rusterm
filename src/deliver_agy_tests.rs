@@ -782,3 +782,146 @@ fn a_tall_message_mismatch_gets_no_enter() {
     assert_eq!(tab.writes.len(), 1);
     assert_eq!(tab.agy.allowed, 0);
 }
+
+/// Renders an 80-column `agy` 1.6.x overflow screen directly from the given
+/// visible rows and hidden line count.
+fn agy_overflow_screen(cols: usize, hidden: usize, visible_rows: &[&str]) -> String {
+    const GREY: &str = "\x1b[38;2;154;160;166m";
+    const BLUE: &str = "\x1b[38;2;138;180;248m";
+    let edge = format!("\x1b[38;2;60;64;67m{}\x1b[m", "─".repeat(cols));
+    let mut lines = vec!["  Antigravity CLI 1.6.5".to_owned(), edge.clone()];
+    lines.push(format!("{BLUE}>\x1b[m {GREY}↑ {hidden} more lines\x1b[m"));
+    for row in visible_rows {
+        lines.push(format!("  {row}"));
+    }
+    let last_w: usize = visible_rows
+        .last()
+        .map_or(0, |r| {
+            r.chars()
+                .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
+                .sum()
+        });
+    let cursor = (lines.len(), 3 + last_w);
+    lines.push(edge);
+    lines.push(format!("{GREY}esc to cancel\x1b[m"));
+    format!(
+        "\x1b[?2004h\x1b[H\x1b[J\x1b]7501;app=antigravity:state=idle\x07{}\x1b[{};{}H\x1b[?25h",
+        lines.join("\r\n"),
+        cursor.0,
+        cursor.1
+    )
+}
+
+#[test]
+fn issue_540_long_chinese_message_with_different_agy_wraps_is_sent() {
+    // Reproduces the two real diff lines from issue #540 at 80 columns:
+    //   Ours (width 77/78): `… ready（例如沿用 ` / `ECHO）。`
+    //   agy:                `… ` / `ready（例如沿用 ECHO）。`
+    //
+    //   Ours (width 76..78): `…並驗證 shell 收到 0 ` / `個字、…`
+    //   agy:                 `…並驗證 shell 收到 ` / `0 個字、新…`
+    let dw = |s: &str| -> usize {
+        s.chars()
+            .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
+            .sum()
+    };
+    let prefix_a = "請先確認本機服務已經啟動完成並回報目前狀態直到準備好都顯示 ok"; // width 61
+    assert_eq!(dw(prefix_a), 61);
+    assert_eq!(dw("ready（例如沿用"), 15);
+    let para_a = format!("{prefix_a} ready（例如沿用 ECHO）。");
+    let prefix_b = "接著執行完整測試流程確認所有項目都通過之後再印出摘要結果並驗證 shell 收到"; // width 73
+    assert_eq!(dw(prefix_b), 73);
+    let para_b = format!("{prefix_b} 0 個字、新檔案與舊紀錄都保持不變");
+
+    // 25 hidden rows (short distinct lines) + 12 visible rows = 37 drawn rows.
+    let hidden_lines: Vec<String> = (1..=25).map(|n| format!("前段說明第 {n} 項")).collect();
+    let visible_tail_paras = [
+        "後續檢查項目 A",
+        "後續檢查項目 B",
+        "後續檢查項目 C",
+        "後續檢查項目 D",
+        "後續檢查項目 E",
+        "後續檢查項目 F",
+        "後續檢查項目 G",
+        "最後結論",
+    ];
+    let mut all_paras = hidden_lines.clone();
+    all_paras.push(para_a.clone());
+    all_paras.push(para_b.clone());
+    for p in visible_tail_paras {
+        all_paras.push(p.to_owned());
+    }
+    let text = all_paras.join("\n");
+
+    let mut visible_rows: Vec<String> = vec![
+        prefix_a.to_owned(),
+        "ready（例如沿用 ECHO）。".to_owned(),
+        prefix_b.to_owned(),
+        "0 個字、新檔案與舊紀錄都保持不變".to_owned(),
+    ];
+    for p in visible_tail_paras {
+        visible_rows.push(p.to_owned());
+    }
+    assert_eq!(visible_rows.len(), 12);
+    let visible_refs: Vec<&str> = visible_rows.iter().map(String::as_str).collect();
+    let screen = agy_overflow_screen(80, 25, &visible_refs);
+    let snap = snapshot_from_vt(80, 60, screen.as_bytes());
+    assert!(
+        (super::agy::AGY.holds)(&snap, &text),
+        "expected holds() to accept agy's wrap points for issue #540"
+    );
+
+    // Also verify end-to-end delivery through `try_now` using the real 80-col screen.
+    let mut agy = FakeAgy::default();
+    agy.columns = 80;
+    let mut tab = AgyTab::new(agy);
+    // Once the message is pasted, show the real `agy` overflow screen; once Enter
+    // is sent, revert to the empty `agy` screen.
+    tab.during = Some(|tab, _| {
+        if tab.writes.len() == 1 {
+            let prefix_a = "請先確認本機服務已經啟動完成並回報目前狀態直到準備好都顯示 ok";
+            let prefix_b = "接著執行完整測試流程確認所有項目都通過之後再印出摘要結果並驗證 shell 收到";
+            let visible = [
+                prefix_a,
+                "ready（例如沿用 ECHO）。",
+                prefix_b,
+                "0 個字、新檔案與舊紀錄都保持不變",
+                "後續檢查項目 A",
+                "後續檢查項目 B",
+                "後續檢查項目 C",
+                "後續檢查項目 D",
+                "後續檢查項目 E",
+                "後續檢查項目 F",
+                "後續檢查項目 G",
+                "最後結論",
+            ];
+            tab.screen = Some(agy_overflow_screen(80, 25, &visible));
+        } else if tab.writes.len() >= 2 {
+            tab.screen = None;
+        }
+    });
+    assert_eq!(tab.send(&text), Answer::Sent(Draft::None));
+    assert_eq!(tab.agy.sent, [text]);
+    assert_eq!(tab.writes.iter().filter(|w| *w == ENTER).count(), 1);
+}
+
+#[test]
+fn issue_540_not_shown_reason_mentions_text_may_remain_in_box() {
+    let mut agy = FakeAgy::default();
+    agy.columns = 80;
+    agy.max_box_rows = Some(13);
+    agy.tamper_visible = Some((3, "different text".to_owned()));
+    let text = (1..=14)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut tab = AgyTab::new(agy);
+    let answer = tab.send(&text);
+    assert_eq!(answer, not(Why::NotShown));
+    assert_eq!(tab.writes.len(), 1);
+    let (reason, _) = answer.not_sent().expect("not sent");
+    assert!(
+        reason.contains("still be in the input box"),
+        "expected NotShown reason to say text can remain in input box, got: {reason}"
+    );
+}

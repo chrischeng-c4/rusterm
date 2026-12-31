@@ -3186,3 +3186,106 @@ fn agy_queue_delivers_with_tasks_and_tall_message_without_stalling() {
     assert_eq!(sent, vec![tall_text, "follow up".to_owned()]);
     assert!(q.list_for_tab("agy-tab").is_empty());
 }
+
+#[test]
+fn issue_540_not_shown_holds_queue_so_next_message_is_not_sent_behind_it() {
+    let answer = deliver::Answer::Not {
+        why: deliver::Why::NotShown,
+        stashed: false,
+    };
+    assert!(is_unclear_delivery(answer));
+    assert!(!is_retryable_delivery(answer));
+
+    let now = Instant::now();
+    let idle_agy = TabState {
+        exists: true,
+        program: Program::Agy,
+        reported: true,
+        status: Status::Idle,
+        exited: false,
+        live: Some(9),
+    };
+    let mut q = MsgQueue::default();
+    let mut m1 = sample(1, "agy-tab", Some(9), "first long msg");
+    m1.expected_program = ProgramKind::Agy;
+    m1.expected_live = Some(9);
+    let mut m2 = sample(2, "agy-tab", Some(9), "second msg");
+    m2.expected_program = ProgramKind::Agy;
+    m2.expected_live = Some(9);
+    q.enqueue(m1).unwrap();
+    q.enqueue(m2).unwrap();
+
+    let d1 = start_next(&mut q, "agy-tab", idle_agy, now).expect("m1 handed over");
+    let reply_json = delivery_reply_json(answer, &d1);
+    assert_eq!(reply_json["outcome"], serde_json::json!(Outcome::Unknown));
+    let reason = answer.reason().expect("reason");
+    assert!(
+        reason.contains("still be in the input box"),
+        "expected reason to say text can remain in input box, got: {reason}"
+    );
+
+    let effects = q.apply_event(
+        "agy-tab",
+        StepEvent::Delivered {
+            msg_id: d1.id,
+            delivered: false,
+            retryable: false,
+            unclear: true,
+            reason: Some(reason),
+            to_session_id: Some(9),
+            reply_json,
+        },
+        idle_agy,
+        now,
+    );
+    assert!(effects
+        .iter()
+        .any(|e| matches!(e, StepEffect::SettleUnknown { .. })));
+    assert!(matches!(
+        q.phase_of("agy-tab"),
+        Phase::Hold {
+            reason: HoldReason::Unknown,
+            ..
+        }
+    ));
+
+    // Message #2 must remain queued and must NOT start delivery while Hold is active.
+    assert!(start_next(&mut q, "agy-tab", idle_agy, now + Duration::from_secs(1)).is_none());
+    assert_eq!(q.list_for_tab("agy-tab").len(), 1);
+    assert_eq!(q.list_for_tab("agy-tab")[0].id, 2);
+
+    // Even after HOLD_LIMIT, when the box still contains the leftover message,
+    // the queue checks the box and stays in Hold instead of sending message #2.
+    let tick_effects = q.apply_event(
+        "agy-tab",
+        StepEvent::Tick,
+        idle_agy,
+        now + HOLD_LIMIT + Duration::from_secs(1),
+    );
+    assert!(tick_effects
+        .iter()
+        .any(|e| matches!(e, StepEffect::CheckBox)));
+    let checked_effects = q.apply_event(
+        "agy-tab",
+        StepEvent::BoxChecked {
+            result: BoxCheck::HasDraft,
+        },
+        idle_agy,
+        now + HOLD_LIMIT + Duration::from_secs(1),
+    );
+    assert!(checked_effects.is_empty());
+    assert!(matches!(
+        q.phase_of("agy-tab"),
+        Phase::Hold {
+            reason: HoldReason::HasDraft,
+            ..
+        }
+    ));
+    assert!(start_next(
+        &mut q,
+        "agy-tab",
+        idle_agy,
+        now + HOLD_LIMIT + Duration::from_secs(2)
+    )
+    .is_none());
+}
