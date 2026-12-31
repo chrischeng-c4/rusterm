@@ -185,7 +185,7 @@
   /* Scrollable middle area */
   .dlg-scroll {
     flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
-    padding: 2px 6px 6px 2px; display: flex; flex-direction: column; gap: 11px;
+    padding: 2px 6px 6px 2px; display: flex; flex-direction: column; gap: 8px;
     scrollbar-width: thin; scrollbar-color: rgba(139, 157, 167, 0.45) transparent;
   }
   .dlg-scroll::-webkit-scrollbar { width: 6px; }
@@ -197,6 +197,8 @@
     font-family: var(--font-mono); font-size: 11px; font-weight: 500;
     letter-spacing: 0.04em; color: var(--on-surface-variant);
   }
+  .roles-head { flex-wrap: nowrap; }
+  .roles-head .section-desc { flex: 1; min-width: 0; }
   .section-desc { margin: 0; font-size: 12px; line-height: 17px; color: var(--on-surface-variant); }
 
   /* Compact summary row when all 3 sign-ins are healthy */
@@ -317,27 +319,30 @@
   .cache-bar .pill-btn.outline { border-color: rgba(255, 185, 95, 0.55); color: var(--waiting); }
 
   /* Roles */
-  .role-list { display: flex; flex-direction: column; gap: 7px; }
-  .role-card {
+  .role-list {
     background: var(--surface-high); border: 1px solid var(--outline-subtle);
-    border-radius: 13px; padding: 9px 11px; display: flex; flex-direction: column; gap: 7px; position: relative;
+    border-radius: 13px; display: flex; flex-direction: column;
   }
-  .role-card.is-warn { border-color: rgba(255, 185, 95, 0.45); }
-  .role-card.is-err { border-color: rgba(255, 180, 171, 0.45); }
-  .role-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .role-title-wrap { display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap; }
+  .role-card { padding: 5px 10px 6px; display: flex; flex-direction: column; gap: 3px; position: relative; }
+  .role-card + .role-card { border-top: 1px solid var(--outline-subtle); }
+  .role-card.is-warn { box-shadow: inset 3px 0 0 var(--waiting); }
+  .role-card.is-err { box-shadow: inset 3px 0 0 var(--error); }
+  .role-card .inline-callout { margin: 2px 0 3px; }
+  .role-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 14px; }
+  .role-calm { font-size: 11px; line-height: 14px; color: var(--on-secondary-container); }
+  .role-badges { display: flex; gap: 4px; flex-shrink: 0; }
   .role-title { font-size: 13px; font-weight: 500; color: var(--on-surface); }
-  .role-sub { font-size: 11px; color: var(--on-surface-variant); }
-  .role-note-line { font-size: 10.5px; color: var(--on-surface-variant); margin-top: -3px; }
+  .role-sub { font-size: 11px; line-height: 14px; color: var(--on-surface-variant); }
   .tag-chip { font-size: 10.5px; line-height: 14px; font-weight: 500; padding: 2px 7px; border-radius: 999px; white-space: nowrap; }
   .tag-chip.warn { background: var(--warning-container); color: var(--waiting); border: 1px solid rgba(255, 185, 95, 0.4); }
   .tag-chip.err { background: var(--error-container); color: var(--error); border: 1px solid rgba(255, 180, 171, 0.4); }
 
-  .role-grid { display: grid; grid-template-columns: 114px minmax(0, 1fr) 108px; gap: 7px; align-items: end; }
+  .role-grid { display: grid; grid-template-columns: 58px 108px minmax(0, 1fr) 100px; gap: 7px; align-items: center; }
+  .role-cols { padding: 5px 10px 0; }
   .field-wrap { display: flex; flex-direction: column; gap: 3px; min-width: 0; position: relative; }
   .field-label { font-size: 10.5px; color: var(--on-surface-variant); padding-left: 2px; }
   .select-btn {
-    height: 31px; width: 100%; padding: 0 9px; border-radius: 10px;
+    height: 29px; width: 100%; padding: 0 9px; border-radius: 10px;
     background: var(--dialog); border: 1px solid var(--outline);
     color: var(--on-surface); font-size: 12px;
     display: flex; align-items: center; justify-content: space-between; gap: 5px; min-width: 0;
@@ -430,7 +435,8 @@
     z-index: 25; pointer-events: none;
   }
   .show-kbd .kbd-badge { display: inline-flex; }
-  .show-kbd .kbd-host { position: relative; outline: 1px dashed rgba(56, 189, 248, 0.55); outline-offset: 1px; border-radius: 10px; }
+  .show-kbd .kbd-host { position: relative; outline: 1px dashed rgba(56, 189, 248, 0.55); outline-offset: 1px; }
+  .show-kbd .seg-ctrl { overflow: visible; }
   .show-kbd .kbd-legend { display: flex; }
   .kbd-legend {
     display: none; flex-wrap: wrap; gap: 6px; padding: 6px 9px; border-radius: 10px;
@@ -461,10 +467,10 @@
 <div class="review-bar" role="region" aria-label="設計稿狀態切換列">
   <div class="review-top">
     <div class="review-title">
-      <h1>#518 Profile 設定 — 登入與職位（修訂版）</h1>
+      <h1>#518 Profile 設定 — 登入與四個職位（第 2 版）</h1>
       <span class="rev-pill">Rusterm 0.10.0 設計稿</span>
       <span class="rev-pill">528 px 寬 · 420 / 570 / 720 高</span>
-      <span class="rev-pill amber">已依 review-518.md 修正 8 點</span>
+      <span class="rev-pill amber">第 2 版 · 尚未放上 Folio · 待核准</span>
     </div>
     <div class="review-controls">
       <div class="ctrl-group" role="group" aria-label="對話框高度">
@@ -524,13 +530,11 @@
           <h2 class="dlg-title" id="dlg-title">Profile 設定</h2>
           <span class="dlg-profile-name" id="dlg-profile-badge">Work</span>
           <span class="dlg-spacer"></span>
-          <span class="kbd-host">
+          <span>
             <button class="pill-btn compact" id="btn-add-profile">新增 Profile…</button>
-            <span class="kbd-badge">1</span>
           </span>
-          <span class="kbd-host">
+          <span>
             <button class="pill-btn compact" id="btn-compact">緊湊</button>
-            <span class="kbd-badge">2</span>
           </span>
         </div>
         <div class="dlg-sub-actions" id="dlg-sub-actions">
@@ -550,7 +554,7 @@
 
       <div class="dlg-scroll" id="dlg-scroll">
         <section class="section" aria-labelledby="sec-auth-title">
-          <div class="section-head">
+          <div class="section-head" id="auth-head">
             <span class="section-kicker" id="sec-auth-title">登入</span>
             <span class="section-desc" id="sec-auth-hint"></span>
           </div>
@@ -561,14 +565,12 @@
           <div id="trust-area"></div>
         </section>
 
-        <div class="profile-divider"></div>
-
         <section class="section" aria-labelledby="sec-roles-title">
-          <div class="section-head">
+          <div class="section-head roles-head">
             <span class="section-kicker" id="sec-roles-title">職位</span>
-            <button class="pill-btn compact outline kbd-host" id="btn-refresh-catalog">重新整理清單<span class="kbd-badge" id="kb-refresh">4</span></button>
+            <span class="section-desc">這只是預設，任何代理都能擔任任何職位。</span>
+            <button class="pill-btn compact outline" id="btn-refresh-catalog">重新整理清單</button>
           </div>
-          <p class="section-desc">這只是預設，任何代理都能擔任任何職位；執行者也會撰寫議題、文件與發行說明。變更只影響新分頁。</p>
           <div id="catalog-banner"></div>
           <div class="role-list" id="role-list"></div>
         </section>
@@ -581,9 +583,8 @@
 
       <div class="dlg-footer">
         <div class="dlg-note" id="dlg-note">變更即時儲存，只影響新分頁</div>
-        <span class="kbd-host">
+        <span>
           <button class="pill-btn outline" id="btn-close">關閉</button>
-          <span class="kbd-badge" id="kb-close">14</span>
         </span>
       </div>
 
@@ -602,10 +603,13 @@
     </thead>
     <tbody>
       <tr><td>Profile 設定</td><td><code>Profile settings</code></td><td>對話框標題</td></tr>
-      <tr><td>3 個都已登入 / 展開詳情 / 收合</td><td><code>All 3 signed in / Show details / Hide</code></td><td>全部正常時的精簡摘要列（讓 420 高看得到職位）</td></tr>
+      <tr><td>登入 · 3 個都已登入 / 展開詳情 / 收合</td><td><code>Sign-in · All 3 signed in / Show details / Hide</code></td><td>全部正常時的精簡摘要列（讓 420 高看得到職位）</td></tr>
       <tr><td>詳情</td><td><code>Details</code></td><td>展開該代理的登入資料夾路徑</td></tr>
       <tr><td>已登入 / 未登入 / 找不到程式 / 這個代理分不開帳號</td><td><code>Signed in / Not signed in / Program not found / Cannot separate accounts for this agent</code></td><td>登入狀態</td></tr>
       <tr><td>確定要登出「Work」的 agy 嗎？</td><td><code>Sign out of agy for "Work"?</code></td><td>自訂 Profile 登出二次確認</td></tr>
+      <tr><td>主控 · 統籌與問題回覆</td><td><code>Console · Coordinates and answers questions</code></td><td>預設 Claude Code、Opus、low</td></tr>
+      <tr><td>規劃者 · 看需求能否開工、寫 issue 和畫面設計</td><td><code>Planner · Checks if an issue is ready, writes issues and screen designs</code></td><td>預設 Claude Code、Opus、high</td></tr>
+      <tr><td>執行者 · 實作、測試，交出 PR／MR</td><td><code>Worker · Builds, tests and delivers a PR/MR</code></td><td>不再撰寫 issue</td></tr>
       <tr><td>審查者 · 檢查別人的變更</td><td><code>Reviewer · Checks others' changes</code></td><td>副標（不提前宣稱唯讀）</td></tr>
       <tr><td>目前仍可寫檔</td><td><code>Can still write files for now</code></td><td>審查者權限現況小字</td></tr>
       <tr><td>變更即時儲存，只影響新分頁</td><td><code>Saved automatically · new tabs only</code></td><td>底列常駐說明（無「儲存變更」按鈕）</td></tr>
@@ -676,12 +680,13 @@
 
   const ROLE_META = [
     { key: "console", title: "主控", sub: "統籌與問題回覆" },
-    { key: "worker", title: "執行者", sub: "實作、議題與文件" },
+    { key: "planner", title: "規劃者", sub: "看需求能否開工、寫 issue 和畫面設計" },
+    { key: "worker", title: "執行者", sub: "實作、測試，交出 PR／MR" },
     { key: "reviewer", title: "審查者", sub: "檢查別人的變更", note: "目前仍可寫檔" }
   ];
 
   const STATE_INFO = {
-    "default": { title: "正常已登入（精簡摘要）", desc: "三個代理都正常時，登入區預設收成一行「3 個都已登入」，在 420 px 高度下也能直接看到職位設定。點「展開詳情」可查看個別帳號操作。" },
+    "default": { title: "正常已登入（精簡摘要）", desc: "三個代理都正常時，登入區預設收成一行「3 個都已登入」，四個職位在 570 與 720 px 都完整看得到，420 px 看得到前兩個，其餘捲動。點「展開詳情」可查看個別帳號操作。" },
     "auth-expanded": { title: "展開登入詳情與路徑", desc: "點開「展開詳情」與單列「詳情」後，才顯示各代理的資料夾路徑與登入／檢查／登出按鈕；主畫面維持乾淨。" },
     "signout-confirm": { title: "登出確認（自訂 Profile）", desc: "自訂 Profile 點「登出」前須二次確認，並明確寫出只影響哪一個 Profile，不會更動其他 Profile 與系統預設帳號。Default Profile 不放 agy／Codex 的登出按鈕。" },
     "signed-out": { title: "未登入", desc: "有問題的代理會自動展開並顯示「登入」按鈕；其他已登入代理維持收合或正常顯示。" },
@@ -692,7 +697,7 @@
     "unsupported-combo": { title: "不支援的已存組合", desc: "保留原值（GPT-6.2-Sol + persistent），不靜默替換，並列出目前模型支援的強度。" },
     "role-signed-out": { title: "職位選到未登入代理", desc: "職位卡片直接提示尚未登入並附「去登入」按鈕。" },
     "dropdown-open": { title: "展開長清單選單", desc: "示範真實 `agy models` 合併強度後的 8 個模型清單，支援搜尋、自訂輸入與捲動。" },
-    "kbd-order": { title: "鍵盤導覽順序", desc: "以唯一編號標示 Tab / Shift+Tab 順序（登入區收合時路徑更短）。" },
+    "kbd-order": { title: "鍵盤導覽順序", desc: "編號由畫面上實際可按的控制項依序產生，包含自動信任與四個職位（登入區收合時路徑更短）。" },
     "trust-on-empty": { title: "自動信任：開啟（沒有專案）", desc: "開啟後若尚未在任一代理信任過專案，顯示空狀態說明；只管信任資料夾，不自動同意指令、檔案或登入。" },
     "trust-on-projects": { title: "自動信任：開啟（數個專案）", desc: "列出涵蓋的專案、信任來自哪個代理與「收回」按鈕，並清楚說明 Claude Code 與 Codex 會在各自設定各加一筆該專案、agy 不用改設定。" },
     "trust-refused": { title: "自動信任：曾被拒絕", desc: "某個專案若在任一代理被拒絕過，會維持詢問、不會自動信任。" },
@@ -722,7 +727,8 @@
 
   function cloneDefaults() {
     return {
-      console: { agent: "claude", model: "opus", effort: "high" },
+      console: { agent: "claude", model: "opus", effort: "low" },
+      planner: { agent: "claude", model: "opus", effort: "high" },
       worker: { agent: "agy", model: "gemini-helium", effort: "high" },
       reviewer: { agent: "codex", model: "gpt-6.3-astra", effort: "persistent" }
     };
@@ -900,15 +906,17 @@
       : "與其他 Profile 帳號獨立分開";
 
     let html = "";
-    if (!state.authExpanded && badKeys.length === 0) {
+    const quiet = !state.authExpanded && badKeys.length === 0;
+    document.getElementById("auth-head").style.display = quiet ? "none" : "";
+    if (quiet) {
       // All healthy -> compact single summary row (keeps Roles visible even at 420 px!)
       html = `
         <div class="auth-summary-bar">
+          <span class="trust-title">登入</span>
           <span class="status-dot done"></span>
-          <span class="auth-summary-text">3 個都已登入</span>
-          <span class="auth-summary-sub">Claude · agy · Codex</span>
+          <span class="auth-summary-sub">3 個都已登入 · Claude Code · agy · Codex</span>
           <span class="dlg-spacer"></span>
-          <button class="pill-btn compact outline kbd-host" data-act="toggle-auth-exp">展開詳情<span class="kbd-badge">3</span></button>
+          <button class="pill-btn compact outline" data-act="toggle-auth-exp">展開詳情</button>
         </div>
       `;
     } else if (!state.authExpanded && badKeys.length > 0 && okCount > 0) {
@@ -921,7 +929,7 @@
             <span class="status-dot done"></span>
             <span class="auth-summary-sub">${okCount} 個已登入（${esc(okNames)}）</span>
             <span class="dlg-spacer"></span>
-            <button class="pill-btn compact outline kbd-host" data-act="toggle-auth-exp">展開全部<span class="kbd-badge">3</span></button>
+            <button class="pill-btn compact outline" data-act="toggle-auth-exp">展開全部</button>
           </div>
         </div>
       `;
@@ -949,8 +957,8 @@
 
   function renderRoles() {
     const list = document.getElementById("role-list");
-    const kbdBase = 5;
-    list.innerHTML = ROLE_META.map((meta, idx) => {
+    const cols = `<div class="role-grid role-cols" aria-hidden="true"><span></span><span class="field-label">代理</span><span class="field-label">模型</span><span class="field-label">強度</span></div>`;
+    list.innerHTML = cols + ROLE_META.map(meta => {
       const r = state.roles[meta.key];
       const cat = CATALOG[r.agent];
       const authState = state.auth[r.agent];
@@ -971,8 +979,8 @@
         cardCls = "is-warn"; badges.push(`<span class="tag-chip warn">分不開帳號</span>`);
         callouts.push(`<div class="inline-callout warn"><span class="callout-icon">!</span><span>無法為 ${esc(cat.name)} 分隔帳號，不會改用其他帳號。</span></div>`);
       } else if (isSignedOutRole) {
-        cardCls = "is-warn"; badges.push(`<span class="tag-chip warn">尚未登入</span>`);
-        callouts.push(`<div class="inline-callout warn"><span class="callout-icon">!</span><span style="flex:1;">${esc(cat.name)} 尚未登入，開新分頁前請先登入。</span><button class="pill-btn compact primary" data-act="jump-login" data-agent="${r.agent}">去登入</button></div>`);
+        cardCls = "is-warn";
+        badges.push(`<button class="tag-chip warn" data-act="jump-login" data-agent="${r.agent}">${esc(cat.name)} 尚未登入 · 去登入</button>`);
       }
       if (isCustomModel) {
         if (!cardCls) cardCls = "is-warn";
@@ -984,47 +992,36 @@
         callouts.push(`<div class="inline-callout err"><span class="callout-icon">!</span><span>已存的組合不再支援：<code>${esc(modelObj.label)}</code> 不支援 <code>${esc(r.effort)}</code>（支援：${esc(modelObj.efforts.join(" / "))}）。已保留原值。</span></div>`);
       }
       if (isPersistentCodex) {
-        callouts.push(`<div class="inline-callout calm"><span class="callout-icon">i</span><span><code>persistent</code> 會維持長時間忙碌，新訊息會先排隊等這輪結束。</span></div>`);
+        callouts.push(`<div class="role-calm"><code>persistent</code> 會維持長時間忙碌，新訊息會先排隊等這輪結束。</div>`);
       }
 
       const openHere = state.openDropdown && state.openDropdown.roleKey === meta.key ? state.openDropdown : null;
-      const kb = kbdBase + idx * 3;
       const modelLabel = modelObj ? modelObj.label : r.model;
-      const effortDisplay = effortsUnknown ? "預設" : `${r.effort}${unsupportedEffort ? " ⚠" : ""}`;
+      const effortDisplay = effortsUnknown ? "預設" : r.effort;
 
       return `
         <div class="role-card ${cardCls}" data-role="${meta.key}">
-          <div class="role-top">
-            <div class="role-title-wrap">
-              <span class="role-title">${meta.title}</span>
-              <span class="role-sub">${meta.sub}</span>
-            </div>
-            <div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">${badges.join("")}</div>
-          </div>
-          ${meta.note ? `<div class="role-note-line">${esc(meta.note)}</div>` : ""}
-
           <div class="role-grid">
-            <div class="field-wrap kbd-host">
-              <span class="field-label">代理</span>
-              <button class="select-btn ${openHere?.field === "agent" ? "is-open" : ""} ${isSignedOutRole || isMissingCliRole ? "is-warn" : ""}" data-dd="${meta.key}:agent">
+            <span class="role-title">${meta.title}</span>
+            <div class="field-wrap">
+              <button class="select-btn ${openHere?.field === "agent" ? "is-open" : ""} ${isSignedOutRole || isMissingCliRole ? "is-warn" : ""}" aria-label="${meta.title}的代理" data-dd="${meta.key}:agent">
                 <span class="select-val">${esc(cat.name)}</span><span class="select-caret">▾</span>
               </button>
-              <span class="kbd-badge">${kb}</span>
             </div>
-            <div class="field-wrap kbd-host">
-              <span class="field-label">模型</span>
-              <button class="select-btn ${openHere?.field === "model" ? "is-open" : ""} ${isCustomModel ? "is-warn" : ""}" data-dd="${meta.key}:model">
-                <span class="select-val">${esc(modelLabel)}${isCustomModel ? " · 未驗證" : ""}</span><span class="select-caret">▾</span>
+            <div class="field-wrap">
+              <button class="select-btn ${openHere?.field === "model" ? "is-open" : ""} ${isCustomModel ? "is-warn" : ""}" aria-label="${meta.title}的模型" data-dd="${meta.key}:model">
+                <span class="select-val">${esc(modelLabel)}</span><span class="select-caret">▾</span>
               </button>
-              <span class="kbd-badge">${kb + 1}</span>
             </div>
-            <div class="field-wrap kbd-host">
-              <span class="field-label">強度</span>
-              <button class="select-btn ${openHere?.field === "effort" ? "is-open" : ""} ${unsupportedEffort ? "is-err" : ""}" data-dd="${meta.key}:effort" ${effortsUnknown ? "disabled" : ""}>
+            <div class="field-wrap">
+              <button class="select-btn ${openHere?.field === "effort" ? "is-open" : ""} ${unsupportedEffort ? "is-err" : ""}" aria-label="${meta.title}的強度" data-dd="${meta.key}:effort" ${effortsUnknown ? "disabled" : ""}>
                 <span class="select-val">${esc(effortDisplay)}</span><span class="select-caret">▾</span>
               </button>
-              <span class="kbd-badge">${kb + 2}</span>
             </div>
+          </div>
+          <div class="role-foot">
+            <span class="role-sub">${meta.sub}${meta.note ? ` · ${esc(meta.note)}` : ""}</span>
+            <span class="role-badges">${badges.join("")}</span>
           </div>
           ${openHere ? renderInlineDropdown(meta.key, openHere, r, cat, modelObj) : ""}
           ${callouts.join("")}
@@ -1189,6 +1186,17 @@
     renderCatalogBanner();
     renderRoles();
     renderConfirmModal();
+
+    // Numbers follow the real Tab order: every enabled control of the dialog.
+    dlg.querySelectorAll(".kbd-badge").forEach(b => b.remove());
+    dlg.querySelectorAll(".kbd-host").forEach(b => b.classList.remove("kbd-host"));
+    if (state.showKbd) {
+      const controls = [...dlg.querySelectorAll("button:not(:disabled), input")].filter(c => c.offsetParent);
+      controls.forEach((c, i) => {
+        c.classList.add("kbd-host");
+        if (c.tagName === "BUTTON") c.insertAdjacentHTML("beforeend", `<span class="kbd-badge">${i + 1}</span>`);
+      });
+    }
 
     const noteEl = document.getElementById("dlg-note");
     noteEl.className = "dlg-note" + (state.footerNote.kind ? ` ${state.footerNote.kind}` : "");
