@@ -195,6 +195,7 @@ a terminal.
 - An allowed command of Codex runs outside of its sandbox.
 - `agy` and Codex compare the start of a command, so trailing flags (`git push origin x --force`), single-tag pushes (`refs/tags/...`, `tag ...`), `--force-with-lease=<value>`, and `cargo +<toolchain> publish` are not caught there.
 - `rusterm tty` and `rusterm tab open --cmd` can start any program, so an allowed `rusterm` goes around the list. They stay allowed in the first version; the output says so.
+- After a crash between saving the manifest and writing the settings file, a rule that the user adds alone with the same text before the first `--undo` is taken for a rule of Rusterm.
 - The rules guard against mistakes. They are not a security boundary.
 - Tabs of `agy` and Codex have to be started again.
 
