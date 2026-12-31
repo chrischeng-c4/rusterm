@@ -134,7 +134,9 @@ pub(super) fn has_box(agent: &Agent, now: &Now) -> bool {
 }
 
 /// Whether `agent` is still the foreground process of `tab`, rather than a
-/// shell that kept an earlier report and screen.
+/// shell that kept an earlier report and screen. When the foreground process
+/// cannot be named (`in_front` is `None`), fail closed unless a matching
+/// non-shell `status.job` proves the same job is still in front.
 fn same_front_agent(agent: &Agent, tab: &mut dyn Tab, now: &Now) -> bool {
     if now.exit.is_some() || !agent.reports(now) || tab.at_prompt() {
         return false;
@@ -146,7 +148,7 @@ fn same_front_agent(agent: &Agent, tab: &mut dyn Tab, now: &Now) -> bool {
     }
     match tab.in_front() {
         Some(front) => front.program == agent.program || tab.wrapped(),
-        None => true,
+        None => matches!((other, job), (Some(of), Some(front)) if of == front && front != 0),
     }
 }
 

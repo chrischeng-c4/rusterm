@@ -58,7 +58,7 @@ impl AgyTab {
             no_paste: false,
             during: None,
             pauses: 0,
-            in_front: false,
+            in_front: true,
             job: 0,
             old_rustermd: false,
             at: Vec::new(),
@@ -666,6 +666,83 @@ fn no_enter_when_agy_exits_to_shell_before_enter() {
     let enters = tab.writes.iter().filter(|w| *w == ENTER).count();
     assert_eq!(enters, 0, "{:?}", tab.writes);
     assert!(tab.agy.sent.is_empty());
+}
+
+/// Review-2 item 2: on an old `rustermd` (`status.job == None`), if `agy` exits
+/// and the foreground job returns to the shell (0), neither paste nor Enter may
+/// be sent even when the stale report and box stay on screen.
+#[test]
+fn no_paste_when_agy_exits_to_shell_on_old_rustermd() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.old_rustermd = true;
+    tab.in_front = true;
+    tab.job = 0;
+    tab.during = Some(|tab, pause| {
+        if pause == 1 {
+            tab.in_front = false;
+            tab.job = 0;
+        }
+    });
+    let message = Message {
+        whom: For::Agent(Program::Agy),
+        ..tab.message("secret")
+    };
+    refused(&mut tab, &message, Why::Ended);
+}
+
+#[test]
+fn no_enter_when_agy_exits_to_shell_on_old_rustermd() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.old_rustermd = true;
+    tab.in_front = true;
+    tab.job = 0;
+    tab.during = Some(|tab, _| {
+        if tab.writes.len() == 1 {
+            tab.in_front = false;
+            tab.job = 0;
+        }
+    });
+    let message = Message {
+        whom: For::Agent(Program::Agy),
+        ..tab.message("secret")
+    };
+    assert_eq!(try_now(&mut tab, &message), not(Why::Ended));
+    let enters = tab.writes.iter().filter(|w| *w == ENTER).count();
+    assert_eq!(enters, 0, "{:?}", tab.writes);
+    assert!(tab.agy.sent.is_empty());
+}
+
+#[test]
+fn old_rustermd_still_delivers_while_agy_is_in_front() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.old_rustermd = true;
+    tab.in_front = true;
+    tab.job = 0;
+    let message = Message {
+        whom: For::Agent(Program::Agy),
+        ..tab.message("still here")
+    };
+    assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
+    assert_eq!(tab.agy.sent, ["still here"]);
+}
+
+/// Review-2 item 3: a message tagged for `agy` (or `codex`) must never take the
+/// Claude path if the tab switches to Claude Code on a look or retry.
+#[test]
+fn a_message_for_agy_or_codex_never_enters_claude_path() {
+    for program in [Program::Agy, Program::Codex] {
+        let mut tab = AgyTab::new(FakeAgy::default());
+        let claude_screen = "\x1b]7501;state=idle:app=claude-code\x07\x1b[?2004h\
+            \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\r\n\u{276f} \r\n\
+            \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\x1b[2;3H";
+        tab.screen = Some(claude_screen.to_owned());
+        let message = Message {
+            whom: For::Agent(program),
+            ..tab.message("wrong agent")
+        };
+        assert_eq!(try_now(&mut tab, &message), not(Why::Ended), "{program:?}");
+        assert!(tab.writes.is_empty(), "{program:?}: {:?}", tab.writes);
+    }
 }
 
 #[test]

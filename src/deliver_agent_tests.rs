@@ -39,7 +39,7 @@ impl CodexTab {
             time: Instant::now(),
             writes: Vec::new(),
             screen: None,
-            in_front: false,
+            in_front: true,
             old_rustermd: false,
             wrapped: false,
             job: 0,

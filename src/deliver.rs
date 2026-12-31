@@ -175,6 +175,11 @@ impl For {
     pub(crate) fn allows_agent(self, program: Program) -> bool {
         self == Self::Anyone || self == Self::Agent(program)
     }
+
+    /// Whether this message may be delivered to Claude Code.
+    pub(crate) fn allows_claude(self) -> bool {
+        matches!(self, Self::Anyone | Self::Claude | Self::ClaudeKeys { .. })
+    }
 }
 
 /// What became of a draft in the box.
@@ -702,6 +707,25 @@ fn attempt(
     let mut now = tab.look()?;
     let mut missing = false;
     meet_any(tab, message, &now);
+    if now.exit.is_some() {
+        return Ok(Err(Why::Ended));
+    }
+    // Check recipient compatibility on every attempt/retry before entering any
+    // agent-specific path.
+    if now.is_claude_code() && !message.whom.allows_claude() {
+        return Ok(Err(Why::Ended));
+    }
+    if let Some(expected) = message.whom.agent() {
+        if agent::of(tab.agents(), &now).is_some_and(|a| a.program != expected) {
+            return Ok(Err(Why::Ended));
+        }
+    }
+    if !matches!(message.whom, For::Anyone)
+        && message.whom.agent().is_none()
+        && agent::of(tab.agents(), &now).is_some()
+    {
+        return Ok(Err(Why::Ended));
+    }
     let text = message.text.replace(['\x1b', '\x03'], "");
     if now.exit.is_none() && now.is_claude_code() {
         if text.trim().is_empty() {
@@ -769,6 +793,9 @@ fn attempt(
             return agent::attempt(agent, tab, message, &text, &now, course);
         }
         return as_before(tab, message, &now, course);
+    }
+    if !message.whom.allows_claude() {
+        return Ok(Err(Why::Ended));
     }
     let Some(found) = input_box::read(&now.screen).filter(|_| now.screen.bracketed_paste) else {
         if tab.at_prompt() {
