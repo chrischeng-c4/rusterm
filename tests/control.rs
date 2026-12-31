@@ -2612,3 +2612,87 @@ fn profile_roles_managed_caller_cannot_edit_other_profile() {
         .unwrap_err();
     assert!(err.contains("own profile"), "{err}");
 }
+
+#[test]
+fn review_point_2_profile_roles_rejects_non_string_profile() {
+    let mut win = ControlWindow::open("roles-bad-profile", None);
+    let err = win
+        .rpc("profile.roles", json!({"profile": 1}))
+        .unwrap_err();
+    assert!(err.contains("string"), "{err}");
+
+    let err = win
+        .rpc(
+            "profile.roles",
+            json!({"profile": true, "action": "set", "role": "worker", "agent": "claude"}),
+        )
+        .unwrap_err();
+    assert!(err.contains("string"), "{err}");
+
+    let err = win
+        .rpc("profile.roles", json!({"action": 1}))
+        .unwrap_err();
+    assert!(err.contains("string"), "{err}");
+}
+
+#[test]
+fn review_point_10_cross_profile_role_write_is_refused_and_leaves_other_profile_intact() {
+    let mut win = ControlWindow::open("roles-cross-write", None);
+    let default_id = win.rpc_ok("profile.current", json!({}))["profile_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first_tab = win.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"].clone();
+    let caller = json!({"session_id": first_tab, "profile_id": default_id});
+
+    // Create a second profile ("Work") through the real UI switcher.
+    click(&mut win, "profile-menu-button");
+    click(&mut win, "profile-add");
+    win.harness
+        .runtime_mut()
+        .dispatch(surface_app::Event::Text("Work".into()))
+        .unwrap();
+    win.harness.draw();
+    click(&mut win, "profile-confirm");
+    click(&mut win, "profile-close");
+    let work_id = win.rpc_ok("profile.current", json!({}))["profile_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(default_id, work_id);
+
+    // Managed caller from Default attempts to mutate Work's roles -> refused.
+    let err = win
+        .rpc(
+            "profile.roles",
+            json!({
+                "_caller": caller,
+                "profile": "Work",
+                "action": "set",
+                "role": "worker",
+                "agent": "codex"
+            }),
+        )
+        .unwrap_err();
+    assert!(err.contains("own profile"), "{err}");
+
+    // Work's roles must remain at built-in defaults.
+    let work_roles = win.rpc_ok("profile.roles", json!({"profile": work_id}));
+    assert_eq!(work_roles["roles"]["worker"]["agent"], "agy");
+    assert_eq!(work_roles["roles"]["worker"]["source"], "default");
+
+    // External caller pinning `profile_id` targets the pinned profile even when
+    // another profile is currently selected.
+    win.rpc_ok(
+        "profile.roles",
+        json!({"profile": default_id, "action": "set", "role": "worker", "agent": "claude"}),
+    );
+    let pinned_ws = win.rpc_ok("workspace.list", json!({"profile_id": default_id}));
+    assert!(pinned_ws["workspaces"].is_array());
+    assert!(win
+        .rpc("workspace.list", json!({"profile_id": 123}))
+        .is_err());
+    assert!(win
+        .rpc("workspace.list", json!({"profile_id": "unknown-id"}))
+        .is_err());
+}

@@ -1117,6 +1117,36 @@ mod tests {
             serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(future_back["profile"]["roles"], future["profile"]["roles"]);
 
+        // Explicit `"roles": null` warns, never quarantines, and preserves `null` on save.
+        let explicit_null = serde_json::json!({
+            "version": 2,
+            "profile": {
+                "id": "default",
+                "name": "Default",
+                "roles": null
+            },
+            "selected": 0,
+            "workspaces": [{
+                "name": "home",
+                "folder": "/tmp",
+                "selected": 0,
+                "tabs": [{ "folder": "/tmp" }]
+            }]
+        });
+        fs::write(&file, explicit_null.to_string()).unwrap();
+        let Loaded::Saved(loaded_null) = load(&file) else {
+            panic!("explicit null roles must never quarantine workspaces.json");
+        };
+        assert!(!loaded_null.active.profile.roles.warnings().is_empty());
+        write(&file, &loaded_null).unwrap();
+        let null_back: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            null_back["profile"].get("roles"),
+            Some(&serde_json::Value::Null),
+            "{null_back}"
+        );
+
         fs::remove_dir_all(folder).unwrap();
     }
 }

@@ -165,11 +165,17 @@ fn old_rusterm_shape_reads_new_roles_and_future_auth_fields_without_error() {
     encoded["agy_auth"] = json!({"source": "oauth"});
     encoded["codex_auth"] = json!({"home": "profile-codex"});
 
+    // Older Rusterm ignores unknown fields when reading, but drops `roles` on its next save.
     let old: OldProfile = serde_json::from_value(encoded.clone()).expect("old shape reads");
     assert_eq!(old.id, "default");
     assert_eq!(old.name, "Default");
+    let old_saved_back = serde_json::to_value(&old).unwrap();
+    assert!(
+        old_saved_back.get("roles").is_none(),
+        "older versions drop unknown fields on save: {old_saved_back}"
+    );
 
-    // Round-trip through new Profile preserves `roles` verbatim.
+    // Round-trip through new Profile preserves `roles` and sibling fields verbatim.
     let round_tripped: Profile = serde_json::from_value(encoded.clone()).unwrap();
     let again = serde_json::to_value(&round_tripped).unwrap();
     assert_eq!(again["roles"], encoded["roles"]);
@@ -624,4 +630,151 @@ fn agent_catalog_check_syntax_matches_validate_and_cli_availability_uses_lookup(
     let bin = dir.join("bin/codex");
     script(&bin, "exit 0");
     assert!(agent_catalog::lookup_program("codex", env.path.as_deref(), None, None).is_some());
+}
+
+#[test]
+fn review_point_3_lookup_program_rejects_missing_or_non_exec_claude_program() {
+    let dir = Dir::new();
+    let path_bin = dir.join("bin/claude");
+    script(&path_bin, "exit 0");
+    let path = OsString::from(dir.join("bin"));
+
+    // Non-existent RUSTERM_CLAUDE must return None (must not claim launchable or fall back).
+    let missing = dir.join("own/missing-claude");
+    assert_eq!(
+        agent_catalog::lookup_program("claude", Some(&path), Some("oauth"), Some(&missing)),
+        None
+    );
+
+    // Non-executable RUSTERM_CLAUDE must also return None.
+    let non_exec = dir.join("own/non-exec-claude");
+    fs::create_dir_all(non_exec.parent().unwrap()).unwrap();
+    fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        agent_catalog::lookup_program("claude", Some(&path), Some("api_key"), Some(&non_exec)),
+        None
+    );
+}
+
+#[test]
+fn review_point_4_misspelled_and_unknown_fields_warn_and_refuse_missing_agent() {
+    let raw = json!({
+        "worker": { "agnt": "codex" },
+        "console": { "agent": "claude", "model": "sonnet", "auth_slot": "future" }
+    });
+    let parsed: RoleDefaults = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), raw);
+
+    let warnings = parsed.warnings();
+    assert!(
+        warnings.iter().any(|w| w.contains("agnt")),
+        "misspelled field must warn: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("auth_slot")),
+        "unrecognized field must warn: {warnings:?}"
+    );
+
+    // Missing `agent` with misspelled `agnt` must stop instead of falling back to `agy`.
+    let err = resolve_role(&parsed, AgentRole::Worker, &RoleFlags::default())
+        .expect_err("misspelled agnt must not silently launch agy");
+    assert!(err.contains("agent"), "{err}");
+    assert!(
+        parsed.describe()["worker"]["invalid"].as_bool() == Some(true),
+        "{}",
+        parsed.describe()
+    );
+    assert!(
+        parsed.describe()["console"]["warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("auth_slot")),
+        "{}",
+        parsed.describe()
+    );
+}
+
+#[test]
+fn review_point_5_invalid_field_with_same_agent_reports_error_instead_of_dropping_model() {
+    let raw = json!({
+        "worker": {
+            "agent": "agy",
+            "model": "gemini-4-neon",
+            "effort": 7
+        }
+    });
+    let parsed: RoleDefaults = serde_json::from_value(raw).unwrap();
+    let err = resolve_role(
+        &parsed,
+        AgentRole::Worker,
+        &RoleFlags {
+            agent: Some("agy".into()),
+            ..Default::default()
+        },
+    )
+    .expect_err("same --agent must report invalid effort instead of dropping model");
+    assert!(err.contains("effort"), "{err}");
+
+    // Same check via `profile.current` describe JSON.
+    let reply = json!({ "roles": parsed.describe() });
+    let err = resolve_from_profile_json(
+        AgentRole::Worker,
+        &reply,
+        &RoleFlags {
+            agent: Some("agy".into()),
+            ..Default::default()
+        },
+    )
+    .expect_err("same --agent via profile.current must report error");
+    assert!(err.contains("effort"), "{err}");
+
+    // Switching to a *different* --agent still drops the broken entry and recovers cleanly.
+    let recovered = resolve_role(
+        &parsed,
+        AgentRole::Worker,
+        &RoleFlags {
+            agent: Some("claude".into()),
+            ..Default::default()
+        },
+    )
+    .expect("different --agent drops prior broken model/effort");
+    assert_eq!(recovered.agent, "claude");
+    assert_eq!(recovered.model, None);
+    assert_eq!(recovered.effort, None);
+}
+
+#[test]
+fn review_point_6_null_and_string_roles_warn_preserve_and_reset_recovers() {
+    // Explicit `"roles": null` warns, is NOT empty, preserves null on serialize, and refuses launch.
+    let null_val: RoleDefaults = serde_json::from_value(Value::Null).unwrap();
+    assert!(!null_val.is_empty(), "explicit null must be preserved");
+    assert!(null_val.is_malformed());
+    assert!(!null_val.warnings().is_empty());
+    assert_eq!(serde_json::to_value(&null_val).unwrap(), Value::Null);
+    assert!(resolve_role(&null_val, AgentRole::Console, &RoleFlags::default()).is_err());
+
+    // `profile.current` with `"roles_raw": null` also refuses launch.
+    let reply = json!({
+        "roles": null_val.describe(),
+        "roles_raw": null
+    });
+    assert!(resolve_from_profile_json(AgentRole::Console, &reply, &RoleFlags::default()).is_err());
+
+    // `reset` recovers both `null` and string malformed values so `set` works again.
+    let mut bad_str: RoleDefaults = serde_json::from_value(json!("oops")).unwrap();
+    assert!(bad_str.is_malformed());
+    bad_str.reset(AgentRole::Worker);
+    assert!(!bad_str.is_malformed());
+    assert!(bad_str.is_empty());
+    bad_str
+        .set(AgentRole::Worker, "claude", Some("sonnet"), Some("high"))
+        .expect("set must work after reset");
+
+    let mut bad_null: RoleDefaults = serde_json::from_value(Value::Null).unwrap();
+    bad_null.reset(AgentRole::Console);
+    assert!(!bad_null.is_malformed());
+    assert!(bad_null.is_empty());
+    bad_null
+        .set(AgentRole::Console, "claude", Some("opus"), Some("high"))
+        .expect("set must work after resetting null");
 }

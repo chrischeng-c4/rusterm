@@ -20,7 +20,8 @@ Every supported agent (`claude`, `agy`, `codex`) can fill any role. These are de
 - Future workspace-level overrides can add the same optional `roles` field on `SavedWorkspace` without bumping the `workspaces.json` version.
 - Future per-profile sign-in bindings for `agy` ([#427](https://github.com/chrischeng-c4/rusterm/issues/427)) and `codex` ([#536](https://github.com/chrischeng-c4/rusterm/issues/536)) live alongside `roles` as optional fields on `Profile`; neither is implemented in this change.
 - Hive configuration (`src/hive/config.rs`) and `console_tab_id` ([#499](https://github.com/chrischeng-c4/rusterm/issues/499)) remain completely separate.
-- `roles` is preserved as raw JSON values inside `RoleDefaults`. Old v1/v2 files without `roles` load cleanly with built-in defaults. Unrecognized role names, extra fields inside role objects, invalid agent/model/effort strings, and non-object `roles` values emit a warning on load and **never** quarantine `workspaces.json`, never drop the raw value on round-trip, and never silently substitute a different agent.
+- `roles` is preserved as raw JSON values inside `RoleDefaults`. Old v1/v2 files without `roles` load cleanly with built-in defaults. Unrecognized role names, extra fields inside role objects, invalid agent/model/effort strings, explicit `null`, and non-object `roles` values emit a warning on load and **never** quarantine `workspaces.json`, never drop the raw value on round-trip, and never silently substitute a different agent.
+- **Downgrade risk**: older versions of Rusterm (before [#519](https://github.com/chrischeng-c4/rusterm/issues/519)) ignore `roles` when loading `workspaces.json` (so they do not crash or quarantine the file), **but they drop `roles` (and any unknown fields) the next time they save `workspaces.json`**.
 - Changes to role defaults affect new tabs only. Running tabs are never modified or interrupted.
 
 ## Precedence and validation
@@ -48,7 +49,7 @@ rusterm profile roles reset <console|worker|reviewer> [--profile <name-or-id>] [
 - `profile.roles` (read-only when no `action` is supplied) returns the profile's roles and any warnings.
 - `profile roles set` validates `(agent, model, effort)` through `agent_catalog::validate` in the CLI before sending `profile.roles` (`action: "set"`) over the control socket; the server performs syntax validation via `agent_catalog::check_syntax` without blocking the UI thread.
 - `profile roles reset` removes the saved override for that role so it falls back to the built-in default.
-- Updating role defaults is **user-only**: only run `set` or `reset` when the user explicitly asks to change defaults. Bundled agent skills and MCP tools do not offer or instruct autonomous role-default edits.
+- Updating role defaults via `rusterm profile roles set|reset` is an **instruction for agents**, not a permission boundary: Rusterm cannot reliably distinguish an agent running a shell command inside a tab from a user typing the command. Bundled agent skills instruct agents not to edit defaults, and MCP intentionally exposes no role-mutation tool.
 - Managed callers inside a tab may only inspect or update their own profile; passing `--profile` for another profile is refused.
 
 ## Launch syntax

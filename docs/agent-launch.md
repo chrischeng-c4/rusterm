@@ -63,7 +63,8 @@ Ordinary `tab open` / `rusterm_open_tab` without `--agent` (including raw `--cmd
 
 ### Existing-directory `cwd` resolution (`#494`)
 
-- `--cwd <dir>` is required whenever `--agent` is set; `--cmd`, `--reuse` (`reuse_existing: true`), `--worktree`, `--branch`, and `--base` are refused before any RPC, as are `--model`/`--effort`/`--prompt`/`--prompt-file` without `--agent`.
+- `--cwd <dir>` is required whenever `--agent` or `--role` is set; `--cmd`, `--reuse` (`reuse_existing: true`), `--worktree`, `--branch`, and `--base` are refused before any RPC, as are `--model`/`--effort`/`--prompt`/`--prompt-file` without `--agent` or `--role`.
+- Pure offline checks (flag syntax, `--cwd` validity and existence for absolute/`~` paths, `--session-name`, `--prompt`/`--prompt-file`) run before querying `profile.current`, running `git`, or calling `tab.open`.
 - Absolute (`/...`) and tilde (`~`, `~/...`) paths are validated locally via `expand_dir_path` before any RPC (`~//tmp` stays under `$HOME`, never `/tmp`; raw or symlink-resolved paths with leading/trailing whitespace are rejected so `tab.open` cannot trim them into a sibling folder).
 - Relative paths skip `workspace.list` and go directly to `tab.open` in a single RPC, so the window selects the workspace once (preserving integer index vs. string name and avoiding focus/sort races) and resolves against `workspace.folder.or(HOME)`. `OpenedAgentTab.cwd` records the canonical `path` returned by `tab.open`. Leading/trailing whitespace on the raw relative `cwd` is rejected before the RPC.
 
