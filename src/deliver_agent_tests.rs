@@ -27,6 +27,8 @@ struct CodexTab {
     wrapped: bool,
     /// The job in front: 0 is the one that the stand-in reports from.
     job: u32,
+    /// Optional explicit foreground classification override.
+    front: Option<agent::Front>,
 }
 
 impl CodexTab {
@@ -43,6 +45,7 @@ impl CodexTab {
             old_rustermd: false,
             wrapped: false,
             job: 0,
+            front: None,
         }
     }
 
@@ -116,6 +119,15 @@ impl Tab for CodexTab {
     fn in_front(&mut self) -> Option<&'static Agent> {
         let codex = |agent: &&Agent| agent.program == Program::Codex;
         self.agents.iter().find(codex).filter(|_| self.in_front)
+    }
+    fn front(&mut self) -> agent::Front {
+        if let Some(front) = self.front {
+            front
+        } else if self.in_front {
+            agent::Front::Agent(Program::Codex)
+        } else {
+            agent::Front::Other
+        }
     }
 }
 
@@ -447,4 +459,132 @@ fn a_page_over_the_box_gets_nothing() {
     });
     assert_eq!(tab.send("hi"), not(Why::NoBox));
     assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+}
+
+#[test]
+fn a_message_for_codex_reuses_the_shared_agent_target_rule() {
+    let mut tab = CodexTab::new(FakeCodex::default());
+    let message = Message {
+        text: "hi".into(),
+        paste: false,
+        call: Call::default(),
+        came: tab.time,
+        whom: For::Agent(Program::Codex),
+        met: Met::default(),
+    };
+    assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
+    assert_eq!(tab.codex.sent, ["hi"]);
+
+    let mut tab = CodexTab::new(FakeCodex::default());
+    let message = Message {
+        text: "hi".into(),
+        paste: false,
+        call: Call::default(),
+        came: tab.time,
+        whom: For::Agent(Program::Agy),
+        met: Met::default(),
+    };
+    assert_eq!(try_now(&mut tab, &message), not(Why::Ended));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+
+    let mut tab = CodexTab::new(FakeCodex::default());
+    let until = tab.now() + Duration::from_secs(1);
+    assert_eq!(
+        outlived(&mut tab, For::Agent(Program::Codex), true, until),
+        Ok(())
+    );
+    let mut tab = CodexTab::new(FakeCodex::default());
+    tab.job = 77;
+    let until = tab.now() + Duration::from_secs(1);
+    assert_eq!(
+        outlived(&mut tab, For::Agent(Program::Codex), false, until),
+        Err(Why::Ended)
+    );
+}
+
+#[test]
+fn codex_front_rules_refuse_shell_unknown_and_wrong_agent_but_allow_other() {
+    for front in [
+        agent::Front::Shell,
+        agent::Front::Unknown,
+        agent::Front::Agent(Program::Agy),
+    ] {
+        let mut tab = CodexTab::new(FakeCodex::default());
+        tab.front = Some(front);
+        let message = Message {
+            text: "hi".into(),
+            paste: false,
+            call: Call::default(),
+            came: tab.time,
+            whom: For::Agent(Program::Codex),
+            met: Met::default(),
+        };
+        assert_eq!(try_now(&mut tab, &message), not(Why::Ended), "{front:?}");
+        assert!(tab.writes.is_empty(), "{front:?}: {:?}", tab.writes);
+    }
+
+    // Unrecognized non-shell foreground process sends when report, job, and box are valid.
+    let mut tab = CodexTab::new(FakeCodex::default());
+    tab.front = Some(agent::Front::Other);
+    let message = Message {
+        text: "hi".into(),
+        paste: false,
+        call: Call::default(),
+        came: tab.time,
+        whom: For::Agent(Program::Codex),
+        met: Met::default(),
+    };
+    assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
+    assert_eq!(tab.codex.sent, ["hi"]);
+
+    // Without `status.job` (old `rustermd`), held texts (`For::Agent`) are
+    // refused under `Front::Other`, while normal messages (`For::Anyone`) keep
+    // `main`'s behavior and still send when the report and box are valid.
+    let mut tab = CodexTab::new(FakeCodex::default());
+    tab.old_rustermd = true;
+    tab.front = Some(agent::Front::Other);
+    let message = Message {
+        text: "hi".into(),
+        paste: false,
+        call: Call::default(),
+        came: tab.time,
+        whom: For::Agent(Program::Codex),
+        met: Met::default(),
+    };
+    assert_eq!(try_now(&mut tab, &message), not(Why::Ended));
+    assert!(tab.writes.is_empty());
+
+    let mut tab = CodexTab::new(FakeCodex::default());
+    tab.old_rustermd = true;
+    tab.front = Some(agent::Front::Other);
+    assert_eq!(tab.send("normal old rustermd"), Answer::Sent(Draft::None));
+    assert_eq!(tab.codex.sent, ["normal old rustermd"]);
+
+    // Recognized Codex in front succeeds with and without `status.job`.
+    for old_rustermd in [false, true] {
+        let mut tab = CodexTab::new(FakeCodex::default());
+        tab.in_front = true;
+        tab.old_rustermd = old_rustermd;
+        let message = Message {
+            text: "hi".into(),
+            paste: false,
+            call: Call::default(),
+            came: tab.time,
+            whom: For::Agent(Program::Codex),
+            met: Met::default(),
+        };
+        assert_eq!(
+            try_now(&mut tab, &message),
+            Answer::Sent(Draft::None),
+            "old_rustermd={old_rustermd}"
+        );
+        assert_eq!(tab.codex.sent, ["hi"]);
+    }
+
+    // When the box cannot be read under an unrecognized non-shell, it waits (`Why::NoBox`).
+    let mut tab = CodexTab::new(FakeCodex::default());
+    tab.front = Some(agent::Front::Other);
+    tab.screen = Some("\x1b[?2004h\x1b]7501;app=codex:state=idle\x07> ".into());
+    assert_eq!(tab.send("hi"), not(Why::NoBox));
+    assert!(tab.writes.is_empty());
 }

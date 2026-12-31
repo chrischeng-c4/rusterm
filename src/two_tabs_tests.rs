@@ -330,6 +330,7 @@ fn a_resume_that_another_tab_was_first_with_names_it_under_the_new_id() {
             binding: h.profile.binding(),
             places: home.places(),
             input_seq: 0,
+            user_keys: 0,
             seen: Some("x".to_owned()),
             look: Look::First {
                 tab: Box::new(tab(Some("x"), None)),

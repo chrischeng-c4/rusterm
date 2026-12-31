@@ -853,6 +853,7 @@ fn the_answer_of_a_resume_waits_for_the_ids() {
         binding: binding(DEFAULT),
         places: home.places(),
         input_seq: 0,
+        user_keys: 0,
         seen: None,
         look: crate::resume_once::Look::First {
             tab: Box::new(tab(None, Some("x"))),
@@ -891,6 +892,7 @@ fn an_answer_of_a_resume_that_is_gone_stops_nothing() {
             binding: binding(DEFAULT),
             places: home.places(),
             input_seq: 0,
+            user_keys: 0,
             seen: None,
             look: crate::resume_once::Look::First {
                 tab: Box::new(tab(None, Some("x"))),

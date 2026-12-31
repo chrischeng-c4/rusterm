@@ -2021,6 +2021,7 @@ fn a_text_that_is_sent_while_the_conversation_is_watched_stops_the_line() {
         binding: shown.profile.binding(),
         places: crate::resume_guard::Places::current(),
         input_seq: shell.user_input_seq(),
+        user_keys: shell.user_keys(),
         seen: Some("x".to_owned()),
         look: Look::First {
             tab: Box::new(first(&shown).clone()),
@@ -2069,6 +2070,7 @@ fn a_text_that_is_sent_meanwhile_stops_the_line_of_the_own_conversation() {
         binding: Default::default(),
         places: crate::resume_guard::Places::current(),
         input_seq: shell.user_input_seq(),
+        user_keys: shell.user_keys(),
         seen: Some("own".to_owned()),
         look: Look::First {
             tab: Box::new(two),

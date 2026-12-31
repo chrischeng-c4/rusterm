@@ -14,7 +14,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1494,6 +1494,7 @@ pub struct DaemonSessionTransport {
     cached_snapshot: Mutex<Arc<Snapshot>>,
     cached_pid: Mutex<Option<u32>>,
     searches: Arc<Mutex<Searches>>,
+    user_keys: Arc<AtomicU64>,
 }
 
 /// The searches of one tab: one is on its way, and the newest of those that
@@ -1533,6 +1534,7 @@ impl DaemonSessionTransport {
             cached_snapshot: Mutex::new(Arc::new(initial)),
             cached_pid: Mutex::new(initial_pid),
             searches: Arc::default(),
+            user_keys: Arc::default(),
         }
     }
 
@@ -1544,6 +1546,7 @@ impl DaemonSessionTransport {
             cached_snapshot: Mutex::new(Arc::new(empty_snapshot())),
             cached_pid: Mutex::new(pid),
             searches: Arc::default(),
+            user_keys: Arc::default(),
         }
     }
 
@@ -1568,6 +1571,14 @@ impl SessionTransport for DaemonSessionTransport {
     }
 
     fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
+        let written = self.client.write_user(self.id, bytes);
+        if written.is_ok() && !bytes.is_empty() {
+            self.user_keys.fetch_add(1, Ordering::AcqRel);
+        }
+        written
+    }
+
+    fn write_wheel(&self, bytes: &[u8]) -> io::Result<()> {
         self.client.write_user(self.id, bytes)
     }
 
@@ -1656,6 +1667,14 @@ impl SessionTransport for DaemonSessionTransport {
             .unwrap_or(0)
     }
 
+    fn user_keys(&self) -> u64 {
+        self.user_keys.load(Ordering::Acquire)
+    }
+
+    fn note_user_key(&self) {
+        self.user_keys.fetch_add(1, Ordering::AcqRel);
+    }
+
     fn wait(&self) {
         // The daemon owns the program and ends it.
     }
@@ -1707,7 +1726,7 @@ impl SessionTransport for DaemonSessionTransport {
         let typed = !steps.is_empty();
         let written = steps.into_iter().try_for_each(|(pause, bytes)| {
             thread::sleep(pause);
-            self.write_user(&bytes)
+            self.client.write_user(self.id, &bytes)
         });
         if typed && scrolled {
             self.scroll_to_bottom();
@@ -1717,9 +1736,11 @@ impl SessionTransport for DaemonSessionTransport {
     }
 
     fn deliver(&self, message: Message) -> Answer {
+        let write = |bytes: &[u8]| self.client.write_user(self.id, bytes);
         let mut tab = Direct {
             to: self,
             half_written: false,
+            write: &write,
         };
         try_now(&mut tab, &message)
     }

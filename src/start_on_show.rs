@@ -69,6 +69,10 @@ pub(crate) enum Told {
     TextIsDone {
         tab_id: String,
         answer: serde_json::Value,
+        /// Whether remaining held keys/texts for this tab must be dropped as
+        /// not delivered (for example after `NotShown` left an unconfirmed
+        /// draft in a reporting agent's input box).
+        stop_rest: bool,
     },
 }
 
@@ -513,7 +517,11 @@ impl Rusterm {
                 self.move_texts(sessions);
                 self.move_queued_messages(sessions);
             }
-            Told::TextIsDone { tab_id, answer } => self.heard_of_text(&tab_id, &answer),
+            Told::TextIsDone {
+                tab_id,
+                answer,
+                stop_rest,
+            } => self.heard_of_text(&tab_id, &answer, stop_rest),
         }
     }
 
@@ -580,6 +588,7 @@ impl Rusterm {
             binding,
             places: Places::current(),
             input_seq: live.transport().user_input_seq(),
+            user_keys: live.transport().user_keys(),
             seen: tab.claude_session_id.clone(),
             look: Look::First {
                 tab,

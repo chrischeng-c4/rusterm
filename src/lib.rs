@@ -5730,6 +5730,7 @@ pub(crate) fn restore_closed_tab(
                         binding: binding.clone(),
                         places: resume_guard::Places::current(),
                         input_seq: live.transport().user_input_seq(),
+                        user_keys: live.transport().user_keys(),
                         seen: s.claude_session_id.clone(),
                         look: resume_once::Look::First {
                             tab: Box::new(s.clone()),
@@ -8882,6 +8883,7 @@ fn rpc_msg_send(
             text: formatted.clone(),
             enter: true,
             paste: false,
+            target: None,
             history: History::Has(id),
         };
         set_state.update(|h| h.hold_text(&to.tab_id, held, sessions));
@@ -9496,6 +9498,7 @@ fn rpc_tab_send(
             text: text.to_owned(),
             enter,
             paste,
+            target: None,
             history: History::IfItFails(record),
         };
         set_state.update(|h| h.hold_text(&to.tab_id, held, sessions));

@@ -1306,6 +1306,7 @@ fn a_copy_that_fails_gives_no_command() {
         binding: binding(PROFILE),
         places: home.places(),
         input_seq: 0,
+        user_keys: 0,
         seen: None,
         look: Look::First {
             tab: Box::new(first(&shown).clone()),
@@ -1393,4 +1394,43 @@ fn a_conversation_that_is_still_written_names_its_end() {
     assert_eq!(answer, Answer::Unknown);
     let notice = Notice::new("x", guard.state(&answer), &binding(DEFAULT), None);
     assert_eq!(notice.command.as_deref(), Some("claude --resume y"));
+}
+
+/// Review-2 item 5: a stale `Outcome::Typed` reply from an earlier shell must
+/// not affect user key tracking on the tab's new shell, so the user's first
+/// keypress in the new shell still lifts the refusal.
+#[test]
+fn stale_press_typed_reply_does_not_offset_user_key_in_new_shell() {
+    let home = Home::new();
+    home.said("x");
+    let (_window, state, sessions, _log) = window(&home, vec![tab(Some("x"), None)]);
+    let id = state.0.with(|h| first(h).tab_id.clone());
+    let live = state.0.with(|h| first(h).live.unwrap());
+    let live = sessions.live(live).unwrap();
+    state.1.update(|h| {
+        h.await_pressed(&id, &sessions);
+        // A stale reply from an earlier shell (different live id) arrives.
+        h.is_told(Told {
+            kind: Kind::Resume,
+            tab_id: id.clone(),
+            id: "x".into(),
+            live: Some(999_999),
+            outcome: Outcome::Typed("x".into()),
+        });
+        assert!(
+            h.awaits_typed(&id) == Some(false),
+            "stale Outcome::Typed marked awaits.typed true"
+        );
+        h.press_failed(&id);
+        h.workspaces[0].sessions[0].starting = None;
+        h.workspaces[0].sessions[0].claude_session_id = None;
+        h.workspaces[0].sessions[0].waiting_claude_session_id = None;
+        h.move_texts(&sessions);
+    });
+    // One real user key in the new shell must lift the refusal.
+    live.transport().write_user(b"l").unwrap();
+    assert_eq!(
+        state.0.with(|h| h.text_for(&id, &sessions)),
+        crate::held_text::TextFor::Goes
+    );
 }

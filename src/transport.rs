@@ -173,6 +173,16 @@ pub trait SessionTransport: Send + Sync {
     /// [`Self::send_control_input`].
     fn user_input_seq(&self) -> u64;
 
+    /// Monotonic counter of keys and pastes typed by the user. Unlike
+    /// [`Self::user_input_seq`], resume lines typed by Rusterm
+    /// (`type_untouched` / `type_at_prompt`), control input, mouse wheel, and
+    /// delivered messages never increment it.
+    fn user_keys(&self) -> u64;
+
+    /// Counts a user-initiated write that went through [`Self::write_checked`]
+    /// (such as a paste or key combo from `Live::send_checked`).
+    fn note_user_key(&self);
+
     /// Searches scrollback and visible screen for `query` and hands the
     /// matches to `done`: before this returns, or later from another thread.
     fn search(&self, query: &str, done: SearchDone);
@@ -239,6 +249,7 @@ pub trait SessionTransport: Send + Sync {
 pub struct InProcessTransport {
     terminal: Arc<Terminal>,
     user_input_seq: Arc<AtomicU64>,
+    user_keys: Arc<AtomicU64>,
     /// The user's last key was not an Enter.
     half_written: Arc<AtomicBool>,
     /// The input behind a [`SessionTransport::hold_input`] that goes on.
@@ -256,6 +267,7 @@ impl InProcessTransport {
         Self {
             terminal,
             user_input_seq: Arc::default(),
+            user_keys: Arc::default(),
             half_written: Arc::default(),
             held: Arc::default(),
         }
@@ -347,7 +359,14 @@ impl InProcessTransport {
 impl SessionTransport for InProcessTransport {
     fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
         let bytes = bytes.to_vec();
-        self.in_turn(Box::new(move |to| to.write_now(&bytes)))
+        self.in_turn(Box::new(move |to| {
+            let nonempty = !bytes.is_empty();
+            let written = to.write_now(&bytes);
+            if written.is_ok() && nonempty {
+                to.user_keys.fetch_add(1, Ordering::AcqRel);
+            }
+            written
+        }))
     }
 
     fn write_wheel(&self, bytes: &[u8]) -> io::Result<()> {
@@ -452,6 +471,14 @@ impl SessionTransport for InProcessTransport {
         self.user_input_seq.load(Ordering::Acquire)
     }
 
+    fn user_keys(&self) -> u64 {
+        self.user_keys.load(Ordering::Acquire)
+    }
+
+    fn note_user_key(&self) {
+        self.user_keys.fetch_add(1, Ordering::AcqRel);
+    }
+
     fn search(&self, query: &str, done: SearchDone) {
         done(Some(self.terminal.search(query)));
     }
@@ -478,9 +505,11 @@ impl SessionTransport for InProcessTransport {
     }
 
     fn deliver(&self, message: Message) -> Answer {
+        let write = |bytes: &[u8]| self.write_now(bytes);
         let mut tab = Direct {
             to: self,
             half_written: self.half_written.load(Ordering::Acquire),
+            write: &write,
         };
         try_now(&mut tab, &message)
     }
