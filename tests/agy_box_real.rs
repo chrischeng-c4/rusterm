@@ -323,34 +323,37 @@ fn try_one_observing_box(app: &mut App, what: &str, body: &str, word: &str) -> (
 fn issue_540_wrap_matrix_60_80_120() {
     let mut app = start("ragy540");
     // Sized below 1000 chars (including wrapper) and below 30 hard lines so
-    // `agy` exercises `↑ N more lines` instead of `[Pasted text …]` folding
-    // while still wrapping over a tall box at 60, 80, and 120 columns.
-    let pure_cjk =
-        "這是一段沒有空格的純中文長訊息，用來測量真實終端在各種寬度下的折行行為與輸入框捲動計數。"
-            .repeat(19);
+    // `agy` 1.6.7 shows `↑ N more lines` instead of `[Pasted text …]` folding,
+    // while reaching >= 22 drawn rows at 60, 80, and 120 columns (at 40 rows
+    // terminal height, `agy` 1.6.7 shows ~20 rows before scrolling).
+    let cjk_para =
+        "這是一段沒有空格的純中文長訊息用來測量真實終端折行與捲動計數確認狀態。".repeat(2);
+    let pure_cjk = std::iter::repeat_n(cjk_para.as_str(), 11)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let en_para = "The quick brown fox jumps over the lazy dog again. ";
     let pure_en = format!(
-        "{}\n{}",
-        "The quick brown fox jumps over the lazy dog while verifying wrapping across widths. "
-            .repeat(3),
-        (1..=12)
-            .map(|n| format!("English line {n}: check wrapping and count"))
+        "{}\n{}\n{}",
+        en_para.repeat(7),
+        en_para.repeat(8),
+        (1..=11)
+            .map(|n| format!("e{n}"))
             .collect::<Vec<_>>()
             .join("\n")
     );
+    let mix_para =
+        "請先確認本機服務 ready（例如沿用 ECHO）並驗證 shell 收到 0 個字與舊紀錄不變甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥";
     let mixed = format!(
-        "{}\n{}",
-        "請先確認本機服務 ready（例如沿用 ECHO）。接著驗證 shell 收到 0 個字、新檔案與舊紀錄都保持不變。"
-            .repeat(10),
-        (1..=6)
-            .map(|n| format!("混合尾行 {n} check"))
+        "{}\ns1\ns2",
+        std::iter::repeat_n(mix_para, 10)
             .collect::<Vec<_>>()
             .join("\n")
     );
     let long_word = format!(
         "URL:\nhttps://example.invalid/{}\n{}",
-        "abcdefghij0123456789".repeat(25),
-        (1..=12)
-            .map(|n| format!("longword tail row {n}"))
+        "abcdefghij0123456789".repeat(38),
+        (1..=11)
+            .map(|n| format!("t{n}"))
             .collect::<Vec<_>>()
             .join("\n")
     );
@@ -363,9 +366,11 @@ fn issue_540_wrap_matrix_60_80_120() {
             .collect::<Vec<_>>()
             .join("\n")
     );
-    let fullwidth_punct =
-        "甲，乙。丙、丁；戊：己（「庚」『辛』）！壬？癸，子。丑、寅；卯：辰（「巳」『午』）！未？"
-            .repeat(18);
+    let punct_para =
+        "甲，乙。丙、丁；戊：己（「庚」『辛』）！壬？癸，子。丑、寅；卯：辰（「巳」『午』）！未？申，酉。戌、亥；甲，乙。丙、丁；戊：己。";
+    let fullwidth_punct = std::iter::repeat_n(punct_para, 12)
+        .collect::<Vec<_>>()
+        .join("\n");
 
     // Every (width, case) pair uses a unique reply word so `text.contains(word)`
     // can never match an answer from an earlier turn.
@@ -392,6 +397,11 @@ fn issue_540_wrap_matrix_60_80_120() {
         ("punct", &fullwidth_punct),
     ];
 
+    // At 120 columns (40 rows tall, ~20-row box cap), pure ASCII cannot safely
+    // exceed the box height while staying under `agy` 1.6.7's `>= 15` hard-line
+    // and `>= 1000`-char fold limits, so these two may render whole on purpose.
+    const WHOLE_ON_PURPOSE: &[&str] = &["english@120", "longword@120"];
+
     let mut wrong = Vec::new();
     let mut not_cut = Vec::new();
     for (w_idx, cols) in [60u16, 80, 120].into_iter().enumerate() {
@@ -404,7 +414,7 @@ fn issue_540_wrap_matrix_60_80_120() {
             if !ok {
                 wrong.push(label.clone());
             }
-            if !saw_cut {
+            if !saw_cut && !WHOLE_ON_PURPOSE.contains(&label.as_str()) {
                 not_cut.push(label);
             }
         }
