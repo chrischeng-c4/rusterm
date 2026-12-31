@@ -148,9 +148,8 @@
   .dlg-title { margin: 0; font-size: 19px; line-height: 23px; font-weight: 500; flex-shrink: 0; }
   .dlg-scroll {
     flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 4px;
-    display: flex; flex-direction: column; gap: 8px; scrollbar-width: none;
+    display: flex; flex-direction: column; gap: 6px; scrollbar-width: none;
   }
-  .phase-first .dlg-scroll { gap: 6px; }
   .head { display: flex; align-items: baseline; gap: 8px; min-height: 14px; }
   .dot.busy { background: var(--primary); }
   /* The sign-in terminal of today (login_view): it fills the window while it runs */
@@ -181,7 +180,6 @@
   .btn:hover:not(:disabled) { background: #274a5e; }
   .btn.primary { background: var(--primary); color: var(--on-primary); }
   .btn.danger { color: var(--error); }
-  .btn.red { background: var(--error); color: var(--on-primary); }
   .btn:disabled { background: transparent; border-color: var(--outline); color: var(--on-surface-variant); }
   .btn.mini { height: 20px; padding: 0 8px; font-size: 11px; border-radius: 10px; }
   .btn:focus-visible, .select:focus-visible, .seg button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
@@ -194,7 +192,6 @@
   .seg button.on { background: var(--secondary-container); color: var(--on-secondary-container); }
   .seg button.on::before { content: "✓"; }
 
-  .trust-list { display: flex; flex-direction: column; gap: 6px; }
 
   /* Roles: one line of fields and one line of text for each */
   .role-grid { display: grid; grid-template-columns: 62px 112px minmax(0, 1fr) 104px; gap: 8px; align-items: center; }
@@ -252,8 +249,6 @@
       <span class="rev-pill amber">第 4 版 · 尚未放上 Folio · 待核准</span>
     </div>
     <div class="review-controls">
-      <div class="ctrl-group" role="group" aria-label="階段"><span class="ctrl-label">階段</span>
-        <button class="rev-btn" data-phase="first">第一步</button><button class="rev-btn" data-phase="full">全部完成</button></div>
       <div class="ctrl-group" role="group" aria-label="對話框高度"><span class="ctrl-label">高度</span>
         <button class="rev-btn" data-height="420">420</button><button class="rev-btn" data-height="570">570</button><button class="rev-btn" data-height="720">720</button></div>
       <div class="ctrl-group" role="group" aria-label="Profile 類型">
@@ -262,11 +257,10 @@
       <button class="rev-btn" id="toggle-zh">中文對照</button>
     </div>
   </div>
-  <div class="state-tabs"><span class="ctrl-label">整體</span><button class="rev-btn" data-state="first-step">第一步</button><button class="rev-btn" data-state="default">全部完成</button><button class="rev-btn" data-state="kbd-order">鍵盤順序</button></div>
-  <div class="state-tabs"><span class="ctrl-label">職位（兩個階段都有）</span><button class="rev-btn" data-state="dropdown-open">展開模型選單</button><button class="rev-btn" data-state="custom-unverified">清單外模型</button><button class="rev-btn" data-state="unsupported-combo">不支援的已存組合</button><button class="rev-btn" data-state="stale-offline">清單過期／離線</button></div>
-  <div class="state-tabs"><span class="ctrl-label">登入（兩個階段都有）</span><button class="rev-btn" data-state="checking">檢查中</button><button class="rev-btn" data-state="role-signed-out">Codex 未登入</button><button class="rev-btn" data-state="signed-out">三個都未登入</button><button class="rev-btn" data-state="missing-cli">找不到程式</button><button class="rev-btn" data-state="not-known">狀態不明</button><button class="rev-btn" data-state="signin-tab">登入用的終端</button><button class="rev-btn" data-state="signout-confirm">登出確認</button></div>
-  <div class="state-tabs"><span class="ctrl-label">各 Profile 自己的帳號（之後，#427、#536）</span><button class="rev-btn" data-state="auth-expanded">展開登入詳情</button><button class="rev-btn" data-state="cannot-separate">分不開帳號</button></div>
-  <div class="state-tabs"><span class="ctrl-label">自動信任（之後，#493）</span><button class="rev-btn" data-state="trust-on-empty">開啟，沒有專案</button><button class="rev-btn" data-state="trust-on-projects">開啟，數個專案</button><button class="rev-btn" data-state="trust-refused">曾被拒絕</button><button class="rev-btn" data-state="trust-revoke-confirm">收回確認</button></div>
+  <div class="state-tabs"><span class="ctrl-label">整體</span><button class="rev-btn" data-state="first-step">一般狀態</button><button class="rev-btn" data-state="kbd-order">鍵盤順序</button></div>
+  <div class="state-tabs"><span class="ctrl-label">職位</span><button class="rev-btn" data-state="dropdown-open">展開模型選單</button><button class="rev-btn" data-state="custom-unverified">清單外模型</button><button class="rev-btn" data-state="unsupported-combo">不支援的已存組合</button><button class="rev-btn" data-state="stale-offline">清單過期／離線</button></div>
+  <div class="state-tabs"><span class="ctrl-label">登入</span><button class="rev-btn" data-state="checking">檢查中</button><button class="rev-btn" data-state="role-signed-out">Codex 未登入</button><button class="rev-btn" data-state="signed-out">三個都未登入</button><button class="rev-btn" data-state="missing-cli">找不到程式</button><button class="rev-btn" data-state="not-known">狀態不明</button><button class="rev-btn" data-state="signin-tab">登入用的終端</button><button class="rev-btn" data-state="signout-confirm">登出確認</button></div>
+  <div class="state-tabs"><span class="ctrl-label">之後（不在 #518）</span><button class="rev-btn" data-state="later-accounts">各 Profile 自己的帳號（#536、#427）</button></div>
   <div class="state-summary" id="state-summary"></div>
 </div>
 
@@ -291,13 +285,11 @@
     <tr><td>Defaults for new tabs. Any agent can take any role.</td><td>這只是新分頁的預設，任何代理都能擔任任何職位</td></tr>
     <tr><td>persistent: messages wait in the queue</td><td>這個強度會忙很久，訊息先排隊（#510）</td></tr>
     <tr><td>Auto-Ask Nudge · Inherits App Settings (On) · Inherit / On / Off</td><td>現在 app 的文字與選項，沒有改</td></tr>
-    <tr><td>Auto-trust folders</td><td>自動信任資料夾（#493，之後才做）</td></tr>
     <tr><td>Sign in / Check login / Sign out / Add or replace… / Remove key / New tab with… / Applies to new tabs only.</td><td>現在 app 的文字，沒有改</td></tr>
-    <tr><td>The account of this Mac, shared by all profiles</td><td>第一步：agy 與 Codex 用這台 Mac 現在的帳號，每個 Profile 都相同</td></tr>
+    <tr><td>The account of this Mac, shared by all profiles</td><td>agy 與 Codex 用這台 Mac 現在的帳號，每個 Profile 都相同</td></tr>
     <tr><td>Signs in for all profiles</td><td>按 Sign in 會影響所有 Profile，不只這一個</td></tr>
     <tr><td>Signed in / Not signed in / Program not found / Not known / Checking…</td><td>已登入／未登入／找不到程式／查不出來／檢查中</td></tr>
     <tr><td>No clear answer. Check the network.</td><td>檢查沒有明確結果，例如斷網；不當成「未登入」</td></tr>
-    <tr><td>Cannot keep accounts apart</td><td>這個代理分不開帳號，所以不啟動，也不改用別的帳號</td></tr>
   </tbody></table>
 </section>
 
@@ -309,8 +301,6 @@
       name: "Claude Code",
       mark: "✦",
       cls: "claude",
-      pathCustom: "~/.rusterm/profiles/<id>/claude",
-      pathDefault: "~/.claude",
       models: [
         { id: "opus", label: "Opus", efforts: ["low", "medium", "high", "xhigh", "max"] },
         { id: "fable", label: "Fable", efforts: ["low", "medium", "high", "xhigh", "max"] },
@@ -322,8 +312,6 @@
       name: "agy",
       mark: "◈",
       cls: "agy",
-      pathCustom: "~/.rusterm/profiles/<id>/agy-home",
-      pathDefault: "~/.gemini",
       models: [
         { id: "gemini-helium", label: "Gemini Helium", efforts: ["low", "medium", "high", "xhigh"] },
         { id: "gemini-4-neon", label: "Gemini Neon", efforts: ["low", "medium", "high", "xhigh"] },
@@ -339,8 +327,6 @@
       name: "Codex",
       mark: "⬢",
       cls: "codex",
-      pathCustom: "~/.rusterm/profiles/<id>/codex",
-      pathDefault: "~/.codex",
       models: [
         { id: "gpt-6.3-astra", label: "GPT-6.3-Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] },
         { id: "gpt-6.2-astra", label: "GPT-6.2-Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] },
@@ -365,8 +351,7 @@
 
   // Notes for the reader, in Chinese. Not part of the product screen.
   const STATE_INFO = {
-    "first-step": ["第一步", "檢查三個代理<b>現在在這台 Mac 上用的帳號</b>，並加上「ROLES」。自訂 Profile 只有 Claude Code 有自己的登入；agy 與 Codex 是整台 Mac 共用的帳號，畫面直接寫明。這兩個代理沒有 Sign out，已登入時 Sign in 不能按，因為兩者都會改到整台 Mac 的帳號。"],
-    "default": ["全部完成", "#427、#536、#493 都做完之後的樣子：每個 Profile 有自己的帳號。三個代理都已登入時收成一行；自動信任與 Auto-Ask Nudge 各一行，都在 FEATURE FLAGS 底下。"],
+    "first-step": ["一般狀態", "檢查三個代理<b>現在在這台 Mac 上用的帳號</b>，並加上「ROLES」。自訂 Profile 只有 Claude Code 有自己的登入；agy 與 Codex 是整台 Mac 共用的帳號，畫面直接寫明。這兩個代理沒有 Sign out，已登入時 Sign in 不能按，因為兩者都會改到整台 Mac 的帳號。"],
     "kbd-order": ["鍵盤順序", "編號由畫面上可按的控制項依序產生。分段按鈕整組算一站。和現在一樣，打開時焦點在 Close。"],
     "dropdown-open": ["展開模型選單", "可搜尋，也可輸入清單外的名稱。「Refresh list」放在選單底部。"],
     "custom-unverified": ["清單外模型", "保留手動輸入的名稱，標明尚未驗證。"],
@@ -376,32 +361,26 @@
     "checking": ["檢查中", "打開設定時自動檢查三個代理，不擋住畫面。檢查中的按鈕不能按，職位先不提醒。"],
     "not-known": ["狀態不明", "例如斷網時，agy 無法確認登入。不說成「未登入」，也不擋住職位。Sign in 仍可按，但不是主按鈕，因為多半其實已登入。"],
     "signin-tab": ["登入用的終端", "沿用現在 Claude Code 的做法：在視窗內開終端執行官方的登入指令，結束後自動再檢查一次。Rusterm 不讀取終端裡的密碼或代碼。"],
-    "auth-expanded": ["展開登入詳情", "每個代理一列，按鈕與現在的 Claude Code 相同，下方是資料夾。API key 與「New tab with…」也在這裡。"],
     "signed-out": ["三個都未登入", "四個職位都會提醒，並可直接登入。"],
     "role-signed-out": ["Codex 未登入", "登入區與 Reviewer 那列都有「Sign in」。"],
-    "cannot-separate": ["分不開帳號", "不啟動，也不改用其他 Profile 的帳號。"],
-    "signout-confirm": ["登出確認", "沿用現在的確認頁。第一步只有 Claude Code 能登出；全部完成後，自訂 Profile 的 agy／Codex 也能登出，Default 仍不能。"],
-    "trust-on-empty": ["自動信任：開啟，沒有專案", "只管「是否信任資料夾」，不會同意指令、檔案或登入。"],
-    "trust-on-projects": ["自動信任：開啟，數個專案", "列出專案、信任來源與 Revoke。"],
-    "trust-refused": ["自動信任：曾被拒絕", "任一代理拒絕過的專案維持詢問。"],
-    "trust-revoke-confirm": ["自動信任：收回確認", "收回前說明會改哪些設定。"]
+    "signout-confirm": ["登出確認", "沿用現在的確認頁。只有 Claude Code 能登出；agy 與 Codex 的帳號是整台 Mac 共用的。"],
+    "later-accounts": ["之後，不在 #518", "#536 與 #427 排在 0.10.0 最後。這裡只示意三個代理都有這個 Profile 自己的帳號時的樣子，不是定案，也不必現在核准。"]
   };
-  const FULL_ONLY = ["default", "auth-expanded", "cannot-separate", "trust-on-empty", "trust-on-projects", "trust-refused", "trust-revoke-confirm"];
   const CALM = { kind: "calm", text: "Defaults for new tabs. Any agent can take any role." };
   const SAVED = { kind: "", text: "Applies to new tabs only." };
-  const WORDS = { signed_in: "Signed in", signed_out: "Not signed in", missing_cli: "Program not found", not_known: "Not known", checking: "Checking…", cannot_separate: "Cannot keep accounts apart" };
-  const COLOR = { signed_in: "done", signed_out: "waiting", missing_cli: "error", not_known: "waiting", checking: "busy", cannot_separate: "waiting" };
-  const LOWER = { not_known: "sign-in not known", checking: "checking…", signed_out: "not signed in", missing_cli: "program not found", cannot_separate: "cannot keep accounts apart" };
+  const WORDS = { signed_in: "Signed in", signed_out: "Not signed in", missing_cli: "Program not found", not_known: "Not known", checking: "Checking…" };
+  const COLOR = { signed_in: "done", signed_out: "waiting", missing_cli: "error", not_known: "waiting", checking: "busy" };
+  const LOWER = { not_known: "sign-in not known", checking: "checking…", signed_out: "not signed in", missing_cli: "program not found" };
 
-  const state = { view: "default", phase: "first", height: 570, profileKind: "custom", showKbd: false, showZh: false, compact: false };
+  const state = { view: "first-step", later: false, height: 570, profileKind: "custom", showKbd: false, showZh: false, compact: false };
 
   function applyPreset(view) {
     state.tty = null;
-    if (view === "first-step") state.phase = "first";
-    else if (FULL_ONLY.includes(view)) state.phase = "full";
+    state.later = view === "later-accounts";
+    if (state.later) state.profileKind = "custom";
     Object.assign(state, {
-      view, menu: null, banner: false, confirm: null, showKbd: view === "kbd-order", expanded: view === "auth-expanded",
-      ask: "inherit", source: "oauth", trustOn: view.startsWith("trust-"), trustOpen: view.startsWith("trust-"), projects: [], note: CALM,
+      view, menu: null, banner: false, confirm: null, showKbd: view === "kbd-order",
+      ask: "inherit", source: "oauth", note: CALM,
       auth: { claude: "signed_in", agy: "signed_in", codex: "signed_in" }, key: true,
       roles: {
         console: { agent: "claude", model: "opus", effort: "low" },
@@ -413,25 +392,21 @@
     if (view === "signed-out") { state.auth = { claude: "signed_out", agy: "signed_out", codex: "signed_out" }; state.key = false; }
     if (view === "role-signed-out") state.auth.codex = "signed_out";
     if (view === "missing-cli") state.auth.codex = "missing_cli";
-    if (view === "cannot-separate") state.auth.agy = "cannot_separate";
     if (view === "checking") state.auth = { claude: "checking", agy: "checking", codex: "checking" };
     if (view === "not-known") state.auth.agy = "not_known";
     if (view === "signin-tab") { state.auth.codex = "signed_out"; state.tty = "codex"; }
-    if (view === "signout-confirm") { if (state.phase === "full") state.profileKind = "custom"; state.confirm = { kind: "signout", agent: state.phase === "full" ? "agy" : "claude" }; }
+    if (view === "signout-confirm") state.confirm = { agent: "claude" };
     if (view === "stale-offline") state.banner = true;
     if (view === "custom-unverified") state.roles.worker = { agent: "claude", model: "claude-sonnet-4-9-custom", effort: "high" };
     if (view === "unsupported-combo") state.roles.reviewer = { agent: "codex", model: "gpt-6.2-sol", effort: "persistent" };
     if (view === "dropdown-open") state.menu = { role: "worker", field: "model", filter: "" };
-    if (view === "trust-on-projects") state.projects = [["rusterm", "Claude Code"], ["docs-site", "agy"], ["checkout-platform", "Codex"]];
-    if (view === "trust-refused") state.projects = [["rusterm", "Claude Code"], ["billing-core", "Codex", true]];
-    if (view === "trust-revoke-confirm") { state.projects = [["rusterm", "Claude Code"], ["docs-site", "agy"]]; state.confirm = { kind: "revoke", name: "rusterm" }; }
     render();
   }
 
   const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   const isDefault = () => state.profileKind !== "custom";
-  // The account of the whole Mac: agy and Codex everywhere in the first step, and in Default later.
-  const ofMac = k => k !== "claude" && (state.phase === "first" || isDefault());
+  // agy and Codex use the account of the whole Mac.
+  const ofMac = k => k !== "claude" && !state.later;
   const btn = (label, act, cls = "", off = false, data = "") => `<button class="btn ${cls}" data-act="${act}" ${data} ${off ? "disabled" : ""}>${label}</button>`;
   const dot = kind => `<span class="dot ${kind}"></span>`;
   const seg = (name, act, width, slim, options, chosen) => `<div class="seg ${slim ? "slim" : ""}" role="radiogroup" aria-label="${name}" style="width:${width}px">${options.map(([k, l]) => `<button role="radio" aria-checked="${k === chosen}" class="${k === chosen ? "on" : ""}" data-act="${act}" data-val="${k}">${l}</button>`).join("")}</div>`;
@@ -456,8 +431,8 @@
     return `<div class="row" data-agent-row="${k}">${dot(COLOR[a])}<div class="stack"><span class="med">${name} · ${WORDS[a]}</span>${sub ? `<span class="small">${sub}</span>` : ""}</div><span class="spacer"></span>${buttons(k)}</div>`;
   }
   const head = (k, s) => `<div class="head"><span class="kicker">${k}</span><span class="small">${s}</span></div>`;
-  // The first step: the accounts that the agents use on this Mac today.
-  function signInFirst() {
+  // The accounts that the agents use on this Mac today.
+  function signIn() {
     if (isDefault()) return head("SIGN-IN", state.profileKind === "only" ? "The accounts of this Mac" : "The accounts of this Mac. All profiles share agy and Codex.") + KEYS.map(k => line(k, CATALOG[k].name)).join("");
     const setup = state.source === "oauth" ? state.auth.claude === "signed_out" : !state.key;
     return head("CLAUDE CODE", "The account of this profile") + line("claude", "OAuth")
@@ -467,39 +442,9 @@
   }
   const askLine = () => `<div class="row" id="ask-row"><div class="stack"><span class="med">Auto-Ask Nudge</span><span class="small">${askSub()}</span></div><span class="spacer"></span>${seg("Auto-Ask Nudge", "ask", 226, true, ASK, state.ask)}</div>`;
 
-  function agentRow(k) {
-    const c = CATALOG[k], a = state.auth[k];
-    const words = WORDS[a], color = COLOR[a];
-    const data = `data-agent="${k}"`;
-    let out = `<div class="row" data-agent-row="${k}">${dot(color)}<div class="stack"><span class="med">${c.name} · ${words}</span><span class="path">${esc(isDefault() ? c.pathDefault : c.pathCustom)}</span></div><span class="spacer"></span>`;
-    out += (a === "cannot_separate" ? btn("Check login", "check", "", false, data) : buttons(k)) + "</div>";
-    if (a === "missing_cli") out += `<p class="hint err">${SUB.missing_cli(k)}</p>`;
-    if (a === "not_known") out += `<p class="hint warn">${SUB.not_known()}</p>`;
-    if (a === "cannot_separate") out += `<p class="hint warn">New ${c.name} tabs of this profile do not start. No other account is used.</p>`;
-    if (k === "claude" && !isDefault()) {
-      out += `<div class="row">${dot(state.key ? "done" : "")}<span class="med">API key${state.key ? " · Verified" : ""}</span><span class="spacer"></span>${btn("Add or replace…", "none")}${btn("Remove key", "none", "", !state.key)}</div>`;
-      out += `<div class="row"><span class="med" style="font-size:12px">New Claude Code tabs</span><span class="spacer"></span>${seg("Default Claude authentication", "source", 190, true, SOURCE, state.source)}${btn("New tab with…", "none")}</div>`;
-    }
-    return out;
-  }
-  function signInFull() {
-    const bad = KEYS.filter(k => state.auth[k] !== "signed_in"), good = KEYS.filter(k => !bad.includes(k));
-    const names = l => l.map(k => CATALOG[k].name).join(", ");
-    let out = `<span class="kicker">SIGN-IN</span>`;
-    if (state.expanded || !good.length) return out + KEYS.map(agentRow).join("") + (good.length ? `<div class="row"><span class="hint">${isDefault() ? "Default uses the logins you already have." : "Each profile has its own logins."}</span><span class="spacer"></span>${btn("Hide details", "expand")}</div>` : "");
-    return out + bad.map(agentRow).join("") + `<div class="row">${dot("done")}<span class="med">${names(good)} · Signed in</span><span class="spacer"></span>${btn("Show details", "expand")}</div>`;
-  }
-  function flagsFull() {
-    const n = state.projects.filter(p => !p[2]).length;
-    const sub = !state.trustOn ? "Off. Each agent asks by itself." : n ? `On for ${n} ${n === 1 ? "project" : "projects"}` : "On. No project yet.";
-    let out = `<span class="kicker">FEATURE FLAGS</span><div class="row" id="trust-row"><div class="stack"><span class="med">Auto-trust folders</span><span class="small">${sub}</span></div><span class="spacer"></span>${btn(state.trustOpen ? "Hide" : "Manage", "trust-open")}${seg("Auto-trust folders", "trust", 140, true, [["on", "On"], ["off", "Off"]], state.trustOn ? "on" : "off")}</div>`;
-    if (state.trustOpen) {
-      out += `<div class="trust-list"><span class="small">When one agent trusts a project, all three do. Only this question is answered: never commands, files or sign-ins. Claude Code and Codex get an entry in their settings; agy needs none.</span>`;
-      if (state.trustOn && !state.projects.length) out += `<span class="small" style="color:var(--on-surface)">Trust a folder once in any agent, and the project appears here.</span>`;
-      if (state.trustOn) out += state.projects.map(([name, from, refused]) => `<div class="row">${dot(refused ? "waiting" : "done")}<span class="med">${name}</span><span class="small">${refused ? `Refused in ${from}. Every agent keeps asking.` : `Trusted in ${from}`}</span><span class="spacer"></span>${refused ? "" : btn("Revoke", "ask-revoke", "", false, `data-name="${name}"`)}</div>`).join("");
-      out += `</div>`;
-    }
-    return out + askLine();
+  // Later (#536, #427): an account of its own for each agent. Only a sketch.
+  function signInLater() {
+    return head("SIGN-IN", "The accounts of this profile") + KEYS.map(k => line(k, CATALOG[k].name)).join("");
   }
 
   function roles() {
@@ -513,7 +458,7 @@
       if (r.agent === "claude" && !isDefault() && state.source === "key" && a !== "missing_cli") a = state.key ? "signed_in" : "signed_out";
       const queue = r.agent === "codex" && r.effort === "persistent" && !bad ? "persistent: messages wait in the queue" : "";
       const issues = [];
-      if (a !== "signed_in" && a !== "checking") issues.push(`<div class="role-foot">${dot(a === "missing_cli" ? "error" : "waiting")}<span class="small" style="color:var(${a === "missing_cli" ? "--error" : "--waiting"})">${c.name}: ${LOWER[a]}${a === "signed_out" && ofMac(r.agent) ? " on this Mac" : ""}</span>${a === "signed_out" ? btn("Sign in", "signin", "mini", false, `data-agent="${r.agent}"`) : a === "cannot_separate" ? "" : btn("Check login", "check", "mini", false, `data-agent="${r.agent}"`)}</div>`);
+      if (a !== "signed_in" && a !== "checking") issues.push(`<div class="role-foot">${dot(a === "missing_cli" ? "error" : "waiting")}<span class="small" style="color:var(${a === "missing_cli" ? "--error" : "--waiting"})">${c.name}: ${LOWER[a]}${a === "signed_out" && ofMac(r.agent) ? " on this Mac" : ""}</span>${a === "signed_out" ? btn("Sign in", "signin", "mini", false, `data-agent="${r.agent}"`) : btn("Check login", "check", "mini", false, `data-agent="${r.agent}"`)}</div>`);
       if (!model) issues.push(`<div class="role-foot">${dot("waiting")}<span class="small" style="color:var(--waiting)">Not in the list of ${c.name}. Kept as it is, unverified.</span></div>`);
       if (bad) issues.push(`<div class="role-foot">${dot("error")}<span class="small" style="color:var(--error)">Kept as it is, but ${model.label} has only ${model.efforts.join(", ")}.</span></div>`);
       const open = state.menu && state.menu.role === m.key ? state.menu.field : "";
@@ -534,20 +479,16 @@
   }
 
   function page() {
-    const c = state.confirm, revoke = c.kind === "revoke";
-    const title = revoke ? `Revoke trust for “${c.name}”?` : "Disconnect credentials?";
-    const text = revoke ? "Removes the project from the settings of Claude Code and Codex. All three agents ask again the next time."
-      : c.agent === "claude" ? "Sign out of Claude Code for this profile? This also affects terminals using the same Claude directory."
-      : `Sign out of ${CATALOG[c.agent].name} for this profile? Other profiles and running tabs are not affected.`;
-    return `<h2 class="dlg-title" id="dlg-title">${title}</h2><div class="dlg-scroll"><span>${text}</span></div><div class="dlg-footer"><span class="spacer"></span>${btn("Cancel", "cancel")}${revoke ? btn("Revoke", "revoke", "red") : btn("Sign out", "signout", "primary")}</div>`;
+    const text = "Sign out of Claude Code for this profile? This also affects terminals using the same Claude directory.";
+    return `<h2 class="dlg-title" id="dlg-title">Disconnect credentials?</h2><div class="dlg-scroll"><span>${text}</span></div><div class="dlg-footer"><span class="spacer"></span>${btn("Cancel", "cancel")}${btn("Sign out", "signout", "primary")}</div>`;
   }
 
   function render() {
-    const dlg = document.getElementById("profile-dialog"), first = state.phase === "first";
+    const dlg = document.getElementById("profile-dialog");
     const at = dlg.querySelector(".dlg-scroll")?.scrollTop || 0;
-    dlg.className = `profile-dialog h-${state.height} phase-${state.phase} ${state.confirm ? "is-page" : ""} ${state.showKbd ? "show-kbd" : ""}`;
+    dlg.className = `profile-dialog h-${state.height} ${state.confirm ? "is-page" : ""} ${state.showKbd ? "show-kbd" : ""}`;
     document.body.classList.remove("h-420", "h-570", "h-720"); document.body.classList.add(`h-${state.height}`);
-    dlg.innerHTML = state.confirm ? page() : `<h2 class="dlg-title" id="dlg-title">Profile settings</h2><div class="dlg-scroll" id="dlg-scroll">${nameRows()}${first ? signInFirst() + `<span class="kicker">FEATURE FLAGS</span>` + askLine() : signInFull() + flagsFull()}${roles()}</div><div class="dlg-footer"><span class="dlg-note ${state.note.kind}">${esc(state.note.text)}</span>${btn("Close", "none")}</div>`;
+    dlg.innerHTML = state.confirm ? page() : `<h2 class="dlg-title" id="dlg-title">Profile settings</h2><div class="dlg-scroll" id="dlg-scroll">${nameRows()}${state.later ? signInLater() : signIn()}<span class="kicker">FEATURE FLAGS</span>${askLine()}${roles()}</div><div class="dlg-footer"><span class="dlg-note ${state.note.kind}">${esc(state.note.text)}</span>${btn("Close", "none")}</div>`;
     const sc = dlg.querySelector(".dlg-scroll"); sc.scrollTop = at;
     if (state.showKbd && !state.confirm) [...dlg.querySelectorAll("button:not(:disabled), input")].filter(b => !b.closest(".seg") || b.classList.contains("on")).forEach((b, i) => { b.classList.add("kbd-host"); if (b.tagName === "BUTTON") b.insertAdjacentHTML("beforeend", `<span class="kbd-badge">${i + 1}</span>`); });
 
@@ -556,7 +497,7 @@
 
     const info = STATE_INFO[state.view];
     document.getElementById("state-summary").innerHTML = `<strong>${info[0]}：</strong>${info[1]}`;
-    for (const [attr, value] of [["state", state.view], ["phase", state.phase], ["height", String(state.height)], ["profile", state.profileKind]]) document.querySelectorAll(`[data-${attr}]`).forEach(b => b.classList.toggle("active", b.dataset[attr] === value));
+    for (const [attr, value] of [["state", state.view], ["height", String(state.height)], ["profile", state.profileKind]]) document.querySelectorAll(`[data-${attr}]`).forEach(b => b.classList.toggle("active", b.dataset[attr] === value));
     document.getElementById("toggle-kbd").classList.toggle("active", state.showKbd);
     document.getElementById("toggle-zh").classList.toggle("active", state.showZh);
     document.getElementById("zh-table-card").classList.toggle("open", state.showZh);
@@ -568,7 +509,6 @@
     const b = e.target.closest("button"); if (!b) return;
     const d = b.dataset;
     if (d.state) { applyPreset(d.state); reveal(); return; }
-    if (d.phase) { state.phase = d.phase; if (d.phase === "first" && FULL_ONLY.includes(state.view)) applyPreset("first-step"); else if (d.phase === "full" && state.view === "first-step") applyPreset("default"); else render(); return; }
     if (d.height) state.height = Number(d.height);
     else if (d.profile) state.profileKind = d.profile;
     else if (b.id === "toggle-kbd") state.showKbd = !state.showKbd;
@@ -584,18 +524,13 @@
       case "compact": state.compact = !state.compact; break;
       case "ask": state.ask = d.val; state.note = SAVED; break;
       case "source": state.source = d.val; state.note = SAVED; break;
-      case "expand": state.expanded = !state.expanded; break;
       case "signin": state.tty = d.agent; break;
       case "tty-end": state.tty = null; break;
       case "check": { const k = d.agent, was = state.auth[k], view = state.view; state.auth[k] = "checking"; state.note = { kind: "", text: `Checking ${CATALOG[k].name}…` };
         setTimeout(() => { if (state.view !== view || state.auth[k] !== "checking") return; state.auth[k] = was === "checking" ? "signed_in" : was; state.note = { kind: "", text: `${CATALOG[k].name}: ${WORDS[state.auth[k]].toLowerCase()}` }; render(); }, 700); break; }
-      case "ask-signout": state.confirm = { kind: "signout", agent: d.agent }; break;
+      case "ask-signout": state.confirm = { agent: d.agent }; break;
       case "signout": state.auth[state.confirm.agent] = "signed_out"; state.confirm = null; break;
-      case "ask-revoke": state.confirm = { kind: "revoke", name: d.name }; break;
-      case "revoke": state.projects = state.projects.filter(p => p[0] !== state.confirm.name); state.confirm = null; break;
       case "cancel": state.confirm = null; break;
-      case "trust": state.trustOn = d.val === "on"; state.trustOpen = state.trustOn; break;
-      case "trust-open": state.trustOpen = !state.trustOpen; break;
       case "refresh": state.banner = false; state.note = { kind: "", text: "Model lists updated." }; break;
       default: return;
     }
@@ -605,7 +540,7 @@
 
   // Scroll to the role that a state is about.
   function reveal() {
-    const role = { "dropdown-open": "worker", "custom-unverified": "worker", "unsupported-combo": "reviewer", "role-signed-out": "reviewer", "missing-cli": "reviewer", "not-known": "worker", "cannot-separate": "worker" }[state.view];
+    const role = { "dropdown-open": "worker", "custom-unverified": "worker", "unsupported-combo": "reviewer", "role-signed-out": "reviewer", "missing-cli": "reviewer", "not-known": "worker" }[state.view];
     const el = role && document.querySelector(`[data-role="${role}"]`);
     if (el) el.scrollIntoView({ block: "nearest" });
   }
@@ -615,7 +550,6 @@
   if (["default", "only"].includes(q.get("profile"))) state.profileKind = q.get("profile");
   if (q.get("capture") === "1") document.body.classList.add("is-capture");
   if (q.get("zh") === "1") state.showZh = true;
-  if (q.get("phase") === "full") state.phase = "full";
   applyPreset(STATE_INFO[q.get("state")] ? q.get("state") : "first-step");
   if (q.get("kbd") === "1") { state.showKbd = true; render(); }
   if (q.get("top") !== "1") reveal();
