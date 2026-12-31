@@ -428,10 +428,7 @@ impl World {
             settle: Duration::from_millis(400),
             catalog: rusterm::agent_catalog::Env {
                 path: Some(OsString::from(self.dir.join("bin"))),
-                cache_dir: Some(
-                    self.dir
-                        .join("home/Library/Application Support/rusterm"),
-                ),
+                cache_dir: Some(self.dir.join("home/Library/Application Support/rusterm")),
                 auth_source: None,
                 claude_program: None,
                 timeout: Duration::from_secs(5),
@@ -1861,9 +1858,7 @@ fn codex_refuses_invalid_effort_before_calling_git_or_rpc() {
     );
     let out = program(
         &world,
-        &[
-            "wt", "new", "fix", "--agent", "codex", "--effort", "Medium",
-        ],
+        &["wt", "new", "fix", "--agent", "codex", "--effort", "Medium"],
     )
     .env("PATH", &fake_bin)
     .output()

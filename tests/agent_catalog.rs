@@ -672,7 +672,10 @@ fn unified_validation_rule_no_persistent_special_case_and_no_query_without_effor
         .expect_err("agy refuses none");
     assert!(err.contains("low") && err.contains("max"), "{err}");
     let err = validate_against(&agy_cat, Some("gemini-helium"), Some("max")).expect_err("refused");
-    assert!(err.contains("/opt/bin/agy") && err.contains("high"), "{err}");
+    assert!(
+        err.contains("/opt/bin/agy") && err.contains("high"),
+        "{err}"
+    );
     let raw = validate_against(&agy_cat, Some("gemini-helium-high"), None).unwrap();
     assert!(!raw.model_verified);
 }
@@ -708,7 +711,8 @@ fn cli_agent_models_parses_and_prints_claude_builtin_json() {
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let code = rusterm::cli::run_with_io(&args, Path::new("/nonexistent"), None, &mut out, &mut err);
+    let code =
+        rusterm::cli::run_with_io(&args, Path::new("/nonexistent"), None, &mut out, &mut err);
     assert_eq!(code, Some(0), "{}", String::from_utf8_lossy(&err));
     assert!(err.is_empty());
     let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
