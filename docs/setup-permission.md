@@ -7,7 +7,8 @@ Issue: [#546](https://github.com/chrischeng-c4/rusterm/issues/546) (part of #538
 One command prepares a Mac so that Claude Code, `agy`, and Codex share the same
 permission policy: agents run everyday iteration commands without repeated
 prompts, and ask first before releasing, publishing, tagging, merging, closing
-issues, installing the app, force-pushing, or deleting a remote branch.
+issues, installing the app, force-pushing, mirroring, pruning, or deleting a
+remote branch.
 
 Rusterm still never writes approval settings, trust hashes, sign-ins, or bypass
 flags when launching an agent ([agent-launch.md](agent-launch.md)). This
@@ -18,7 +19,7 @@ command is the one exception, and only a person at a terminal may run it.
 ```sh
 rusterm setup permission [--agent claude|agy|codex] [--dry-run] [--json]
 rusterm setup permission --check [--agent claude|agy|codex] [--json]
-rusterm setup permission --undo [--agent claude|agy|codex] [--json]
+rusterm setup permission --undo [--agent claude|agy|codex] [--dry-run] [--json]
 ```
 
 - Default mode shows the planned changes and known limits for each selected,
@@ -27,19 +28,15 @@ rusterm setup permission --undo [--agent claude|agy|codex] [--json]
   exits `1` when any entry is missing or any target file cannot be read safely.
 - `--dry-run` shows what would change (including with `--undo`), asks nothing,
   and writes nothing.
-- `--undo` removes only what this command added. If a modified file has not
-  changed since the command wrote it and both the backup file and its recorded
-  SHA-256 checksum match, the exact original bytes are restored. If the backup
-  is missing, fails verification, or the user edited the file afterward, only
-  the entries recorded in the manifest are removed (with a warning if a backup
-  was rejected) so newer user rules stay intact.
+- `--undo` removes only the rules that Rusterm added and that are still in the
+  file. It **never** writes a backup back over a file. It deletes a file only if
+  Rusterm created it and nothing except Rusterm's own text remains. Any backup
+  created before apply stays on disk for the user, and `--undo` prints its path.
 - In `--json` write modes (default apply and `--undo`), the planned preview and
   known limits are printed to `stderr` before the `[y/N]` prompt so `stdout`
   remains valid JSON for the final result.
 - Re-running setup after removing a previously added rule merges into the
-  existing manifest entry (clearing the old backup reference so `--undo`
-  removes all accumulated Rusterm entries without overwriting intermediate user
-  edits).
+  existing manifest entry so `--undo` still knows every entry Rusterm added.
 - There is no `--yes` flag (passing `--yes` is rejected with exit code `2`) and
   no MCP tool.
 
@@ -54,8 +51,9 @@ rusterm setup permission --undo [--agent claude|agy|codex] [--json]
 For `--undo`, the command stores a manifest in
 `~/.rusterm/setup-permission.json` (or `~/.<channel>/setup-permission.json` for
 other channels) and writes a `0600` backup next to each existing file before
-replacing it. Codex rules live in a dedicated `rusterm.rules` file so
-`default.rules` and `config.toml` are never touched.
+replacing it. Backups are never automatically restored over user files and stay
+on disk until the user removes them. Codex rules live in a dedicated
+`rusterm.rules` file so `default.rules` and `config.toml` are never touched.
 
 ## Policy (single source in `src/setup_permission.rs`)
 
@@ -64,7 +62,7 @@ replacing it. Codex rules live in a dedicated `rusterm.rules` file so
 | Command | Note |
 | --- | --- |
 | `rusterm` | Overridden by `ask` rules for `rusterm update` and `rusterm upgrade`. |
-| `cargo` | All Cargo subcommands except `cargo publish` (and `cargo +* publish` in Claude Code; `+stable`, `+beta`, `+nightly` in `agy` and Codex). |
+| `cargo` | All Cargo subcommands except `cargo publish` (and `cargo +* publish` in Claude Code). |
 | `git` | Normal `git` including normal `git push`; overridden by `ask` rules below. |
 | `gh pr` | Overridden by `ask` rule for `gh pr merge`. |
 | `gh issue` | Overridden by `ask` rules for `gh issue close` and `gh issue delete`. |
@@ -82,7 +80,7 @@ In all three agents, an `ask` (or Codex `prompt`) rule beats an `allow` rule.
 | Tags | `git tag`, `git push --tags`, `git push --follow-tags` (plus Claude Code globs for `refs/tags/*` and `tag *`) |
 | Releases | `gh release create`, `gh release edit`, `gh release delete`, `gh release upload`, `gh release delete-asset`, `./scripts/draft-release.sh`, `./scripts/package-dmg.sh` |
 | Workflows | `gh workflow run` |
-| Publishing | `cargo publish`, `cargo +stable publish`, `cargo +beta publish`, `cargo +nightly publish` (plus Claude Code glob `cargo +* publish`) |
+| Publishing | `cargo publish` (plus Claude Code glob `cargo +* publish`) |
 | Installing the app | `rusterm update`, `rusterm upgrade`, `./scripts/bundle-app.sh`, `scripts/bundle-app.sh`, `./scripts/create-signing-identity.sh` |
 | Merging a pull request | `gh pr merge` |
 | Closing or deleting an issue | `gh issue close`, `gh issue delete` |
@@ -94,44 +92,53 @@ For Claude Code only, additional glob patterns (`Bash(git push * --force)`,
 `--force-with-lease=*`, `--force-if-includes`, `-f`, `--mirror`, `--prune`,
 `--delete`, `-d`, `--tags`, `--follow-tags`, `refs/tags/*`, `tag *`, and
 `cargo +* publish`) also match flags or refspecs placed after positional
-arguments such as `git push origin main --force`. `agy` and Codex match command
-prefixes only, so they cannot catch trailing flags, `git push <remote> refs/tags/<tag>`,
-`git push <remote> tag <tag>`, `git push --force-with-lease=<ref>`, or arbitrary
-custom `cargo +<toolchain> publish`.
+arguments such as `git push origin main --force`.
+
+Because `agy` and Codex compare command prefixes only, we do not enumerate
+open-ended forms for them: trailing flags (`git push origin x --force`),
+single-tag pushes (`git push origin refs/tags/...`, `git push origin tag ...`),
+`git push --force-with-lease=<value>`, and `cargo +<toolchain> publish` are
+documented as known limits in both this doc and the command output.
 
 Out of scope until the owner decides: local clean-up commands (`git branch -D`,
 `git worktree remove --force`, `git stash clear`, `git restore .`), `cargo yank`,
 `gh pr close`, and `rusterm tab close --force`.
-
-Scripts and bare `ask` rules in Claude Code emit both `Bash(<cmd>)` and
-`Bash(<cmd> *)` so invocations with no arguments are also matched.
 
 ## Safety rules
 
 - Existing rules in `allow`, `ask`, and `deny` are never removed or weakened.
 - Unknown keys in `settings.json` are preserved untouched.
 - Sign-ins, trusted folders (#493), and bypass flags are never written.
-- A target file or parent directory beneath `HOME` / `CODEX_HOME` that is a
-  symlink, or a target file that is hard-linked (`nlink > 1`), not a regular
-  file, read-only, oversized (> 1 MiB, checked for both input and resulting
-  output), invalid UTF-8, invalid JSON (including JSON with comments), has an
-  unexpected JSON schema (`permissions` not an object, or `allow`/`ask`/`deny`
-  containing non-strings), or contains malformed Codex `.rules` syntax
-  (unclosed quotes, unbalanced delimiters, or incomplete statements) is left
-  untouched with a clear error, while the other agents are still processed.
-- Before writing or removing any file after confirmation, the command re-reads
-  the path and verifies device, inode, existence, and SHA-256 checksum match
-  what was shown; concurrent modifications cause that file to be skipped.
-- The manifest directory is verified writable before any config file is
-  modified. The manifest is saved after each agent file; if saving fails, that
-  agent's file is rolled back so config and manifest stay consistent.
-- Writes are atomic (temp file in the same directory, sync, preserve Unix
-  permission bits `0o777`, rename). Special permission bits, ACLs, and extended
-  attributes are not copied on rename. JSON object key order is normalized when
-  a JSON file is rewritten; rule array order is preserved.
-- Codex surgical `--undo` preserves existing line endings (CRLF/LF and missing
-  trailing newline) and removes the managed header line when this command added
-  it.
+- A target file or parent directory beneath its recorded base directory (`HOME`
+  or `CODEX_HOME`) that is a symlink is refused. On `--undo`, the parents of
+  the stored path are checked against the stored base directory in the same way
+  as apply; if the path is not beneath that base directory, `--undo` refuses to
+  touch it.
+- Hard-linked files (`nlink > 1`), non-regular files, read-only files,
+  oversized files (> 1 MiB, checked for both input and resulting output),
+  invalid UTF-8, invalid JSON (including JSON with comments), or unexpected JSON
+  schema (`permissions` not an object, or `allow`/`ask`/`deny` containing
+  non-strings) are left untouched with a clear error, while the other agents are
+  still processed.
+- Codex `.rules` files are validated using the installed `codex` binary itself
+  (`codex execpolicy check --rules <file> -- true` with an isolated temporary
+  `HOME` and `CODEX_HOME`), for both the existing file (if present) and the
+  candidate output file (before writing). If `codex` rejects a file or cannot
+  be asked, the file is left untouched and an error is reported.
+- Before every write or delete — including the manifest file itself — the
+  command re-reads the file and compares existence, device, inode, mode, and
+  SHA-256 checksum against what was planned. If anything differs, it stops for
+  that file and says so.
+- On apply, the manifest entry is saved **before** the settings file is written.
+  If writing the settings file fails afterward, the recorded entry remains so
+  `--undo` can clean up anything that landed, without rollback logic.
+- Writes are atomic (temp file in the same directory, sync, preserve current
+  Unix permission bits `0o777`, rename). Special permission bits, ACLs, and
+  extended attributes are not copied on rename. JSON object key order is
+  normalized when a JSON file is rewritten; rule array order is preserved.
+- Codex `--undo` preserves existing line endings (CRLF/LF and missing trailing
+  newline) and removes the managed header line when this command added it and no
+  Rusterm-managed rules remain.
 - An agent whose binary is not found on `PATH` is named and skipped.
 - Already-complete files are left untouched on a second run.
 
@@ -178,7 +185,7 @@ a terminal.
 ## Known limits (printed in command output)
 
 - An allowed command of Codex runs outside of its sandbox.
-- `agy` and Codex compare the start of a command, so `git push origin x --force` is not caught.
+- `agy` and Codex compare the start of a command, so trailing flags (`git push origin x --force`), single-tag pushes (`refs/tags/...`, `tag ...`), `--force-with-lease=<value>`, and `cargo +<toolchain> publish` are not caught there.
 - `rusterm tty` and `rusterm tab open --cmd` can start any program, so an allowed `rusterm` goes around the list. They stay allowed in the first version; the output says so.
 - The rules guard against mistakes. They are not a security boundary.
 - Tabs of `agy` and Codex have to be started again.
@@ -187,17 +194,18 @@ a terminal.
 
 - **Codex (`codex execpolicy check`)**: verifies the actual generated
   `rusterm.rules` file against every policy entry plus precedence and
-  prefix-matching spot checks (confirming `prompt` overrides `allow` and
-  confirming trailing `--force` is not caught by prefix matching).
+  prefix-matching spot checks (confirming `prompt` overrides `allow`,
+  confirming narrowed `gh run cancel` has no matching rule, and confirming
+  trailing `--force` is not caught by prefix matching).
 - **Claude Code (`claude --settings`)**: offline load-and-parse check in a
   temporary `HOME` (with a positive check confirming the CLI reaches
   `"Not logged in"` with no skipped/invalid warnings, and a negative control
-  confirming invalid entries are flagged). Does **not** prove runtime rule
-  matching or `ask`-beats-`allow` evaluation in a signed-in session.
+  confirming invalid entries are flagged). This test does **not** prove any
+  decision when `allow` and `ask` both match.
 - **`agy` (`agy --settings`)**: offline load-and-parse check in a temporary
   `HOME` (with a positive check confirming the CLI reaches
   `"authentication required"` with no settings error, and a negative control
-  confirming invalid entries are rejected). Does **not** prove runtime rule
-  matching or `ask`-beats-`allow` evaluation in a signed-in session.
+  confirming invalid entries are rejected). This test does **not** prove any
+  decision when `allow` and `ask` both match.
 - Tests never touch the real home directory or real agent settings
   ([test-homes.md](test-homes.md)), and never call external models.
