@@ -2292,10 +2292,170 @@ while (1) {{
             || history_of(msg_id).0 != "starting",
         );
         assert!(settled, "reopened agy message stayed in starting");
-        assert_eq!(history_of(msg_id), ("delivered".into(), None));
+        assert_eq!(
+            history_of(msg_id),
+            ("delivered".into(), None)
+        );
         assert_eq!(
             std::fs::read_to_string(&log).unwrap_or_default(),
             "hello reopened agy\n---END---\n"
+        );
+    }
+
+    /// A stand-in `agy` that appends `?` when drawing a pasted message so
+    /// `deliver_agent` gets `Why::NotShown`, presses no Enter, and leaves the
+    /// unconfirmed draft in the box.
+    fn write_mutating_fake_agy(bin: &std::path::Path, log: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!(
+            r#"#!/usr/bin/perl
+use strict;
+use warnings;
+$| = 1;
+my $log = '{log}';
+my $bar = "\x{{2500}}" x 80;
+sub draw {{
+    my ($text) = @_;
+    binmode(STDOUT, ':utf8');
+    print "\x1b[2J\x1b[H\x1b[?2004h";
+    if ($text eq '') {{
+        print "$bar\r\n> \r\n$bar\r\n? for shortcuts\x1b[2;3H";
+    }} else {{
+        print "$bar\r\n> $text\r\n$bar\r\n";
+        my $col = 3 + length($text);
+        print "\x1b[2;${{col}}H";
+    }}
+}}
+system('stty raw -echo 2>/dev/null');
+print "\x1b]7501;app=antigravity:state=idle\x07";
+draw('');
+my $buf = '';
+my $box = '';
+while (1) {{
+    my $chunk = '';
+    my $n = sysread(STDIN, $chunk, 4096);
+    last if !$n;
+    $buf .= $chunk;
+    while (length($buf)) {{
+        if ($buf =~ s/^\x1b\[200~(.*?)\x1b\[201~//s) {{
+            my $pasted = $1;
+            $pasted =~ s/\r\n/\n/g;
+            $pasted =~ s/\r/\n/g;
+            $box .= $pasted . '?';
+            draw($box);
+        }} elsif ($buf =~ /^\x1b\[200~/) {{
+            last;
+        }} elsif ($buf =~ s/^\r//) {{
+            if (length($box)) {{
+                open(my $fh, '>>', $log) or die $!;
+                print $fh "$box\n---END---\n";
+                close($fh);
+                $box = '';
+                draw('');
+            }}
+        }} elsif ($buf =~ s/^(.)//s) {{
+            $box .= $1;
+            draw($box);
+        }}
+    }}
+}}
+"#,
+            log = log.display()
+        );
+        let path = bin.join("agy");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn run_after_not_shown(
+        agy_id: &str,
+        second_text: &str,
+        second_enter: bool,
+    ) -> ((String, Option<String>), (String, Option<String>), bool, String) {
+        let home = Home::new();
+        seed_agy_conversation(&home, agy_id);
+        let bin = home.root.join("bin");
+        let log = home.root.join("not-shown.log");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_mutating_fake_agy(&bin, &log);
+        let (mut window, state, sessions) = open_with_starts(rusterm(vec![agy_tab(agy_id)]), bin);
+        let tab_id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        let first = record_msg(0, &tab_id, "first");
+        let second = record_msg(0, &tab_id, second_text);
+        state.1.update(|h| {
+            h.hold_text(
+                &tab_id,
+                Held {
+                    text: "first".into(),
+                    enter: true,
+                    paste: false,
+                    target: None,
+                    history: History::Has(first),
+                },
+                &sessions,
+            );
+            h.hold_text(
+                &tab_id,
+                Held {
+                    text: second_text.into(),
+                    enter: second_enter,
+                    paste: false,
+                    target: None,
+                    history: History::Has(second),
+                },
+                &sessions,
+            );
+        });
+        let settled = pump_until(
+            &mut window,
+            state,
+            &sessions,
+            Duration::from_secs(20),
+            || history_of(first).0 != "starting" && history_of(second).0 != "starting",
+        );
+        assert!(
+            settled,
+            "stayed in starting: first={:?} second={:?}",
+            history_of(first),
+            history_of(second)
+        );
+        let screen = state.0.with(|h| {
+            let live = h.workspaces[0].sessions[0].live.unwrap();
+            sessions.live(live).unwrap().transport().tail_lines(20).join("\n")
+        });
+        (history_of(first), history_of(second), log.exists(), screen)
+    }
+
+    #[test]
+    fn after_not_shown_held_enter_is_not_typed_and_draft_is_not_sent() {
+        let (first, second, submitted, _screen) =
+            run_after_not_shown("93939393-2222-3333-4444-555555555555", "", true);
+        assert_eq!(first.0, "failed");
+        assert!(
+            first.1.as_deref().is_some_and(|r| r.contains("does not hold exactly")),
+            "unexpected first reason: {first:?}"
+        );
+        assert_eq!(second.0, "failed", "held Enter must not be delivered after NotShown");
+        assert!(!submitted, "held Enter submitted the unconfirmed draft");
+    }
+
+    #[test]
+    fn after_not_shown_held_short_text_is_not_typed_into_draft() {
+        let (first, second, submitted, screen) =
+            run_after_not_shown("94949494-2222-3333-4444-555555555555", "ok", false);
+        assert_eq!(first.0, "failed");
+        assert!(
+            first.1.as_deref().is_some_and(|r| r.contains("does not hold exactly")),
+            "unexpected first reason: {first:?}"
+        );
+        assert_eq!(
+            second.0, "failed",
+            "held short text must not be delivered after NotShown"
+        );
+        assert!(!submitted, "draft should not have been submitted");
+        assert!(
+            !screen.contains("first?ok"),
+            "held short text was typed behind unconfirmed draft: {screen:?}"
         );
     }
 
