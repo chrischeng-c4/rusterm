@@ -16,6 +16,7 @@ use crate::strip::StripController;
 extern crate self as rusterm;
 
 pub mod agent_catalog;
+pub mod agent_signin;
 mod agy_resume;
 mod agy_scan;
 mod agy_shell;
@@ -3464,6 +3465,27 @@ pub fn clock_of_the_next_window(clock: impl Fn() -> Instant + 'static) {
 
 fn take_next_window_clock() -> Option<WindowClock> {
     NEXT_WINDOW_CLOCK.with(|slot| slot.borrow_mut().take())
+}
+
+thread_local! {
+    static NEXT_WINDOW_SIGN_IN_ENV: RefCell<Option<agent_signin::SignInEnv>> = const { RefCell::new(None) };
+}
+
+/// Installs sign-in search folders and timeout for the next window created on
+/// this thread (for tests, so real agent binaries are never started).
+#[doc(hidden)]
+pub fn sign_in_env_of_the_next_window(search_dirs: Vec<PathBuf>, timeout: std::time::Duration) {
+    NEXT_WINDOW_SIGN_IN_ENV.with(|slot| {
+        *slot.borrow_mut() = Some(agent_signin::SignInEnv {
+            search_dirs,
+            timeout,
+        });
+    });
+}
+
+#[allow(dead_code)]
+fn take_next_window_sign_in_env() -> Option<agent_signin::SignInEnv> {
+    NEXT_WINDOW_SIGN_IN_ENV.with(|slot| slot.borrow_mut().take())
 }
 
 /// [`live_app_with_daemon`] with the control socket given by the caller, so
