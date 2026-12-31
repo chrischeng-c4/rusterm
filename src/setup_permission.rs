@@ -21,7 +21,11 @@ use crate::names::{var, CLI};
 /// Maximum file size read or written for an agent configuration file (1 MiB).
 const MAX_FILE_BYTES: u64 = 1 << 20;
 
-const CODEX_HEADER: &str = "# Managed by rusterm setup permission (#546).";
+const CODEX_HEADER: &str = concat!(
+    "# Managed by ",
+    crate::names::cli!(),
+    " setup permission (#546)."
+);
 
 /// Environment variables that indicate the command was started inside an agent.
 const CLAUDE_ENV_VARS: &[&str] = &[
@@ -56,7 +60,15 @@ const AGENT_BINARIES: &[&str] = &["claude", "agy", "antigravity", "codex"];
 pub const KNOWN_LIMITS: &[&str] = &[
     "An allowed command of Codex runs outside of its sandbox.",
     "agy and Codex compare the start of a command, so trailing flags (`git push origin x --force`), single-tag pushes (`refs/tags/...`, `tag ...`), `--force-with-lease=<value>`, and `cargo +<toolchain> publish` are not caught there.",
-    "`rusterm tty` and `rusterm tab open --cmd` can start any program, so an allowed `rusterm` goes around the list. They stay allowed in the first version.",
+    concat!(
+        "`",
+        crate::names::cli!(),
+        " tty` and `",
+        crate::names::cli!(),
+        " tab open --cmd` can start any program, so an allowed `",
+        crate::names::cli!(),
+        "` goes around the list. They stay allowed in the first version."
+    ),
     "The rules guard against mistakes. They are not a security boundary.",
     "Tabs of agy and Codex have to be started again.",
 ];
@@ -81,10 +93,13 @@ pub struct Rule {
 const POLICY: &[Rule] = &[
     // --- Allow while iterating ---
     Rule {
-        tokens: &["rusterm"],
+        tokens: &[CLI],
         decision: Decision::Allow,
         claude_extra: &[],
-        reason: "Rusterm CLI (ask rules override update/upgrade)",
+        reason: concat!(
+            crate::names::app!(),
+            " CLI (ask rules override update/upgrade)"
+        ),
     },
     Rule {
         tokens: &["cargo"],
@@ -273,16 +288,16 @@ const POLICY: &[Rule] = &[
         reason: "Publishing a crate",
     },
     Rule {
-        tokens: &["rusterm", "update"],
+        tokens: &[CLI, "update"],
         decision: Decision::Ask,
         claude_extra: &[],
-        reason: "Installing a Rusterm update",
+        reason: concat!("Installing a ", crate::names::app!(), " update"),
     },
     Rule {
-        tokens: &["rusterm", "upgrade"],
+        tokens: &[CLI, "upgrade"],
         decision: Decision::Ask,
         claude_extra: &[],
-        reason: "Installing a Rusterm upgrade",
+        reason: concat!("Installing a ", crate::names::app!(), " upgrade"),
     },
     Rule {
         tokens: &["./scripts/bundle-app.sh"],
@@ -485,7 +500,7 @@ impl Agent {
         match self {
             Self::Claude => env.home.join(".claude/settings.json"),
             Self::Agy => env.home.join(".gemini/antigravity-cli/settings.json"),
-            Self::Codex => effective_codex_home(env).join("rules/rusterm.rules"),
+            Self::Codex => effective_codex_home(env).join(format!("rules/{}.rules", env.channel)),
         }
     }
 
@@ -1099,7 +1114,7 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<FileSnapshot, St
     let pid = std::process::id();
     let mut attempt = 0u32;
     let (tmp_path, mut tmp_file) = loop {
-        let candidate = parent.join(format!(".{file_name}.rusterm-tmp-{pid}-{attempt}"));
+        let candidate = parent.join(format!(".{file_name}.{CLI}-tmp-{pid}-{attempt}"));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1154,9 +1169,9 @@ fn write_backup(path: &Path, bytes: &[u8], now_secs: u64) -> Result<PathBuf, Str
     let mut seq = 0u32;
     loop {
         let name = if seq == 0 {
-            format!("{file_name}.rusterm-bak.{now_secs}")
+            format!("{file_name}.{CLI}-bak.{now_secs}")
         } else {
-            format!("{file_name}.rusterm-bak.{now_secs}.{seq}")
+            format!("{file_name}.{CLI}-bak.{now_secs}.{seq}")
         };
         let backup = parent.join(name);
         match OpenOptions::new()
@@ -1296,7 +1311,7 @@ fn validate_codex_file(rules_file: &Path, path_env: &OsStr, label: &str) -> Resu
         ));
     };
     let tmp_dir = std::env::temp_dir().join(format!(
-        "rusterm-codex-check-{}-{}",
+        "{CLI}-codex-check-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1335,7 +1350,7 @@ fn validate_codex_file(rules_file: &Path, path_env: &OsStr, label: &str) -> Resu
 
 fn validate_codex_bytes(bytes: &[u8], path_env: &OsStr, label: &str) -> Result<(), String> {
     let tmp_file = std::env::temp_dir().join(format!(
-        "rusterm-codex-candidate-{}-{}.rules",
+        "{CLI}-codex-candidate-{}-{}.rules",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2680,5 +2695,32 @@ mod tests {
             ..Caller::default()
         };
         assert!(refusal_reason(&node_codex).is_some());
+    }
+
+    #[test]
+    fn preview_channel_uses_its_own_files_and_keeps_cli_rule() {
+        let env = Env {
+            home: PathBuf::from("/tmp/example-home"),
+            codex_home: PathBuf::from("/tmp/example-home/.codex"),
+            path: OsString::new(),
+            caller: Caller::default(),
+            channel: crate::names::CLI_PREVIEW.to_owned(),
+            now_secs: 1,
+        };
+        assert_eq!(
+            Agent::Codex.config_path(&env),
+            PathBuf::from(format!(
+                "/tmp/example-home/.codex/rules/{}.rules",
+                crate::names::CLI_PREVIEW
+            ))
+        );
+        assert_eq!(
+            manifest_path(&env),
+            PathBuf::from(format!(
+                "/tmp/example-home/.{}/setup-permission.json",
+                crate::names::CLI_PREVIEW
+            ))
+        );
+        assert!(policy_rules().iter().any(|r| r.tokens == [CLI]));
     }
 }
