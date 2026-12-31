@@ -1620,3 +1620,53 @@ fn recheck_c_codex_undo_works_without_codex_or_with_old_codex() {
     );
     assert_eq!(fs::read_to_string(codex_path(&env)).unwrap(), user_rule);
 }
+
+#[test]
+fn relative_codex_home_is_made_absolute_against_cwd() {
+    let root = fresh_root("relative-codex-home");
+    let proj_a = root.join("proj-a");
+    let proj_b = root.join("proj-b");
+    let home = root.join("home");
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+    fs::create_dir_all(&home).unwrap();
+
+    let resolved_a = rusterm::setup_permission::resolve_codex_home(
+        Some(std::ffi::OsStr::new(".codex")),
+        &home,
+        &proj_a,
+    );
+    let resolved_b = rusterm::setup_permission::resolve_codex_home(
+        Some(std::ffi::OsStr::new(".codex")),
+        &home,
+        &proj_b,
+    );
+    assert_eq!(resolved_a, proj_a.join(".codex"));
+    assert_eq!(resolved_b, proj_b.join(".codex"));
+    assert_ne!(resolved_a, resolved_b);
+
+    // Default when unset or empty falls back to home/.codex.
+    assert_eq!(
+        rusterm::setup_permission::resolve_codex_home(None, &home, &proj_a),
+        home.join(".codex")
+    );
+    assert_eq!(
+        rusterm::setup_permission::resolve_codex_home(
+            Some(std::ffi::OsStr::new("")),
+            &home,
+            &proj_a
+        ),
+        home.join(".codex")
+    );
+
+    // Two runs with relative `codex_home` (resolved via the helper) keep two separate entries.
+    let mut env = make_env(&root, &["codex"]);
+    env.codex_home = resolved_a.clone();
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+    env.codex_home = resolved_b.clone();
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+
+    let manifest_path = env.home.join(".rusterm/setup-permission.json");
+    let manifest = read_json(&manifest_path);
+    assert_eq!(manifest["entries"].as_object().unwrap().len(), 2);
+}
