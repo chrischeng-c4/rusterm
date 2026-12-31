@@ -1117,14 +1117,13 @@ fn check_effort_syntax(agent: AgentKind, effort: &str) -> Result<(), String> {
     }
 }
 
-/// Validates `(agent, model, effort)`. Without `effort`, only checks the model
-/// name syntax and never invokes any agent binary.
-pub fn validate(
+/// Checks `(agent, model, effort)` syntax without loading catalogs or running
+/// any subprocess. Used both before catalog lookup and on synchronous RPC paths.
+pub fn check_syntax(
     agent_name: &str,
     model: Option<&str>,
     effort: Option<&str>,
-    env: &Env,
-) -> Result<Validation, String> {
+) -> Result<AgentKind, String> {
     let agent = AgentKind::parse(agent_name).ok_or_else(|| {
         format!(
             "unknown agent {agent_name:?}. Supported: {}.",
@@ -1136,6 +1135,21 @@ pub fn validate(
             return Err(format!("{m:?} is not a valid model."));
         }
     }
+    if let Some(e) = effort {
+        check_effort_syntax(agent, e)?;
+    }
+    Ok(agent)
+}
+
+/// Validates `(agent, model, effort)`. Without `effort`, only checks the model
+/// name syntax and never invokes any agent binary.
+pub fn validate(
+    agent_name: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    env: &Env,
+) -> Result<Validation, String> {
+    let agent = check_syntax(agent_name, model, effort)?;
     let Some(e) = effort else {
         return Ok(Validation {
             agent,
@@ -1144,7 +1158,6 @@ pub fn validate(
             warnings: Vec::new(),
         });
     };
-    check_effort_syntax(agent, e)?;
     let catalog = load(agent, env, false);
     validate_against(&catalog, model, Some(e))
 }

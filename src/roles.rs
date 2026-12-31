@@ -1,0 +1,548 @@
+//! Profile role defaults (`console`, `worker`, `reviewer`) and `--role`
+//! resolution (#519, part of #517).
+//!
+//! Each role stores an optional `(agent, model, effort)` override on `Profile`
+//! in `workspaces.json` v2. Unrecognized role names, extra fields (leaving room
+//! for future per-profile sign-in bindings #427/#536 and workspace overrides),
+//! invalid strings, and non-object values are preserved verbatim with warnings
+//! so `workspaces.json` is never quarantined and agents are never silently
+//! substituted.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{json, Map, Value};
+
+use crate::agent_catalog::{self, AgentKind};
+
+/// The three agent roles that can have defaults on a Profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentRole {
+    Console,
+    Worker,
+    Reviewer,
+}
+
+impl AgentRole {
+    pub const ALL: [Self; 3] = [Self::Console, Self::Worker, Self::Reviewer];
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "console" => Some(Self::Console),
+            "worker" => Some(Self::Worker),
+            "reviewer" => Some(Self::Reviewer),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Console => "console",
+            Self::Worker => "worker",
+            Self::Reviewer => "reviewer",
+        }
+    }
+
+    /// Built-in default when neither Profile nor CLI flags specify this role.
+    pub fn default_spec(self) -> RoleSpec {
+        match self {
+            Self::Console => RoleSpec {
+                agent: "claude".to_owned(),
+                model: Some("opus".to_owned()),
+                effort: Some("high".to_owned()),
+            },
+            Self::Worker => RoleSpec {
+                agent: "agy".to_owned(),
+                model: Some("gemini-helium".to_owned()),
+                effort: Some("high".to_owned()),
+            },
+            Self::Reviewer => RoleSpec {
+                agent: "codex".to_owned(),
+                model: Some("gpt-6.3-astra".to_owned()),
+                effort: Some("persistent".to_owned()),
+            },
+        }
+    }
+
+    /// Until #515 lands, `reviewer` opens a writable tab and explicitly reports
+    /// `read_only: false`.
+    pub const fn read_only_flag(self) -> Option<bool> {
+        match self {
+            Self::Reviewer => Some(false),
+            Self::Console | Self::Worker => None,
+        }
+    }
+}
+
+/// One role's raw `(agent, model, effort)` specification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleSpec {
+    pub agent: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// Where a resolved role's baseline came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoleSource {
+    Default,
+    Profile,
+}
+
+impl RoleSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Profile => "profile",
+        }
+    }
+}
+
+/// Explicit CLI or MCP override flags.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoleFlags {
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// The final role selection before catalog validation and launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedRole {
+    pub role: AgentRole,
+    pub source: RoleSource,
+    pub agent: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// `Some(false)` for `reviewer` until #515 lands; `None` for other roles.
+    pub read_only: Option<bool>,
+}
+
+/// Optional per-Profile role defaults saved in `workspaces.json` v2.
+///
+/// Raw JSON values are kept verbatim so unknown future roles, extra fields
+/// inside role objects, invalid agent/model/effort strings, and non-object
+/// values survive load/save round-trips without quarantining `workspaces.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RoleDefaults {
+    #[default]
+    Empty,
+    Map(BTreeMap<String, Value>),
+    Malformed(Value),
+}
+
+impl Serialize for RoleDefaults {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Empty => Map::<String, Value>::new().serialize(serializer),
+            Self::Map(map) => map.serialize(serializer),
+            Self::Malformed(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RoleDefaults {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        match value {
+            Value::Null => Ok(Self::Empty),
+            Value::Object(map) => {
+                if map.is_empty() {
+                    Ok(Self::Empty)
+                } else {
+                    Ok(Self::Map(map.into_iter().collect()))
+                }
+            }
+            other => Ok(Self::Malformed(other)),
+        }
+    }
+}
+
+impl RoleDefaults {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Map(map) => map.is_empty(),
+            Self::Malformed(_) => false,
+        }
+    }
+
+    pub fn is_malformed(&self) -> bool {
+        matches!(self, Self::Malformed(_))
+    }
+
+    pub fn raw_value(&self) -> Option<&Value> {
+        match self {
+            Self::Malformed(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Sets an override for `role` after verifying syntax via `agent_catalog`.
+    /// Existing extra fields on that role object are preserved so future fields
+    /// (for example auth bindings) are not silently dropped on edit.
+    pub fn set(
+        &mut self,
+        role: AgentRole,
+        agent: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(), String> {
+        if matches!(self, Self::Malformed(_)) {
+            return Err(
+                "profile role defaults are malformed (expected a JSON object); reset or repair workspaces.json first."
+                    .into(),
+            );
+        }
+        let kind = agent_catalog::check_syntax(agent, model, effort)?;
+        let map = match self {
+            Self::Map(map) => map,
+            Self::Empty => {
+                *self = Self::Map(BTreeMap::new());
+                match self {
+                    Self::Map(map) => map,
+                    _ => unreachable!(),
+                }
+            }
+            Self::Malformed(_) => unreachable!(),
+        };
+        let mut obj = map
+            .get(role.as_str())
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        obj.insert("agent".to_owned(), Value::String(kind.as_str().to_owned()));
+        match model {
+            Some(m) => {
+                obj.insert("model".to_owned(), Value::String(m.to_owned()));
+            }
+            None => {
+                obj.remove("model");
+            }
+        }
+        match effort {
+            Some(e) => {
+                obj.insert("effort".to_owned(), Value::String(e.to_owned()));
+            }
+            None => {
+                obj.remove("effort");
+            }
+        }
+        map.insert(role.as_str().to_owned(), Value::Object(obj));
+        Ok(())
+    }
+
+    /// Removes the saved override for `role`, returning it to its built-in default.
+    pub fn reset(&mut self, role: AgentRole) {
+        if let Self::Map(map) = self {
+            map.remove(role.as_str());
+            if map.is_empty() {
+                *self = Self::Empty;
+            }
+        }
+    }
+
+    /// Returns human-readable warnings for malformed or unrecognized saved entries.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        match self {
+            Self::Empty => {}
+            Self::Malformed(_) => {
+                warnings.push("profile role defaults must be a JSON object.".to_owned());
+            }
+            Self::Map(map) => {
+                for (name, value) in map {
+                    if let Some(role) = AgentRole::parse(name) {
+                        if let Err(err) = parse_entry(role, value) {
+                            warnings.push(err);
+                        } else if let Ok(Some(spec)) = parse_entry(role, value) {
+                            if let Err(err) = agent_catalog::check_syntax(
+                                &spec.agent,
+                                spec.model.as_deref(),
+                                spec.effort.as_deref(),
+                            ) {
+                                warnings.push(format!("role '{}': {err}", role.as_str()));
+                            }
+                        }
+                    } else {
+                        warnings.push(format!("unrecognized role default '{name}' preserved."));
+                    }
+                }
+            }
+        }
+        warnings
+    }
+
+    /// Read-only JSON description of all three roles for `profile.current`,
+    /// `profile.list`, and `profile.roles`.
+    pub fn describe(&self) -> Value {
+        let mut out = Map::new();
+        for role in AgentRole::ALL {
+            let entry = match self {
+                Self::Malformed(_) => json!({
+                    "source": RoleSource::Profile.as_str(),
+                    "invalid": true,
+                    "warning": "profile role defaults must be a JSON object.",
+                }),
+                Self::Empty => describe_spec(role, RoleSource::Default, &role.default_spec(), None),
+                Self::Map(map) => match map.get(role.as_str()) {
+                    None => describe_spec(role, RoleSource::Default, &role.default_spec(), None),
+                    Some(raw) => match parse_entry(role, raw) {
+                        Ok(None) => {
+                            describe_spec(role, RoleSource::Default, &role.default_spec(), None)
+                        }
+                        Ok(Some(spec)) => {
+                            let warning = agent_catalog::check_syntax(
+                                &spec.agent,
+                                spec.model.as_deref(),
+                                spec.effort.as_deref(),
+                            )
+                            .err()
+                            .map(|e| format!("role '{}': {e}", role.as_str()));
+                            describe_spec(role, RoleSource::Profile, &spec, warning)
+                        }
+                        Err(warning) => {
+                            let mut obj = Map::new();
+                            obj.insert("source".into(), json!(RoleSource::Profile.as_str()));
+                            obj.insert("invalid".into(), json!(true));
+                            obj.insert("raw".into(), raw.clone());
+                            obj.insert("warning".into(), json!(warning));
+                            if let Some(ro) = role.read_only_flag() {
+                                obj.insert("read_only".into(), json!(ro));
+                            }
+                            Value::Object(obj)
+                        }
+                    },
+                },
+            };
+            out.insert(role.as_str().to_owned(), entry);
+        }
+        Value::Object(out)
+    }
+}
+
+fn describe_spec(
+    role: AgentRole,
+    source: RoleSource,
+    spec: &RoleSpec,
+    warning: Option<String>,
+) -> Value {
+    let mut obj = Map::new();
+    obj.insert("agent".into(), json!(spec.agent));
+    if let Some(model) = &spec.model {
+        obj.insert("model".into(), json!(model));
+    }
+    if let Some(effort) = &spec.effort {
+        obj.insert("effort".into(), json!(effort));
+    }
+    obj.insert("source".into(), json!(source.as_str()));
+    if let Some(ro) = role.read_only_flag() {
+        obj.insert("read_only".into(), json!(ro));
+    }
+    if let Some(w) = warning {
+        obj.insert("warning".into(), json!(w));
+    }
+    Value::Object(obj)
+}
+
+fn optional_string_field(
+    obj: &Map<String, Value>,
+    key: &str,
+    role: AgentRole,
+) -> Result<Option<String>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            if text.is_empty() {
+                Err(format!(
+                    "role '{}' field '{key}' cannot be empty.",
+                    role.as_str()
+                ))
+            } else {
+                Ok(Some(text.clone()))
+            }
+        }
+        Some(_) => Err(format!(
+            "role '{}' field '{key}' must be a string.",
+            role.as_str()
+        )),
+    }
+}
+
+fn parse_entry(role: AgentRole, raw: &Value) -> Result<Option<RoleSpec>, String> {
+    let Some(obj) = raw.as_object() else {
+        return Err(format!(
+            "role '{}' default must be a JSON object.",
+            role.as_str()
+        ));
+    };
+    let agent = optional_string_field(obj, "agent", role)?;
+    let model = optional_string_field(obj, "model", role)?;
+    let effort = optional_string_field(obj, "effort", role)?;
+    match (agent, model, effort) {
+        (None, None, None) => Ok(None),
+        (None, _, _) => Err(format!(
+            "role '{}' default is missing 'agent'.",
+            role.as_str()
+        )),
+        (Some(agent), model, effort) => Ok(Some(RoleSpec {
+            agent,
+            model,
+            effort,
+        })),
+    }
+}
+
+fn apply_flags(
+    role: AgentRole,
+    source: RoleSource,
+    base: RoleSpec,
+    flags: &RoleFlags,
+) -> ResolvedRole {
+    let (agent, model, effort) = match &flags.agent {
+        Some(flag_agent) if flag_agent != &base.agent => {
+            // Changing `--agent` drops the role's prior model and effort.
+            (
+                flag_agent.clone(),
+                flags.model.clone(),
+                flags.effort.clone(),
+            )
+        }
+        Some(flag_agent) => (
+            flag_agent.clone(),
+            flags.model.clone().or(base.model),
+            flags.effort.clone().or(base.effort),
+        ),
+        None => (
+            base.agent,
+            flags.model.clone().or(base.model),
+            flags.effort.clone().or(base.effort),
+        ),
+    };
+    ResolvedRole {
+        role,
+        source,
+        agent,
+        model,
+        effort,
+        read_only: role.read_only_flag(),
+    }
+}
+
+/// Resolves `role` from saved `RoleDefaults` and explicit CLI/MCP `flags`.
+///
+/// Precedence: `flags` > Profile defaults > built-in defaults.
+/// Overriding `--agent` to a different agent drops the role's prior model and
+/// effort. Invalid or malformed saved entries stop with an error instead of
+/// silently substituting another agent.
+pub fn resolve_role(
+    defaults: &RoleDefaults,
+    role: AgentRole,
+    flags: &RoleFlags,
+) -> Result<ResolvedRole, String> {
+    let (source, base) = match defaults {
+        RoleDefaults::Empty => (RoleSource::Default, role.default_spec()),
+        RoleDefaults::Malformed(_) => {
+            return Err("profile role defaults are malformed (expected a JSON object).".into());
+        }
+        RoleDefaults::Map(map) => match map.get(role.as_str()) {
+            None => (RoleSource::Default, role.default_spec()),
+            Some(raw) => match parse_entry(role, raw) {
+                Ok(None) => (RoleSource::Default, role.default_spec()),
+                Ok(Some(spec)) => (RoleSource::Profile, spec),
+                Err(err) => {
+                    if let Some(flag_agent) = &flags.agent {
+                        return Ok(ResolvedRole {
+                            role,
+                            source: RoleSource::Profile,
+                            agent: flag_agent.clone(),
+                            model: flags.model.clone(),
+                            effort: flags.effort.clone(),
+                            read_only: role.read_only_flag(),
+                        });
+                    }
+                    return Err(err);
+                }
+            },
+        },
+    };
+    Ok(apply_flags(role, source, base, flags))
+}
+
+/// Resolves `role` from a `profile.current` JSON reply. Older windows without a
+/// `roles` field fall back cleanly to built-in defaults.
+pub fn resolve_from_profile_json(
+    role: AgentRole,
+    profile_reply: &Value,
+    flags: &RoleFlags,
+) -> Result<ResolvedRole, String> {
+    let Some(roles_val) = profile_reply.get("roles") else {
+        return resolve_role(&RoleDefaults::Empty, role, flags);
+    };
+    if !roles_val.is_object() {
+        return Err("profile role defaults are malformed (expected a JSON object).".into());
+    }
+    if profile_reply
+        .get("roles_raw")
+        .is_some_and(|raw| !raw.is_null())
+    {
+        return Err("profile role defaults are malformed (expected a JSON object).".into());
+    }
+    let Some(entry) = roles_val.get(role.as_str()) else {
+        return resolve_role(&RoleDefaults::Empty, role, flags);
+    };
+    if entry.get("invalid").and_then(Value::as_bool) == Some(true) {
+        if let Some(flag_agent) = &flags.agent {
+            return Ok(ResolvedRole {
+                role,
+                source: RoleSource::Profile,
+                agent: flag_agent.clone(),
+                model: flags.model.clone(),
+                effort: flags.effort.clone(),
+                read_only: role.read_only_flag(),
+            });
+        }
+        let msg = entry
+            .get("warning")
+            .and_then(Value::as_str)
+            .unwrap_or("saved role default is invalid.");
+        return Err(msg.to_owned());
+    }
+    let source = match entry.get("source").and_then(Value::as_str) {
+        Some("profile") => RoleSource::Profile,
+        _ => RoleSource::Default,
+    };
+    let spec = match parse_entry(role, entry) {
+        Ok(Some(spec)) => spec,
+        Ok(None) => role.default_spec(),
+        Err(err) => {
+            if let Some(flag_agent) = &flags.agent {
+                return Ok(ResolvedRole {
+                    role,
+                    source,
+                    agent: flag_agent.clone(),
+                    model: flags.model.clone(),
+                    effort: flags.effort.clone(),
+                    read_only: role.read_only_flag(),
+                });
+            }
+            return Err(err);
+        }
+    };
+    Ok(apply_flags(role, source, spec, flags))
+}
+
+/// Informational queuing warning for Codex `persistent` effort (#510).
+/// Validation itself stays strictly unified in [`agent_catalog`].
+pub fn persistent_warning(agent: &str, effort: Option<&str>) -> Option<String> {
+    if AgentKind::parse(agent) == Some(AgentKind::Codex) && effort == Some("persistent") {
+        Some(
+            "codex effort 'persistent' can stay busy for a long time; messages sent to this tab will queue (#510)."
+                .to_owned(),
+        )
+    } else {
+        None
+    }
+}

@@ -209,7 +209,10 @@ fn malformed_and_unknown_roles_warn_preserve_raw_values_and_never_substitute() {
         warnings.iter().any(|w| w.contains("bogus-agent")),
         "{warnings:?}"
     );
-    assert!(warnings.iter().any(|w| w.contains("worker")), "{warnings:?}");
+    assert!(
+        warnings.iter().any(|w| w.contains("worker")),
+        "{warnings:?}"
+    );
     assert!(
         warnings.iter().any(|w| w.contains("planner")),
         "{warnings:?}"
@@ -343,8 +346,8 @@ fn precedence_and_agent_override_drop_prior_model_and_effort() {
     // Resolving from `profile.current` JSON handles both missing `roles` (older
     // window) and invalid saved entries without swapping agents.
     let older_reply = json!({"profile_id": "default", "name": "Default"});
-    let r = resolve_from_profile_json(AgentRole::Console, &older_reply, &RoleFlags::default())
-        .unwrap();
+    let r =
+        resolve_from_profile_json(AgentRole::Console, &older_reply, &RoleFlags::default()).unwrap();
     assert_eq!(r.source, RoleSource::Default);
     assert_eq!(r.agent, "claude");
 
@@ -431,8 +434,19 @@ fn cli_parses_profile_roles_and_role_flag_on_wt_new_and_tab_open() {
     let _ = parse_ok(&["profile", "roles", "--profile", "Work", "--json"], None);
     let _ = parse_ok(
         &[
-            "profile", "roles", "set", "worker", "--agent", "codex", "--model", "gpt-5",
-            "--effort", "medium", "--profile", "Work", "--json",
+            "profile",
+            "roles",
+            "set",
+            "worker",
+            "--agent",
+            "codex",
+            "--model",
+            "gpt-5",
+            "--effort",
+            "medium",
+            "--profile",
+            "Work",
+            "--json",
         ],
         None,
     );
@@ -450,8 +464,11 @@ fn cli_parses_profile_roles_and_role_flag_on_wt_new_and_tab_open() {
     let _ = parse_ok(&["profile", "roles", "reset", "reviewer", "--json"], None);
 
     assert!(parse_err(&["profile", "roles", "set"], None).contains("Usage"));
-    assert!(parse_err(&["profile", "roles", "set", "admin", "--agent", "claude"], None)
-        .contains("role"));
+    assert!(parse_err(
+        &["profile", "roles", "set", "admin", "--agent", "claude"],
+        None
+    )
+    .contains("role"));
     assert!(parse_err(&["profile", "roles", "set", "worker"], None).contains("--agent"));
     assert!(parse_err(&["profile", "roles", "reset"], None).contains("Usage"));
     assert!(parse_err(&["profile", "roles", "bogus"], None).contains("Usage"));
@@ -494,10 +511,15 @@ fn cli_parses_profile_roles_and_role_flag_on_wt_new_and_tab_open() {
     ] {
         let mut args = vec!["tab", "open", "--cwd", "/tmp", "--role", "worker"];
         args.extend_from_slice(flag);
-        assert!(parse_err(&args, None).contains("cannot be combined"), "{args:?}");
+        assert!(
+            parse_err(&args, None).contains("cannot be combined"),
+            "{args:?}"
+        );
     }
-    assert!(parse_err(&["tab", "open", "--cwd", "/tmp", "--model", "opus"], None)
-        .contains("--agent or --role"));
+    assert!(
+        parse_err(&["tab", "open", "--cwd", "/tmp", "--model", "opus"], None)
+            .contains("--agent or --role")
+    );
 }
 
 #[test]
@@ -523,7 +545,8 @@ fn mcp_schemas_and_parsers_support_role_without_mutation_tool() {
     for tool in list {
         let name = tool["name"].as_str().unwrap_or("");
         assert!(
-            !(name.contains("role") && (name.contains("set") || name.contains("update") || name.contains("reset"))),
+            !(name.contains("role")
+                && (name.contains("set") || name.contains("update") || name.contains("reset"))),
             "unexpected role mutation MCP tool: {name}"
         );
     }
@@ -560,10 +583,16 @@ fn docs_help_skill_and_brief_stay_synced_and_do_not_teach_autonomous_edits() {
     assert!(brief.contains("--role"), "{brief}");
 
     let wt_help = help_text(HelpTopic::Worktree);
-    assert!(wt_help.contains("--role console|worker|reviewer"), "{wt_help}");
+    assert!(
+        wt_help.contains("--role console|worker|reviewer"),
+        "{wt_help}"
+    );
 
     let tab_help = help_text(HelpTopic::Tab);
-    assert!(tab_help.contains("--role console|worker|reviewer"), "{tab_help}");
+    assert!(
+        tab_help.contains("--role console|worker|reviewer"),
+        "{tab_help}"
+    );
 
     let main_help = help_text(HelpTopic::Main);
     assert!(main_help.contains("profile roles"), "{main_help}");
@@ -584,7 +613,9 @@ fn agent_catalog_check_syntax_matches_validate_and_cli_availability_uses_lookup(
     let dir = Dir::new();
     let env = dir.env(1_798_675_200);
     assert!(agent_catalog::check_syntax("claude", Some("opus"), Some("high")).is_ok());
-    assert!(agent_catalog::check_syntax("codex", Some("gpt-6.3-astra"), Some("persistent")).is_ok());
+    assert!(
+        agent_catalog::check_syntax("codex", Some("gpt-6.3-astra"), Some("persistent")).is_ok()
+    );
     assert!(agent_catalog::check_syntax("unknown", None, None).is_err());
     assert!(agent_catalog::check_syntax("codex", Some("gpt-5"), Some("123")).is_err());
 

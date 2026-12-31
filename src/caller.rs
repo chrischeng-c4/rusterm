@@ -150,6 +150,7 @@ pub(crate) fn only_reads(method: &str, params: &Value) -> bool {
             true
         }
         "config.auto_nudge" => params["enabled"].is_null(),
+        "profile.roles" => params["action"].is_null(),
         _ => false,
     }
 }
@@ -165,6 +166,7 @@ fn where_to_look(method: &str, params: &Value) -> &'static [Look] {
         "tab.close" | "tab.reopen" => &[TABS, Look::At("tab closed", "rusterm_list_closed_tabs")],
         "tab.auto_nudge" => &[Look::At("tab status <id>", "rusterm_tab_status")],
         "profile.select" => &[Look::At("profile list", "rusterm_list_profiles")],
+        "profile.roles" => &[Look::At("profile roles", "rusterm_current_profile")],
         "config.auto_nudge" => &[Look::At("config auto-nudge", "rusterm_config_auto_nudge")],
         _ if method.starts_with("workspace.") => &[Look::At("ws list", "rusterm_list_workspaces")],
         _ => &[TABS],

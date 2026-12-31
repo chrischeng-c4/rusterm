@@ -123,6 +123,7 @@ pub mod resume_guard;
 mod resume_look;
 pub(crate) mod resume_notice;
 mod resume_once;
+pub mod roles;
 pub(crate) mod two_tabs;
 use profiles::{AuthSource, Binding, ProfileState};
 #[cfg(test)]
@@ -4456,8 +4457,12 @@ fn apply_wake_for_test(rusterm: &mut Rusterm, id: SessionId, live: &live::Live) 
 fn keeper(file: PathBuf) -> (Option<Saved>, Option<Saver>) {
     let kept = match store::load(&file) {
         Loaded::Nothing => None,
-        Loaded::Saved(saved) => Some(saved),
+        Loaded::Saved(saved) => {
+            warn_profile_roles(&saved);
+            Some(saved)
+        }
         Loaded::Legacy(saved) => {
+            warn_profile_roles(&saved);
             let saver = Saver::migrate(file, &saved)
                 .map_err(|e| {
                     eprintln!("{CLI}: cannot migrate workspaces, changes are not saved: {e}")
@@ -7100,9 +7105,138 @@ fn scoped_control(
     })
 }
 
+fn warn_profile_roles(saved: &Saved) {
+    for desk in std::iter::once(&saved.active).chain(&saved.inactive) {
+        for warning in desk.profile.roles.warnings() {
+            eprintln!("{CLI}: warning: profile {:?}: {warning}", desk.profile.name);
+        }
+    }
+}
+
 fn describe_profile(p: &ProfileState) -> serde_json::Value {
-    serde_json::json!({"profile_id":p.profile.id,"name":p.profile.name,"auth_source":p.profile.source,
-        "workspace_count":p.workspaces.len(),"waiting":p.waiting(),"auto_nudge":p.profile.features.auto_nudge.as_str()})
+    let mut out = serde_json::json!({
+        "profile_id": p.profile.id,
+        "name": p.profile.name,
+        "auth_source": p.profile.source,
+        "workspace_count": p.workspaces.len(),
+        "waiting": p.waiting(),
+        "auto_nudge": p.profile.features.auto_nudge.as_str(),
+        "roles": p.profile.roles.describe(),
+    });
+    if let Some(raw) = p.profile.roles.raw_value() {
+        out["roles_raw"] = raw.clone();
+    }
+    out
+}
+
+fn describe_profile_roles(p: &ProfileState) -> serde_json::Value {
+    let mut out = serde_json::json!({
+        "profile_id": p.profile.id,
+        "name": p.profile.name,
+        "roles": p.profile.roles.describe(),
+    });
+    let warnings = p.profile.roles.warnings();
+    if !warnings.is_empty() {
+        out["warnings"] = serde_json::json!(warnings);
+    }
+    if let Some(raw) = p.profile.roles.raw_value() {
+        out["roles_raw"] = raw.clone();
+    }
+    out
+}
+
+fn rpc_profile_roles(
+    (state, set_state): Shared,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let target = state.with(|h| {
+        if let Some(caller) = params.get("_caller") {
+            let id = caller["session_id"].as_u64().ok_or("Invalid caller")?;
+            let owner = h.owner(id).ok_or("Unknown originating session")?;
+            if let Some(asked) = params.get("profile").and_then(serde_json::Value::as_str) {
+                let p = &h.profiles[owner];
+                if asked != p.profile.id && asked != p.profile.name {
+                    return Err("Managed tabs can only access their own profile.".to_owned());
+                }
+            }
+            Ok(owner)
+        } else if let Some(asked) = params.get("profile").and_then(serde_json::Value::as_str) {
+            h.profiles
+                .iter()
+                .position(|p| p.profile.id == asked)
+                .or_else(|| h.profiles.iter().position(|p| p.profile.name == asked))
+                .ok_or_else(|| format!("Unknown profile: {asked}"))
+        } else {
+            Ok(h.profile_index)
+        }
+    })?;
+
+    match params.get("action").and_then(serde_json::Value::as_str) {
+        None => Ok(state.with(|h| describe_profile_roles(&h.profiles[target]))),
+        Some("set") => {
+            let raw_role = params
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("missing required parameter 'role'")?;
+            let role = roles::AgentRole::parse(raw_role).ok_or_else(|| {
+                format!("unknown role {raw_role:?}; expected console, worker, or reviewer.")
+            })?;
+            let agent = params
+                .get("agent")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("missing required parameter 'agent'")?;
+            let model = match params.get("model") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => Some(v.as_str().ok_or("'model' must be a string")?),
+            };
+            let effort = match params.get("effort") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => Some(v.as_str().ok_or("'effort' must be a string")?),
+            };
+            // Syntax-only check on the UI thread; full catalog validation runs in CLI.
+            agent_catalog::check_syntax(agent, model, effort)?;
+            let mut err = None;
+            set_state.update(|h| {
+                if let Err(e) = h.profiles[target]
+                    .profile
+                    .roles
+                    .set(role, agent, model, effort)
+                {
+                    err = Some(e);
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+            let mut out = state.with(|h| describe_profile_roles(&h.profiles[target]));
+            if let Some(warn) = roles::persistent_warning(agent, effort) {
+                let mut list = out
+                    .get("warnings")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                list.push(serde_json::json!(warn));
+                out["warnings"] = serde_json::Value::Array(list);
+            }
+            Ok(out)
+        }
+        Some("reset") => {
+            let raw_role = params
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("missing required parameter 'role'")?;
+            let role = roles::AgentRole::parse(raw_role).ok_or_else(|| {
+                format!("unknown role {raw_role:?}; expected console, worker, or reviewer.")
+            })?;
+            set_state.update(|h| {
+                h.profiles[target].profile.roles.reset(role);
+            });
+            Ok(state.with(|h| describe_profile_roles(&h.profiles[target])))
+        }
+        Some(other) => Err(format!(
+            "unknown action {other:?}; expected 'set' or 'reset'."
+        )),
+    }
 }
 
 fn dispatch_control(
@@ -7161,6 +7295,7 @@ fn answer_control(
 ) -> Result<serde_json::Value, String> {
     match method {
         "profile.current" => Ok(shared.0.with(|h| describe_profile(h))),
+        "profile.roles" => rpc_profile_roles(shared, params),
         "profile.list" => Ok(shared.0.with(|h| {
             let list: Vec<_> = h
                 .profiles

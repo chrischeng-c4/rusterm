@@ -132,6 +132,7 @@ macro_rules! usage {
             " ",
             $crate::new_work::verb!(),
             " <name> [--ws <ws>] [--branch <br>] [--base <ref>]\n",
+            "              [--role console|worker|reviewer]\n",
             "              [--agent claude|agy|codex] [--model <model>] [--effort <level>]\n",
             "              [--session-name <name>]\n",
             "              [--prompt <text> | --prompt-file <file>] [--bg] [--json]"
@@ -147,6 +148,7 @@ pub struct Request {
     pub workspace: Option<String>,
     pub branch: Option<String>,
     pub base: Option<String>,
+    pub role: Option<String>,
     pub agent: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -206,6 +208,8 @@ pub struct Started {
     pub session_id: u64,
     pub session_name: String,
     pub agent: String,
+    /// Resolved role when launched with `--role`.
+    pub role: Option<crate::roles::AgentRole>,
     /// The agent stands at a question of its own, for example whether to
     /// trust the folder. Only `agy` says so.
     pub waits: bool,
@@ -228,6 +232,15 @@ impl Started {
         );
         if !self.session_name.is_empty() {
             text.push_str(&format!("  session     {}\n", self.session_name));
+        }
+        if let Some(role) = self.role {
+            match role.read_only_flag() {
+                Some(false) => text.push_str(&format!(
+                    "  role        {} (read_only: false; this tab can write files until #515)\n",
+                    role.as_str()
+                )),
+                _ => text.push_str(&format!("  role        {}\n", role.as_str())),
+            }
         }
         if self.waits {
             text.push_str(&format!(
@@ -252,6 +265,12 @@ impl Started {
         if !self.session_name.is_empty() {
             made["session_name"] = json!(self.session_name);
         }
+        if let Some(role) = self.role {
+            made["role"] = json!(role.as_str());
+            if let Some(ro) = role.read_only_flag() {
+                made["read_only"] = json!(ro);
+            }
+        }
         if self.waits {
             made["waits_for_user"] = json!(true);
         }
@@ -265,28 +284,98 @@ impl Started {
 /// The request with everything checked that needs neither git nor the app.
 struct Checked {
     agent: Agent,
+    model: Option<String>,
+    effort: Option<String>,
+    role: Option<crate::roles::AgentRole>,
     branch: String,
     prompt: Option<String>,
     warnings: Vec<String>,
 }
 
-/// Pure validation shared by `wt new` and `tab open --agent`.
+struct LaunchSelection {
+    agent: Agent,
+    model: Option<String>,
+    effort: Option<String>,
+    role: Option<crate::roles::AgentRole>,
+}
+
+/// Resolves `--role` against `profile.current` when requested, else keeps the
+/// exact pre-existing `(agent, model, effort)` selection with zero extra RPCs.
+fn resolve_selection(
+    role_name: Option<&str>,
+    flag_agent: Option<&str>,
+    flag_model: Option<&str>,
+    flag_effort: Option<&str>,
+    env: &Env,
+    patience: &mut Patience,
+) -> Result<LaunchSelection, Failed> {
+    let Some(raw_role) = role_name else {
+        let name = flag_agent.unwrap_or(AGENTS[0]);
+        let agent = Agent::parse(name)
+            .ok_or_else(|| format!("unknown agent {name:?}. Supported: {}.", AGENTS.join(", ")))?;
+        return Ok(LaunchSelection {
+            agent,
+            model: flag_model.map(str::to_owned),
+            effort: flag_effort.map(str::to_owned),
+            role: None,
+        });
+    };
+    let role = crate::roles::AgentRole::parse(raw_role).ok_or_else(|| {
+        format!("unknown role {raw_role:?}. Supported: console, worker, reviewer.")
+    })?;
+    let profile = ask(&env.socket, "profile.current", json!({}), patience)?;
+    let flags = crate::roles::RoleFlags {
+        agent: flag_agent.map(str::to_owned),
+        model: flag_model.map(str::to_owned),
+        effort: flag_effort.map(str::to_owned),
+    };
+    let resolved = crate::roles::resolve_from_profile_json(role, &profile, &flags)?;
+    let agent = Agent::parse(&resolved.agent).ok_or_else(|| {
+        format!(
+            "unknown agent {:?} for role '{}'. Supported: {}.",
+            resolved.agent,
+            role.as_str(),
+            AGENTS.join(", ")
+        )
+    })?;
+    Ok(LaunchSelection {
+        agent,
+        model: resolved.model,
+        effort: resolved.effort,
+        role: Some(role),
+    })
+}
+
+/// Checks catalog validation, session name, prompt, and (when `--role` is set)
+/// executable availability before any `git` work or `tab.open` RPC.
 fn check_agent_options(
-    agent_name: &str,
-    model: Option<&str>,
-    effort: Option<&str>,
+    selection: &LaunchSelection,
     session_name: Option<&str>,
     prompt: Option<&str>,
     prompt_file: Option<&Path>,
     catalog_env: &crate::agent_catalog::Env,
-) -> Result<(Agent, Option<String>, Vec<String>), String> {
-    let agent = Agent::parse(agent_name).ok_or_else(|| {
-        format!(
-            "unknown agent {agent_name:?}. Supported: {}.",
-            AGENTS.join(", ")
+) -> Result<(Option<String>, Vec<String>), String> {
+    let agent = selection.agent;
+    let validation = crate::agent_catalog::validate(
+        agent.name(),
+        selection.model.as_deref(),
+        selection.effort.as_deref(),
+        catalog_env,
+    )?;
+    if selection.role.is_some()
+        && crate::agent_catalog::lookup_program(
+            agent.name(),
+            catalog_env.path.as_deref(),
+            catalog_env.auth_source.as_deref(),
+            catalog_env.claude_program.as_deref(),
         )
-    })?;
-    let validation = crate::agent_catalog::validate(agent.name(), model, effort, catalog_env)?;
+        .is_none()
+    {
+        return Err(format!(
+            "{} is not installed (not found in PATH).",
+            agent.name()
+        ));
+    }
     if let Some(name) = session_name {
         crate::pane_name::checked(name)?;
     }
@@ -299,17 +388,22 @@ fn check_agent_options(
     if let Some(prompt) = &prompt {
         check_prompt(agent, prompt)?;
     }
-    Ok((agent, prompt, validation.warnings))
+    let mut warnings = validation.warnings;
+    if selection.role.is_some() {
+        if let Some(warn) =
+            crate::roles::persistent_warning(agent.name(), selection.effort.as_deref())
+        {
+            warnings.push(warn);
+        }
+    }
+    Ok((prompt, warnings))
 }
 
-fn check(request: &Request, catalog_env: &crate::agent_catalog::Env) -> Result<Checked, String> {
-    let agent_name = request.agent.as_deref().unwrap_or(AGENTS[0]);
-    let agent = Agent::parse(agent_name).ok_or_else(|| {
-        format!(
-            "unknown agent {agent_name:?}. Supported: {}.",
-            AGENTS.join(", ")
-        )
-    })?;
+fn check(
+    request: &Request,
+    selection: LaunchSelection,
+    catalog_env: &crate::agent_catalog::Env,
+) -> Result<Checked, String> {
     discover::validate_worktree_name(&request.name)?;
     let branch = request.branch.as_deref().unwrap_or(&request.name);
     let refused = || format!("{branch:?} is not a valid branch name.");
@@ -319,10 +413,8 @@ fn check(request: &Request, catalog_env: &crate::agent_catalog::Env) -> Result<C
     if let Some(base) = &request.base {
         discover::validate_git_ref("base", base)?;
     }
-    let (_, prompt, warnings) = check_agent_options(
-        agent.name(),
-        request.model.as_deref(),
-        request.effort.as_deref(),
+    let (prompt, warnings) = check_agent_options(
+        &selection,
         request.session_name.as_deref(),
         request.prompt.as_deref(),
         request.prompt_file.as_deref(),
@@ -336,7 +428,10 @@ fn check(request: &Request, catalog_env: &crate::agent_catalog::Env) -> Result<C
         return Err(refused());
     }
     Ok(Checked {
-        agent,
+        agent: selection.agent,
+        model: selection.model,
+        effort: selection.effort,
+        role: selection.role,
         branch: branch.to_owned(),
         prompt,
         warnings,
@@ -702,7 +797,15 @@ pub(crate) fn start(
     env: &Env,
     patience: &mut Patience,
 ) -> Result<Started, Failed> {
-    let checked = check(request, &env.catalog)?;
+    let selection = resolve_selection(
+        request.role.as_deref(),
+        request.agent.as_deref(),
+        request.model.as_deref(),
+        request.effort.as_deref(),
+        env,
+        patience,
+    )?;
+    let checked = check(request, selection, &env.catalog)?;
     let workspaces = ask(&env.socket, "workspace.list", json!({}), patience)?;
     let workspace = workspace(&workspaces, request.workspace.as_deref())?;
     let repo = repository(&env.cwd, &workspace, &request.name)?;
@@ -729,8 +832,8 @@ pub(crate) fn start(
     let mut session_name = session_name(&tabs, &workspace.name, request);
     let args = checked.agent.build_args(
         Some(&session_name),
-        request.model.as_deref(),
-        request.effort.as_deref(),
+        checked.model.as_deref(),
+        checked.effort.as_deref(),
         checked.prompt,
     );
     let launch = Launch::new(&env.temp, checked.agent, &args).map_err(in_repo)?;
@@ -789,6 +892,7 @@ pub(crate) fn start(
         session_id,
         session_name,
         agent: checked.agent.name().to_owned(),
+        role: checked.role,
         waits,
         warnings: checked.warnings,
     })
@@ -937,6 +1041,7 @@ pub fn request_from_tool(args: &Map<String, Value>) -> Result<Request, String> {
             "workspace" => request.workspace = Some(text),
             "branch" => request.branch = Some(text),
             "base" => request.base = Some(text),
+            "role" => request.role = Some(text),
             "agent" => request.agent = Some(text),
             "model" => request.model = Some(text),
             "effort" => request.effort = Some(text),
@@ -956,7 +1061,8 @@ pub fn request_from_tool(args: &Map<String, Value>) -> Result<Request, String> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TabOpenRequest {
     pub cwd: String,
-    pub agent: String,
+    pub role: Option<String>,
+    pub agent: Option<String>,
     pub workspace: Option<Value>,
     pub auth_source: Option<String>,
     pub model: Option<String>,
@@ -972,6 +1078,7 @@ pub struct TabOpenRequest {
 pub struct OpenedAgentTab {
     pub tab: Value,
     pub agent: String,
+    pub role: Option<crate::roles::AgentRole>,
     pub cwd: PathBuf,
     pub session_id: u64,
     pub workspace: String,
@@ -992,6 +1099,15 @@ impl OpenedAgentTab {
         if !self.session_name.is_empty() {
             text.push_str(&format!("  session     {}\n", self.session_name));
         }
+        if let Some(role) = self.role {
+            match role.read_only_flag() {
+                Some(false) => text.push_str(&format!(
+                    "  role        {} (read_only: false; this tab can write files until #515)\n",
+                    role.as_str()
+                )),
+                _ => text.push_str(&format!("  role        {}\n", role.as_str())),
+            }
+        }
         if self.waits {
             text.push_str(&format!(
                 "The tab waits for you: {} asks something before it goes on.\n",
@@ -1005,6 +1121,12 @@ impl OpenedAgentTab {
         let mut out = self.tab.clone();
         if let Some(obj) = out.as_object_mut() {
             obj.insert("agent".into(), json!(self.agent));
+            if let Some(role) = self.role {
+                obj.insert("role".into(), json!(role.as_str()));
+                if let Some(ro) = role.read_only_flag() {
+                    obj.insert("read_only".into(), json!(ro));
+                }
+            }
             if self.waits {
                 obj.insert("waits_for_user".into(), json!(true));
             }
@@ -1060,15 +1182,22 @@ pub(crate) fn start_in_folder(
             return Err("Use native, oauth or api_key".into());
         }
     }
-    let (agent, prompt, warnings) = check_agent_options(
-        &request.agent,
+    let selection = resolve_selection(
+        request.role.as_deref(),
+        request.agent.as_deref(),
         request.model.as_deref(),
         request.effort.as_deref(),
+        env,
+        patience,
+    )?;
+    let (prompt, warnings) = check_agent_options(
+        &selection,
         request.session_name.as_deref(),
         request.prompt.as_deref(),
         request.prompt_file.as_deref(),
         &env.catalog,
     )?;
+    let agent = selection.agent;
     if request.cwd.trim().is_empty() {
         return Err("missing or empty --cwd: give an existing directory.".into());
     }
@@ -1092,8 +1221,8 @@ pub(crate) fn start_in_folder(
     };
     let args = agent.build_args(
         request.session_name.as_deref(),
-        request.model.as_deref(),
-        request.effort.as_deref(),
+        selection.model.as_deref(),
+        selection.effort.as_deref(),
         prompt,
     );
     let launch = Launch::new(&env.temp, agent, &args)?;
@@ -1160,6 +1289,7 @@ pub(crate) fn start_in_folder(
     Ok(OpenedAgentTab {
         tab: opened,
         agent: agent.name().to_owned(),
+        role: selection.role,
         cwd: actual_cwd,
         session_id,
         workspace,
@@ -1175,6 +1305,7 @@ pub fn tab_open_from_tool(args: &Map<String, Value>) -> Result<TabOpenRequest, S
     let mut request = TabOpenRequest::default();
     let mut has_cwd = false;
     let mut has_agent = false;
+    let mut has_role = false;
     for (key, value) in args {
         if value.is_null() {
             continue;
@@ -1198,14 +1329,18 @@ pub fn tab_open_from_tool(args: &Map<String, Value>) -> Result<TabOpenRequest, S
                     .as_bool()
                     .ok_or("'reuse_existing' must be a boolean.")?;
                 if reuse {
-                    return Err("'reuse_existing' cannot be combined with 'agent'.".into());
+                    return Err(
+                        "'reuse_existing' cannot be combined with 'agent' or 'role'.".into(),
+                    );
                 }
             }
             "cmd" | "worktree" | "branch" | "base" => {
-                return Err(format!("'{key}' cannot be combined with 'agent'."));
+                return Err(format!(
+                    "'{key}' cannot be combined with 'agent' or 'role'."
+                ));
             }
-            "cwd" | "agent" | "auth_source" | "model" | "effort" | "session_name" | "prompt"
-            | "prompt_file" => {
+            "cwd" | "role" | "agent" | "auth_source" | "model" | "effort" | "session_name"
+            | "prompt" | "prompt_file" => {
                 let text = value
                     .as_str()
                     .ok_or_else(|| format!("'{key}' must be a string."))?
@@ -1215,9 +1350,13 @@ pub fn tab_open_from_tool(args: &Map<String, Value>) -> Result<TabOpenRequest, S
                         has_cwd = true;
                         request.cwd = text;
                     }
+                    "role" => {
+                        has_role = true;
+                        request.role = Some(text);
+                    }
                     "agent" => {
                         has_agent = true;
-                        request.agent = text;
+                        request.agent = Some(text);
                     }
                     "auth_source" => request.auth_source = Some(text),
                     "model" => request.model = Some(text),
@@ -1231,13 +1370,14 @@ pub fn tab_open_from_tool(args: &Map<String, Value>) -> Result<TabOpenRequest, S
             _ => return Err(format!("unknown argument '{key}'.")),
         }
     }
-    if !has_agent {
+    if !has_agent && !has_role {
         return Err(
-            "'agent' is required when using 'model', 'effort', 'prompt', or 'prompt_file'.".into(),
+            "'agent' or 'role' is required when using 'model', 'effort', 'prompt', or 'prompt_file'."
+                .into(),
         );
     }
     if !has_cwd || request.cwd.trim().is_empty() {
-        return Err("'cwd' is required when starting an agent.".into());
+        return Err("'cwd' is required when starting an agent or role.".into());
     }
     Ok(request)
 }

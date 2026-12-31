@@ -3444,11 +3444,7 @@ fn wt_new_role_worker_resolves_profile_without_touching_console_tab_id() {
     assert!(args.contains("--model=gemini-4-neon"), "{args}");
     assert!(args.contains("--effort=medium"), "{args}");
     // Verify console_tab_id was never touched and no console mutation RPC occurred.
-    assert!(world
-        .app
-        .methods()
-        .iter()
-        .all(|m| m != "workspace.update"));
+    assert!(world.app.methods().iter().all(|m| m != "workspace.update"));
 }
 
 #[test]
