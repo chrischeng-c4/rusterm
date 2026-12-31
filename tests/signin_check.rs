@@ -326,18 +326,34 @@ fn privacy_email_and_key_never_appear_in_ui_or_saved_file() {
     assert!(!said_containing(&win.harness, secret_email));
     assert!(!said_containing(&win.harness, secret_key));
 
+    // Trigger a save so the file must exist on disk, then verify no secret was saved.
+    click(&mut win.harness, "profile-auto-nudge-on");
+    win.wait_for("workspaces.json saved", Duration::from_secs(5), |_| {
+        save_path.is_file()
+    });
     drop(win);
-    if save_path.exists() {
-        let saved = fs::read_to_string(&save_path).unwrap();
-        assert!(!saved.contains(secret_email));
-        assert!(!saved.contains(secret_key));
-    }
+    assert!(
+        save_path.is_file(),
+        "expected saved workspaces file at {}",
+        save_path.display()
+    );
+    let saved = fs::read_to_string(&save_path).unwrap();
+    assert!(!saved.contains(secret_email));
+    assert!(!saved.contains(secret_key));
 }
 
 #[test]
 fn cancelled_and_zero_exit_signin_rely_on_new_check_not_exit_code() {
     let bins = TempDir::new("signin-recheck");
-    // Sign-in exits 0, but status check still reports signed out!
+    let agy_state = bins.path().join("agy-state");
+    let codex_state = bins.path().join("codex-state");
+    let codex_exited = bins.path().join("codex-exited");
+    let codex_saw_exited = bins.path().join("codex-saw-exited");
+    fs::write(&agy_state, "offline").unwrap();
+    fs::write(&codex_state, "out").unwrap();
+
+    // Sign-in exits 0, and status check changes from Not known -> Not signed in
+    // (so a missing follow-up check or trusting exit 0 would fail).
     write_script(
         bins.path(),
         "claude",
@@ -349,18 +365,41 @@ esac"#,
     write_script(
         bins.path(),
         "agy",
-        r#"case "$*" in
-  'login --status') echo "Error: not signed in; run 'agy login' to sign in" >&2; exit 1;;
-  'login') /bin/sleep 0.1; exit 0;;
+        &format!(
+            r#"case "$*" in
+  'login --status')
+    if [ "$(cat '{state}')" = "offline" ]; then
+      echo "Error: could not verify saved credentials: offline" >&2; exit 1
+    else
+      echo "Error: not signed in; run 'agy login' to sign in" >&2; exit 1
+    fi;;
+  'login') echo out > '{state}'; /bin/sleep 0.1; exit 0;;
 esac"#,
+            state = agy_state.display()
+        ),
     );
+    // Codex login traps HUP/TERM briefly before writing codex-exited, so a new
+    // check that does not wait for the login program to exit sees it missing.
     write_script(
         bins.path(),
         "codex",
-        r#"case "$*" in
-  'login status') echo "Not logged in" >&2; exit 1;;
-  'login') /bin/sleep 5; exit 1;;
+        &format!(
+            r#"case "$*" in
+  'login status')
+    if [ "$(cat '{state}')" = "in" ]; then
+      if [ -f '{exited}' ]; then echo yes > '{saw}'; else echo no > '{saw}'; fi
+      echo "Logged in using ChatGPT" >&2; exit 0
+    else
+      echo "Not logged in" >&2; exit 1
+    fi;;
+  'login')
+    trap '/bin/sleep 0.25; echo done > "{exited}"; exit 143' HUP TERM INT
+    /bin/sleep 10;;
 esac"#,
+            state = codex_state.display(),
+            exited = codex_exited.display(),
+            saw = codex_saw_exited.display(),
+        ),
     );
 
     let mut win = LiveWin::open(
@@ -371,13 +410,13 @@ esac"#,
     );
     click(&mut win.harness, "profile-menu-button");
     click(&mut win.harness, "profile-manage");
-    win.wait_for("all signed out", Duration::from_secs(4), |h| {
+    win.wait_for("initial states", Duration::from_secs(5), |h| {
         said(h, "Claude Code · Not signed in")
-            && said(h, "agy · Not signed in")
+            && said(h, "agy · Not known")
             && said(h, "Codex · Not signed in")
     });
 
-    // agy login exits 0, yet the follow-up check still reports Not signed in.
+    // agy login exits 0, yet the follow-up check changes state from Not known -> Not signed in.
     click(&mut win.harness, "agy-login");
     win.wait_for(
         "agy re-checked as signed out",
@@ -385,15 +424,9 @@ esac"#,
         |h| h.runtime().dom().by_id("login-cancel").is_none() && said(h, "agy · Not signed in"),
     );
 
-    // Now switch codex status to signed in, start login, CANCEL it — new check sees Signed in!
-    write_script(
-        bins.path(),
-        "codex",
-        r#"case "$*" in
-  'login status') echo "Logged in using ChatGPT" >&2; exit 0;;
-  'login') /bin/sleep 5; exit 1;;
-esac"#,
-    );
+    // Switch codex status to signed in, start login, CANCEL it — check must wait
+    // until codex login really exits, then see Signed in.
+    fs::write(&codex_state, "in").unwrap();
     click(&mut win.harness, "codex-login");
     win.wait_for("codex login terminal", Duration::from_secs(3), |h| {
         h.runtime().dom().by_id("login-cancel").is_some()
@@ -402,8 +435,15 @@ esac"#,
     click(&mut win.harness, "login-cancel");
     win.wait_for(
         "codex re-checked as signed in",
-        Duration::from_secs(4),
+        Duration::from_secs(8),
         |h| said(h, "Codex · Signed in"),
+    );
+    assert_eq!(
+        fs::read_to_string(&codex_saw_exited)
+            .unwrap_or_default()
+            .trim(),
+        "yes",
+        "follow-up check ran before cancelled sign-in process exited"
     );
 }
 
@@ -469,6 +509,8 @@ fn settings_recheck_only_on_open_and_explicit_check_not_subpage_return() {
 fn late_old_check_cannot_overwrite_newer_state() {
     let bins = TempDir::new("stale");
     let flag = bins.path().join("phase2");
+    let started_first = bins.path().join("started-first");
+    let pid_first_file = bins.path().join("pid-first");
     let release_first = bins.path().join("release-first");
     write_script(
         bins.path(),
@@ -480,16 +522,20 @@ fn late_old_check_cannot_overwrite_newer_state() {
         "codex",
         r#"echo "Logged in using ChatGPT" >&2"#,
     );
-    // First call sleeps until release_first and returns SignedOut.
+    // First call records its start and PID, waits until release_first, and returns SignedOut.
     // Second call (after phase2) returns SignedIn immediately.
     write_script(
         bins.path(),
         "agy",
         &format!(
             "if [ -f '{}' ]; then echo 'Signed in as dev@example.invalid (Google OAuth).'; exit 0; fi\n\
+             echo $$ > '{}'\n\
+             echo started > '{}'\n\
              while [ ! -f '{}' ]; do /bin/sleep 0.05; done\n\
              echo \"Error: not signed in; run 'agy login' to sign in\" >&2; exit 1",
             flag.display(),
+            pid_first_file.display(),
+            started_first.display(),
             release_first.display()
         ),
     );
@@ -497,27 +543,42 @@ fn late_old_check_cannot_overwrite_newer_state() {
     let mut win = LiveWin::open(
         "stale",
         vec![bins.path().to_path_buf()],
-        Duration::from_secs(5),
+        Duration::from_secs(10),
         None,
     );
     click(&mut win.harness, "profile-menu-button");
     click(&mut win.harness, "profile-manage");
-    win.wait_for("agy checking", Duration::from_secs(2), |h| {
-        said(h, "agy · Checking…")
+    win.wait_for("first agy stand-in really running", Duration::from_secs(5), |h| {
+        started_first.is_file() && said(h, "agy · Checking…")
     });
+    let pid_first: libc::pid_t = fs::read_to_string(&pid_first_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
 
-    // Close and reopen after switching to phase2 so a new check supersedes the first.
+    // Closing settings must cancel the first check and kill its process.
     click(&mut win.harness, "profile-close");
+    let cancel_deadline = Instant::now() + Duration::from_secs(3);
+    while unsafe { libc::kill(pid_first, 0) } == 0 && Instant::now() < cancel_deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        unsafe { libc::kill(pid_first, 0) } != 0,
+        "closing settings left first agy check pid {pid_first} running"
+    );
+
+    // Reopening after switching to phase2 starts a fresh check immediately.
     fs::write(&flag, "1").unwrap();
     click(&mut win.harness, "profile-menu-button");
     click(&mut win.harness, "profile-manage");
     win.wait_for(
         "agy signed in from newer check",
-        Duration::from_secs(4),
+        Duration::from_secs(5),
         |h| said(h, "agy · Signed in"),
     );
 
-    // Now release the first slow check; it must be ignored.
+    // Release marker (in case anything lingered); Signed in must stay.
     fs::write(&release_first, "go").unwrap();
     for _ in 0..10 {
         win.harness.take_wake(Duration::from_millis(30));
@@ -525,6 +586,59 @@ fn late_old_check_cannot_overwrite_newer_state() {
     }
     assert!(said(&win.harness, "agy · Signed in"));
     assert!(!said(&win.harness, "agy · Not signed in"));
+}
+
+#[test]
+fn closing_window_cancels_running_check_process() {
+    let bins = TempDir::new("close-win-cancel");
+    let pid_file = bins.path().join("agy.pid");
+    let started_file = bins.path().join("agy.started");
+    write_script(
+        bins.path(),
+        "claude",
+        r#"echo '{"loggedIn":true,"authMethod":"claude.ai"}'"#,
+    );
+    write_script(
+        bins.path(),
+        "codex",
+        r#"echo "Logged in using ChatGPT" >&2"#,
+    );
+    write_script(
+        bins.path(),
+        "agy",
+        &format!(
+            "echo $$ > '{}'; echo started > '{}'; exec /bin/sleep 30",
+            pid_file.display(),
+            started_file.display()
+        ),
+    );
+
+    let mut win = LiveWin::open(
+        "close-win-cancel",
+        vec![bins.path().to_path_buf()],
+        Duration::from_secs(30),
+        None,
+    );
+    click(&mut win.harness, "profile-menu-button");
+    click(&mut win.harness, "profile-manage");
+    win.wait_for("agy check started", Duration::from_secs(5), |h| {
+        started_file.is_file() && said(h, "agy · Checking…")
+    });
+    let pid: libc::pid_t = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    drop(win);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        unsafe { libc::kill(pid, 0) } != 0,
+        "closing window left agy check pid {pid} running"
+    );
 }
 
 #[test]

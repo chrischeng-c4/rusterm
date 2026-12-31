@@ -456,6 +456,52 @@ mod tests {
             ),
             CheckOutcome::SIGNED_OUT
         );
+        // Exact measured not-signed-in line only — substrings/extra text are NotKnown.
+        assert_eq!(
+            classify_output(
+                AgentKind::Agy,
+                &native,
+                false,
+                "",
+                "Error: not signed in; extra unexpected details\n"
+            ),
+            CheckOutcome::NOT_KNOWN
+        );
+        assert_eq!(
+            classify_output(AgentKind::Agy, &native, false, "", "not signed in\n"),
+            CheckOutcome::NOT_KNOWN
+        );
+        // Contradictory stdout and stderr -> NotKnown.
+        assert_eq!(
+            classify_output(
+                AgentKind::Agy,
+                &native,
+                false,
+                "Signed in as person@example.invalid (Google OAuth).\n",
+                "Error: not signed in; run 'agy login' to sign in\n"
+            ),
+            CheckOutcome::NOT_KNOWN
+        );
+        assert_eq!(
+            classify_output(
+                AgentKind::Agy,
+                &native,
+                true,
+                "Signed in as person@example.invalid (Google OAuth).\n",
+                "Error: not signed in; run 'agy login' to sign in\n"
+            ),
+            CheckOutcome::NOT_KNOWN
+        );
+        assert_eq!(
+            classify_output(
+                AgentKind::Agy,
+                &native,
+                true,
+                "Signed in as person@example.invalid (Google OAuth).\n",
+                "Error: could not verify saved credentials: offline\n"
+            ),
+            CheckOutcome::NOT_KNOWN
+        );
         // Offline while signed in exits 1 with could not verify saved credentials.
         assert_eq!(
             classify_output(
@@ -464,6 +510,38 @@ mod tests {
                 false,
                 "",
                 "Error: could not verify saved credentials: connection refused\n"
+            ),
+            CheckOutcome::NOT_KNOWN
+        );
+        // Exact measured not-signed-in line only — prefix/extra text are NotKnown.
+        assert_eq!(
+            classify_output(
+                AgentKind::Codex,
+                &native,
+                false,
+                "",
+                "Not logged in: network unreachable\n"
+            ),
+            CheckOutcome::NOT_KNOWN
+        );
+        // Contradictory stdout and stderr -> NotKnown.
+        assert_eq!(
+            classify_output(
+                AgentKind::Codex,
+                &native,
+                false,
+                "Logged in using ChatGPT\n",
+                "Not logged in\n"
+            ),
+            CheckOutcome::NOT_KNOWN
+        );
+        assert_eq!(
+            classify_output(
+                AgentKind::Codex,
+                &native,
+                true,
+                "Logged in using ChatGPT\n",
+                "Not logged in\n"
             ),
             CheckOutcome::NOT_KNOWN
         );
@@ -530,6 +608,38 @@ mod tests {
         assert_eq!(
             classify_output(AgentKind::Codex, &native, false, "", "Not logged in\n"),
             CheckOutcome::SIGNED_OUT
+        );
+        // Exact measured not-signed-in line only — prefix/extra text are NotKnown.
+        assert_eq!(
+            classify_output(
+                AgentKind::Codex,
+                &native,
+                false,
+                "",
+                "Not logged in: network unreachable\n"
+            ),
+            CheckOutcome::NOT_KNOWN
+        );
+        // Contradictory stdout and stderr -> NotKnown.
+        assert_eq!(
+            classify_output(
+                AgentKind::Codex,
+                &native,
+                false,
+                "Logged in using ChatGPT\n",
+                "Not logged in\n"
+            ),
+            CheckOutcome::NOT_KNOWN
+        );
+        assert_eq!(
+            classify_output(
+                AgentKind::Codex,
+                &native,
+                true,
+                "Logged in using ChatGPT\n",
+                "Not logged in\n"
+            ),
+            CheckOutcome::NOT_KNOWN
         );
         // Empty, unrecognised, exit 0 wrong text, exit 1 signed-in text.
         assert_eq!(
@@ -680,8 +790,13 @@ mod tests {
             assert!(!debug.contains(secret_key));
         }
 
-        // Timeout with a script that never ends.
-        write_script(dir.path(), "agy", "exec /bin/sleep 30");
+        // Timeout with a script that never ends: process must be gone afterwards.
+        let pid_file = dir.path().join("timeout.pid");
+        write_script(
+            dir.path(),
+            "agy",
+            &format!("echo $$ > '{}'; exec /bin/sleep 30", pid_file.display()),
+        );
         let start = std::time::Instant::now();
         assert_eq!(
             check_agent(
@@ -694,5 +809,72 @@ mod tests {
             CheckOutcome::NOT_KNOWN
         );
         assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(pid_file.exists(), "timeout stand-in never wrote its pid");
+        let timeout_pid: libc::pid_t = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while is_alive(timeout_pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !is_alive(timeout_pid),
+            "timed-out check left pid {timeout_pid} running"
+        );
+
+        // Cancellation with a script that never ends: returns promptly and kills process.
+        let cancel_pid_file = dir.path().join("cancel.pid");
+        write_script(
+            dir.path(),
+            "agy",
+            &format!(
+                "echo $$ > '{}'; exec /bin/sleep 30",
+                cancel_pid_file.display()
+            ),
+        );
+        let cancel_flag = std::sync::Arc::new(AtomicBool::new(false));
+        let flag_for_thread = std::sync::Arc::clone(&cancel_flag);
+        let dir_for_thread = dir.path().to_path_buf();
+        let handle = std::thread::spawn(move || {
+            check_agent(
+                AgentKind::Agy,
+                &Binding::default(),
+                &[dir_for_thread],
+                Duration::from_secs(30),
+                &flag_for_thread,
+            )
+        });
+        let started_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !cancel_pid_file.exists() && std::time::Instant::now() < started_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            cancel_pid_file.exists(),
+            "cancel stand-in never wrote its pid"
+        );
+        let cancel_pid: libc::pid_t = fs::read_to_string(&cancel_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let cancel_start = std::time::Instant::now();
+        cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(handle.join().unwrap(), CheckOutcome::NOT_KNOWN);
+        assert!(cancel_start.elapsed() < Duration::from_secs(3));
+        let reap_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while is_alive(cancel_pid) && std::time::Instant::now() < reap_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !is_alive(cancel_pid),
+            "cancelled check left pid {cancel_pid} running"
+        );
+    }
+
+    fn is_alive(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks process existence.
+        unsafe { libc::kill(pid, 0) == 0 }
     }
 }
