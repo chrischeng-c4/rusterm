@@ -133,6 +133,23 @@ pub(super) fn has_box(agent: &Agent, now: &Now) -> bool {
     read(agent, now).is_some()
 }
 
+/// Whether `agent` is still the foreground process of `tab`, rather than a
+/// shell that kept an earlier report and screen.
+fn same_front_agent(agent: &Agent, tab: &mut dyn Tab, now: &Now) -> bool {
+    if now.exit.is_some() || !agent.reports(now) || tab.at_prompt() {
+        return false;
+    }
+    let job = tab.front_job();
+    let other = now.status.as_ref().and_then(|status| status.job);
+    if other.is_some_and(|of| job.is_some_and(|job| job != of)) {
+        return false;
+    }
+    match tab.in_front() {
+        Some(front) => front.program == agent.program || tab.wrapped(),
+        None => true,
+    }
+}
+
 /// The agent still runs, and it takes a text as a paste.
 fn takes_paste(agent: &Agent, now: &Now) -> bool {
     now.exit.is_none() && agent.reports(now) && now.screen.bracketed_paste
@@ -177,6 +194,9 @@ pub(super) fn attempt(
     if !message.call.begin() {
         return Ok(Err(Why::Gone));
     }
+    if !same_front_agent(agent, tab, &now) {
+        return Ok(Err(Why::Ended));
+    }
     course.typed = true;
     let text = &(agent.pasted)(text);
     let pasted = tab.write(&input::paste(text, true));
@@ -209,6 +229,9 @@ pub(super) fn attempt(
     }
     if !ready {
         return Ok(Err(Why::NotReady));
+    }
+    if !same_front_agent(agent, tab, &now) {
+        return Ok(Err(Why::Ended));
     }
     note_work(message, &now);
     if let Err(error) = tab.write(ENTER) {
@@ -275,6 +298,9 @@ pub(super) fn keys(
     if !message.call.begin() {
         return Ok(Err(Why::Gone));
     }
+    if !same_front_agent(agent, tab, &now) {
+        return Ok(Err(Why::Ended));
+    }
     note_work(message, &now);
     course.typed = true;
     for (pause, bytes) in writes {
@@ -293,7 +319,7 @@ fn rests(agent: &Agent, tab: &mut dyn Tab) -> io::Result<Result<(Now, Option<Con
     loop {
         tab.pause(QUIET)?;
         let (now, fresh) = look(tab)?;
-        if now.exit.is_some() || !agent.reports(&now) {
+        if !same_front_agent(agent, tab, &now) {
             return Ok(Err(Why::Ended));
         }
         if asks(&now) {
