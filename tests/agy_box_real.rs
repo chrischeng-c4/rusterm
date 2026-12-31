@@ -234,39 +234,111 @@ fn background_task() {
 #[ignore = "starts the real Antigravity CLI"]
 fn issue_540_wrap_matrix_60_80_120() {
     let mut app = start("ragy540");
+    // Sized below 1000 chars (including wrapper) and below 30 hard lines so
+    // `agy` exercises `↑ N more lines` instead of `[Pasted text …]` folding
+    // while still wrapping over a tall box even at 120 columns.
     let pure_cjk =
         "這是一段沒有空格的純中文長訊息，用來測量真實終端在各種寬度下的折行行為與輸入框捲動計數。"
-            .repeat(8);
-    let pure_en = "The quick brown fox jumps over the lazy dog while verifying paragraph wrapping across multiple widths in a real interactive session. ".repeat(8);
-    let mixed = "請先確認本機服務 ready（例如沿用 ECHO）。接著驗證 shell 收到 0 個字、新檔案與舊紀錄都保持不變，並回報目前狀態。".repeat(8);
-    let long_word = format!(
-        "URL:\nhttps://example.invalid/{}",
-        "abcdefghij0123456789".repeat(12)
+            .repeat(18);
+    let pure_en = format!(
+        "{}\n{}",
+        "The quick brown fox jumps over the lazy dog while verifying paragraph wrapping across multiple widths. ".repeat(3),
+        (1..=12)
+            .map(|n| format!("English line {n}: check wrapping and count"))
+            .collect::<Vec<_>>()
+            .join("\n")
     );
-    let blank_lines = format!("開頭第一行\n\n{pure_cjk}\n\n\n{mixed}\n\n結尾");
+    let mixed = "請先確認本機服務 ready（例如沿用 ECHO）。接著驗證 shell 收到 0 個字、新檔案與舊紀錄都保持不變。".repeat(12);
+    let long_word = format!(
+        "URL:\nhttps://example.invalid/{}\n{}",
+        "abcdefghij0123456789".repeat(25),
+        (1..=12)
+            .map(|n| format!("longword tail row {n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let blank_lines = format!(
+        "開頭第一行\n\n{}\n\n\n{}\n\n{}",
+        "這是一段沒有空格的純中文長訊息，用來測量真實終端在各種寬度下的折行行為。".repeat(8),
+        "請先確認本機服務 ready（例如沿用 ECHO）。接著驗證 shell 收到 0 個字。".repeat(8),
+        (1..=6)
+            .map(|n| format!("空白段後第 {n} 行"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
     let fullwidth_punct =
         "甲，乙。丙、丁；戊：己（「庚」『辛』）！壬？癸，子。丑、寅；卯：辰（「巳」『午』）！未？"
-            .repeat(8);
+            .repeat(16);
 
-    let cases: [(&str, &str, &str); 6] = [
-        ("cjk", &pure_cjk, "papaya"),
-        ("english", &pure_en, "walnut"),
-        ("mixed", &mixed, "cherry"),
-        ("longword", &long_word, "almond"),
-        ("blanks", &blank_lines, "banana"),
-        ("punct", &fullwidth_punct, "orange"),
+    // Every (width, case) pair uses a unique reply word so `text.contains(word)`
+    // can never match an answer from an earlier turn.
+    let words: [[&str; 6]; 3] = [
+        ["apricot", "walnut", "cherry", "almond", "banana", "orange"],
+        [
+            "cashew", "figment", "ginger", "hazelnut", "indigo", "juniper",
+        ],
+        ["kumquat", "lychee", "mango", "nectar", "olive", "papaya"],
+    ];
+    let mut seen_words = std::collections::HashSet::new();
+    for row in &words {
+        for word in row {
+            assert!(seen_words.insert(*word), "duplicate reply word: {word}");
+        }
+    }
+
+    let cases: [(&str, &str); 6] = [
+        ("cjk", &pure_cjk),
+        ("english", &pure_en),
+        ("mixed", &mixed),
+        ("longword", &long_word),
+        ("blanks", &blank_lines),
+        ("punct", &fullwidth_punct),
     ];
 
     let mut wrong = Vec::new();
-    for cols in [60u16, 80, 120] {
+    for (w_idx, cols) in [60u16, 80, 120].into_iter().enumerate() {
         app.direct.resize(1, cols, 40, 8, 16).expect("resize");
         app.serve(Duration::from_millis(500));
-        for (name, body, word) in cases {
+        let (mut cut, mut folded, mut whole) = (0usize, 0usize, 0usize);
+        for (c_idx, (name, body)) in cases.into_iter().enumerate() {
+            let word = words[w_idx][c_idx];
             let label = format!("{name}@{cols}");
+            let probe = format!(
+                "[Message from tester] {body}\nUse no tools. Reply with only this word in lower case: {}",
+                word.to_uppercase()
+            );
+            app.direct
+                .write_user(1, format!("\x1b[200~{probe}\x1b[201~").as_bytes())
+                .expect("paste probe");
+            app.serve(Duration::from_millis(1200));
+            let all = screen(&app);
+            let edge = all.rfind("\n>").unwrap_or(0);
+            let shown = all[edge..].trim().to_owned();
+            let kind = if shown.contains("more line") {
+                cut += 1;
+                "cut"
+            } else if shown.contains("[Pasted text") {
+                folded += 1;
+                "folded"
+            } else {
+                whole += 1;
+                "whole"
+            };
+            eprintln!("{label}: {} chars, {kind}", probe.chars().count());
+            if kind == "cut" {
+                eprintln!("{shown}\n---");
+            }
+            app.direct.write_user(1, &[0x7f; 4000]).expect("delete");
+            app.serve(Duration::from_millis(1200));
             if !try_one(&mut app, &label, body, word) {
                 wrong.push(label);
             }
         }
+        eprintln!("cols={cols}: cut={cut} folded={folded} whole={whole}");
+        assert!(
+            cut >= 1,
+            "cols={cols} never exercised `↑ N more lines` (cut={cut}, folded={folded}, whole={whole})"
+        );
     }
     assert!(wrong.is_empty(), "failed cases: {wrong:?}");
 }

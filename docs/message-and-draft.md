@@ -248,10 +248,10 @@ without depending on `agy`'s exact soft-wrap break positions inside a paragraph:
   whitespace run whose display width in terminal columns is at least
   `width_lo = max(cols - 4, max_visible_row_width)`, capped at `cols - 2`), and
   the cut point must be a plausible soft wrap: the last hidden line of the cut
-  paragraph must not leave room for the start of the first visible row (for a
-  cut not at whitespace, the next character; for a cut at whitespace, the
-  whitespace plus the first visible row). Short prefixes such as `甲` before
-  `乙` on an 80-column screen are refused.
+  paragraph must not leave room at `cols - 4` (capped at `cols - 2`) for the
+  start of the first visible row (for a cut not at whitespace, the next
+  character; for a cut at whitespace, the whitespace plus the first visible row).
+  Short prefixes such as `甲` before `乙` on an 80-column screen are refused.
 - Because the hidden prefix cannot be seen on screen, Rusterm verifies `N`
   against the tight line-count range `[min, max]` of the exact missing prefix
   before the visible cut point (matching without a fixed character-count cap):
