@@ -33,7 +33,6 @@ Not written yet (listed without links to avoid broken references):
 - `docs/status-and-messaging.md` — Status detection, draft safety, send-once, `unknown`, and message queue (planned, #524).
 - `docs/storage.md` — On-disk files, schemas/versions, locks, atomic writes, and Keychain layout (planned, #525).
 - `docs/security.md` — Trust boundaries, peer checks, private TTY, credentials, and signing/update checks (planned, #526).
-- `docs/performance-and-troubleshooting.md` — UI non-blocking rules, budgets, App Nap, slow records, and diagnostics (planned, #527).
 
 ## All documents
 
@@ -43,7 +42,8 @@ Not written yet (listed without links to avoid broken references):
 - [lifecycle-and-state.md](lifecycle-and-state.md) — `active` — Tab lifecycle (kept vs. lost), version compatibility matrices, and Release/Preview isolation.
 - [window-and-rustermd.md](window-and-rustermd.md) — `active` — Non-blocking window mirror and `rustermd` transport design.
 - [restart-window.md](restart-window.md) — `active` — Window restart, update prompt, and restore-on-show flow.
-- [open-files.md](open-files.md) — `active` (`zh-Hant`) — Why `rustermd` raises its open-file soft limit to 1,024.
+- [performance-and-troubleshooting.md](performance-and-troubleshooting.md) — `active` — UI non-blocking rules, budgets (incl. open-files limit), App Nap, slow records, and safe troubleshooting.
+- [open-files.md](open-files.md) — `active` (`zh-Hant`) — Redirects to [performance-and-troubleshooting.md](performance-and-troubleshooting.md#why-rustermd-raises-its-open-file-soft-limit-srcopen_filesrs).
 - [preview.md](preview.md) — `active` (`zh-Hant`) — Redirects to [lifecycle-and-state.md](lifecycle-and-state.md#release-vs-preview-channel-isolation).
 - [profiles.md](profiles.md) — `active` (`zh-Hant`) — Short overview of profile directories and v2 format.
 - [profile-roles.md](profile-roles.md) — `active` — Profile role defaults (`console`, `worker`, `reviewer`), `--role` launch, and compatibility (#519).
