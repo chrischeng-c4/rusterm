@@ -83,8 +83,9 @@ impl AgentRole {
         }
     }
 
-    /// Until #515 lands, `reviewer` and `planner` open writable tabs and
-    /// explicitly report `read_only: false`.
+    /// `reviewer` (until #515) and `planner` (writable role: writes Folio
+    /// designs and uses `gh` for agreed issues) explicitly report
+    /// `read_only: false`.
     pub const fn read_only_flag(self) -> Option<bool> {
         match self {
             Self::Reviewer | Self::Planner => Some(false),
@@ -164,7 +165,7 @@ pub struct ResolvedRole {
     pub agent: String,
     pub model: Option<String>,
     pub effort: Option<String>,
-    /// `Some(false)` for `reviewer` and `planner` until #515 lands; `None` for other roles.
+    /// `Some(false)` for `reviewer` (until #515) and `planner` (writable role); `None` for other roles.
     pub read_only: Option<bool>,
 }
 

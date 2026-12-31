@@ -34,7 +34,7 @@ rusterm tab open --cwd <dir> [--role console|worker|reviewer|planner] [--agent c
                  [--prompt <text> | --prompt-file <file>] [--bg] [--json]
 ```
 
-See [profile-roles.md](profile-roles.md) for Profile role defaults, flag precedence, pre-launch binary checks, and `read_only: false` for `reviewer` and `planner` until #515.
+See [profile-roles.md](profile-roles.md) for Profile role defaults, flag precedence, pre-launch binary checks, and `read_only: false` for `reviewer` (until #515) and `planner` (writable role).
 
 Ordinary `tab open` / `rusterm_open_tab` without `--agent` (including raw `--cmd`, `--reuse`, and `--worktree`) is unchanged.
 
