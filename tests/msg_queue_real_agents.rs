@@ -175,7 +175,14 @@ fn claude() {
 #[test]
 #[ignore = "starts the real Codex"]
 fn codex() {
-    whole("rcodex", "codex --no-daemon -c model_reasoning_effort=low");
+    let effort = std::env::var("REAL_CODEX_EFFORT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "low".into());
+    whole(
+        "rcodex",
+        &format!("codex --no-daemon -c model_reasoning_effort={effort}"),
+    );
 }
 
 #[test]

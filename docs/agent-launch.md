@@ -45,7 +45,7 @@ Ordinary `tab open` / `rusterm_open_tab` without `--agent` (including raw `--cmd
 | Isolation flag | None | `--no-server` | `--no-daemon` |
 | Session / pane name | Pane gets `session_name`; `claude` also gets `--name=<name>` when set | Pane only (no `--name` argv) | Pane only (no `--name` argv) |
 | `--model` | `--model=<model>` | `--model=<model>` | `--model=<model>` |
-| `--effort` | `low`, `medium`, `high`, `xhigh`, `max` | Same 5 levels (`none` refused) | Validated via [agent-catalog.md](agent-catalog.md) and passed as `-c model_reasoning_effort=<level>` (`persistent` allowed only when confirmed by the catalog for that model) |
+| `--effort` | `low`, `medium`, `high`, `xhigh`, `max` | Same 5 levels (`none` refused) | Validated via [agent-catalog.md](agent-catalog.md) and passed as `-c model_reasoning_effort=<level>` (lowercase letters; refused only when a fresh catalog knows the model and excludes that effort) |
 | First task (`--prompt` / `--prompt-file`, <= 256 KiB, no NUL) | `-- <task>` (single lowercase ASCII word refused) | `--prompt-interactive=<task>` | `-- <task>` (leading `-` and subcommand words like `resume`/`fork` stay one prompt) |
 | Program lookup in `wt exec` | `$RUSTERM_CLAUDE` when `RUSTERM_AUTH_SOURCE != native`, else `PATH` | `PATH` only | `PATH` only |
 | Start brief (`RUSTERM_AGENT_CONTEXT != 0`) | `wt exec` injects `--append-system-prompt` + optional `--settings` and unsets `RUSTERM_START_HOOK` | `wt exec` prepends `launch_args_for` (`--add-dir <data>/agent-start/agy`, deduplicating `--no-server`) | `wt exec` prepends `launch_args_for` (`-c hooks.SessionStart=...`, deduplicating `--no-daemon`) |

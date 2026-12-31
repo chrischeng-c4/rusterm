@@ -235,9 +235,6 @@ impl Started {
                 self.agent
             ));
         }
-        for warning in &self.warnings {
-            text.push_str(&format!("warning: {warning}\n"));
-        }
         text
     }
 
@@ -1000,9 +997,6 @@ impl OpenedAgentTab {
                 "The tab waits for you: {} asks something before it goes on.\n",
                 self.agent
             ));
-        }
-        for warning in &self.warnings {
-            text.push_str(&format!("warning: {warning}\n"));
         }
         text
     }
