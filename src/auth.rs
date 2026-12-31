@@ -80,7 +80,7 @@ fn profile_listed(home: &Path, id: &str) -> bool {
         })
 }
 
-fn binary() -> Result<PathBuf, String> {
+pub(crate) fn binary() -> Result<PathBuf, String> {
     let path = crate::hive::config::Provider::Claude.installed_path();
     if path.is_file() {
         Ok(path)

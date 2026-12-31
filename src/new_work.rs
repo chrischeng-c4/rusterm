@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -334,6 +334,8 @@ fn check_offline_agent_inputs(
         };
     if let Some(agent) = known_agent {
         crate::agent_catalog::check_syntax(agent.name(), flag_model, flag_effort)?;
+    } else if let Some(model) = flag_model {
+        crate::agent_catalog::check_model_syntax(model)?;
     }
     if let Some(name) = session_name {
         crate::pane_name::checked(name)?;
@@ -442,6 +444,9 @@ fn check_agent_options(
                 "{} is not installed (not found in PATH).",
                 agent.name()
             ));
+        }
+        if agent == Agent::Claude && auth_source.is_some_and(|s| s != "native") {
+            crate::auth::binary()?;
         }
     }
     if let Some(prompt) = prompt {
@@ -780,7 +785,13 @@ fn alive(pid: libc::pid_t) -> bool {
 /// show a folder trust prompt after a couple of seconds. So their first report
 /// says little: the wait ends when they work, and else after three times
 /// `settle`.
-fn wait_for_agent(env: &Env, launch: &Launch, session: u64, agent: Agent) -> Result<bool, String> {
+fn wait_for_agent(
+    env: &Env,
+    launch: &Launch,
+    session: u64,
+    agent: Agent,
+    pinned_profile_id: Option<&str>,
+) -> Result<bool, String> {
     let name = agent.name();
     let deadline = Instant::now() + env.launch_limit;
     let mut started: Option<(libc::pid_t, Instant)> = None;
@@ -799,7 +810,10 @@ fn wait_for_agent(env: &Env, launch: &Launch, session: u64, agent: Agent) -> Res
                 return Err(format!("{name} ended right after it started."));
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            let params = json!({"session_id": session});
+            let mut params = json!({"session_id": session});
+            if let Some(id) = pinned_profile_id {
+                params["profile_id"] = json!(id);
+            }
             let shown = ask(&env.socket, "tab.status", params, &mut Patience::of(left));
             let shown = shown.ok().filter(|tab| tab["program"] == name);
             let mut settle = env.settle;
@@ -936,10 +950,17 @@ pub(crate) fn start(
             .as_u64()
             .ok_or("the app opened no tab")?;
         tab = Some(session_id);
-        let waits = wait_for_agent(env, &launch, session_id, checked.agent)?;
+        let waits = wait_for_agent(
+            env,
+            &launch,
+            session_id,
+            checked.agent,
+            checked.pinned_profile_id.as_deref(),
+        )?;
         Ok::<_, Failed>((worktree, session_id, waits))
     })();
     let (worktree, session_id, waits) = started.map_err(|failed| {
+        let maybe_tab = tab.is_some() || failed.outcome == Outcome::Unknown;
         let tab_label = match (tab, failed.outcome) {
             (Some(id), _) => format!("tab #{id}"),
             (None, Outcome::NotDone) => "no tab".to_owned(),
@@ -949,7 +970,7 @@ pub(crate) fn start(
                 format!("and maybe a tab, with or without {}", checked.agent.name())
             }
         };
-        let ro_note = if tab.is_some() {
+        let ro_note = if maybe_tab {
             match checked.role.and_then(|r| r.read_only_flag()) {
                 Some(false) => " (read_only: false; this tab can write files until #515)",
                 _ => "",
@@ -963,7 +984,7 @@ pub(crate) fn start(
                 target.display()
             ))
         });
-        if tab.is_some() {
+        if maybe_tab {
             if let Some(role) = checked.role {
                 if let Some(ro) = role.read_only_flag() {
                     return out.with_meta(json!({"role": role.as_str(), "read_only": ro}));
@@ -991,17 +1012,18 @@ pub(crate) fn start(
 /// The program that the tab starts for `agent`: for `claude` that of its own
 /// sign-in source, else the one in its `PATH`.
 fn program_of(agent: Agent) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH");
-    let auth_source = std::env::var(var!("AUTH_SOURCE")).ok();
-    let claude = std::env::var_os(var!("CLAUDE"))
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from);
-    crate::agent_catalog::lookup_program(
-        agent.name(),
-        path.as_deref(),
-        auth_source.as_deref(),
-        claude.as_deref(),
-    )
+    let own = std::env::var(var!("AUTH_SOURCE")).is_ok_and(|source| source != "native");
+    let named =
+        std::env::var_os(var!("CLAUDE")).filter(|p| agent == Agent::Claude && own && !p.is_empty());
+    if let Some(program) = named {
+        return Some(program.into());
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(agent.name()))
+        .find(|path| {
+            fs::metadata(path)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
 }
 
 fn report(dir: &Path, status: &str) {
@@ -1272,7 +1294,17 @@ pub(crate) fn start_in_folder(
             return Err("Use native, oauth or api_key".into());
         }
     }
-    // Offline checks run before `profile.current` or `tab.open`.
+    // Without `--role`, check agent/prompt options before `cwd` to match `main`.
+    // With `--role`, run every offline check (including `cwd`) before `profile.current`.
+    let prompt = check_offline_agent_inputs(
+        request.role.as_deref(),
+        request.agent.as_deref(),
+        request.model.as_deref(),
+        request.effort.as_deref(),
+        request.session_name.as_deref(),
+        request.prompt.as_deref(),
+        request.prompt_file.as_deref(),
+    )?;
     if request.cwd.trim().is_empty() {
         return Err("missing or empty --cwd: give an existing directory.".into());
     }
@@ -1294,15 +1326,6 @@ pub(crate) fn start_in_folder(
     } else {
         Some(resolve_existing_cwd(&request.cwd)?)
     };
-    let prompt = check_offline_agent_inputs(
-        request.role.as_deref(),
-        request.agent.as_deref(),
-        request.model.as_deref(),
-        request.effort.as_deref(),
-        request.session_name.as_deref(),
-        request.prompt.as_deref(),
-        request.prompt_file.as_deref(),
-    )?;
     let selection = resolve_selection(
         request.role.as_deref(),
         request.agent.as_deref(),
@@ -1365,10 +1388,17 @@ pub(crate) fn start_in_folder(
             .as_u64()
             .ok_or("the app opened no tab")?;
         tab = Some(session_id);
-        let waits = wait_for_agent(env, &launch, session_id, agent)?;
+        let waits = wait_for_agent(
+            env,
+            &launch,
+            session_id,
+            agent,
+            selection.pinned_profile_id.as_deref(),
+        )?;
         Ok::<_, Failed>((opened, session_id, waits))
     })();
     let (opened, session_id, waits) = started.map_err(|failed| {
+        let maybe_tab = tab.is_some() || failed.outcome == Outcome::Unknown;
         let tab_note = match (tab, failed.outcome) {
             (Some(id), _) => format!("tab #{id}"),
             (None, Outcome::NotDone) => "no tab".to_owned(),
@@ -1376,7 +1406,7 @@ pub(crate) fn start_in_folder(
                 format!("and maybe a tab, with or without {}", agent.name())
             }
         };
-        let ro_note = if tab.is_some() {
+        let ro_note = if maybe_tab {
             match selection.role.and_then(|r| r.read_only_flag()) {
                 Some(false) => " (read_only: false; this tab can write files until #515)",
                 _ => "",
@@ -1390,7 +1420,7 @@ pub(crate) fn start_in_folder(
                 actual_cwd.display()
             )
         });
-        if tab.is_some() {
+        if maybe_tab {
             if let Some(role) = selection.role {
                 if let Some(ro) = role.read_only_flag() {
                     return out.with_meta(json!({"role": role.as_str(), "read_only": ro}));

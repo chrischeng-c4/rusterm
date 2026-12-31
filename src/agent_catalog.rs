@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -271,8 +272,9 @@ fn is_executable(path: &Path) -> bool {
 }
 
 /// Resolves an agent executable using the existing rules: `claude` with a
-/// non-native auth source uses `claude_program` when set (verifying it exists
-/// and is executable, without falling back to `PATH`), otherwise `PATH`.
+/// non-native auth source uses `claude_program` when set (checking it directly
+/// when it contains `/`, or searching `PATH` for a bare name, without falling
+/// back to a different `claude`), otherwise searches `PATH` for `agent_name`.
 pub fn lookup_program(
     agent_name: &str,
     path: Option<&OsStr>,
@@ -282,7 +284,13 @@ pub fn lookup_program(
     let own = auth_source.is_some_and(|source| source != "native");
     if agent_name == "claude" && own {
         if let Some(program) = claude_program.filter(|p| !p.as_os_str().is_empty()) {
-            return is_executable(program).then(|| program.to_path_buf());
+            if program.as_os_str().as_bytes().contains(&b'/') {
+                return is_executable(program).then(|| program.to_path_buf());
+            }
+            let path = path?;
+            return std::env::split_paths(path)
+                .map(|dir| dir.join(program))
+                .find(|candidate| is_executable(candidate));
         }
     }
     let path = path?;
@@ -1119,6 +1127,14 @@ fn check_effort_syntax(agent: AgentKind, effort: &str) -> Result<(), String> {
     }
 }
 
+/// Checks model name syntax without needing an agent name or catalog query.
+pub fn check_model_syntax(model: &str) -> Result<(), String> {
+    if !valid_model_id(model) {
+        return Err(format!("{model:?} is not a valid model."));
+    }
+    Ok(())
+}
+
 /// Checks `(agent, model, effort)` syntax without loading catalogs or running
 /// any subprocess. Used both before catalog lookup and on synchronous RPC paths.
 pub fn check_syntax(
@@ -1133,9 +1149,7 @@ pub fn check_syntax(
         )
     })?;
     if let Some(m) = model {
-        if !valid_model_id(m) {
-            return Err(format!("{m:?} is not a valid model."));
-        }
+        check_model_syntax(m)?;
     }
     if let Some(e) = effort {
         check_effort_syntax(agent, e)?;

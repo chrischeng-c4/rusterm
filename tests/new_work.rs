@@ -3993,7 +3993,9 @@ fn round2_point_1_without_role_bare_rusterm_claude_uses_path_like_main() {
         name: "bare-claude".into(),
         ..Request::default()
     };
-    let started = world.run(&req).expect("bare RUSTERM_CLAUDE launches via PATH");
+    let started = world
+        .run(&req)
+        .expect("bare RUSTERM_CLAUDE launches via PATH");
     assert_eq!(started.agent, "claude");
     let args = world.args();
     assert!(!args.is_empty());
