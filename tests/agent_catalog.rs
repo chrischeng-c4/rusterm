@@ -472,6 +472,49 @@ fn timeout_kills_process_group_and_error_and_oversize_check_reasons() {
 }
 
 #[test]
+fn exiting_program_leaving_child_with_open_pipe_keeps_output_and_kills_child() {
+    let dir = Dir::new();
+    let child_pid_file = dir.join("bg.pid");
+    let codex = dir.join("bin/codex");
+    script(
+        &codex,
+        &format!(
+            "/bin/sleep 30 &\n\
+             echo $! > '{pid}'\n\
+             /bin/cat <<'EOF'\n\
+{SAMPLE_CODEX}\n\
+EOF\n\
+exit 0",
+            pid = child_pid_file.display()
+        ),
+    );
+    let env = dir.env(T_BASE);
+    let started = Instant::now();
+    let cat = agent_catalog::load(AgentKind::Codex, &env, true);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "exiting program with open child pipe took too long: {elapsed:?}"
+    );
+    assert_eq!(
+        cat.source,
+        CatalogSource::Live,
+        "valid output must not be lost: {:?}",
+        cat.warnings
+    );
+    assert_eq!(cat.models.len(), 4);
+
+    if let Ok(pid_str) = fs::read_to_string(&child_pid_file) {
+        if let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() {
+            thread::sleep(Duration::from_millis(50));
+            let alive = unsafe { libc::kill(pid, 0) == 0 };
+            assert!(!alive, "background sleep pid {pid} must be killed");
+        }
+    }
+}
+
+#[test]
 fn corrupt_cache_is_ignored_cached_display_is_cleaned_and_missing_binary_warns() {
     let dir = Dir::new();
     let env = dir.env(T_BASE);
