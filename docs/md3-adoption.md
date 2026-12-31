@@ -83,7 +83,7 @@ Replaces the hand-rolled `auto_nudge_strip` and `notice` bars in `src/view.rs` w
 
 | Banner | Source Function & ID | Severity / Role | Content & Actions |
 |---|---|---|---|
-| **Auto-Ask notice strip** | `auto_nudge_strip` (`#auto-nudge-strip`) | Info / Accent (`Bolt` icon) | `Auto-nudged → AskUserQuestion ({secs:.1}s)` + `anti-loop 1/1` chip (`#auto-nudge-antiloop`) + dismiss `×` (`#auto-nudge-dismiss`) |
+| **Auto-Ask notice strip** | `auto_nudge_strip` (`#auto-nudge-strip`) | Info / Accent (`Bolt` icon) | `Auto-nudged → AskUserQuestion ({secs:.1}s) · anti-loop 1/1` (inline banner text in `src/judge_view.rs`; no separate `#auto-nudge-antiloop` node) + dismiss `×` (`#auto-nudge-dismiss`) |
 | **Shell fallback warning** | `notice` (`#shell-fallback`) | Warning (`Warning` icon) | Missing `rush` fallback shell notice + dismiss (`#shell-fallback-dismiss`) |
 | **Shell exit banner** | `notice` (`#shell-exit`) | Info (exit `0`) / Error (non-zero or signal) | Exit code / signal message + `Start again` action (`#start-again`) + dismiss (`#shell-exit-dismiss`) |
 | **Agent OSC 7501 error banner** | `notice` (`#agent-error`) | Error (`Error` icon) | `Agent reported error via OSC 7501 · Included in ⌘J attention cycle` |
@@ -112,7 +112,7 @@ Replaces the hand-rolled `auto_nudge_strip` and `notice` bars in `src/view.rs` w
 
 - **Automated checks:** Rusterm's unit and UI integration test suite (`cargo test`), strict `clippy --all-targets -- -D warnings`, and release `Rusterm.app` bundle (`./scripts/bundle-app.sh`) verify settings segment toggles, menu open/flip/typeahead/dismissal, and banner rendering & dismissal.
 - [Profile switcher, Claude setup and workspace overflow](../design/profiles.md) documents the local changes to these screens.
-- **Claude Design canvas:** **Rusterm Design** (https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) — Settings Dialogs (MD3 Expressive Compact Segmented Buttons), Context & Sort Menus (MD3 Anchored Menu with Typeahead/Checkmarks), and Auto-Ask MD3 Compact Banner (`design/`). The screens were ported from the Stitch project `projects/1243902359836146073`, which is a reference only:
+- **Historical design references (active UI design now lives in Folio project `Rusterm Design`):** Claude Design canvas **Rusterm Design** (https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) — Settings Dialogs (MD3 Expressive Compact Segmented Buttons), Context & Sort Menus (MD3 Anchored Menu with Typeahead/Checkmarks), and Auto-Ask MD3 Compact Banner (`design/`). The screens were ported from the Stitch project `projects/1243902359836146073`, which is a reference only:
   - **Hangar — MD3 Expressive Compact (Density -2) Adoption via `weave_surface::desktop`**:
     - Artboard: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Explorations-MD3-adoption
     - Ported from Stitch screen: `0614cfee88954463b3c10eca5e6eabaf` (`projects/1243902359836146073/screens/0614cfee88954463b3c10eca5e6eabaf`)

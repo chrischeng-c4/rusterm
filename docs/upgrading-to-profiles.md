@@ -1,3 +1,5 @@
+> 歷史紀錄（v1→v2 升級步驟為舊版紀錄；下方 Default 與 `CLAUDE_CONFIG_DIR` 及 `.stopping` 規則仍適用）。
+
 # 升級到含 Profile 的版本
 
 本文的「升級順序」和「降版」兩節，是改名前的版本（Hangar）升級到含 Profile 版本的步驟；從 Hangar 0.6.2 換到 Rusterm 請看 [rename.md](rename.md)。

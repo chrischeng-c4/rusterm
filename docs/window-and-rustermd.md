@@ -1,6 +1,6 @@
 # The window never waits for rustermd
 
-Design for #174. It is written before the code; each part below says which pull request brings it. The first one has the screens and the input queue: a paste, a button or a resume is only safe on a late screen when a worker looks again right before it types, and that worker is the queue. The part about GPU buffers is chrischeng-c4/surface#583 and not in here.
+Design for #174. Implemented on `main` (`src/window_transport.rs`, `src/daemon.rs`, `DAEMON_PROTOCOL_VERSION = 2`); parts below describe the original PR breakdown. The first one has the screens and the input queue: a paste, a button or a resume is only safe on a late screen when a worker looks again right before it types, and that worker is the queue. The part about GPU buffers is chrischeng-c4/surface#583 and not in here.
 
 Moments in which the window, a key or a picture was late are kept in a file: see [slow-record.md](slow-record.md).
 

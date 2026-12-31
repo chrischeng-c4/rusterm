@@ -22,7 +22,7 @@ A draft cannot be merged, and a push to it brings no check with the name `gate`.
 | Push to `main`, see below | yes | yes, whatever changed | `gate` |
 | By hand | yes | yes | `gate (by hand)` |
 
-- `linux`: `cargo fmt --check`, and the search for the old name of the app (`scripts/ci-names.sh`). It comes first: when it fails, no macOS job starts.
+- `linux`: `cargo fmt --check`, the search for the old name of the app (`scripts/ci-names.sh`), and the docs index and link check (`scripts/ci-docs.sh`). It comes first: when it fails, no macOS job starts.
 - `files`: whether only documents change (`scripts/ci-files.sh`).
 - `lint`: clippy. `test`: all tests, in two parts (`scripts/test-part.sh`, see below). Both start when `linux` and `files` are done; the tests do not wait for clippy (#487). A red `linux` job starts neither.
 - The last job decides (`scripts/ci-gate.sh`).

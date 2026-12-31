@@ -342,7 +342,7 @@ it; that would need a design first.
 - When a message stays in the box unsent, the keys that the user typed meanwhile are put behind it. They are not dropped.
 - When `rustermd` answers late, or other input waits before the message, a try can take longer than the 15 s of the sender. The sender hears of a time-out then, although the message may still be sent: the exit code is 3, "not known".
 - In the default mode a message that ends in a command with only its last letter missing (`please /compac`) is not sent: the letter that is offered looks like a typed one. The sender is told.
-- Two messages that wait for the same tab at the same time can arrive in either order.
+- For reporting non-shell agent tabs, waiting messages are delivered in FIFO order (`src/msg_queue.rs`, #510, [message-queue.md](message-queue.md)); for non-reporting targets, two messages that wait at the same time can still arrive in either order.
 
 ## Tests
 

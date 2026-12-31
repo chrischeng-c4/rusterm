@@ -1,3 +1,5 @@
+> Historical record (0.7.1 rename migration). Kept as written; do not treat as current behavior.
+
 # Rename: Hangar becomes Rusterm
 
 Epic: #145. Status: **approved**. The review has passed. The user approved all 20 screens, their texts and the decisions of section 9 on 2026-12-20. No question is open.

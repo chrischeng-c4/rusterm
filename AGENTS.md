@@ -17,6 +17,23 @@ Every iteration follows these six steps, in this order. A step is done before th
 
 Closing issues, the 1.0.0 tag, deployments, repo settings and rulesets stay with the user.
 
+## Documentation sync
+
+When a pull request changes invisible runtime behavior, update the canonical doc in the **same PR** (link to it instead of duplicating text elsewhere):
+
+| Changed area | Update this doc |
+| --- | --- |
+| Processes, sockets, spawn/death, Hive entrypoint | [docs/architecture.md](docs/architecture.md) |
+| Added, renamed, or superseded `docs/*.md` file | [docs/README.md](docs/README.md) |
+
+Additional canonical docs will be added to this table once written (#523–#527).
+
+**Reviewer checklist**:
+1. Did the diff alter any area above without updating its canonical doc? ("No invisible behavior change" excuses `docs/architecture.md`, not `docs/README.md` when a `docs/*.md` file is added, renamed, or superseded.)
+2. Does the PR keep one canonical source (links elsewhere, no copied tables or code)?
+3. Are new or changed docs in present tense, free of local paths, personal data, IDs, keys, and undisclosed security issues?
+4. Does `./scripts/ci-docs.sh` pass?
+
 ## Build and test
 
 - The toolchain is pinned in `rust-toolchain.toml` (1.99.1). Only rustup's `cargo` reads that file.

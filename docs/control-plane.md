@@ -109,7 +109,9 @@ An answer can be missing although the command was carried out: the window or the
 
 **Different versions.** A new command line with an older window knows the case from the text of the error. Some of those texts are the same for a text that was typed and one that was not; then it says "not known". An older command line with a new window ignores `outcome` and ends with 1, as before.
 
-## 2. JSON-RPC Method Reference (30 Methods)
+## 2. JSON-RPC Method Reference
+
+See `src/lib.rs` (`scoped_control`, `answer_control`, and the `app.restart` / `ask.user` / `tty.run` handlers) for the authoritative method list.
 
 Workspace selectors (`workspace`) accept either an exact workspace `name` (string) or a 0-based `index` (integer; numeric strings also fall back to index lookup). When `workspace` is omitted or `null` in methods that default it, Rusterm uses the currently selected workspace (or `RUSTERM_WORKSPACE` in the CLI).
 
@@ -336,13 +338,14 @@ Register it in Claude Code:
 claude mcp add rusterm -- ~/.local/bin/rusterm mcp
 ```
 
-### Exposed MCP Tools (35 Tools)
+### Exposed MCP Tools
 
-The 7 [Hive tools](hive.md) are hidden unless Rusterm runs with `RUSTERM_HIVE=1`. They connect directly to the local `rustermd` socket, including while the GUI is detached. The other 28 tools use the GUI control socket. `rusterm_ask_user` is not offered when the integration is turned off (`RUSTERM_AGENT_CONTEXT=0`).
+See `tool_definitions()` in `src/mcp.rs` and `tools()` in `src/hive/cli.rs` for the authoritative tool list. The [Hive tools](hive.md) are hidden unless Rusterm runs with `RUSTERM_HIVE=1`. They connect directly to the local `rustermd` socket, including while the GUI is detached. The other tools use the GUI control socket (`rusterm_new_worktree` runs git locally and calls several RPC methods). `rusterm_ask_user` is not offered when the integration is turned off (`RUSTERM_AGENT_CONTEXT=0`).
 
 | MCP Tool | Backing RPC Method |
 |---|---|
 | `rusterm_list_profiles` | `profile.list` |
+| `rusterm_new_worktree` | CLI `wt new` (`workspace.list`, `tab.list`, `tab.open`, `tab.status`) |
 | `rusterm_current_profile` | `profile.current` |
 | `rusterm_select_profile` | `profile.select` |
 | `rusterm_config_auto_nudge` | `config.auto_nudge` |
