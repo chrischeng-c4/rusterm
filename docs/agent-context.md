@@ -2,7 +2,7 @@ Rusterm manages workspaces, tabs, and Git worktrees. `$RUSTERM_SESSION_ID` names
 
 For requested coordination, use `rusterm ws list --json`, `rusterm ws discover`, `rusterm tab list`, `rusterm tab open`, or MCP (`rusterm help agent`).
 
-For authorized new work, read `rusterm help wt` (Claude: `/rusterm:new-wt`) and run `rusterm wt new <name> --agent claude|agy|codex` (`rusterm_new_worktree`); in an existing folder use `rusterm tab open --cwd <dir> --agent claude|agy|codex` (`rusterm_open_tab`). Keep `--agent`, check `rusterm agent models`, follow `worktree_layout`, avoid private worktrees or `--print`.
+For authorized new work, read `rusterm help wt` (Claude: `/rusterm:new-wt`) and run `rusterm wt new <name> --agent claude|agy|codex` (`rusterm_new_worktree`); in an existing folder use `rusterm tab open --cwd <dir> --agent claude|agy|codex` (`rusterm_open_tab`). Use `--role` if asked; check `rusterm agent models`, follow `worktree_layout`, avoid private worktrees or `--print`.
 
 When a decision is the user's, ask below your tab's terminal, not as chat text. In Claude Code use AskUserQuestion. Else run `rusterm ask` (JSON on stdin; `rusterm help agent` has an example) or `rusterm_ask_user` (Codex: CLI). If that fails, ask your own way. An answer approves nothing needing permission.
 

@@ -1,0 +1,61 @@
+# Profile role defaults and `--role` launch
+
+Issue: [#519](https://github.com/chrischeng-c4/rusterm/issues/519) (part of [#517](https://github.com/chrischeng-c4/rusterm/issues/517)). Code: `src/roles.rs`, `src/profiles.rs`, `src/new_work.rs`, `src/cli.rs`, `src/mcp.rs`.
+
+Each Rusterm Profile stores optional defaults for three agent roles (`console`, `worker`, `reviewer`), each with `agent`, `model`, and `effort`. Launching a tab with `--role` (or MCP `role`) resolves those defaults before calling `agent_catalog` validation and checking executable availability.
+
+## Built-in defaults
+
+| Role | Default `agent` | Default `model` | Default `effort` | Current write mode |
+| --- | --- | --- | --- | --- |
+| `console` | `claude` | `opus` | `high` | writable |
+| `worker` | `agy` | `gemini-helium` | `high` | writable |
+| `reviewer` | `codex` | `gpt-6.3-astra` | `persistent` | writable (`read_only: false` until [#515](https://github.com/chrischeng-c4/rusterm/issues/515)) |
+
+Every supported agent (`claude`, `agy`, `codex`) can fill any role. These are defaults, not restrictions.
+
+## Storage and compatibility (`workspaces.json` v2)
+
+- Role defaults are stored as an optional `roles` field on `Profile` inside `workspaces.json` v2 (`src/profiles.rs`). When unset, `roles` is omitted so older versions see no new field.
+- Future workspace-level overrides can add the same optional `roles` field on `SavedWorkspace` without bumping the `workspaces.json` version.
+- Future per-profile sign-in bindings for `agy` ([#427](https://github.com/chrischeng-c4/rusterm/issues/427)) and `codex` ([#536](https://github.com/chrischeng-c4/rusterm/issues/536)) live alongside `roles` as optional fields on `Profile`; neither is implemented in this change.
+- Hive configuration (`src/hive/config.rs`) and `console_tab_id` ([#499](https://github.com/chrischeng-c4/rusterm/issues/499)) remain completely separate.
+- `roles` is preserved as raw JSON values inside `RoleDefaults`. Old v1/v2 files without `roles` load cleanly with built-in defaults. Unrecognized role names, extra fields inside role objects, invalid agent/model/effort strings, and non-object `roles` values emit a warning on load and **never** quarantine `workspaces.json`, never drop the raw value on round-trip, and never silently substitute a different agent.
+- Changes to role defaults affect new tabs only. Running tabs are never modified or interrupted.
+
+## Precedence and validation
+
+When `--role <console|worker|reviewer>` (or MCP `role`) is supplied:
+
+1. **Resolution order**: CLI/MCP flags (`--agent`, `--model`, `--effort`) override Profile defaults, which override built-in defaults.
+2. **Changing `--agent` drops prior model and effort**: if `--agent` differs from the resolved role's agent, the role's saved/default `model` and `effort` are discarded unless explicitly passed as flags on the same command. If `--agent` matches the resolved role's agent, the role's `model` and `effort` are kept unless overridden.
+3. **Partial saved entries**: a saved role with `agent` and no `model`/`effort` leaves `model`/`effort` unset (it does not mix in another agent's built-in defaults). A saved role with `model` or `effort` and no `agent`, or a malformed entry/map, stops with a clear error instead of silently guessing an agent.
+4. **Unified catalog validation**: every resolved `(agent, model, effort)` goes straight through `agent_catalog::validate` ([agent-catalog.md](agent-catalog.md)). There is no separate compatibility table and no validation special case for `persistent`.
+5. **Pre-launch executable check**: when `--role` is used, Rusterm checks `agent_catalog::lookup_program` before running `git`, creating a worktree, or calling `tab.open`. If the executable is missing, the command stops and explains why.
+6. **`persistent` queuing warning**: when `--role` resolves to `codex` with effort `persistent`, Rusterm emits a warning that `persistent` can stay busy for a long time and messages sent to that tab will queue ([#510](https://github.com/chrischeng-c4/rusterm/issues/510)). Validation itself still follows `agent_catalog` uniformly.
+7. **Writable reviewer**: until [#515](https://github.com/chrischeng-c4/rusterm/issues/515) lands, `--role reviewer` opens a writable tab. Both text output and `--json` explicitly report `read_only: false`.
+8. **Unchanged without `--role`**: omitting `--role` keeps the exact existing behavior (no `profile.current` call, no extra fields in text/JSON output, same pre-existing launch path).
+
+## Inspection and user-controlled updates
+
+```text
+rusterm profile roles [--profile <name-or-id>] [--json]
+rusterm profile roles set <console|worker|reviewer> --agent <claude|agy|codex> [--model <model>] [--effort <level>] [--profile <name-or-id>] [--json]
+rusterm profile roles reset <console|worker|reviewer> [--profile <name-or-id>] [--json]
+```
+
+- `profile.current` and `profile.list` expose read-only `roles` (showing `source`: `"default"` or `"profile"`, resolved fields, `read_only: false` for `reviewer`, and raw/warning metadata for invalid saved entries).
+- `profile.roles` (read-only when no `action` is supplied) returns the profile's roles and any warnings.
+- `profile roles set` validates `(agent, model, effort)` through `agent_catalog::validate` in the CLI before sending `profile.roles` (`action: "set"`) over the control socket; the server performs syntax validation via `agent_catalog::check_syntax` without blocking the UI thread.
+- `profile roles reset` removes the saved override for that role so it falls back to the built-in default.
+- Updating role defaults is **user-only**: only run `set` or `reset` when the user explicitly asks to change defaults. Bundled agent skills and MCP tools do not offer or instruct autonomous role-default edits.
+- Managed callers inside a tab may only inspect or update their own profile; passing `--profile` for another profile is refused.
+
+## Launch syntax
+
+```text
+rusterm wt new <name> --role console|worker|reviewer [--agent <agent>] [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
+rusterm tab open --cwd <dir> --role console|worker|reviewer [--agent <agent>] [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
+```
+
+MCP tools `rusterm_new_worktree` and `rusterm_open_tab` accept optional `role` (`"console"`, `"worker"`, `"reviewer"`). For `tab open`, `--role` obeys the same restrictions as `--agent`: it requires an existing `--cwd` and cannot be combined with `--cmd`, `--reuse`, `--worktree`, `--branch`, or `--base`.

@@ -17,9 +17,9 @@ Rusterm stays agent-agnostic while giving all three interactive coding agents �
 Creates a fresh Git worktree and branch from `origin/main` (or `--base`), opens a tab, and starts the requested agent ([new-work.md](new-work.md)):
 
 ```sh
-rusterm wt new <name> --agent claude [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
-rusterm wt new <name> --agent agy    [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
-rusterm wt new <name> --agent codex  [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
+rusterm wt new <name> [--role console|worker|reviewer] --agent claude [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
+rusterm wt new <name> [--role console|worker|reviewer] --agent agy    [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
+rusterm wt new <name> [--role console|worker|reviewer] --agent codex  [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
 ```
 
 All agents can read the full offline workflow via `rusterm help wt` (which embeds `plugin/skills/new-wt/SKILL.md` without opening a window or reading agent settings). In Claude Code the same skill is also loaded as `/rusterm:new-wt`. Rusterm does not claim native skill auto-discovery for Codex or `agy`.
@@ -29,10 +29,12 @@ All agents can read the full offline workflow via `rusterm help wt` (which embed
 Opens a fresh tab in an existing directory — including a linked Git worktree or a plain folder outside Git — without invoking `git` or creating a folder, branch, or worktree ([control-plane.md](control-plane.md)):
 
 ```sh
-rusterm tab open --cwd <dir> --agent claude|agy|codex [--ws <ws>] [--auth-source native|oauth|api_key]
+rusterm tab open --cwd <dir> [--role console|worker|reviewer] [--agent claude|agy|codex] [--ws <ws>] [--auth-source native|oauth|api_key]
                  [--model <model>] [--effort <level>] [--session-name <name>]
                  [--prompt <text> | --prompt-file <file>] [--bg] [--json]
 ```
+
+See [profile-roles.md](profile-roles.md) for Profile role defaults, flag precedence, pre-launch binary checks, and `read_only: false` for `reviewer` until #515.
 
 Ordinary `tab open` / `rusterm_open_tab` without `--agent` (including raw `--cmd`, `--reuse`, and `--worktree`) is unchanged.
 
