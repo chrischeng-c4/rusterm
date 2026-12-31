@@ -3424,9 +3424,7 @@ fn wt_new_role_worker_resolves_profile_without_touching_console_tab_id() {
                printf 'gemini-4-neon-medium\\tGemini 4 Neon (Medium)\\n'\n\
                exit 0\n\
              fi\n\
-             printf '%s\\n' \"$@\" > {}/agy.args\n\
-             {STAYS}",
-            world.dir.join("out").display()
+             {STAYS}"
         ),
     );
     let req = Request {
@@ -3440,9 +3438,12 @@ fn wt_new_role_worker_resolves_profile_without_touching_console_tab_id() {
     let json = started.json();
     assert_eq!(json["role"], "worker");
     assert!(json.get("read_only").is_none());
-    let args = fs::read_to_string(world.dir.join("out/agy.args")).unwrap();
-    assert!(args.contains("--model=gemini-4-neon"), "{args}");
-    assert!(args.contains("--effort=medium"), "{args}");
+    let args = world.args();
+    assert!(
+        args.iter().any(|a| a == "--model=gemini-4-neon"),
+        "{args:?}"
+    );
+    assert!(args.iter().any(|a| a == "--effort=medium"), "{args:?}");
     // Verify console_tab_id was never touched and no console mutation RPC occurred.
     assert!(world.app.methods().iter().all(|m| m != "workspace.update"));
 }
@@ -3470,13 +3471,6 @@ fn tab_open_role_console_resolves_profile_and_reviewer_reports_read_only_false()
             }
         }));
     });
-    script(
-        &world.dir.join("bin/claude"),
-        &format!(
-            "printf '%s\\n' \"$@\" > {}/claude.args\n{STAYS}",
-            world.dir.join("out").display()
-        ),
-    );
     let req = new_work::TabOpenRequest {
         cwd: plain.to_str().unwrap().into(),
         role: Some("console".into()),
@@ -3486,9 +3480,9 @@ fn tab_open_role_console_resolves_profile_and_reviewer_reports_read_only_false()
     assert_eq!(opened.agent, "claude");
     assert_eq!(opened.role, Some(rusterm::roles::AgentRole::Console));
     assert_eq!(opened.json()["role"], "console");
-    let args = fs::read_to_string(world.dir.join("out/claude.args")).unwrap();
-    assert!(args.contains("--model=sonnet"), "{args}");
-    assert!(args.contains("--effort=high"), "{args}");
+    let args = world.args();
+    assert!(args.iter().any(|a| a == "--model=sonnet"), "{args:?}");
+    assert!(args.iter().any(|a| a == "--effort=high"), "{args:?}");
 
     // Reviewer role reports read_only: false in both text and JSON, and warns about persistent.
     let rev_world = World::new();
@@ -3505,9 +3499,7 @@ fn tab_open_role_console_resolves_profile_and_reviewer_reports_read_only_false()
                printf '%s' '{{\"models\":[{{\"slug\":\"gpt-6.3-astra\",\"display_name\":\"Astra\",\"supported_reasoning_levels\":[{{\"effort\":\"low\"}},{{\"effort\":\"persistent\"}}]}}]}}'\n\
                exit 0\n\
              fi\n\
-             printf '%s\\n' \"$@\" > {}/codex.args\n\
-             {STAYS}",
-            rev_world.dir.join("out").display()
+             {STAYS}"
         ),
     );
     let rev_req = new_work::TabOpenRequest {
@@ -3533,11 +3525,16 @@ fn tab_open_role_console_resolves_profile_and_reviewer_reports_read_only_false()
         "{:?}",
         rev_opened.warnings
     );
-    let codex_args = fs::read_to_string(rev_world.dir.join("out/codex.args")).unwrap();
-    assert!(codex_args.contains("--model=gpt-6.3-astra"), "{codex_args}");
+    let codex_args = rev_world.args();
     assert!(
-        codex_args.contains("model_reasoning_effort=persistent"),
-        "{codex_args}"
+        codex_args.iter().any(|a| a == "--model=gpt-6.3-astra"),
+        "{codex_args:?}"
+    );
+    assert!(
+        codex_args
+            .iter()
+            .any(|a| a == "model_reasoning_effort=persistent"),
+        "{codex_args:?}"
     );
 }
 
@@ -3561,13 +3558,6 @@ fn wt_new_role_agent_override_drops_model_effort_and_missing_cli_stops_before_gi
             }
         }));
     });
-    script(
-        &world.dir.join("bin/claude"),
-        &format!(
-            "printf '%s\\n' \"$@\" > {}/claude.args\n{STAYS}",
-            world.dir.join("out").display()
-        ),
-    );
     let req = Request {
         name: "override-agent".into(),
         role: Some("worker".into()),
@@ -3576,9 +3566,12 @@ fn wt_new_role_agent_override_drops_model_effort_and_missing_cli_stops_before_gi
     };
     let started = world.run(&req).expect("override agent starts");
     assert_eq!(started.agent, "claude");
-    let args = fs::read_to_string(world.dir.join("out/claude.args")).unwrap();
-    assert!(!args.contains("gemini-helium"), "{args}");
-    assert!(!args.contains("--effort="), "{args}");
+    let args = world.args();
+    assert!(
+        !args.iter().any(|a| a.contains("gemini-helium")),
+        "{args:?}"
+    );
+    assert!(!args.iter().any(|a| a.starts_with("--effort=")), "{args:?}");
 
     // Missing CLI stops before creating any worktree or calling tab.open.
     let missing = World::new();
