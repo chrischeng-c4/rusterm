@@ -600,16 +600,15 @@ pub(crate) fn outlived(
                 now.screen.bracketed_paste && input_box::read(&now.screen).is_some()
             }
             Some(program) => {
-                let agent = agent::of(tab.agents(), &now).filter(|agent| agent.program == program);
-                if now.exit.is_some() || agent.is_none() || tab.at_prompt() {
+                let Some(agent) =
+                    agent::of(tab.agents(), &now).filter(|agent| agent.program == program)
+                else {
+                    return Err(Why::Ended);
+                };
+                if !agent::same_front_agent(agent, tab, &now) {
                     return Err(Why::Ended);
                 }
-                let job = tab.front_job();
-                let other = now.status.as_ref().and_then(|status| status.job);
-                if other.is_some_and(|of| job.is_some_and(|job| job != of)) {
-                    return Err(Why::Ended);
-                }
-                agent.is_some_and(|agent| agent::has_box(agent, &now))
+                agent::has_box(agent, &now)
             }
         };
         if there && !asks(&now) {

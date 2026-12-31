@@ -124,8 +124,9 @@ fn reports_current_agent(live: &crate::live::Live, program: Program) -> bool {
     Program::from_app(status.app.as_deref()) == program
 }
 
-/// Whether a new agent is confirmed in `live`, rather than an old report left
-/// behind by an earlier one.
+/// Whether a new agent is confirmed in `live` by its live foreground process
+/// and job report (or Claude's session file), rather than an old report or
+/// cached conversation lock left behind by an earlier one.
 fn has_fresh_agent(tab: &Session, live: &crate::live::Live, old_job: Option<u32>) -> bool {
     if live.claude_session().is_some() {
         return true;
@@ -133,17 +134,20 @@ fn has_fresh_agent(tab: &Session, live: &crate::live::Live, old_job: Option<u32>
     let Some(program) = ready_program(tab).filter(|&p| p != Program::Claude) else {
         return false;
     };
-    if program == Program::Agy && matches!(live.agy_look(), crate::agy_scan::Look::Conversation(_))
-    {
-        return true;
-    }
     let Some(status) = live.status() else {
         return false;
     };
     if Program::from_app(status.app.as_deref()) != program {
         return false;
     }
-    let front = deliver::agent::front_job(live.transport().pid());
+    let pid = live.transport().pid();
+    let front_kind = deliver::agent::front(deliver::agent::AGENTS, pid);
+    match front_kind {
+        deliver::agent::Front::Shell | deliver::agent::Front::Unknown => return false,
+        deliver::agent::Front::Agent(other) if other != program => return false,
+        deliver::agent::Front::Agent(_) | deliver::agent::Front::Other => {}
+    }
+    let front = deliver::agent::front_job(pid);
     status.job.is_some_and(|job| {
         job != 0 && old_job.is_some_and(|old| job != old) && front.is_none_or(|f| f == job)
     })
@@ -1928,12 +1932,43 @@ while (1) {{
             h.awaited.get_mut(&id).unwrap().texts.push(held(1030));
             h.move_texts(&sessions);
         });
+        // While awaited, the stale cached lock must not mark the tab Ready or
+        // start typing `held(1030)` into the shell.
+        state.0.with(|h| {
+            assert!(!h.texts_are_due(&sessions), "stale cached agy lock became due");
+            assert!(
+                h.awaited.get(&id).unwrap().typing.is_none(),
+                "stale cached agy lock started typing"
+            );
+            assert_eq!(h.text_for(&id, &sessions), TextFor::Waits);
+        });
+        // Once a refusal with `old_report = true` is active while `tab.program`
+        // is still `Agy`, the stale cached lock must not lift the refusal.
+        let old_job = live.status().and_then(|s| s.job);
+        let live_id = live_of_id(state);
+        state.1.update(|h| {
+            h.awaited.remove(&id);
+            h.refusals.insert(
+                id.clone(),
+                Refusal {
+                    live: live_id,
+                    why: NOT_RESUMED,
+                    typed_before: 0,
+                    old_report: true,
+                    old_job,
+                },
+            );
+        });
         let fate = state.0.with(|h| h.text_for(&id, &sessions));
         assert!(
             matches!(fate, TextFor::Refused(_)),
             "stale cached agy lock unlocked refusal: {fate:?}"
         );
         assert_eq!(std::fs::read_to_string(&shell_log).unwrap_or_default(), "");
+    }
+
+    fn live_of_id(state: Shared) -> SessionId {
+        state.0.with(|h| h.workspaces[0].sessions[0].live.unwrap())
     }
 
     /// Item 4: even if Rusterm's own `type_untouched` callback never calls

@@ -85,6 +85,20 @@ pub(crate) fn is_shell_name(name: &[u8]) -> bool {
         )
 }
 
+/// Matches `leader_name` (and its group `members` if it is a wrapper) against
+/// `agents`.
+fn match_agent(agents: &'static [Agent], group: u32, leader_name: &[u8]) -> Option<&'static Agent> {
+    let is = |agent: &&Agent, name: &[u8]| agent.names.contains(&name);
+    agents.iter().find(|agent| is(agent, leader_name)).or_else(|| {
+        let below = |agent: &&Agent| {
+            let wraps = agent.wrappers.contains(&leader_name);
+            let mut names = wraps.then(|| members(group)).into_iter().flatten();
+            names.any(|member| name(member).is_some_and(|name| is(agent, &name)))
+        };
+        agents.iter().find(below)
+    })
+}
+
 /// Classifies the foreground process of `shell`.
 pub(crate) fn front(agents: &'static [Agent], shell: Option<u32>) -> Front {
     let Some(shell_info) = shell.and_then(process) else {
@@ -100,39 +114,21 @@ pub(crate) fn front(agents: &'static [Agent], shell: Option<u32>) -> Front {
     if is_shell_name(&leader_name) {
         return Front::Shell;
     }
-    if let Some(found) = agents
-        .iter()
-        .find(|agent| agent.names.contains(&leader_name.as_slice()))
-    {
-        return Front::Agent(found.program);
+    match match_agent(agents, group, &leader_name) {
+        Some(found) => Front::Agent(found.program),
+        None => Front::Other,
     }
-    let wrapped = agents.iter().find(|agent| {
-        agent.wrappers.contains(&leader_name.as_slice())
-            && members(group)
-                .into_iter()
-                .any(|member| name(member).is_some_and(|n| agent.names.contains(&n.as_slice())))
-    });
-    if let Some(found) = wrapped {
-        return Front::Agent(found.program);
-    }
-    Front::Other
 }
 
 /// The one of `agents` that runs in front of the terminal of this shell. It
 /// tells before the first report, where a question can be on the screen.
 pub(crate) fn in_front(agents: &'static [Agent], shell: Option<u32>) -> Option<&'static Agent> {
-    let front = shell.and_then(process).map(|shell| shell.e_tpgid);
-    let group = front?;
-    let name = name(group)?;
-    let is = |agent: &&Agent, name: &[u8]| agent.names.contains(&name);
-    agents.iter().find(|agent| is(agent, &name)).or_else(|| {
-        let below = |agent: &&Agent| {
-            let wraps = agent.wrappers.contains(&name.as_slice());
-            let mut names = wraps.then(|| members(group)).into_iter().flatten();
-            names.any(|member| self::name(member).is_some_and(|name| is(agent, &name)))
-        };
-        agents.iter().find(below)
-    })
+    let group = shell.and_then(process)?.e_tpgid;
+    if group == 0 {
+        return None;
+    }
+    let leader_name = name(group)?;
+    match_agent(agents, group, &leader_name)
 }
 
 /// Whether the one of [`in_front`] is known only as a program below a wrapper.
@@ -203,7 +199,7 @@ pub(super) fn has_box(agent: &Agent, now: &Now) -> bool {
 /// 4. Foreground is a recognized agent -> `true` iff it matches `agent`.
 /// 5. Foreground is a non-shell unrecognized process -> `true` (callers also
 ///    require a valid agent report and readable input box before writing).
-fn same_front_agent(agent: &Agent, tab: &mut dyn Tab, now: &Now) -> bool {
+pub(super) fn same_front_agent(agent: &Agent, tab: &mut dyn Tab, now: &Now) -> bool {
     if now.exit.is_some() || !agent.reports(now) || tab.at_prompt() {
         return false;
     }
@@ -372,8 +368,17 @@ pub(super) fn keys(
     }
     note_work(message, &now);
     course.typed = true;
-    for (pause, bytes) in writes {
+    for (index, (pause, bytes)) in writes.into_iter().enumerate() {
         tab.pause(pause)?;
+        if index > 0 {
+            let now = tab.look()?;
+            if !same_front_agent(agent, tab, &now) {
+                return Ok(Err(Why::Ended));
+            }
+            if asks(&now) {
+                return Ok(Err(Why::QuestionBehind));
+            }
+        }
         write_to_submit(tab, &bytes, course)?;
         course.written = true;
     }
