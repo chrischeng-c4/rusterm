@@ -1266,3 +1266,161 @@ fn issue_540_tabs_and_trailing_fullwidth_space_and_hidden_edge_cases() {
         "expected 160 hidden spaces at 80 cols to reject hidden=1"
     );
 }
+
+#[test]
+fn issue_540_review_rejects_impossible_hidden_prefix_wraps() {
+    let holds = super::agy::AGY.holds;
+    let check = |cols: usize, hidden: usize, rows: &[&str], msg: &str| -> bool {
+        let screen = agy_overflow_screen(cols, hidden, rows);
+        let snap = snapshot_from_vt(cols as u16, 60, screen.as_bytes());
+        holds(&snap, msg)
+    };
+
+    let tail: Vec<String> = (1..=11).map(|n| format!("後續第 {n} 行")).collect();
+    let tail_refs: Vec<&str> = tail.iter().map(String::as_str).collect();
+
+    // Exact review counterexample: `甲乙` (4 cols) cannot wrap into 2 lines at 80 cols.
+    let msg = format!("甲乙\n{}", tail.join("\n"));
+    let mut vis = vec!["乙"];
+    vis.extend_from_slice(&tail_refs);
+    assert!(
+        !check(80, 1, &vis, &msg),
+        "expected 4-col paragraph `甲乙` cut across hidden line to be rejected"
+    );
+
+    // Multi-line variant: 78-col prefix + `甲乙` cannot break between `甲` and `乙`.
+    let msg_multi = format!("{}甲乙\n{}", "a".repeat(78), tail.join("\n"));
+    assert!(
+        !check(80, 2, &vis, &msg_multi),
+        "expected impossible break between `甲` and `乙` on line 2 to be rejected"
+    );
+
+    // Short space-separated prefix: `foo bar baz` (11 cols) cannot wrap before `baz`.
+    let msg_short_ws = format!("foo bar baz\n{}", tail.join("\n"));
+    let mut vis_baz = vec!["baz"];
+    vis_baz.extend_from_slice(&tail_refs);
+    assert!(
+        !check(80, 1, &vis_baz, &msg_short_ws),
+        "expected short word-wrapped prefix `foo bar` to be rejected"
+    );
+
+    // Multi-line word-wrap variant with short first line: `hi <75 a's> 甲乙`.
+    let msg_word_multi = format!("hi {} 甲乙\n{}", "a".repeat(75), tail.join("\n"));
+    assert!(!check(80, 2, &vis, &msg_word_multi));
+    assert!(!check(80, 3, &vis, &msg_word_multi));
+
+    // Positive control: genuine word wrap before a 78-col word.
+    let long_word = "a".repeat(78);
+    let msg_word_wrap = format!("甲 {long_word}\n{}", tail.join("\n"));
+    let mut vis_word = vec![long_word.as_str()];
+    vis_word.extend_from_slice(&tail_refs);
+    assert!(
+        check(80, 1, &vis_word, &msg_word_wrap),
+        "expected genuine word wrap before 78-col word to be accepted"
+    );
+
+    // Positive controls: #540's two real wrap points when the cut lands right at them.
+    let prefix_a = "請先確認本機服務已經啟動完成並回報目前狀態直到準備好都顯示 ok"; // width 61
+    let row_a = "ready（例如沿用 ECHO）。"; // width 24
+    let msg_a = format!("{prefix_a} {row_a}\n{}", tail.join("\n"));
+    let mut vis_a = vec![row_a];
+    vis_a.extend_from_slice(&tail_refs);
+    assert!(
+        check(80, 1, &vis_a, &msg_a),
+        "expected #540 wrap point A right at cut boundary to be accepted"
+    );
+
+    let prefix_b = "接著執行完整測試流程確認所有項目都通過之後再印出摘要結果並驗證 shell 收到"; // width 73
+    let row_b = "0 個字、新檔案與舊紀錄都保持不變"; // width 32
+    let msg_b = format!("{prefix_b} {row_b}\n{}", tail.join("\n"));
+    let mut vis_b = vec![row_b];
+    vis_b.extend_from_slice(&tail_refs);
+    assert!(
+        check(80, 1, &vis_b, &msg_b),
+        "expected #540 wrap point B right at cut boundary to be accepted"
+    );
+}
+
+#[test]
+fn issue_540_review_rejects_lost_symbols_in_cut_box() {
+    let holds = super::agy::AGY.holds;
+    let check = |hidden: usize, rows: &[&str], msg: &str| -> bool {
+        let screen = agy_overflow_screen(80, hidden, rows);
+        let snap = snapshot_from_vt(80, 60, screen.as_bytes());
+        holds(&snap, msg)
+    };
+    let hidden_lines: Vec<String> = (1..=10).map(|n| format!("前段第 {n} 行")).collect();
+    let tail: Vec<String> = (1..=6).map(|n| format!("後段第 {n} 行")).collect();
+
+    for (expected, shown, label) in [
+        ("請刪除❌資料", "請刪除資料", "middle cross mark"),
+        ("完成✅", "完成", "trailing check mark"),
+        ("🎉結果", "結果", "leading party popper"),
+    ] {
+        let mut paras = hidden_lines.clone();
+        paras.push(expected.to_owned());
+        paras.extend(tail.clone());
+        let msg = paras.join("\n");
+
+        let mut bad_vis = vec![shown];
+        bad_vis.extend(tail.iter().map(String::as_str));
+        assert!(
+            !check(10, &bad_vis, &msg),
+            "expected missing symbol ({label}) to be rejected"
+        );
+
+        let mut good_vis = vec![expected];
+        good_vis.extend(tail.iter().map(String::as_str));
+        assert!(
+            check(10, &good_vis, &msg),
+            "expected exact symbol ({label}) to be accepted"
+        );
+    }
+}
+
+#[test]
+fn issue_540_review_handles_fullwidth_space_and_tab_widths_and_wrap_boundary() {
+    let holds = super::agy::AGY.holds;
+    let check = |cols: usize, hidden: usize, rows: &[&str], msg: &str| -> bool {
+        let screen = agy_overflow_screen(cols, hidden, rows);
+        let snap = snapshot_from_vt(cols as u16, 60, screen.as_bytes());
+        holds(&snap, msg)
+    };
+
+    // 1. 39 fullwidth spaces = 78 terminal columns (char count 39 < width_lo 76).
+    let fw_39 = format!("{}{}", "\u{3000}".repeat(39), "tail content");
+    assert!(
+        check(80, 1, &["tail content"], &fw_39),
+        "expected 39 fullwidth spaces (78 cols) to satisfy hidden=1 at 80 cols"
+    );
+    assert!(!check(80, 3, &["tail content"], &fw_39));
+
+    // 37 fullwidth spaces = 74 columns < width_lo 76 -> cannot fill a hidden line.
+    let fw_37 = format!("{}{}", "\u{3000}".repeat(37), "tail content");
+    assert!(!check(80, 1, &["tail content"], &fw_37));
+
+    // 2. 10 tabs = up to 80 terminal columns (char count 10 < width_lo 76).
+    let tabs_10 = format!("{}{}", "\t".repeat(10), "tail content");
+    assert!(
+        check(80, 1, &["tail content"], &tabs_10),
+        "expected 10 tabs (80 cols) to satisfy hidden=1 at 80 cols"
+    );
+
+    // 9 tabs = up to 72 columns < width_lo 76 -> cannot fill a hidden line.
+    let tabs_9 = format!("{}{}", "\t".repeat(9), "tail content");
+    assert!(!check(80, 1, &["tail content"], &tabs_9));
+
+    // 3. Fullwidth space right at a soft-wrap boundary (trimmed by `input_box::typed()`).
+    let hidden_lines: Vec<String> = (1..=10).map(|n| format!("h{n}")).collect();
+    let row1 = "a".repeat(76);
+    let row2 = "b".repeat(10);
+    let wrapped_fw = format!("{}\n{row1}\u{3000}{row2}", hidden_lines.join("\n"));
+    assert!(
+        check(80, 10, &[row1.as_str(), row2.as_str()], &wrapped_fw),
+        "expected fullwidth space trimmed at soft-wrap boundary to be accepted"
+    );
+
+    // Internal fullwidth space replaced by ASCII space must still be rejected.
+    let internal_fw = format!("{}\n甲\u{3000}乙", hidden_lines.join("\n"));
+    assert!(!check(80, 10, &["甲 乙"], &internal_fw));
+}
