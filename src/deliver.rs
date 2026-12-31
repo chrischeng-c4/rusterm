@@ -102,6 +102,10 @@ pub(crate) trait Tab {
     fn front_job(&mut self) -> Option<u32> {
         None
     }
+    /// Classification of the foreground process (shell, agent, other, unknown).
+    fn front(&mut self) -> agent::Front {
+        agent::Front::Unknown
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +160,30 @@ pub(crate) enum For {
     Claude,
     /// The same, and the text is typed as keys, with Enter or without.
     ClaudeKeys { enter: bool },
+    /// Nothing is typed unless the named reporting agent (`deliver_agent`) runs.
+    Agent(Program),
+    /// The same, and the text is typed as keys, with Enter or without.
+    AgentKeys { program: Program, enter: bool },
+}
+
+impl For {
+    /// The non-Claude reporting agent this message is restricted to, if any.
+    pub(crate) fn agent(self) -> Option<Program> {
+        match self {
+            Self::Agent(program) | Self::AgentKeys { program, .. } => Some(program),
+            Self::Anyone | Self::Claude | Self::ClaudeKeys { .. } => None,
+        }
+    }
+
+    /// Whether this message may be delivered to the given reporting agent.
+    pub(crate) fn allows_agent(self, program: Program) -> bool {
+        self == Self::Anyone || self == Self::Agent(program)
+    }
+
+    /// Whether this message may be delivered to Claude Code.
+    pub(crate) fn allows_claude(self) -> bool {
+        matches!(self, Self::Anyone | Self::Claude | Self::ClaudeKeys { .. })
+    }
 }
 
 /// What became of a draft in the box.
@@ -545,11 +573,18 @@ pub(crate) fn deliver_until_if(
     }
 }
 
-/// Waits until it is clear that Claude Code has outlived the text before: while
-/// it shuts down, its box and its report can stay for a moment. It works since
-/// that text, which `worked` says it did not before; or its box and its report
-/// stay for [`STAYS`]. After `until` it does not wait for a box that is gone.
-pub(crate) fn outlived(tab: &mut dyn Tab, worked: bool, until: Instant) -> Result<(), Why> {
+/// Waits until it is clear that the expected agent has outlived the text
+/// before: while it shuts down, its box and its report can stay for a moment.
+/// It works since that text, which `worked` says it did not before; or its box
+/// and its report stay for [`STAYS`]. After `until` it does not wait for a box
+/// that is gone.
+pub(crate) fn outlived(
+    tab: &mut dyn Tab,
+    whom: For,
+    worked: bool,
+    until: Instant,
+) -> Result<(), Why> {
+    let expected = whom.agent();
     let end = until.max(tab.now() + 2 * STAYS);
     let mut since = None;
     loop {
@@ -557,10 +592,25 @@ pub(crate) fn outlived(tab: &mut dyn Tab, worked: bool, until: Instant) -> Resul
             io::ErrorKind::Interrupted | io::ErrorKind::BrokenPipe => Why::Ended,
             _ => Why::NoAnswer,
         })?;
-        if now.exit.is_some() || !now.is_claude_code() || tab.at_prompt() {
-            return Err(Why::Ended);
-        }
-        let there = now.screen.bracketed_paste && input_box::read(&now.screen).is_some();
+        let there = match expected {
+            None => {
+                if now.exit.is_some() || !now.is_claude_code() || tab.at_prompt() {
+                    return Err(Why::Ended);
+                }
+                now.screen.bracketed_paste && input_box::read(&now.screen).is_some()
+            }
+            Some(program) => {
+                let Some(agent) =
+                    agent::of(tab.agents(), &now).filter(|agent| agent.program == program)
+                else {
+                    return Err(Why::Ended);
+                };
+                if !agent::same_front_agent(agent, tab, &now, whom != For::Anyone) {
+                    return Err(Why::Ended);
+                }
+                agent::has_box(agent, &now)
+            }
+        };
         if there && !asks(&now) {
             let since = *since.get_or_insert(tab.now());
             if (works(&now) && !worked) || tab.now() - since >= STAYS {
@@ -651,9 +701,34 @@ fn attempt(
     if let For::ClaudeKeys { enter } = message.whom {
         return keys(tab, message, enter, course);
     }
+    if let For::AgentKeys { program, enter } = message.whom {
+        let Some(agent) = tab.agents().iter().find(|agent| agent.program == program) else {
+            return Ok(Err(Why::Ended));
+        };
+        return agent::keys(agent, tab, message, enter, course);
+    }
     let mut now = tab.look()?;
     let mut missing = false;
     meet_any(tab, message, &now);
+    if now.exit.is_some() {
+        return Ok(Err(Why::Ended));
+    }
+    // Check recipient compatibility on every attempt/retry before entering any
+    // agent-specific path.
+    if now.is_claude_code() && !message.whom.allows_claude() {
+        return Ok(Err(Why::Ended));
+    }
+    if let Some(expected) = message.whom.agent() {
+        if agent::of(tab.agents(), &now).is_some_and(|a| a.program != expected) {
+            return Ok(Err(Why::Ended));
+        }
+    }
+    if !matches!(message.whom, For::Anyone)
+        && message.whom.agent().is_none()
+        && agent::of(tab.agents(), &now).is_some()
+    {
+        return Ok(Err(Why::Ended));
+    }
     let text = message.text.replace(['\x1b', '\x03'], "");
     if now.exit.is_none() && now.is_claude_code() {
         if text.trim().is_empty() {
@@ -721,6 +796,9 @@ fn attempt(
             return agent::attempt(agent, tab, message, &text, &now, course);
         }
         return as_before(tab, message, &now, course);
+    }
+    if !message.whom.allows_claude() {
+        return Ok(Err(Why::Ended));
     }
     let Some(found) = input_box::read(&now.screen).filter(|_| now.screen.bracketed_paste) else {
         if tab.at_prompt() {
@@ -1245,6 +1323,7 @@ fn as_before(
 pub(crate) struct Direct<'a> {
     pub(crate) to: &'a dyn SessionTransport,
     pub(crate) half_written: bool,
+    pub(crate) write: &'a dyn Fn(&[u8]) -> io::Result<()>,
 }
 
 impl Tab for Direct<'_> {
@@ -1261,7 +1340,7 @@ impl Tab for Direct<'_> {
     }
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.to.write_user(bytes)
+        (self.write)(bytes)
     }
 
     fn pause(&mut self, pause: Duration) -> io::Result<()> {
@@ -1293,6 +1372,9 @@ impl Tab for Direct<'_> {
     }
     fn front_job(&mut self) -> Option<u32> {
         agent::front_job(self.to.pid())
+    }
+    fn front(&mut self) -> agent::Front {
+        agent::front(self.agents(), self.to.pid())
     }
 }
 
@@ -1368,6 +1450,9 @@ impl Tab for Watched<'_> {
     }
     fn front_job(&mut self) -> Option<u32> {
         agent::front_job(self.to.pid())
+    }
+    fn front(&mut self) -> agent::Front {
+        agent::front(self.agents(), self.to.pid())
     }
 }
 
@@ -3466,7 +3551,7 @@ mod tests {
     /// How long it was looked at, and what came of it.
     fn outlives(tab: &mut Model, worked: bool) -> (Duration, Result<(), Why>) {
         let start = tab.time;
-        let answer = outlived(tab, worked, start + Duration::from_secs(10));
+        let answer = outlived(tab, For::Claude, worked, start + Duration::from_secs(10));
         assert!(tab.writes.is_empty());
         (tab.time - start, answer)
     }

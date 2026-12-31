@@ -786,6 +786,9 @@ pub(crate) struct WindowTransport {
     input: tab_input::Queue,
     /// The last input was refused, and the log says so.
     refused: AtomicBool,
+    /// Keys and pastes typed by the user in this window (excludes Rusterm's
+    /// own resume lines, control input, mouse wheel, and delivered messages).
+    user_keys: AtomicU64,
 }
 
 impl WindowTransport {
@@ -845,6 +848,7 @@ impl WindowTransport {
             direct: Arc::new(direct),
             mirror,
             readers: Arc::clone(readers),
+            user_keys: AtomicU64::new(0),
         }
     }
 
@@ -904,7 +908,11 @@ impl SessionTransport for WindowTransport {
             Some(crate::terminal::State::Blocked) => Change::Unmarked(bytes.to_vec()),
             _ => Change::Write(bytes.to_vec()),
         };
-        self.take_input(bytes.len(), change)
+        let written = self.take_input(bytes.len(), change);
+        if written.is_ok() && !bytes.is_empty() {
+            self.user_keys.fetch_add(1, Ordering::AcqRel);
+        }
+        written
     }
 
     fn write_wheel(&self, bytes: &[u8]) -> io::Result<()> {
@@ -1024,6 +1032,14 @@ impl SessionTransport for WindowTransport {
 
     fn user_input_seq(&self) -> u64 {
         lock(&self.mirror.typed).count
+    }
+
+    fn user_keys(&self) -> u64 {
+        self.user_keys.load(Ordering::Acquire)
+    }
+
+    fn note_user_key(&self) {
+        self.user_keys.fetch_add(1, Ordering::AcqRel);
     }
 
     fn search(&self, query: &str, done: SearchDone) {

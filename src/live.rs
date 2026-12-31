@@ -1538,7 +1538,16 @@ impl Live {
     /// [`Self::send`] of what depends on the program as it is then.
     fn send_checked(&self, size: usize, make: MakeSteps) -> bool {
         self.transport.acknowledge_status();
-        let sent = self.transport.write_checked(size, make, Box::new(|_| {}));
+        let transport = Arc::clone(&self.transport);
+        let sent = self.transport.write_checked(
+            size,
+            make,
+            Box::new(move |typed| {
+                if typed {
+                    transport.note_user_key();
+                }
+            }),
+        );
         if sent.is_ok() {
             self.typed();
         }
@@ -1997,7 +2006,7 @@ impl Live {
                         shown.redraw();
                     }
                 }
-                let _ = self.transport.write_user(&bytes);
+                let _ = self.transport.write_wheel(&bytes);
                 self.focus();
                 return;
             }
@@ -2170,7 +2179,7 @@ impl Live {
                     });
                     bytes
                 };
-                let _ = self.transport.write_user(&packet);
+                let _ = self.transport.write_wheel(&packet);
             }
             Some(PointerGesture::ClickOrSelect {
                 origin,
@@ -2237,7 +2246,7 @@ impl Live {
                         sgr_mouse,
                     )
                 };
-                let _ = self.transport.write_user(&packet);
+                let _ = self.transport.write_wheel(&packet);
             }
         }
     }
@@ -2362,7 +2371,7 @@ impl Live {
                     modifiers,
                     sgr_mouse,
                 ));
-                let _ = self.transport.write_user(&bytes);
+                let _ = self.transport.write_wheel(&bytes);
                 self.focus();
             }
             Some(PointerGesture::MouseReport { button, .. }) => {
@@ -2384,7 +2393,7 @@ impl Live {
                         snap.sgr_mouse,
                     )
                 };
-                let _ = self.transport.write_user(&bytes);
+                let _ = self.transport.write_wheel(&bytes);
                 self.focus();
             }
             Some(PointerGesture::Select {
@@ -2441,7 +2450,7 @@ impl Live {
                 input.modifiers,
                 sgr_mouse,
             );
-            let _ = self.transport.write_user(&bytes);
+            let _ = self.transport.write_wheel(&bytes);
         }
     }
 
@@ -2508,7 +2517,7 @@ impl Live {
             for _ in 0..count {
                 bytes.extend_from_slice(&packet);
             }
-            let _ = self.transport.write_user(&bytes);
+            let _ = self.transport.write_wheel(&bytes);
         } else if snapshot.alternate_screen && snapshot.alternate_scroll && !input.modifiers.alt {
             let bytes = input::encode_alternate_scroll(lines, snapshot.application_cursor);
             let _ = self.transport.write_wheel(&bytes);
@@ -3351,6 +3360,71 @@ mod tests {
 
     /// Nothing else draws the window of a quiet tab, so the failure must
     /// ask for it itself.
+    /// Mouse reports (down, move, hover, up, cancel, wheel in mouse mode) must
+    /// not count as user keyboard input (`user_keys`). Real typing still must.
+    #[test]
+    fn mouse_reports_do_not_increment_user_keys() {
+        let (live, wakes) = start_live(
+            "printf '\\033[?1003h\\033[?1006hREADY\\n'; exec cat > /dev/null",
+            40,
+            8,
+        );
+        wait_text(&live, &wakes, "READY");
+        assert_eq!(live.transport.user_keys(), 0);
+        let bounds = surface::Rect::new(0., 0., 400., 200.);
+        let pointer = |phase, button, position| PointerInput {
+            phase,
+            button,
+            position,
+            bounds,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        };
+        // Hover motion (?1003h).
+        live.pointer_input(pointer(PointerPhase::Move, None, (20., 20.)));
+        // Click down, drag, release.
+        live.pointer_input(pointer(
+            PointerPhase::Down,
+            Some(PointerButton::Primary),
+            (20., 20.),
+        ));
+        live.pointer_input(pointer(
+            PointerPhase::Move,
+            Some(PointerButton::Primary),
+            (40., 20.),
+        ));
+        live.pointer_input(pointer(
+            PointerPhase::Up,
+            Some(PointerButton::Primary),
+            (40., 20.),
+        ));
+        // Down then cancel.
+        live.pointer_input(pointer(
+            PointerPhase::Down,
+            Some(PointerButton::Primary),
+            (20., 20.),
+        ));
+        live.pointer_input(pointer(
+            PointerPhase::Cancel,
+            Some(PointerButton::Primary),
+            (20., 20.),
+        ));
+        // Wheel in mouse mode.
+        live.scroll_input(ScrollInput {
+            position: (20., 20.),
+            delta: (0., 30.),
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(
+            live.transport.user_keys(),
+            0,
+            "mouse reports must not raise user_keys"
+        );
+        // Real typing must raise user_keys.
+        assert!(live.send(b"a"));
+        assert_eq!(live.transport.user_keys(), 1);
+    }
+
     #[test]
     fn a_link_that_cannot_be_opened_wakes_the_window() {
         let (live, _wakes) = start_live("exec sleep 30", 40, 8);
@@ -4061,6 +4135,12 @@ mod tests {
             }
             self.inner.write_user(bytes)
         }
+        fn write_wheel(&self, bytes: &[u8]) -> std::io::Result<()> {
+            if self.full.load(Ordering::SeqCst) {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            self.inner.write_wheel(bytes)
+        }
         fn send_control_input(&self, text: &str, submit: bool) -> std::io::Result<()> {
             self.inner.send_control_input(text, submit)
         }
@@ -4114,6 +4194,12 @@ mod tests {
         }
         fn user_input_seq(&self) -> u64 {
             self.inner.user_input_seq()
+        }
+        fn user_keys(&self) -> u64 {
+            self.inner.user_keys()
+        }
+        fn note_user_key(&self) {
+            self.inner.note_user_key();
         }
         fn search(&self, query: &str, done: SearchDone) {
             self.asked.lock().unwrap().push((query.to_owned(), done));
