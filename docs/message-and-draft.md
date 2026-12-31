@@ -237,25 +237,31 @@ without depending on `agy`'s exact soft-wrap break positions inside a paragraph:
   non-symbol character and match the exact tail of the message paragraph by
   paragraph. Every `\n` aligns with a row boundary (missing paragraphs, merged
   paragraphs, and added or missing blank lines are refused). Within a paragraph,
-  ASCII spaces may be omitted only at soft-wrap boundaries between rows; internal
-  spaces and fullwidth spaces (`\u{3000}`) must match. Tabs (`\t`) may match
-  zero to eight ASCII spaces on screen (or be omitted at a wrap boundary), and
-  trailing whitespace at the end of a paragraph is ignored to match what the
-  screen reader trims. Symbols (such as emoji) shown on screen must appear in
-  that same visible paragraph slice of the message, never in the hidden prefix,
-  and a mid-paragraph cut must hide at least one non-symbol character (or a
-  run of spaces at least `max(cols - 4, max_visible_row_width)` wide).
+  ASCII spaces, tabs (`\t`), and fullwidth spaces (`\u{3000}`) may be omitted
+  only at soft-wrap boundaries between rows (matching what the screen reader
+  trims at each row end); internal spaces and `\u{3000}` must match. Tabs
+  (`\t`) may match zero to eight ASCII spaces on screen, and trailing whitespace
+  at the end of a paragraph is ignored. Symbols (such as emoji) must match
+  exactly in cut `agy` boxes: dropped or missing symbols are refused because
+  they have not been measured on real `agy`.
+- A mid-paragraph cut must hide at least one non-symbol character (or a
+  whitespace run whose display width in terminal columns is at least
+  `width_lo = max(cols - 4, max_visible_row_width)`, capped at `cols - 2`), and
+  the cut point must be a plausible soft wrap: the last hidden line of the cut
+  paragraph must not leave room for the start of the first visible row (for a
+  cut not at whitespace, the next character; for a cut at whitespace, the
+  whitespace plus the first visible row). Short prefixes such as `甲` before
+  `乙` on an 80-column screen are refused.
 - Because the hidden prefix cannot be seen on screen, Rusterm verifies `N`
   against the tight line-count range `[min, max]` of the exact missing prefix
   before the visible cut point (matching without a fixed character-count cap):
   each empty hidden paragraph counts as 1 line, and each non-empty hidden
   paragraph is bounded between greedy wrapping at `cols - 2` (dropping ASCII
   space runs at wrap breaks, treating `\t` as width 0) and the larger of
-  character and word wrapping at `max(cols - 4, max_visible_row_width)` (capped
-  at `cols - 2`, treating `\t` as advancing to the next 8-column stop). A
-  whitespace-only mid-paragraph prefix counts by its column width instead of
-  collapsing to 1 line. If nothing is missing from the message or `N` is
-  outside that range, Enter is not pressed.
+  character and word wrapping at `width_lo` (treating `\t` as advancing to the
+  next 8-column stop). A whitespace-only mid-paragraph prefix counts by its
+  column width instead of collapsing to 1 line. If nothing is missing from the
+  message or `N` is outside that range, Enter is not pressed.
 
 Limit: a few unseen characters typed on the same first line of a tall wrapped
 paragraph cannot be detected from the screen alone when the hidden line count
