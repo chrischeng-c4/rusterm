@@ -250,8 +250,10 @@ without depending on `agy`'s exact soft-wrap break positions inside a paragraph:
   the cut point must be a plausible soft wrap: the last hidden line of the cut
   paragraph must not leave room at `cols - 4` (capped at `cols - 2`) for the
   start of the first visible row (for a cut not at whitespace, the next
-  character; for a cut at whitespace, the whitespace plus the first visible row).
-  Short prefixes such as `甲` before `乙` on an 80-column screen are refused.
+  character; for a cut at whitespace, the whitespace plus the first visible row),
+  counting tabs either as width 0 or as advancing to the next 8-column stop so
+  mixed CJK/space/tab lines are not refused. Short prefixes such as `甲` before
+  `乙` on an 80-column screen are refused.
 - Because the hidden prefix cannot be seen on screen, Rusterm verifies `N`
   against the tight line-count range `[min, max]` of the exact missing prefix
   before the visible cut point (matching without a fixed character-count cap):
