@@ -594,7 +594,8 @@ fn agent_keys_for_agy_deliver_only_to_agy() {
 
 #[test]
 fn keys_recheck_foreground_agent_before_enter() {
-    let cases: [(&str, fn(&mut AgyTab, usize)); 3] = [
+    type During = fn(&mut AgyTab, usize);
+    let cases: [(&str, During); 3] = [
         ("shell", |tab, _| {
             if tab.writes.len() == 1 {
                 tab.in_front = false;
