@@ -31,21 +31,18 @@ pub enum AgentRole {
 
 impl AgentRole {
     pub const ALL: [Self; 4] = [Self::Console, Self::Worker, Self::Reviewer, Self::Planner];
-    pub const NAMES: [&'static str; 4] = [
-        Self::Console.as_str(),
-        Self::Worker.as_str(),
-        Self::Reviewer.as_str(),
-        Self::Planner.as_str(),
-    ];
+    pub const NAMES: [&'static str; Self::ALL.len()] = {
+        let mut names = [""; Self::ALL.len()];
+        let mut i = 0;
+        while i < Self::ALL.len() {
+            names[i] = Self::ALL[i].as_str();
+            i += 1;
+        }
+        names
+    };
 
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "console" => Some(Self::Console),
-            "worker" => Some(Self::Worker),
-            "reviewer" => Some(Self::Reviewer),
-            "planner" => Some(Self::Planner),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|role| role.as_str() == raw)
     }
 
     pub const fn as_str(self) -> &'static str {

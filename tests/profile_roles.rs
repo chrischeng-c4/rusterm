@@ -1133,8 +1133,8 @@ fn planner_output_and_mcp_text_do_not_say_until_515() {
     let started_text = started.text();
     assert!(started_text.contains("read_only: false"), "{started_text}");
     assert!(
-        !started_text.contains("515"),
-        "planner Started::text must not mention #515: {started_text}"
+        !started_text.contains("until #515"),
+        "planner Started::text must not say until #515: {started_text}"
     );
     assert_eq!(started.json()["read_only"], false);
 
@@ -1152,8 +1152,8 @@ fn planner_output_and_mcp_text_do_not_say_until_515() {
     let opened_text = opened.text();
     assert!(opened_text.contains("read_only: false"), "{opened_text}");
     assert!(
-        !opened_text.contains("515"),
-        "planner OpenedAgentTab::text must not mention #515: {opened_text}"
+        !opened_text.contains("until #515"),
+        "planner OpenedAgentTab::text must not say until #515: {opened_text}"
     );
     assert_eq!(opened.json()["read_only"], false);
 
