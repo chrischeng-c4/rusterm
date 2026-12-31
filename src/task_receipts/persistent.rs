@@ -277,6 +277,11 @@ impl ReceiptStore for PersistentReceiptStore {
                 verify_meta,
                 Some(&observer),
                 |engine, now_ms| {
+                    #[cfg(test)]
+                    let mut test_engine = TestBusyEngine { inner: engine };
+                    #[cfg(test)]
+                    let engine: &mut dyn SqlEngine = &mut test_engine;
+
                     let (base_snap, base_digest) =
                         load_and_validate_snapshot(engine).map_err(receipt_to_store_error)?;
 
@@ -1020,4 +1025,114 @@ fn reconcile_mutation(
         ));
     }
     Ok(Some(((), true)))
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpBusyTarget {
+    LoadQuery,
+    ApplyWrite,
+}
+
+#[cfg(test)]
+struct OpBusyState {
+    target: OpBusyTarget,
+    hits: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static OP_BUSY_FAULT: RefCell<Option<OpBusyState>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub struct OpBusyGuard {
+    hits: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+impl OpBusyGuard {
+    pub fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+impl Drop for OpBusyGuard {
+    fn drop(&mut self) {
+        OP_BUSY_FAULT.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+pub fn arm_op_busy_fault_for_test(target: OpBusyTarget) -> OpBusyGuard {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    OP_BUSY_FAULT.with(|slot| {
+        *slot.borrow_mut() = Some(OpBusyState {
+            target,
+            hits: Arc::clone(&hits),
+        });
+    });
+    OpBusyGuard { hits }
+}
+
+#[cfg(test)]
+fn take_op_busy_hit(expected: OpBusyTarget) -> bool {
+    OP_BUSY_FAULT.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(state) = borrow.as_ref() else {
+            return false;
+        };
+        if state.target != expected {
+            return false;
+        }
+        state
+            .hits
+            .compare_exchange(
+                0,
+                1,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+    })
+}
+
+#[cfg(test)]
+struct TestBusyEngine<'a> {
+    inner: &'a mut dyn SqlEngine,
+}
+
+#[cfg(test)]
+impl SqlEngine for TestBusyEngine<'_> {
+    fn kind(&self) -> EngineKind {
+        self.inner.kind()
+    }
+
+    fn query(&mut self, sql: &str, params: &[SqlValue]) -> Result<Vec<Vec<SqlValue>>, StoreError> {
+        if sql.contains("receipt_records") && take_op_busy_hit(OpBusyTarget::LoadQuery) {
+            return Err(StoreError::Busy("injected load query busy".to_owned()));
+        }
+        self.inner.query(sql, params)
+    }
+
+    fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<(), StoreError> {
+        if (sql.contains("INSERT") || sql.contains("DELETE"))
+            && sql.contains("receipt_records")
+            && take_op_busy_hit(OpBusyTarget::ApplyWrite)
+        {
+            return Err(StoreError::Busy("injected apply write busy".to_owned()));
+        }
+        self.inner.execute(sql, params)
+    }
+
+    fn vacuum(&mut self) -> Result<(), StoreError> {
+        self.inner.vacuum()
+    }
+
+    fn probe_capabilities(&mut self) -> crate::local_store::EngineCapabilities {
+        self.inner.probe_capabilities()
+    }
 }

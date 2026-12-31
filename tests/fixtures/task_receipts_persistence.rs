@@ -1592,3 +1592,183 @@ fn fault_after_commit_tampered_record_does_not_reconcile_as_success() {
         read_res.err(),
     );
 }
+
+#[test]
+fn fault_op_load_query_busy_once_retries_and_runs_stage_once() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = TempDir::new("fault-op-load-busy");
+    let db_dir = dir.path().join("db");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir).expect("work dir");
+
+    let store = new_fault_store(&db_dir, None);
+    let tb = binding("tab-op-load", AgentKind::Claude, 31, "conv-op-load");
+    let task = make_sample_task("default", "ws-op", "t-op-load", "a-op-load", &tb, &work_dir);
+
+    let stage_calls = AtomicUsize::new(0);
+    let recheck_calls = AtomicUsize::new(0);
+    let busy_guard = persistent::arm_op_busy_fault_for_test(persistent::OpBusyTarget::LoadQuery);
+    let tx_res = store.with_write_tx_checked(
+        |snap| {
+            stage_calls.fetch_add(1, Ordering::SeqCst);
+            snap.insert_assignment(task.clone())?;
+            Ok((NonClone(41), ()))
+        },
+        |()| {
+            recheck_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    );
+    let hits = busy_guard.hits();
+    drop(busy_guard);
+    let stages = stage_calls.load(Ordering::SeqCst);
+    let rechecks = recheck_calls.load(Ordering::SeqCst);
+
+    assert_eq!(
+        hits,
+        1,
+        "load query busy fault must hit once (tx_err={:?}, stage={stages}, recheck={rechecks})",
+        tx_res.as_ref().err()
+    );
+    assert!(
+        tx_res.is_ok() && stages == 1 && rechecks == 1,
+        "load query busy retry failed: tx_err={:?}, hits={hits}, stage={stages}, recheck={rechecks}",
+        tx_res.as_ref().err()
+    );
+    let val = tx_res.expect("already asserted ok");
+    assert_eq!(val.0, 41);
+    assert_eq!(
+        store.get_task("default", "t-op-load").expect("get"),
+        Some(task.clone())
+    );
+    drop(store);
+    let reopened = reopen_backend(&db_dir);
+    assert_eq!(
+        reopened.get_task("default", "t-op-load").expect("reopen"),
+        Some(task)
+    );
+}
+
+#[test]
+fn fault_op_apply_staged_write_busy_once_retries_without_rerunning_stage() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = TempDir::new("fault-op-apply-busy");
+    let db_dir = dir.path().join("db");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir).expect("work dir");
+
+    let store = new_fault_store(&db_dir, None);
+    let tb = binding("tab-op-apply", AgentKind::Codex, 32, "conv-op-apply");
+    let task = make_sample_task(
+        "default",
+        "ws-op",
+        "t-op-apply",
+        "a-op-apply",
+        &tb,
+        &work_dir,
+    );
+
+    let stage_calls = AtomicUsize::new(0);
+    let recheck_calls = AtomicUsize::new(0);
+    let busy_guard = persistent::arm_op_busy_fault_for_test(persistent::OpBusyTarget::ApplyWrite);
+    let tx_res = store.with_write_tx_checked(
+        |snap| {
+            stage_calls.fetch_add(1, Ordering::SeqCst);
+            snap.insert_assignment(task.clone())?;
+            Ok((NonClone(43), ()))
+        },
+        |()| {
+            recheck_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    );
+    let hits = busy_guard.hits();
+    drop(busy_guard);
+    let stages = stage_calls.load(Ordering::SeqCst);
+    let rechecks = recheck_calls.load(Ordering::SeqCst);
+
+    assert_eq!(
+        hits,
+        1,
+        "apply write busy fault must hit once (tx_err={:?}, stage={stages}, recheck={rechecks})",
+        tx_res.as_ref().err()
+    );
+    assert!(
+        tx_res.is_ok() && stages == 1 && rechecks == 1,
+        "apply write busy retry failed: tx_err={:?}, hits={hits}, stage={stages}, recheck={rechecks}",
+        tx_res.as_ref().err()
+    );
+    let val = tx_res.expect("already asserted ok");
+    assert_eq!(val.0, 43);
+    assert_eq!(
+        probe_store(&store, &db_dir)
+            .expect("probe after apply busy retry")
+            .mutation_count,
+        1
+    );
+    assert_eq!(
+        store.get_task("default", "t-op-apply").expect("get"),
+        Some(task.clone())
+    );
+    drop(store);
+    let reopened = reopen_backend(&db_dir);
+    assert_eq!(
+        reopened.get_task("default", "t-op-apply").expect("reopen"),
+        Some(task)
+    );
+}
+
+#[test]
+fn empty_profile_map_entry_does_not_corrupt_reopen() {
+    let dir = TempDir::new("empty-profile-map");
+    let db_dir = dir.path().join("db");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir).expect("work dir");
+
+    let store = new_fault_store(&db_dir, None);
+    let before = probe_store(&store, &db_dir).expect("probe before");
+    let tx_res = store.with_write_tx(|snap| {
+        snap.tasks.entry("ghost-profile".to_owned()).or_default();
+        Ok(())
+    });
+    let after = probe_store(&store, &db_dir);
+    let health_same_handle = store.health_check();
+    let validate_same_handle = store.validate_consistency();
+    drop(store);
+
+    let reopen_res = PersistentReceiptStore::open_existing(db_dir.clone());
+    let (reopen_err, health_reopened, validate_reopened) = match &reopen_res {
+        Ok(reopened) => (
+            None,
+            Some(reopened.health_check()),
+            Some(reopened.validate_consistency()),
+        ),
+        Err(err) => (Some(err.clone()), None, None),
+    };
+
+    let same_handle_ok =
+        matches!(health_same_handle, Ok(())) && matches!(validate_same_handle, Ok(()));
+    let reopened_ok = reopen_err.is_none()
+        && matches!(health_reopened, Some(Ok(())))
+        && matches!(validate_reopened, Some(Ok(())));
+    let clean_pre_commit_reject = matches!(
+        &tx_res,
+        Err(err)
+            if !matches!(
+                err,
+                ReceiptError::StorePostCommitFailure | ReceiptError::StoreOutcomeUnknown
+            )
+    ) && after.as_ref() == Ok(&before);
+    let outcome_valid = tx_res.is_ok() || clean_pre_commit_reject;
+
+    assert!(
+        same_handle_ok && reopened_ok && outcome_valid,
+        "empty profile map check failed: tx_res={tx_res:?}, probe_unchanged={}, \
+         health_same_handle={health_same_handle:?}, validate_same_handle={validate_same_handle:?}, \
+         reopen_err={reopen_err:?}, health_reopened={health_reopened:?}, \
+         validate_reopened={validate_reopened:?}",
+        after.as_ref() == Ok(&before),
+    );
+}
